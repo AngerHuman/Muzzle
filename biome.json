@@ -6,15 +6,9 @@
     "useIgnoreFile": true
   },
   "files": {
-      "ignoreUnknown": true,
-      "includes": [
-        "**",
-        "!!**/dist",
-        "!!agents/zig-mcp",
-        "!!server/templates",
-        "!**/*.db"
-      ]
-    },
+    "ignoreUnknown": true,
+    "includes": ["**", "!!**/dist", "!!agents/zig-mcp", "!!server/templates", "!**/*.db"]
+  },
   "formatter": {
     "enabled": true,
     "indentStyle": "space",

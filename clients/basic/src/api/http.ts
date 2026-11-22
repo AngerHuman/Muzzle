@@ -1,25 +1,31 @@
 import { Api } from ".";
 
 export class HttpApi extends Api {
-  async get(key: string) {
-    const response = await fetch(`${this.config.baseUrl}/plain?key=${key}`, {
+  private get headers() {
+    return {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${this.config.token}`,
+    };
+  }
+
+  private async request<T>(url: string): Promise<T> {
+    const response = await fetch(url, {
       method: "GET",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: this.headers,
     });
 
-    return response.json() as Promise<string | undefined>;
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}: ${await response.text()}`);
+    }
+
+    return response.json() as Promise<T>;
+  }
+
+  async get(key: string) {
+    return this.request<string | undefined>(`${this.config.baseUrl}/plain?key=${key}`);
   }
 
   async list() {
-    const response = await fetch(`${this.config.baseUrl}/list`, {
-      method: "GET",
-      headers: {
-        "Content-Type": "application/json",
-      },
-    });
-
-    return response.json() as Promise<string[]>;
+    return this.request<string[]>(`${this.config.baseUrl}/list`);
   }
 }
