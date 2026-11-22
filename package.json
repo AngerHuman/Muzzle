@@ -1,0 +1,21 @@
+{
+  "name": "muzzle",
+  "private": true,
+  "workspaces": [
+    "server",
+    "clients/basic"
+  ],
+  "scripts": {
+    "dev:server": "bun --watch server/src/index.ts",
+    "dev:web": "bun --cwd web dev",
+    "build:agent": "bun build --compile clients/bun-mcp/src/mcp.ts --outfile dist/muzzle-mcp",
+    "check": "biome check .",
+    "check:fix": "biome check --write .",
+    "typecheck": "bun --filter '*' typecheck"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "latest",
+    "@types/bun": "latest",
+    "typescript": "^7.0.2"
+  }
+}

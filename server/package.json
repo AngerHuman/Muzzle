@@ -1,0 +1,8 @@
+{
+  "name": "@muzzle/server",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {}
+}

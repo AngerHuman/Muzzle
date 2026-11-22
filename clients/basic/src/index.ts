@@ -1,0 +1,125 @@
+import type { Api } from "./api";
+import { HttpApi } from "./api/http";
+import { type Config, getConfig } from "./config";
+import { Tool } from "./tools";
+import { GetPlainSecretTool } from "./tools/plain";
+import { safeParse } from "./utils";
+
+function respond(id: number, result: unknown) {
+  const out = JSON.stringify({ jsonrpc: "2.0", id, result });
+  log(`>>> ${out.slice(0, 300)}`);
+  console.log(out);
+}
+
+function respondError(id: number, code: number, message: string) {
+  const out = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
+  log(`>>> ${out.slice(0, 300)}`);
+  console.log(out);
+}
+
+function log(msg: string) {
+  console.error(`[minik-mcp] ${msg}`);
+}
+
+interface State {
+  api: Api;
+  config: Config;
+  tools: Tool[];
+}
+
+interface ToolCall {
+  id: number;
+  method: string;
+  params?:
+    | {
+        name?: string;
+        arguments?: Record<string, unknown>;
+      }
+    | Record<string, unknown>;
+}
+
+let initialized = false;
+
+let state: State | undefined;
+
+function getState() {
+  const config = getConfig();
+  const api = new HttpApi(config);
+  const tools = [new GetPlainSecretTool(api)];
+
+  if (!state) state = { api, config, tools };
+
+  return state;
+}
+
+for await (const line of console) {
+  const msg = safeParse<ToolCall>(line, log);
+  if (!msg) continue;
+
+  const { id, method, params } = msg;
+
+  switch (method) {
+    case "initialize":
+      respond(id, {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "muzzle", version: "1.0.0" },
+      });
+      break;
+
+    case "notifications/initialized":
+      initialized = true;
+      log("Server initialized");
+      break;
+
+    case "tools/list":
+      respond(id, { tools: getState().tools });
+      break;
+
+    case "tools/call": {
+      if (!initialized) {
+        respondError(id, -32002, "Server not initialized");
+        break;
+      }
+
+      const name = params?.name;
+      const args = params?.arguments || {};
+
+      const tool = getState().tools.find((t) => t.name === name);
+
+      try {
+        if (!tool) throw new Error(`Tool ${name} not found`);
+        // TODO: add tool abort logic with pending tool calls
+        const result = await tool.execute(args);
+        respond(id, { result });
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        respondError(id, -32000, error.message);
+      }
+
+      break;
+    }
+
+    case "ping":
+      if (id !== undefined) respond(id, {});
+      break;
+
+    case "resources/list":
+      if (id !== undefined) respond(id, { resources: [] });
+      break;
+
+    case "prompts/list":
+      if (id !== undefined) respond(id, { prompts: [] });
+      break;
+
+    case "notifications/cancelled": {
+      if (id !== undefined) respond(id, {});
+      break;
+    }
+
+    default:
+      if (id !== undefined) {
+        respondError(id, -32601, `Unknown method: ${method}`);
+      }
+  }
+}
