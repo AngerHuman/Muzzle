@@ -37,3 +37,6 @@ event-*.log
 
 # agent skills
 skills/
+
+# local secrets
+secrets.json

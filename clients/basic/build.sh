@@ -8,6 +8,10 @@ BUN_BIN="${BUN_BIN:-$(command -v bun 2>/dev/null || echo "${HOME}/.bun/bin/bun")
 
 set -- "${BUN_BIN}" build --compile "${ENTRYPOINT}"
 
+if [ -n "${BUILD_TARGET:-}" ]; then
+  set -- "$@" --target="${BUILD_TARGET}"
+fi
+
 if [ -n "${BASE_URL:-}" ]; then
   set -- "$@" --define "process.env.BASE_URL=\"${BASE_URL}\""
 fi
@@ -21,5 +25,5 @@ set -- "$@" --outfile "${OUTFILE}"
 "$@"
 
 if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "${OUTFILE}" >/dev/null 2>&1
+  codesign --force --sign - "${OUTFILE}" >/dev/null 2>&1 || true
 fi

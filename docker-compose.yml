@@ -1,0 +1,11 @@
+services:
+  muzzle:
+    build: .
+    ports:
+      - "8081:8081"
+    environment:
+      API_PORT: "8081"
+      VAULT_SEED_FILE_PATH: "/app/secrets.json"
+    volumes:
+      - ./secrets.json:/app/secrets.json:ro
+      - ./dist:/app/dist
