@@ -8,7 +8,7 @@
   "scripts": {
     "dev:server": "bun --watch server/src/index.ts",
     "dev:web": "bun --cwd web dev",
-    "build:agent": "bun build --compile clients/bun-mcp/src/mcp.ts --outfile dist/muzzle-mcp",
+    "build:client": "./clients/basic/build.sh",
     "check": "biome check .",
     "check:fix": "biome check --write .",
     "typecheck": "bun --filter '*' typecheck"
