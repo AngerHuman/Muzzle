@@ -62,17 +62,22 @@ export class RestRequestTool extends Tool {
     }
     const resolvedBody = body?.replaceAll(SECRET_PLACEHOLDER, secret);
 
-    const response = await fetch(resolvedUrl, {
-      method,
-      headers: resolvedHeaders,
-      body: resolvedBody,
-    });
+    try {
+      const response = await fetch(resolvedUrl, {
+        method,
+        headers: resolvedHeaders,
+        body: resolvedBody,
+      });
 
-    const responseText = await response.text();
-    return {
-      status: response.status,
-      statusText: response.statusText,
-      body: this.redactSecret(responseText, secret),
-    };
+      const responseText = await response.text();
+      return {
+        status: response.status,
+        statusText: response.statusText,
+        body: this.redactSecret(responseText, secret),
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(this.redactSecret(msg, secret));
+    }
   }
 }

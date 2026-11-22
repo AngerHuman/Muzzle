@@ -4,7 +4,7 @@ export class HttpApi extends Api {
   private get headers() {
     return {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${this.config.token}`,
+      "x-token": this.config.token,
     };
   }
 
@@ -22,10 +22,10 @@ export class HttpApi extends Api {
   }
 
   async get(key: string) {
-    return this.request<string | undefined>(`${this.config.baseUrl}/plain?key=${key}`);
+    return this.request<string | undefined>(`${this.config.baseUrl}/_temp/secret/${key}`);
   }
 
   async list() {
-    return this.request<string[]>(`${this.config.baseUrl}/list`);
+    return this.request<string[]>(`${this.config.baseUrl}/_temp/secret`);
   }
 }
