@@ -1,4 +1,4 @@
-import { compileClient } from "./builder";
+import { type BuildRequest, compileClient } from "./builder";
 import { getConfig } from "./config";
 import { MemoryVault } from "./vault/memory";
 
@@ -15,11 +15,11 @@ async function bootstrap() {
     routes: {
       "/build": {
         POST: async (req) => {
-          const data = (await req.json()) as { name: string };
+          const data = (await req.json()) as BuildRequest;
           if (!data.name) throw new Error("Missing name");
 
           const token = crypto.randomUUID();
-          const { outputPath } = await compileClient(config, { name: data.name, token });
+          const { outputPath } = await compileClient(config, token, data);
 
           tokens.add(token);
           return Response.json(outputPath);
