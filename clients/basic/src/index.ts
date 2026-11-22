@@ -2,7 +2,10 @@ import type { Api } from "./api";
 import { HttpApi } from "./api/http";
 import { type Config, getConfig } from "./config";
 import { Tool } from "./tools";
+import { InjectSecretTool } from "./tools/inject";
+import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
+import { RestRequestTool } from "./tools/rest";
 import { safeParse } from "./utils";
 
 function respond(id: number, result: unknown) {
@@ -18,7 +21,7 @@ function respondError(id: number, code: number, message: string) {
 }
 
 function log(msg: string) {
-  console.error(`[minik-mcp] ${msg}`);
+  console.error(`[muzzle-mcp] ${msg}`);
 }
 
 interface State {
@@ -43,11 +46,17 @@ let initialized = false;
 let state: State | undefined;
 
 function getState() {
-  const config = getConfig();
-  const api = new HttpApi(config);
-  const tools = [new GetPlainSecretTool(api)];
-
-  if (!state) state = { api, config, tools };
+  if (!state) {
+    const config = getConfig();
+    const api = new HttpApi(config);
+    const tools: Tool[] = [
+      new GetPlainSecretTool(api),
+      new ListSecretsTool(api),
+      new InjectSecretTool(api),
+      new RestRequestTool(api),
+    ];
+    state = { api, config, tools };
+  }
 
   return state;
 }
@@ -91,7 +100,8 @@ for await (const line of console) {
         if (!tool) throw new Error(`Tool ${name} not found`);
         // TODO: add tool abort logic with pending tool calls
         const result = await tool.execute(args);
-        respond(id, { result });
+        const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+        respond(id, { content: [{ type: "text", text }] });
       } catch (error) {
         if (!(error instanceof Error)) throw error;
         respondError(id, -32000, error.message);
