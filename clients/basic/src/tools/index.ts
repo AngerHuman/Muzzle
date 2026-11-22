@@ -11,6 +11,14 @@ export abstract class Tool {
 
   constructor(protected readonly api: Api) {}
 
+  /**
+   * Replaces all occurrences of a non-empty secret value in text with [REDACTED].
+   */
+  protected redactSecret(text: string, secret: string): string {
+    if (!secret) return text;
+    return text.replaceAll(secret, "[REDACTED]");
+  }
+
   toJSON() {
     return {
       name: this.name,
