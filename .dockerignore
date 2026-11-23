@@ -1,0 +1,13 @@
+node_modules
+**/node_modules
+.git
+.gitignore
+data
+dist
+web
+*.db
+*.db-wal
+*.db-shm
+clients/*/target
+clients/*/.build
+clients/*/zig-cache
