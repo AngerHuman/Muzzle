@@ -27,14 +27,16 @@
 
 ## 2. Текущий стек
 
-- **Монорепозиторий:** Bun Workspaces (`server/`, `clients/basic`, `scripts/`, `e2e/`).
+- **Монорепозиторий:** Bun Workspaces (`server/`, `clients/basic`, `scripts/`, `e2e/`, `web/`).
 - **Бэкенд (`server/`):** TypeScript + Bun (`Bun.serve`, `bun:sqlite`, Web Crypto),
   ноль runtime-зависимостей. Организация — вертикальные срезы `features/*`
   поверх общего `core/`; роутинг, cookie, CORS и валидация написаны руками.
 - **MCP-клиент (`clients/basic`):** TypeScript/Bun, JSON-RPC 2.0 через
   stdin/stdout, собирается в один бинарник через `bun build --compile`.
-- **WebUI (`web/`):** живёт в параллельном worktree; сервер раздаёт собранный
-  бандл из `MUZZLE_STATIC_DIR`.
+- **WebUI (`web/`):** React 19 + Bun, SPA для управления энклавами и секретами.
+  Сейчас работает на мок-API со своим `Bun.serve`; в проде сервер раздаёт
+  собранный бандл из `MUZZLE_STATIC_DIR`, а auth-флоу (пароль, pairing-ссылки,
+  HttpOnly cookie) реализует `server/src/features/auth`.
 
 Этот файл — короткая сводка о состоянии проекта. **Единый источник правды о
 контракте** разделён: WS-протокол (пути, auth, welcome, ops, close-коды) —
