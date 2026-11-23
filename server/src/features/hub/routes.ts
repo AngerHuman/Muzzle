@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { requestIp } from "../../core/http/body";
 import { errorJson } from "../../core/http/response";
 import { type Auth } from "../auth";
-import { getClientRowByTokenHash } from "../clients";
+import { getEnclaveRowByTokenHash } from "../enclaves";
 import type { SocketData } from "./types";
 
 export interface WsRouteDeps {
@@ -24,22 +24,22 @@ export async function handleWebSocketUpgrade(
 
   const role = url.searchParams.get("role");
 
-  if (role === "client") {
+  if (role === "enclave") {
     const token = url.searchParams.get("token") ?? bearerToken(req);
     const tokenHash = token ? await deps.auth.hashToken(token) : null;
-    const client = tokenHash ? getClientRowByTokenHash(deps.db, tokenHash) : undefined;
+    const enclave = tokenHash ? getEnclaveRowByTokenHash(deps.db, tokenHash) : undefined;
 
-    if (!token || !client || client.revoked_at) {
+    if (!token || !enclave || enclave.revoked_at) {
       const upgraded = server.upgrade(req, {
-        data: { role: "invalid-client", reason: "invalid_token" },
+        data: { role: "invalid-enclave", reason: "invalid_token" },
       });
       return upgraded ? undefined : errorJson("Expected a WebSocket upgrade request.", 400);
     }
 
     const upgraded = server.upgrade(req, {
       data: {
-        role: "client",
-        clientId: client.id,
+        role: "enclave",
+        enclaveId: enclave.id,
         sessionId: crypto.randomUUID(),
         remoteAddr: requestIp(server, req),
         userAgent: req.headers.get("user-agent"),

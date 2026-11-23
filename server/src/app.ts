@@ -6,7 +6,7 @@ import { isApiPath, requestIp } from "./core/http/body";
 import { errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
 import { Auth, registerAuthRoutes } from "./features/auth";
-import { BuildQueue, registerClientRoutes } from "./features/clients";
+import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
 import { Hub, handleWebSocketUpgrade, type SocketData } from "./features/hub";
 import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
@@ -103,7 +103,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
 
   registerHealthRoutes(router, { config });
   registerAuthRoutes(router, { auth });
-  registerClientRoutes(router, {
+  registerEnclaveRoutes(router, {
     config,
     db,
     auth,
@@ -115,7 +115,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   registerStatsRoutes(router, {
     db,
     auth,
-    connectedClients: () => hub.connectedClientCount(),
+    connectedEnclaves: () => hub.connectedEnclaveCount(),
   });
 
   const app = new MuzzleApp({ config, db, auth, hub, router });

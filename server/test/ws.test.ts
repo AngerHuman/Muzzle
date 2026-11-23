@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
-import type { ClientRecord } from "../src/features/clients";
+import type { EnclaveRecord } from "../src/features/enclaves";
 import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
 import {
@@ -29,22 +29,22 @@ beforeEach(async () => {
   await ctx.login();
 });
 
-describe("client WebSocket", () => {
+describe("enclave WebSocket", () => {
   test("welcome, ping/pong and session history", async () => {
-    const built = await ctx.buildMockClient();
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    const built = await ctx.buildMockEnclave();
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
     await connection.opened;
 
     const welcome = await connection.waitFor<{
       type: string;
       sessionId: string;
-      clientId: string;
+      enclaveId: string;
       serverTime: string;
       heartbeatIntervalMs: number;
     }>((message) => isType(message, "welcome"));
 
     expect(welcome.type).toBe("welcome");
-    expect(welcome.clientId).toBe(built.client.id);
+    expect(welcome.enclaveId).toBe(built.enclave.id);
     expect(welcome.heartbeatIntervalMs).toBe(30_000);
     expect(Number.isNaN(Date.parse(welcome.serverTime))).toBe(false);
 
@@ -55,14 +55,14 @@ describe("client WebSocket", () => {
     expect(pong.ts).toBe(42);
     expect(Number.isNaN(Date.parse(pong.serverTime))).toBe(false);
 
-    const connectedList = (await (await ctx.api("/api/clients")).json()) as ClientRecord[];
-    const connectedClient = connectedList.find((client) => client.id === built.client.id);
-    expect(connectedClient?.connected).toBe(true);
-    expect(connectedClient?.activeSessions).toBe(1);
-    expect(connectedClient?.lastSeenAt).not.toBeNull();
+    const connectedList = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
+    const connectedEnclave = connectedList.find((enclave) => enclave.id === built.enclave.id);
+    expect(connectedEnclave?.connected).toBe(true);
+    expect(connectedEnclave?.activeSessions).toBe(1);
+    expect(connectedEnclave?.lastSeenAt).not.toBeNull();
 
     const activeSessions = (await (
-      await ctx.api(`/api/sessions?clientId=${built.client.id}&active=true`)
+      await ctx.api(`/api/sessions?enclaveId=${built.enclave.id}&active=true`)
     ).json()) as SessionRecord[];
     expect(activeSessions.some((session) => session.id === welcome.sessionId)).toBe(true);
 
@@ -72,48 +72,48 @@ describe("client WebSocket", () => {
 
     await waitFor(async () => {
       const sessions = (await (
-        await ctx.api(`/api/clients/${built.client.id}/sessions`)
+        await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
       ).json()) as SessionRecord[];
       const session = sessions.find((item) => item.id === welcome.sessionId);
       return Boolean(session?.disconnectedAt);
     });
 
     const sessions = (await (
-      await ctx.api(`/api/clients/${built.client.id}/sessions`)
+      await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
     ).json()) as SessionRecord[];
     const session = sessions.find((item) => item.id === welcome.sessionId);
     expect(session).toBeDefined();
-    expect(session?.closeReason).toBe("client_closed");
+    expect(session?.closeReason).toBe("enclave_closed");
     expect(session?.disconnectedAt).not.toBeNull();
     expect(session?.durationSeconds).not.toBeNull();
     expect(session?.remoteAddr).not.toBeNull();
 
-    const afterList = (await (await ctx.api("/api/clients")).json()) as ClientRecord[];
-    const afterClient = afterList.find((client) => client.id === built.client.id);
-    expect(afterClient?.connected).toBe(false);
-    expect(afterClient?.activeSessions).toBe(0);
+    const afterList = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
+    const afterEnclave = afterList.find((enclave) => enclave.id === built.enclave.id);
+    expect(afterEnclave?.connected).toBe(false);
+    expect(afterEnclave?.activeSessions).toBe(0);
 
     const noLongerActive = (await (
-      await ctx.api(`/api/sessions?clientId=${built.client.id}&active=true`)
+      await ctx.api(`/api/sessions?enclaveId=${built.enclave.id}&active=true`)
     ).json()) as SessionRecord[];
     expect(noLongerActive.some((item) => item.id === welcome.sessionId)).toBe(false);
   });
 
-  test("Authorization Bearer is accepted for client sockets", async () => {
-    const built = await ctx.buildMockClient();
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=client`, {
+  test("Authorization Bearer is accepted for enclave sockets", async () => {
+    const built = await ctx.buildMockEnclave();
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave`, {
       headers: { authorization: `Bearer ${built.token}` },
     });
     await connection.opened;
-    const welcome = await connection.waitFor<{ type: string; clientId: string }>((message) =>
+    const welcome = await connection.waitFor<{ type: string; enclaveId: string }>((message) =>
       isType(message, "welcome"),
     );
-    expect(welcome.clientId).toBe(built.client.id);
+    expect(welcome.enclaveId).toBe(built.enclave.id);
     connection.close();
     await connection.closed;
   });
 
-  test("idle clients are closed with 4408 and heartbeat_timeout", async () => {
+  test("idle enclaves are closed with 4408 and heartbeat_timeout", async () => {
     const short = await makeTestServer({
       heartbeatIntervalMs: 30_000,
       sessionTimeoutMs: 200,
@@ -121,8 +121,8 @@ describe("client WebSocket", () => {
 
     try {
       await short.login();
-      const built = await short.buildMockClient();
-      const connection = connectWs(`${short.wsUrl}/ws?role=client&token=${built.token}`);
+      const built = await short.buildMockEnclave();
+      const connection = connectWs(`${short.wsUrl}/ws?role=enclave&token=${built.token}`);
       await connection.opened;
       const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
         isType(message, "welcome"),
@@ -134,7 +134,7 @@ describe("client WebSocket", () => {
 
       await waitFor(async () => {
         const sessions = (await (
-          await short.api(`/api/clients/${built.client.id}/sessions`)
+          await short.api(`/api/enclaves/${built.enclave.id}/sessions`)
         ).json()) as SessionRecord[];
         const session = sessions.find((item) => item.id === welcome.sessionId);
         return session?.closeReason === "heartbeat_timeout";
@@ -144,27 +144,27 @@ describe("client WebSocket", () => {
     }
   });
 
-  test("revoking a connected client closes it with 4403", async () => {
+  test("revoking a connected enclave closes it with 4403", async () => {
     const admin = connectWs(adminWsUrl(ctx));
     await admin.opened;
     await admin.waitFor((message) => isType(message, "snapshot"));
 
-    const built = await ctx.buildMockClient();
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    const built = await ctx.buildMockEnclave();
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
     await connection.opened;
     const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
     );
 
-    const response = await ctx.api(`/api/clients/${built.client.id}/revoke`, {
+    const response = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, {
       method: "POST",
     });
     expect(response.status).toBe(200);
 
-    const revoked = await admin.waitFor<{ type: string; client: ClientRecord }>((message) =>
-      isType(message, "client.revoked"),
+    const revoked = await admin.waitFor<{ type: string; enclave: EnclaveRecord }>((message) =>
+      isType(message, "enclave.revoked"),
     );
-    expect(revoked.client.status).toBe("revoked");
+    expect(revoked.enclave.status).toBe("revoked");
 
     const closed = await connection.closed;
     expect(closed.code).toBe(4403);
@@ -172,7 +172,7 @@ describe("client WebSocket", () => {
 
     await waitFor(async () => {
       const sessions = (await (
-        await ctx.api(`/api/clients/${built.client.id}/sessions`)
+        await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
       ).json()) as SessionRecord[];
       const session = sessions.find((item) => item.id === welcome.sessionId);
       return session?.closeReason === "revoked" && Boolean(session.disconnectedAt);
@@ -182,29 +182,29 @@ describe("client WebSocket", () => {
   });
 
   test("invalid and revoked tokens close with 4401", async () => {
-    const invalid = await closeCodeFor(`${ctx.wsUrl}/ws?role=client&token=not-a-token`);
+    const invalid = await closeCodeFor(`${ctx.wsUrl}/ws?role=enclave&token=not-a-token`);
     expect(invalid.code).toBe(4401);
     expect(invalid.reason).toBe("invalid_token");
 
-    const built = await ctx.buildMockClient();
-    const revoke = await ctx.api(`/api/clients/${built.client.id}/revoke`, { method: "POST" });
+    const built = await ctx.buildMockEnclave();
+    const revoke = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, { method: "POST" });
     expect(revoke.status).toBe(200);
 
-    const revoked = await closeCodeFor(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    const revoked = await closeCodeFor(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
     expect(revoked.code).toBe(4401);
     expect(revoked.reason).toBe("invalid_token");
   });
 
   test("multiple sessions are tracked separately", async () => {
-    const built = await ctx.buildMockClient();
-    const first = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
-    const second = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    const built = await ctx.buildMockEnclave();
+    const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const second = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
     await Promise.all([first.opened, second.opened]);
     await first.waitFor((message) => isType(message, "welcome"));
     await second.waitFor((message) => isType(message, "welcome"));
 
-    const list = (await (await ctx.api("/api/clients")).json()) as ClientRecord[];
-    const record = list.find((client) => client.id === built.client.id);
+    const list = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
+    const record = list.find((enclave) => enclave.id === built.enclave.id);
     expect(record?.connected).toBe(true);
     expect(record?.activeSessions).toBe(2);
 
@@ -215,19 +215,19 @@ describe("client WebSocket", () => {
 });
 
 describe("admin WebSocket", () => {
-  test("snapshot, ping/pong, client events and secret events", async () => {
+  test("snapshot, ping/pong, enclave events and secret events", async () => {
     const admin = connectWs(adminWsUrl(ctx));
     await admin.opened;
 
     const snapshot = await admin.waitFor<{
       type: string;
       stats: unknown;
-      clients: unknown[];
+      enclaves: unknown[];
       sessions: unknown[];
     }>((message) => isType(message, "snapshot"));
     expect(snapshot.type).toBe("snapshot");
     expect(snapshot.stats).toBeDefined();
-    expect(Array.isArray(snapshot.clients)).toBe(true);
+    expect(Array.isArray(snapshot.enclaves)).toBe(true);
     expect(Array.isArray(snapshot.sessions)).toBe(true);
 
     admin.ws.send(JSON.stringify({ type: "ping", ts: 7 }));
@@ -236,20 +236,20 @@ describe("admin WebSocket", () => {
     );
     expect(pong.ts).toBe(7);
 
-    const built = await ctx.buildMockClient();
-    const client = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
-    await client.opened;
-    const welcome = await client.waitFor<{ sessionId: string }>((message) =>
+    const built = await ctx.buildMockEnclave();
+    const enclave = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    await enclave.opened;
+    const welcome = await enclave.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
     );
 
     const connected = await admin.waitFor<{
       type: string;
-      client: ClientRecord;
+      enclave: EnclaveRecord;
       session: SessionRecord;
-    }>((message) => isType(message, "client.connected"));
-    expect(connected.client.id).toBe(built.client.id);
-    expect(connected.client.connected).toBe(true);
+    }>((message) => isType(message, "enclave.connected"));
+    expect(connected.enclave.id).toBe(built.enclave.id);
+    expect(connected.enclave.connected).toBe(true);
     expect(connected.session.id).toBe(welcome.sessionId);
 
     const key = `event_${crypto.randomUUID().slice(0, 8)}`;
@@ -265,14 +265,14 @@ describe("admin WebSocket", () => {
     expect(secret.secret.key).toBe(key);
     expect(JSON.stringify(secret)).not.toContain("event-value");
 
-    client.close();
+    enclave.close();
     const disconnected = await admin.waitFor<{
       type: string;
-      client: ClientRecord;
+      enclave: EnclaveRecord;
       session: SessionRecord;
-    }>((message) => isType(message, "client.disconnected"));
-    expect(disconnected.client.id).toBe(built.client.id);
-    expect(disconnected.session.closeReason).toBe("client_closed");
+    }>((message) => isType(message, "enclave.disconnected"));
+    expect(disconnected.enclave.id).toBe(built.enclave.id);
+    expect(disconnected.session.closeReason).toBe("enclave_closed");
 
     admin.close();
   });
@@ -304,13 +304,13 @@ describe("restart and persistence", () => {
     const now = new Date().toISOString();
 
     db.query(
-      `INSERT INTO clients
+      `INSERT INTO enclaves
         (id, name, token_hash, token_prefix, base_url, target, artifact_path,
          artifact_size, downloads, created_at, revoked_at)
        VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)`,
     ).run(
       "cl_restart",
-      "restart-client",
+      "restart-enclave",
       "hash-restart",
       "restart1",
       "http://127.0.0.1:8081",
@@ -321,7 +321,7 @@ describe("restart and persistence", () => {
     const sessionId = crypto.randomUUID();
     db.query(
       `INSERT INTO sessions
-        (id, client_id, connected_at, disconnected_at, last_heartbeat_at,
+        (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at,
          remote_addr, user_agent, close_reason)
        VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)`,
     ).run(sessionId, "cl_restart", now, now, "127.0.0.1", "test");
@@ -375,24 +375,24 @@ describe("restart and persistence", () => {
       });
       const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
 
-      const build = await fetch(`${base}/api/clients/build`, {
+      const build = await fetch(`${base}/api/enclaves/build`, {
         method: "POST",
         headers: { "content-type": "application/json", cookie },
         body: JSON.stringify({
-          name: "shutdown-client",
+          name: "shutdown-enclave",
           baseUrl: "http://127.0.0.1",
           port,
           target: "bun-linux-x64",
         }),
       });
-      const built = (await build.json()) as { client: { id: string } };
-      const download = await fetch(`${base}/api/clients/${built.client.id}/download`, {
+      const built = (await build.json()) as { enclave: { id: string } };
+      const download = await fetch(`${base}/api/enclaves/${built.enclave.id}/download`, {
         headers: { cookie },
       });
       const artifact = (await download.json()) as { runtime: { token: string } };
 
       const connection = connectWs(
-        `ws://127.0.0.1:${port}/ws?role=client&token=${artifact.runtime.token}`,
+        `ws://127.0.0.1:${port}/ws?role=enclave&token=${artifact.runtime.token}`,
       );
       await connection.opened;
       const welcome = await connection.waitFor<{ sessionId: string }>((message) =>

@@ -1,4 +1,4 @@
-export type ClientStatus = "active" | "revoked";
+export type EnclaveStatus = "active" | "revoked";
 
 export const BUILD_TARGETS = [
   "bun-linux-x64",
@@ -14,14 +14,14 @@ export function isBuildTarget(value: unknown): value is BuildTarget {
   return typeof value === "string" && (BUILD_TARGETS as readonly string[]).includes(value);
 }
 
-export interface ClientRecord {
+export interface EnclaveRecord {
   id: string;
   name: string;
   token: string;
   baseUrl: string;
   target: BuildTarget;
   createdAt: string;
-  status: ClientStatus;
+  status: EnclaveStatus;
   sizeBytes: number;
   downloads: number;
   revokedAt?: string;
@@ -30,31 +30,31 @@ export interface ClientRecord {
   lastSeenAt: string | null;
 }
 
-export interface BuildClientInput {
+export interface BuildEnclaveInput {
   name: string;
   baseUrl: string;
   port: number;
   target: BuildTarget;
 }
 
-export interface BuildClientResponse {
-  client: ClientRecord;
+export interface BuildEnclaveResponse {
+  enclave: EnclaveRecord;
   fileName: string;
 }
 
-export interface ClientPresence {
+export interface EnclavePresence {
   connected: boolean;
   activeSessions: number;
   lastSeenAt: string | null;
 }
 
-export const EMPTY_PRESENCE: ClientPresence = {
+export const EMPTY_PRESENCE: EnclavePresence = {
   connected: false,
   activeSessions: 0,
   lastSeenAt: null,
 };
 
-export interface ClientRow {
+export interface EnclaveRow {
   id: string;
   name: string;
   token_hash: string;
@@ -69,10 +69,10 @@ export interface ClientRow {
 }
 
 export interface PresenceSource {
-  getPresence(clientId: string): ClientPresence;
+  getPresence(enclaveId: string): EnclavePresence;
 }
 
-export interface NewClientRow {
+export interface NewEnclaveRow {
   id: string;
   name: string;
   tokenHash: string;
@@ -84,7 +84,7 @@ export interface NewClientRow {
   createdAt: string;
 }
 
-export interface ClientCredentials {
+export interface EnclaveCredentials {
   id: string;
   token: string;
   tokenHash: string;

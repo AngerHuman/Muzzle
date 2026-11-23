@@ -12,7 +12,7 @@ interface DemoSecret {
   updatedAt: string;
 }
 
-interface DemoClient {
+interface DemoEnclave {
   id: string;
   name: string;
   token: string;
@@ -81,7 +81,7 @@ const DEMO_SECRETS: DemoSecret[] = [
   },
 ];
 
-const DEMO_CLIENTS: DemoClient[] = [
+const DEMO_ENCLAVES: DemoEnclave[] = [
   {
     id: "cl_7f3a91c2",
     name: "hermes-anime",
@@ -130,7 +130,7 @@ const DEMO_CLIENTS: DemoClient[] = [
 
 export interface SeedResult {
   secrets: number;
-  clients: number;
+  enclaves: number;
   sessions: number;
 }
 
@@ -149,15 +149,15 @@ export async function seedDemo(
   if (options.force) {
     db.transaction(() => {
       db.exec("DELETE FROM sessions;");
-      db.exec("DELETE FROM clients;");
+      db.exec("DELETE FROM enclaves;");
       db.exec("DELETE FROM secrets;");
     })();
   }
 
-  const clients = await Promise.all(
-    DEMO_CLIENTS.map(async (client) => ({
-      ...client,
-      tokenHash: await sha256Hex(client.token),
+  const enclaves = await Promise.all(
+    DEMO_ENCLAVES.map(async (enclave) => ({
+      ...enclave,
+      tokenHash: await sha256Hex(enclave.token),
     })),
   );
 
@@ -166,15 +166,15 @@ export async function seedDemo(
       (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const insertClient = db.prepare(
-    `INSERT INTO clients
+  const insertEnclave = db.prepare(
+    `INSERT INTO enclaves
       (id, name, token_hash, token_prefix, base_url, target, artifact_path,
        artifact_size, downloads, created_at, revoked_at)
      VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
   );
   const insertSession = db.prepare(
     `INSERT INTO sessions
-      (id, client_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
+      (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
        user_agent, close_reason)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
@@ -199,18 +199,18 @@ export async function seedDemo(
       );
     }
 
-    for (const client of clients) {
-      insertClient.run(
-        client.id,
-        client.name,
-        client.tokenHash,
-        client.token.slice(-8),
-        client.baseUrl,
-        client.target,
-        client.sizeBytes,
-        client.downloads,
-        client.createdAt,
-        client.revokedAt,
+    for (const enclave of enclaves) {
+      insertEnclave.run(
+        enclave.id,
+        enclave.name,
+        enclave.tokenHash,
+        enclave.token.slice(-8),
+        enclave.baseUrl,
+        enclave.target,
+        enclave.sizeBytes,
+        enclave.downloads,
+        enclave.createdAt,
+        enclave.revokedAt,
       );
     }
 
@@ -232,7 +232,7 @@ export async function seedDemo(
       iso(-111 * 60 * 1000),
       "10.0.0.18",
       "muzzle-demo/0.1",
-      "client_closed",
+      "enclave_closed",
     );
     insertSession.run(
       crypto.randomUUID(),
@@ -242,13 +242,13 @@ export async function seedDemo(
       iso(-25.5 * 60 * 60 * 1000),
       "10.0.0.24",
       "muzzle-demo/0.1",
-      "client_closed",
+      "enclave_closed",
     );
   })();
 
   return {
     secrets: DEMO_SECRETS.length,
-    clients: DEMO_CLIENTS.length,
+    enclaves: DEMO_ENCLAVES.length,
     sessions: 3,
   };
 }
@@ -263,7 +263,7 @@ if (import.meta.main) {
   try {
     const result = await seedDemo(db, { force });
     console.log(
-      `Seeded ${result.secrets} secrets, ${result.clients} clients, ${result.sessions} sessions into ${config.dbPath}.`,
+      `Seeded ${result.secrets} secrets, ${result.enclaves} enclaves, ${result.sessions} sessions into ${config.dbPath}.`,
     );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

@@ -1,15 +1,15 @@
 import type { SessionUser } from "../auth";
 
-export interface ClientSocketData {
-  role: "client";
-  clientId: string;
+export interface EnclaveSocketData {
+  role: "enclave";
+  enclaveId: string;
   sessionId: string;
   remoteAddr: string | null;
   userAgent: string | null;
 }
 
-export interface InvalidClientSocketData {
-  role: "invalid-client";
+export interface InvalidEnclaveSocketData {
+  role: "invalid-enclave";
   reason: "invalid_token";
 }
 
@@ -19,18 +19,18 @@ export interface AdminSocketData {
   lastActivity: number;
 }
 
-export type SocketData = ClientSocketData | InvalidClientSocketData | AdminSocketData;
+export type SocketData = EnclaveSocketData | InvalidEnclaveSocketData | AdminSocketData;
 
 export type CloseReason =
-  | "client_closed"
+  | "enclave_closed"
   | "error"
   | "heartbeat_timeout"
   | "revoked"
   | "server_restart"
   | "server_shutdown";
 
-export interface ClientConnection {
-  clientId: string;
+export interface EnclaveConnection {
+  enclaveId: string;
   sessionId: string;
   lastActivity: number;
   closeReason?: CloseReason;

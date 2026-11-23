@@ -10,8 +10,8 @@ NestJS и Hono: весь роутинг, парсинг cookie, валидаци
 WebSocket-протокол написаны руками, а код разложен по вертикальным срезам
 `features/*` поверх общего `core/`.
 
-> Старый MCP-контракт (`POST /build`, `GET /_temp/secret*`) удалён. Клиентский
-> протокол будет проектироваться отдельно; сейчас хаб только учитывает
+> Старый MCP-контракт (`POST /build`, `GET /_temp/secret*`) удалён. Протокол
+> энклава будет проектироваться отдельно; сейчас хаб только учитывает
 > подключения, heartbeat и историю сессий.
 
 ---
@@ -24,7 +24,7 @@ WebSocket-протокол написаны руками, а код разлож
    бинарника на второй хост — не поддерживаемый сценарий, а нарушение, которое
    сервер обязан **обнаружить**, а не молча потерпеть.
 2. **У бинаря может быть только одна активная сессия.** Не более одного живого
-   соединения на клиента (энклава) в каждый момент времени. История сессий
+   соединения на энклаву в каждый момент времени. История сессий
    (реконнекты) — не ограничена, но одновременно активна ровно одна.
 3. **Identity два, не три:** токен — credential выдачи (навсегда, до revoke);
    `sessionId` — одно соединение. Отдельного identity «инсталляция» (`env_id`)
@@ -35,7 +35,7 @@ WebSocket-протокол написаны руками, а код разлож
    takeover по staleness), считается и рассылается админам как инцидент.
 
 Статус: инварианты задекларированы; текущая реализация хаба **разрешает**
-несколько одновременных сессий на клиента и должна быть исправлена вместе с
+несколько одновременных сессий на энклаву и должна быть исправлена вместе с
 политикой конфликтов. «Одна активная сессия» превращает копирование бинаря из
 тихого события в детектируемый инцидент: два хоста будут драться за один слот,
 и каждый конфликт виден.
@@ -51,30 +51,30 @@ WebSocket-протокол написаны руками, а код разлож
 └──────────────┬───────────────┘
                │ HTTP + cookie muzzle_session
                ▼
-┌─────────────────────────────────────────────────────────────┐
-│ Bun.serve (server/src/app.ts)                                │
-│                                                              │
-│  fetch(req, server)                                          │
-│    ├─ OPTIONS ──────────────► CORS preflight                 │
-│    ├─ /api/* ───────────────► Router (feature route tables)  │
-│    │                           ├─ features/health            │
-│    │                           ├─ features/auth              │
-│    │                           ├─ features/clients           │
-│    │                           ├─ features/secrets           │
-│    │                           ├─ features/sessions          │
-│    │                           └─ features/stats             │
-│    ├─ /ws ──────────────────► features/hub ──► server.upgrade│
-│    └─ всё остальное ────────► features/static / SPA fallback │
-│                                                              │
-│  core/ (config, db, http, ws, crypto, errors)                │
-│  bun:sqlite (WAL, foreign_keys, busy_timeout)                │
-│    secrets, clients, sessions, admin_sessions                │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│ Bun.serve (server/src/app.ts)                                 │
+│                                                               │
+│  fetch(req, server)                                           │
+│    ├─ OPTIONS ──────────────► CORS preflight                  │
+│    ├─ /api/* ───────────────► Router (feature route tables)   │
+│    │                           ├─ features/health             │
+│    │                           ├─ features/auth               │
+│    │                           ├─ features/enclaves            │
+│    │                           ├─ features/secrets            │
+│    │                           ├─ features/sessions           │
+│    │                           └─ features/stats              │
+│    ├─ /ws ──────────────────► features/hub ──► server.upgrade  │
+│    └─ всё остальное ────────► features/static / SPA fallback   │
+│                                                               │
+│  core/ (config, db, http, ws, crypto, errors)                 │
+│  bun:sqlite (WAL, foreign_keys, busy_timeout)                 │
+│    secrets, enclaves, sessions, admin_sessions               │
+└──────────────────────────────────────────────────────────────┘
                ▲
-               │ WebSocket /ws?role=client|admin
+               │ WebSocket /ws?role=enclave|admin
                │
 ┌──────────────┴───────────────┐
-│ Muzzle client / admin UI     │
+│ Muzzle enclave / admin UI    │
 └──────────────────────────────┘
 ```
 
@@ -98,7 +98,7 @@ WebSocket-протокол написаны руками, а код разлож
 
 1. `GET /ws?role=...` приходит в обычный `fetch`; `app.ts` передаёт его в
    `features/hub/routes.ts`.
-2. Для client проверяется SHA-256 токена по `clients.token_hash` и
+2. Для `role=enclave` проверяется SHA-256 токена по `enclaves.token_hash` и
    `revoked_at IS NULL`. Невалидный токен всё равно апгрейдится, после чего
    сокет закрывается кодом `4401`.
 3. Для admin проверяется cookie, `?auth_token=<base64(user:password)>` или
@@ -106,7 +106,7 @@ WebSocket-протокол написаны руками, а код разлож
 4. `features/hub/service.ts` создаёт строку в `sessions`, отправляет
    `welcome`/`snapshot` и рассылает события админам.
 5. Heartbeat: сервер шлёт WS ping-фреймы каждые
-   `MUZZLE_SESSION_HEARTBEAT_MS`; клиент отвечает pong. Sweeper раз в
+   `MUZZLE_SESSION_HEARTBEAT_MS`; энклава отвечает pong. Sweeper раз в
    `min(15 s, timeout / 3)` закрывает молчащие сокеты кодом `4408`.
 
 ---
@@ -140,7 +140,7 @@ server/
 │       │   ├── service.ts    # Auth, cookie helpers, requireAdmin
 │       │   ├── repository.ts # admin_sessions SQL
 │       │   └── types.ts
-│       ├── clients/          # clients CRUD, токены, артефакты, build queue
+│       ├── enclaves/         # enclaves CRUD, токены, артефакты, build queue
 │       │   ├── index.ts
 │       │   ├── routes.ts
 │       │   ├── service.ts
@@ -183,7 +183,7 @@ server/
     ├── architecture.test.ts
     ├── auth.test.ts
     ├── secrets.test.ts
-    ├── clients.test.ts
+    ├── enclaves.test.ts
     ├── ws.test.ts
     ├── static.test.ts
     ├── config.test.ts
@@ -210,7 +210,7 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
                          │  регистрирует и связывает
         ┌────────────────┼────────────────┐
         ▼                ▼                ▼
-  features/auth    features/clients   features/...
+  features/auth    features/enclaves   features/...
         │                │
         │  только через features/<name>/index.ts
         └────────┬───────┘
@@ -250,11 +250,11 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 
 ### Что эта организация делает простым
 
-- **Discoverability.** Всё про auth лежит в `features/auth`, всё про клиентов —
-  в `features/clients`. Не нужно прыгать между старыми `services/`,
+- **Discoverability.** Всё про auth лежит в `features/auth`, всё про энклавы —
+  в `features/enclaves`. Не нужно прыгать между старыми `services/`,
   `http/router.ts` и `types.ts`.
 - **Локальные изменения.** Новый endpoint обычно трогает 2–3 файла одной фичи
-  плюс тест. Канареечный `GET /api/clients/:id` — ровно такой случай.
+  плюс тест. Канареечный `GET /api/enclaves/:id` — ровно такой случай.
 - **Unit-тесты без сервера.** `service.ts` и `validation.ts` можно тестировать
   с `:memory:` БД и обычными объектами, не поднимая `Bun.serve`.
 - **Удаление/замена фичи.** Удалили папку и регистрацию в `app.ts` — остальные
@@ -265,9 +265,9 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 ### Что эта организация делает дорогим
 
 - **Cross-cutting изменения.** Auth guard, формат ошибок, CORS, presence и
-  общие типы проходят через несколько фич. Изменение контракта `ClientRecord`
-  задевает clients, hub, stats и тесты.
-- **Широкие публичные API.** `stats` и `hub` читают данные из clients,
+  общие типы проходят через несколько фич. Изменение контракта `EnclaveRecord`
+  задевает enclaves, hub, stats и тесты.
+- **Широкие публичные API.** `stats` и `hub` читают данные из enclaves,
   secrets и sessions; их `index.ts` становятся мини-шлюзами. Легко начать
   экспортировать «на всякий случай» слишком много.
 - **Дублирование.** Похожие route-паттерны, проверки и SQL могут разъехаться
@@ -277,8 +277,8 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
   координатор в `app.ts`, либо признать, что это одна фича.
 - **Границы только в тесте.** Компилятор не поймает deep-import; нужен
   `architecture.test.ts` в CI. Он же не ловит циклы сам по себе — циклы
-  приходится держать в голове (например, clients не должен импортировать hub,
-  поэтому hub передаётся в routes через узкий интерфейс `ClientRuntime`).
+  приходится держать в голове (например, enclaves не должен импортировать hub,
+  поэтому hub передаётся в routes через узкий интерфейс `EnclaveRuntime`).
 
 ### Когда этот стиль — плохой выбор
 
@@ -307,7 +307,7 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 | `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                    |
 | `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                |
 | `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                       |
-| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты клиентов.                                                                 |
+| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты энклав.                                                                   |
 | `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                       |
 | `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                    |
 | `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                    |
@@ -367,7 +367,7 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 `POST /api/auth/logout` удаляет хеш сессии из БД и ставит cookie с `Max-Age=0`.
 
-### Токены клиентов
+### Токены энклав
 
 - Генерируются при сборке: `ag_live_` + 24 случайных байта в hex.
 - В БД хранятся только `token_hash` (SHA-256 hex) и `token_prefix` (последние
@@ -379,11 +379,11 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 ### WebSocket auth
 
-- Client: `GET /ws?role=client&token=<raw>` или
+- Enclave: `GET /ws?role=enclave&token=<raw>` или
   `Authorization: Bearer <raw>`.
 - Admin: cookie `muzzle_session`, `?auth_token=<base64("user:password")>` или
   HTTP Basic.
-- Невалидный/отозванный client → close `4401`, reason `invalid_token`.
+- Невалидный/отозванный enclave → close `4401`, reason `invalid_token`.
 - Невалидный admin → HTTP `401` до апгрейда.
 
 ---
@@ -402,16 +402,22 @@ PRAGMA busy_timeout = 5000;
 
 - `secrets` — `id`, `key` (UNIQUE), `value`, `plain`, `inject`, `rest`,
   `allowed_domains` (JSON-массив), `allowed_bins` (JSON-массив), timestamps.
-- `clients` — `id`, `name` (UNIQUE COLLATE NOCASE), `token_hash` (UNIQUE),
+- `enclaves` — `id`, `name` (UNIQUE COLLATE NOCASE), `token_hash` (UNIQUE),
   `token_prefix`, `base_url`, `target`, `artifact_path`, `artifact_size`,
   `downloads`, `created_at`, `revoked_at`.
-- `sessions` — история подключений: `client_id` (FK → clients, ON DELETE
+- `sessions` — история подключений: `enclave_id` (FK → enclaves, ON DELETE
   CASCADE), `connected_at`, `disconnected_at`, `last_heartbeat_at`,
   `remote_addr`, `user_agent`, `close_reason`.
 - `admin_sessions` — только `token_hash`, имя, роль, `created_at`, `expires_at`.
 
-Индексы: `idx_sessions_client`, частичный `idx_sessions_open`,
+Индексы: `idx_sessions_enclave`, частичный `idx_sessions_open`,
 `idx_admin_sessions_expiry`.
+
+> **Старые dev-БД.** До релиза миграции не пишутся: таблица `clients`
+> переименована в `enclaves`, `sessions.client_id` — в `sessions.enclave_id`
+> (состав схемы и имена индексов изменились). Файл `data/muzzle.db` от прошлых
+> запусков нужно просто удалить (`data/` в `.gitignore`) — сервер создаст новую
+> схему сам.
 
 ### Согласование после рестарта
 
@@ -434,10 +440,10 @@ WHERE disconnected_at IS NULL;
 
 ```bash
 bun run seed          # демо-данные, только если БД пуста
-bun run seed -- --force  # очистить secrets/clients/sessions и засеять заново
+bun run seed -- --force  # очистить secrets/enclaves/sessions и засеять заново
 ```
 
-Демо-набор: 6 секретов, 4 клиента (один revoked), 3 сессии (одна открытая).
+Демо-набор: 6 секретов, 4 энклава (один revoked), 3 сессии (одна открытая).
 Повторный запуск без `--force` завершается ошибкой и ничего не меняет.
 `MUZZLE_SEED_DEMO=1` автоматически засевает пустую БД при старте.
 
@@ -452,28 +458,28 @@ bun run seed -- --force  # очистить secrets/clients/sessions и засе
 Все ответы — JSON, кроме скачивания файла и статики. Ошибки всегда
 `{ "error": "<string>" }`. API-ответы имеют `cache-control: no-store`.
 
-| Метод  | Путь                                         | Auth          | Ответ / поведение                        |
-| ------ | -------------------------------------------- | ------------- | ---------------------------------------- |
-| GET    | `/api/health`                                | public        | `{ "ok": true, "mock": false }`          |
-| POST   | `/api/auth/login`                            | public        | `{ user, expiresAt }` + cookie           |
-| GET    | `/api/auth/session`                          | session/Basic | `{ authenticated, user, expiresAt }`     |
-| POST   | `/api/auth/logout`                           | session/Basic | `{ "ok": true }`, cookie очищается       |
-| GET    | `/api/clients`                               | admin         | `ClientRecord[]`                         |
-| GET    | `/api/clients/:id`                           | admin         | `ClientRecord`, отсутствует → `404`      |
-| POST   | `/api/clients/build`                         | admin         | `201 { client, fileName }`               |
-| GET    | `/api/clients/:id/download`                  | admin         | файл, `Content-Disposition: attachment`  |
-| DELETE | `/api/clients/:id`                           | admin         | `204`, клиент отозван                    |
-| POST   | `/api/clients/:id/revoke`                    | admin         | `200 ClientRecord`                       |
-| GET    | `/api/clients/:id/sessions`                  | admin         | `SessionRecord[]`, новые сверху          |
-| GET    | `/api/sessions?clientId=&active=true&limit=` | admin         | `SessionRecord[]`, по умолчанию 100      |
-| GET    | `/api/secrets`                               | admin         | `SecretRecord[]`                         |
-| POST   | `/api/secrets`                               | admin         | `201 SecretRecord`, дубликат → `409`     |
-| PATCH  | `/api/secrets/:id`                           | admin         | частичное обновление, `200 SecretRecord` |
-| DELETE | `/api/secrets/:id`                           | admin         | `204`                                    |
-| GET    | `/api/stats`                                 | admin         | агрегаты                                 |
-| GET    | `/`, статика                                 | public        | `MUZZLE_STATIC_DIR` + SPA fallback       |
+| Метод  | Путь                                          | Auth          | Ответ / поведение                        |
+| ------ | --------------------------------------------- | ------------- | ---------------------------------------- |
+| GET    | `/api/health`                                 | public        | `{ "ok": true, "mock": false }`          |
+| POST   | `/api/auth/login`                             | public        | `{ user, expiresAt }` + cookie           |
+| GET    | `/api/auth/session`                           | session/Basic | `{ authenticated, user, expiresAt }`     |
+| POST   | `/api/auth/logout`                            | session/Basic | `{ "ok": true }`, cookie очищается       |
+| GET    | `/api/enclaves`                               | admin         | `EnclaveRecord[]`                        |
+| GET    | `/api/enclaves/:id`                           | admin         | `EnclaveRecord`, отсутствует → `404`     |
+| POST   | `/api/enclaves/build`                         | admin         | `201 { enclave, fileName }`              |
+| GET    | `/api/enclaves/:id/download`                  | admin         | файл, `Content-Disposition: attachment`  |
+| DELETE | `/api/enclaves/:id`                           | admin         | `204`, энклав отозван                    |
+| POST   | `/api/enclaves/:id/revoke`                    | admin         | `200 EnclaveRecord`                      |
+| GET    | `/api/enclaves/:id/sessions`                  | admin         | `SessionRecord[]`, новые сверху          |
+| GET    | `/api/sessions?enclaveId=&active=true&limit=` | admin         | `SessionRecord[]`, по умолчанию 100      |
+| GET    | `/api/secrets`                                | admin         | `SecretRecord[]`                         |
+| POST   | `/api/secrets`                                | admin         | `201 SecretRecord`, дубликат → `409`     |
+| PATCH  | `/api/secrets/:id`                            | admin         | частичное обновление, `200 SecretRecord` |
+| DELETE | `/api/secrets/:id`                            | admin         | `204`                                    |
+| GET    | `/api/stats`                                  | admin         | агрегаты                                 |
+| GET    | `/`, статика                                  | public        | `MUZZLE_STATIC_DIR` + SPA fallback       |
 
-`ClientRecord` содержит дополнительные поля `connected`, `activeSessions`,
+`EnclaveRecord` содержит дополнительные поля `connected`, `activeSessions`,
 `lastSeenAt`; они вычисляются по живым сокетам и истории heartbeat.
 
 ### Примеры
@@ -492,10 +498,10 @@ curl -s -b cookies.txt http://localhost:8081/api/auth/session
 # build (mock)
 curl -s -b cookies.txt -H 'content-type: application/json' \
   -d '{"name":"hermes-anime","baseUrl":"http://192.168.1.100","port":8081,"target":"bun-linux-x64"}' \
-  http://localhost:8081/api/clients/build
+  http://localhost:8081/api/enclaves/build
 
 # download
-curl -s -b cookies.txt -OJ http://localhost:8081/api/clients/cl_xxx/download
+curl -s -b cookies.txt -OJ http://localhost:8081/api/enclaves/cl_xxx/download
 
 # secrets
 curl -s -b cookies.txt http://localhost:8081/api/secrets
@@ -536,9 +542,9 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 
 ## 8. WebSocket-протокол
 
-Один endpoint: `GET /ws?role=client|admin`.
+Один endpoint: `GET /ws?role=enclave|admin`.
 
-### Client
+### Enclave
 
 После успешной аутентификации создаётся строка `sessions` и отправляется:
 
@@ -546,13 +552,13 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 {
   "type": "welcome",
   "sessionId": "uuid",
-  "clientId": "cl_...",
+  "enclaveId": "cl_...",
   "serverTime": "2026-11-23T19:00:00.000Z",
   "heartbeatIntervalMs": 30000
 }
 ```
 
-Клиент может присылать:
+Энклав может присылать:
 
 ```json
 { "type": "ping", "ts": 1730000000000 }
@@ -565,7 +571,7 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 ```
 
 Любое сообщение/pong обновляет `last_heartbeat_at`. Несколько сессий одного
-клиента разрешены: `connected=true`, если есть хотя бы одна, `activeSessions` —
+энклава разрешены: `connected=true`, если есть хотя бы одна, `activeSessions` —
 их количество, `lastSeenAt` — последний heartbeat.
 
 Сервер также шлёт WS ping-фреймы. Если за `MUZZLE_SESSION_TIMEOUT_MS` не было
@@ -579,11 +585,11 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 {
   "type": "snapshot",
   "stats": {
-    "clients": { "total": 4, "active": 3, "revoked": 1, "connected": 1 },
+    "enclaves": { "total": 4, "active": 3, "revoked": 1, "connected": 1 },
     "secrets": { "total": 6 },
     "sessions": { "active": 1, "total": 3 }
   },
-  "clients": [],
+  "enclaves": [],
   "sessions": []
 }
 ```
@@ -591,9 +597,9 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 События:
 
 ```json
-{ "type": "client.connected", "client": {}, "session": {} }
-{ "type": "client.disconnected", "client": {}, "session": {} }
-{ "type": "client.revoked", "client": {} }
+{ "type": "enclave.connected", "enclave": {}, "session": {} }
+{ "type": "enclave.disconnected", "enclave": {}, "session": {} }
+{ "type": "enclave.revoked", "enclave": {} }
 { "type": "secret.created", "secret": {} }
 { "type": "secret.updated", "secret": {} }
 { "type": "secret.deleted", "secret": {} }
@@ -603,32 +609,32 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 
 ### Close codes
 
-| Код    | Причина                           | Когда                                |
-| ------ | --------------------------------- | ------------------------------------ |
-| `4401` | `invalid_token`                   | Невалидный/отозванный токен клиента. |
-| `4403` | `revoked`                         | Клиент отозван через API.            |
-| `4408` | `heartbeat_timeout`               | Нет pong/сообщений дольше таймаута.  |
-| `1001` | `server_shutdown`                 | Корректная остановка сервера.        |
-| `1011` | `session_failed`/`client_missing` | Внутренняя ошибка создания сессии.   |
+| Код    | Причина                            | Когда                                |
+| ------ | ---------------------------------- | ------------------------------------ |
+| `4401` | `invalid_token`                    | Невалидный/отозванный токен энклава. |
+| `4403` | `revoked`                          | Энклав отозван через API.            |
+| `4408` | `heartbeat_timeout`                | Нет pong/сообщений дольше таймаута.  |
+| `1001` | `server_shutdown`                  | Корректная остановка сервера.        |
+| `1011` | `session_failed`/`enclave_missing` | Внутренняя ошибка создания сессии.   |
 
-При закрытии клиентского сокета пишутся `disconnected_at` и `close_reason`
-(`client_closed`, `error`, `heartbeat_timeout`, `revoked`, `server_shutdown`).
+При закрытии сокета энклава пишутся `disconnected_at` и `close_reason`
+(`enclave_closed`, `error`, `heartbeat_timeout`, `revoked`, `server_shutdown`).
 При аварийном рестарте — `server_restart`.
 
 ---
 
-## 9. Сборка клиентов
+## 9. Сборка энклав
 
 - Артефакт: `muzzle-<name>-<tokenPrefix>`; для `bun-windows-x64` добавляется
   `.exe`.
 - Реальный режим (по умолчанию) запускает `sh <MUZZLE_BUILD_SCRIPT>` с env:
   `BUN_BIN`, `BASE_URL`, `TOKEN`, `OUTFILE`, `BUILD_TARGET`.
-- `MUZZLE_BUILD_MOCK=1` пишет JSON-манифест с `mock: true`, `client`,
+- `MUZZLE_BUILD_MOCK=1` пишет JSON-манифест с `mock: true`, `enclave`,
   `runtime.baseUrl`, `runtime.token`, `runtime.tokenEmbedded`.
 - Одновременно выполняется не более 2 сборок; остальные ждут в очереди.
 - При ошибке сборки: `502`, хвост stderr (токен и пароль вырезаны), частичный
-  файл удаляется, строка клиента не создаётся.
-- Сырой токен не попадает в `ClientRecord`, API-ответы и логи.
+  файл удаляется, строка энклава не создаётся.
+- Сырой токен не попадает в `EnclaveRecord`, API-ответы и логи.
 
 ---
 
@@ -719,12 +725,12 @@ docker compose up --build
 2. Login: неверный пароль, cookie, session, logout, Basic, malformed JSON.
 3. Rate limit: 8 неудач → 401, 9-я → 429 + `Retry-After`.
 4. Secrets: массив, create/list/patch/delete, 409, 422, отсутствие утечки value.
-5. Clients: mock build, массив, download + `Content-Disposition`, downloads,
+5. Enclaves: mock build, массив, download + `Content-Disposition`, downloads,
    revoke → 410, DELETE, валидация, stats.
-6. Client WS: welcome, ping/pong, несколько сессий, 4401, Bearer, история,
+6. Enclave WS: welcome, ping/pong, несколько сессий, 4401, Bearer, история,
    `active=true`, idle → 4408 `heartbeat_timeout`, revoke → 4403.
-7. Admin WS: snapshot, ping/pong, `client.connected`, `client.disconnected`,
-   `client.revoked`, `secret.created`, cookie auth, 401 до апгрейда.
+7. Admin WS: snapshot, ping/pong, `enclave.connected`, `enclave.disconnected`,
+   `enclave.revoked`, `secret.created`, cookie auth, 401 до апгрейда.
 8. Рестарт: открытая сессия → `server_restart`; graceful shutdown → `server_shutdown`; admin-сессия переживает рестарт.
 9. Статика/SPA, path traversal, JSON 404 для `/api/nope`, CORS preflight.
 10. Конфигурация (demo/env/alias/generated/overrides) и demo-seed
@@ -733,7 +739,7 @@ docker compose up --build
     фичи, импорты фич в composition root, наличие `index.ts` у каждой фичи.
 
 Дополнительно `server/src/features/*/*.test.ts` проверяют без поднятия сервера:
-cookie/Basic/rate limit, валидацию и маскирование, записи clients/secrets/
+cookie/Basic/rate limit, валидацию и маскирование, записи enclaves/secrets/
 sessions и агрегаты stats на `:memory:` БД.
 
 Тесты используют временную БД/директорию и случайный порт (`port: 0`), серверы
@@ -760,7 +766,7 @@ sessions и агрегаты stats на `:memory:` БД.
   возвращать `405`/`404`, не пропуская auth.
 - Cookie/Basic/CORS/static — всё вручную; легко ошибиться в `Secure`,
   `SameSite`, `Max-Age`, `Vary: Origin`, path traversal.
-- WebSocket state machine: несколько сессий на клиента, presence, heartbeat,
+- WebSocket state machine: несколько сессий на энклаву, presence, heartbeat,
   close reasons, реконсиляция при рестарте, корректная остановка.
 - Валидация и маскирование секретов без схемы/ORM: каждое поле проверяется
   вручную.
@@ -783,7 +789,7 @@ sessions и агрегаты stats на `:memory:` БД.
 ## 14. Известные ограничения
 
 - Нет шифрования секретов at rest: значения лежат в SQLite открытым текстом.
-- Клиентский протокол (MCP/JSON-RPC поверх WS) ещё не реализован; хаб только
+- Протокол энклава (MCP/JSON-RPC поверх WS) ещё не реализован; хаб только
   учитывает соединения и heartbeat.
 - Rate limit есть только на login. Остальные API-маршруты не ограничены.
 - Presence и admin-сокеты хранятся в памяти процесса. История — в SQLite, но
@@ -814,9 +820,9 @@ sessions и агрегаты stats на `:memory:` БД.
 - `GET /api/auth/session` при Basic-аутентификации возвращает вычисленный
   `expiresAt` (сейчас + 12 ч), потому что Basic не создаёт строку сессии.
 - Добавлены `active=false` и `limit` у `GET /api/sessions` (сверх требования).
-- `DELETE /api/clients/:id` идемпотентен: повторный вызов для уже отозванного
-  клиента возвращает `204`.
-- `POST /api/clients/:id/revoke` возвращает `ClientRecord`; `DELETE` — `204`.
+- `DELETE /api/enclaves/:id` идемпотентен: повторный вызов для уже отозванного
+  энклава возвращает `204`.
+- `POST /api/enclaves/:id/revoke` возвращает `EnclaveRecord`; `DELETE` — `204`.
 - `close_reason` может принимать значение `server_shutdown` (корректная
   остановка) в дополнение к перечисленным в спецификации.
 - Mock-артефакт содержит сырой токен в `runtime.token` — это требование
