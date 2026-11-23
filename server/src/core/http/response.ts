@@ -1,10 +1,14 @@
 import type { ServerConfig } from "../config";
+import { currentContext } from "../context";
 import { HttpError } from "../errors";
+
+const EXPOSED_HEADERS = "Content-Disposition, X-Request-Id";
 
 export function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   const headers = new Headers(extraHeaders);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "no-store");
+  setRequestId(headers);
   return new Response(JSON.stringify(data), { status, headers });
 }
 
@@ -17,10 +21,15 @@ export function errorJson(
 }
 
 export function empty(status: number): Response {
-  return new Response(null, {
-    status,
-    headers: { "cache-control": "no-store" },
-  });
+  const headers = new Headers({ "cache-control": "no-store" });
+  setRequestId(headers);
+  return new Response(null, { status, headers });
+}
+
+/** Stamps `x-request-id` from the ambient AsyncLocalStorage context, if any. */
+function setRequestId(headers: Headers): void {
+  const requestId = currentContext()?.requestId;
+  if (requestId) headers.set("x-request-id", requestId);
 }
 
 export function preflight(config: ServerConfig, origin: string | null): Response {
@@ -34,7 +43,7 @@ export function preflight(config: ServerConfig, origin: string | null): Response
   if (origin !== null && config.corsOrigins.includes(origin)) {
     headers.set("access-control-allow-origin", origin);
     headers.set("access-control-allow-credentials", "true");
-    headers.set("access-control-expose-headers", "Content-Disposition");
+    headers.set("access-control-expose-headers", EXPOSED_HEADERS);
     headers.set("vary", "Origin");
   }
 
@@ -48,7 +57,7 @@ export function withCors(req: Request, response: Response, config: ServerConfig)
   const headers = new Headers(response.headers);
   headers.set("access-control-allow-origin", origin);
   headers.set("access-control-allow-credentials", "true");
-  headers.set("access-control-expose-headers", "Content-Disposition");
+  headers.set("access-control-expose-headers", EXPOSED_HEADERS);
   headers.set("vary", "Origin");
 
   return new Response(response.body, {

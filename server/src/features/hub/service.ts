@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
+import { currentContext, withSocketContext } from "../../core/context";
 import { closeSocket, parseWsPayload, sendJson, trySendJson } from "../../core/ws";
 import {
   type EnclavePresence,
@@ -46,10 +47,12 @@ export class Hub implements PresenceSource {
   ) {
     this.handler = {
       data: {} as SocketData,
-      open: (ws) => this.open(ws),
-      message: (ws, message) => this.message(ws, message),
-      pong: (ws) => this.pong(ws),
-      close: (ws, code, reason) => this.close(ws, code, reason),
+      // Bun does not carry the upgrade-time ALS store into WS events
+      // (verified on Bun 1.4.4): re-enter each event with the socket's context.
+      open: (ws) => withSocketContext(ws, () => this.open(ws)),
+      message: (ws, message) => withSocketContext(ws, () => this.message(ws, message)),
+      pong: (ws) => withSocketContext(ws, () => this.pong(ws)),
+      close: (ws, code, reason) => withSocketContext(ws, () => this.close(ws, code, reason)),
     };
 
     this.heartbeatTimer = setInterval(() => this.sendPings(), config.heartbeatIntervalMs);
@@ -233,8 +236,10 @@ export class Hub implements PresenceSource {
       });
     }
 
+    const requestId = currentContext()?.requestId;
     console.warn(
-      `[muzzle-server] session conflict: enclave ${data.enclaveId} rejected a connection` +
+      `[muzzle-server] session conflict${requestId ? ` req=${requestId}` : ""}:` +
+        ` enclave ${data.enclaveId} rejected a connection` +
         ` from ${data.remoteAddr ?? "unknown"} while its session is active`,
     );
 

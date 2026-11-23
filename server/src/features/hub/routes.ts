@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { type AppContext, newRequestId } from "../../core/context";
 import { requestIp } from "../../core/http/body";
 import { errorJson } from "../../core/http/response";
 import { type Auth } from "../auth";
@@ -30,17 +31,26 @@ export async function handleWebSocketUpgrade(
     const enclave = tokenHash ? getEnclaveRowByTokenHash(deps.db, tokenHash) : undefined;
 
     if (!token || !enclave || enclave.revoked_at) {
+      const ctx: AppContext = { kind: "ws", requestId: newRequestId() };
       const upgraded = server.upgrade(req, {
-        data: { role: "invalid-enclave", reason: "invalid_token" },
+        data: { role: "invalid-enclave", ctx, reason: "invalid_token" },
       });
       return upgraded ? undefined : errorJson("Expected a WebSocket upgrade request.", 400);
     }
 
+    const sessionId = crypto.randomUUID();
+    const ctx: AppContext = {
+      kind: "ws",
+      requestId: newRequestId(),
+      enclaveId: enclave.id,
+      sessionId,
+    };
     const upgraded = server.upgrade(req, {
       data: {
         role: "enclave",
+        ctx,
         enclaveId: enclave.id,
-        sessionId: crypto.randomUUID(),
+        sessionId,
         remoteAddr: requestIp(server, req),
         userAgent: req.headers.get("user-agent"),
       },
@@ -54,7 +64,12 @@ export async function handleWebSocketUpgrade(
     if (!identity) return errorJson("Not authenticated.", 401);
 
     const upgraded = server.upgrade(req, {
-      data: { role: "admin", user: identity.user, lastActivity: Date.now() },
+      data: {
+        role: "admin",
+        ctx: { kind: "ws", requestId: newRequestId(), identity: identity.user },
+        user: identity.user,
+        lastActivity: Date.now(),
+      },
     });
 
     return upgraded ? undefined : errorJson("Expected a WebSocket upgrade request.", 400);
