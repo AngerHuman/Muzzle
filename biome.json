@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!!**/dist", "!!agents/zig-mcp", "!!server/templates", "!**/*.db"]
+    "includes": ["**", "!!**/dist", "!**/*.db"]
   },
   "formatter": {
     "enabled": true,
