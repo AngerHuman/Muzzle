@@ -1,0 +1,76 @@
+import { readJsonObject } from "../../core/http/body";
+import { errorJson, json } from "../../core/http/response";
+import type { Router } from "../../core/http/router";
+import {
+  type Auth,
+  parseCookie,
+  requireAdmin,
+  SESSION_COOKIE,
+  SESSION_TTL_SECONDS,
+  sessionCookie,
+} from "./service";
+import type { LoginResponse, SessionResponse } from "./types";
+
+export interface AuthRouteDeps {
+  auth: Auth;
+}
+
+export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
+  router.add("/api/auth/login", {
+    POST: (req, ctx) => login(req, ctx.ip, deps.auth),
+  });
+
+  router.add("/api/auth/session", {
+    GET: async (req) => {
+      const identity = await requireAdmin(req, deps.auth);
+      const body: SessionResponse = {
+        authenticated: true,
+        user: identity.user,
+        expiresAt: identity.expiresAt,
+      };
+      return json(body);
+    },
+  });
+
+  router.add("/api/auth/logout", {
+    POST: async (req) => {
+      await requireAdmin(req, deps.auth);
+      const token = parseCookie(req, SESSION_COOKIE);
+      if (token) await deps.auth.deleteSession(token);
+      return json({ ok: true }, 200, { "set-cookie": sessionCookie(req, "", 0) });
+    },
+  });
+}
+
+async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
+  const retryAfter = auth.rateLimit(ip);
+
+  if (retryAfter !== undefined) {
+    return errorJson("Too many sign-in attempts. Try again in a minute.", 429, {
+      "retry-after": String(retryAfter),
+    });
+  }
+
+  const body = await readJsonObject(req);
+  const candidate = body.password;
+
+  if (typeof candidate !== "string" || candidate.length === 0) {
+    return errorJson("Password is required.", 400);
+  }
+
+  if (candidate.length > 512 || !(await auth.verifyPassword(candidate))) {
+    auth.recordFailure(ip);
+    return errorJson("Incorrect password.", 401);
+  }
+
+  auth.clearFailures(ip);
+  const { token, identity } = await auth.createSession();
+  const response: LoginResponse = {
+    user: identity.user,
+    expiresAt: identity.expiresAt,
+  };
+
+  return json(response, 200, {
+    "set-cookie": sessionCookie(req, token, SESSION_TTL_SECONDS),
+  });
+}

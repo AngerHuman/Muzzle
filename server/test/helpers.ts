@@ -1,9 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServerConfig } from "../src/config";
+import type { ServerConfig } from "../src/core/config";
+import type { BuildClientResponse, ClientRecord } from "../src/features/clients";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
-import type { BuildClientResponse, ClientRecord } from "../src/types";
 
 export interface TestContext {
   instance: MuzzleServer;

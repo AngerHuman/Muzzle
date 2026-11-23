@@ -1,11 +1,14 @@
 import type { Database } from "bun:sqlite";
-import type { ServerConfig } from "./config";
+import type { ServerConfig } from "../../core/config";
+import { closeSocket, parseWsPayload, sendJson, trySendJson } from "../../core/ws";
 import {
+  type ClientPresence,
   getClientRecord,
   getClientRow,
   listClients,
   type PresenceSource,
-} from "./services/clients";
+} from "../clients";
+import type { SecretRecord } from "../secrets";
 import {
   closeAllOpenSessions,
   closeSession,
@@ -14,50 +17,9 @@ import {
   listSessions,
   toSessionRecord,
   touchSession,
-} from "./services/sessions";
-import { getStats } from "./services/stats";
-import type { ClientPresence, SecretRecord, SessionUser } from "./types";
-
-export interface ClientSocketData {
-  role: "client";
-  clientId: string;
-  sessionId: string;
-  remoteAddr: string | null;
-  userAgent: string | null;
-}
-
-export interface InvalidClientSocketData {
-  role: "invalid-client";
-  reason: "invalid_token";
-}
-
-export interface AdminSocketData {
-  role: "admin";
-  user: SessionUser;
-  lastActivity: number;
-}
-
-export type SocketData = ClientSocketData | InvalidClientSocketData | AdminSocketData;
-
-type CloseReason =
-  | "client_closed"
-  | "error"
-  | "heartbeat_timeout"
-  | "revoked"
-  | "server_restart"
-  | "server_shutdown";
-
-interface ClientConnection {
-  clientId: string;
-  sessionId: string;
-  lastActivity: number;
-  closeReason?: CloseReason;
-}
-
-interface PresenceEntry {
-  count: number;
-  lastSeen: number;
-}
+} from "../sessions";
+import { getStats } from "../stats";
+import type { ClientConnection, CloseReason, PresenceEntry, SocketData } from "./types";
 
 type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 
@@ -119,7 +81,7 @@ export class Hub implements PresenceSource {
     for (const [ws, connection] of Array.from(this.clientSockets.entries())) {
       if (connection.clientId !== clientId) continue;
       connection.closeReason = "revoked";
-      ws.close(4403, "revoked");
+      closeSocket(ws, 4403, "revoked");
     }
   }
 
@@ -131,13 +93,8 @@ export class Hub implements PresenceSource {
   }
 
   broadcast(payload: unknown): void {
-    const text = JSON.stringify(payload);
     for (const ws of Array.from(this.adminSockets)) {
-      try {
-        ws.send(text);
-      } catch {
-        this.adminSockets.delete(ws);
-      }
+      if (!trySendJson(ws, payload)) this.adminSockets.delete(ws);
     }
   }
 
@@ -152,27 +109,15 @@ export class Hub implements PresenceSource {
     this.adminSockets.clear();
     this.presence.clear();
 
-    for (const ws of clients) {
-      try {
-        ws.close(1001, "server_shutdown");
-      } catch {
-        // Socket is already gone.
-      }
-    }
-    for (const ws of admins) {
-      try {
-        ws.close(1001, "server_shutdown");
-      } catch {
-        // Socket is already gone.
-      }
-    }
+    for (const ws of clients) closeSocket(ws, 1001, "server_shutdown");
+    for (const ws of admins) closeSocket(ws, 1001, "server_shutdown");
   }
 
   private open(ws: MuzzleSocket): void {
     const data = ws.data;
 
     if (data.role === "invalid-client") {
-      ws.close(4401, data.reason);
+      closeSocket(ws, 4401, data.reason);
       return;
     }
 
@@ -185,11 +130,11 @@ export class Hub implements PresenceSource {
 
     const client = getClientRow(this.db, data.clientId);
     if (!client) {
-      ws.close(1011, "client_missing");
+      closeSocket(ws, 1011, "client_missing");
       return;
     }
     if (client.revoked_at) {
-      ws.close(4401, "invalid_token");
+      closeSocket(ws, 4401, "invalid_token");
       return;
     }
 
@@ -230,29 +175,21 @@ export class Hub implements PresenceSource {
       }
     } catch {
       if (sessionId) closeSession(this.db, sessionId, "error");
-      ws.close(1011, "session_failed");
+      closeSocket(ws, 1011, "session_failed");
     }
   }
 
   private message(ws: MuzzleSocket, message: string | Buffer): void {
-    const text = typeof message === "string" ? message : message.toString("utf8");
+    const payload = parseWsPayload(message);
+    if (!payload) return;
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return;
-    }
-
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
-    const payload = parsed as Record<string, unknown>;
     const now = Date.now();
 
     if (ws.data.role === "admin") {
       if (!this.adminSockets.has(ws)) return;
       ws.data.lastActivity = now;
       if (payload.type === "ping") {
-        this.send(ws, {
+        sendJson(ws, {
           type: "pong",
           ts: typeof payload.ts === "number" ? payload.ts : null,
           serverTime: new Date(now).toISOString(),
@@ -271,7 +208,7 @@ export class Hub implements PresenceSource {
     this.touchPresence(connection.clientId, now);
 
     if (payload.type === "ping") {
-      this.send(ws, {
+      sendJson(ws, {
         type: "pong",
         ts: typeof payload.ts === "number" ? payload.ts : null,
         serverTime: new Date(now).toISOString(),
@@ -353,32 +290,24 @@ export class Hub implements PresenceSource {
     for (const [ws, connection] of Array.from(this.clientSockets.entries())) {
       if (now - connection.lastActivity <= timeout) continue;
       connection.closeReason = "heartbeat_timeout";
-      ws.close(4408, "heartbeat_timeout");
+      closeSocket(ws, 4408, "heartbeat_timeout");
     }
 
     for (const ws of Array.from(this.adminSockets)) {
       if (ws.data.role !== "admin") continue;
       if (now - ws.data.lastActivity <= timeout) continue;
-      ws.close(4408, "heartbeat_timeout");
+      closeSocket(ws, 4408, "heartbeat_timeout");
       this.adminSockets.delete(ws);
     }
   }
 
   private sendSnapshot(ws: MuzzleSocket): void {
-    this.send(ws, {
+    sendJson(ws, {
       type: "snapshot",
       stats: getStats(this.db, this.connectedClientCount()),
       clients: listClients(this.db, this),
       sessions: listSessions(this.db, { limit: 100 }),
     });
-  }
-
-  private send(ws: MuzzleSocket, payload: unknown): void {
-    try {
-      ws.send(JSON.stringify(payload));
-    } catch {
-      // The socket is gone; close handlers will clean up.
-    }
   }
 
   private bumpPresence(clientId: string, now: number): void {

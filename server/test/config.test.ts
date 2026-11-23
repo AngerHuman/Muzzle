@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { loadConfig } from "../src/config";
+import { loadConfig } from "../src/core/config";
 
 describe("configuration", () => {
   test("development without a password uses the demo password", () => {
