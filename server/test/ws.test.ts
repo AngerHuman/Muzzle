@@ -1,0 +1,466 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../src/db";
+import { startMuzzleServer } from "../src/index";
+import type { ClientRecord, SessionRecord } from "../src/types";
+import {
+  adminWsUrl,
+  closeCodeFor,
+  connectWs,
+  makeTestServer,
+  type TestContext,
+  waitFor,
+} from "./helpers";
+
+let ctx: TestContext;
+
+beforeAll(async () => {
+  ctx = await makeTestServer();
+});
+
+afterAll(async () => {
+  await ctx.cleanup();
+});
+
+beforeEach(async () => {
+  await ctx.login();
+});
+
+describe("client WebSocket", () => {
+  test("welcome, ping/pong and session history", async () => {
+    const built = await ctx.buildMockClient();
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    await connection.opened;
+
+    const welcome = await connection.waitFor<{
+      type: string;
+      sessionId: string;
+      clientId: string;
+      serverTime: string;
+      heartbeatIntervalMs: number;
+    }>((message) => isType(message, "welcome"));
+
+    expect(welcome.type).toBe("welcome");
+    expect(welcome.clientId).toBe(built.client.id);
+    expect(welcome.heartbeatIntervalMs).toBe(30_000);
+    expect(Number.isNaN(Date.parse(welcome.serverTime))).toBe(false);
+
+    connection.ws.send(JSON.stringify({ type: "ping", ts: 42 }));
+    const pong = await connection.waitFor<{ type: string; ts: number; serverTime: string }>(
+      (message) => isType(message, "pong"),
+    );
+    expect(pong.ts).toBe(42);
+    expect(Number.isNaN(Date.parse(pong.serverTime))).toBe(false);
+
+    const connectedList = (await (await ctx.api("/api/clients")).json()) as ClientRecord[];
+    const connectedClient = connectedList.find((client) => client.id === built.client.id);
+    expect(connectedClient?.connected).toBe(true);
+    expect(connectedClient?.activeSessions).toBe(1);
+    expect(connectedClient?.lastSeenAt).not.toBeNull();
+
+    const activeSessions = (await (
+      await ctx.api(`/api/sessions?clientId=${built.client.id}&active=true`)
+    ).json()) as SessionRecord[];
+    expect(activeSessions.some((session) => session.id === welcome.sessionId)).toBe(true);
+
+    connection.close();
+    const closed = await connection.closed;
+    expect(closed.code).toBe(1000);
+
+    await waitFor(async () => {
+      const sessions = (await (
+        await ctx.api(`/api/clients/${built.client.id}/sessions`)
+      ).json()) as SessionRecord[];
+      const session = sessions.find((item) => item.id === welcome.sessionId);
+      return Boolean(session?.disconnectedAt);
+    });
+
+    const sessions = (await (
+      await ctx.api(`/api/clients/${built.client.id}/sessions`)
+    ).json()) as SessionRecord[];
+    const session = sessions.find((item) => item.id === welcome.sessionId);
+    expect(session).toBeDefined();
+    expect(session?.closeReason).toBe("client_closed");
+    expect(session?.disconnectedAt).not.toBeNull();
+    expect(session?.durationSeconds).not.toBeNull();
+    expect(session?.remoteAddr).not.toBeNull();
+
+    const afterList = (await (await ctx.api("/api/clients")).json()) as ClientRecord[];
+    const afterClient = afterList.find((client) => client.id === built.client.id);
+    expect(afterClient?.connected).toBe(false);
+    expect(afterClient?.activeSessions).toBe(0);
+
+    const noLongerActive = (await (
+      await ctx.api(`/api/sessions?clientId=${built.client.id}&active=true`)
+    ).json()) as SessionRecord[];
+    expect(noLongerActive.some((item) => item.id === welcome.sessionId)).toBe(false);
+  });
+
+  test("Authorization Bearer is accepted for client sockets", async () => {
+    const built = await ctx.buildMockClient();
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=client`, {
+      headers: { authorization: `Bearer ${built.token}` },
+    });
+    await connection.opened;
+    const welcome = await connection.waitFor<{ type: string; clientId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+    expect(welcome.clientId).toBe(built.client.id);
+    connection.close();
+    await connection.closed;
+  });
+
+  test("idle clients are closed with 4408 and heartbeat_timeout", async () => {
+    const short = await makeTestServer({
+      heartbeatIntervalMs: 30_000,
+      sessionTimeoutMs: 200,
+    });
+
+    try {
+      await short.login();
+      const built = await short.buildMockClient();
+      const connection = connectWs(`${short.wsUrl}/ws?role=client&token=${built.token}`);
+      await connection.opened;
+      const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
+        isType(message, "welcome"),
+      );
+
+      const closed = await connection.closed;
+      expect(closed.code).toBe(4408);
+      expect(closed.reason).toBe("heartbeat_timeout");
+
+      await waitFor(async () => {
+        const sessions = (await (
+          await short.api(`/api/clients/${built.client.id}/sessions`)
+        ).json()) as SessionRecord[];
+        const session = sessions.find((item) => item.id === welcome.sessionId);
+        return session?.closeReason === "heartbeat_timeout";
+      });
+    } finally {
+      await short.cleanup();
+    }
+  });
+
+  test("revoking a connected client closes it with 4403", async () => {
+    const admin = connectWs(adminWsUrl(ctx));
+    await admin.opened;
+    await admin.waitFor((message) => isType(message, "snapshot"));
+
+    const built = await ctx.buildMockClient();
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    await connection.opened;
+    const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+
+    const response = await ctx.api(`/api/clients/${built.client.id}/revoke`, {
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+
+    const revoked = await admin.waitFor<{ type: string; client: ClientRecord }>((message) =>
+      isType(message, "client.revoked"),
+    );
+    expect(revoked.client.status).toBe("revoked");
+
+    const closed = await connection.closed;
+    expect(closed.code).toBe(4403);
+    expect(closed.reason).toBe("revoked");
+
+    await waitFor(async () => {
+      const sessions = (await (
+        await ctx.api(`/api/clients/${built.client.id}/sessions`)
+      ).json()) as SessionRecord[];
+      const session = sessions.find((item) => item.id === welcome.sessionId);
+      return session?.closeReason === "revoked" && Boolean(session.disconnectedAt);
+    });
+
+    admin.close();
+  });
+
+  test("invalid and revoked tokens close with 4401", async () => {
+    const invalid = await closeCodeFor(`${ctx.wsUrl}/ws?role=client&token=not-a-token`);
+    expect(invalid.code).toBe(4401);
+    expect(invalid.reason).toBe("invalid_token");
+
+    const built = await ctx.buildMockClient();
+    const revoke = await ctx.api(`/api/clients/${built.client.id}/revoke`, { method: "POST" });
+    expect(revoke.status).toBe(200);
+
+    const revoked = await closeCodeFor(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    expect(revoked.code).toBe(4401);
+    expect(revoked.reason).toBe("invalid_token");
+  });
+
+  test("multiple sessions are tracked separately", async () => {
+    const built = await ctx.buildMockClient();
+    const first = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    const second = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    await Promise.all([first.opened, second.opened]);
+    await first.waitFor((message) => isType(message, "welcome"));
+    await second.waitFor((message) => isType(message, "welcome"));
+
+    const list = (await (await ctx.api("/api/clients")).json()) as ClientRecord[];
+    const record = list.find((client) => client.id === built.client.id);
+    expect(record?.connected).toBe(true);
+    expect(record?.activeSessions).toBe(2);
+
+    first.close();
+    second.close();
+    await Promise.all([first.closed, second.closed]);
+  });
+});
+
+describe("admin WebSocket", () => {
+  test("snapshot, ping/pong, client events and secret events", async () => {
+    const admin = connectWs(adminWsUrl(ctx));
+    await admin.opened;
+
+    const snapshot = await admin.waitFor<{
+      type: string;
+      stats: unknown;
+      clients: unknown[];
+      sessions: unknown[];
+    }>((message) => isType(message, "snapshot"));
+    expect(snapshot.type).toBe("snapshot");
+    expect(snapshot.stats).toBeDefined();
+    expect(Array.isArray(snapshot.clients)).toBe(true);
+    expect(Array.isArray(snapshot.sessions)).toBe(true);
+
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 7 }));
+    const pong = await admin.waitFor<{ type: string; ts: number }>((message) =>
+      isType(message, "pong"),
+    );
+    expect(pong.ts).toBe(7);
+
+    const built = await ctx.buildMockClient();
+    const client = connectWs(`${ctx.wsUrl}/ws?role=client&token=${built.token}`);
+    await client.opened;
+    const welcome = await client.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+
+    const connected = await admin.waitFor<{
+      type: string;
+      client: ClientRecord;
+      session: SessionRecord;
+    }>((message) => isType(message, "client.connected"));
+    expect(connected.client.id).toBe(built.client.id);
+    expect(connected.client.connected).toBe(true);
+    expect(connected.session.id).toBe(welcome.sessionId);
+
+    const key = `event_${crypto.randomUUID().slice(0, 8)}`;
+    const createdSecret = await ctx.api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({ key, value: "event-value" }),
+    });
+    expect(createdSecret.status).toBe(201);
+    const secret = await admin.waitFor<{
+      type: string;
+      secret: { key: string; maskedValue: string };
+    }>((message) => isType(message, "secret.created"));
+    expect(secret.secret.key).toBe(key);
+    expect(JSON.stringify(secret)).not.toContain("event-value");
+
+    client.close();
+    const disconnected = await admin.waitFor<{
+      type: string;
+      client: ClientRecord;
+      session: SessionRecord;
+    }>((message) => isType(message, "client.disconnected"));
+    expect(disconnected.client.id).toBe(built.client.id);
+    expect(disconnected.session.closeReason).toBe("client_closed");
+
+    admin.close();
+  });
+
+  test("admin WebSocket also accepts the session cookie", async () => {
+    const admin = connectWs(`${ctx.wsUrl}/ws?role=admin`, {
+      headers: { cookie: ctx.cookie },
+    });
+    await admin.opened;
+    const snapshot = await admin.waitFor<{ type: string }>((message) =>
+      isType(message, "snapshot"),
+    );
+    expect(snapshot.type).toBe("snapshot");
+    admin.close();
+  });
+
+  test("anonymous admin upgrades are rejected before upgrade", async () => {
+    const response = await fetch(`${ctx.baseUrl}/ws?role=admin`);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Not authenticated." });
+  });
+});
+
+describe("restart and persistence", () => {
+  test("open sessions are reconciled to server_restart on startup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-restart-"));
+    const dbPath = join(dir, "muzzle.db");
+    const db = openDatabase(dbPath);
+    const now = new Date().toISOString();
+
+    db.query(
+      `INSERT INTO clients
+        (id, name, token_hash, token_prefix, base_url, target, artifact_path,
+         artifact_size, downloads, created_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)`,
+    ).run(
+      "cl_restart",
+      "restart-client",
+      "hash-restart",
+      "restart1",
+      "http://127.0.0.1:8081",
+      "bun-linux-x64",
+      now,
+    );
+
+    const sessionId = crypto.randomUUID();
+    db.query(
+      `INSERT INTO sessions
+        (id, client_id, connected_at, disconnected_at, last_heartbeat_at,
+         remote_addr, user_agent, close_reason)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)`,
+    ).run(sessionId, "cl_restart", now, now, "127.0.0.1", "test");
+
+    db.close();
+
+    const instance = await startMuzzleServer({
+      port: 0,
+      password: "restart-password",
+      dbPath,
+      artifactDir: join(dir, "artifacts"),
+      staticDir: join(dir, "missing-static"),
+      buildMock: true,
+      seedDemo: false,
+    });
+
+    try {
+      const row = instance.db
+        .query("SELECT disconnected_at, close_reason FROM sessions WHERE id = ?")
+        .get(sessionId) as { disconnected_at: string | null; close_reason: string | null };
+
+      expect(row.disconnected_at).not.toBeNull();
+      expect(row.close_reason).toBe("server_restart");
+    } finally {
+      await instance.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("graceful shutdown marks open sessions server_shutdown", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-shutdown-"));
+    const options = {
+      port: 0,
+      password: "shutdown-password",
+      dbPath: join(dir, "muzzle.db"),
+      artifactDir: join(dir, "artifacts"),
+      staticDir: join(dir, "missing-static"),
+      buildMock: true,
+      seedDemo: false,
+    };
+
+    const instance = await startMuzzleServer(options);
+    let sessionId = "";
+    try {
+      const port = instance.server.port;
+      const base = `http://127.0.0.1:${port}`;
+      const login = await fetch(`${base}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "shutdown-password" }),
+      });
+      const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+      const build = await fetch(`${base}/api/clients/build`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          name: "shutdown-client",
+          baseUrl: "http://127.0.0.1",
+          port,
+          target: "bun-linux-x64",
+        }),
+      });
+      const built = (await build.json()) as { client: { id: string } };
+      const download = await fetch(`${base}/api/clients/${built.client.id}/download`, {
+        headers: { cookie },
+      });
+      const artifact = (await download.json()) as { runtime: { token: string } };
+
+      const connection = connectWs(
+        `ws://127.0.0.1:${port}/ws?role=client&token=${artifact.runtime.token}`,
+      );
+      await connection.opened;
+      const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
+        isType(message, "welcome"),
+      );
+      sessionId = welcome.sessionId;
+    } finally {
+      await instance.stop();
+    }
+
+    const db = openDatabase(options.dbPath);
+    try {
+      const row = db
+        .query("SELECT disconnected_at, close_reason FROM sessions WHERE id = ?")
+        .get(sessionId) as { disconnected_at: string | null; close_reason: string | null };
+      expect(row.disconnected_at).not.toBeNull();
+      expect(row.close_reason).toBe("server_shutdown");
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("admin sessions survive a server restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-admin-restart-"));
+    const options = {
+      port: 0,
+      password: "persist-password",
+      dbPath: join(dir, "muzzle.db"),
+      artifactDir: join(dir, "artifacts"),
+      staticDir: join(dir, "missing-static"),
+      buildMock: true,
+      seedDemo: false,
+    };
+
+    const first = await startMuzzleServer(options);
+    let cookie = "";
+    try {
+      const port = first.server.port;
+      expect(port).toBeDefined();
+      const response = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "persist-password" }),
+      });
+      expect(response.status).toBe(200);
+      cookie = (response.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    } finally {
+      await first.stop();
+    }
+
+    const second = await startMuzzleServer(options);
+    try {
+      const port = second.server.port;
+      const response = await fetch(`http://127.0.0.1:${port}/api/auth/session`, {
+        headers: { cookie },
+      });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { authenticated: boolean };
+      expect(body.authenticated).toBe(true);
+    } finally {
+      await second.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function isType(message: unknown, type: string): boolean {
+  return (
+    typeof message === "object" && message !== null && (message as { type?: unknown }).type === type
+  );
+}

@@ -2,6 +2,8 @@
   "name": "@muzzle/server",
   "private": true,
   "scripts": {
+    "start": "bun src/index.ts",
+    "seed": "bun src/seed.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {}

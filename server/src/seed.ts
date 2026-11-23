@@ -1,0 +1,274 @@
+import type { Database } from "bun:sqlite";
+import { sha256Hex } from "./crypto";
+import { isDatabaseEmpty } from "./db";
+
+interface DemoSecret {
+  id: string;
+  key: string;
+  value: string;
+  modes: [number, number, number];
+  domains: string[];
+  bins: string[];
+  updatedAt: string;
+}
+
+interface DemoClient {
+  id: string;
+  name: string;
+  token: string;
+  baseUrl: string;
+  target: string;
+  sizeBytes: number;
+  downloads: number;
+  createdAt: string;
+  revokedAt: string | null;
+}
+
+const DEMO_SECRETS: DemoSecret[] = [
+  {
+    id: "sec_01",
+    key: "media_key",
+    value: "demo_media_token_4f2a",
+    modes: [0, 0, 1],
+    domains: ["192.0.2.50:8096"],
+    bins: [],
+    updatedAt: "2026-11-20T16:20:00.000Z",
+  },
+  {
+    id: "sec_02",
+    key: "tracker_cookie",
+    value: "session=demo-tracker-session",
+    modes: [0, 0, 1],
+    domains: ["tracker.example.org"],
+    bins: [],
+    updatedAt: "2026-11-22T11:05:00.000Z",
+  },
+  {
+    id: "sec_03",
+    key: "worker_pass",
+    value: "demo-worker-password",
+    modes: [0, 1, 0],
+    domains: [],
+    bins: ["worker-daemon"],
+    updatedAt: "2026-11-19T08:47:00.000Z",
+  },
+  {
+    id: "sec_04",
+    key: "openai_api_key",
+    value: "sk-proj-demo-openai-key-not-real",
+    modes: [1, 0, 0],
+    domains: [],
+    bins: [],
+    updatedAt: "2026-11-18T14:31:00.000Z",
+  },
+  {
+    id: "sec_05",
+    key: "tmdb_token",
+    value: "eyJhbGciOiJIUzI1NiJ9.demo-tmdb-token",
+    modes: [0, 0, 1],
+    domains: ["api.themoviedb.org"],
+    bins: [],
+    updatedAt: "2026-11-14T19:02:00.000Z",
+  },
+  {
+    id: "sec_06",
+    key: "dashboard_admin",
+    value: "demo-dashboard-password",
+    modes: [0, 1, 1],
+    domains: ["grafana.example.com"],
+    bins: ["dashboard-cli"],
+    updatedAt: "2026-11-11T10:26:00.000Z",
+  },
+];
+
+const DEMO_CLIENTS: DemoClient[] = [
+  {
+    id: "cl_7f3a91c2",
+    name: "demo-media",
+    token: "ag_live_9f8a7b6c41d2e5a0",
+    baseUrl: "http://192.0.2.100:8081",
+    target: "bun-linux-x64",
+    sizeBytes: 109_576_192,
+    downloads: 3,
+    createdAt: "2026-11-21T18:42:00.000Z",
+    revokedAt: null,
+  },
+  {
+    id: "cl_b28e0d44",
+    name: "demo-bot",
+    token: "ag_live_4c1e8d2a77f0b913",
+    baseUrl: "https://muzzle.example.com:8443",
+    target: "bun-darwin-arm64",
+    sizeBytes: 108_003_328,
+    downloads: 1,
+    createdAt: "2026-11-16T09:15:00.000Z",
+    revokedAt: null,
+  },
+  {
+    id: "cl_19aa63f0",
+    name: "demo-tracker",
+    token: "ag_live_2f9b0e6c14a8d372",
+    baseUrl: "http://10.0.0.24:8081",
+    target: "bun-darwin-x64",
+    sizeBytes: 111_149_056,
+    downloads: 2,
+    createdAt: "2026-11-08T21:03:00.000Z",
+    revokedAt: null,
+  },
+  {
+    id: "cl_a4c17b8e",
+    name: "demo-lab",
+    token: "ag_live_8d3c5a1f902be647",
+    baseUrl: "http://10.0.0.42:8081",
+    target: "bun-windows-x64",
+    sizeBytes: 106_954_752,
+    downloads: 0,
+    createdAt: "2026-10-27T13:30:00.000Z",
+    revokedAt: "2026-11-02T08:12:00.000Z",
+  },
+];
+
+export interface SeedResult {
+  secrets: number;
+  clients: number;
+  sessions: number;
+}
+
+/**
+ * Inserts the demo dataset used by the UI mock. Refuses to touch a non-empty
+ * database unless `force` is set; with `force` the three demo tables are reset.
+ */
+export async function seedDemo(
+  db: Database,
+  options: { force?: boolean } = {},
+): Promise<SeedResult> {
+  if (!options.force && !isDatabaseEmpty(db)) {
+    throw new Error("Database is not empty. Re-run with --force to replace the demo data.");
+  }
+
+  if (options.force) {
+    db.transaction(() => {
+      db.exec("DELETE FROM sessions;");
+      db.exec("DELETE FROM clients;");
+      db.exec("DELETE FROM secrets;");
+    })();
+  }
+
+  const clients = await Promise.all(
+    DEMO_CLIENTS.map(async (client) => ({
+      ...client,
+      tokenHash: await sha256Hex(client.token),
+    })),
+  );
+
+  const insertSecret = db.prepare(
+    `INSERT INTO secrets
+      (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertClient = db.prepare(
+    `INSERT INTO clients
+      (id, name, token_hash, token_prefix, base_url, target, artifact_path,
+       artifact_size, downloads, created_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+  );
+  const insertSession = db.prepare(
+    `INSERT INTO sessions
+      (id, client_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
+       user_agent, close_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  const now = Date.now();
+  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+  const createdAt = iso(-45 * 24 * 60 * 60 * 1000);
+
+  db.transaction(() => {
+    for (const secret of DEMO_SECRETS) {
+      insertSecret.run(
+        secret.id,
+        secret.key,
+        secret.value,
+        secret.modes[0],
+        secret.modes[1],
+        secret.modes[2],
+        JSON.stringify(secret.domains),
+        JSON.stringify(secret.bins),
+        createdAt,
+        secret.updatedAt,
+      );
+    }
+
+    for (const client of clients) {
+      insertClient.run(
+        client.id,
+        client.name,
+        client.tokenHash,
+        client.token.slice(-8),
+        client.baseUrl,
+        client.target,
+        client.sizeBytes,
+        client.downloads,
+        client.createdAt,
+        client.revokedAt,
+      );
+    }
+
+    insertSession.run(
+      crypto.randomUUID(),
+      "cl_7f3a91c2",
+      iso(-25 * 60 * 1000),
+      null,
+      iso(-30 * 1000),
+      "192.0.2.42",
+      "muzzle-demo/0.1",
+      null,
+    );
+    insertSession.run(
+      crypto.randomUUID(),
+      "cl_b28e0d44",
+      iso(-2 * 60 * 60 * 1000),
+      iso(-110 * 60 * 1000),
+      iso(-111 * 60 * 1000),
+      "10.0.0.18",
+      "muzzle-demo/0.1",
+      "client_closed",
+    );
+    insertSession.run(
+      crypto.randomUUID(),
+      "cl_19aa63f0",
+      iso(-26 * 60 * 60 * 1000),
+      iso(-25 * 60 * 60 * 1000),
+      iso(-25.5 * 60 * 60 * 1000),
+      "10.0.0.24",
+      "muzzle-demo/0.1",
+      "client_closed",
+    );
+  })();
+
+  return {
+    secrets: DEMO_SECRETS.length,
+    clients: DEMO_CLIENTS.length,
+    sessions: 3,
+  };
+}
+
+if (import.meta.main) {
+  const force = process.argv.includes("--force");
+  const { loadConfig } = await import("./config");
+  const { openDatabase } = await import("./db");
+  const config = loadConfig();
+  const db = openDatabase(config.dbPath);
+
+  try {
+    const result = await seedDemo(db, { force });
+    console.log(
+      `Seeded ${result.secrets} secrets, ${result.clients} clients, ${result.sessions} sessions into ${config.dbPath}.`,
+    );
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  } finally {
+    db.close();
+  }
+}

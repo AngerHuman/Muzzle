@@ -1,0 +1,67 @@
+import { describe, expect, test } from "bun:test";
+import { loadConfig } from "../src/config";
+
+describe("configuration", () => {
+  test("development without a password uses the demo password", () => {
+    const config = loadConfig({}, {});
+    expect(config.password).toBe("muzzle");
+    expect(config.passwordSource).toBe("demo");
+    expect(config.port).toBe(8081);
+    expect(config.username).toBe("operator");
+    expect(config.dbPath).toBe("./data/muzzle.db");
+    expect(config.artifactDir).toBe("./data/artifacts");
+    expect(config.staticDir).toBe("web/dist");
+    expect(config.heartbeatIntervalMs).toBe(30_000);
+    expect(config.sessionTimeoutMs).toBe(90_000);
+    expect(config.corsOrigins).toEqual(["http://localhost:3000", "http://localhost:5173"]);
+  });
+
+  test("env password and alias are respected", () => {
+    const primary = loadConfig(
+      {},
+      {
+        NODE_ENV: "production",
+        MUZZLE_WEB_PASSWORD: "from-env",
+        MUZZLE_WEB_USERNAME: "alice",
+        API_PORT: "9090",
+        MUZZLE_CORS_ORIGIN: "https://one.example, https://two.example",
+      },
+    );
+    expect(primary.password).toBe("from-env");
+    expect(primary.passwordSource).toBe("env");
+    expect(primary.username).toBe("alice");
+    expect(primary.port).toBe(9090);
+    expect(primary.corsOrigins).toEqual(["https://one.example", "https://two.example"]);
+
+    const alias = loadConfig({}, { NODE_ENV: "production", MUZZLE_SERVER_PASSWORD: "alias" });
+    expect(alias.password).toBe("alias");
+    expect(alias.passwordSource).toBe("env");
+  });
+
+  test("production without a password generates one", () => {
+    const config = loadConfig({}, { NODE_ENV: "production" });
+    expect(config.passwordSource).toBe("generated");
+    expect(config.password.length).toBeGreaterThan(20);
+    expect(config.password).not.toBe("muzzle");
+  });
+
+  test("explicit overrides win over the environment", () => {
+    const config = loadConfig(
+      {
+        port: 0,
+        password: "override",
+        dbPath: ":memory:",
+        staticDir: "/tmp/static",
+        buildMock: true,
+        seedDemo: true,
+      },
+      { NODE_ENV: "production", API_PORT: "9999", MUZZLE_WEB_PASSWORD: "env" },
+    );
+    expect(config.port).toBe(0);
+    expect(config.password).toBe("override");
+    expect(config.dbPath).toBe(":memory:");
+    expect(config.staticDir).toBe("/tmp/static");
+    expect(config.buildMock).toBe(true);
+    expect(config.seedDemo).toBe(true);
+  });
+});

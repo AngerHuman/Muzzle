@@ -5,7 +5,10 @@ services:
       - "8081:8081"
     environment:
       API_PORT: "8081"
+      MUZZLE_DB_PATH: "/app/data/muzzle.db"
+      MUZZLE_ARTIFACT_DIR: "/app/data/artifacts"
+      MUZZLE_STATIC_DIR: "/app/web/dist"
       VAULT_SEED_FILE_PATH: "/app/secrets.json"
     volumes:
+      - ./data:/app/data
       - ./secrets.json:/app/secrets.json:ro
-      - ./dist:/app/dist

@@ -1,0 +1,93 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export const SCHEMA = `
+CREATE TABLE IF NOT EXISTS secrets (
+  id TEXT PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  value TEXT NOT NULL,
+  plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
+  inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
+  rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
+  allowed_domains TEXT NOT NULL DEFAULT '[]',
+  allowed_bins TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  target TEXT NOT NULL,
+  artifact_path TEXT,
+  artifact_size INTEGER NOT NULL DEFAULT 0,
+  downloads INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+  connected_at TEXT NOT NULL,
+  disconnected_at TEXT,
+  last_heartbeat_at TEXT NOT NULL,
+  remote_addr TEXT,
+  user_agent TEXT,
+  close_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_client ON sessions(client_id, connected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(disconnected_at) WHERE disconnected_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
+`;
+
+export function openDatabase(path: string): Database {
+  if (path !== ":memory:") {
+    mkdirSync(dirname(path), { recursive: true });
+  }
+
+  const db = new Database(path, { create: true });
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec(SCHEMA);
+  return db;
+}
+
+/**
+ * Sessions left open by a crash are closed as `server_restart` before the
+ * server accepts traffic. A graceful shutdown marks them `server_shutdown`.
+ */
+export function reconcileOpenSessions(db: Database, now = new Date().toISOString()): number {
+  const result = db
+    .query(
+      "UPDATE sessions SET disconnected_at = ?, close_reason = 'server_restart' WHERE disconnected_at IS NULL",
+    )
+    .run(now);
+  return result.changes;
+}
+
+export function countRows(db: Database, table: "secrets" | "clients" | "sessions"): number {
+  const row = db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number } | null;
+  return row?.count ?? 0;
+}
+
+export function isDatabaseEmpty(db: Database): boolean {
+  return (
+    countRows(db, "secrets") === 0 &&
+    countRows(db, "clients") === 0 &&
+    countRows(db, "sessions") === 0
+  );
+}

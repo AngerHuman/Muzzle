@@ -13,7 +13,9 @@ COPY clients/basic ./clients/basic
 RUN chmod +x ./clients/basic/build.sh
 
 ENV API_PORT=8081
-ENV DIST_DIR=/app/dist
+ENV MUZZLE_DB_PATH=/app/data/muzzle.db
+ENV MUZZLE_ARTIFACT_DIR=/app/data/artifacts
+ENV MUZZLE_STATIC_DIR=/app/web/dist
 
 EXPOSE 8081
 
