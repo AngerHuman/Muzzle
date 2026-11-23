@@ -1,0 +1,220 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ApiError,
+  login as apiLogin,
+  logout as apiLogout,
+  fetchSession,
+  type SessionResponse,
+  UNAUTHORIZED_EVENT,
+} from "./api";
+import { Sidebar } from "./components/Sidebar";
+import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
+import { Topbar } from "./components/Topbar";
+import { LogoMark } from "./icons";
+import { ClientsPage } from "./pages/ClientsPage";
+import { LoginPage } from "./pages/LoginPage";
+import { SecretsPage } from "./pages/SecretsPage";
+import type { SessionUser } from "./shared/types";
+import "./index.css";
+
+type AuthState =
+  | { status: "checking" }
+  | { status: "anonymous" }
+  | { status: "authenticated"; user: SessionUser };
+
+type Route = "/login" | "/clients" | "/secrets";
+
+const routeTitles: Record<Exclude<Route, "/login">, string> = {
+  "/clients": "Clients",
+  "/secrets": "Secrets",
+};
+
+function readRoute(): Route {
+  const path = (window.location.pathname.replace(/\/+$/, "") || "/").toLowerCase();
+  if (path === "/secrets") return "/secrets";
+  if (path === "/login") return "/login";
+  return "/clients";
+}
+
+export function App() {
+  const [auth, setAuth] = useState<AuthState>({ status: "checking" });
+  const [route, setRoute] = useState<Route>(readRoute);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastId = useRef(0);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((current) => current.filter((toast) => toast.id !== id));
+  }, []);
+
+  const notify = useCallback<Notify>((title, message, tone = "info") => {
+    toastId.current += 1;
+    const id = toastId.current;
+
+    setToasts((current) => [...current, { id, title, message, tone }]);
+    window.setTimeout(() => {
+      setToasts((current) => current.filter((toast) => toast.id !== id));
+    }, 4_200);
+  }, []);
+
+  const navigate = useCallback((next: Route, options?: { replace?: boolean }) => {
+    if (window.location.pathname !== next) {
+      if (options?.replace) {
+        window.history.replaceState(null, "", next);
+      } else {
+        window.history.pushState(null, "", next);
+      }
+    }
+
+    setRoute(next);
+    setMenuOpen(false);
+    window.scrollTo(0, 0);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    fetchSession()
+      .then((session) => {
+        if (cancelled) return;
+        setAuth(
+          session ? { status: "authenticated", user: session.user } : { status: "anonymous" },
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setAuth({ status: "anonymous" });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setRoute(readRoute());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setAuth({ status: "anonymous" });
+      setRoute("/login");
+      window.history.replaceState(null, "", "/login");
+    };
+
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
+  useEffect(() => {
+    if (window.location.pathname !== route) {
+      window.history.replaceState(null, "", route);
+    }
+  }, [route]);
+
+  useEffect(() => {
+    if (auth.status === "authenticated" && route === "/login") {
+      navigate("/clients", { replace: true });
+    }
+  }, [auth.status, route, navigate]);
+
+  useEffect(() => {
+    const title =
+      auth.status === "authenticated" && route !== "/login"
+        ? `${routeTitles[route]} · Muzzle`
+        : "Sign in · Muzzle";
+    document.title = title;
+  }, [auth.status, route]);
+
+  const handleLogin = useCallback(
+    async (password: string) => {
+      const session: SessionResponse = { ...(await apiLogin(password)), authenticated: true };
+      setAuth({ status: "authenticated", user: session.user });
+      navigate(route === "/secrets" ? "/secrets" : "/clients", { replace: true });
+    },
+    [navigate, route],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiLogout();
+    } catch (error) {
+      if (!(error instanceof ApiError)) {
+        notify("Sign out failed", "The local session was cleared anyway.", "error");
+      }
+    }
+
+    setAuth({ status: "anonymous" });
+    setMenuOpen(false);
+    navigate("/login", { replace: true });
+    notify("Signed out", "Your gateway session has ended.", "info");
+  }, [navigate, notify]);
+
+  if (auth.status === "checking") {
+    return <BootScreen />;
+  }
+
+  if (auth.status === "anonymous") {
+    return (
+      <>
+        <LoginPage onLogin={handleLogin} />
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        path={route}
+        user={auth.user}
+        menuOpen={menuOpen}
+        onNavigate={(path) => navigate(path === "/secrets" ? "/secrets" : "/clients")}
+        onLogout={() => void handleLogout()}
+        onCloseMenu={() => setMenuOpen(false)}
+      />
+
+      <div className="app-main">
+        <Topbar
+          title={route === "/secrets" ? "Secrets" : "Clients"}
+          onOpenMenu={() => setMenuOpen(true)}
+        />
+        <main className="app-content">
+          <div className="page-transition" key={route}>
+            {route === "/secrets" ? <SecretsPage /> : <ClientsPage notify={notify} />}
+          </div>
+        </main>
+      </div>
+
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
+function BootScreen() {
+  return (
+    <div className="boot">
+      <span className="boot__mark">
+        <LogoMark size={30} />
+      </span>
+      <span className="boot__label">Muzzle</span>
+      <span className="boot__bar">
+        <span />
+      </span>
+    </div>
+  );
+}
+
+export default App;
