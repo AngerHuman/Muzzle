@@ -30,8 +30,8 @@ password, a public SPA shell, pairing links, and protected API routes backed by
 an HttpOnly session cookie. The deliberate improvements over the OpenCode
 implementation are a logout endpoint, per-session server-side storage with
 instant revoke, a login rate limit, constant-time password comparison,
-`SameSite=Strict`, and an `Origin` / `Sec-Fetch-Site` check on state-changing
-requests.
+`SameSite=Lax` plus an `Origin` check on every cookie-authenticated request, and
+`Secure` cookies on HTTPS.
 
 - Password source: `MUZZLE_WEB_PASSWORD`.
 - Development without the variable: the demo password is `muzzle`, and it is
@@ -39,12 +39,13 @@ requests.
 - Production without the variable: a random password is generated and printed
   once in the server banner.
 - Cookie: `muzzle_session_<port>` (port suffix prevents collisions when several
-  local instances share a host), `HttpOnly`, `SameSite=Strict`, 12-hour TTL,
-  `Secure` when the request arrives over HTTPS or `X-Forwarded-Proto: https`.
+  local instances share a host), `HttpOnly`, `SameSite=Lax`, host-only, 12-hour
+  TTL, `Secure` when the request arrives over HTTPS or
+  `X-Forwarded-Proto: https`.
 - Login rate limit: 8 failed attempts per IP per minute, then `429` with
   `Retry-After`.
 - Public routes: the SPA shell, `/api/auth/login`, `/api/auth/session`, and
-  `/auth/connect/:code`. `/api/auth/pair` requires a session or Basic auth.
+  `/auth/connect/:code`. `/api/pair` requires a session or Basic auth.
   Everything under `/api/clients` and `/api/secrets` returns `401` without a
   valid session.
 
@@ -58,15 +59,24 @@ MUZZLE_WEB_PASSWORD=... bun run pair
 # or from the repo root: bun run pair:web
 ```
 
-`bun run pair` calls `POST /api/auth/pair` using HTTP Basic auth
-(`muzzle:<password>`) and prints a link valid for five minutes. Opening it in a
-browser consumes the code, sets the session cookie and redirects to `/clients`.
-The link is single-use. The Basic flow is intentionally limited to issuing the
-pairing link, not exposed to the rest of the API.
+`bun run pair` calls `POST /api/pair` using HTTP Basic auth
+(`muzzle:<password>`) and receives `{ code, expires_in }`. It builds the browser
+link itself, so the URL does not depend on the `Host` header sent to the API.
+Opening the link in a browser consumes the five-minute, single-use code, sets
+the session cookie and redirects to `/clients`. Expired or already-used links
+send the browser to the sign-in screen with an explanatory error instead of raw
+JSON. The Basic flow is intentionally limited to issuing the pairing link; the
+browser session is always cookie-based.
 
-Not implemented yet: persistent session storage in SQLite and reverse-proxy
-aware refresh tokens. The current store is intentionally in-memory like the
-rest of the mock API.
+There is intentionally no token/API mode for pairing links: this console is
+same-origin and only needs the browser cookie. The pairing code is kept in
+memory, like OpenCode's pairing cache, and is not written to disk. Sessions are
+also in-memory in this mock, so a server restart logs browsers out.
+
+Deliberate differences from OpenCode's browser session: sessions are
+server-side and revocable (OpenCode uses a stateless HMAC cookie), live for 12
+hours instead of 30 days, and are sent with `Secure` on HTTPS. Persistent
+sessions in SQLite are a later step.
 
 ## Mock API
 
@@ -76,7 +86,7 @@ rest of the mock API.
 | GET    | `/api/auth/session`         | Current session (`401` when signed out)                 |
 | POST   | `/api/auth/login`           | `{ password }` → sets the session cookie                |
 | POST   | `/api/auth/logout`          | Revokes the session and clears the cookie               |
-| POST   | `/api/auth/pair`            | Issues a single-use pairing link (session or Basic)     |
+| POST   | `/api/pair`                 | Issues `{ code, expires_in }` (session or Basic auth)   |
 | GET    | `/auth/connect/:code`       | Consumes the link, sets cookie, redirects to `/clients` |
 | GET    | `/api/clients`              | Seeded clients                                          |
 | POST   | `/api/clients/build`        | Validates the form and creates a client                 |

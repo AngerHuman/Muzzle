@@ -19,8 +19,7 @@ interface SessionResponse extends LoginResponse {
 
 interface PairingResponse {
   code: string;
-  url: string;
-  expiresIn: number;
+  expires_in: number;
 }
 
 const sessions = new Map<string, Session>();
@@ -52,15 +51,6 @@ function createToken(): string {
 
 function createPairingCode(): string {
   return Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
-}
-
-function requestOrigin(req: Request): string {
-  const host = requestHost(req);
-  const protocol =
-    req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() ??
-    new URL(req.url).protocol.replace(":", "");
-
-  return host ? `${protocol}://${host}` : new URL(req.url).origin;
 }
 
 function parseBasicAuth(req: Request): { username: string; password: string } | undefined {
@@ -95,6 +85,19 @@ function sessionCookieName(req: Request): string {
   return port ? `${SESSION_COOKIE_PREFIX}_${port}` : SESSION_COOKIE_PREFIX;
 }
 
+// Cookies are shared across ports on the same host, so cookie auth must be
+// limited to the origin that created the session.
+function isSameOriginRequest(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+
+  try {
+    return new URL(origin).host === requestHost(req);
+  } catch {
+    return false;
+  }
+}
+
 function parseCookie(req: Request, name: string): string | undefined {
   const header = req.headers.get("cookie");
   if (!header) return undefined;
@@ -104,7 +107,13 @@ function parseCookie(req: Request, name: string): string | undefined {
     if (separator === -1) continue;
 
     const key = part.slice(0, separator).trim();
-    if (key === name) return decodeURIComponent(part.slice(separator + 1).trim());
+    if (key !== name) continue;
+
+    try {
+      return decodeURIComponent(part.slice(separator + 1).trim());
+    } catch {
+      return undefined;
+    }
   }
 
   return undefined;
@@ -121,7 +130,7 @@ function sessionCookie(req: Request, token: string, maxAgeSeconds: number): stri
     `${sessionCookieName(req)}=${encodeURIComponent(token)}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Strict",
+    "SameSite=Lax",
     `Max-Age=${maxAgeSeconds}`,
   ];
 
@@ -171,6 +180,12 @@ function recentFailures(ip: string, now = Date.now()): number[] {
   return recent;
 }
 
+function pruneExpiredSessions(now = Date.now()): void {
+  for (const [token, session] of sessions) {
+    if (session.expiresAt <= now) sessions.delete(token);
+  }
+}
+
 function lookupSession(token: string): Session | undefined {
   const session = sessions.get(token);
   if (!session) return undefined;
@@ -185,10 +200,14 @@ function lookupSession(token: string): Session | undefined {
 
 export function getSession(req: Request): Session | undefined {
   const token = parseCookie(req, sessionCookieName(req));
-  return token ? lookupSession(token) : undefined;
+  if (!token || !isSameOriginRequest(req)) return undefined;
+  return lookupSession(token);
 }
 
 export function requireSession(req: Request): Response | undefined {
+  const crossSite = rejectCrossSite(req);
+  if (crossSite) return crossSite;
+
   if (getSession(req)) return undefined;
   return json({ error: "Not authenticated." }, 401);
 }
@@ -215,6 +234,9 @@ export function rejectCrossSite(req: Request): Response | undefined {
 }
 
 export function handleSession(req: Request): Response {
+  const crossSite = rejectCrossSite(req);
+  if (crossSite) return crossSite;
+
   const session = getSession(req);
   if (!session) return json({ error: "Not authenticated." }, 401);
 
@@ -270,6 +292,7 @@ export async function handleLogin(req: Request, ip: string): Promise<Response> {
   }
 
   failedAttempts.delete(ip);
+  pruneExpiredSessions();
 
   const token = createToken();
   const expiresAt = Date.now() + SESSION_TTL_MS;
@@ -293,6 +316,11 @@ export function handleLogout(req: Request): Response {
   if (token) sessions.delete(token);
 
   return json({ ok: true }, 200, { "set-cookie": sessionCookie(req, "", 0) });
+}
+
+function challengeRequest(req: Request): boolean {
+  const mode = req.headers.get("sec-fetch-mode");
+  return mode === undefined || mode === "navigate";
 }
 
 async function isPairingAuthorized(req: Request): Promise<boolean> {
@@ -322,9 +350,9 @@ export async function handlePair(req: Request, ip: string): Promise<Response> {
 
   if (!(await isPairingAuthorized(req))) {
     failedAttempts.set(ip, [...failures, now]);
-    return json({ error: "Not authenticated." }, 401, {
-      "www-authenticate": `Basic realm="Muzzle", charset="UTF-8"`,
-    });
+    const headers = new Headers();
+    if (challengeRequest(req)) headers.set("www-authenticate", 'Basic realm="Muzzle"');
+    return json({ error: "Not authenticated." }, 401, headers);
   }
 
   failedAttempts.delete(ip);
@@ -343,23 +371,37 @@ export async function handlePair(req: Request, ip: string): Promise<Response> {
 
   const body: PairingResponse = {
     code,
-    url: `${requestOrigin(req)}/auth/connect/${code}`,
-    expiresIn: PAIRING_TTL_MS / 1000,
+    expires_in: PAIRING_TTL_MS / 1000,
   };
 
   return json(body);
 }
 
 export function handlePairConnect(req: Request, code: string): Response {
-  const expiresAt = pairingCodes.get(code);
+  // Pairing links are a browser flow. The Accept check only chooses how an
+  // expired link is reported: back to the SPA, or a JSON error for scripts.
+  const browser = req.headers.get("accept")?.includes("text/html") === true;
+  const codeExpiresAt = pairingCodes.get(code);
 
-  if (!expiresAt || expiresAt <= Date.now()) {
+  if (!codeExpiresAt || codeExpiresAt <= Date.now()) {
     pairingCodes.delete(code);
-    return json({ error: "Pairing link expired or already used." }, 401);
+
+    if (!browser) {
+      return json({ error: "Pairing link expired or already used." }, 401);
+    }
+
+    return new Response(null, {
+      status: 303,
+      headers: {
+        location: "/login?pairing=expired",
+        "cache-control": "no-store",
+      },
+    });
   }
 
   // A pairing code is single-use.
   pairingCodes.delete(code);
+  pruneExpiredSessions();
 
   const token = createToken();
   const sessionExpiresAt = Date.now() + SESSION_TTL_MS;
@@ -370,6 +412,7 @@ export function handlePairConnect(req: Request, code: string): Response {
     headers: {
       location: "/clients",
       "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
       "set-cookie": sessionCookie(req, token, SESSION_TTL_MS / 1000),
     },
   });

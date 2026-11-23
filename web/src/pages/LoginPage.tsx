@@ -30,11 +30,21 @@ export function LoginPage({ onLogin }: { onLogin: (password: string) => Promise<
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+
+    return new URLSearchParams(window.location.search).get("pairing") === "expired"
+      ? "This pairing link has expired or was already used. Generate a new one with bun run pair."
+      : null;
+  });
   const passwordRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     passwordRef.current?.focus();
+
+    if (window.location.search) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
   }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {

@@ -24,7 +24,7 @@ const authorization = Buffer.from(`muzzle:${password}`).toString("base64");
 
 let response: Response;
 try {
-  response = await fetch(`${baseUrl}/api/auth/pair`, {
+  response = await fetch(`${baseUrl}/api/pair`, {
     method: "POST",
     headers: { authorization: `Basic ${authorization}` },
   });
@@ -34,18 +34,19 @@ try {
 }
 
 const payload = (await response.json().catch(() => null)) as {
-  url?: string;
-  expiresIn?: number;
+  code?: string;
+  expires_in?: number;
   error?: string;
 } | null;
 
-if (!response.ok || !payload?.url) {
+if (!response.ok || !payload?.code) {
   console.error(payload?.error ?? `Pairing request failed with status ${response.status}.`);
   process.exit(1);
 }
 
-const minutes = Math.round((payload.expiresIn ?? 300) / 60);
+const link = new URL(`/auth/connect/${payload.code}`, baseUrl).href;
+const minutes = Math.round((payload.expires_in ?? 300) / 60);
 
-console.log(`\n  Muzzle pairing link (valid for ${minutes} minutes):\n`);
-console.log(`  ${payload.url}\n`);
-console.log("  Open it in a browser. The link can only be used once.\n");
+console.log(`\n  Open a link to connect. Links work once and expire in ${minutes} minutes.\n`);
+console.log(`  ${link}\n`);
+console.log("  Opening it in a browser signs it in and redirects to the console.\n");
