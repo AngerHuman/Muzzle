@@ -1,6 +1,7 @@
 import type { Api } from "./api";
 import { HttpApi } from "./api/http";
 import { type Config, getConfig } from "./config";
+import { readLines } from "./framing";
 import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
@@ -61,7 +62,9 @@ function getState() {
   return state;
 }
 
-for await (const line of console) {
+for await (const line of readLines(Bun.stdin.stream(), {
+  onOversized: (bytes) => log(`Incoming message exceeded ${bytes} bytes, discarding`),
+})) {
   const msg = safeParse<ToolCall>(line, log);
   if (!msg) continue;
 
