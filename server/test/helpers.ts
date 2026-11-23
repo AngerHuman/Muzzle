@@ -1,0 +1,235 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ServerConfig } from "../src/config";
+import { type MuzzleServer, startMuzzleServer } from "../src/index";
+import type { BuildClientResponse, ClientRecord } from "../src/types";
+
+export interface TestContext {
+  instance: MuzzleServer;
+  baseUrl: string;
+  wsUrl: string;
+  dir: string;
+  staticDir: string;
+  password: string;
+  cookie: string;
+  api(path: string, init?: RequestInit): Promise<Response>;
+  login(password?: string): Promise<string>;
+  loginAttempt(password: string): Promise<Response>;
+  buildMockClient(name?: string): Promise<{
+    client: ClientRecord;
+    token: string;
+    fileName: string;
+  }>;
+  cleanup(): Promise<void>;
+}
+
+const TEST_PASSWORD = "test-password";
+
+export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Promise<TestContext> {
+  const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-test-"));
+  const staticDir = join(dir, "static");
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(
+    join(staticDir, "index.html"),
+    '<!doctype html><html><body><div id="root">SPA-INDEX</div></body></html>',
+  );
+  mkdirSync(join(staticDir, "assets"), { recursive: true });
+  writeFileSync(join(staticDir, "assets", "app.js"), "console.log('spa');");
+
+  const instance = await startMuzzleServer({
+    port: 0,
+    password: TEST_PASSWORD,
+    dbPath: join(dir, "muzzle.db"),
+    artifactDir: join(dir, "artifacts"),
+    staticDir,
+    buildMock: true,
+    seedDemo: false,
+    heartbeatIntervalMs: 30_000,
+    sessionTimeoutMs: 90_000,
+    ...overrides,
+  });
+
+  const port = instance.server.port;
+  if (port === undefined) {
+    await instance.stop();
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error("Server did not bind a TCP port");
+  }
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const ctx: TestContext = {
+    instance,
+    baseUrl,
+    wsUrl: `ws://127.0.0.1:${port}`,
+    dir,
+    staticDir,
+    password: overrides.password ?? TEST_PASSWORD,
+    cookie: "",
+    api(path, init) {
+      const headers = new Headers(init?.headers);
+      if (ctx.cookie) headers.set("cookie", ctx.cookie);
+      if (init?.body && !headers.has("content-type")) {
+        headers.set("content-type", "application/json");
+      }
+      return fetch(`${baseUrl}${path}`, { ...init, headers });
+    },
+    async login(password = ctx.password) {
+      const response = await ctx.loginAttempt(password);
+      if (response.status !== 200) {
+        throw new Error(`Login failed: ${response.status} ${await response.text()}`);
+      }
+      const setCookie = response.headers.get("set-cookie") ?? "";
+      ctx.cookie = setCookie.split(";")[0] ?? "";
+      return ctx.cookie;
+    },
+    loginAttempt(password) {
+      return fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+    },
+    async buildMockClient(name = `client-${crypto.randomUUID().slice(0, 8)}`) {
+      const response = await ctx.api("/api/clients/build", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          baseUrl: "http://127.0.0.1",
+          port,
+          target: "bun-linux-x64",
+        }),
+      });
+      if (response.status !== 201) {
+        throw new Error(`Build failed: ${response.status} ${await response.text()}`);
+      }
+
+      const body = (await response.json()) as BuildClientResponse;
+      const artifactResponse = await ctx.api(`/api/clients/${body.client.id}/download`);
+      if (artifactResponse.status !== 200) {
+        throw new Error(`Download failed: ${artifactResponse.status}`);
+      }
+
+      const artifact = (await artifactResponse.json()) as { runtime: { token: string } };
+      return {
+        client: body.client,
+        token: artifact.runtime.token,
+        fileName: body.fileName,
+      };
+    },
+    async cleanup() {
+      await instance.stop();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+
+  return ctx;
+}
+
+export interface WsConnection {
+  ws: WebSocket;
+  messages: unknown[];
+  opened: Promise<void>;
+  closed: Promise<{ code: number; reason: string }>;
+  waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs?: number): Promise<T>;
+  close(code?: number, reason?: string): void;
+}
+
+export function connectWs(
+  url: string,
+  options?: { headers?: Record<string, string> },
+): WsConnection {
+  const ws = new WebSocket(url, options);
+  const messages: unknown[] = [];
+
+  ws.addEventListener("message", (event) => {
+    try {
+      messages.push(JSON.parse(String(event.data)));
+    } catch {
+      messages.push(event.data);
+    }
+  });
+
+  const opened = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("WebSocket open timeout")), 2_000);
+    ws.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      "error",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("WebSocket error before open"));
+      },
+      { once: true },
+    );
+  });
+
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+    ws.addEventListener("close", (event) => {
+      resolve({ code: event.code, reason: event.reason });
+    });
+  });
+
+  return {
+    ws,
+    messages,
+    opened,
+    closed,
+    async waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs = 2_000): Promise<T> {
+      const started = Date.now();
+      while (Date.now() - started < timeoutMs) {
+        const found = messages.find(predicate);
+        if (found !== undefined) return found as T;
+        await Bun.sleep(5);
+      }
+      throw new Error(`Timed out waiting for a WebSocket message: ${JSON.stringify(messages)}`);
+    },
+    close(code = 1000, reason = "done") {
+      ws.close(code, reason);
+    },
+  };
+}
+
+export function closeCodeFor(url: string): Promise<{ code: number; reason: string }> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const timer = setTimeout(() => reject(new Error("WebSocket close timeout")), 2_000);
+
+    ws.addEventListener("close", (event) => {
+      clearTimeout(timer);
+      resolve({ code: event.code, reason: event.reason });
+    });
+    ws.addEventListener("error", () => {
+      // A rejected upgrade still produces a close event with the close code.
+    });
+  });
+}
+
+export function adminWsUrl(ctx: TestContext, password = ctx.password): string {
+  const token = Buffer.from(`operator:${password}`).toString("base64");
+  return `${ctx.wsUrl}/ws?role=admin&auth_token=${encodeURIComponent(token)}`;
+}
+
+export function basicAuth(password = TEST_PASSWORD): string {
+  return `Basic ${Buffer.from(`operator:${password}`).toString("base64")}`;
+}
+
+export async function waitFor(
+  check: () => Promise<boolean> | boolean,
+  timeoutMs = 2_000,
+): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await check()) return;
+    await Bun.sleep(5);
+  }
+  throw new Error("Timed out waiting for a condition");
+}
+
+export { TEST_PASSWORD };

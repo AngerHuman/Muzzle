@@ -1,30 +1,95 @@
-export interface Config {
-  api: {
-    port: number;
-  };
-  build: {
-    script: string;
-  };
-  vault: {
-    seedFilePath?: string;
-  };
+import { fileURLToPath } from "node:url";
+
+export type PasswordSource = "env" | "demo" | "generated";
+
+export interface ServerConfig {
+  port: number;
+  username: string;
+  password: string;
+  passwordSource: PasswordSource;
+  dbPath: string;
+  artifactDir: string;
+  buildScript: string;
+  buildMock: boolean;
+  staticDir: string;
+  corsOrigins: string[];
+  heartbeatIntervalMs: number;
+  sessionTimeoutMs: number;
+  seedFilePath?: string;
+  seedDemo: boolean;
 }
 
-export function getConfig({
-  apiPort = Number(process.env.API_PORT ?? 8081),
-  seedFilePath = process.env.VAULT_SEED_FILE_PATH ?? process.env.INITIAL_CONFIG_PATH,
-  script = process.env.CLIENT_BUILD_SCRIPT ??
-    new URL("../../clients/basic/build.sh", import.meta.url).pathname,
-} = {}): Config {
+export type ConfigOverrides = Partial<ServerConfig>;
+
+const DEFAULT_BUILD_SCRIPT = fileURLToPath(
+  new URL("../../clients/basic/build.sh", import.meta.url),
+);
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function boolEnv(raw: string | undefined): boolean {
+  if (!raw) return false;
+  return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
+}
+
+function generatePassword(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return Buffer.from(bytes).toString("base64url");
+}
+
+function resolvePassword(
+  env: Record<string, string | undefined>,
+  overrides: ConfigOverrides,
+): { password: string; passwordSource: PasswordSource } {
+  if (overrides.password !== undefined) {
+    return {
+      password: overrides.password,
+      passwordSource: overrides.passwordSource ?? "env",
+    };
+  }
+
+  const configured = env.MUZZLE_WEB_PASSWORD?.trim() || env.MUZZLE_SERVER_PASSWORD?.trim();
+  if (configured) return { password: configured, passwordSource: "env" };
+
+  if ((env.NODE_ENV ?? "development") !== "production") {
+    return { password: "muzzle", passwordSource: "demo" };
+  }
+
+  return { password: generatePassword(), passwordSource: "generated" };
+}
+
+export function loadConfig(
+  overrides: ConfigOverrides = {},
+  env: Record<string, string | undefined> = process.env,
+): ServerConfig {
+  const { password, passwordSource } = resolvePassword(env, overrides);
+  const corsRaw = env.MUZZLE_CORS_ORIGIN ?? "http://localhost:3000,http://localhost:5173";
+
   return {
-    api: {
-      port: apiPort,
-    },
-    build: {
-      script,
-    },
-    vault: {
-      seedFilePath,
-    },
+    port: overrides.port ?? positiveInt(env.API_PORT, 8081),
+    username: overrides.username ?? (env.MUZZLE_WEB_USERNAME?.trim() || "operator"),
+    password,
+    passwordSource,
+    dbPath: overrides.dbPath ?? (env.MUZZLE_DB_PATH?.trim() || "./data/muzzle.db"),
+    artifactDir: overrides.artifactDir ?? (env.MUZZLE_ARTIFACT_DIR?.trim() || "./data/artifacts"),
+    buildScript: overrides.buildScript ?? (env.MUZZLE_BUILD_SCRIPT?.trim() || DEFAULT_BUILD_SCRIPT),
+    buildMock: overrides.buildMock ?? boolEnv(env.MUZZLE_BUILD_MOCK),
+    staticDir: overrides.staticDir ?? (env.MUZZLE_STATIC_DIR?.trim() || "web/dist"),
+    corsOrigins:
+      overrides.corsOrigins ??
+      corsRaw
+        .split(",")
+        .map((origin) => origin.trim())
+        .filter(Boolean),
+    heartbeatIntervalMs:
+      overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000),
+    sessionTimeoutMs:
+      overrides.sessionTimeoutMs ?? positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000),
+    seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
+    seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
   };
 }

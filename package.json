@@ -7,6 +7,8 @@
   ],
   "scripts": {
     "dev:server": "bun --watch server/src/index.ts",
+    "start": "bun server/src/index.ts",
+    "seed": "bun server/src/seed.ts",
     "dev:web": "bun --cwd web dev",
     "build:client": "./clients/basic/build.sh",
     "check": "biome check .",

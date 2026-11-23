@@ -1,0 +1,167 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { basicAuth, makeTestServer, type TestContext } from "./helpers";
+
+let ctx: TestContext;
+
+beforeAll(async () => {
+  ctx = await makeTestServer();
+});
+
+afterAll(async () => {
+  await ctx.cleanup();
+});
+
+beforeEach(async () => {
+  await ctx.login();
+});
+
+describe("health and authentication", () => {
+  test("GET /api/health is public", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/health`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, mock: true });
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
+  test("wrong password returns 401 with a JSON error", async () => {
+    const response = await ctx.loginAttempt("wrong-password");
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Incorrect password." });
+  });
+
+  test("login sets the session cookie and returns the user", async () => {
+    const response = await ctx.loginAttempt(ctx.password);
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()) as {
+      user: { name: string; role: string };
+      expiresAt: string;
+    };
+    expect(body.user).toEqual({ name: "operator", role: "Administrator" });
+    expect(Number.isNaN(Date.parse(body.expiresAt))).toBe(false);
+
+    const cookie = response.headers.get("set-cookie") ?? "";
+    expect(cookie).toContain("muzzle_session=");
+    expect(cookie).toContain("Path=/");
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Strict");
+    expect(cookie).toContain("Max-Age=43200");
+  });
+
+  test("the session cookie becomes Secure behind an HTTPS proxy", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-proto": "https",
+      },
+      body: JSON.stringify({ password: ctx.password }),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("set-cookie") ?? "").toContain("Secure");
+  });
+
+  test("session endpoint returns the authenticated user", async () => {
+    const response = await ctx.api("/api/auth/session");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      authenticated: boolean;
+      user: { name: string; role: string };
+      expiresAt: string;
+    };
+    expect(body.authenticated).toBe(true);
+    expect(body.user.name).toBe("operator");
+    expect(Number.isNaN(Date.parse(body.expiresAt))).toBe(false);
+  });
+
+  test("session endpoint rejects anonymous requests", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/session`);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Not authenticated." });
+  });
+
+  test("HTTP Basic is accepted on API routes", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      headers: { authorization: basicAuth() },
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { authenticated: boolean };
+    expect(body.authenticated).toBe(true);
+  });
+
+  test("logout clears the cookie and invalidates the session", async () => {
+    const cookie = ctx.cookie;
+    const response = await ctx.api("/api/auth/logout", { method: "POST" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(response.headers.get("set-cookie") ?? "").toContain("Max-Age=0");
+
+    const after = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      headers: { cookie },
+    });
+    expect(after.status).toBe(401);
+  });
+
+  test("missing password returns 400", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Password is required." });
+  });
+
+  test("malformed JSON returns 400", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not-json",
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Expected a JSON request body." });
+  });
+
+  test("admin API routes reject anonymous requests", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/clients`);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Not authenticated." });
+  });
+
+  test("the server works with an in-memory database", async () => {
+    const memory = await makeTestServer({ dbPath: ":memory:" });
+    try {
+      await memory.login();
+      const response = await memory.api("/api/clients");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual([]);
+    } finally {
+      await memory.cleanup();
+    }
+  });
+});
+
+describe("login rate limiting", () => {
+  test("nine failed attempts in a minute return 429 with Retry-After", async () => {
+    const limited = await makeTestServer();
+
+    try {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const response = await limited.loginAttempt("wrong");
+        expect(response.status).toBe(401);
+      }
+
+      const blocked = await limited.loginAttempt("wrong");
+      expect(blocked.status).toBe(429);
+      expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect(await blocked.json()).toEqual({
+        error: "Too many sign-in attempts. Try again in a minute.",
+      });
+
+      const evenCorrect = await limited.loginAttempt(limited.password);
+      expect(evenCorrect.status).toBe(429);
+    } finally {
+      await limited.cleanup();
+    }
+  });
+});

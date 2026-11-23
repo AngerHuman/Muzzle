@@ -1,0 +1,137 @@
+import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import type { ServerConfig } from "../config";
+import { HttpError } from "../errors";
+import type { BuildTarget } from "../types";
+
+export interface ArtifactBuildInput {
+  config: ServerConfig;
+  clientId: string;
+  name: string;
+  target: BuildTarget;
+  baseUrl: string;
+  token: string;
+  fileName: string;
+  createdAt: string;
+}
+
+export class BuildQueue {
+  private running = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly limit = 2) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await task();
+    } finally {
+      this.release();
+    }
+  }
+
+  private acquire(): Promise<void> {
+    if (this.running < this.limit) {
+      this.running += 1;
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      this.waiters.push(resolve);
+    });
+  }
+
+  private release(): void {
+    const next = this.waiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    this.running -= 1;
+  }
+}
+
+function redact(text: string, token: string): string {
+  return token.length > 0 ? text.split(token).join("[redacted]") : text;
+}
+
+function tail(text: string, max = 4_000): string {
+  const trimmed = text.trim();
+  return trimmed.length > max ? trimmed.slice(trimmed.length - max) : trimmed;
+}
+
+function removeIfPresent(path: string): void {
+  try {
+    if (existsSync(path)) unlinkSync(path);
+  } catch {
+    // Best effort cleanup of a partial artifact.
+  }
+}
+
+/**
+ * Builds the client artifact. The raw token is only ever passed to the build
+ * script through the environment (or embedded in the mock manifest).
+ */
+export async function buildArtifact(input: ArtifactBuildInput): Promise<number> {
+  mkdirSync(input.config.artifactDir, { recursive: true });
+  const outfile = join(input.config.artifactDir, input.fileName);
+
+  if (input.config.buildMock) {
+    const manifest = {
+      $schema: "https://muzzle.local/schemas/client-artifact/v0",
+      mock: true,
+      client: {
+        id: input.clientId,
+        name: input.name,
+        target: input.target,
+        createdAt: input.createdAt,
+      },
+      runtime: {
+        baseUrl: input.baseUrl,
+        token: input.token,
+        tokenEmbedded: true,
+      },
+      generatedAt: new Date().toISOString(),
+    };
+
+    await Bun.write(outfile, `${JSON.stringify(manifest, null, 2)}\n`);
+    return statSync(outfile).size;
+  }
+
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    BUN_BIN: process.execPath,
+    BASE_URL: input.baseUrl,
+    TOKEN: input.token,
+    OUTFILE: outfile,
+    BUILD_TARGET: input.target,
+  };
+  delete env.MUZZLE_WEB_PASSWORD;
+  delete env.MUZZLE_SERVER_PASSWORD;
+
+  const proc = Bun.spawn(["sh", input.config.buildScript], {
+    env,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+
+  const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+
+  if (exitCode !== 0) {
+    removeIfPresent(outfile);
+    const withoutToken = redact(stderr, input.token);
+    const detail = tail(redact(withoutToken, input.config.password));
+    throw new HttpError(
+      502,
+      detail
+        ? `Client build failed (exit ${exitCode}): ${detail}`
+        : `Client build failed (exit ${exitCode}).`,
+    );
+  }
+
+  if (!existsSync(outfile)) {
+    throw new HttpError(502, "Client build finished without producing an artifact.");
+  }
+
+  return statSync(outfile).size;
+}
