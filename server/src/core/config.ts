@@ -22,7 +22,7 @@ export interface ServerConfig {
 export type ConfigOverrides = Partial<ServerConfig>;
 
 const DEFAULT_BUILD_SCRIPT = fileURLToPath(
-  new URL("../../clients/basic/build.sh", import.meta.url),
+  new URL("../../../clients/basic/build.sh", import.meta.url),
 );
 
 function positiveInt(raw: string | undefined, fallback: number): number {

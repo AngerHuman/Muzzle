@@ -5,8 +5,10 @@
 и стандартном JavaScript. В `server/package.json` нет ни одной runtime-зависимости.
 Проверено на Bun 1.4.4.
 
-Это baseline-вариант для сравнения с NestJS и Hono: весь роутинг, парсинг cookie,
-валидация, CORS, статика и WebSocket-протокол написаны руками.
+Это вариант с **feature-sliced / vertical slices** организацией для сравнения с
+NestJS и Hono: весь роутинг, парсинг cookie, валидация, CORS, статика и
+WebSocket-протокол написаны руками, а код разложен по вертикальным срезам
+`features/*` поверх общего `core/`.
 
 > Старый MCP-контракт (`POST /build`, `GET /_temp/secret*`) удалён. Клиентский
 > протокол будет проектироваться отдельно; сейчас хаб только учитывает
@@ -24,20 +26,21 @@
                │ HTTP + cookie muzzle_session
                ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ Bun.serve                                                    │
+│ Bun.serve (server/src/app.ts)                                │
 │                                                              │
 │  fetch(req, server)                                          │
 │    ├─ OPTIONS ──────────────► CORS preflight                 │
-│    ├─ /api/* ───────────────► Router (ручной match)          │
-│    │                           ├─ Auth (cookie/Basic)        │
-│    │                           ├─ services/clients.ts        │
-│    │                           ├─ services/secrets.ts        │
-│    │                           ├─ services/sessions.ts       │
-│    │                           ├─ services/build.ts          │
-│    │                           └─ services/stats.ts          │
-│    ├─ /ws ──────────────────► server.upgrade() ──► Hub       │
-│    └─ всё остальное ────────► static / SPA fallback          │
+│    ├─ /api/* ───────────────► Router (feature route tables)  │
+│    │                           ├─ features/health            │
+│    │                           ├─ features/auth              │
+│    │                           ├─ features/clients           │
+│    │                           ├─ features/secrets           │
+│    │                           ├─ features/sessions          │
+│    │                           └─ features/stats             │
+│    ├─ /ws ──────────────────► features/hub ──► server.upgrade│
+│    └─ всё остальное ────────► features/static / SPA fallback │
 │                                                              │
+│  core/ (config, db, http, ws, crypto, errors)                │
 │  bun:sqlite (WAL, foreign_keys, busy_timeout)                │
 │    secrets, clients, sessions, admin_sessions                │
 └─────────────────────────────────────────────────────────────┘
@@ -51,25 +54,31 @@
 
 ### Поток HTTP-запроса
 
-1. `Router.handle()` разбирает `URL` и метод.
-2. Для защищённых маршрутов `Auth.sessionFromRequest()` проверяет cookie
+1. `app.ts` разбирает `URL` и метод, обрабатывает `OPTIONS`, `/ws`, `/api/*` и
+   статику.
+2. Роутер (`core/http/router.ts`) выбирает маршрут из таблиц, которые
+   зарегистрировали фичи. Статический сегмент приоритетнее параметра; если путь
+   совпал, а метод нет — `405` с `Allow`.
+3. Для защищённых маршрутов `requireAdmin()` из `features/auth` проверяет cookie
    `muzzle_session` или HTTP Basic.
-3. Валидация тела и полей выполняется вручную в `services/validation.ts`.
-4. Сервис читает/пишет SQLite синхронно через `bun:sqlite`.
-5. Ответ сериализуется в JSON, ошибки всегда имеют вид `{ "error": "..." }`.
-6. Все API-ответы получают `cache-control: no-store`; для разрешённого Origin
+4. Валидация тела и полей выполняется в `validation.ts` соответствующей фичи.
+5. Сервис фичи читает/пишет SQLite через свой `repository.ts` синхронно, через
+   `bun:sqlite`.
+6. Ответ сериализуется в JSON, ошибки всегда имеют вид `{ "error": "..." }`.
+7. Все API-ответы получают `cache-control: no-store`; для разрешённого Origin
    добавляются CORS-заголовки с `Access-Control-Allow-Credentials: true`.
 
 ### Поток WebSocket
 
-1. `GET /ws?role=...` приходит в обычный `fetch`.
+1. `GET /ws?role=...` приходит в обычный `fetch`; `app.ts` передаёт его в
+   `features/hub/routes.ts`.
 2. Для client проверяется SHA-256 токена по `clients.token_hash` и
    `revoked_at IS NULL`. Невалидный токен всё равно апгрейдится, после чего
    сокет закрывается кодом `4401`.
 3. Для admin проверяется cookie, `?auth_token=<base64(user:password)>` или
    HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.
-4. `Hub` создаёт строку в `sessions`, отправляет `welcome`/`snapshot` и
-   рассылает события админам.
+4. `features/hub/service.ts` создаёт строку в `sessions`, отправляет
+   `welcome`/`snapshot` и рассылает события админам.
 5. Heartbeat: сервер шлёт WS ping-фреймы каждые
    `MUZZLE_SESSION_HEARTBEAT_MS`; клиент отвечает pong. Sweeper раз в
    `min(15 s, timeout / 3)` закрывает молчащие сокеты кодом `4408`.
@@ -84,39 +93,183 @@ server/
 ├── tsconfig.json
 ├── README.md
 ├── src/
-│   ├── index.ts              # bootstrap, Bun.serve, banner, signals
-│   ├── config.ts             # env -> ServerConfig
-│   ├── db.ts                 # schema, PRAGMA, reconcileOpenSessions
-│   ├── auth.ts               # cookie/Basic, admin_sessions, rate limit
-│   ├── crypto.ts             # SHA-256, random hex/base64url, constant time
-│   ├── errors.ts             # HttpError
-│   ├── types.ts              # контракт UI
-│   ├── ws.ts                 # Hub: sockets, heartbeat, snapshot, broadcast
+│   ├── app.ts                # composition root: db, auth, hub, feature routers, Bun.serve
+│   ├── index.ts              # entry point, banner, SIGINT/SIGTERM
 │   ├── seed.ts               # demo seed + CLI
-│   ├── http/
-│   │   ├── router.ts         # ручной роутинг и все endpoint'ы
-│   │   ├── body.ts           # JSON body, IP, path helpers
-│   │   ├── response.ts       # json/error/CORS/preflight
-│   │   └── static.ts         # безопасное разрешение файлов + SPA fallback
-│   └── services/
-│       ├── clients.ts        # clients CRUD, токены, артефакты
-│       ├── secrets.ts        # secrets CRUD, маскирование, импорт
-│       ├── sessions.ts       # история сессий, heartbeat, reconcile
-│       ├── stats.ts          # агрегаты для /api/stats и snapshot
-│       ├── build.ts          # mock/real build + очередь на 2
-│       └── validation.ts     # ручная валидация входных данных
+│   ├── core/                 # общая инфраструктура, не знает про фичи
+│   │   ├── config.ts         # env -> ServerConfig
+│   │   ├── crypto.ts         # SHA-256, random hex/base64url, constant time
+│   │   ├── db.ts             # schema, PRAGMA, reconcileOpenSessions
+│   │   ├── errors.ts         # HttpError
+│   │   ├── validation.ts     # общие примитивы валидации
+│   │   ├── ws.ts             # WS transport helpers
+│   │   └── http/
+│   │       ├── body.ts       # JSON body, IP, path helpers
+│   │       ├── response.ts   # json/error/CORS/preflight/errorResponse
+│   │       └── router.ts     # method-aware route table, decodeParam
+│   └── features/
+│       ├── auth/             # cookie/Basic, admin_sessions, rate limit
+│       │   ├── index.ts      # публичный API фичи
+│       │   ├── routes.ts     # /api/auth/*
+│       │   ├── service.ts    # Auth, cookie helpers, requireAdmin
+│       │   ├── repository.ts # admin_sessions SQL
+│       │   └── types.ts
+│       ├── clients/          # clients CRUD, токены, артефакты, build queue
+│       │   ├── index.ts
+│       │   ├── routes.ts
+│       │   ├── service.ts
+│       │   ├── repository.ts
+│       │   ├── build.ts
+│       │   ├── validation.ts
+│       │   └── types.ts
+│       ├── secrets/          # secrets CRUD, маскирование, импорт
+│       │   ├── index.ts
+│       │   ├── routes.ts
+│       │   ├── service.ts
+│       │   ├── repository.ts
+│       │   ├── validation.ts
+│       │   └── types.ts
+│       ├── sessions/         # история сессий, heartbeat, reconcile
+│       │   ├── index.ts
+│       │   ├── routes.ts
+│       │   ├── service.ts
+│       │   ├── repository.ts
+│       │   └── types.ts
+│       ├── hub/              # WS transport, presence, snapshot, broadcast
+│       │   ├── index.ts
+│       │   ├── routes.ts     # /ws upgrade + auth
+│       │   ├── service.ts    # Hub
+│       │   └── types.ts
+│       ├── health/           # GET /api/health
+│       │   ├── index.ts
+│       │   └── routes.ts
+│       ├── static/           # статика + SPA fallback
+│       │   ├── index.ts
+│       │   ├── routes.ts
+│       │   └── service.ts
+│       └── stats/            # агрегаты для /api/stats и snapshot
+│           ├── index.ts
+│           ├── routes.ts
+│           ├── service.ts
+│           └── types.ts
 └── test/
     ├── helpers.ts
+    ├── architecture.test.ts
     ├── auth.test.ts
     ├── secrets.test.ts
     ├── clients.test.ts
     ├── ws.test.ts
-    └── static.test.ts
+    ├── static.test.ts
+    ├── config.test.ts
+    └── seed.test.ts
 ```
+
+Feature-local unit-тесты лежат рядом с кодом:
+`server/src/features/*/*.test.ts`.
 
 ---
 
-## 3. Конфигурация
+## 3. Организация кода
+
+Сервер нарезан на **вертикальные срезы (features)**. Каждая фича владеет своим
+HTTP-маршрутом, сервисом, SQL-репозиторием и типами; общая инфраструктура
+вынесена в `core/`. `app.ts` — единственное место, которое знает все фичи
+одновременно.
+
+### Правило зависимостей
+
+```text
+                    app.ts / index.ts / seed.ts
+                    (composition root)
+                         │  регистрирует и связывает
+        ┌────────────────┼────────────────┐
+        ▼                ▼                ▼
+  features/auth    features/clients   features/...
+        │                │
+        │  только через features/<name>/index.ts
+        └────────┬───────┘
+                 ▼
+               core/  (config, db, http, ws, crypto, errors)
+```
+
+Точное правило:
+
+1. `core/*` **не импортирует** `features/*`, `app.ts`, `index.ts`, `seed.ts`.
+   Core смотрит только внутрь себя (плюс `bun:*`, `node:*`).
+2. Файл из `features/<A>/` может импортировать другую фичу **только** через
+   `features/<B>/index.ts` (`../<B>` или `../<B>/index.ts`). Deep-import
+   `../<B>/service`, `../<B>/types` запрещён — в том числе type-only.
+3. Фичи **не импортируют** composition root (`app.ts`, `index.ts`, `seed.ts`).
+   Зависимость всегда направлена от composition к фичам и от фич к core.
+4. Внутри фичи слои идут в одну сторону: `routes.ts` → `service.ts` →
+   `repository.ts`. `repository.ts` знает SQL и `Database`, `service.ts` —
+   доменную логику, `routes.ts` — HTTP, auth, валидацию и события.
+5. Публичный API фичи — только `index.ts`. Если функция нужна снаружи, она
+   экспортируется оттуда; всё остальное считается внутренним.
+
+Правило проверяется тестом, а не компилятором: TypeScript не умеет запрещать
+импорт по пути. Поэтому `server/test/architecture.test.ts` сканирует все `.ts`
+в `server/src`, извлекает относительные импорты и падает на нарушениях.
+
+### Куда добавлять изменения
+
+| Задача                      | Где менять                                                                                                                                                                                                                       |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Новый HTTP endpoint         | `features/<name>/routes.ts` (зарегистрировать маршрут), при необходимости `service.ts`/`repository.ts`/`types.ts`, затем тест. Новая предметная область — новая папка `features/<name>/` с `index.ts` и регистрацией в `app.ts`. |
+| Новое WS-сообщение          | `features/hub/service.ts` (ветка в `message()`), `features/hub/types.ts`, README с протоколом и тест в `server/test/ws.test.ts`. Если сообщение относится к другой фиче — вызывать её публичный API из `index.ts`.               |
+| Новая политика секретов     | `features/secrets/validation.ts` (правила входа) и `features/secrets/service.ts` (маскирование, режимы, импорт). `repository.ts` меняется только если нужна новая колонка/запрос.                                                |
+| Новый storage adapter       | `core/db.ts` (открытие/схема) и `repository.ts` соответствующей фичи. Сервисы и маршруты не должны знать про SQL; при замене SQLite меняются только репозитории и `core/db.ts`.                                                  |
+| Новая общая HTTP/WS-утилита | `core/http/*` или `core/ws.ts`, если она не знает про предметную область. Если знает — она остаётся в соответствующей фиче.                                                                                                      |
+| Новая фича                  | Папка `features/<name>/` с `index.ts`, `routes.ts`, `service.ts`, `repository.ts`, `types.ts`; регистрация в `app.ts`; архитектурный тест подхватит её автоматически.                                                            |
+
+### Что эта организация делает простым
+
+- **Discoverability.** Всё про auth лежит в `features/auth`, всё про клиентов —
+  в `features/clients`. Не нужно прыгать между старыми `services/`,
+  `http/router.ts` и `types.ts`.
+- **Локальные изменения.** Новый endpoint обычно трогает 2–3 файла одной фичи
+  плюс тест. Канареечный `GET /api/clients/:id` — ровно такой случай.
+- **Unit-тесты без сервера.** `service.ts` и `validation.ts` можно тестировать
+  с `:memory:` БД и обычными объектами, не поднимая `Bun.serve`.
+- **Удаление/замена фичи.** Удалили папку и регистрацию в `app.ts` — остальные
+  фичи не знают о внутренностях.
+- **Явные зависимости.** Если фиче нужен hub или sessions, это видно по
+  импорту из `index.ts`, а не по глобальному `Router`.
+
+### Что эта организация делает дорогим
+
+- **Cross-cutting изменения.** Auth guard, формат ошибок, CORS, presence и
+  общие типы проходят через несколько фич. Изменение контракта `ClientRecord`
+  задевает clients, hub, stats и тесты.
+- **Широкие публичные API.** `stats` и `hub` читают данные из clients,
+  secrets и sessions; их `index.ts` становятся мини-шлюзами. Легко начать
+  экспортировать «на всякий случай» слишком много.
+- **Дублирование.** Похожие route-паттерны, проверки и SQL могут разъехаться
+  между фичами. Общие примитивы нужно сознательно поднимать в `core`.
+- **Транзакции между фичами.** Если операция должна атомарно менять две
+  предметные области, вертикальный срез мешает: придётся либо вводить
+  координатор в `app.ts`, либо признать, что это одна фича.
+- **Границы только в тесте.** Компилятор не поймает deep-import; нужен
+  `architecture.test.ts` в CI. Он же не ловит циклы сам по себе — циклы
+  приходится держать в голове (например, clients не должен импортировать hub,
+  поэтому hub передаётся в routes через узкий интерфейс `ClientRuntime`).
+
+### Когда этот стиль — плохой выбор
+
+- Маленький сервис с одной предметной областью: накладные расходы на
+  `core/` + `features/` больше, чем выгода.
+- Домен, который в основном состоит из сквозных отчётов/агрегатов по многим
+  таблицам: каждый такой отчёт либо дублирует SQL, либо требует широких
+  публичных API.
+- Если нужны независимые деплойменты/масштабирование по фичам — это уже
+  микросервисы или отдельные пакеты, а не папки в одном процессе.
+- Если команда ещё не договорилась о границах: фичи начнут импортировать друг
+  друга через deep-import, и архитектурный тест будет постоянным источником
+  конфликтов.
+
+---
+
+## 4. Конфигурация
 
 Все переменные читаются один раз при старте. Значения по умолчанию указаны в
 скобках.
@@ -157,7 +310,7 @@ production, он печатается один раз при старте — с
 
 ---
 
-## 4. Аутентификация
+## 5. Аутентификация
 
 ### Админская сессия
 
@@ -209,7 +362,7 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 ---
 
-## 5. SQLite
+## 6. SQLite
 
 При открытии БД выполняется:
 
@@ -268,7 +421,7 @@ bun run seed -- --force  # очистить secrets/clients/sessions и засе
 
 ---
 
-## 6. REST API
+## 7. REST API
 
 Все ответы — JSON, кроме скачивания файла и статики. Ошибки всегда
 `{ "error": "<string>" }`. API-ответы имеют `cache-control: no-store`.
@@ -354,7 +507,7 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 
 ---
 
-## 7. WebSocket-протокол
+## 8. WebSocket-протокол
 
 Один endpoint: `GET /ws?role=client|admin`.
 
@@ -437,7 +590,7 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 
 ---
 
-## 8. Сборка клиентов
+## 9. Сборка клиентов
 
 - Артефакт: `muzzle-<name>-<tokenPrefix>`; для `bun-windows-x64` добавляется
   `.exe`.
@@ -452,7 +605,7 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 
 ---
 
-## 9. Статика и CORS
+## 10. Статика и CORS
 
 - Если `MUZZLE_STATIC_DIR` существует, файлы раздаются из неё.
 - Неизвестные не-API и не-`/ws` GET/HEAD отдают `index.html` (SPA routing).
@@ -469,7 +622,7 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 
 ---
 
-## 10. Запуск
+## 11. Запуск
 
 ```bash
 # из корня репозитория
@@ -530,10 +683,10 @@ docker compose up --build
 
 ---
 
-## 11. Тесты
+## 12. Тесты
 
-`bun test` запускает и серверные, и существующие тесты `clients/basic`.
-Серверные сценарии (`server/test`):
+`bun test` запускает серверные тесты, feature-local unit-тесты и существующие
+тесты `clients/basic`. Интеграционные сценарии (`server/test`):
 
 1. Публичный `/api/health`.
 2. Login: неверный пароль, cookie, session, logout, Basic, malformed JSON.
@@ -549,13 +702,19 @@ docker compose up --build
 9. Статика/SPA, path traversal, JSON 404 для `/api/nope`, CORS preflight.
 10. Конфигурация (demo/env/alias/generated/overrides) и demo-seed
     (идемпотентность, `--force`, хеши токенов).
+11. Архитектурные границы: deep cross-feature imports, импорты из `core` в
+    фичи, импорты фич в composition root, наличие `index.ts` у каждой фичи.
+
+Дополнительно `server/src/features/*/*.test.ts` проверяют без поднятия сервера:
+cookie/Basic/rate limit, валидацию и маскирование, записи clients/secrets/
+sessions и агрегаты stats на `:memory:` БД.
 
 Тесты используют временную БД/директорию и случайный порт (`port: 0`), серверы
 останавливаются через `stop(true)`, БД закрывается.
 
 ---
 
-## 12. Tradeoffs этого варианта
+## 13. Tradeoffs этого варианта
 
 ### Что было легко
 
@@ -594,7 +753,7 @@ docker compose up --build
 
 ---
 
-## 13. Известные ограничения
+## 14. Известные ограничения
 
 - Нет шифрования секретов at rest: значения лежат в SQLite открытым текстом.
 - Клиентский протокол (MCP/JSON-RPC поверх WS) ещё не реализован; хаб только
@@ -621,7 +780,7 @@ docker compose up --build
 
 ---
 
-## 14. Отличия от общей спецификации
+## 15. Отличия от общей спецификации
 
 Контракт API/WS/схемы соблюдён. Небольшие уточнения:
 

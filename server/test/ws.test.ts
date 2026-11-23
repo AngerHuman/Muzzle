@@ -2,9 +2,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "../src/core/db";
+import type { ClientRecord } from "../src/features/clients";
+import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
-import type { ClientRecord, SessionRecord } from "../src/types";
 import {
   adminWsUrl,
   closeCodeFor,

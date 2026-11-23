@@ -1,0 +1,32 @@
+import type { Database } from "bun:sqlite";
+import { json } from "../../core/http/response";
+import type { Router } from "../../core/http/router";
+import { type Auth, requireAdmin } from "../auth";
+import { listSessions } from "./service";
+
+export interface SessionRouteDeps {
+  db: Database;
+  auth: Auth;
+}
+
+export function registerSessionRoutes(router: Router, deps: SessionRouteDeps): void {
+  router.add("/api/sessions", {
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth);
+      return json(sessionsFromQuery(deps.db, ctx.url));
+    },
+  });
+}
+
+function sessionsFromQuery(db: Database, url: URL) {
+  const clientId = url.searchParams.get("clientId") ?? undefined;
+  const activeRaw = url.searchParams.get("active");
+  const limitRaw = Number(url.searchParams.get("limit") ?? "100");
+  const limit = Number.isInteger(limitRaw) ? limitRaw : 100;
+
+  return listSessions(db, {
+    clientId: clientId || undefined,
+    active: activeRaw === "true" ? true : activeRaw === "false" ? false : undefined,
+    limit,
+  });
+}

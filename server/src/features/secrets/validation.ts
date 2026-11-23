@@ -1,11 +1,5 @@
-import { HttpError } from "../errors";
-import { type BuildTarget, isBuildTarget, type SecretModes } from "../types";
-
-export interface ValidatedBuildInput {
-  name: string;
-  baseUrl: string;
-  target: BuildTarget;
-}
+import { invalid, isRecord } from "../../core/validation";
+import type { SecretModes } from "./types";
 
 export interface ValidatedSecretCreate {
   key: string;
@@ -23,68 +17,12 @@ export interface ValidatedSecretPatch {
   allowedBins?: string[];
 }
 
-const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,31}$/;
 const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const MAX_VALUE_BYTES = 64 * 1024;
 const MAX_SCOPE_ITEMS = 32;
 const MAX_SCOPE_LENGTH = 255;
 
 export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, rest: true };
-
-function invalid(message: string): never {
-  throw new HttpError(422, message);
-}
-
-export function validateBuildInput(body: Record<string, unknown>): ValidatedBuildInput {
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-
-  if (!NAME_RE.test(name)) {
-    invalid("Name must be 2–32 characters and use only letters, numbers, dashes or underscores.");
-  }
-
-  const port = Number(body.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    invalid("Port must be a whole number between 1 and 65535.");
-  }
-
-  if (typeof body.baseUrl !== "string" || body.baseUrl.trim() === "") {
-    invalid("Server URL is required.");
-  }
-
-  if (!isBuildTarget(body.target)) {
-    invalid("Choose a supported build target.");
-  }
-
-  return {
-    name,
-    baseUrl: normalizeBaseUrl(body.baseUrl.trim(), port),
-    target: body.target,
-  };
-}
-
-export function normalizeBaseUrl(raw: string, port: number): string {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    invalid("Server URL must be a valid http(s) URL.");
-  }
-
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    invalid("Server URL must use http or https.");
-  }
-
-  if (url.username || url.password) {
-    invalid("Server URL must not include credentials.");
-  }
-
-  if ((url.pathname !== "" && url.pathname !== "/") || url.search || url.hash) {
-    invalid("Server URL must not include a path, query or hash.");
-  }
-
-  url.port = String(port);
-  return url.origin;
-}
 
 export function validateSecretKey(value: unknown): string {
   const key = typeof value === "string" ? value.trim() : "";
@@ -114,15 +52,14 @@ function readModes(value: unknown, defaults: SecretModes): SecretModes {
 }
 
 function readModesPatch(value: unknown): Partial<SecretModes> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isRecord(value)) {
     invalid("Modes must be an object with boolean plain, inject and rest values.");
   }
 
-  const record = value as Record<string, unknown>;
   const modes: Partial<SecretModes> = {};
 
   for (const key of ["plain", "inject", "rest"] as const) {
-    const candidate = record[key];
+    const candidate = value[key];
     if (candidate === undefined) continue;
     if (typeof candidate !== "boolean") {
       invalid("Modes must be an object with boolean plain, inject and rest values.");

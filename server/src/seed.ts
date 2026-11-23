@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { sha256Hex } from "./crypto";
-import { isDatabaseEmpty } from "./db";
+import { sha256Hex } from "./core/crypto";
+import { isDatabaseEmpty } from "./core/db";
 
 interface DemoSecret {
   id: string;
@@ -255,8 +255,8 @@ export async function seedDemo(
 
 if (import.meta.main) {
   const force = process.argv.includes("--force");
-  const { loadConfig } = await import("./config");
-  const { openDatabase } = await import("./db");
+  const { loadConfig } = await import("./core/config");
+  const { openDatabase } = await import("./core/db");
   const config = loadConfig();
   const db = openDatabase(config.dbPath);
 

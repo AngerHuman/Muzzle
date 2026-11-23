@@ -1,4 +1,5 @@
 import type { ServerConfig } from "../config";
+import { HttpError } from "../errors";
 
 export function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   const headers = new Headers(extraHeaders);
@@ -55,4 +56,14 @@ export function withCors(req: Request, response: Response, config: ServerConfig)
     statusText: response.statusText,
     headers,
   });
+}
+
+export function errorResponse(error: unknown): Response {
+  if (error instanceof HttpError) {
+    return errorJson(error.message, error.status, error.headers);
+  }
+
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[muzzle-server] request failed: ${message}`);
+  return errorJson("Internal server error.", 500);
 }

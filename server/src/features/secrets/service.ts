@@ -1,0 +1,139 @@
+import type { Database } from "bun:sqlite";
+import { HttpError } from "../../core/errors";
+import {
+  countSecrets,
+  deleteSecretRow,
+  getSecretRow,
+  getSecretRowByKey,
+  insertSecretRow,
+  insertSeedSecretRows,
+  listSecretRows,
+  updateSecretRow,
+} from "./repository";
+import type { SecretModes, SecretRecord, SecretRow } from "./types";
+import type { ValidatedSecretCreate, ValidatedSecretPatch } from "./validation";
+
+const KNOWN_PREFIXES = ["sk-proj-", "sk-", "ghp_", "xoxb-"];
+
+export function maskSecretValue(value: string): string {
+  // Very short values are masked completely: keeping a "prefix" would reveal
+  // the whole secret.
+  if (value.length <= 8) return "••••••••";
+
+  const separator = value.indexOf("=");
+  if (separator >= 0) return `${value.slice(0, separator + 1)}••••••••`;
+
+  for (const prefix of KNOWN_PREFIXES) {
+    if (value.startsWith(prefix)) return `${prefix}••••••••`;
+  }
+
+  if (value.startsWith("eyJ")) {
+    return value.length > 10 ? `${value.slice(0, 10)}••••` : "••••••••";
+  }
+
+  return `••••••••${value.slice(-4)}`;
+}
+
+function parseList(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toSecretRecord(row: SecretRow): SecretRecord {
+  const modes: SecretModes = {
+    plain: row.plain === 1,
+    inject: row.inject === 1,
+    rest: row.rest === 1,
+  };
+
+  return {
+    id: row.id,
+    key: row.key,
+    maskedValue: maskSecretValue(row.value),
+    modes,
+    allowedDomains: parseList(row.allowed_domains),
+    allowedBins: parseList(row.allowed_bins),
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listSecrets(db: Database): SecretRecord[] {
+  return listSecretRows(db).map(toSecretRecord);
+}
+
+export function createSecret(db: Database, input: ValidatedSecretCreate): SecretRecord {
+  if (getSecretRowByKey(db, input.key)) {
+    throw new HttpError(409, `A secret with key "${input.key}" already exists.`);
+  }
+
+  try {
+    return toSecretRecord(insertSecretRow(db, input));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+      throw new HttpError(409, `A secret with key "${input.key}" already exists.`);
+    }
+    throw error;
+  }
+}
+
+export function updateSecret(
+  db: Database,
+  row: SecretRow,
+  patch: ValidatedSecretPatch,
+): SecretRecord {
+  if (patch.key !== undefined && patch.key !== row.key) {
+    const existing = getSecretRowByKey(db, patch.key);
+    if (existing && existing.id !== row.id) {
+      throw new HttpError(409, `A secret with key "${patch.key}" already exists.`);
+    }
+  }
+
+  try {
+    return toSecretRecord(updateSecretRow(db, row, patch));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+      throw new HttpError(409, `A secret with key "${patch.key ?? row.key}" already exists.`);
+    }
+    throw error;
+  }
+}
+
+export function deleteSecret(db: Database, id: string): SecretRecord {
+  const row = getSecretRow(db, id);
+  if (!row) throw new HttpError(404, "Secret not found.");
+
+  const record = toSecretRecord(row);
+  deleteSecretRow(db, id);
+  return record;
+}
+
+/**
+ * Imports the legacy flat `{ "key": "value" }` file only when the table is
+ * empty. The file is optional and is never echoed to stdout.
+ */
+export async function importFlatSeedFile(db: Database, path: string): Promise<number> {
+  if (countSecrets(db) > 0) return 0;
+
+  const parsed: unknown = JSON.parse(await Bun.file(path).text());
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("Seed file must be a flat JSON object of string values.");
+  }
+
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  for (const [key, value] of entries) {
+    if (typeof value !== "string" || key.trim() === "") {
+      throw new Error("Seed file must be a flat JSON object of string values.");
+    }
+  }
+
+  insertSeedSecretRows(db, entries as Array<[string, string]>, new Date().toISOString());
+  return entries.length;
+}
+
+export { countSecrets, getSecretRow, getSecretRowByKey };

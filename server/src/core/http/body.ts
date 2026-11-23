@@ -1,4 +1,3 @@
-import type { ServerConfig } from "../config";
 import { HttpError } from "../errors";
 
 const MAX_BODY_BYTES = 1_000_000;
@@ -44,8 +43,4 @@ export function requestIp(server: Bun.Server<unknown>, req: Request): string {
 
 export function isApiPath(pathname: string): boolean {
   return pathname === "/api" || pathname.startsWith("/api/");
-}
-
-export function isAllowedOrigin(config: ServerConfig, origin: string | null): origin is string {
-  return origin !== null && config.corsOrigins.includes(origin);
 }

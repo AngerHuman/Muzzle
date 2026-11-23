@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import type { ServerConfig } from "../config";
-import { HttpError } from "../errors";
-import type { BuildTarget } from "../types";
+import type { ServerConfig } from "../../core/config";
+import { HttpError } from "../../core/errors";
+import type { BuildTarget } from "./types";
 
 export interface ArtifactBuildInput {
   config: ServerConfig;

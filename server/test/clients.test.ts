@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { ClientRecord, Stats } from "../src/types";
+import type { ClientRecord } from "../src/features/clients";
+import type { Stats } from "../src/features/stats";
 import { makeTestServer, type TestContext } from "./helpers";
 
 let ctx: TestContext;

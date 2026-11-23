@@ -42,55 +42,6 @@ export interface BuildClientResponse {
   fileName: string;
 }
 
-export interface SecretModes {
-  plain: boolean;
-  inject: boolean;
-  rest: boolean;
-}
-
-export interface SecretRecord {
-  id: string;
-  key: string;
-  maskedValue: string;
-  modes: SecretModes;
-  allowedDomains: string[];
-  allowedBins: string[];
-  updatedAt: string;
-}
-
-export interface SessionUser {
-  name: string;
-  role: string;
-}
-
-export interface LoginResponse {
-  user: SessionUser;
-  expiresAt: string;
-}
-
-export interface SessionResponse extends LoginResponse {
-  authenticated: true;
-}
-
-export interface SessionRecord {
-  id: string;
-  clientId: string;
-  clientName: string;
-  connectedAt: string;
-  disconnectedAt: string | null;
-  lastHeartbeatAt: string;
-  remoteAddr: string | null;
-  userAgent: string | null;
-  closeReason: string | null;
-  durationSeconds: number | null;
-}
-
-export interface Stats {
-  clients: { total: number; active: number; revoked: number; connected: number };
-  secrets: { total: number };
-  sessions: { active: number; total: number };
-}
-
 export interface ClientPresence {
   connected: boolean;
   activeSessions: number;
@@ -102,3 +53,41 @@ export const EMPTY_PRESENCE: ClientPresence = {
   activeSessions: 0,
   lastSeenAt: null,
 };
+
+export interface ClientRow {
+  id: string;
+  name: string;
+  token_hash: string;
+  token_prefix: string;
+  base_url: string;
+  target: string;
+  artifact_path: string | null;
+  artifact_size: number;
+  downloads: number;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface PresenceSource {
+  getPresence(clientId: string): ClientPresence;
+}
+
+export interface NewClientRow {
+  id: string;
+  name: string;
+  tokenHash: string;
+  tokenPrefix: string;
+  baseUrl: string;
+  target: BuildTarget;
+  artifactPath: string;
+  artifactSize: number;
+  createdAt: string;
+}
+
+export interface ClientCredentials {
+  id: string;
+  token: string;
+  tokenHash: string;
+  tokenPrefix: string;
+  fileName: string;
+}

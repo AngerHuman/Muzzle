@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { SecretRecord } from "../src/types";
+import type { SecretRecord } from "../src/features/secrets";
 import { makeTestServer, type TestContext } from "./helpers";
 
 let ctx: TestContext;

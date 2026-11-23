@@ -1,26 +1,21 @@
 import type { Database } from "bun:sqlite";
-import type { ServerConfig } from "./config";
-import { constantTimeEqual, randomToken, sha256Hex } from "./crypto";
-import type { SessionUser } from "./types";
+import type { ServerConfig } from "../../core/config";
+import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
+import { HttpError } from "../../core/errors";
+import {
+  deleteAdminSession,
+  deleteExpiredAdminSessions,
+  findAdminSession,
+  insertAdminSession,
+} from "./repository";
+import type { AdminIdentity, SessionUser } from "./types";
 
 export const SESSION_COOKIE = "muzzle_session";
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
+export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
+
 const MAX_ATTEMPTS = 8;
 const ATTEMPT_WINDOW_MS = 60_000;
-
-export interface AdminIdentity {
-  user: SessionUser;
-  expiresAt: string;
-}
-
-interface AdminSessionRow {
-  token_hash: string;
-  user_name: string;
-  role: string;
-  created_at: string;
-  expires_at: string;
-}
 
 export function parseCookie(req: Request, name: string): string | undefined {
   const header = req.headers.get("cookie");
@@ -151,18 +146,13 @@ export class Auth {
     const createdAt = new Date();
     const expiresAt = new Date(createdAt.getTime() + SESSION_TTL_MS);
 
-    this.db
-      .query(
-        `INSERT INTO admin_sessions (token_hash, user_name, role, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(
-        tokenHash,
-        this.user.name,
-        this.user.role,
-        createdAt.toISOString(),
-        expiresAt.toISOString(),
-      );
+    insertAdminSession(this.db, {
+      token_hash: tokenHash,
+      user_name: this.user.name,
+      role: this.user.role,
+      created_at: createdAt.toISOString(),
+      expires_at: expiresAt.toISOString(),
+    });
 
     return {
       token,
@@ -172,17 +162,12 @@ export class Auth {
 
   async sessionFromToken(token: string): Promise<AdminIdentity | undefined> {
     const tokenHash = await this.hashToken(token);
-    const row = this.db
-      .query(
-        `SELECT token_hash, user_name, role, created_at, expires_at
-         FROM admin_sessions WHERE token_hash = ?`,
-      )
-      .get(tokenHash) as AdminSessionRow | null;
+    const row = findAdminSession(this.db, tokenHash);
 
     if (!row) return undefined;
 
     if (row.expires_at <= new Date().toISOString()) {
-      this.db.query("DELETE FROM admin_sessions WHERE token_hash = ?").run(tokenHash);
+      deleteAdminSession(this.db, tokenHash);
       return undefined;
     }
 
@@ -194,7 +179,7 @@ export class Auth {
 
   async deleteSession(token: string): Promise<void> {
     const tokenHash = await this.hashToken(token);
-    this.db.query("DELETE FROM admin_sessions WHERE token_hash = ?").run(tokenHash);
+    deleteAdminSession(this.db, tokenHash);
   }
 
   async sessionFromRequest(req: Request): Promise<AdminIdentity | undefined> {
@@ -254,8 +239,13 @@ export class Auth {
   }
 
   private purgeExpired(): void {
-    this.db.query("DELETE FROM admin_sessions WHERE expires_at <= ?").run(new Date().toISOString());
+    deleteExpiredAdminSessions(this.db, new Date().toISOString());
   }
 }
 
-export { SESSION_TTL_SECONDS };
+/** Route guard used by every admin-only feature. */
+export async function requireAdmin(req: Request, auth: Auth): Promise<AdminIdentity> {
+  const identity = await auth.sessionFromRequest(req);
+  if (!identity) throw new HttpError(401, "Not authenticated.");
+  return identity;
+}
