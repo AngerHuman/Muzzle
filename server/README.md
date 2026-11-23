@@ -109,6 +109,26 @@ WebSocket-протокол написаны руками, а код разлож
    `MUZZLE_SESSION_HEARTBEAT_MS`; энклава отвечает pong. Sweeper раз в
    `min(15 s, timeout / 3)` закрывает молчащие сокеты кодом `4408`.
 
+### Контекст запроса (AsyncLocalStorage)
+
+`core/context.ts` — это request-scoped пропсы, а не service locator:
+
+- **HTTP:** `app.ts` создаёт `AppContext { requestId }` и запускает весь
+  конвейер guard → route → service внутри `withAppContext`. `requireAdmin`
+  дописывает в контекст `identity`, а response-хелперы ставят заголовок
+  `x-request-id` (экспонирован через CORS вместе с `Content-Disposition`).
+  Один и тот же `requestId` попадает в лог запроса, в ответы (в том числе
+  ошибки) и в лог конфликтов сессий.
+- **WS:** контекст сокета кладётся в `ws.data.ctx` при upgrade
+  (`enclaveId`/`sessionId` или `identity` админа). В Bun store, созданный
+  вокруг `server.upgrade()`, **не протекает** в `message`/`close`/`pong`
+  (проверено на Bun 1.4.4; `enterWith` в `open` тоже не помогает — каждое
+  WS-событие отдельная задача). Поэтому каждый event-хендлер `Hub`
+  ре-энтерится через `withSocketContext(ws, ...)`.
+- **Чего в контексте нет:** долгоживущие зависимости (`db`, `hub`,
+  `buildQueue`) передаются явно через composition root. ALS-контейнер как
+  скрытый service locator ухудшает тестируемость и прячет связи между фичами.
+
 ---
 
 ## 2. Структура

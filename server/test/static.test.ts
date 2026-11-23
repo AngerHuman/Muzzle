@@ -66,7 +66,9 @@ describe("static UI and SPA fallback", () => {
     });
     expect(response.status).toBe(200);
     expect(response.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
-    expect(response.headers.get("access-control-expose-headers")).toBe("Content-Disposition");
+    expect(response.headers.get("access-control-expose-headers")).toBe(
+      "Content-Disposition, X-Request-Id",
+    );
   });
 
   test("a missing static directory returns JSON 404", async () => {

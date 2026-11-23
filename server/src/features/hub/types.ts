@@ -1,7 +1,10 @@
+import type { AppContext } from "../../core/context";
 import type { SessionUser } from "../auth";
 
 export interface EnclaveSocketData {
   role: "enclave";
+  /** Ambient per-socket context, re-entered in every WS event handler. */
+  ctx: AppContext;
   enclaveId: string;
   sessionId: string;
   remoteAddr: string | null;
@@ -10,11 +13,13 @@ export interface EnclaveSocketData {
 
 export interface InvalidEnclaveSocketData {
   role: "invalid-enclave";
+  ctx: AppContext;
   reason: "invalid_token";
 }
 
 export interface AdminSocketData {
   role: "admin";
+  ctx: AppContext;
   user: SessionUser;
   lastActivity: number;
 }

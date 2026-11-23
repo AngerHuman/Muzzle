@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
+import { currentContext } from "../../core/context";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
 import {
@@ -247,5 +248,9 @@ export class Auth {
 export async function requireAdmin(req: Request, auth: Auth): Promise<AdminIdentity> {
   const identity = await auth.sessionFromRequest(req);
   if (!identity) throw new HttpError(401, "Not authenticated.");
+  // Expose the authenticated identity to the rest of the pipeline through the
+  // request context instead of threading it through every signature.
+  const context = currentContext();
+  if (context) context.identity = identity.user;
   return identity;
 }

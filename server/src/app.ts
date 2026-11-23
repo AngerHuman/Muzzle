@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
+import { newRequestId, withAppContext } from "./core/context";
 import { isDatabaseEmpty, openDatabase, reconcileOpenSessions } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
 import { errorResponse, preflight, withCors } from "./core/http/response";
@@ -44,24 +45,46 @@ class MuzzleApp {
       return preflight(this.deps.config, req.headers.get("origin"));
     }
 
+    const isWs = url.pathname === "/ws";
+    const isApi = isApiPath(url.pathname);
+    const requestId = isApi || isWs ? newRequestId() : undefined;
+
+    // Request-scoped context: the guard → route → service pipeline (and error
+    // responses) run inside one AsyncLocalStorage store per request. Long-lived
+    // dependencies stay explicit in the composition root.
+    const run = <T>(fn: () => T): T =>
+      requestId === undefined ? fn() : withAppContext({ kind: "http", requestId }, fn);
+
     let response: Response | undefined;
     try {
-      if (url.pathname === "/ws") {
-        response = await handleWebSocketUpgrade(req, url, server, {
-          auth: this.deps.auth,
-          db: this.deps.db,
-        });
+      if (isWs) {
+        // The upgrade itself runs in an HTTP context so early 401/400
+        // responses carry x-request-id; WS events re-enter the socket's own
+        // context inside Hub.
+        response = await run(() =>
+          handleWebSocketUpgrade(req, url, server, {
+            auth: this.deps.auth,
+            db: this.deps.db,
+          }),
+        );
         if (!response) return undefined;
-      } else if (isApiPath(url.pathname)) {
-        response = await this.deps.router.handle(req, {
-          url,
-          ip: requestIp(server, req),
-        });
+      } else if (isApi) {
+        const startedAt = performance.now();
+        response = await run(() =>
+          this.deps.router.handle(req, {
+            url,
+            ip: requestIp(server, req),
+          }),
+        );
+        const ms = (performance.now() - startedAt).toFixed(1);
+        console.log(
+          `[muzzle-server] ${req.method} ${url.pathname} ${response.status} ${ms}ms req=${requestId}`,
+        );
       } else {
         response = handleStaticRequest(req, url, this.deps.config);
       }
     } catch (error) {
-      response = errorResponse(error);
+      response = run(() => errorResponse(error));
     }
 
     return withCors(req, response, this.deps.config);
