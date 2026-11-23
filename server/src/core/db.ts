@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS enclaves (
   artifact_path TEXT,
   artifact_size INTEGER NOT NULL DEFAULT 0,
   downloads INTEGER NOT NULL DEFAULT 0,
+  conflict_count INTEGER NOT NULL DEFAULT 0,
+  last_conflict_at TEXT,
   created_at TEXT NOT NULL,
   revoked_at TEXT
 );

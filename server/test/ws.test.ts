@@ -195,22 +195,164 @@ describe("enclave WebSocket", () => {
     expect(revoked.reason).toBe("invalid_token");
   });
 
-  test("multiple sessions are tracked separately", async () => {
+  test("a second connect while a fresh session is live is rejected with 4409", async () => {
+    const admin = connectWs(adminWsUrl(ctx));
+    await admin.opened;
+    await admin.waitFor((message) => isType(message, "snapshot"));
+
     const built = await ctx.buildMockEnclave();
     const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    await first.opened;
+    await first.waitFor<{ sessionId: string }>((message) => isType(message, "welcome"));
+
+    const second = await closeCodeFor(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    expect(second.code).toBe(4409);
+    expect(second.reason).toBe("session_conflict");
+
+    const conflict = await admin.waitFor<{
+      type: string;
+      enclave: EnclaveRecord;
+      remoteAddr: string | null;
+      occurredAt: string;
+    }>((message) => isType(message, "session.conflict"));
+    expect(conflict.enclave.id).toBe(built.enclave.id);
+    expect(conflict.enclave.conflictCount).toBe(1);
+    expect(conflict.enclave.activeSessions).toBe(1);
+    expect(conflict.remoteAddr).not.toBeNull();
+    expect(Number.isNaN(Date.parse(conflict.occurredAt))).toBe(false);
+
+    const record = (await (
+      await ctx.api(`/api/enclaves/${built.enclave.id}`)
+    ).json()) as EnclaveRecord;
+    expect(record.conflictCount).toBe(1);
+    expect(record.lastConflictAt).not.toBeNull();
+    expect(record.connected).toBe(true);
+    expect(record.activeSessions).toBe(1);
+
+    // The live session is untouched and still answers ping/pong.
+    first.ws.send(JSON.stringify({ type: "ping", ts: 7 }));
+    const pong = await first.waitFor<{ type: string; ts: number }>((message) =>
+      isType(message, "pong"),
+    );
+    expect(pong.ts).toBe(7);
+
+    first.close();
+    await first.closed;
+    admin.close();
+  });
+
+  test("a stale live socket is displaced by a reconnect with 4410 superseded", async () => {
+    const admin = connectWs(adminWsUrl(ctx));
+    await admin.opened;
+    await admin.waitFor((message) => isType(message, "snapshot"));
+
+    const built = await ctx.buildMockEnclave();
+    const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    await first.opened;
+    const welcome = await first.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+
+    // Age the live connection beyond the stale window (in-process, no sleeps).
+    const hub = ctx.instance.hub as unknown as {
+      enclaveSockets: Map<unknown, { lastActivity: number }>;
+    };
+    for (const connection of hub.enclaveSockets.values()) {
+      connection.lastActivity = Date.now() - 10 * 60_000;
+    }
+
     const second = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
-    await Promise.all([first.opened, second.opened]);
-    await first.waitFor((message) => isType(message, "welcome"));
-    await second.waitFor((message) => isType(message, "welcome"));
+    await second.opened;
+    const newcomer = await second.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+    expect(newcomer.sessionId).not.toBe(welcome.sessionId);
+
+    const displaced = await first.closed;
+    expect(displaced.code).toBe(4410);
+    expect(displaced.reason).toBe("superseded");
+
+    const disconnected = await admin.waitFor<{
+      type: string;
+      enclave: EnclaveRecord;
+      session: SessionRecord;
+    }>((message) => isType(message, "enclave.disconnected"));
+    expect(disconnected.session.id).toBe(welcome.sessionId);
+    expect(disconnected.session.closeReason).toBe("superseded");
+
+    await waitFor(async () => {
+      const sessions = (await (
+        await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+      ).json()) as SessionRecord[];
+      const old = sessions.find((item) => item.id === welcome.sessionId);
+      return old?.closeReason === "superseded" && Boolean(old?.disconnectedAt);
+    });
+
+    const active = (await (
+      await ctx.api(`/api/sessions?enclaveId=${built.enclave.id}&active=true`)
+    ).json()) as SessionRecord[];
+    expect(active).toHaveLength(1);
+    expect(active[0]?.id).toBe(newcomer.sessionId);
 
     const list = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
     const record = list.find((enclave) => enclave.id === built.enclave.id);
-    expect(record?.connected).toBe(true);
-    expect(record?.activeSessions).toBe(2);
+    expect(record?.activeSessions).toBe(1);
+    // A takeover of a silent socket is a reconnect, not an incident.
+    expect(record?.conflictCount).toBe(0);
+
+    second.close();
+    await second.closed;
+    admin.close();
+  });
+
+  test("an immediate reconnect after a normal close gets welcome (no conflict)", async () => {
+    const built = await ctx.buildMockEnclave();
+    const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    await first.opened;
+    await first.waitFor<{ sessionId: string }>((message) => isType(message, "welcome"));
 
     first.close();
+    await first.closed;
+
+    const second = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    await second.opened;
+    const welcome = await second.waitFor<{ type: string; sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+    expect(welcome.type).toBe("welcome");
+
     second.close();
-    await Promise.all([first.closed, second.closed]);
+    await second.closed;
+  });
+
+  test("an orphan open session row is closed as server_restart on the next connect", async () => {
+    const built = await ctx.buildMockEnclave();
+    const orphanId = crypto.randomUUID();
+    ctx.instance.db
+      .query(
+        `INSERT INTO sessions
+          (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at,
+           remote_addr, user_agent, close_reason)
+         VALUES (?, ?, ?, NULL, ?, NULL, NULL, NULL)`,
+      )
+      .run(orphanId, built.enclave.id, new Date().toISOString(), new Date().toISOString());
+
+    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    await connection.opened;
+    const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+    expect(welcome.sessionId).not.toBe(orphanId);
+
+    const sessions = (await (
+      await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+    ).json()) as SessionRecord[];
+    const orphan = sessions.find((item) => item.id === orphanId);
+    expect(orphan?.closeReason).toBe("server_restart");
+    expect(orphan?.disconnectedAt).not.toBeNull();
+
+    connection.close();
+    await connection.closed;
   });
 });
 

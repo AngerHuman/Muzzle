@@ -7,10 +7,12 @@ import {
   getEnclaveRow,
   listEnclaves,
   type PresenceSource,
+  recordConflict,
 } from "../enclaves";
 import type { SecretRecord } from "../secrets";
 import {
   closeAllOpenSessions,
+  closeOpenEnclaveSessions,
   closeSession,
   createSession,
   getSessionRow,
@@ -19,7 +21,13 @@ import {
   touchSession,
 } from "../sessions";
 import { getStats } from "../stats";
-import type { CloseReason, EnclaveConnection, PresenceEntry, SocketData } from "./types";
+import type {
+  CloseReason,
+  EnclaveConnection,
+  EnclaveSocketData,
+  PresenceEntry,
+  SocketData,
+} from "./types";
 
 type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 
@@ -138,14 +146,27 @@ export class Hub implements PresenceSource {
       return;
     }
 
+    const now = Date.now();
+    const live = this.liveConnectionFor(data.enclaveId);
+
+    if (live && now - live.connection.lastActivity < this.config.sessionStaleMs) {
+      this.rejectConflictingConnection(ws, data, now);
+      return;
+    }
+
+    if (live) this.supersede(live.ws, live.connection);
+
     let sessionId: string | undefined;
     try {
+      // Guard: an open session row with no live socket (a leftover the startup
+      // reconcile should have closed) must not linger behind the newcomer.
+      closeOpenEnclaveSessions(this.db, data.enclaveId, "server_restart");
+
       const session = createSession(this.db, {
         enclaveId: data.enclaveId,
         remoteAddr: data.remoteAddr,
         userAgent: data.userAgent,
       });
-      const now = Date.now();
       sessionId = session.id;
 
       this.enclaveSockets.set(ws, {
@@ -177,6 +198,71 @@ export class Hub implements PresenceSource {
       if (sessionId) closeSession(this.db, sessionId, "error");
       closeSocket(ws, 1011, "session_failed");
     }
+  }
+
+  /** The one live socket currently holding the enclave's session slot, if any. */
+  private liveConnectionFor(
+    enclaveId: string,
+  ): { ws: MuzzleSocket; connection: EnclaveConnection } | undefined {
+    for (const [ws, connection] of this.enclaveSockets) {
+      if (connection.enclaveId === enclaveId) return { ws, connection };
+    }
+    return undefined;
+  }
+
+  /**
+   * Domain invariant "one active session per enclave": a second connection
+   * while a fresh one is live is an incident. Count it, tell the admins and
+   * reject the newcomer; the live session keeps working untouched.
+   */
+  private rejectConflictingConnection(
+    ws: MuzzleSocket,
+    data: EnclaveSocketData,
+    now: number,
+  ): void {
+    const occurredAt = new Date(now).toISOString();
+    recordConflict(this.db, data.enclaveId, occurredAt);
+
+    const record = getEnclaveRecord(this.db, data.enclaveId, this);
+    if (record) {
+      this.broadcast({
+        type: "session.conflict",
+        enclave: record,
+        remoteAddr: data.remoteAddr,
+        occurredAt,
+      });
+    }
+
+    console.warn(
+      `[muzzle-server] session conflict: enclave ${data.enclaveId} rejected a connection` +
+        ` from ${data.remoteAddr ?? "unknown"} while its session is active`,
+    );
+
+    closeSocket(ws, 4409, "session_conflict");
+  }
+
+  /** Stale-aware takeover: displace the silent socket so the newcomer connects. */
+  private supersede(ws: MuzzleSocket, connection: EnclaveConnection): void {
+    connection.closeReason = "superseded";
+    this.enclaveSockets.delete(ws);
+    this.dropPresence(connection.enclaveId);
+    closeSocket(ws, 4410, "superseded");
+    this.finishDisconnection(connection.enclaveId, connection.sessionId, "superseded");
+  }
+
+  /** Closes the session row and shows the displacement to admin sockets. */
+  private finishDisconnection(enclaveId: string, sessionId: string, reason: CloseReason): void {
+    closeSession(this.db, sessionId, reason);
+
+    const enclave = getEnclaveRecord(this.db, enclaveId, this);
+    const session = getSessionRow(this.db, sessionId);
+    if (!enclave || !session) return;
+
+    this.broadcast({
+      type: "enclave.disconnected",
+      enclave,
+      session: toSessionRecord(session),
+    });
   }
 
   private message(ws: MuzzleSocket, message: string | Buffer): void {
@@ -247,17 +333,7 @@ export class Hub implements PresenceSource {
     this.dropPresence(connection.enclaveId);
 
     const reason = connection.closeReason ?? this.closeReasonForCode(code);
-    closeSession(this.db, connection.sessionId, reason);
-
-    const enclave = getEnclaveRecord(this.db, connection.enclaveId, this);
-    const session = getSessionRow(this.db, connection.sessionId);
-    if (!enclave || !session) return;
-
-    this.broadcast({
-      type: "enclave.disconnected",
-      enclave,
-      session: toSessionRecord(session),
-    });
+    this.finishDisconnection(connection.enclaveId, connection.sessionId, reason);
   }
 
   private closeReasonForCode(code: number): CloseReason {
