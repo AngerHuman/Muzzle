@@ -3,7 +3,8 @@ import type { EnclaveRow, NewEnclaveRow } from "./types";
 
 const ENCLAVE_SELECT = `
   SELECT id, name, token_hash, token_prefix, base_url, target, artifact_path,
-         artifact_size, downloads, created_at, revoked_at
+         artifact_size, downloads, conflict_count, last_conflict_at,
+         created_at, revoked_at
   FROM enclaves
 `;
 
@@ -82,6 +83,16 @@ export function revokeEnclave(db: Database, id: string, now = new Date().toISOSt
 
 export function incrementDownloads(db: Database, id: string): void {
   db.query("UPDATE enclaves SET downloads = downloads + 1 WHERE id = ?").run(id);
+}
+
+/** Counts a rejected duplicate connection: the detectable "copied binary" event. */
+export function recordConflict(db: Database, id: string, now = new Date().toISOString()): boolean {
+  const result = db
+    .query(
+      "UPDATE enclaves SET conflict_count = conflict_count + 1, last_conflict_at = ? WHERE id = ?",
+    )
+    .run(now, id);
+  return result.changes > 0;
 }
 
 export function countEnclaves(db: Database): { total: number; active: number; revoked: number } {

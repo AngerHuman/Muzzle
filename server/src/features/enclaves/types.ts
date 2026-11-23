@@ -28,6 +28,8 @@ export interface EnclaveRecord {
   connected: boolean;
   activeSessions: number;
   lastSeenAt: string | null;
+  conflictCount: number;
+  lastConflictAt: string | null;
 }
 
 export interface BuildEnclaveInput {
@@ -64,6 +66,8 @@ export interface EnclaveRow {
   artifact_path: string | null;
   artifact_size: number;
   downloads: number;
+  conflict_count: number;
+  last_conflict_at: string | null;
   created_at: string;
   revoked_at: string | null;
 }

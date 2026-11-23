@@ -34,11 +34,10 @@ WebSocket-протокол написаны руками, а код разлож
    подключения при живой сессии закрывается (политика конфликта: reject /
    takeover по staleness), считается и рассылается админам как инцидент.
 
-Статус: инварианты задекларированы; текущая реализация хаба **разрешает**
-несколько одновременных сессий на энклаву и должна быть исправлена вместе с
-политикой конфликтов. «Одна активная сессия» превращает копирование бинаря из
-тихого события в детектируемый инцидент: два хоста будут драться за один слот,
-и каждый конфликт виден.
+Статус: инвариант **энфорсится** — одна активная сессия на энклаву, политика
+конфликтов stale-aware takeover (см. «Конфликт сессий» в §8). «Одна активная
+сессия» превращает копирование бинаря из тихого события в детектируемый
+инцидент: два хоста будут драться за один слот, и каждый конфликт виден.
 
 ---
 
@@ -103,7 +102,8 @@ WebSocket-протокол написаны руками, а код разлож
    сокет закрывается кодом `4401`.
 3. Для admin проверяется cookie, `?auth_token=<base64(user:password)>` или
    HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.
-4. `features/hub/service.ts` создаёт строку в `sessions`, отправляет
+4. `features/hub/service.ts` проверяет единственный слот сессии энклава
+   (конфликт/takeover, см. §8), создаёт строку в `sessions`, отправляет
    `welcome`/`snapshot` и рассылает события админам.
 5. Heartbeat: сервер шлёт WS ping-фреймы каждые
    `MUZZLE_SESSION_HEARTBEAT_MS`; энклава отвечает pong. Sweeper раз в
@@ -300,22 +300,23 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 Все переменные читаются один раз при старте. Значения по умолчанию указаны в
 скобках.
 
-| Переменная                                                           | Назначение                                                                                    |
-| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `API_PORT` (`8081`)                                                  | HTTP-порт.                                                                                    |
-| `MUZZLE_WEB_PASSWORD`                                                | Пароль администратора. Алиас: `MUZZLE_SERVER_PASSWORD`.                                       |
-| `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                    |
-| `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                |
-| `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                       |
-| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты энклав.                                                                   |
-| `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                       |
-| `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                    |
-| `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                    |
-| `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                  |
-| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                             |
-| `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                      |
-| `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста. |
-| `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                           |
+| Переменная                                                           | Назначение                                                                                                             |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `API_PORT` (`8081`)                                                  | HTTP-порт.                                                                                                             |
+| `MUZZLE_WEB_PASSWORD`                                                | Пароль администратора. Алиас: `MUZZLE_SERVER_PASSWORD`.                                                                |
+| `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                                             |
+| `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                                         |
+| `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                                                |
+| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты энклав.                                                                                            |
+| `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                                                |
+| `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                                             |
+| `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                                             |
+| `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                                           |
+| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                                                      |
+| `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                               |
+| `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`. |
+| `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста.                          |
+| `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                                                    |
 
 Пример стартового вывода:
 
@@ -404,7 +405,7 @@ PRAGMA busy_timeout = 5000;
   `allowed_domains` (JSON-массив), `allowed_bins` (JSON-массив), timestamps.
 - `enclaves` — `id`, `name` (UNIQUE COLLATE NOCASE), `token_hash` (UNIQUE),
   `token_prefix`, `base_url`, `target`, `artifact_path`, `artifact_size`,
-  `downloads`, `created_at`, `revoked_at`.
+  `downloads`, `conflict_count`, `last_conflict_at`, `created_at`, `revoked_at`.
 - `sessions` — история подключений: `enclave_id` (FK → enclaves, ON DELETE
   CASCADE), `connected_at`, `disconnected_at`, `last_heartbeat_at`,
   `remote_addr`, `user_agent`, `close_reason`.
@@ -414,10 +415,10 @@ PRAGMA busy_timeout = 5000;
 `idx_admin_sessions_expiry`.
 
 > **Старые dev-БД.** До релиза миграции не пишутся: таблица `clients`
-> переименована в `enclaves`, `sessions.client_id` — в `sessions.enclave_id`
-> (состав схемы и имена индексов изменились). Файл `data/muzzle.db` от прошлых
-> запусков нужно просто удалить (`data/` в `.gitignore`) — сервер создаст новую
-> схему сам.
+> переименована в `enclaves`, `sessions.client_id` — в `sessions.enclave_id`,
+> добавлены колонки `enclaves.conflict_count`/`enclaves.last_conflict_at`.
+> Файл `data/muzzle.db` от прошлых запусков нужно просто удалить (`data/` в
+> `.gitignore`) — сервер создаст новую схему сам.
 
 ### Согласование после рестарта
 
@@ -479,8 +480,10 @@ bun run seed -- --force  # очистить secrets/enclaves/sessions и зас�
 | GET    | `/api/stats`                                  | admin         | агрегаты                                 |
 | GET    | `/`, статика                                  | public        | `MUZZLE_STATIC_DIR` + SPA fallback       |
 
-`EnclaveRecord` содержит дополнительные поля `connected`, `activeSessions`,
-`lastSeenAt`; они вычисляются по живым сокетам и истории heartbeat.
+`EnclaveRecord` содержит дополнительные поля `connected`, `activeSessions`
+(всегда `0` или `1` — одна активная сессия на энклаву), `lastSeenAt`,
+`conflictCount` и `lastConflictAt`; presence-поля вычисляются по живым сокетам,
+heartbeat — по истории, счётчики конфликтов хранятся в `enclaves`.
 
 ### Примеры
 
@@ -570,12 +573,43 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 { "type": "pong", "ts": 1730000000000, "serverTime": "2026-11-23T19:00:01.000Z" }
 ```
 
-Любое сообщение/pong обновляет `last_heartbeat_at`. Несколько сессий одного
-энклава разрешены: `connected=true`, если есть хотя бы одна, `activeSessions` —
-их количество, `lastSeenAt` — последний heartbeat.
+Любое сообщение/pong обновляет `last_heartbeat_at`. Активная сессия у энклава
+**ровно одна** (см. ниже «Конфликт сессий»): `connected=true`, если слот занят,
+`activeSessions` — всегда `0` или `1`, `lastSeenAt` — последний heartbeat.
+История прошлых сессий (реконнекты) не ограничена.
 
 Сервер также шлёт WS ping-фреймы. Если за `MUZZLE_SESSION_TIMEOUT_MS` не было
 ни pong, ни сообщения — close `4408 heartbeat_timeout`.
+
+### Конфликт сессий (single active session)
+
+Инвариант «бинарь = хост» энфорсится на upgrade: при подключении
+`role=enclave` после проверки токена сервер ищет живой сокет этого энклава.
+
+1. **Живого сокета нет** → подключение проходит штатно (`welcome`, новая строка
+   `sessions`). Если при этом нашлась открытая строка `sessions` без сокета за
+   ней (остаток после рестарта, которого не закрыл reconcile, или демо-seed) —
+   она закрывается с `close_reason = 'server_restart'`.
+2. **Живой сокет есть и fresh** (была активность за последние
+   `MUZZLE_SESSION_STALE_MS`) → новичок **отклоняется**:
+   - upgrade проходит, затем close `4409 session_conflict`;
+   - `enclaves.conflict_count + 1`, `enclaves.last_conflict_at = now`
+     (инцидент «бинарь скопировали на второй хост»);
+   - админам рассылается `{ "type": "session.conflict", "enclave": EnclaveRecord,
+     "remoteAddr": <адрес новичка или null>, "occurredAt": <ISO> }`;
+   - в лог пишется warning с id энклава и адресом новичка (токен — никогда);
+   - существующая сессия не трогается и продолжает работать.
+3. **Живой сокет есть, но stale** (молчит дольше
+   `MUZZLE_SESSION_STALE_MS`) → **takeover**:
+   - старый сокет закрывается `4410 superseded`, его строка `sessions`
+     закрывается с `close_reason = 'superseded'`, админам приходит
+     `enclave.disconnected` с этой причиной;
+   - новичок подключается штатно (`welcome`, новая строка `sessions`).
+
+Takeover — это реконнект «после обрыва», он **не** считается конфликтом и
+`conflict_count` не увеличивает. `MUZZLE_SESSION_STALE_MS` по умолчанию вдвое
+больше интервала heartbeat (60 с при дефолтах), поэтому живой по сути энклав
+никогда не вытесняется.
 
 ### Admin
 
@@ -600,6 +634,7 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 { "type": "enclave.connected", "enclave": {}, "session": {} }
 { "type": "enclave.disconnected", "enclave": {}, "session": {} }
 { "type": "enclave.revoked", "enclave": {} }
+{ "type": "session.conflict", "enclave": {}, "remoteAddr": "…", "occurredAt": "…" }
 { "type": "secret.created", "secret": {} }
 { "type": "secret.updated", "secret": {} }
 { "type": "secret.deleted", "secret": {} }
@@ -609,17 +644,19 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 
 ### Close codes
 
-| Код    | Причина                            | Когда                                |
-| ------ | ---------------------------------- | ------------------------------------ |
-| `4401` | `invalid_token`                    | Невалидный/отозванный токен энклава. |
-| `4403` | `revoked`                          | Энклав отозван через API.            |
-| `4408` | `heartbeat_timeout`                | Нет pong/сообщений дольше таймаута.  |
-| `1001` | `server_shutdown`                  | Корректная остановка сервера.        |
-| `1011` | `session_failed`/`enclave_missing` | Внутренняя ошибка создания сессии.   |
+| Код    | Причина                            | Когда                                          |
+| ------ | ---------------------------------- | ---------------------------------------------- |
+| `4401` | `invalid_token`                    | Невалидный/отозванный токен энклава.           |
+| `4403` | `revoked`                          | Энклав отозван через API.                      |
+| `4408` | `heartbeat_timeout`                | Нет pong/сообщений дольше таймаута.            |
+| `4409` | `session_conflict`                 | Новичок отклонён: у энклава есть fresh-сессия. |
+| `4410` | `superseded`                       | Старый сокет вытеснен (stale-aware takeover).  |
+| `1001` | `server_shutdown`                  | Корректная остановка сервера.                  |
+| `1011` | `session_failed`/`enclave_missing` | Внутренняя ошибка создания сессии.             |
 
 При закрытии сокета энклава пишутся `disconnected_at` и `close_reason`
-(`enclave_closed`, `error`, `heartbeat_timeout`, `revoked`, `server_shutdown`).
-При аварийном рестарте — `server_restart`.
+(`enclave_closed`, `error`, `heartbeat_timeout`, `revoked`, `superseded`,
+`server_shutdown`). При аварийном рестарте — `server_restart`.
 
 ---
 
@@ -727,8 +764,11 @@ docker compose up --build
 4. Secrets: массив, create/list/patch/delete, 409, 422, отсутствие утечки value.
 5. Enclaves: mock build, массив, download + `Content-Disposition`, downloads,
    revoke → 410, DELETE, валидация, stats.
-6. Enclave WS: welcome, ping/pong, несколько сессий, 4401, Bearer, история,
-   `active=true`, idle → 4408 `heartbeat_timeout`, revoke → 4403.
+6. Enclave WS: welcome, ping/pong, 4401, Bearer, история, `active=true`,
+   idle → 4408 `heartbeat_timeout`, revoke → 4403, второе подключение при
+   fresh-сессии → 4409 `session_conflict` (+ `session.conflict` админам,
+   `conflict_count`), stale-takeover → 4410 `superseded`, реконнект после
+   close → `welcome`, сиротская строка → `server_restart`.
 7. Admin WS: snapshot, ping/pong, `enclave.connected`, `enclave.disconnected`,
    `enclave.revoked`, `secret.created`, cookie auth, 401 до апгрейда.
 8. Рестарт: открытая сессия → `server_restart`; graceful shutdown → `server_shutdown`; admin-сессия переживает рестарт.
@@ -766,8 +806,9 @@ sessions и агрегаты stats на `:memory:` БД.
   возвращать `405`/`404`, не пропуская auth.
 - Cookie/Basic/CORS/static — всё вручную; легко ошибиться в `Secure`,
   `SameSite`, `Max-Age`, `Vary: Origin`, path traversal.
-- WebSocket state machine: несколько сессий на энклаву, presence, heartbeat,
-  close reasons, реконсиляция при рестарте, корректная остановка.
+- WebSocket state machine: единственный слот сессии на энклаву, stale-aware
+  takeover, presence, heartbeat, close reasons, реконсиляция при рестарте,
+  корректная остановка.
 - Валидация и маскирование секретов без схемы/ORM: каждое поле проверяется
   вручную.
 - Ошибки SQLite (UNIQUE) приходится распознавать по тексту сообщения.
@@ -804,7 +845,8 @@ sessions и агрегаты stats на `:memory:` БД.
   логине.
 - Нет audit log чтения секретов (это следующий этап).
 - Демо-seed создаёт одну открытую сессию для красоты статистики; реального
-  сокета за ней нет, после рестарта она станет `server_restart`.
+  сокета за ней нет — при первом реальном подключении этого энклава (или после
+  рестарта) она закроется с `close_reason = 'server_restart'`.
 - Скачивание артефакта — целиком, без Range/resume.
 - Build-скрипт считается доверенным и не изолируется (sandbox отсутствует).
 - Симлинки внутри `MUZZLE_STATIC_DIR` не проверяются на выход за корень.

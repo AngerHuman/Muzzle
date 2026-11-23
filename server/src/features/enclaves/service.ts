@@ -58,6 +58,8 @@ export function toEnclaveRecord(
     connected: presence.connected,
     activeSessions: presence.activeSessions,
     lastSeenAt: presence.lastSeenAt ?? fallbackLastSeen,
+    conflictCount: row.conflict_count,
+    lastConflictAt: row.last_conflict_at,
   };
 }
 
@@ -94,5 +96,6 @@ export {
   getEnclaveRowByTokenHash,
   incrementDownloads,
   insertEnclave,
+  recordConflict,
   revokeEnclave,
 } from "./repository";

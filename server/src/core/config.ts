@@ -15,6 +15,8 @@ export interface ServerConfig {
   corsOrigins: string[];
   heartbeatIntervalMs: number;
   sessionTimeoutMs: number;
+  /** A live socket with no activity for this long is stale and may be displaced. */
+  sessionStaleMs: number;
   seedFilePath?: string;
   seedDemo: boolean;
 }
@@ -68,6 +70,10 @@ export function loadConfig(
 ): ServerConfig {
   const { password, passwordSource } = resolvePassword(env, overrides);
   const corsRaw = env.MUZZLE_CORS_ORIGIN ?? "http://localhost:3000,http://localhost:5173";
+  const heartbeatIntervalMs =
+    overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000);
+  const sessionTimeoutMs =
+    overrides.sessionTimeoutMs ?? positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000);
 
   return {
     port: overrides.port ?? positiveInt(env.API_PORT, 8081),
@@ -85,10 +91,10 @@ export function loadConfig(
         .split(",")
         .map((origin) => origin.trim())
         .filter(Boolean),
-    heartbeatIntervalMs:
-      overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000),
-    sessionTimeoutMs:
-      overrides.sessionTimeoutMs ?? positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000),
+    heartbeatIntervalMs,
+    sessionTimeoutMs,
+    sessionStaleMs:
+      overrides.sessionStaleMs ?? positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
   };

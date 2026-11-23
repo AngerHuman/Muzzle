@@ -64,4 +64,22 @@ describe("configuration", () => {
     expect(config.buildMock).toBe(true);
     expect(config.seedDemo).toBe(true);
   });
+
+  test("sessionStaleMs defaults to twice the heartbeat interval", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.heartbeatIntervalMs).toBe(30_000);
+    expect(defaults.sessionStaleMs).toBe(60_000);
+
+    const tinyHeartbeat = loadConfig({}, { MUZZLE_SESSION_HEARTBEAT_MS: "5000" });
+    expect(tinyHeartbeat.sessionStaleMs).toBe(10_000);
+
+    const explicit = loadConfig({}, { MUZZLE_SESSION_STALE_MS: "7000" });
+    expect(explicit.sessionStaleMs).toBe(7000);
+
+    const override = loadConfig({ sessionStaleMs: 123 }, { MUZZLE_SESSION_STALE_MS: "9000" });
+    expect(override.sessionStaleMs).toBe(123);
+
+    const invalid = loadConfig({}, { MUZZLE_SESSION_STALE_MS: "nope" });
+    expect(invalid.sessionStaleMs).toBe(60_000);
+  });
 });

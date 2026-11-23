@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   closeAllOpenSessionRows,
+  closeOpenSessionRowsForEnclave,
   closeSessionRow,
   countSessionRows,
   getSessionRow,
@@ -59,6 +60,15 @@ export function closeAllOpenSessions(
   now = new Date().toISOString(),
 ): number {
   return closeAllOpenSessionRows(db, reason, now);
+}
+
+export function closeOpenEnclaveSessions(
+  db: Database,
+  enclaveId: string,
+  reason: string,
+  now = new Date().toISOString(),
+): number {
+  return closeOpenSessionRowsForEnclave(db, enclaveId, reason, now);
 }
 
 export function countSessions(db: Database, activeOnly = false): number {

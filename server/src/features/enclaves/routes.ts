@@ -142,6 +142,8 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
         connected: false,
         activeSessions: 0,
         lastSeenAt: null,
+        conflictCount: row.conflict_count,
+        lastConflictAt: row.last_conflict_at,
       },
       fileName: credentials.fileName,
     };

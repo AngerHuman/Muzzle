@@ -84,6 +84,25 @@ export function closeAllOpenSessionRows(
   return result.changes;
 }
 
+/**
+ * Closes open session rows of one enclave that have no live socket behind
+ * them (a startup-reconcile leftover); the reconnect proceeds afterwards.
+ */
+export function closeOpenSessionRowsForEnclave(
+  db: Database,
+  enclaveId: string,
+  reason: string,
+  now = new Date().toISOString(),
+): number {
+  const result = db
+    .query(
+      `UPDATE sessions SET disconnected_at = ?, close_reason = ?
+       WHERE enclave_id = ? AND disconnected_at IS NULL`,
+    )
+    .run(now, reason, enclaveId);
+  return result.changes;
+}
+
 export function countSessionRows(db: Database, activeOnly = false): number {
   const sql = activeOnly
     ? "SELECT COUNT(*) AS count FROM sessions WHERE disconnected_at IS NULL"

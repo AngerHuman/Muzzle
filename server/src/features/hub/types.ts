@@ -27,7 +27,8 @@ export type CloseReason =
   | "heartbeat_timeout"
   | "revoked"
   | "server_restart"
-  | "server_shutdown";
+  | "server_shutdown"
+  | "superseded";
 
 export interface EnclaveConnection {
   enclaveId: string;

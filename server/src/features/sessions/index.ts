@@ -2,6 +2,7 @@ export type { SessionRouteDeps } from "./routes";
 export { registerSessionRoutes } from "./routes";
 export {
   closeAllOpenSessions,
+  closeOpenEnclaveSessions,
   closeSession,
   countSessions,
   createSession,

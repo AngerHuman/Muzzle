@@ -12,6 +12,8 @@ const ROW: EnclaveRow = {
   artifact_path: "/tmp/muzzle-test",
   artifact_size: 1234,
   downloads: 2,
+  conflict_count: 0,
+  last_conflict_at: null,
   created_at: "2026-01-01T00:00:00.000Z",
   revoked_at: null,
 };
@@ -20,16 +22,28 @@ describe("enclave records", () => {
   test("masks the token and merges presence", () => {
     const record = toEnclaveRecord(ROW, {
       connected: true,
-      activeSessions: 2,
+      activeSessions: 1,
       lastSeenAt: "2026-01-01T00:01:00.000Z",
     });
 
     expect(record.token).toBe("••••••••abcd1234");
     expect(record.status).toBe("active");
     expect(record.connected).toBe(true);
-    expect(record.activeSessions).toBe(2);
+    expect(record.activeSessions).toBe(1);
     expect(record.lastSeenAt).toBe("2026-01-01T00:01:00.000Z");
     expect(record.revokedAt).toBeUndefined();
+    expect(record.conflictCount).toBe(0);
+    expect(record.lastConflictAt).toBeNull();
+  });
+
+  test("exposes the conflict counters recorded by the hub", () => {
+    const record = toEnclaveRecord(
+      { ...ROW, conflict_count: 3, last_conflict_at: "2026-01-01T00:02:00.000Z" },
+      { connected: false, activeSessions: 0, lastSeenAt: null },
+    );
+
+    expect(record.conflictCount).toBe(3);
+    expect(record.lastConflictAt).toBe("2026-01-01T00:02:00.000Z");
   });
 
   test("falls back to the latest heartbeat and marks revoked enclaves", () => {

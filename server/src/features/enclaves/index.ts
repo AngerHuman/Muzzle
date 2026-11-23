@@ -9,6 +9,7 @@ export {
   getEnclaveRowByName,
   getEnclaveRowByTokenHash,
   listEnclaves,
+  recordConflict,
 } from "./service";
 export type {
   BuildEnclaveInput,
