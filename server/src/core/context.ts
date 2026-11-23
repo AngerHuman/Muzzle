@@ -1,16 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-/** Minimal identity shape; richer feature types stay structurally compatible. */
-export interface ContextIdentity {
-  name: string;
-  role: string;
-}
-
 export interface AppContext {
   kind: "http" | "ws";
   requestId: string;
-  /** Set by the admin guard after authentication. */
-  identity?: ContextIdentity;
   /** WS only: the enclave/session this socket belongs to. */
   enclaveId?: string;
   sessionId?: string;
@@ -24,7 +16,10 @@ export function newRequestId(): string {
 
 /**
  * Runs `fn` with `ctx` active. Over HTTP the whole guard → route → service
- * pipeline sees the context through awaits.
+ * pipeline sees the context through awaits. The context carries only
+ * request-scoped props; services and repositories stay explicit — this is not
+ * a service locator. The admin identity is NOT stored here: `requireAdmin`
+ * returns it and route handlers use the return value directly.
  *
  * WebSocket caveat (verified on Bun 1.4.4): the store created around
  * `server.upgrade()` is visible in `open` but is NOT carried into

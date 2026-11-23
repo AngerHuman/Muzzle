@@ -66,7 +66,7 @@ export async function handleWebSocketUpgrade(
     const upgraded = server.upgrade(req, {
       data: {
         role: "admin",
-        ctx: { kind: "ws", requestId: newRequestId(), identity: identity.user },
+        ctx: { kind: "ws", requestId: newRequestId() },
         user: identity.user,
         lastActivity: Date.now(),
       },
