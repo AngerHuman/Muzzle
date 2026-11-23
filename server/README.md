@@ -433,6 +433,7 @@ bun run seed -- --force  # очистить secrets/clients/sessions и засе
 | GET    | `/api/auth/session`                          | session/Basic | `{ authenticated, user, expiresAt }`     |
 | POST   | `/api/auth/logout`                           | session/Basic | `{ "ok": true }`, cookie очищается       |
 | GET    | `/api/clients`                               | admin         | `ClientRecord[]`                         |
+| GET    | `/api/clients/:id`                           | admin         | `ClientRecord`, отсутствует → `404`      |
 | POST   | `/api/clients/build`                         | admin         | `201 { client, fileName }`               |
 | GET    | `/api/clients/:id/download`                  | admin         | файл, `Content-Disposition: attachment`  |
 | DELETE | `/api/clients/:id`                           | admin         | `204`, клиент отозван                    |

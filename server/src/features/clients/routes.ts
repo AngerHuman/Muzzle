@@ -77,6 +77,12 @@ export function registerClientRoutes(router: Router, deps: ClientRouteDeps): voi
   });
 
   router.add("/api/clients/:id", {
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth);
+      const record = getClientRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
+      if (!record) return errorJson("Client not found.", 404);
+      return json(record);
+    },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth);
       await revokeClient(decodeParam(ctx.params.id), deps);

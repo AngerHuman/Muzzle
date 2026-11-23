@@ -205,6 +205,36 @@ describe("clients API", () => {
     expect(await response.json()).toEqual([]);
   });
 
+  test("GET /api/clients/:id returns the same shape as the list", async () => {
+    const built = await ctx.buildMockClient();
+    const response = await ctx.api(`/api/clients/${built.client.id}`);
+    expect(response.status).toBe(200);
+
+    const record = (await response.json()) as ClientRecord;
+    expect(record.id).toBe(built.client.id);
+    expect(record.name).toBe(built.client.name);
+    expect(record.token).toBe(built.client.token);
+    expect(record.status).toBe("active");
+    expect(record.connected).toBe(false);
+    expect(record.activeSessions).toBe(0);
+    expect(record.lastSeenAt).toBeNull();
+    expect(record.sizeBytes).toBeGreaterThan(0);
+    expect(record.downloads).toBe(1);
+  });
+
+  test("GET /api/clients/:id returns 404 for an unknown id", async () => {
+    const response = await ctx.api("/api/clients/cl_missing");
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "Client not found." });
+  });
+
+  test("GET /api/clients/:id requires admin auth", async () => {
+    const built = await ctx.buildMockClient();
+    const response = await fetch(`${ctx.baseUrl}/api/clients/${built.client.id}`);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Not authenticated." });
+  });
+
   test("stats expose the documented shape", async () => {
     const response = await ctx.api("/api/stats");
     expect(response.status).toBe(200);
