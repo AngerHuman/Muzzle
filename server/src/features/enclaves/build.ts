@@ -6,7 +6,7 @@ import type { BuildTarget } from "./types";
 
 export interface ArtifactBuildInput {
   config: ServerConfig;
-  clientId: string;
+  enclaveId: string;
   name: string;
   target: BuildTarget;
   baseUrl: string;
@@ -69,7 +69,7 @@ function removeIfPresent(path: string): void {
 }
 
 /**
- * Builds the client artifact. The raw token is only ever passed to the build
+ * Builds the enclave artifact. The raw token is only ever passed to the build
  * script through the environment (or embedded in the mock manifest).
  */
 export async function buildArtifact(input: ArtifactBuildInput): Promise<number> {
@@ -78,10 +78,10 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
 
   if (input.config.buildMock) {
     const manifest = {
-      $schema: "https://muzzle.local/schemas/client-artifact/v0",
+      $schema: "https://muzzle.local/schemas/enclave-artifact/v0",
       mock: true,
-      client: {
-        id: input.clientId,
+      enclave: {
+        id: input.enclaveId,
         name: input.name,
         target: input.target,
         createdAt: input.createdAt,
@@ -124,13 +124,13 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     throw new HttpError(
       502,
       detail
-        ? `Client build failed (exit ${exitCode}): ${detail}`
-        : `Client build failed (exit ${exitCode}).`,
+        ? `Enclave build failed (exit ${exitCode}): ${detail}`
+        : `Enclave build failed (exit ${exitCode}).`,
     );
   }
 
   if (!existsSync(outfile)) {
-    throw new HttpError(502, "Client build finished without producing an artifact.");
+    throw new HttpError(502, "Enclave build finished without producing an artifact.");
   }
 
   return statSync(outfile).size;

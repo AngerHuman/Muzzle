@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS secrets (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS clients (
+CREATE TABLE IF NOT EXISTS enclaves (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
   token_hash TEXT NOT NULL UNIQUE,
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS clients (
 
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
-  client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+  enclave_id TEXT NOT NULL REFERENCES enclaves(id) ON DELETE CASCADE,
   connected_at TEXT NOT NULL,
   disconnected_at TEXT,
   last_heartbeat_at TEXT NOT NULL,
@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_agent TEXT,
   close_reason TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_client ON sessions(client_id, connected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_enclave ON sessions(enclave_id, connected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(disconnected_at) WHERE disconnected_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS admin_sessions (
@@ -79,7 +79,7 @@ export function reconcileOpenSessions(db: Database, now = new Date().toISOString
   return result.changes;
 }
 
-export function countRows(db: Database, table: "secrets" | "clients" | "sessions"): number {
+export function countRows(db: Database, table: "secrets" | "enclaves" | "sessions"): number {
   const row = db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number } | null;
   return row?.count ?? 0;
 }
@@ -87,7 +87,7 @@ export function countRows(db: Database, table: "secrets" | "clients" | "sessions
 export function isDatabaseEmpty(db: Database): boolean {
   return (
     countRows(db, "secrets") === 0 &&
-    countRows(db, "clients") === 0 &&
+    countRows(db, "enclaves") === 0 &&
     countRows(db, "sessions") === 0
   );
 }

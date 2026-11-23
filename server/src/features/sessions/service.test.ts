@@ -11,14 +11,14 @@ import type { SessionRow } from "./types";
 
 const ROW: SessionRow = {
   id: "session-1",
-  client_id: "cl_test",
+  enclave_id: "cl_test",
   connected_at: "2026-01-01T00:00:00.000Z",
   disconnected_at: "2026-01-01T00:01:30.000Z",
   last_heartbeat_at: "2026-01-01T00:01:20.000Z",
   remote_addr: "127.0.0.1",
   user_agent: "test",
-  close_reason: "client_closed",
-  client_name: "test-client",
+  close_reason: "enclave_closed",
+  enclave_name: "test-enclave",
 };
 
 describe("session records", () => {
@@ -31,27 +31,27 @@ describe("session records", () => {
     const db = openDatabase(":memory:");
     try {
       db.query(
-        `INSERT INTO clients
+        `INSERT INTO enclaves
           (id, name, token_hash, token_prefix, base_url, target, artifact_path,
            artifact_size, downloads, created_at, revoked_at)
-         VALUES ('cl_test', 'test-client', 'hash', 'abcd1234', 'http://127.0.0.1:8081',
+         VALUES ('cl_test', 'test-enclave', 'hash', 'abcd1234', 'http://127.0.0.1:8081',
                  'bun-linux-x64', NULL, 0, 0, '2026-01-01T00:00:00.000Z', NULL)`,
       ).run();
 
       const session = createSession(db, {
-        clientId: "cl_test",
+        enclaveId: "cl_test",
         remoteAddr: "127.0.0.1",
         userAgent: "test",
       });
-      expect(session.client_name).toBe("test-client");
+      expect(session.enclave_name).toBe("test-enclave");
       expect(countSessions(db, true)).toBe(1);
-      expect(listSessions(db, { clientId: "cl_test" })).toHaveLength(1);
+      expect(listSessions(db, { enclaveId: "cl_test" })).toHaveLength(1);
 
-      expect(closeSession(db, session.id, "client_closed")).toBe(true);
+      expect(closeSession(db, session.id, "enclave_closed")).toBe(true);
       expect(countSessions(db, true)).toBe(0);
 
       const closed = listSessions(db)[0];
-      expect(closed?.closeReason).toBe("client_closed");
+      expect(closed?.closeReason).toBe("enclave_closed");
       expect(closed?.disconnectedAt).not.toBeNull();
     } finally {
       db.close();

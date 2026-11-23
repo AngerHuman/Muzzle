@@ -19,13 +19,13 @@ export function registerSessionRoutes(router: Router, deps: SessionRouteDeps): v
 }
 
 function sessionsFromQuery(db: Database, url: URL) {
-  const clientId = url.searchParams.get("clientId") ?? undefined;
+  const enclaveId = url.searchParams.get("enclaveId") ?? undefined;
   const activeRaw = url.searchParams.get("active");
   const limitRaw = Number(url.searchParams.get("limit") ?? "100");
   const limit = Number.isInteger(limitRaw) ? limitRaw : 100;
 
   return listSessions(db, {
-    clientId: clientId || undefined,
+    enclaveId: enclaveId || undefined,
     active: activeRaw === "true" ? true : activeRaw === "false" ? false : undefined,
     limit,
   });

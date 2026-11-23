@@ -10,102 +10,102 @@ import { type Auth, requireAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact } from "./build";
 import {
-  createClientCredentials,
-  getClientRecord,
-  getClientRow,
-  getClientRowByName,
+  createEnclaveCredentials,
+  getEnclaveRecord,
+  getEnclaveRow,
+  getEnclaveRowByName,
   incrementDownloads,
-  insertClient,
-  listClients,
-  revokeClient as revokeClientRow,
+  insertEnclave,
+  listEnclaves,
+  revokeEnclave as revokeEnclaveRow,
 } from "./service";
-import type { BuildClientResponse, ClientPresence, ClientRecord } from "./types";
+import type { BuildEnclaveResponse, EnclavePresence, EnclaveRecord } from "./types";
 import { validateBuildInput } from "./validation";
 
-/** The parts of the WS hub the clients feature is allowed to use. */
-export interface ClientRuntime {
-  getPresence(clientId: string): ClientPresence;
-  revokeClient(clientId: string): void;
+/** The parts of the WS hub the enclaves feature is allowed to use. */
+export interface EnclaveRuntime {
+  getPresence(enclaveId: string): EnclavePresence;
+  revokeEnclave(enclaveId: string): void;
 }
 
-export interface ClientRouteDeps {
+export interface EnclaveRouteDeps {
   config: ServerConfig;
   db: Database;
   auth: Auth;
   buildQueue: BuildQueue;
-  runtime: ClientRuntime;
+  runtime: EnclaveRuntime;
 }
 
-export function registerClientRoutes(router: Router, deps: ClientRouteDeps): void {
-  router.add("/api/clients", {
+export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): void {
+  router.add("/api/enclaves", {
     GET: async (req) => {
       await requireAdmin(req, deps.auth);
-      return json(listClients(deps.db, deps.runtime));
+      return json(listEnclaves(deps.db, deps.runtime));
     },
   });
 
-  router.add("/api/clients/build", {
+  router.add("/api/enclaves/build", {
     POST: async (req) => {
       await requireAdmin(req, deps.auth);
-      return buildClient(req, deps);
+      return buildEnclave(req, deps);
     },
   });
 
-  router.add("/api/clients/:id/download", {
+  router.add("/api/enclaves/:id/download", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth);
-      return downloadClient(decodeParam(ctx.params.id), deps);
+      return downloadEnclave(decodeParam(ctx.params.id), deps);
     },
   });
 
-  router.add("/api/clients/:id/revoke", {
+  router.add("/api/enclaves/:id/revoke", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth);
-      const record = await revokeClient(decodeParam(ctx.params.id), deps);
+      const record = await revokeEnclave(decodeParam(ctx.params.id), deps);
       return json(record);
     },
   });
 
-  router.add("/api/clients/:id/sessions", {
+  router.add("/api/enclaves/:id/sessions", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth);
       const id = decodeParam(ctx.params.id);
-      const client = getClientRow(deps.db, id);
-      if (!client) return errorJson("Client not found.", 404);
-      return json(listSessions(deps.db, { clientId: id, limit: 100 }));
+      const enclave = getEnclaveRow(deps.db, id);
+      if (!enclave) return errorJson("Enclave not found.", 404);
+      return json(listSessions(deps.db, { enclaveId: id, limit: 100 }));
     },
   });
 
-  router.add("/api/clients/:id", {
+  router.add("/api/enclaves/:id", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth);
-      const record = getClientRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
-      if (!record) return errorJson("Client not found.", 404);
+      const record = getEnclaveRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
+      if (!record) return errorJson("Enclave not found.", 404);
       return json(record);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth);
-      await revokeClient(decodeParam(ctx.params.id), deps);
+      await revokeEnclave(decodeParam(ctx.params.id), deps);
       return empty(204);
     },
   });
 }
 
-async function buildClient(req: Request, deps: ClientRouteDeps): Promise<Response> {
+async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Response> {
   const input = validateBuildInput(await readJsonObject(req));
 
-  if (getClientRowByName(deps.db, input.name)) {
-    return errorJson(`A client named "${input.name}" already exists.`, 409);
+  if (getEnclaveRowByName(deps.db, input.name)) {
+    return errorJson(`An enclave named "${input.name}" already exists.`, 409);
   }
 
-  const credentials = await createClientCredentials(input.name, input.target);
+  const credentials = await createEnclaveCredentials(input.name, input.target);
   const createdAt = new Date().toISOString();
   const artifactPath = join(deps.config.artifactDir, credentials.fileName);
 
   const size = await deps.buildQueue.run(() =>
     buildArtifact({
       config: deps.config,
-      clientId: credentials.id,
+      enclaveId: credentials.id,
       name: input.name,
       target: input.target,
       baseUrl: input.baseUrl,
@@ -116,7 +116,7 @@ async function buildClient(req: Request, deps: ClientRouteDeps): Promise<Respons
   );
 
   try {
-    const row = insertClient(deps.db, {
+    const row = insertEnclave(deps.db, {
       id: credentials.id,
       name: input.name,
       tokenHash: credentials.tokenHash,
@@ -128,8 +128,8 @@ async function buildClient(req: Request, deps: ClientRouteDeps): Promise<Respons
       createdAt,
     });
 
-    const body: BuildClientResponse = {
-      client: getClientRecord(deps.db, row.id, deps.runtime) ?? {
+    const body: BuildEnclaveResponse = {
+      enclave: getEnclaveRecord(deps.db, row.id, deps.runtime) ?? {
         id: row.id,
         name: row.name,
         token: `••••••••${row.token_prefix}`,
@@ -150,17 +150,17 @@ async function buildClient(req: Request, deps: ClientRouteDeps): Promise<Respons
   } catch (error) {
     removeIfPresent(artifactPath);
     if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
-      return errorJson(`A client named "${input.name}" already exists.`, 409);
+      return errorJson(`An enclave named "${input.name}" already exists.`, 409);
     }
     throw error;
   }
 }
 
-async function downloadClient(id: string, deps: ClientRouteDeps): Promise<Response> {
-  const row = getClientRow(deps.db, id);
-  if (!row) return errorJson("Client not found.", 404);
+async function downloadEnclave(id: string, deps: EnclaveRouteDeps): Promise<Response> {
+  const row = getEnclaveRow(deps.db, id);
+  if (!row) return errorJson("Enclave not found.", 404);
   if (row.revoked_at) {
-    return errorJson("This client has been revoked and cannot be downloaded.", 410);
+    return errorJson("This enclave has been revoked and cannot be downloaded.", 410);
   }
   if (!row.artifact_path) return errorJson("Artifact not found.", 404);
 
@@ -179,16 +179,16 @@ async function downloadClient(id: string, deps: ClientRouteDeps): Promise<Respon
   });
 }
 
-async function revokeClient(id: string, deps: ClientRouteDeps): Promise<ClientRecord> {
-  const row = getClientRow(deps.db, id);
-  if (!row) throw new HttpError(404, "Client not found.");
+async function revokeEnclave(id: string, deps: EnclaveRouteDeps): Promise<EnclaveRecord> {
+  const row = getEnclaveRow(deps.db, id);
+  if (!row) throw new HttpError(404, "Enclave not found.");
 
-  if (revokeClientRow(deps.db, id)) {
-    deps.runtime.revokeClient(id);
+  if (revokeEnclaveRow(deps.db, id)) {
+    deps.runtime.revokeEnclave(id);
   }
 
-  const record = getClientRecord(deps.db, id, deps.runtime);
-  if (!record) throw new HttpError(404, "Client not found.");
+  const record = getEnclaveRecord(deps.db, id, deps.runtime);
+  if (!record) throw new HttpError(404, "Enclave not found.");
   return record;
 }
 

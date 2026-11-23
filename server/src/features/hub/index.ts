@@ -3,10 +3,10 @@ export { handleWebSocketUpgrade } from "./routes";
 export { Hub } from "./service";
 export type {
   AdminSocketData,
-  ClientConnection,
-  ClientSocketData,
   CloseReason,
-  InvalidClientSocketData,
+  EnclaveConnection,
+  EnclaveSocketData,
+  InvalidEnclaveSocketData,
   PresenceEntry,
   SocketData,
 } from "./types";

@@ -123,7 +123,7 @@ describe("health and authentication", () => {
   });
 
   test("admin API routes reject anonymous requests", async () => {
-    const response = await fetch(`${ctx.baseUrl}/api/clients`);
+    const response = await fetch(`${ctx.baseUrl}/api/enclaves`);
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated." });
   });
@@ -132,7 +132,7 @@ describe("health and authentication", () => {
     const memory = await makeTestServer({ dbPath: ":memory:" });
     try {
       await memory.login();
-      const response = await memory.api("/api/clients");
+      const response = await memory.api("/api/enclaves");
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual([]);
     } finally {

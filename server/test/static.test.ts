@@ -13,13 +13,13 @@ afterAll(async () => {
 });
 
 describe("static UI and SPA fallback", () => {
-  test("serves index.html for the root and client-side routes", async () => {
+  test("serves index.html for the root and enclave-side routes", async () => {
     const root = await fetch(`${ctx.baseUrl}/`);
     expect(root.status).toBe(200);
     expect(root.headers.get("content-type")).toContain("text/html");
     expect(await root.text()).toContain("SPA-INDEX");
 
-    const route = await fetch(`${ctx.baseUrl}/clients/some/deep/route`);
+    const route = await fetch(`${ctx.baseUrl}/enclaves/some/deep/route`);
     expect(route.status).toBe(200);
     expect(route.headers.get("content-type")).toContain("text/html");
     expect(await route.text()).toContain("SPA-INDEX");
@@ -38,7 +38,7 @@ describe("static UI and SPA fallback", () => {
     expect(response.headers.get("content-type")).toContain("application/json");
     expect(await response.json()).toEqual({ error: "Not found." });
 
-    const protectedPath = await fetch(`${ctx.baseUrl}/api/clients`);
+    const protectedPath = await fetch(`${ctx.baseUrl}/api/enclaves`);
     expect(protectedPath.status).toBe(401);
     expect(await protectedPath.json()).toEqual({ error: "Not authenticated." });
   });
@@ -72,7 +72,7 @@ describe("static UI and SPA fallback", () => {
   test("a missing static directory returns JSON 404", async () => {
     const missing = await makeTestServer({ staticDir: join("/tmp", "muzzle-does-not-exist") });
     try {
-      const response = await fetch(`${missing.baseUrl}/clients`);
+      const response = await fetch(`${missing.baseUrl}/enclaves`);
       expect(response.status).toBe(404);
       expect(await response.json()).toEqual({ error: "Not found." });
     } finally {

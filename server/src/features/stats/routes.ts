@@ -7,14 +7,14 @@ import { getStats } from "./service";
 export interface StatsRouteDeps {
   db: Database;
   auth: Auth;
-  connectedClients(): number;
+  connectedEnclaves(): number;
 }
 
 export function registerStatsRoutes(router: Router, deps: StatsRouteDeps): void {
   router.add("/api/stats", {
     GET: async (req) => {
       await requireAdmin(req, deps.auth);
-      return json(getStats(deps.db, deps.connectedClients()));
+      return json(getStats(deps.db, deps.connectedEnclaves()));
     },
   });
 }

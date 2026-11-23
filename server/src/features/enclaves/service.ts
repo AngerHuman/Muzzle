@@ -1,14 +1,19 @@
 import type { Database } from "bun:sqlite";
 import { randomHex, sha256Hex } from "../../core/crypto";
-import { getClientRow, latestHeartbeatFor, latestHeartbeatMap, listClientRows } from "./repository";
+import {
+  getEnclaveRow,
+  latestHeartbeatFor,
+  latestHeartbeatMap,
+  listEnclaveRows,
+} from "./repository";
 import {
   type BuildTarget,
-  type ClientCredentials,
-  type ClientPresence,
-  type ClientRecord,
-  type ClientRow,
-  type ClientStatus,
   EMPTY_PRESENCE,
+  type EnclaveCredentials,
+  type EnclavePresence,
+  type EnclaveRecord,
+  type EnclaveRow,
+  type EnclaveStatus,
   type PresenceSource,
 } from "./types";
 
@@ -16,10 +21,10 @@ export function artifactFileName(name: string, tokenPrefix: string, target: Buil
   return `muzzle-${name}-${tokenPrefix}${target === "bun-windows-x64" ? ".exe" : ""}`;
 }
 
-export async function createClientCredentials(
+export async function createEnclaveCredentials(
   name: string,
   target: BuildTarget,
-): Promise<ClientCredentials> {
+): Promise<EnclaveCredentials> {
   const token = `ag_live_${randomHex(24)}`;
   const tokenPrefix = token.slice(-8);
 
@@ -32,12 +37,12 @@ export async function createClientCredentials(
   };
 }
 
-export function toClientRecord(
-  row: ClientRow,
-  presence: ClientPresence = EMPTY_PRESENCE,
+export function toEnclaveRecord(
+  row: EnclaveRow,
+  presence: EnclavePresence = EMPTY_PRESENCE,
   fallbackLastSeen: string | null = null,
-): ClientRecord {
-  const status: ClientStatus = row.revoked_at ? "revoked" : "active";
+): EnclaveRecord {
+  const status: EnclaveStatus = row.revoked_at ? "revoked" : "active";
 
   return {
     id: row.id,
@@ -56,10 +61,10 @@ export function toClientRecord(
   };
 }
 
-export function listClients(db: Database, presence?: PresenceSource): ClientRecord[] {
+export function listEnclaves(db: Database, presence?: PresenceSource): EnclaveRecord[] {
   const lastSeen = latestHeartbeatMap(db);
-  return listClientRows(db).map((row) =>
-    toClientRecord(
+  return listEnclaveRows(db).map((row) =>
+    toEnclaveRecord(
       row,
       presence?.getPresence(row.id) ?? EMPTY_PRESENCE,
       lastSeen.get(row.id) ?? null,
@@ -67,15 +72,15 @@ export function listClients(db: Database, presence?: PresenceSource): ClientReco
   );
 }
 
-export function getClientRecord(
+export function getEnclaveRecord(
   db: Database,
   id: string,
   presence?: PresenceSource,
-): ClientRecord | undefined {
-  const row = getClientRow(db, id);
+): EnclaveRecord | undefined {
+  const row = getEnclaveRow(db, id);
   if (!row) return undefined;
 
-  return toClientRecord(
+  return toEnclaveRecord(
     row,
     presence?.getPresence(id) ?? EMPTY_PRESENCE,
     latestHeartbeatFor(db, id),
@@ -83,11 +88,11 @@ export function getClientRecord(
 }
 
 export {
-  countClients,
-  getClientRow,
-  getClientRowByName,
-  getClientRowByTokenHash,
+  countEnclaves,
+  getEnclaveRow,
+  getEnclaveRowByName,
+  getEnclaveRowByTokenHash,
   incrementDownloads,
-  insertClient,
-  revokeClient,
+  insertEnclave,
+  revokeEnclave,
 } from "./repository";

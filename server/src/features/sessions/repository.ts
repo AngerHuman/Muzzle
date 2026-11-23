@@ -2,10 +2,10 @@ import type { Database } from "bun:sqlite";
 import type { NewSession, SessionFilter, SessionRow } from "./types";
 
 const SESSION_SELECT = `
-  SELECT s.id, s.client_id, s.connected_at, s.disconnected_at, s.last_heartbeat_at,
-         s.remote_addr, s.user_agent, s.close_reason, c.name AS client_name
+  SELECT s.id, s.enclave_id, s.connected_at, s.disconnected_at, s.last_heartbeat_at,
+         s.remote_addr, s.user_agent, s.close_reason, c.name AS enclave_name
   FROM sessions s
-  JOIN clients c ON c.id = s.client_id
+  JOIN enclaves c ON c.id = s.enclave_id
 `;
 
 export function insertSessionRow(db: Database, id: string, session: NewSession): SessionRow {
@@ -13,10 +13,10 @@ export function insertSessionRow(db: Database, id: string, session: NewSession):
 
   db.query(
     `INSERT INTO sessions
-      (id, client_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
+      (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
        user_agent, close_reason)
      VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)`,
-  ).run(id, session.clientId, now, now, session.remoteAddr, session.userAgent);
+  ).run(id, session.enclaveId, now, now, session.remoteAddr, session.userAgent);
 
   const row = getSessionRow(db, id);
   if (!row) throw new Error("Session row disappeared after insert");
@@ -31,9 +31,9 @@ export function listSessionRows(db: Database, filter: SessionFilter = {}): Sessi
   const where: string[] = [];
   const values: Array<string | number> = [];
 
-  if (filter.clientId !== undefined) {
-    where.push("s.client_id = ?");
-    values.push(filter.clientId);
+  if (filter.enclaveId !== undefined) {
+    where.push("s.enclave_id = ?");
+    values.push(filter.enclaveId);
   }
   if (filter.active !== undefined) {
     where.push(filter.active ? "s.disconnected_at IS NULL" : "s.disconnected_at IS NOT NULL");

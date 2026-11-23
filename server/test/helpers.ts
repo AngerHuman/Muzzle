@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerConfig } from "../src/core/config";
-import type { BuildClientResponse, ClientRecord } from "../src/features/clients";
+import type { BuildEnclaveResponse, EnclaveRecord } from "../src/features/enclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
 
 export interface TestContext {
@@ -16,8 +16,8 @@ export interface TestContext {
   api(path: string, init?: RequestInit): Promise<Response>;
   login(password?: string): Promise<string>;
   loginAttempt(password: string): Promise<Response>;
-  buildMockClient(name?: string): Promise<{
-    client: ClientRecord;
+  buildMockEnclave(name?: string): Promise<{
+    enclave: EnclaveRecord;
     token: string;
     fileName: string;
   }>;
@@ -90,8 +90,8 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
         body: JSON.stringify({ password }),
       });
     },
-    async buildMockClient(name = `client-${crypto.randomUUID().slice(0, 8)}`) {
-      const response = await ctx.api("/api/clients/build", {
+    async buildMockEnclave(name = `enclave-${crypto.randomUUID().slice(0, 8)}`) {
+      const response = await ctx.api("/api/enclaves/build", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -104,15 +104,15 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
         throw new Error(`Build failed: ${response.status} ${await response.text()}`);
       }
 
-      const body = (await response.json()) as BuildClientResponse;
-      const artifactResponse = await ctx.api(`/api/clients/${body.client.id}/download`);
+      const body = (await response.json()) as BuildEnclaveResponse;
+      const artifactResponse = await ctx.api(`/api/enclaves/${body.enclave.id}/download`);
       if (artifactResponse.status !== 200) {
         throw new Error(`Download failed: ${artifactResponse.status}`);
       }
 
       const artifact = (await artifactResponse.json()) as { runtime: { token: string } };
       return {
-        client: body.client,
+        enclave: body.enclave,
         token: artifact.runtime.token,
         fileName: body.fileName,
       };

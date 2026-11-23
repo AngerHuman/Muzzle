@@ -20,8 +20,8 @@ export function toSessionRecord(row: SessionRow): SessionRecord {
 
   return {
     id: row.id,
-    clientId: row.client_id,
-    clientName: row.client_name,
+    enclaveId: row.enclave_id,
+    enclaveName: row.enclave_name,
     connectedAt: row.connected_at,
     disconnectedAt: row.disconnected_at,
     lastHeartbeatAt: row.last_heartbeat_at,
