@@ -73,7 +73,7 @@ const server = serve({
       },
     },
 
-    "/api/auth/pair": {
+    "/api/pair": {
       POST(req, server) {
         const ip = server.requestIP(req)?.address ?? "local";
         return handlePair(req, ip);
