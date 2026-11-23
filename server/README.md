@@ -114,20 +114,28 @@ WebSocket-протокол написаны руками, а код разлож
 `core/context.ts` — это request-scoped пропсы, а не service locator:
 
 - **HTTP:** `app.ts` создаёт `AppContext { requestId }` и запускает весь
-  конвейер guard → route → service внутри `withAppContext`. `requireAdmin`
-  дописывает в контекст `identity`, а response-хелперы ставят заголовок
-  `x-request-id` (экспонирован через CORS вместе с `Content-Disposition`).
-  Один и тот же `requestId` попадает в лог запроса, в ответы (в том числе
-  ошибки) и в лог конфликтов сессий.
+  конвейер guard → route → service внутри `withAppContext`; `catch` — внутри
+  того же store, поэтому и 500-е получают тот же id. Response-хелперы ставят
+  заголовок `x-request-id` (экспонирован через CORS вместе с
+  `Content-Disposition`). Сервер всегда генерирует свой id и **не доверяет**
+  входящему `x-request-id`; если когда-нибудь примем id от доверенного прокси —
+  только со строгой валидацией (`^[A-Za-z0-9_-]{8,64}$`) и как отдельный
+  correlation-id. Access-лог пишет одну строку на запрос (кроме
+  `/api/health`, который поллят пробы) с `req=<uuid>`.
+- **Identity — явно, не в контексте:** `requireAdmin` возвращает
+  `AdminIdentity`, и хендлеры используют возвращаемое значение. Контекст
+  намеренно не мутируется: в нём только `requestId` и socket-пропсы.
 - **WS:** контекст сокета кладётся в `ws.data.ctx` при upgrade
-  (`enclaveId`/`sessionId` или `identity` админа). В Bun store, созданный
-  вокруг `server.upgrade()`, **не протекает** в `message`/`close`/`pong`
-  (проверено на Bun 1.4.4; `enterWith` в `open` тоже не помогает — каждое
-  WS-событие отдельная задача). Поэтому каждый event-хендлер `Hub`
-  ре-энтерится через `withSocketContext(ws, ...)`.
+  (`enclaveId`/`sessionId`); его `requestId` — id upgrade-запроса, то есть id
+  соединения. В Bun store, созданный вокруг `server.upgrade()`, **не
+  протекает** в `message`/`close`/`pong` (проверено на Bun 1.4.4; `enterWith`
+  в `open` тоже не помогает — каждое WS-событие отдельная задача). Поэтому
+  каждый event-хендлер `Hub` ре-энтерится через `withSocketContext(ws, ...)`.
+  Per-message `eventId` появится вместе с протоколом поверх WS.
 - **Чего в контексте нет:** долгоживущие зависимости (`db`, `hub`,
-  `buildQueue`) передаются явно через composition root. ALS-контейнер как
-  скрытый service locator ухудшает тестируемость и прячет связи между фичами.
+  `buildQueue`) передаются явно через composition root; ссылки на `Request`
+  или сокеты в контекст не кладутся — только строки, чтобы не держать
+  GC-корни.
 
 ---
 

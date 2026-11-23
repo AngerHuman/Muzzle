@@ -6,8 +6,7 @@ import {
   withAppContext,
   withSocketContext,
 } from "../src/core/context";
-import { requireAdmin } from "../src/features/auth";
-import { basicAuth, makeTestServer, TEST_PASSWORD, type TestContext } from "./helpers";
+import { makeTestServer, type TestContext } from "./helpers";
 
 describe("context: AsyncLocalStorage primitives", () => {
   test("withAppContext propagates through awaits and restores afterwards", async () => {
@@ -88,20 +87,5 @@ describe("context: HTTP request scope", () => {
 
     expect(response.ok).toBe(true);
     expect(response.headers.get("x-request-id")).toBeNull();
-  });
-
-  test("requireAdmin exposes the admin identity inside the context", async () => {
-    const request = new Request("http://muzzle.local/api/secrets", {
-      headers: { authorization: basicAuth(TEST_PASSWORD) },
-    });
-
-    await withAppContext({ kind: "http", requestId: "identity-test" }, async () => {
-      await requireAdmin(request, ctx.instance.auth);
-
-      expect(currentContext()?.identity?.name).toBe("operator");
-      expect(currentContext()?.identity?.role).toBe("Administrator");
-    });
-
-    expect(currentContext()).toBeUndefined();
   });
 });

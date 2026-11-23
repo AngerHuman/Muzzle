@@ -77,9 +77,12 @@ class MuzzleApp {
           }),
         );
         const ms = (performance.now() - startedAt).toFixed(1);
-        console.log(
-          `[muzzle-server] ${req.method} ${url.pathname} ${response.status} ${ms}ms req=${requestId}`,
-        );
+        // Access log. /api/health is polled by probes and would drown the log.
+        if (url.pathname !== "/api/health") {
+          console.log(
+            `[muzzle-server] ${req.method} ${url.pathname} ${response.status} ${ms}ms req=${requestId}`,
+          );
+        }
       } else {
         response = handleStaticRequest(req, url, this.deps.config);
       }
