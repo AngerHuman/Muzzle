@@ -1,0 +1,290 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { McpProcess } from "./helpers/mcp";
+import { type BuiltEnclave, E2eServer } from "./helpers/server";
+
+/**
+ * E2E variant A: the compiled client binary (a separate process, token baked
+ * at build time) against the real server (a separate process, real SQLite, WS
+ * and build endpoint). Budget: 30 s wall, 15 s per test, 60 s setup.
+ *
+ * Run with `bun run test:e2e`. `KEEP=1` keeps the temp dir (it contains a live
+ * token) and prints its path for diagnostics; never upload it.
+ */
+
+const TEST_TIMEOUT = 15_000;
+const SETUP_TIMEOUT = 60_000;
+
+const values = {
+  plain: `plain-${crypto.randomUUID()}`,
+  inject: `inject-${crypto.randomUUID()}`,
+  gated: `gated-${crypto.randomUUID()}`,
+  deniedInject: `denied-${crypto.randomUUID()}`,
+};
+
+const children = new Set<McpProcess>();
+let server: E2eServer;
+let primary: McpProcess;
+let primaryEnclave: BuiltEnclave;
+
+function spawn(binaryPath: string): McpProcess {
+  const child = new McpProcess(binaryPath);
+  children.add(child);
+  return child;
+}
+
+process.on("exit", () => {
+  for (const child of children) child.killNow();
+});
+
+beforeAll(async () => {
+  server = await E2eServer.start();
+
+  await server.createSecret({
+    key: "e2e_plain",
+    value: values.plain,
+    modes: { plain: true, inject: false, rest: false },
+  });
+  await server.createSecret({
+    key: "e2e_inject",
+    value: values.inject,
+    modes: { plain: false, inject: true, rest: false },
+    allowedBins: [],
+  });
+  await server.createSecret({
+    key: "e2e_gated",
+    value: values.gated,
+    modes: { plain: false, inject: true, rest: false },
+    allowedBins: ["sh"],
+  });
+  await server.createSecret({
+    key: "e2e_denied_inject",
+    value: values.deniedInject,
+    modes: { plain: true, inject: false, rest: false },
+  });
+
+  primaryEnclave = await server.buildEnclave("primary");
+  primary = spawn(primaryEnclave.binaryPath);
+  await primary.initialize();
+  await server.waitForConnected(primaryEnclave.enclaveId);
+}, SETUP_TIMEOUT);
+
+afterAll(async () => {
+  for (const child of [...children]) {
+    await child.stop().catch(() => {});
+  }
+  await server?.dispose();
+}, SETUP_TIMEOUT);
+
+describe("compiled binary against a separate server process", () => {
+  test(
+    "1. baked token + handshake expose exactly three tools, no rest_request",
+    async () => {
+      expect(primary.alive()).toBe(true);
+
+      // The binary receives PATH/HOME only; the token and URL are baked in.
+      if (process.platform === "linux") {
+        const environ = await Bun.file(`/proc/${primary.pid()}/environ`).text();
+        for (const forbidden of ["TOKEN=", "BASE_URL=", "MUZZLE_"]) {
+          expect(environ).not.toContain(forbidden);
+        }
+      }
+
+      const tools = await primary.toolsList();
+      expect(tools.map((tool) => tool.name).sort()).toEqual([
+        "get_plain_secret",
+        "inject_secret",
+        "list_secrets",
+      ]);
+      expect(tools.some((tool) => tool.name === "rest_request")).toBe(false);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "2. list_secrets exposes only key+modes; get_plain_secret enforces plain",
+    async () => {
+      const text = await primary.callTool("list_secrets");
+      const entries = JSON.parse(text) as Array<{ key: string; modes: unknown }>;
+
+      expect(entries.map((entry) => entry.key)).toEqual(
+        expect.arrayContaining(["e2e_plain", "e2e_inject", "e2e_gated", "e2e_denied_inject"]),
+      );
+      for (const entry of entries) {
+        expect(Object.keys(entry).sort()).toEqual(["key", "modes"]);
+      }
+      expect(text).not.toContain('"value"');
+      expect(text).not.toContain("maskedValue");
+      for (const value of Object.values(values)) expect(text).not.toContain(value);
+
+      expect(await primary.callTool("get_plain_secret", { key: "e2e_plain" })).toBe(values.plain);
+      await expect(primary.callTool("get_plain_secret", { key: "e2e_inject" })).rejects.toThrow(
+        "mode_forbidden",
+      );
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "3. inject_secret redacts output and scrubs the gateway environment",
+    async () => {
+      const raw = await primary.callTool("inject_secret", {
+        key: "e2e_inject",
+        envVar: "E2E_SECRET",
+        command: "sh",
+        args: ["-c", 'printf "%s\\n" "$E2E_SECRET"; env'],
+      });
+      const result = JSON.parse(raw) as { exitCode: number; stdout: string; stderr: string };
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("[REDACTED]");
+      expect(result.stdout).toContain("E2E_SECRET=[REDACTED]");
+      expect(result.stdout).not.toContain(values.inject);
+      expect(result.stderr).not.toContain(values.inject);
+
+      for (const forbidden of ["TOKEN=", "BASE_URL=", "MUZZLE_"]) {
+        expect(result.stdout).not.toContain(forbidden);
+        expect(result.stderr).not.toContain(forbidden);
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "4. policy denials and oversize leave the session usable",
+    async () => {
+      await expect(
+        primary.callTool("inject_secret", {
+          key: "e2e_denied_inject",
+          envVar: "X",
+          command: "sh",
+        }),
+      ).rejects.toThrow("mode_forbidden");
+
+      await expect(
+        primary.callTool("inject_secret", {
+          key: "e2e_gated",
+          envVar: "X",
+          command: "/bin/sh",
+        }),
+      ).rejects.toThrow("bin_not_allowed");
+
+      await expect(
+        primary.callTool("inject_secret", {
+          key: "e2e_inject",
+          envVar: "X",
+          command: "sh",
+          args: Array.from({ length: 129 }, () => "a"),
+        }),
+      ).rejects.toThrow("bad_request");
+
+      await expect(
+        primary.callTool("inject_secret", {
+          key: "e2e_inject",
+          envVar: "X",
+          command: "sh",
+          args: ["a".repeat(140_000)],
+        }),
+      ).rejects.toThrow("exceeds 131072 bytes");
+
+      expect(await primary.callTool("get_plain_secret", { key: "e2e_plain" })).toBe(values.plain);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "5. revoke: live session ends, a revoked copy is terminal without retries",
+    async () => {
+      await server.revoke(primaryEnclave.enclaveId);
+      await primary.waitForStderr("enclave rejected: token invalid or revoked");
+
+      // The session is terminal: the next call fails immediately instead of
+      // waiting for the 10 s op deadline.
+      const started = Date.now();
+      await expect(primary.callTool("list_secrets")).rejects.toThrow(/enclave session down/);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(primary.alive()).toBe(true);
+
+      const record = await server.enclave(primaryEnclave.enclaveId);
+      expect(record.status).toBe("revoked");
+      const sessionsResponse = await server.api(
+        `/api/enclaves/${primaryEnclave.enclaveId}/sessions`,
+      );
+      const sessions = (await sessionsResponse.json()) as Array<{ closeReason: string | null }>;
+      expect(sessions.some((session) => session.closeReason === "revoked")).toBe(true);
+
+      // A fresh process with the revoked token: one terminal line, no retries,
+      // and the process stays alive (stdio is independent of the WS session).
+      const revoked = spawn(primaryEnclave.binaryPath);
+      await revoked.initialize();
+      await revoked.waitForStderr("enclave rejected: token invalid or revoked");
+      await expect(revoked.callTool("list_secrets")).rejects.toThrow(/enclave session down/);
+
+      await Bun.sleep(700);
+      expect(revoked.stderrLineCount("enclave rejected: token invalid or revoked")).toBe(1);
+      expect(revoked.alive()).toBe(true);
+      await revoked.stop();
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "6. duplicate copy gets 4409 and paces from the close-reason stale window",
+    async () => {
+      const enclave = await server.buildEnclave("duplicate");
+      const first = spawn(enclave.binaryPath);
+      await first.initialize();
+      await server.waitForConnected(enclave.enclaveId);
+
+      const second = spawn(enclave.binaryPath);
+      await second.initialize();
+      await second.waitForStderr("(4409)");
+
+      const line = second
+        .stderr()
+        .split("\n")
+        .find((entry) => entry.includes("(4409)"));
+      const delay = /reconnecting in (\d+)ms/.exec(line ?? "");
+      expect(delay).not.toBeNull();
+      // 60 s default stale window + 500..750 ms jitter, learned from the close
+      // reason before any welcome. The suite must never wait for 3 strikes.
+      const delayMs = Number(delay?.[1]);
+      expect(delayMs).toBeGreaterThanOrEqual(60_500);
+      expect(delayMs).toBeLessThanOrEqual(60_750);
+
+      const record = await server.enclave(enclave.enclaveId);
+      expect(record.conflictCount).toBe(1);
+      expect(record.connected).toBe(true);
+
+      // The first copy still answers; the second is alive but parked in backoff.
+      expect(JSON.parse(await first.callTool("list_secrets"))).toBeInstanceOf(Array);
+      expect(second.alive()).toBe(true);
+      expect(second.stderrLineCount("(4409)")).toBe(1);
+
+      await second.stop();
+      await first.stop();
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "7. SIGTERM: client reconnects with backoff after a same-port restart",
+    async () => {
+      const enclave = await server.buildEnclave("restart");
+      const client = spawn(enclave.binaryPath);
+      await client.initialize();
+      await server.waitForConnected(enclave.enclaveId);
+
+      expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Array);
+
+      await server.stopProcess();
+      await client.waitForStderr("closed (1001)");
+
+      await server.restart();
+      await server.waitForConnected(enclave.enclaveId, 10_000);
+
+      expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Array);
+      await client.stop();
+    },
+    TEST_TIMEOUT,
+  );
+});
