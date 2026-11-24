@@ -179,9 +179,10 @@ server/
 │       │   ├── build.ts
 │       │   ├── validation.ts
 │       │   └── types.ts
-│       ├── secrets/          # secrets CRUD, маскирование, импорт
+│       ├── secrets/          # secrets CRUD, маскирование, импорт, ops v1
 │       │   ├── index.ts
 │       │   ├── routes.ts
+│       │   ├── ops.ts        # WS ops v1: конверт, диспетчер, rate window
 │       │   ├── service.ts
 │       │   ├── repository.ts
 │       │   ├── validation.ts
@@ -218,6 +219,7 @@ server/
     ├── secrets.test.ts
     ├── enclaves.test.ts
     ├── ws.test.ts
+    ├── ops-hardening.test.ts
     ├── static.test.ts
     ├── config.test.ts
     └── seed.test.ts
@@ -323,26 +325,27 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 Все переменные читаются один раз при старте. Значения по умолчанию указаны в
 скобках.
 
-| Переменная                                                           | Назначение                                                                                                             |
-| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `API_PORT` (`8081`)                                                  | HTTP-порт.                                                                                                             |
-| `MUZZLE_WEB_PASSWORD`                                                | Пароль администратора. Алиас: `MUZZLE_SERVER_PASSWORD`.                                                                |
-| `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                                             |
-| `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                                         |
-| `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                                                |
-| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты энклав.                                                                                            |
-| `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                                                |
-| `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                                             |
-| `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                                             |
-| `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                                           |
-| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                                                      |
-| `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                               |
-| `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`. |
-| `MUZZLE_OPS_LIMIT` (`20`)                                            | Ops-сообщений на энклав в скользящем окне.                                                                             |
-| `MUZZLE_OPS_WINDOW_MS` (`10000`)                                     | Длина окна rate-limit'а ops.                                                                                           |
-| `MUZZLE_OPS_FRAME_BYTES` (`131072`)                                  | Cap сырого WS-фрейма энклава; больше — `err bad_request/too_large`.                                                    |
-| `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста.                          |
-| `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                                                    |
+| Переменная                                                           | Назначение                                                                                                                                           |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `API_PORT` (`8081`)                                                  | HTTP-порт.                                                                                                                                           |
+| `MUZZLE_WEB_PASSWORD`                                                | Пароль администратора. Алиас: `MUZZLE_SERVER_PASSWORD`.                                                                                              |
+| `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                                                                           |
+| `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                                                                       |
+| `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                                                                              |
+| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты энклав.                                                                                                                          |
+| `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                                                                              |
+| `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                                                                           |
+| `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                                                                           |
+| `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                                                                         |
+| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                                                                                    |
+| `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                                                             |
+| `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`, но не меньше `heartbeat + 1`. |
+| `MUZZLE_OPS_LIMIT` (`20`)                                            | Ops-сообщений на энклав в скользящем окне.                                                                                                           |
+| `MUZZLE_OPS_WINDOW_MS` (`10000`)                                     | Длина окна rate-limit'а ops.                                                                                                                         |
+| `MUZZLE_OPS_FRAME_BYTES` (`131072`)                                  | Cap сырого WS-фрейма энклава; больше — `err bad_request/too_large`.                                                                                  |
+| `MUZZLE_OPS_MAX_CONCURRENT` (`4`)                                    | In-flight cap на соединение; рекламируется в `welcome.limits.maxConcurrentOps`.                                                                      |
+| `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста.                                                        |
+| `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                                                                                  |
 
 Пример стартового вывода:
 
@@ -635,9 +638,17 @@ HTTP `400 {"error":"Unknown WebSocket path."}`.
 Сервер также шлёт WS ping-фреймы. Если за `MUZZLE_SESSION_TIMEOUT_MS` не было
 ни pong, ни сообщения — close `4408 heartbeat_timeout`.
 
-Клиентская сторона контракта (connect с Bearer, welcome → ready, app-level
-ping, close-код политика: `4401`/`4403` — терминально, остальное — реконнект
-с backoff) реализована в `clients/basic` — `src/enclave/session.ts`.
+Клиентская сторона контракта реализована в `clients/basic`: `src/enclave/session.ts`
+(connect с Bearer, welcome → ready, app-ping, close-код политика) и `src/api/ws.ts`
+(`WsApi`: один op-фрейм → один ответ по `opId`, дедлайн 10 s, без кэша значений).
+
+Close-код политика клиента: `4401`/`4403` — терминально (токен невалиден/отозван);
+`4409` — слот занят другим хостом: одиночный конфликт ретраится после
+`limits.sessionStaleMs + 500..750 ms` джиттера (а не с обычным backoff), три
+конфликта подряд — терминально («this binary is a duplicate»); остальные коды
+(`4408`/`1001`/`1006`/`1011`/…) — реконнект с backoff. Malformed welcome (плохой
+`sessionId`/`heartbeatIntervalMs`) закрывает сокет `1002 bad_welcome`, после чего
+close-handler планирует новый handshake.
 
 ### Ops v1 (секреты поверх WS)
 
@@ -657,16 +668,24 @@ ping, close-код политика: `4401`/`4403` — терминально, �
     "maxOpFrameBytes": 131072,
     "maxConcurrentOps": 4,
     "opsPerWindow": 20,
-    "windowMs": 10000
+    "windowMs": 10000,
+    "sessionStaleMs": 60000
   },
   "capabilities": ["secrets.list", "secrets.get", "secrets.inject"]
 }
 ```
 
-Клиент строит список инструментов от `capabilities`; отсутствие
-`protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has no
-secrets protocol»). M3 добавит `"secrets.rest"` — старые бинари зажгут
-инструмент сами.
+`sessionStaleMs` — то же окно, что `MUZZLE_SESSION_STALE_MS`; сервер гарантирует
+пол `≥ heartbeatIntervalMs + 1`, иначе живой пир мог бы быть вытеснен между
+ping'ами.
+
+Клиент поставляет **статический** каталог инструментов (`get_plain_secret`,
+`list_secrets`, `inject_secret`) и проверяет `capabilities` на каждом вызове.
+`tools/list` от `capabilities` не перестраивается: MCP-клиенты кешируют список, а
+на старте сессия может быть ещё не готова — пустой список сломал бы запуск.
+Отсутствие `protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has
+no secrets protocol»). M3 добавит `"secrets.rest"` в welcome; клиентский путь
+остаётся дормантным и включается per-call capabilities-гейтом.
 
 #### Конверт
 
@@ -691,14 +710,20 @@ secrets protocol»). M3 добавит `"secrets.rest"` — старые бин�
 - Ops **никогда не закрывают сокет**: закрытия идут только по таблице close-кодов.
 - Неизвестный код ошибки клиент обязан отрендерить verbatim (`muzzle: <code>: <message>`)
   и не бранчить на нём — реестр расширяется аддитивно.
-- Невалидный конверт (`opId`/`method`/`params`) → `err bad_request`; фрейм
-  больше `MUZZLE_OPS_FRAME_BYTES` → `err bad_request` с
-  `details {reason:"too_large", maxBytes}` ещё до `JSON.parse`.
-- Rate window: 20 ops / 10 s per `enclaveId` (скользящее окно). Превышение →
-  `err rate_limited` + `details {retryAfterMs}`; окно не тратится впустую —
-  отказ не продлевает его.
-- In-flight cap: 4 на соединение; 5-й параллельный op → `err busy`.
-  В M2 ops синхронные, поэтому счётчик структурный (нагрузку даст M3 `rest`).
+- Невалидный конверт (`opId`/`method`/`params`) → `err bad_request` без `details`.
+  Фрейм больше `MUZZLE_OPS_FRAME_BYTES` → `err bad_request` с
+  `details {reason:"too_large", maxBytes}` ещё до `JSON.parse`; текст ошибки в
+  обоих случаях — один словарный (`Malformed operation request.`).
+- Rate window: 20 ops / 10 s per `enclaveId` (скользящее окно). **Любой** op-фрейм,
+  валидный или нет, расходует окно: malformed-фреймы тоже заряжаются. Превышение →
+  `err rate_limited` + `details {retryAfterMs}`; отказ окно не продлевает.
+- In-flight cap: 4 на соединение (`MUZZLE_OPS_MAX_CONCURRENT`), рекламируется в
+  `welcome.limits`. В M2 ops синхронные, поэтому `busy` в реестре зарезервирован
+  под M3 async `secrets.rest` и в M2 не выдаётся.
+- Клиент зеркалит `limits`: cap на размер op-фрейма и на конкурентные ops
+  проверяются локально до отправки. `err` с `opId: null` — протокольный сбой:
+  клиент немедленно роняет все pending ops. Отсутствующий `code` рендерится как
+  `malformed_response`, никогда как реальный серверный код.
 
 #### Каталог методов M2
 
@@ -710,27 +735,35 @@ secrets protocol»). M3 добавит `"secrets.rest"` — старые бин�
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
   `allowedBins`, `updatedAt` — только `{key, modes}`.
-- `secrets.get` — единственная точка выдачи значения «как текст».
-- `secrets.inject` отпускает значение только после проверки `basename(command)`
-  против `allowed_bins`; бинарь спавнит ребёнка с `{PATH, HOME, [envVar]: value}`
-  и не прокидывает gateway-окружение (`TOKEN`, `BASE_URL`).
-- Валидация: `key` — `/^[A-Za-z0-9_.-]{1,128}$/`, `envVar` —
-  `/^[A-Za-z_][A-Za-z0-9_]{0,255}$/`, `command` — 1..4096 символов, `args` —
-  массив строк (≤256 элементов, каждая ≤4096). Нарушение → `bad_request`.
+- Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
+  `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
+  `revealSecret`; `secrets.list` значение не отдаёт.
+- `secrets.inject` отпускает значение только после проверки `command` против
+  `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
+  отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.
+  Бинарь спавнит ребёнка с `{PATH, HOME, [envVar]: value}` и не прокидывает
+  gateway-окружение (`TOKEN`, `BASE_URL`).
+- Валидация: `key` — `/^[A-Za-z0-9_.-]{1,128}$/` (trim, как в REST),
+  `envVar` — `/^[A-Za-z_][A-Za-z0-9_]{0,255}$/`, `command` — 1..1024 символов,
+  `args` — массив строк (≤128 элементов, каждая ≤1024). Нарушение → `bad_request`.
+  Практический потолок задаёт 128 KiB frame cap: эти лимиты отсекают только
+  патологические payload'ы, которые ещё в него влезают.
 - Неизвестный метод (включая `secrets.rest` в M2) → `unknown_op`.
 
 #### Реестр ошибок (заморожен)
 
-| Код               | Когда                                                  | `details`                                |
-| ----------------- | ------------------------------------------------------ | ---------------------------------------- |
-| `unknown_op`      | метод не из каталога                                   | —                                        |
-| `bad_request`     | схема params/конверта невалидна, фрейм слишком большой | `{reason:"too_large",maxBytes}`          |
-| `not_found`       | ключа нет                                              | —                                        |
-| `mode_forbidden`  | режим выключен для ключа                               | `{reason:"mode",mode:"plain"\|"inject"}` |
-| `bin_not_allowed` | `command` не в `allowed_bins`                          | `{reason:"scope",scope:"bins",command}`  |
-| `busy`            | превышен in-flight cap                                 | —                                        |
-| `rate_limited`    | окно исчерпано                                         | `{retryAfterMs}`                         |
-| `server_error`    | внутренняя ошибка                                      | —                                        |
+| Код               | Когда                                                | `details`                                |
+| ----------------- | ---------------------------------------------------- | ---------------------------------------- |
+| `unknown_op`      | метод не из каталога                                 | —                                        |
+| `bad_request`     | схема params/конверта невалидна                      | —                                        |
+| `bad_request`     | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                | `{reason:"too_large",maxBytes}`          |
+| `not_found`       | ключа нет                                            | —                                        |
+| `mode_forbidden`  | режим выключен для ключа                             | `{reason:"mode",mode:"plain"\|"inject"}` |
+| `bin_not_allowed` | `command` не в `allowed_bins`                        | `{reason:"scope",scope:"bins",command}`  |
+| `busy`            | зарезервирован под M3 async `secrets.rest`; в M2 нет | —                                        |
+| `rate_limited`    | окно исчерпано                                       | `{retryAfterMs}`                         |
+| `server_error`    | внутренняя ошибка                                    | —                                        |
+| `server_error`    | `allowed_bins` нечитаем (fail-closed)                | `{reason:"scope_corrupt",scope:"bins"}`  |
 
 Тонкие причины M3 (`MODE_PLAIN_OFF`, `DOMAIN_NOT_ALLOWED`, `UPSTREAM_TIMEOUT`)
 добавляются новыми кодами, не дробя `mode_forbidden`.
@@ -748,6 +781,24 @@ secrets protocol»). M3 добавит `"secrets.rest"` — старые бин�
 ведут себя seed-импортированные секреты; UI обязан показывать «bins: any».
 `rest`-only секрет инертен: `get`/`inject` отвечают `mode_forbidden`, значение
 не выдаётся никаким путём.
+
+Новые секреты создаются с режимами `{plain:false, inject:true, rest:true}` и
+пустыми скоупами: такой секрет сразу инжектируем в **любой** бинарь. `plain`
+включается только явно. Нечитаемый `allowed_bins` (не `""`/`"[]"` и не JSON-массив
+строк) — fail-closed: `server_error` с `reason:"scope_corrupt"`, значение не
+отпускается.
+
+#### Inject — это не containment
+
+`inject` сохраняет прежнюю локальную способность, а не создаёт песочницу.
+Значение пересекает провод и попадает в env дочернего процесса: бинарь (а значит,
+и агент, который его запускает) может его прочитать. `allowed_bins` фильтрует
+**имя файла**, а не поведение: при непустом списке `command` с `/` отвергается,
+так что обойти список подменой пути нельзя, но `sh -c` из списка остаётся
+code-exec с секретом в env. Редакция `stdout`/`stderr` — best-effort против
+случайной эхо-утечки; кодирование (base64, hex, разбиение) её обходит. Настоящий
+containment появится с серверным `rest` (M3), где значение вообще не покидает
+сервер.
 
 #### `secrets.rest` — M3, спека заморожена (кода в M2 нет)
 
@@ -905,7 +956,7 @@ bun run seed -- --force
 bun test
 bun run typecheck
 bun run check
-bun run bench:server    # внешний контрактный бенчмарк: 20 проверок
+bun run bench:server    # внешний контрактный бенчмарк: 22 проверки
 ```
 
 Переменные для локального запуска:
@@ -953,20 +1004,21 @@ unit-тесты (`src/features/*/*.test.ts`) и тесты `clients/basic`. Те
 сервер на случайном порту с временной БД (`useTestServer` в `helpers.ts`) и
 останавливают его через `stop(true)`.
 
-| Файл                   | Гарантия                                                                               |
-| ---------------------- | -------------------------------------------------------------------------------------- |
-| `auth.test.ts`         | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела |
-| `enclaves.test.ts`     | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`               |
-| `secrets.test.ts`      | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                |
-| `ws.test.ts`           | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                  |
-| `static.test.ts`       | SPA fallback, статика, path traversal, CORS, JSON `404`                                |
-| `context.test.ts`      | request-scoped `x-request-id` (ALS) для API и ошибок                                   |
-| `config.test.ts`       | env/alias/demo/generated пароли, overrides                                             |
-| `seed.test.ts`         | идемпотентность seed, `--force`, хеши токенов                                          |
-| `architecture.test.ts` | границы feature-sliced импортов (deep-import, core→feature и т.д.)                     |
+| Файл                    | Гарантия                                                                               |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| `auth.test.ts`          | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела |
+| `enclaves.test.ts`      | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`               |
+| `secrets.test.ts`       | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                |
+| `ws.test.ts`            | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                  |
+| `ops-hardening.test.ts` | rate gate до валидации, fail-closed `allowed_bins`, `scope_corrupt`, trim-паритет      |
+| `static.test.ts`        | SPA fallback, статика, path traversal, CORS, JSON `404`                                |
+| `context.test.ts`       | request-scoped `x-request-id` (ALS) для API и ошибок                                   |
+| `config.test.ts`        | env/alias/demo/generated пароли, overrides                                             |
+| `seed.test.ts`          | идемпотентность seed, `--force`, хеши токенов                                          |
+| `architecture.test.ts`  | границы feature-sliced импортов (deep-import, core→feature и т.д.)                     |
 
 Внешний контракт дополнительно закреплён бенчем `bun run bench:server`
-(20 проверок через публичный HTTP/WS, включая рестарт-реконсиляцию и
+(22 проверки через публичный HTTP/WS, включая рестарт-реконсиляцию и
 per-IP credential-лимит).
 
 ---
@@ -988,8 +1040,10 @@ per-IP credential-лимит).
 ## 14. Известные ограничения
 
 - Нет шифрования секретов at rest: значения лежат в SQLite открытым текстом.
-- Протокол энклава (MCP/JSON-RPC поверх WS) ещё не реализован; хаб только
-  учитывает соединения и heartbeat.
+- Протокол энклава (ops v1) реализован: `secrets.list` / `secrets.get` /
+  `secrets.inject` поверх WS, серверный enforcement режимов и `allowed_bins`.
+  Хаб маршрутизирует op-фреймы в `EnclaveOpsHandler` и сам сокет не закрывает.
+  `secrets.rest` — M3 (спека заморожена в §8).
 - Credential rate limit (8/60 с на IP) покрывает login, HTTP Basic на
   админ-маршрутах и оба WS-upgrade'а, но это не общий request-throttling:
   прочие запросы по объёму не ограничены.
