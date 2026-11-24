@@ -46,6 +46,32 @@ function parseList(raw: string): string[] {
   }
 }
 
+type AllowedBins = { kind: "allow_all" } | { kind: "list"; bins: string[] } | { kind: "invalid" };
+
+/**
+ * Enforcement-grade parser for `allowed_bins`; fail-closed. `parseList` above
+ * stays deliberately lenient because it only feeds the non-authoritative REST
+ * view (`toSecretRecord`), never a release decision.
+ */
+function parseAllowedBins(raw: string): AllowedBins {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "[]") return { kind: "allow_all" };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { kind: "invalid" };
+  }
+
+  if (!Array.isArray(parsed) || parsed.length === 0) return { kind: "invalid" };
+  if (!parsed.every((item): item is string => typeof item === "string")) {
+    return { kind: "invalid" };
+  }
+
+  return { kind: "list", bins: parsed };
+}
+
 export function toSecretRecord(row: SecretRow): SecretRecord {
   const modes: SecretModes = {
     plain: row.plain === 1,
@@ -118,12 +144,17 @@ export type SecretRevealResult =
   | { value: string }
   | { error: "not_found" }
   | { error: "mode_forbidden"; mode: "plain" | "inject" }
-  | { error: "bin_not_allowed"; command: string };
+  | { error: "bin_not_allowed"; command: string }
+  | { error: "scope_corrupt" };
 
 /**
  * The single server-side authority that releases a raw secret value: the mode
  * column and (for inject) the binary allow-list are checked here, never by the
  * agent. An empty `allowed_bins` means allow-all — the seed-import contract.
+ *
+ * When an allow-list exists, a `command` containing `/` is rejected instead of
+ * being basename-matched: users name the binary (`sh`) and let PATH resolve it,
+ * so a path can never smuggle a binary past the list.
  */
 export function revealSecret(
   db: Database,
@@ -141,10 +172,14 @@ export function revealSecret(
 
   if (row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
 
-  const bins = parseList(row.allowed_bins);
-  const binary = basename(command ?? "");
-  if (bins.length > 0 && !bins.includes(binary)) {
-    return { error: "bin_not_allowed", command: binary };
+  const allowed = parseAllowedBins(row.allowed_bins);
+  if (allowed.kind === "invalid") return { error: "scope_corrupt" };
+
+  const commandText = command ?? "";
+  if (allowed.kind === "list") {
+    if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
+    const binary = basename(commandText);
+    if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
   }
 
   return { value: row.value };

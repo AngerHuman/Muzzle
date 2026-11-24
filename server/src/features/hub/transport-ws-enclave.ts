@@ -180,13 +180,7 @@ export class EnclaveWsTransport {
     // Pre-parse frame guard: JSON.parse would happily commit an unbounded body.
     const bytes = typeof message === "string" ? Buffer.byteLength(message, "utf8") : message.length;
     if (bytes > this.deps.maxOpFrameBytes) {
-      connection.send({
-        type: "err",
-        opId: null,
-        code: "bad_request",
-        message: "Frame too large.",
-        details: { reason: "too_large", maxBytes: this.deps.maxOpFrameBytes },
-      });
+      this.deps.events.oversize(connection, bytes);
       return;
     }
     const payload = parseWsPayload(message);

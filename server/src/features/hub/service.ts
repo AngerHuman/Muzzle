@@ -28,7 +28,7 @@ import type {
   EnclaveOpsHandler,
   EnclaveTransportEvents,
 } from "./ports";
-import { ENCLAVE_OPS_CAPABILITIES, ENCLAVE_PROTOCOL_VERSION, MAX_CONCURRENT_OPS } from "./ports";
+import { ENCLAVE_OPS_CAPABILITIES, ENCLAVE_PROTOCOL_VERSION } from "./ports";
 import type { CloseReason } from "./types";
 
 /**
@@ -47,6 +47,8 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   private readonly enclaveConnections = new Map<string, EnclaveConnection>();
   /** Admin channels keyed by identity; the value is the last sign of life. */
   private readonly adminChannels = new Map<AdminChannel, number>();
+  /** Last session-row write per connection; message frames are throttled to 1/s. */
+  private readonly lastTouch = new Map<EnclaveConnection, number>();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
@@ -111,6 +113,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     const admins = Array.from(this.adminChannels.keys());
     this.enclaveConnections.clear();
     this.adminChannels.clear();
+    this.lastTouch.clear();
 
     for (const connection of enclaves) {
       connection.close("server_shutdown");
@@ -151,9 +154,10 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
         protocolVersion: ENCLAVE_PROTOCOL_VERSION,
         limits: {
           maxOpFrameBytes: this.config.opsFrameBytes,
-          maxConcurrentOps: MAX_CONCURRENT_OPS,
+          maxConcurrentOps: this.config.opsMaxConcurrent,
           opsPerWindow: this.config.opsLimit,
           windowMs: this.config.opsWindowMs,
+          sessionStaleMs: this.config.sessionStaleMs,
         },
         capabilities: [...ENCLAVE_OPS_CAPABILITIES],
       });
@@ -180,7 +184,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
 
     const now = Date.now();
     connection.lastActivity = now;
-    touchSession(this.db, connection.sessionId, new Date(now).toISOString());
+    this.touch(connection, now);
 
     if (payload.type === "ping") {
       connection.send({
@@ -199,6 +203,13 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     // never closes the socket: only the frozen CloseReason table does that.
   }
 
+  /** Frame-size errors are protocol frames, so the ops handler builds them. */
+  oversize(conn: EnclaveConnection, bytes: number): void {
+    const connection = this.slotHolder(conn);
+    if (!connection) return;
+    this.ops?.oversize(connection, bytes);
+  }
+
   /** Any sign of life keeps the slot (and its session row) fresh. */
   heartbeat(peer: EnclaveConnection | AdminChannel): void {
     const now = Date.now();
@@ -207,7 +218,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
       const connection = this.slotHolder(peer);
       if (!connection) return;
       connection.lastActivity = now;
-      touchSession(this.db, connection.sessionId, new Date(now).toISOString());
+      this.touch(connection, now);
       return;
     }
 
@@ -219,6 +230,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     if (!connection) return;
 
     this.enclaveConnections.delete(connection.identity.enclaveId);
+    this.lastTouch.delete(connection);
     this.finishDisconnection(connection.identity.enclaveId, connection.sessionId, reason);
   }
 
@@ -275,8 +287,18 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   private supersede(connection: EnclaveConnection): void {
     connection.closeReason = "superseded";
     this.enclaveConnections.delete(connection.identity.enclaveId);
+    this.lastTouch.delete(connection);
     connection.close("superseded");
     this.finishDisconnection(connection.identity.enclaveId, connection.sessionId, "superseded");
+  }
+
+  /** Session-row writes are throttled to ≤1/s; `lastActivity` stays exact. */
+  private touch(connection: EnclaveConnection, now: number): void {
+    const last = this.lastTouch.get(connection) ?? 0;
+    if (now - last < 1_000) return;
+
+    this.lastTouch.set(connection, now);
+    touchSession(this.db, connection.sessionId, new Date(now).toISOString());
   }
 
   /** The live connection, if this exact object still holds the enclave's slot. */

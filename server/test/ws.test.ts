@@ -427,16 +427,18 @@ describe("enclave ops", () => {
         maxConcurrentOps: number;
         opsPerWindow: number;
         windowMs: number;
+        sessionStaleMs: number;
       };
       capabilities: string[];
     }>((message) => isType(message, "welcome"));
 
     expect(welcome.protocolVersion).toBe(1);
     expect(welcome.limits).toEqual({
-      maxOpFrameBytes: 131_072,
-      maxConcurrentOps: 4,
-      opsPerWindow: 20,
-      windowMs: 10_000,
+      maxOpFrameBytes: ctx.instance.config.opsFrameBytes,
+      maxConcurrentOps: ctx.instance.config.opsMaxConcurrent,
+      opsPerWindow: ctx.instance.config.opsLimit,
+      windowMs: ctx.instance.config.opsWindowMs,
+      sessionStaleMs: ctx.instance.config.sessionStaleMs,
     });
     expect(welcome.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
 
@@ -762,6 +764,7 @@ describe("enclave ops", () => {
 
     const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
     expect(frame.code).toBe("bad_request");
+    expect(frame.message).toBe("Malformed operation request.");
     expect(frame.details?.reason).toBe("too_large");
     expect(frame.details?.maxBytes).toBe(131_072);
 
