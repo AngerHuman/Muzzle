@@ -194,7 +194,9 @@ describe("enclave WebSocket", () => {
 
     const second = await closeCodeFor(`${ctx.wsUrl}/ws/enclave`, bearerHeaders(built.token));
     expect(second.code).toBe(4409);
-    expect(second.reason).toBe("session_conflict");
+    // The additive `stale_ms` lets a client rejected before `welcome` pace its
+    // retry from the operator-tuned window.
+    expect(second.reason).toBe(`session_conflict;stale_ms=${ctx.instance.config.sessionStaleMs}`);
 
     const conflict = await admin.waitFor<{
       type: string;

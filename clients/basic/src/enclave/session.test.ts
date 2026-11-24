@@ -6,6 +6,7 @@ import {
   type EnclaveLimits,
   type EnclaveSession,
   enclaveWsUrl,
+  parseStaleFromCloseReason,
 } from "./session";
 
 const TOKEN = "ag_live_test_token";
@@ -27,6 +28,8 @@ interface FakeHubOptions {
   conflicts?: number;
   /** This exact handshake is closed with `4409` (after an earlier welcome). */
   conflictAt?: number;
+  /** Close reason used for `4409` (default `session_conflict`). */
+  conflictReason?: string;
 }
 
 interface FakeHub {
@@ -80,11 +83,11 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
           return;
         }
         if (options.conflicts !== undefined && ws.data.handshake <= options.conflicts) {
-          ws.close(4409, "session_conflict");
+          ws.close(4409, options.conflictReason ?? "session_conflict");
           return;
         }
         if (options.conflictAt === ws.data.handshake) {
-          ws.close(4409, "session_conflict");
+          ws.close(4409, options.conflictReason ?? "session_conflict");
           return;
         }
         if (
@@ -250,6 +253,29 @@ describe("createDefaultBackoff", () => {
     expect([next(), next(), next(), next(), next(), next(), next(), next()]).toEqual([
       1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000,
     ]);
+  });
+});
+
+describe("parseStaleFromCloseReason", () => {
+  test("extracts the stale window from the 4409 close reason", () => {
+    expect(parseStaleFromCloseReason("session_conflict;stale_ms=40")).toBe(40);
+    expect(parseStaleFromCloseReason("stale_ms=60000")).toBe(60_000);
+    expect(parseStaleFromCloseReason("session_conflict;stale_ms=1;extra=1")).toBe(1);
+  });
+
+  test("malformed, fractional, absent or out-of-range values fall back", () => {
+    for (const reason of [
+      "",
+      "session_conflict",
+      "session_conflict;stale_ms=",
+      "session_conflict;stale_ms=abc",
+      "session_conflict;stale_ms=40.5",
+      "session_conflict;stale_ms=0",
+      "session_conflict;stale_ms=-5",
+      "session_conflict;stale_ms=86400001",
+    ]) {
+      expect(parseStaleFromCloseReason(reason)).toBeUndefined();
+    }
   });
 });
 
@@ -471,6 +497,57 @@ describe("enclave session", () => {
     expect(hub.handshakes()).toBe(3);
     expect(elapsed).toBeGreaterThanOrEqual(20);
     expect(elapsed).toBeLessThan(1_000);
+  });
+
+  test("a 4409 close reason carries the stale window before any welcome", async () => {
+    const hub = startFakeHub({
+      conflicts: 1,
+      conflictReason: "session_conflict;stale_ms=40",
+    });
+    const session = track(
+      createEnclaveSession({
+        baseUrl: hub.httpUrl(),
+        token: TOKEN,
+        backoff: () => 5,
+        log: () => {},
+      }),
+    );
+
+    let conflictAt = 0;
+    session.onStateChange((change) => {
+      if (change.state === "backoff" && change.closeCode === 4409) conflictAt = Date.now();
+    });
+
+    await waitFor(() => session.isReady());
+
+    expect(hub.handshakes()).toBe(2);
+    expect(conflictAt).toBeGreaterThan(0);
+    // 40 ms advertised + 500..750 ms jitter, not the 60 s default.
+    const elapsed = Date.now() - conflictAt;
+    expect(elapsed).toBeGreaterThanOrEqual(500);
+    expect(elapsed).toBeLessThan(1_500);
+  });
+
+  test("a malformed 4409 reason falls back to the advertised limits", async () => {
+    const hub = startFakeHub({
+      conflicts: 1,
+      conflictReason: "session_conflict;stale_ms=not-a-number",
+      limits: { sessionStaleMs: 20 },
+    });
+    const session = track(
+      createEnclaveSession({
+        baseUrl: hub.httpUrl(),
+        token: TOKEN,
+        staleDelayMs: 10,
+        log: () => {},
+      }),
+    );
+
+    await waitFor(() => session.isReady());
+
+    // The test override still wins; the malformed reason is simply ignored.
+    expect(hub.handshakes()).toBe(2);
+    expect(session.isReady()).toBe(true);
   });
 
   test("a malformed welcome closes the socket and a second handshake follows", async () => {

@@ -650,6 +650,15 @@ Close-код политика клиента: `4401`/`4403` — терминал
 `sessionId`/`heartbeatIntervalMs`) закрывает сокет `1002 bad_welcome`, после чего
 close-handler планирует новый handshake.
 
+Причина close `4409` несёт окно stale явно:
+`session_conflict;stale_ms=<MUZZLE_SESSION_STALE_MS>`. Это аддитивно к v1:
+клиент, отклонённый до первого `welcome`, ещё не получал `limits` и иначе не
+мог бы узнать операторское окно, кроме захардкоженного дефолта 60 s. Клиент
+парсит `stale_ms` (целое `1..86_400_000`) и использует его для задержки
+ретрая; после `welcome` значение из `limits.sessionStaleMs` снова
+авторитетно. Отсутствующий/битый `stale_ms` — фолбэк на advertised limits, затем
+на дефолт; терминальное поведение не меняется.
+
 ### Ops v1 (секреты поверх WS)
 
 Аддитивное расширение замороженного welcome. `welcome` теперь несёт
@@ -842,7 +851,9 @@ cap становится нагрузочным). Клиентский путь 
    она закрывается с `close_reason = 'server_restart'`.
 2. **Живой сокет есть и fresh** (была активность за последние
    `MUZZLE_SESSION_STALE_MS`) → новичок **отклоняется**:
-   - upgrade проходит, затем close `4409 session_conflict`;
+   - upgrade проходит, затем close `4409 session_conflict;stale_ms=<n>`
+     (`<n>` — текущий `MUZZLE_SESSION_STALE_MS`, аддитивно к v1: новичок без
+     `welcome` иначе не знает операторское окно);
    - `enclaves.conflict_count + 1`, `enclaves.last_conflict_at = now`
      (инцидент «бинарь скопировали на второй хост»);
    - админам рассылается `{ "type": "session.conflict", "enclave": EnclaveRecord,
@@ -899,7 +910,7 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 | `4401` | `invalid_token`                    | Невалидный/отозванный токен энклава.           |
 | `4403` | `revoked`                          | Энклав отозван через API.                      |
 | `4408` | `heartbeat_timeout`                | Нет pong/сообщений дольше таймаута.            |
-| `4409` | `session_conflict`                 | Новичок отклонён: у энклава есть fresh-сессия. |
+| `4409` | `session_conflict;stale_ms=<n>`    | Новичок отклонён: у энклава есть fresh-сессия. |
 | `4410` | `superseded`                       | Старый сокет вытеснен (stale-aware takeover).  |
 | `1001` | `server_shutdown`                  | Корректная остановка сервера.                  |
 | `1011` | `session_failed`/`enclave_missing` | Внутренняя ошибка создания сессии.             |
