@@ -13,6 +13,12 @@
     "clients/basic": {
       "name": "@muzzle/client",
     },
+    "e2e": {
+      "name": "@muzzle/e2e",
+    },
+    "scripts": {
+      "name": "@muzzle/scripts",
+    },
     "server": {
       "name": "@muzzle/server",
     },
@@ -41,6 +47,10 @@
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.8", "", { "os": "win32", "cpu": "x64" }, "sha512-cD6HvGczZUiAYsY8s2TxxXj2AHFzEdMomvVJfEjzOjBM45nGqIDfBpbtvwGQzDCN8X2yKKk9u1jnDZisT2nxIg=="],
 
     "@muzzle/client": ["@muzzle/client@workspace:clients/basic"],
+
+    "@muzzle/e2e": ["@muzzle/e2e@workspace:e2e"],
+
+    "@muzzle/scripts": ["@muzzle/scripts@workspace:scripts"],
 
     "@muzzle/server": ["@muzzle/server@workspace:server"],
 
