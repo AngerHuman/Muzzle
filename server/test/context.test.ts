@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   appContext,
   currentContext,
@@ -6,7 +6,7 @@ import {
   withAppContext,
   withSocketContext,
 } from "../src/core/context";
-import { makeTestServer, type TestContext } from "./helpers";
+import { useTestServer } from "./helpers";
 
 describe("context: AsyncLocalStorage primitives", () => {
   test("withAppContext propagates through awaits and restores afterwards", async () => {
@@ -49,19 +49,7 @@ describe("context: AsyncLocalStorage primitives", () => {
 });
 
 describe("context: HTTP request scope", () => {
-  let ctx: TestContext;
-
-  beforeAll(async () => {
-    ctx = await makeTestServer();
-  });
-
-  afterAll(async () => {
-    await ctx.cleanup();
-  });
-
-  beforeEach(async () => {
-    await ctx.login();
-  });
+  const ctx = useTestServer();
 
   test("API responses carry a fresh x-request-id from the request context", async () => {
     const first = await ctx.api("/api/secrets");

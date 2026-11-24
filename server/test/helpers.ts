@@ -1,3 +1,4 @@
+import { afterAll, beforeAll, beforeEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -124,6 +125,41 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
   };
 
   return ctx;
+}
+
+/**
+ * The standard per-file test server: starts in beforeAll, logs in before
+ * each test (unless `{ login: false }`), and is torn down in afterAll.
+ * The returned TestContext forwards to the server created inside beforeAll,
+ * so every member reads as usual at call sites inside tests.
+ */
+export function useTestServer(
+  overrides: Partial<ServerConfig> = {},
+  { login = true }: { login?: boolean } = {},
+): TestContext {
+  let started: TestContext | undefined;
+
+  beforeAll(async () => {
+    started = await makeTestServer(overrides);
+  });
+
+  afterAll(async () => {
+    await started?.cleanup();
+  });
+
+  beforeEach(async () => {
+    if (login) await started?.login();
+  });
+
+  return new Proxy({} as TestContext, {
+    get(_target, property) {
+      if (!started) {
+        throw new Error(`Test server is not running (accessed ${String(property)} outside tests)`);
+      }
+      const value = Reflect.get(started, property);
+      return typeof value === "function" ? value.bind(started) : value;
+    },
+  });
 }
 
 export interface WsConnection {

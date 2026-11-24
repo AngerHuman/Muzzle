@@ -1,19 +1,7 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { basicAuth, makeTestServer, type TestContext } from "./helpers";
+import { describe, expect, test } from "bun:test";
+import { basicAuth, makeTestServer, useTestServer } from "./helpers";
 
-let ctx: TestContext;
-
-beforeAll(async () => {
-  ctx = await makeTestServer();
-});
-
-afterAll(async () => {
-  await ctx.cleanup();
-});
-
-beforeEach(async () => {
-  await ctx.login();
-});
+const ctx = useTestServer();
 
 describe("health and authentication", () => {
   test("GET /api/health is public", async () => {

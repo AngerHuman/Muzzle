@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,22 +12,20 @@ import {
   connectWs,
   makeTestServer,
   type TestContext,
+  useTestServer,
+  type WsConnection,
   waitFor,
 } from "./helpers";
 
-let ctx: TestContext;
+const ctx = useTestServer();
 
-beforeAll(async () => {
-  ctx = await makeTestServer();
-});
-
-afterAll(async () => {
-  await ctx.cleanup();
-});
-
-beforeEach(async () => {
-  await ctx.login();
-});
+/** Connects an admin socket and waits for its initial snapshot. */
+async function connectAdmin(target: TestContext): Promise<WsConnection> {
+  const admin = connectWs(adminWsUrl(target));
+  await admin.opened;
+  await admin.waitFor((message) => isType(message, "snapshot"));
+  return admin;
+}
 
 describe("enclave WebSocket", () => {
   test("welcome, ping/pong and session history", async () => {
@@ -145,9 +143,7 @@ describe("enclave WebSocket", () => {
   });
 
   test("revoking a connected enclave closes it with 4403", async () => {
-    const admin = connectWs(adminWsUrl(ctx));
-    await admin.opened;
-    await admin.waitFor((message) => isType(message, "snapshot"));
+    const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
     const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
@@ -196,9 +192,7 @@ describe("enclave WebSocket", () => {
   });
 
   test("a second connect while a fresh session is live is rejected with 4409", async () => {
-    const admin = connectWs(adminWsUrl(ctx));
-    await admin.opened;
-    await admin.waitFor((message) => isType(message, "snapshot"));
+    const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
     const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
@@ -242,9 +236,7 @@ describe("enclave WebSocket", () => {
   });
 
   test("a stale live socket is displaced by a reconnect with 4410 superseded", async () => {
-    const admin = connectWs(adminWsUrl(ctx));
-    await admin.opened;
-    await admin.waitFor((message) => isType(message, "snapshot"));
+    const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
     const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
@@ -358,8 +350,7 @@ describe("enclave WebSocket", () => {
 
 describe("admin WebSocket", () => {
   test("snapshot, ping/pong, enclave events and secret events", async () => {
-    const admin = connectWs(adminWsUrl(ctx));
-    await admin.opened;
+    const admin = await connectAdmin(ctx);
 
     const snapshot = await admin.waitFor<{
       type: string;
