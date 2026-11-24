@@ -25,7 +25,31 @@ const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 const MAX_COMMAND_LENGTH = 1024;
 const MAX_ARGS = 128;
 
-const CODE_MESSAGES = {
+/**
+ * The frozen M2 method catalog. Exported for the executable contract matrix's
+ * completeness check; `describe()` and dispatch both derive from this list.
+ */
+export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
+export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
+
+/**
+ * The frozen error registry (server/README.md §8). Additive only; clients
+ * render unknown codes verbatim. `busy` is reserved for the M3 async rest
+ * proxy, and `server_error` has dedicated fault tests outside the matrix.
+ */
+export const OPS_ERROR_CODES = [
+  "unknown_op",
+  "bad_request",
+  "not_found",
+  "mode_forbidden",
+  "bin_not_allowed",
+  "busy",
+  "rate_limited",
+  "server_error",
+] as const;
+type OpErrorCode = (typeof OPS_ERROR_CODES)[number];
+
+const CODE_MESSAGES: Record<OpErrorCode, string> = {
   unknown_op: "Unknown operation.",
   bad_request: "Malformed operation request.",
   not_found: "Secret not found.",
@@ -36,9 +60,7 @@ const CODE_MESSAGES = {
   busy: "Too many concurrent operations.",
   rate_limited: "Operation rate limit exceeded.",
   server_error: "Internal server error.",
-} as const;
-
-type OpErrorCode = keyof typeof CODE_MESSAGES;
+};
 
 interface OpContext {
   conn: EnclaveConnection;
@@ -127,9 +149,10 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
 
   /**
    * The single source of both `welcome.capabilities` and dispatch: a method
-   * cannot be advertised without a handler here, and vice versa.
+   * cannot be advertised without a handler here, and vice versa. The record
+   * type makes a catalog entry without a handler a compile error.
    */
-  const OPS_METHODS: Record<string, (ctx: OpContext) => void> = {
+  const OPS_METHODS: Record<OpsMethodName, (ctx: OpContext) => void> = {
     "secrets.list": ({ conn, opId }) => {
       sendOk(conn, opId, listSecretSummaries(db));
     },
@@ -177,7 +200,7 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
     },
   };
 
-  const CAPABILITIES = Object.keys(OPS_METHODS);
+  const CAPABILITIES = [...OPS_METHOD_NAMES];
 
   const dispatch = (
     conn: EnclaveConnection,
@@ -185,7 +208,11 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
     method: string,
     params: Record<string, unknown>,
   ): void => {
-    const handler = OPS_METHODS[method];
+    // Own-property lookup: `toString`/`__proto__` must be unknown ops, not
+    // Object.prototype members silently answering nothing.
+    const handler = Object.hasOwn(OPS_METHODS, method)
+      ? OPS_METHODS[method as OpsMethodName]
+      : undefined;
     if (!handler) {
       // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
       // frozen in README §8, but M3 ships the code.

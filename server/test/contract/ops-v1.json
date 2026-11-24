@@ -1,0 +1,688 @@
+[
+  {
+    "id": "list.ok",
+    "secrets": [
+      {
+        "key": "m_inject_only",
+        "value": "v-inject-only",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        }
+      },
+      {
+        "key": "m_plain",
+        "value": "v-plain",
+        "modes": {
+          "plain": true,
+          "inject": false,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {}
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "noValue": true,
+      "result": {
+        "total": 2,
+        "truncated": false,
+        "secrets": [
+          {
+            "key": "m_inject_only",
+            "modes": {
+              "plain": false,
+              "inject": true,
+              "rest": false
+            }
+          },
+          {
+            "key": "m_plain",
+            "modes": {
+              "plain": true,
+              "inject": false,
+              "rest": false
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "get.ok",
+    "secrets": [
+      {
+        "key": "m_get_ok",
+        "value": "get-ok-value",
+        "modes": {
+          "plain": true,
+          "inject": false,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_get_ok"
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "result": {
+        "value": "get-ok-value"
+      }
+    }
+  },
+  {
+    "id": "get.mode_forbidden",
+    "secrets": [
+      {
+        "key": "m_get_denied",
+        "value": "get-denied-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_get_denied"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "mode_forbidden",
+      "details": {
+        "reason": "mode",
+        "mode": "plain"
+      },
+      "noValue": true
+    }
+  },
+  {
+    "id": "get.not_found",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_absent_get"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "not_found"
+    }
+  },
+  {
+    "id": "get.invalid_key",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": 42
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request"
+    }
+  },
+  {
+    "id": "inject.ok",
+    "secrets": [
+      {
+        "key": "m_inject_ok",
+        "value": "inject-ok-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_ok",
+        "envVar": "E2E_VAR",
+        "command": "sh",
+        "args": ["-c"]
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "result": {
+        "value": "inject-ok-value"
+      }
+    }
+  },
+  {
+    "id": "inject.empty_bins_allow_all",
+    "secrets": [
+      {
+        "key": "m_inject_any",
+        "value": "inject-any-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": []
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_any",
+        "envVar": "E2E_VAR",
+        "command": "/opt/tools/anything"
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "result": {
+        "value": "inject-any-value"
+      }
+    }
+  },
+  {
+    "id": "inject.bin_not_allowed",
+    "secrets": [
+      {
+        "key": "m_inject_gated",
+        "value": "inject-gated-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_gated",
+        "envVar": "E2E_VAR",
+        "command": "curl"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bin_not_allowed",
+      "details": {
+        "reason": "scope",
+        "scope": "bins",
+        "command": "curl"
+      },
+      "noValue": true
+    }
+  },
+  {
+    "id": "inject.path_command",
+    "secrets": [
+      {
+        "key": "m_inject_path",
+        "value": "inject-path-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_path",
+        "envVar": "E2E_VAR",
+        "command": "/tmp/evil/sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bin_not_allowed",
+      "details": {
+        "reason": "scope",
+        "scope": "bins",
+        "command": "/tmp/evil/sh"
+      },
+      "noValue": true
+    }
+  },
+  {
+    "id": "inject.corrupt_scope",
+    "secrets": [
+      {
+        "key": "m_inject_corrupt",
+        "value": "inject-corrupt-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "corrupt": [
+      {
+        "key": "m_inject_corrupt",
+        "column": "allowed_bins",
+        "value": "not-json"
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_corrupt",
+        "envVar": "E2E_VAR",
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "server_error",
+      "details": {
+        "reason": "scope_corrupt",
+        "scope": "bins"
+      },
+      "noValue": true
+    }
+  },
+  {
+    "id": "inject.mode_forbidden",
+    "secrets": [
+      {
+        "key": "m_inject_denied",
+        "value": "inject-denied-value",
+        "modes": {
+          "plain": true,
+          "inject": false,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_denied",
+        "envVar": "E2E_VAR",
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "mode_forbidden",
+      "details": {
+        "reason": "mode",
+        "mode": "inject"
+      },
+      "noValue": true
+    }
+  },
+  {
+    "id": "inject.not_found",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_absent_inject",
+        "envVar": "E2E_VAR",
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "not_found"
+    }
+  },
+  {
+    "id": "inject.invalid_env_var",
+    "secrets": [
+      {
+        "key": "m_inject_env",
+        "value": "inject-env-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": []
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_env",
+        "envVar": "1BAD",
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request"
+    }
+  },
+  {
+    "id": "inject.too_many_args",
+    "secrets": [
+      {
+        "key": "m_inject_args",
+        "value": "inject-args-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": []
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_args",
+        "envVar": "E2E_VAR",
+        "command": "sh",
+        "args": [
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a",
+          "a"
+        ]
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request"
+    }
+  },
+  {
+    "id": "unknown_op",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.rest",
+      "params": {}
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "unknown_op"
+    }
+  },
+  {
+    "id": "unknown_op.prototype",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "toString",
+      "params": {}
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "unknown_op"
+    }
+  },
+  {
+    "id": "malformed.missing_op_id",
+    "secrets": [],
+    "send": {
+      "method": "secrets.list",
+      "params": {},
+      "missing": "opId"
+    },
+    "expect": {
+      "type": "err",
+      "opId": null,
+      "code": "bad_request"
+    }
+  },
+  {
+    "id": "malformed.missing_method",
+    "secrets": [],
+    "send": {
+      "opId": 41,
+      "params": {},
+      "missing": "method"
+    },
+    "expect": {
+      "type": "err",
+      "opId": 41,
+      "code": "bad_request"
+    }
+  },
+  {
+    "id": "malformed.missing_params",
+    "secrets": [],
+    "send": {
+      "opId": 42,
+      "method": "secrets.list",
+      "missing": "params"
+    },
+    "expect": {
+      "type": "err",
+      "opId": 42,
+      "code": "bad_request"
+    }
+  },
+  {
+    "id": "raw.non_json_ignored",
+    "secrets": [],
+    "send": {
+      "raw": "this-is-not-json"
+    },
+    "expect": {
+      "ignored": true,
+      "socketAlive": true
+    }
+  },
+  {
+    "id": "raw.unknown_type_ignored",
+    "secrets": [],
+    "send": {
+      "raw": "{\"type\":\"not-an-op\",\"opId\":77}"
+    },
+    "expect": {
+      "ignored": true,
+      "socketAlive": true
+    }
+  },
+  {
+    "id": "oversize.frame",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {},
+      "pad": 131072
+    },
+    "expect": {
+      "type": "err",
+      "opId": null,
+      "code": "bad_request",
+      "details": {
+        "reason": "too_large",
+        "maxBytes": 131072
+      }
+    }
+  },
+  {
+    "id": "rate_limited.window",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {},
+      "repeat": 3
+    },
+    "expect": {
+      "type": "err",
+      "opId": 3,
+      "code": "rate_limited"
+    }
+  }
+]
