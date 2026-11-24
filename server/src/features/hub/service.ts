@@ -8,7 +8,6 @@ import {
   type PresenceSource,
   recordConflict,
 } from "../enclaves";
-import type { SecretRecord } from "../secrets";
 import {
   closeAllOpenSessions,
   closeOpenEnclaveSessions,
@@ -28,7 +27,6 @@ import type {
   EnclaveOpsHandler,
   EnclaveTransportEvents,
 } from "./ports";
-import { ENCLAVE_OPS_CAPABILITIES, ENCLAVE_PROTOCOL_VERSION } from "./ports";
 import type { CloseReason } from "./types";
 
 /**
@@ -91,13 +89,6 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     }
   }
 
-  broadcastSecret(
-    type: "secret.created" | "secret.updated" | "secret.deleted",
-    secret: SecretRecord,
-  ): void {
-    this.broadcast({ type, secret });
-  }
-
   broadcast(payload: unknown): void {
     for (const [channel] of Array.from(this.adminChannels)) {
       if (!channel.send(payload)) this.adminChannels.delete(channel);
@@ -145,21 +136,20 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
       conn.lastActivity = now;
       this.enclaveConnections.set(enclaveId, conn);
 
+      const descriptor = this.ops?.describe();
       conn.send({
         type: "welcome",
         sessionId: session.id,
         enclaveId,
         serverTime: new Date(now).toISOString(),
         heartbeatIntervalMs: this.config.heartbeatIntervalMs,
-        protocolVersion: ENCLAVE_PROTOCOL_VERSION,
-        limits: {
-          maxOpFrameBytes: this.config.opsFrameBytes,
-          maxConcurrentOps: this.config.opsMaxConcurrent,
-          opsPerWindow: this.config.opsLimit,
-          windowMs: this.config.opsWindowMs,
-          sessionStaleMs: this.config.sessionStaleMs,
-        },
-        capabilities: [...ENCLAVE_OPS_CAPABILITIES],
+        ...(descriptor
+          ? {
+              protocolVersion: descriptor.protocolVersion,
+              limits: descriptor.limits,
+              capabilities: [...descriptor.capabilities],
+            }
+          : {}),
       });
 
       const enclaveRecord = getEnclaveRecord(this.db, enclaveId, this);

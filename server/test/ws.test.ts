@@ -446,6 +446,29 @@ describe("enclave ops", () => {
     await connection.closed;
   });
 
+  test("advertised capabilities come from the single dispatch catalog", async () => {
+    const built = await ctx.buildMockEnclave();
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
+    await connection.opened;
+    const welcome = await connection.waitFor<{ capabilities: string[] }>((message) =>
+      isType(message, "welcome"),
+    );
+
+    // The table in secrets/ops.ts is the only source of both capabilities and
+    // dispatch: a 4th method cannot be advertised without a handler entry.
+    expect([...welcome.capabilities].sort()).toEqual([
+      "secrets.get",
+      "secrets.inject",
+      "secrets.list",
+    ]);
+    expect(welcome.capabilities).not.toContain("secrets.rest");
+
+    connection.close();
+    await connection.closed;
+  });
+
   test("secrets.list returns keys and modes but no values or scopes", async () => {
     const plainKey = await createSecret({
       value: "list-plain-value",

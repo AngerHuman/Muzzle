@@ -4,14 +4,11 @@ import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import { createSecret, deleteSecret, getSecretRow, listSecrets, updateSecret } from "./service";
-import type { SecretRecord } from "./types";
 import { validateSecretCreate, validateSecretPatch } from "./validation";
 
 export interface SecretEvents {
-  broadcastSecret(
-    type: "secret.created" | "secret.updated" | "secret.deleted",
-    secret: SecretRecord,
-  ): void;
+  /** Admin broadcast; the route names the event, the hub fans it out. */
+  broadcast(payload: unknown): void;
 }
 
 export interface SecretRouteDeps {
@@ -30,7 +27,7 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       await requireAdmin(req, deps.auth, ctx.ip);
       const input = validateSecretCreate(await readJsonObject(req));
       const record = createSecret(deps.db, input);
-      deps.events.broadcastSecret("secret.created", record);
+      deps.events.broadcast({ type: "secret.created", secret: record });
       return json(record, 201);
     },
   });
@@ -44,13 +41,13 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
 
       const patch = validateSecretPatch(await readJsonObject(req));
       const record = updateSecret(deps.db, row, patch);
-      deps.events.broadcastSecret("secret.updated", record);
+      deps.events.broadcast({ type: "secret.updated", secret: record });
       return json(record);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const record = deleteSecret(deps.db, decodeParam(ctx.params.id));
-      deps.events.broadcastSecret("secret.deleted", record);
+      deps.events.broadcast({ type: "secret.deleted", secret: record });
       return empty(204);
     },
   });

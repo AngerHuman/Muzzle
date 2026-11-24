@@ -1,14 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import { isRecord } from "../../core/validation";
-import {
-  ENCLAVE_OPS_CAPABILITIES,
-  ENCLAVE_PROTOCOL_VERSION,
-  type EnclaveConnection,
-  type EnclaveOpsDescriptor,
-  type EnclaveOpsHandler,
-} from "../hub";
-import { listSecrets, revealSecret, type SecretRevealResult } from "./service";
+import { type EnclaveConnection, type EnclaveOpsDescriptor, type EnclaveOpsHandler } from "../hub";
+import { listSecretSummaries, revealSecret, type SecretRevealResult } from "./service";
 import { parseSecretKey } from "./validation";
 
 /**
@@ -18,11 +12,12 @@ import { parseSecretKey } from "./validation";
  *   server → enclave  {"type":"ok","opId":1,"result":{...}}
  *   server → enclave  {"type":"err","opId":1,"code":"…","message":"…","details":{…}}
  *
- * Exactly one response per op. Unknown methods, bad schemas, rate-limit and
- * in-flight rejections answer with `err`; the connection is never closed from
- * this path — only the hub's frozen CloseReason table closes sockets.
+ * Exactly one response per op. Unknown methods, bad schemas and rate-limit
+ * rejections answer with `err`; the connection is never closed from this path —
+ * only the hub's frozen CloseReason table closes sockets.
  */
 
+const ENCLAVE_PROTOCOL_VERSION = 1;
 const MAX_OP_ID = 2 ** 31 - 1;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 // The 128 KiB frame cap dominates in practice: 1024-char commands and 128 args
@@ -36,6 +31,8 @@ const CODE_MESSAGES = {
   not_found: "Secret not found.",
   mode_forbidden: "Secret mode is disabled for this key.",
   bin_not_allowed: "Command is not allowed for this secret.",
+  // Part of the frozen registry, reserved for M3 async `secrets.rest`:
+  // synchronous M2 ops never hold more than one slot per frame.
   busy: "Too many concurrent operations.",
   rate_limited: "Operation rate limit exceeded.",
   server_error: "Internal server error.",
@@ -43,17 +40,15 @@ const CODE_MESSAGES = {
 
 type OpErrorCode = keyof typeof CODE_MESSAGES;
 
-interface Envelope {
+interface OpContext {
+  conn: EnclaveConnection;
   opId: number;
-  method: string;
   params: Record<string, unknown>;
 }
 
 export function createSecretsOpsHandler(db: Database, config: ServerConfig): EnclaveOpsHandler {
   /** Sliding rate window per enclave id (same shape as `Auth.failedAttempts`). */
   const opWindows = new Map<string, number[]>();
-  /** Active ops per connection; structural until M3's async `secrets.rest`. */
-  const inFlight = new Map<EnclaveConnection, number>();
 
   const recentOps = (enclaveId: string, now: number): number[] => {
     const timestamps = opWindows.get(enclaveId) ?? [];
@@ -130,23 +125,16 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
     return null;
   };
 
-  const dispatch = (conn: EnclaveConnection, envelope: Envelope): void => {
-    const { opId, method, params } = envelope;
+  /**
+   * The single source of both `welcome.capabilities` and dispatch: a method
+   * cannot be advertised without a handler here, and vice versa.
+   */
+  const OPS_METHODS: Record<string, (ctx: OpContext) => void> = {
+    "secrets.list": ({ conn, opId }) => {
+      sendOk(conn, opId, listSecretSummaries(db));
+    },
 
-    if (method === "secrets.list") {
-      const secrets = listSecrets(db).map((record) => ({
-        key: record.key,
-        modes: {
-          plain: record.modes.plain,
-          inject: record.modes.inject,
-          rest: record.modes.rest,
-        },
-      }));
-      sendOk(conn, opId, { secrets, total: secrets.length, truncated: false });
-      return;
-    }
-
-    if (method === "secrets.get") {
+    "secrets.get": ({ conn, opId, params }) => {
       const key = parseSecretKey(params.key);
       if (key === null) {
         sendErr(conn, opId, "bad_request");
@@ -160,10 +148,9 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       }
 
       sendOk(conn, opId, { value: revealed.value });
-      return;
-    }
+    },
 
-    if (method === "secrets.inject") {
+    "secrets.inject": ({ conn, opId, params }) => {
       const { key, envVar, command, args } = params;
       const parsedKey = parseSecretKey(key);
       const validEnvVar = typeof envVar === "string" && ENV_VAR_RE.test(envVar);
@@ -187,12 +174,26 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       }
 
       sendOk(conn, opId, { value: revealed.value });
+    },
+  };
+
+  const CAPABILITIES = Object.keys(OPS_METHODS);
+
+  const dispatch = (
+    conn: EnclaveConnection,
+    opId: number,
+    method: string,
+    params: Record<string, unknown>,
+  ): void => {
+    const handler = OPS_METHODS[method];
+    if (!handler) {
+      // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
+      // frozen in README §8, but M3 ships the code.
+      sendErr(conn, opId, "unknown_op");
       return;
     }
 
-    // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
-    // frozen in README §8, but M3 ships the code.
-    sendErr(conn, opId, "unknown_op");
+    handler({ conn, opId, params });
   };
 
   const handle = (conn: EnclaveConnection, payload: Record<string, unknown>): void => {
@@ -221,27 +222,16 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       return;
     }
 
-    const active = inFlight.get(conn) ?? 0;
-    if (active >= config.opsMaxConcurrent) {
-      sendErr(conn, opId, "busy");
-      return;
-    }
-
-    inFlight.set(conn, active + 1);
     try {
-      dispatch(conn, { opId, method, params });
+      dispatch(conn, opId, method, params);
     } catch {
       sendErr(conn, opId, "server_error");
-    } finally {
-      const remaining = (inFlight.get(conn) ?? 1) - 1;
-      if (remaining <= 0) inFlight.delete(conn);
-      else inFlight.set(conn, remaining);
     }
   };
 
   const describe = (): EnclaveOpsDescriptor => ({
     protocolVersion: ENCLAVE_PROTOCOL_VERSION,
-    capabilities: [...ENCLAVE_OPS_CAPABILITIES],
+    capabilities: [...CAPABILITIES],
     limits: {
       maxOpFrameBytes: config.opsFrameBytes,
       maxConcurrentOps: config.opsMaxConcurrent,
@@ -257,8 +247,15 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       try {
         handle(conn, payload);
       } catch {
-        // `handle` already answers server_error; this is the last line of
-        // defence so a defect can never close (or crash) the socket.
+        // Best-effort last line of defence: a defect must neither escape nor
+        // close the socket. `handle` itself already answers server_error for
+        // dispatch failures; this only covers the admission path.
+        try {
+          sendErr(conn, null, "server_error");
+        } catch {
+          // The port contract says send() never throws; even if it did, the
+          // socket is the transport's problem, not the ops handler's.
+        }
       }
     },
     oversize(conn, _bytes) {

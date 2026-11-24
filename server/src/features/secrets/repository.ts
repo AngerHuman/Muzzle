@@ -13,6 +13,23 @@ export function listSecretRows(db: Database): SecretRow[] {
   return db.query(`${SECRET_SELECT} ORDER BY created_at ASC`).all() as SecretRow[];
 }
 
+export interface SecretSummaryRow {
+  key: string;
+  plain: number;
+  inject: number;
+  rest: number;
+}
+
+/**
+ * Projection used by `secrets.list`: deliberately never selects `value`, so
+ * plaintext cannot leak into the ops response by construction.
+ */
+export function listSecretSummaryRows(db: Database, limit: number): SecretSummaryRow[] {
+  return db
+    .query("SELECT key, plain, inject, rest FROM secrets ORDER BY key LIMIT ?")
+    .all(limit) as SecretSummaryRow[];
+}
+
 export function getSecretRow(db: Database, id: string): SecretRow | undefined {
   return (db.query(`${SECRET_SELECT} WHERE id = ?`).get(id) as SecretRow | null) ?? undefined;
 }

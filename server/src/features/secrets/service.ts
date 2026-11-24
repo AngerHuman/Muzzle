@@ -9,6 +9,7 @@ import {
   insertSecretRow,
   insertSeedSecretRows,
   listSecretRows,
+  listSecretSummaryRows,
   updateSecretRow,
 } from "./repository";
 import type { SecretModes, SecretRecord, SecretRow } from "./types";
@@ -92,6 +93,42 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
 
 export function listSecrets(db: Database): SecretRecord[] {
   return listSecretRows(db).map(toSecretRecord);
+}
+
+/** `secrets.list` returns at most this many entries per op frame. */
+const MAX_LIST_ENTRIES = 512;
+
+export interface SecretSummary {
+  key: string;
+  modes: SecretModes;
+}
+
+export interface SecretSummaryList {
+  secrets: SecretSummary[];
+  total: number;
+  truncated: boolean;
+}
+
+/**
+ * Value-free listing for Ops v1. `truncated` is honest: it reflects the real
+ * row count, not whether this query happened to fill the page.
+ */
+export function listSecretSummaries(db: Database): SecretSummaryList {
+  const rows = listSecretSummaryRows(db, MAX_LIST_ENTRIES);
+  const total = countSecrets(db);
+
+  return {
+    secrets: rows.map((row) => ({
+      key: row.key,
+      modes: {
+        plain: row.plain === 1,
+        inject: row.inject === 1,
+        rest: row.rest === 1,
+      },
+    })),
+    total,
+    truncated: total > MAX_LIST_ENTRIES,
+  };
 }
 
 export function createSecret(db: Database, input: ValidatedSecretCreate): SecretRecord {
