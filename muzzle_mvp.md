@@ -59,12 +59,12 @@
 
 ## 4. Статус
 
-| Сделано                                                    | Не сделано                        |
-| ---------------------------------------------------------- | --------------------------------- |
-| SQLite-схема + история сессий                              | MCP/JSON-RPC поверх WS для энклав |
-| WS-хаб: welcome, heartbeat, admin-события                  | Серверный `rest`-прокси           |
-| Инвариант «одна активная сессия»: `4409`/`4410` + счётчики | Адаптер Vaultwarden/Bitwarden     |
-| Build/download/revoke энклав (mock и реальный скрипт)      | mTLS клиент ↔ сервер              |
-| Seed: демо + `VAULT_SEED_FILE_PATH`                        | Шифрование секретов at rest       |
-| Cookie + Basic auth, rate limit на login                   | Audit log                         |
-| Request-scoped контекст (ALS, `x-request-id`)              | Слияние WebUI                     |
+| Сделано                                                                                                                 | Не сделано                        |
+| ----------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| SQLite-схема + история сессий                                                                                           | MCP/JSON-RPC поверх WS для энклав |
+| WS-хаб: welcome, heartbeat, admin-события                                                                               | Серверный `rest`-прокси           |
+| Инвариант «одна активная сессия»: `4409`/`4410` + счётчики                                                              | Адаптер Vaultwarden/Bitwarden     |
+| Build/download/revoke энклав (mock и реальный скрипт)                                                                   | mTLS клиент ↔ сервер              |
+| Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                     | Шифрование секретов at rest       |
+| Auth + WS-транспорт заморожены (протокол v1): `/ws/enclave` + `/ws/admin`, Bearer/Basic/cookie, rate limit 8/60 с на IP | Audit log                         |
+| Request-scoped контекст (ALS, `x-request-id`)                                                                           | Слияние WebUI                     |

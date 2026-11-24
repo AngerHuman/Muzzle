@@ -60,7 +60,7 @@ stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
 │    │                           ├─ features/secrets            │
 │    │                           ├─ features/sessions           │
 │    │                           └─ features/stats              │
-│    ├─ /ws ──────────────────► features/hub ──► server.upgrade  │
+│    ├─ /ws/enclave|admin ───► features/hub ──► server.upgrade  │
 │    └─ всё остальное ────────► features/static / SPA fallback   │
 │                                                               │
 │  core/ (config, db, http, ws, crypto, errors)                 │
@@ -68,7 +68,7 @@ stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
 │    secrets, enclaves, sessions, admin_sessions               │
 └──────────────────────────────────────────────────────────────┘
                ▲
-               │ WebSocket /ws?role=enclave|admin
+               │ WebSocket /ws/enclave · /ws/admin
                │
 ┌──────────────┴───────────────┐
 │ Muzzle enclave / admin UI    │
@@ -77,8 +77,8 @@ stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
 
 ### Поток HTTP-запроса
 
-1. `app.ts` разбирает `URL` и метод, обрабатывает `OPTIONS`, `/ws`, `/api/*` и
-   статику.
+1. `app.ts` разбирает `URL` и метод, обрабатывает `OPTIONS`,
+   `/ws/enclave`/`/ws/admin`, `/api/*` и статику.
 2. Роутер (`core/http/router.ts`) выбирает маршрут из таблиц, которые
    зарегистрировали фичи. Статический сегмент приоритетнее параметра; если путь
    совпал, а метод нет — `405` с `Allow`.
@@ -93,12 +93,14 @@ stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
 
 ### Поток WebSocket
 
-1. `GET /ws?role=...` приходит в обычный `fetch`; `app.ts` передаёт его в
-   `features/hub/routes.ts`.
-2. Для `role=enclave` проверяется SHA-256 токена по `enclaves.token_hash` и
+1. `GET /ws/enclave` или `GET /ws/admin` приходит в обычный `fetch`; `app.ts`
+   передаёт его в `features/hub/routes.ts`. Любой другой путь `/ws*` —
+   HTTP `400 {"error":"Unknown WebSocket path."}` до апгрейда.
+2. Для `/ws/enclave` сначала проверяется per-IP credential-лимит (см. §5),
+   затем `Authorization: Bearer <token>`: SHA-256 по `enclaves.token_hash` и
    `revoked_at IS NULL`. Невалидный токен всё равно апгрейдится, после чего
    сокет закрывается кодом `4401`.
-3. Для admin проверяется cookie, `?auth_token=<base64(user:password)>` или
+3. Для `/ws/admin` проверяется тот же лимит, затем cookie `muzzle_session` или
    HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.
 4. `features/hub/service.ts` проверяет единственный слот сессии энклава
    (конфликт/takeover, см. §8), создаёт строку в `sessions`, отправляет
@@ -189,7 +191,7 @@ server/
 │       │   └── types.ts
 │       ├── hub/              # WS transport, presence, snapshot, broadcast
 │       │   ├── index.ts
-│       │   ├── routes.ts     # /ws upgrade + auth
+│       │   ├── routes.ts     # /ws/enclave + /ws/admin upgrade + auth
 │       │   ├── service.ts    # Hub
 │       │   └── types.ts
 │       ├── health/           # GET /api/health
@@ -365,6 +367,10 @@ production, он печатается один раз при старте — с
 - Пустой/отсутствующий пароль — `400`.
 - Битый JSON — `400 {"error":"Expected a JSON request body."}`.
 - Больше 8 неудачных попыток с одного IP за 60 секунд — `429` с `Retry-After`.
+  Бюджет credential-уровня и общий для всех мест, где проверяется пароль:
+  login, HTTP Basic на любом админ-маршруте (`requireAdmin`) и оба
+  WS-upgrade'а. Успешный вход в login очищает счётчик; остальные места не
+  очищают ничего — окно протухает само.
 - Пароль сравнивается constant-time: обе строки хешируются SHA-256, затем
   побайтовый XOR без раннего выхода.
 
@@ -396,12 +402,25 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 ### WebSocket auth
 
-- Enclave: `GET /ws?role=enclave&token=<raw>` или
-  `Authorization: Bearer <raw>`.
-- Admin: cookie `muzzle_session`, `?auth_token=<base64("user:password")>` или
-  HTTP Basic.
-- Невалидный/отозванный enclave → close `4401`, reason `invalid_token`.
+- Enclave: `GET /ws/enclave` с `Authorization: Bearer <raw>` — **только**
+  Bearer. Query-передача токена удалена (заодно исчез баг, из-за которого
+  невалидный query перекрывал валидный Bearer).
+- Admin: `GET /ws/admin` с same-origin cookie `muzzle_session` (браузерный
+  путь) или HTTP Basic (CLI/инструменты). `?auth_token=<base64(...)>` удалён:
+  base64-пароль больше не путешествует в URL и логах прокси.
+- Оба upgrade'а сначала проверяют общий per-IP credential-лимит (8/60 с):
+  при исчерпании — HTTP `429` с `retry-after` до какой-либо работы с
+  токеном/паролем; каждая неудачная попытка записывается в счётчик.
+- Невалидный/отозванный enclave → upgrade + close `4401`, reason
+  `invalid_token`.
 - Невалидный admin → HTTP `401` до апгрейда.
+- **Асимметрия «admin 401 до апгрейда» vs «enclave 4401 после» —
+  намеренная.** Интерактивный браузер читает HTTP-статусы, поэтому админу
+  отказ приходит как обычный `401`. Автономный бинарник живёт на close-кодах
+  — это его единственный диагностический канал: `4401` значит «токен
+  терминально плох, не ретраить», `1006` — «рвануло соединение, реконнектись».
+  Поэтому enclave-токен проверяется до апгрейда, но отказ отдаётся уже
+  закрытием сокета, а не HTTP-статусом.
 
 ---
 
@@ -561,7 +580,15 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 
 ## 8. WebSocket-протокол
 
-Один endpoint: `GET /ws?role=enclave|admin`.
+> **Заморожено: протокол v1.** Пути (`/ws/enclave`, `/ws/admin`), методы auth
+> (Bearer для enclave; same-origin cookie или Basic для admin) и таблица
+> close-кодов ниже — контракт v1, зафиксированный до выпуска первого
+> бинарника энклава. Одноразовые connect-тикеты (замена Bearer для сред,
+> где заголовки недоступны) — в повестке проектирования MCP-протокола: это
+> browser-compat слот, а **не** возврат query-токена.
+
+Два endpoint'а: `GET /ws/enclave` и `GET /ws/admin`. Прочие пути `/ws*` —
+HTTP `400 {"error":"Unknown WebSocket path."}`.
 
 ### Enclave
 
@@ -599,8 +626,8 @@ curl -s -b cookies.txt http://localhost:8081/api/stats
 
 ### Конфликт сессий (single active session)
 
-Инвариант «бинарь = хост» энфорсится на upgrade: при подключении
-`role=enclave` после проверки токена сервер ищет живой сокет этого энклава.
+Инвариант «бинарь = хост» энфорсится на upgrade: при подключении к
+`/ws/enclave` после проверки токена сервер ищет живой сокет этого энклава.
 
 1. **Живого сокета нет** → подключение проходит штатно (`welcome`, новая строка
    `sessions`). Если при этом нашлась открытая строка `sessions` без сокета за
@@ -694,8 +721,9 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 ## 10. Статика и CORS
 
 - Если `MUZZLE_STATIC_DIR` существует, файлы раздаются из неё.
-- Неизвестные не-API и не-`/ws` GET/HEAD отдают `index.html` (SPA routing).
-- `/api/*` никогда не уходит в SPA fallback: неизвестный API-путь — JSON `404`.
+- Неизвестные не-API и не-`/ws` GET/HEAD отдают `index.html` (SPA routing);
+  пути `/ws*` без валидного endpoint — JSON `400`, не SPA.
+  `/api/*` никогда не уходит в SPA fallback: неизвестный API-путь — JSON `404`.
 - Защита от path traversal: декодирование пути, запрет `..`, проверка, что
   итоговый файл лежит внутри корня.
 - CORS: если `Origin` входит в `MUZZLE_CORS_ORIGIN`, echo Origin,
@@ -724,7 +752,7 @@ bun run seed -- --force
 bun test
 bun run typecheck
 bun run check
-bun run bench:server    # внешний контрактный бенчмарк: 19 проверок
+bun run bench:server    # внешний контрактный бенчмарк: 20 проверок
 ```
 
 Переменные для локального запуска:
@@ -772,20 +800,21 @@ unit-тесты (`src/features/*/*.test.ts`) и тесты `clients/basic`. Те
 сервер на случайном порту с временной БД (`useTestServer` в `helpers.ts`) и
 останавливают его через `stop(true)`.
 
-| Файл                   | Гарантия                                                                 |
-| ---------------------- | ------------------------------------------------------------------------ |
-| `auth.test.ts`         | cookie/Basic-сессии, logout, rate limit `429`, валидация тела            |
-| `enclaves.test.ts`     | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow` |
-| `secrets.test.ts`      | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`  |
-| `ws.test.ts`           | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт    |
-| `static.test.ts`       | SPA fallback, статика, path traversal, CORS, JSON `404`                  |
-| `context.test.ts`      | request-scoped `x-request-id` (ALS) для API и ошибок                     |
-| `config.test.ts`       | env/alias/demo/generated пароли, overrides                               |
-| `seed.test.ts`         | идемпотентность seed, `--force`, хеши токенов                            |
-| `architecture.test.ts` | границы feature-sliced импортов (deep-import, core→feature и т.д.)       |
+| Файл                   | Гарантия                                                                               |
+| ---------------------- | -------------------------------------------------------------------------------------- |
+| `auth.test.ts`         | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела |
+| `enclaves.test.ts`     | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`               |
+| `secrets.test.ts`      | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                |
+| `ws.test.ts`           | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                  |
+| `static.test.ts`       | SPA fallback, статика, path traversal, CORS, JSON `404`                                |
+| `context.test.ts`      | request-scoped `x-request-id` (ALS) для API и ошибок                                   |
+| `config.test.ts`       | env/alias/demo/generated пароли, overrides                                             |
+| `seed.test.ts`         | идемпотентность seed, `--force`, хеши токенов                                          |
+| `architecture.test.ts` | границы feature-sliced импортов (deep-import, core→feature и т.д.)                     |
 
 Внешний контракт дополнительно закреплён бенчем `bun run bench:server`
-(19 проверок через публичный HTTP/WS, включая рестарт-реконсиляцию).
+(20 проверок через публичный HTTP/WS, включая рестарт-реконсиляцию и
+per-IP credential-лимит).
 
 ---
 
@@ -808,7 +837,9 @@ unit-тесты (`src/features/*/*.test.ts`) и тесты `clients/basic`. Те
 - Нет шифрования секретов at rest: значения лежат в SQLite открытым текстом.
 - Протокол энклава (MCP/JSON-RPC поверх WS) ещё не реализован; хаб только
   учитывает соединения и heartbeat.
-- Rate limit есть только на login. Остальные API-маршруты не ограничены.
+- Credential rate limit (8/60 с на IP) покрывает login, HTTP Basic на
+  админ-маршрутах и оба WS-upgrade'а, но это не общий request-throttling:
+  прочие запросы по объёму не ограничены.
 - Presence и admin-сокеты хранятся в памяти процесса. История — в SQLite, но
   живые подключения не переживают рестарт (это ожидаемо).
 - Один процесс на БД. WAL включён, но несколько инстансов сервера не

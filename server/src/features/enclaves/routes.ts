@@ -37,29 +37,29 @@ export interface EnclaveRouteDeps {
 
 export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): void {
   router.add("/api/enclaves", {
-    GET: async (req) => {
-      await requireAdmin(req, deps.auth);
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
       return json(listEnclaves(deps.db, deps.runtime));
     },
   });
 
   router.add("/api/enclaves/build", {
-    POST: async (req) => {
-      await requireAdmin(req, deps.auth);
+    POST: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
       return buildEnclave(req, deps);
     },
   });
 
   router.add("/api/enclaves/:id/download", {
     GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       return downloadEnclave(decodeParam(ctx.params.id), deps);
     },
   });
 
   router.add("/api/enclaves/:id/revoke", {
     POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       const record = await revokeEnclave(decodeParam(ctx.params.id), deps);
       return json(record);
     },
@@ -67,7 +67,7 @@ export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): v
 
   router.add("/api/enclaves/:id/sessions", {
     GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       const id = decodeParam(ctx.params.id);
       const enclave = getEnclaveRow(deps.db, id);
       if (!enclave) return errorJson("Enclave not found.", 404);
@@ -77,13 +77,13 @@ export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): v
 
   router.add("/api/enclaves/:id", {
     GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       const record = getEnclaveRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
       if (!record) return errorJson("Enclave not found.", 404);
       return json(record);
     },
     DELETE: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       await revokeEnclave(decodeParam(ctx.params.id), deps);
       return empty(204);
     },

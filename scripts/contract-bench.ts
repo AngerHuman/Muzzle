@@ -2,7 +2,7 @@
 /**
  * External contract bench for the Muzzle server: starts the server from its
  * public entrypoint on a temp SQLite DB and verifies the HTTP/WS contract
- * end to end (19 checks), then prints startup/latency/RSS metrics.
+ * end to end (20 checks), then prints startup/latency/RSS metrics.
  *
  * Usage:
  *   bun scripts/contract-bench.ts [--dir <worktree>] [--port 18112]
@@ -171,8 +171,22 @@ async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-function wsUrl(query: string): string {
-  return `ws://127.0.0.1:${args.port}/ws?${query}`;
+function wsEnclaveUrl(): string {
+  return `ws://127.0.0.1:${args.port}/ws/enclave`;
+}
+
+function wsAdminUrl(): string {
+  return `ws://127.0.0.1:${args.port}/ws/admin`;
+}
+
+/** Enclave transport: Bearer only (the contract has no query-token fallback). */
+function enclaveConnect(token: string): WebSocket {
+  return new WebSocket(wsEnclaveUrl(), { headers: { authorization: `Bearer ${token}` } });
+}
+
+/** Admin transport: the same-origin session cookie (browser production path). */
+function adminConnect(): WebSocket {
+  return new WebSocket(wsAdminUrl(), { headers: { cookie } });
 }
 
 function waitForMessage(
@@ -398,7 +412,7 @@ async function main(): Promise<Metrics> {
 
   await check("enclave WS welcome + ping/pong + session close", async () => {
     assert(built, "no built enclave");
-    const ws = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const ws = enclaveConnect(built.token);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     const welcome = await welcomePromise;
@@ -421,27 +435,25 @@ async function main(): Promise<Metrics> {
   });
 
   await check("invalid enclave token closes 4401", async () => {
-    const ws = new WebSocket(wsUrl("role=enclave&token=not-a-real-token"));
+    const ws = enclaveConnect("not-a-real-token");
     const close = await waitForClose(ws, 5_000);
     assert(close.code === 4401, `close code ${close.code}`);
   });
 
   await check("second concurrent session rejected 4409 (single-session invariant)", async () => {
     assert(built, "no built enclave");
-    const admin = new WebSocket(
-      wsUrl(`role=admin&auth_token=${encodeURIComponent(btoa(`operator:${args.password}`))}`),
-    );
+    const admin = adminConnect();
     const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
     const conflictPromise = waitForMessage(admin, (message) => message.type === "session.conflict");
     await waitForOpen(admin);
     await snapshotPromise;
 
-    const first = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const first = enclaveConnect(built.token);
     const welcomeFirst = waitForMessage(first, (message) => message.type === "welcome");
     await waitForOpen(first);
     await welcomeFirst;
 
-    const second = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const second = enclaveConnect(built.token);
     const secondClose = await waitForClose(second, 5_000);
     assert(secondClose.code === 4409, `second close code ${secondClose.code}`);
 
@@ -467,9 +479,7 @@ async function main(): Promise<Metrics> {
 
   await check("admin WS snapshot + enclave.connected event", async () => {
     assert(built, "no built enclave");
-    const admin = new WebSocket(
-      wsUrl(`role=admin&auth_token=${encodeURIComponent(btoa(`operator:${args.password}`))}`),
-    );
+    const admin = adminConnect();
     const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
     await waitForOpen(admin);
     const snapshot = await snapshotPromise;
@@ -478,7 +488,7 @@ async function main(): Promise<Metrics> {
       admin,
       (message) => message.type === "enclave.connected",
     );
-    const client = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const client = enclaveConnect(built.token);
     await waitForOpen(client);
     const event = await connectedPromise;
     assert(event.enclave?.id === built.enclave.id, "event enclave mismatch");
@@ -528,6 +538,28 @@ async function main(): Promise<Metrics> {
   rssKb = await rss();
   const latencyMs = await measureLatency();
 
+  // MUST be the last step of this server session: once the per-IP credential
+  // limiter trips, every admin request from 127.0.0.1 gets 429, so latency and
+  // RSS have to be measured first. The restart block below starts a fresh
+  // process, which resets the in-memory limiter.
+  await check("failed Basic attempts hit the per-IP credential limit", async () => {
+    const wrong = `Basic ${btoa(`operator:definitely-wrong`)}`;
+    // Adaptive: earlier checks (unauthenticated probes, the bad login, the
+    // invalid WS token) already recorded failures against the same budget.
+    let blocked: Response | null = null;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const response = await fetch(`${base}/api/secrets`, { headers: { authorization: wrong } });
+      if (response.status === 429) {
+        blocked = response;
+        break;
+      }
+      assert(response.status === 401, `unexpected status ${response.status}`);
+    }
+    assert(blocked, "credential limit never tripped");
+    assert(blocked.headers.has("retry-after"), "missing retry-after header");
+    assert(Number(blocked.headers.get("retry-after")) > 0, "retry-after is not a positive number");
+  });
+
   await stopServer();
 
   // Restart reconciliation: open a session, SIGKILL the server, restart on the
@@ -538,7 +570,7 @@ async function main(): Promise<Metrics> {
     cookie = cookieFrom(response);
     const client = await buildMockEnclave(`restart${Date.now().toString(36)}`);
     console.log(`[restart] enclave=${client.enclave.id} tokenSuffix=${client.token.slice(-8)}`);
-    const ws = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(client.token)}`));
+    const ws = enclaveConnect(client.token);
     await waitForOpen(ws);
     await waitForMessage(ws, (message) => message.type === "welcome");
     await stopServer(9);

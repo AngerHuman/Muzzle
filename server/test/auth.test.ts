@@ -153,3 +153,36 @@ describe("login rate limiting", () => {
     }
   });
 });
+
+describe("admin route rate limiting", () => {
+  // Own server instance: a shared one would poison every later admin request
+  // from 127.0.0.1 for the rest of the 60 s window.
+  test("failed Basic attempts on an admin route are rate limited (429)", async () => {
+    const limited = await makeTestServer();
+
+    try {
+      // Adaptive: other checks on this instance may have already recorded
+      // failures, so loop until the budget trips instead of a fixed count.
+      let blocked: Response | null = null;
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const response = await fetch(`${limited.baseUrl}/api/secrets`, {
+          headers: { authorization: basicAuth("definitely-wrong") },
+        });
+        if (response.status === 429) {
+          blocked = response;
+          break;
+        }
+        expect(response.status).toBe(401);
+      }
+
+      expect(blocked).not.toBeNull();
+      expect(blocked?.headers.has("retry-after")).toBe(true);
+      expect(Number(blocked?.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect(await blocked?.json()).toEqual({
+        error: "Too many failed attempts. Try again in a minute.",
+      });
+    } finally {
+      await limited.cleanup();
+    }
+  });
+});

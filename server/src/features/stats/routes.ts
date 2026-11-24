@@ -12,8 +12,8 @@ export interface StatsRouteDeps {
 
 export function registerStatsRoutes(router: Router, deps: StatsRouteDeps): void {
   router.add("/api/stats", {
-    GET: async (req) => {
-      await requireAdmin(req, deps.auth);
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
       return json(getStats(deps.db, deps.connectedEnclaves()));
     },
   });

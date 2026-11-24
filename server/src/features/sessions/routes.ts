@@ -12,7 +12,7 @@ export interface SessionRouteDeps {
 export function registerSessionRoutes(router: Router, deps: SessionRouteDeps): void {
   router.add("/api/sessions", {
     GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       return json(sessionsFromQuery(deps.db, ctx.url));
     },
   });
