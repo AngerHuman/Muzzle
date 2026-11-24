@@ -232,9 +232,12 @@ export function connectWs(
   };
 }
 
-export function closeCodeFor(url: string): Promise<{ code: number; reason: string }> {
+export function closeCodeFor(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<{ code: number; reason: string }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, { headers });
     const timer = setTimeout(() => reject(new Error("WebSocket close timeout")), 2_000);
 
     ws.addEventListener("close", (event) => {
@@ -247,9 +250,19 @@ export function closeCodeFor(url: string): Promise<{ code: number; reason: strin
   });
 }
 
-export function adminWsUrl(ctx: TestContext, password = ctx.password): string {
-  const token = Buffer.from(`operator:${password}`).toString("base64");
-  return `${ctx.wsUrl}/ws?role=admin&auth_token=${encodeURIComponent(token)}`;
+/** Admin WS endpoint: auth travels in headers (cookie or Basic), never the URL. */
+export function adminWsUrl(ctx: TestContext): string {
+  return `${ctx.wsUrl}/ws/admin`;
+}
+
+/** Enclave WS endpoint headers: `Authorization: Bearer <token>`. */
+export function bearerHeaders(token: string): Record<string, string> {
+  return { authorization: `Bearer ${token}` };
+}
+
+/** Cookie pass-through for admin WS connects (the browser production path). */
+export function cookieHeaders(ctx: TestContext): Record<string, string> {
+  return { cookie: ctx.cookie };
 }
 
 export function basicAuth(password = TEST_PASSWORD): string {

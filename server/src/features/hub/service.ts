@@ -27,6 +27,29 @@ import type { CloseReason, EnclaveConnection, EnclaveSocketData, SocketData } fr
 type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 
 /**
+ * Outbound close codes for session-ending closes. Deliberately NOT a bijection
+ * with `closeReasonForCode` (the inbound table maps observed codes back to
+ * `close_reason` for sockets the server did not close itself); rejection of a
+ * newcomer (`4409`) and the invalid-token close (`4401`) are protocol errors,
+ * never session close reasons, so they stay literal at their call sites.
+ */
+const CLOSE_CODES: Record<CloseReason, number> = {
+  enclave_closed: 1000,
+  error: 1011,
+  heartbeat_timeout: 4408,
+  revoked: 4403,
+  // Reconcile-only reason: no socket is ever closed with it, but the record
+  // must stay exhaustive over CloseReason.
+  server_restart: 1001,
+  server_shutdown: 1001,
+  superseded: 4410,
+};
+
+function closeCodeForReason(reason: CloseReason): number {
+  return CLOSE_CODES[reason];
+}
+
+/**
  * One live socket per enclave: the map is keyed by enclave id, so a second
  * connection for the same enclave is structurally impossible — `open()` either
  * rejects the newcomer or displaces the existing entry first.
@@ -83,7 +106,7 @@ export class Hub implements PresenceSource {
     const connection = this.enclaveSockets.get(enclaveId);
     if (connection) {
       connection.closeReason = "revoked";
-      closeSocket(connection.ws, 4403, "revoked");
+      closeSocket(connection.ws, closeCodeForReason("revoked"), "revoked");
     }
   }
 
@@ -110,7 +133,9 @@ export class Hub implements PresenceSource {
     this.enclaveSockets.clear();
     this.adminSockets.clear();
 
-    for (const connection of enclaves) closeSocket(connection.ws, 1001, "server_shutdown");
+    for (const connection of enclaves) {
+      closeSocket(connection.ws, closeCodeForReason("server_shutdown"), "server_shutdown");
+    }
     for (const ws of admins) closeSocket(ws, 1001, "server_shutdown");
   }
 
@@ -230,7 +255,7 @@ export class Hub implements PresenceSource {
   private supersede(connection: EnclaveConnection): void {
     connection.closeReason = "superseded";
     this.enclaveSockets.delete(connection.enclaveId);
-    closeSocket(connection.ws, 4410, "superseded");
+    closeSocket(connection.ws, closeCodeForReason("superseded"), "superseded");
     this.finishDisconnection(connection.enclaveId, connection.sessionId, "superseded");
   }
 
@@ -351,7 +376,7 @@ export class Hub implements PresenceSource {
     for (const connection of Array.from(this.enclaveSockets.values())) {
       if (now - connection.lastActivity <= timeout) continue;
       connection.closeReason = "heartbeat_timeout";
-      closeSocket(connection.ws, 4408, "heartbeat_timeout");
+      closeSocket(connection.ws, closeCodeForReason("heartbeat_timeout"), "heartbeat_timeout");
     }
 
     for (const ws of Array.from(this.adminSockets)) {

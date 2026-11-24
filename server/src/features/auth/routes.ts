@@ -21,8 +21,8 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
   });
 
   router.add("/api/auth/session", {
-    GET: async (req) => {
-      const identity = await requireAdmin(req, deps.auth);
+    GET: async (req, ctx) => {
+      const identity = await requireAdmin(req, deps.auth, ctx.ip);
       const body: SessionResponse = {
         authenticated: true,
         user: identity.user,
@@ -33,8 +33,8 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
   });
 
   router.add("/api/auth/logout", {
-    POST: async (req) => {
-      await requireAdmin(req, deps.auth);
+    POST: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
       const token = parseCookie(req, SESSION_COOKIE);
       if (token) await deps.auth.deleteSession(token);
       return json({ ok: true }, 200, { "set-cookie": sessionCookie(req, "", 0) });

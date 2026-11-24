@@ -22,12 +22,12 @@ export interface SecretRouteDeps {
 
 export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): void {
   router.add("/api/secrets", {
-    GET: async (req) => {
-      await requireAdmin(req, deps.auth);
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
       return json(listSecrets(deps.db));
     },
-    POST: async (req) => {
-      await requireAdmin(req, deps.auth);
+    POST: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
       const input = validateSecretCreate(await readJsonObject(req));
       const record = createSecret(deps.db, input);
       deps.events.broadcastSecret("secret.created", record);
@@ -37,7 +37,7 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
 
   router.add("/api/secrets/:id", {
     PATCH: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       const id = decodeParam(ctx.params.id);
       const row = getSecretRow(deps.db, id);
       if (!row) return errorJson("Secret not found.", 404);
@@ -48,7 +48,7 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       return json(record);
     },
     DELETE: async (req, ctx) => {
-      await requireAdmin(req, deps.auth);
+      await requireAdmin(req, deps.auth, ctx.ip);
       const record = deleteSecret(deps.db, decodeParam(ctx.params.id));
       deps.events.broadcastSecret("secret.deleted", record);
       return empty(204);

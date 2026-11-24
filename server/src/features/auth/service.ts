@@ -209,20 +209,9 @@ export class Auth {
     return this.authenticateCredentials(credentials.username, credentials.password);
   }
 
-  /** Admin WS also accepts `?auth_token=<base64(user:password)>`. */
-  async adminFromRequest(
-    req: Request,
-    authToken?: string | null,
-  ): Promise<AdminIdentity | undefined> {
-    const cookie = await this.sessionFromRequest(req);
-    if (cookie) return cookie;
-
-    if (!authToken) return undefined;
-
-    const credentials = parseBasic(`Basic ${authToken}`);
-    if (!credentials) return undefined;
-
-    return this.authenticateCredentials(credentials.username, credentials.password);
+  /** Admin identity from the same-origin session cookie or HTTP Basic. */
+  async adminFromRequest(req: Request): Promise<AdminIdentity | undefined> {
+    return this.sessionFromRequest(req);
   }
 
   private purgeExpired(): void {
@@ -230,9 +219,25 @@ export class Auth {
   }
 }
 
-/** Route guard used by every admin-only feature. */
-export async function requireAdmin(req: Request, auth: Auth): Promise<AdminIdentity> {
+/**
+ * Route guard used by every admin-only feature. The per-IP credential budget
+ * (8 failures / 60 s) is checked before any credential work; a failure is
+ * recorded on a bad attempt, and success deliberately does NOT clear the
+ * window (it prunes itself; only the login route clears on success).
+ */
+export async function requireAdmin(req: Request, auth: Auth, ip: string): Promise<AdminIdentity> {
+  const retryAfter = auth.rateLimit(ip);
+  if (retryAfter !== undefined) {
+    throw new HttpError(429, "Too many failed attempts. Try again in a minute.", {
+      "retry-after": String(retryAfter),
+    });
+  }
+
   const identity = await auth.sessionFromRequest(req);
-  if (!identity) throw new HttpError(401, "Not authenticated.");
+  if (!identity) {
+    auth.recordFailure(ip);
+    throw new HttpError(401, "Not authenticated.");
+  }
+
   return identity;
 }

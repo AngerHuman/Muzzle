@@ -8,8 +8,11 @@ import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
 import {
   adminWsUrl,
+  basicAuth,
+  bearerHeaders,
   closeCodeFor,
   connectWs,
+  cookieHeaders,
   makeTestServer,
   type TestContext,
   useTestServer,
@@ -19,9 +22,9 @@ import {
 
 const ctx = useTestServer();
 
-/** Connects an admin socket and waits for its initial snapshot. */
+/** Connects an admin socket (browser path: session cookie) and waits for its snapshot. */
 async function connectAdmin(target: TestContext): Promise<WsConnection> {
-  const admin = connectWs(adminWsUrl(target));
+  const admin = connectWs(adminWsUrl(target), { headers: cookieHeaders(target) });
   await admin.opened;
   await admin.waitFor((message) => isType(message, "snapshot"));
   return admin;
@@ -30,7 +33,9 @@ async function connectAdmin(target: TestContext): Promise<WsConnection> {
 describe("enclave WebSocket", () => {
   test("welcome, ping/pong and session history", async () => {
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
     await connection.opened;
 
     const welcome = await connection.waitFor<{
@@ -99,8 +104,8 @@ describe("enclave WebSocket", () => {
 
   test("Authorization Bearer is accepted for enclave sockets", async () => {
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave`, {
-      headers: { authorization: `Bearer ${built.token}` },
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
     });
     await connection.opened;
     const welcome = await connection.waitFor<{ type: string; enclaveId: string }>((message) =>
@@ -120,7 +125,9 @@ describe("enclave WebSocket", () => {
     try {
       await short.login();
       const built = await short.buildMockEnclave();
-      const connection = connectWs(`${short.wsUrl}/ws?role=enclave&token=${built.token}`);
+      const connection = connectWs(`${short.wsUrl}/ws/enclave`, {
+        headers: bearerHeaders(built.token),
+      });
       await connection.opened;
       const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
         isType(message, "welcome"),
@@ -146,7 +153,9 @@ describe("enclave WebSocket", () => {
     const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
     await connection.opened;
     const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
@@ -178,7 +187,7 @@ describe("enclave WebSocket", () => {
   });
 
   test("invalid and revoked tokens close with 4401", async () => {
-    const invalid = await closeCodeFor(`${ctx.wsUrl}/ws?role=enclave&token=not-a-token`);
+    const invalid = await closeCodeFor(`${ctx.wsUrl}/ws/enclave`, bearerHeaders("not-a-token"));
     expect(invalid.code).toBe(4401);
     expect(invalid.reason).toBe("invalid_token");
 
@@ -186,7 +195,7 @@ describe("enclave WebSocket", () => {
     const revoke = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, { method: "POST" });
     expect(revoke.status).toBe(200);
 
-    const revoked = await closeCodeFor(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const revoked = await closeCodeFor(`${ctx.wsUrl}/ws/enclave`, bearerHeaders(built.token));
     expect(revoked.code).toBe(4401);
     expect(revoked.reason).toBe("invalid_token");
   });
@@ -195,11 +204,11 @@ describe("enclave WebSocket", () => {
     const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await first.opened;
     await first.waitFor<{ sessionId: string }>((message) => isType(message, "welcome"));
 
-    const second = await closeCodeFor(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const second = await closeCodeFor(`${ctx.wsUrl}/ws/enclave`, bearerHeaders(built.token));
     expect(second.code).toBe(4409);
     expect(second.reason).toBe("session_conflict");
 
@@ -239,7 +248,7 @@ describe("enclave WebSocket", () => {
     const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await first.opened;
     const welcome = await first.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
@@ -253,7 +262,7 @@ describe("enclave WebSocket", () => {
       connection.lastActivity = Date.now() - 10 * 60_000;
     }
 
-    const second = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const second = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await second.opened;
     const newcomer = await second.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
@@ -299,14 +308,14 @@ describe("enclave WebSocket", () => {
 
   test("an immediate reconnect after a normal close gets welcome (no conflict)", async () => {
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await first.opened;
     await first.waitFor<{ sessionId: string }>((message) => isType(message, "welcome"));
 
     first.close();
     await first.closed;
 
-    const second = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const second = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await second.opened;
     const welcome = await second.waitFor<{ type: string; sessionId: string }>((message) =>
       isType(message, "welcome"),
@@ -329,7 +338,9 @@ describe("enclave WebSocket", () => {
       )
       .run(orphanId, built.enclave.id, new Date().toISOString(), new Date().toISOString());
 
-    const connection = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
     await connection.opened;
     const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
@@ -370,7 +381,7 @@ describe("admin WebSocket", () => {
     expect(pong.ts).toBe(7);
 
     const built = await ctx.buildMockEnclave();
-    const enclave = connectWs(`${ctx.wsUrl}/ws?role=enclave&token=${built.token}`);
+    const enclave = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await enclave.opened;
     const welcome = await enclave.waitFor<{ sessionId: string }>((message) =>
       isType(message, "welcome"),
@@ -410,10 +421,18 @@ describe("admin WebSocket", () => {
     admin.close();
   });
 
-  test("admin WebSocket also accepts the session cookie", async () => {
-    const admin = connectWs(`${ctx.wsUrl}/ws?role=admin`, {
-      headers: { cookie: ctx.cookie },
-    });
+  test("admin WebSocket accepts the session cookie (browser path)", async () => {
+    const admin = connectWs(adminWsUrl(ctx), { headers: cookieHeaders(ctx) });
+    await admin.opened;
+    const snapshot = await admin.waitFor<{ type: string }>((message) =>
+      isType(message, "snapshot"),
+    );
+    expect(snapshot.type).toBe("snapshot");
+    admin.close();
+  });
+
+  test("admin WebSocket accepts HTTP Basic (CLI path)", async () => {
+    const admin = connectWs(adminWsUrl(ctx), { headers: { authorization: basicAuth() } });
     await admin.opened;
     const snapshot = await admin.waitFor<{ type: string }>((message) =>
       isType(message, "snapshot"),
@@ -423,7 +442,7 @@ describe("admin WebSocket", () => {
   });
 
   test("anonymous admin upgrades are rejected before upgrade", async () => {
-    const response = await fetch(`${ctx.baseUrl}/ws?role=admin`);
+    const response = await fetch(`${ctx.baseUrl}/ws/admin`);
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated." });
   });
@@ -524,9 +543,9 @@ describe("restart and persistence", () => {
       });
       const artifact = (await download.json()) as { runtime: { token: string } };
 
-      const connection = connectWs(
-        `ws://127.0.0.1:${port}/ws?role=enclave&token=${artifact.runtime.token}`,
-      );
+      const connection = connectWs(`ws://127.0.0.1:${port}/ws/enclave`, {
+        headers: bearerHeaders(artifact.runtime.token),
+      });
       await connection.opened;
       const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
         isType(message, "welcome"),

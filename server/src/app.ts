@@ -4,12 +4,12 @@ import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/conf
 import { newRequestId, withAppContext } from "./core/context";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
-import { errorResponse, preflight, withCors } from "./core/http/response";
+import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
 import { Auth, registerAuthRoutes } from "./features/auth";
 import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
-import { Hub, handleWebSocketUpgrade, type SocketData } from "./features/hub";
+import { Hub, handleAdminUpgrade, handleEnclaveUpgrade, type SocketData } from "./features/hub";
 import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import { handleStaticRequest } from "./features/static";
@@ -34,7 +34,7 @@ interface AppDeps {
   router: Router;
 }
 
-/** Top-level HTTP composition: CORS, /ws, API route table, static fallback. */
+/** Top-level HTTP composition: CORS, /ws/enclave + /ws/admin, API route table, static fallback. */
 class MuzzleApp {
   constructor(private readonly deps: AppDeps) {}
 
@@ -45,7 +45,7 @@ class MuzzleApp {
       return preflight(this.deps.config, req.headers.get("origin"));
     }
 
-    const isWs = url.pathname === "/ws";
+    const isWs = url.pathname.startsWith("/ws");
     const isApi = isApiPath(url.pathname);
     const requestId = isApi || isWs ? newRequestId() : undefined;
 
@@ -58,15 +58,17 @@ class MuzzleApp {
     let response: Response | undefined;
     try {
       if (isWs) {
-        // The upgrade itself runs in an HTTP context so early 401/400
+        // The upgrade itself runs in an HTTP context so early 401/400/429
         // responses carry x-request-id; WS events re-enter the socket's own
         // context inside Hub.
-        response = await run(() =>
-          handleWebSocketUpgrade(req, url, server, {
-            auth: this.deps.auth,
-            db: this.deps.db,
-          }),
-        );
+        const wsDeps = { auth: this.deps.auth, db: this.deps.db };
+        if (url.pathname === "/ws/enclave") {
+          response = await run(() => handleEnclaveUpgrade(req, server, wsDeps));
+        } else if (url.pathname === "/ws/admin") {
+          response = await run(() => handleAdminUpgrade(req, server, wsDeps));
+        } else {
+          response = run(() => errorJson("Unknown WebSocket path.", 400));
+        }
         if (!response) return undefined;
       } else if (isApi) {
         const startedAt = performance.now();
