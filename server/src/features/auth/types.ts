@@ -24,3 +24,13 @@ export interface SessionResponse {
   user: SessionUser;
   expiresAt: string;
 }
+
+/**
+ * What the CLI gets from `POST /api/auth/pair`. The code is embedded in a
+ * link the operator opens in a browser; the browser exchanges it for a session
+ * through the web BFF, not through this endpoint directly.
+ */
+export interface PairingResponse {
+  code: string;
+  expires_in: number;
+}

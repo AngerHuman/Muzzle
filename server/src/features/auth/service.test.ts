@@ -15,7 +15,12 @@ function basicRequest(): Request {
 }
 
 describe("credential parsing", () => {
-  test("reads a Bearer token before falling back to Basic", () => {
+  test("parses cookie credentials before Bearer and Basic", () => {
+    expect(
+      credentialFromRequest(
+        new Request("http://localhost/", { headers: { cookie: "muzzle_session=abc" } }),
+      ),
+    ).toEqual({ kind: "cookie", token: "abc", value: "abc" });
     expect(credentialFromRequest(bearer("abc"))).toEqual({ kind: "bearer", token: "abc" });
     expect(credentialFromRequest(basicRequest())).toEqual({
       kind: "basic",
@@ -24,12 +29,7 @@ describe("credential parsing", () => {
     });
   });
 
-  test("ignores cookies, malformed headers and other schemes", () => {
-    expect(
-      credentialFromRequest(
-        new Request("http://localhost/", { headers: { cookie: "muzzle_session=abc" } }),
-      ),
-    ).toBeUndefined();
+  test("ignores malformed headers and other schemes", () => {
     expect(
       credentialFromRequest(
         new Request("http://localhost/", { headers: { authorization: "Bearer   " } }),

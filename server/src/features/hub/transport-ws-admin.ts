@@ -36,8 +36,8 @@ class WsAdminChannel implements AdminChannel {
 
 /**
  * Admin transport (`GET /ws/admin`): the same-origin session cookie (browser
- * path) or HTTP Basic (tools). A bad identity gets HTTP `401` before the
- * upgrade — an interactive browser reads HTTP statuses. Ping messages are
+ * path), a Bearer session token or HTTP Basic (tools). A bad identity gets
+ * HTTP `401` before the upgrade — an interactive browser reads HTTP statuses. Ping messages are
  * answered here (transport keepalive); everything else is the one-way
  * snapshot + event feed from the domain.
  */
@@ -59,7 +59,7 @@ export class AdminWsTransport {
       });
     }
 
-    const identity = await this.deps.auth.adminFromRequest(req);
+    const identity = await this.deps.auth.identityFromRequest(req);
     if (!identity) {
       this.deps.auth.recordFailure(ip);
       return errorJson("Not authenticated.", 401);

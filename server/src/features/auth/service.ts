@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
+import { cookieName, readCookie, serializeCookie } from "../../core/cookies";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
 import {
@@ -12,6 +13,9 @@ import type { AdminIdentity, SessionUser } from "./types";
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
+
+/** The browser's session cookie. Its value is the bearer token itself. */
+export const SESSION_COOKIE = "muzzle_session";
 
 const MAX_ATTEMPTS = 8;
 const ATTEMPT_WINDOW_MS = 60_000;
@@ -45,15 +49,18 @@ function parseBearer(header: string | null): string | undefined {
 }
 
 /**
- * The transport of an admin identity. Cookie handling deliberately lives
- * outside this feature: the server speaks Bearer (session tokens) and Basic
- * (the CLI), and a browser cookie is the web BFF's business.
+ * The transport of an admin identity, in precedence order: the browser
+ * session cookie, then a bearer session token, then HTTP Basic (tools).
  */
 export type AdminCredential =
+  | { kind: "cookie"; token: string; value: string }
   | { kind: "bearer"; token: string }
   | { kind: "basic"; username: string; password: string };
 
 export function credentialFromRequest(req: Request): AdminCredential | undefined {
+  const cookie = readCookie(req.headers.get("cookie"), SESSION_COOKIE);
+  if (cookie) return { kind: "cookie", token: cookie, value: cookie };
+
   const header = req.headers.get("authorization");
   const token = parseBearer(header);
   if (token) return { kind: "bearer", token };
@@ -80,13 +87,11 @@ export class Auth {
     return constantTimeEqual(candidate, this.config.password);
   }
 
-  /** Returns the number of seconds to wait, or undefined when not limited. */
   rateLimit(ip: string, now = Date.now()): number | undefined {
     const attempts = this.recentFailures(ip, now);
     if (attempts.length < MAX_ATTEMPTS) return undefined;
-
     const oldest = attempts[0] ?? now;
-    return Math.max(1, Math.ceil((ATTEMPT_WINDOW_MS - (now - oldest)) / 1000));
+    return Math.max(1, Math.ceil((oldest + ATTEMPT_WINDOW_MS - now) / 1000));
   }
 
   recordFailure(ip: string, now = Date.now()): void {
@@ -158,6 +163,11 @@ export class Auth {
     deleteAdminSession(this.db, tokenHash);
   }
 
+  async sessionFromRequest(req: Request): Promise<AdminIdentity | undefined> {
+    const token = readCookie(req.headers.get("cookie"), SESSION_COOKIE);
+    return token ? this.sessionFromToken(token) : undefined;
+  }
+
   async authenticateCredentials(
     username: string,
     password: string,
@@ -175,19 +185,35 @@ export class Auth {
     };
   }
 
-  /** Resolves a Bearer session token or Basic credentials; `undefined` otherwise. */
+  /** Resolves a session cookie, a Bearer session token or Basic credentials. */
   async identityFromRequest(req: Request): Promise<AdminIdentity | undefined> {
     const credential = credentialFromRequest(req);
     if (!credential) return undefined;
 
-    if (credential.kind === "bearer") return this.sessionFromToken(credential.token);
-    return this.authenticateCredentials(credential.username, credential.password);
+    if (credential.kind === "basic") {
+      return this.authenticateCredentials(credential.username, credential.password);
+    }
+    return this.sessionFromToken(credential.token);
   }
 
-  /** The raw Bearer token of a request, for routes that revoke the session they were called with. */
+  /** The raw session token of a request, for routes that revoke it. */
   sessionTokenFromRequest(req: Request): string | undefined {
     const credential = credentialFromRequest(req);
-    return credential?.kind === "bearer" ? credential.token : undefined;
+    if (!credential || credential.kind === "basic") return undefined;
+    return credential.token;
+  }
+
+  setSessionCookie(req: Request, token: string): string {
+    return serializeCookie(req, SESSION_COOKIE, token, SESSION_TTL_SECONDS);
+  }
+
+  clearSessionCookie(req: Request): string {
+    return serializeCookie(req, SESSION_COOKIE, "", 0);
+  }
+
+  /** Cookie names the browser may be holding for this host's ports. */
+  sessionCookieName(req: Request): string {
+    return cookieName(req, SESSION_COOKIE);
   }
 
   private purgeExpired(): void {

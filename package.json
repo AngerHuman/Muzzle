@@ -21,10 +21,12 @@
     "bench:server": "bun scripts/contract-bench.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",
+    "typecheck": "bun --filter '*' typecheck",
+    "build:web": "bun --cwd web build",
+    "pair": "bun scripts/pair.ts",
     "test": "bun test",
     "test:coverage": "bun test --coverage --coverage-reporter=lcov --coverage-dir=coverage",
     "coverage:check": "bun scripts/check-coverage.ts coverage/lcov.info",
-    "typecheck": "bun --filter '*' typecheck",
     "test:e2e": "bun test ./e2e/binary.e2e.ts",
     "verify": "bun run check && bun run typecheck && bun run test:coverage && bun run coverage:check && bun run bench:server && bun run test:e2e"
   },

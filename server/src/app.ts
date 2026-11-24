@@ -2,11 +2,19 @@ import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
+import { serializeCookie } from "./core/cookies";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
-import { Auth, registerAuthRoutes } from "./features/auth";
+import {
+  Auth,
+  handlePairingLink,
+  PairingCodes,
+  registerAuthRoutes,
+  SESSION_COOKIE,
+  SESSION_TTL_SECONDS,
+} from "./features/auth";
 import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
 import {
@@ -41,6 +49,7 @@ interface AppDeps {
   config: ServerConfig;
   db: Database;
   auth: Auth;
+  pairing: PairingCodes;
   hub: Hub;
   router: Router;
   enclaveTransport: EnclaveWsTransport;
@@ -61,6 +70,21 @@ interface ServerHandle {
   hub: Hub;
   server: Bun.Server<SocketData>;
   db: Database;
+}
+
+/**
+ * CSRF guard for cookie-authenticated browsers: a browser POST sends `Origin`,
+ * and a cross-site one does not match the request host, so the session cookie
+ * (SameSite=Lax) cannot be ridden by another site. Tools authenticate with
+ * Bearer/Basic and send no cookie; same-origin posts match and pass. A missing
+ * Origin is a non-browser call — allowed.
+ */
+function crossSiteMutation(req: Request, url: URL): boolean {
+  if (req.method === "GET" || req.method === "HEAD") return false;
+  if (!req.headers.get("cookie")) return false;
+
+  const origin = req.headers.get("origin");
+  return origin !== null ? new URL(origin).host !== url.host : false;
 }
 
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
@@ -84,6 +108,18 @@ class MuzzleApp {
     if (req.method === "OPTIONS") {
       return preflight(this.deps.config, req.headers.get("origin"));
     }
+
+    // A pairing link is the browser's only way in and lives outside /api.
+    const link = await handlePairingLink(req, url, {
+      redeem: async (code) => {
+        if (!this.deps.pairing.consume(code)) return undefined;
+        const { token } = await this.deps.auth.createSession();
+        return token;
+      },
+      cookie: (request, token) =>
+        serializeCookie(request, SESSION_COOKIE, token, SESSION_TTL_SECONDS),
+    });
+    if (link) return withCors(req, link, this.deps.config);
 
     const isWs = url.pathname.startsWith("/ws");
     const isApi = isApiPath(url.pathname);
@@ -129,12 +165,13 @@ class MuzzleApp {
     requestId: string | undefined,
   ): Promise<Response> {
     const startedAt = performance.now();
-    const response = await runWithRequestContext(requestId, () =>
-      this.deps.router.handle(req, {
+    const response = await runWithRequestContext(requestId, () => {
+      if (crossSiteMutation(req, url)) return errorJson("Cross-site request blocked.", 403);
+      return this.deps.router.handle(req, {
         url,
         ip: requestIp(server, req),
-      }),
-    );
+      });
+    });
     const ms = (performance.now() - startedAt).toFixed(1);
     // Access log. /api/health is polled by probes and would drown the log.
     if (url.pathname !== "/api/health") {
@@ -176,6 +213,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   }
 
   const auth = new Auth(db, config);
+  const pairing = new PairingCodes();
   const ops = createSecretsOpsHandler(db, config);
   const hub = new Hub(db, config, ops);
   const enclaveTransport = new EnclaveWsTransport({
@@ -190,7 +228,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const router = new Router();
 
   registerHealthRoutes(router, { config });
-  registerAuthRoutes(router, { auth });
+  registerAuthRoutes(router, { auth, pairing });
   registerEnclaveRoutes(router, {
     config,
     db,
@@ -206,7 +244,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     connectedEnclaves: () => hub.connectedEnclaveCount(),
   });
 
-  const app = new MuzzleApp({ config, db, auth, hub, router, enclaveTransport, adminTransport });
+  const app = new MuzzleApp({
+    config,
+    db,
+    auth,
+    pairing,
+    hub,
+    router,
+    enclaveTransport,
+    adminTransport,
+  });
 
   let server: Bun.Server<SocketData>;
   try {

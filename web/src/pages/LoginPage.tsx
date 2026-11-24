@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../api";
+import { useEffect } from "react";
 import { Icon, LogoMark } from "../icons";
 
 const capabilities = [
@@ -26,43 +25,18 @@ const modes = [
   { name: "rest", detail: "server-side calls" },
 ];
 
-export function LoginPage({ onLogin }: { onLogin: (password: string) => Promise<void> }) {
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(() => {
-    if (typeof window === "undefined") return null;
-
-    return new URLSearchParams(window.location.search).get("pairing") === "expired"
-      ? "This pairing link has expired or was already used. Generate a new one with bun run pair."
-      : null;
-  });
-  const passwordRef = useRef<HTMLInputElement>(null);
+/**
+ * The console has no password form: the only way in is a single-use pairing
+ * link, so the page teaches the CLI step instead of collecting a secret.
+ */
+export function LoginPage() {
+  const error = pairingError();
 
   useEffect(() => {
-    passwordRef.current?.focus();
-
     if (window.location.search) {
       window.history.replaceState(null, "", window.location.pathname);
     }
   }, []);
-
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!password || submitting) return;
-
-    setSubmitting(true);
-    setError(null);
-
-    try {
-      await onLogin(password);
-    } catch (loginError) {
-      setError(
-        loginError instanceof ApiError ? loginError.message : "Unable to sign in. Try again.",
-      );
-      setSubmitting(false);
-    }
-  }
 
   return (
     <div className="login">
@@ -138,82 +112,68 @@ export function LoginPage({ onLogin }: { onLogin: (password: string) => Promise<
             <Icon name="lock" size={21} />
           </span>
           <span className="eyebrow">Restricted workspace</span>
-          <h2>Sign in to the console</h2>
+          <h2>Sign in with a pairing link</h2>
           <p className="login-card__intro">
-            Enter the gateway password to manage MCP clients, secrets and access policies.
+            There is no password form. On the machine running Muzzle, generate a one-time link and
+            open it in this browser.
           </p>
 
-          <form onSubmit={handleSubmit} className="login-form">
-            <div className="field">
-              <label className="field__label" htmlFor="password">
-                Password
-              </label>
-              <div className="password-field">
-                <input
-                  ref={passwordRef}
-                  id="password"
-                  className="input"
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(event) => {
-                    setPassword(event.target.value);
-                    if (error) setError(null);
-                  }}
-                  placeholder="Enter access password"
-                  autoComplete="current-password"
-                />
-                <button
-                  className="password-field__toggle"
-                  type="button"
-                  onClick={() => setShowPassword((current) => !current)}
-                  aria-label={showPassword ? "Hide password" : "Show password"}
-                  tabIndex={-1}
-                >
-                  <Icon name={showPassword ? "eye-off" : "eye"} size={17} />
-                </button>
-              </div>
+          {error ? (
+            <div className="form-error" role="alert">
+              <Icon name="alert" size={16} />
+              <span>{error}</span>
             </div>
+          ) : null}
 
-            {error ? (
-              <div className="form-error" role="alert">
-                <Icon name="alert" size={16} />
-                <span>{error}</span>
+          <ol className="login-steps">
+            <li>
+              <span className="login-steps__index">1</span>
+              <div>
+                <strong>Run the pairing command</strong>
+                <pre className="login-code">
+                  <code>bun run pair</code>
+                </pre>
               </div>
-            ) : null}
-
-            <button
-              className="button button--primary button--block"
-              type="submit"
-              disabled={!password || submitting}
-            >
-              {submitting ? (
-                <>
-                  <span className="spinner" />
-                  Signing in…
-                </>
-              ) : (
-                <>
-                  Continue
-                  <Icon name="arrow-right" size={16} />
-                </>
-              )}
-            </button>
-          </form>
+            </li>
+            <li>
+              <span className="login-steps__index">2</span>
+              <div>
+                <strong>Open the printed link</strong>
+                <p>
+                  It is valid for five minutes and works once. Opening it here signs this browser in
+                  and returns you to the console.
+                </p>
+              </div>
+            </li>
+          </ol>
 
           <div className="login-card__hint">
             <Icon name="info" size={15} />
             <p>
-              The demo password is printed in the server output. Override it with{" "}
-              <code>MUZZLE_WEB_PASSWORD</code>, or open a pairing link generated with{" "}
-              <code>bun run pair</code>.
+              <code>bun run pair</code> asks for the gateway password (the server prints it on first
+              start), then issues the link. Link previews in chat apps do not spend it.
             </p>
           </div>
 
           <p className="login-card__foot">
-            Session cookies are HTTP-only and expire after 12 hours.
+            The browser keeps an HTTP-only session cookie that expires after 12 hours. The real
+            server token never reaches page JavaScript.
           </p>
         </div>
       </section>
     </div>
   );
+}
+
+function pairingError(): string | null {
+  if (typeof window === "undefined") return null;
+
+  const reason = new URLSearchParams(window.location.search).get("pairing");
+  if (reason === "expired") {
+    return "This pairing link has expired or was already used. Generate a new one with bun run pair.";
+  }
+  if (reason === "invalid") {
+    return "This pairing link is malformed. Generate a new one with bun run pair.";
+  }
+  return null;
 }

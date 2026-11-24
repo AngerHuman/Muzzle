@@ -34,9 +34,12 @@
 - **MCP-клиент (`clients/basic`):** TypeScript/Bun, JSON-RPC 2.0 через
   stdin/stdout, собирается в один бинарник через `bun build --compile`.
 - **WebUI (`web/`):** React 19 + Bun, SPA для управления энклавами и секретами.
-  Сейчас работает на мок-API со своим `Bun.serve`; в проде сервер раздаёт
-  собранный бандл из `MUZZLE_STATIC_DIR`, а auth-флоу (пароль, pairing-ссылки,
-  HttpOnly cookie) реализует `server/src/features/auth`.
+  Своего сервера нет: `bun run build:web` собирает `web/dist`, который раздаёт
+  основной процесс из `MUZZLE_STATIC_DIR`. Вход — только pairing-ссылка
+  (`bun run pair`); cookie ставит `GET /auth/connect/:code`
+  (`auth/pairing-link.ts` + `core/cookies.ts`), `/ws/admin` и `/api`
+  аутентифицируются cookie/Bearer/Basic напрямую, кросс-сайтовые изменения с
+  cookie блокирует origin-check в `app.ts`.
 
 Этот файл — короткая сводка о состоянии проекта. **Единый источник правды о
 контракте** разделён: WS-протокол (пути, auth, welcome, ops, close-коды) —
@@ -73,8 +76,8 @@ rest:true}` и пустыми скоупами — он сразу инжект�
 | Инвариант «одна активная сессия»: `4409`/`4410` + счётчики                                                                                                                                                                                                                    | mTLS клиент ↔ сервер                           |
 | Build/download/revoke энклав (mock и реальный скрипт)                                                                                                                                                                                                                         | Шифрование секретов at rest                    |
 | Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                                                                                                                           | Audit log                                      |
-| Auth + WS-транспорт заморожены (протокол v1): `/ws/enclave` + `/ws/admin`, Bearer/Basic/cookie, rate limit 8/60 с на IP                                                                                                                                                       | Слияние WebUI                                  |
 | Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                                                                                                                 |                                                |
+| WebUI: pairing-only вход, cookie ставит `/auth/connect`, `/api` и `/ws/admin` — напрямую в одном процессе                                                                                                                                                                     | Мульти-пользовательские роли                   |
 | Testing gates: coverage-manifest (presence файлов, без % threshold), исполняемая ops-v1 матрица, e2e A (скомпилированный бинарь + отдельный сервер, 30 s), CI unit/e2e                                                                                                        | —                                              |
 
 Слой сессии и ops v1 (`list`/`get`/`inject`) у энклава есть. Следующий шаг
