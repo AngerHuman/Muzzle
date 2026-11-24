@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { existsSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
@@ -8,7 +7,7 @@ import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import { listSessions } from "../sessions";
-import { BuildQueue, buildArtifact } from "./build";
+import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
 import {
   createEnclaveCredentials,
   getEnclaveRecord,
@@ -18,6 +17,7 @@ import {
   insertEnclave,
   listEnclaves,
   revokeEnclave as revokeEnclaveRow,
+  toEnclaveRecord,
 } from "./service";
 import type { BuildEnclaveResponse, EnclavePresence, EnclaveRecord } from "./types";
 import { validateBuildInput } from "./validation";
@@ -129,22 +129,8 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
     });
 
     const body: BuildEnclaveResponse = {
-      enclave: getEnclaveRecord(deps.db, row.id, deps.runtime) ?? {
-        id: row.id,
-        name: row.name,
-        token: `••••••••${row.token_prefix}`,
-        baseUrl: row.base_url,
-        target: input.target,
-        createdAt: row.created_at,
-        status: "active",
-        sizeBytes: row.artifact_size,
-        downloads: row.downloads,
-        connected: false,
-        activeSessions: 0,
-        lastSeenAt: null,
-        conflictCount: row.conflict_count,
-        lastConflictAt: row.last_conflict_at,
-      },
+      // The row was inserted by this very request, so its presence is empty.
+      enclave: toEnclaveRecord(row, deps.runtime.getPresence(row.id)),
       fileName: credentials.fileName,
     };
 
@@ -192,12 +178,4 @@ async function revokeEnclave(id: string, deps: EnclaveRouteDeps): Promise<Enclav
   const record = getEnclaveRecord(deps.db, id, deps.runtime);
   if (!record) throw new HttpError(404, "Enclave not found.");
   return record;
-}
-
-function removeIfPresent(path: string): void {
-  try {
-    if (existsSync(path)) unlinkSync(path);
-  } catch {
-    // Best effort cleanup after a failed insert.
-  }
 }

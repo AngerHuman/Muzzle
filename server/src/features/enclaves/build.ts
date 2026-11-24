@@ -60,7 +60,7 @@ function tail(text: string, max = 4_000): string {
   return trimmed.length > max ? trimmed.slice(trimmed.length - max) : trimmed;
 }
 
-function removeIfPresent(path: string): void {
+export function removeIfPresent(path: string): void {
   try {
     if (existsSync(path)) unlinkSync(path);
   } catch {
