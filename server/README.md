@@ -1018,22 +1018,58 @@ unit-тесты (`src/features/*/*.test.ts`) и тесты `clients/basic`. Те
 сервер на случайном порту с временной БД (`useTestServer` в `helpers.ts`) и
 останавливают его через `stop(true)`.
 
-| Файл                    | Гарантия                                                                               |
-| ----------------------- | -------------------------------------------------------------------------------------- |
-| `auth.test.ts`          | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела |
-| `enclaves.test.ts`      | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`               |
-| `secrets.test.ts`       | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                |
-| `ws.test.ts`            | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                  |
-| `ops-hardening.test.ts` | rate gate до валидации, fail-closed `allowed_bins`, `scope_corrupt`, trim-паритет      |
-| `static.test.ts`        | SPA fallback, статика, path traversal, CORS, JSON `404`                                |
-| `context.test.ts`       | request-scoped `x-request-id` (ALS) для API и ошибок                                   |
-| `config.test.ts`        | env/alias/demo/generated пароли, overrides                                             |
-| `seed.test.ts`          | идемпотентность seed, `--force`, хеши токенов                                          |
-| `architecture.test.ts`  | границы feature-sliced импортов (deep-import, core→feature и т.д.)                     |
+| Файл                            | Гарантия                                                                               |
+| ------------------------------- | -------------------------------------------------------------------------------------- |
+| `auth.test.ts`                  | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела |
+| `enclaves.test.ts`              | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`               |
+| `secrets.test.ts`               | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                |
+| `ws.test.ts`                    | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                  |
+| `ops-hardening.test.ts`         | rate gate до валидации, fail-closed `allowed_bins`, `scope_corrupt`, trim-паритет      |
+| `ops-rate-limit.test.ts`        | окно не продлевается отказом, истекает, per-enclave изоляция                           |
+| `ops-request-forms.test.ts`     | битые `key`/`envVar`, inject `not_found`, точная граница `maxOpFrameBytes`             |
+| `secrets-list-cap.test.ts`      | `secrets.list` 512/513: cap, honest total/truncated, сортировка                        |
+| `ws-upgrade-rate-limit.test.ts` | WS upgrade `429` для enclave Bearer и admin Basic после 8 отказов                      |
+| `contract.test.ts`              | исполняемая ops-v1 матрица из JSON-векторов + completeness meta-тесты                  |
+| `static.test.ts`                | SPA fallback, статика, path traversal, CORS, JSON `404`                                |
+| `context.test.ts`               | request-scoped `x-request-id` (ALS) для API и ошибок                                   |
+| `config.test.ts`                | env/alias/demo/generated пароли, overrides                                             |
+| `seed.test.ts`                  | идемпотентность seed, `--force`, хеши токенов                                          |
+| `architecture.test.ts`          | границы feature-sliced импортов (deep-import, core→feature и т.д.)                     |
 
 Внешний контракт дополнительно закреплён бенчем `bun run bench:server`
 (22 проверки через публичный HTTP/WS, включая рестарт-реконсиляцию и
 per-IP credential-лимит).
+
+### Testing gates
+
+```bash
+bun test                # unit + integration (server + client)
+bun run test:coverage   # the same run, writing coverage/lcov.info
+bun run coverage:check  # file-presence manifest (no percentage threshold)
+bun run test:e2e        # compiled binary vs a separate server process (30 s budget)
+bun run verify          # check + typecheck + coverage gate + bench + e2e
+```
+
+- **Coverage manifest** (`scripts/check-coverage.ts`): every file under
+  `server/src/**` и `clients/basic/src/**` обязан иметь `SF`-запись в
+  `coverage/lcov.info`. Это ловит мёртвый/непокрытый код по имени файла, а не по
+  числу. Единственное исключение — `clients/basic/src/index.ts`: он исполняется
+  только как запущенный бинарник (e2e) и не инструментируется `bun test`.
+  Проценты (product/server/client, weighted) печатаются как **advisory**;
+  глобального или per-file threshold нет.
+- **Contract matrix** (`server/test/contract.test.ts` +
+  `server/test/contract/ops-v1.json`): независимые JSON-векторы на каждый
+  advertised method и каждый замороженный код ошибки. Meta-тесты не дают
+  матрице сгнить: capability без вектора, вектор с необъявленным методом или
+  потерянный код реестра валят прогон. Явные DEDICATED-исключения: `busy`
+  (M3 async rest) и `server_error` (dedicated fault tests).
+- **E2E A** (`e2e/binary.e2e.ts`, `bun run test:e2e`): настоящий скомпилированный
+  клиент (через `POST /api/enclaves/build`) в отдельном процессе против
+  отдельного серверного процесса с реальными SQLite/WS/build. Покрывает вшитый
+  токен и handshake, `list`/`get`/`inject`, policy-отказы и oversize, revoke,
+  duplicate `4409` и reconnect после SIGTERM. Бюджет: 30 s wall, 15 s на тест;
+  `KEEP=1` оставляет temp-директорию с живым токеном для диагностики — её
+  нельзя выкладывать.
 
 ---
 

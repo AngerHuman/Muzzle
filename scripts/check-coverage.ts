@@ -1,0 +1,144 @@
+#!/usr/bin/env bun
+/**
+ * Coverage manifest gate (no percentage thresholds).
+ *
+ * lcov records are only produced for modules the test run loaded, so the gate
+ * asserts something stronger and more stable than a number: every product file
+ * under `server/src/**` and `clients/basic/src/**` has an `SF` record. Files
+ * that exist but were never loaded (dead code, missing tests) fail the gate by
+ * name. Percentages are printed as advisory output only.
+ *
+ * `clients/basic/src/index.ts` is the single e2e-only exemption: it is executed
+ * exclusively as a spawned compiled binary, which `bun test` cannot instrument.
+ */
+
+import { readdirSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+
+interface RecordStats {
+  linesFound: number;
+  linesHit: number;
+  functionsFound: number;
+  functionsHit: number;
+}
+
+const repoRoot = resolve(import.meta.dir, "..");
+const lcovPath = resolve(process.cwd(), process.argv[2] ?? "coverage/lcov.info");
+
+const PRODUCT_ROOTS = ["server/src", "clients/basic/src"] as const;
+const E2E_ONLY = new Set(["clients/basic/src/index.ts"]);
+
+function toPosix(path: string): string {
+  return path.split(sep).join("/");
+}
+
+function walk(root: string): string[] {
+  const files: string[] = [];
+
+  for (const entry of readdirSync(join(repoRoot, root), { withFileTypes: true })) {
+    const path = `${root}/${entry.name}`;
+    if (entry.isDirectory()) {
+      files.push(...walk(path));
+    } else if (entry.isFile() && !entry.name.endsWith(".test.ts")) {
+      files.push(path);
+    }
+  }
+
+  return files;
+}
+
+function parseLcov(text: string): Map<string, RecordStats> {
+  const records = new Map<string, RecordStats>();
+  let current: { path: string; stats: RecordStats } | undefined;
+
+  for (const line of text.split("\n")) {
+    if (line.startsWith("SF:")) {
+      const raw = line.slice(3).trim();
+      current = {
+        path: toPosix(isAbsolute(raw) ? relative(repoRoot, raw) : raw.replace(/^\.\//, "")),
+        stats: { linesFound: 0, linesHit: 0, functionsFound: 0, functionsHit: 0 },
+      };
+      continue;
+    }
+    if (!current) continue;
+
+    const value = Number(line.slice(line.indexOf(":") + 1));
+    if (line.startsWith("LF:")) current.stats.linesFound = value;
+    else if (line.startsWith("LH:")) current.stats.linesHit = value;
+    else if (line.startsWith("FNF:")) current.stats.functionsFound = value;
+    else if (line.startsWith("FNH:")) current.stats.functionsHit = value;
+    else if (line === "end_of_record") {
+      records.set(current.path, current.stats);
+      current = undefined;
+    }
+  }
+
+  return records;
+}
+
+function percentage(hit: number, found: number): string {
+  return found === 0 ? "n/a" : `${((hit / found) * 100).toFixed(1)}%`;
+}
+
+function advisory(
+  label: string,
+  records: Map<string, RecordStats>,
+  productFiles: Set<string>,
+  prefix: string,
+): void {
+  let linesFound = 0;
+  let linesHit = 0;
+  let functionsFound = 0;
+  let functionsHit = 0;
+
+  for (const [path, stats] of records) {
+    if (!productFiles.has(path) || !path.startsWith(prefix)) continue;
+    linesFound += stats.linesFound;
+    linesHit += stats.linesHit;
+    functionsFound += stats.functionsFound;
+    functionsHit += stats.functionsHit;
+  }
+
+  console.log(
+    `  ${label.padEnd(8)} lines ${percentage(linesHit, linesFound).padStart(6)}` +
+      ` (${linesHit}/${linesFound})   functions ${percentage(functionsHit, functionsFound).padStart(
+        6,
+      )} (${functionsHit}/${functionsFound})`,
+  );
+}
+
+function main(): void {
+  let text: string;
+  try {
+    text = readFileSync(lcovPath, "utf8");
+  } catch {
+    console.error(`coverage manifest: cannot read ${lcovPath}`);
+    console.error("run `bun run test:coverage` first");
+    process.exit(1);
+  }
+
+  const records = parseLcov(text);
+  const product = PRODUCT_ROOTS.flatMap(walk).sort();
+  const productFiles = new Set(product);
+
+  const missing = product.filter((path) => !records.has(path) && !E2E_ONLY.has(path));
+  if (missing.length > 0) {
+    console.error("coverage manifest: product files without an lcov SF record:");
+    for (const path of missing) console.error(`  - ${path}`);
+    console.error(
+      `\n${missing.length} missing file(s). Add a test that loads the module, or document a real e2e-only exemption.`,
+    );
+    process.exit(1);
+  }
+
+  console.log(`coverage manifest: ${product.length} product files present in lcov`);
+  console.log(
+    `e2e-only exemption: ${[...E2E_ONLY].join(", ")} (spawned binary; not instrumentable by bun test)`,
+  );
+  console.log("advisory percentages (no threshold is enforced):");
+  advisory("product", records, productFiles, "");
+  advisory("server", records, productFiles, "server/src/");
+  advisory("client", records, productFiles, "clients/basic/src/");
+}
+
+main();

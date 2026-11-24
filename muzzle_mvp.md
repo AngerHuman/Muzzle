@@ -72,6 +72,7 @@ rest:true}` и пустыми скоупами — он сразу инжект�
 | Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                                                                                                                           | Audit log                                      |
 | Auth + WS-транспорт заморожены (протокол v1): `/ws/enclave` + `/ws/admin`, Bearer/Basic/cookie, rate limit 8/60 с на IP                                                                                                                                                       | Слияние WebUI                                  |
 | Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                                                                                                                 |                                                |
+| Testing gates: coverage-manifest (presence файлов, без % threshold), исполняемая ops-v1 матрица, e2e A (скомпилированный бинарь + отдельный сервер, 30 s), CI unit/e2e                                                                                                        | —                                              |
 
 Слой сессии и ops v1 (`list`/`get`/`inject`) у энклава есть. Следующий шаг
 протокола — серверный `secrets.rest` в M3.
