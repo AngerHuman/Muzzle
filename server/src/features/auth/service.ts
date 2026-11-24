@@ -10,56 +10,12 @@ import {
 } from "./repository";
 import type { AdminIdentity, SessionUser } from "./types";
 
-export const SESSION_COOKIE = "muzzle_session";
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
 
 const MAX_ATTEMPTS = 8;
 const ATTEMPT_WINDOW_MS = 60_000;
-
-export function parseCookie(req: Request, name: string): string | undefined {
-  const header = req.headers.get("cookie");
-  if (!header) return undefined;
-
-  for (const part of header.split(";")) {
-    const separator = part.indexOf("=");
-    if (separator === -1) continue;
-
-    const key = part.slice(0, separator).trim();
-    if (key !== name) continue;
-
-    const raw = part.slice(separator + 1).trim();
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  }
-
-  return undefined;
-}
-
-function isSecureRequest(req: Request): boolean {
-  if (new URL(req.url).protocol === "https:") return true;
-  return req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() === "https";
-}
-
-export function sessionCookie(req: Request, token: string, maxAgeSeconds: number): string {
-  const attributes = [
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Strict",
-    `Max-Age=${maxAgeSeconds}`,
-  ];
-
-  if (maxAgeSeconds === 0) {
-    attributes.push("Expires=Thu, 01 Jan 1970 00:00:00 GMT");
-  }
-  if (isSecureRequest(req)) attributes.push("Secure");
-
-  return attributes.join("; ");
-}
+const BEARER_PREFIX = "Bearer ";
 
 function parseBasic(header: string | null): { username: string; password: string } | undefined {
   if (!header) return undefined;
@@ -80,6 +36,32 @@ function parseBasic(header: string | null): { username: string; password: string
     username: decoded.slice(0, separator),
     password: decoded.slice(separator + 1),
   };
+}
+
+function parseBearer(header: string | null): string | undefined {
+  if (!header?.startsWith(BEARER_PREFIX)) return undefined;
+  const token = header.slice(BEARER_PREFIX.length).trim();
+  return token.length > 0 ? token : undefined;
+}
+
+/**
+ * The transport of an admin identity. Cookie handling deliberately lives
+ * outside this feature: the server speaks Bearer (session tokens) and Basic
+ * (the CLI), and a browser cookie is the web BFF's business.
+ */
+export type AdminCredential =
+  | { kind: "bearer"; token: string }
+  | { kind: "basic"; username: string; password: string };
+
+export function credentialFromRequest(req: Request): AdminCredential | undefined {
+  const header = req.headers.get("authorization");
+  const token = parseBearer(header);
+  if (token) return { kind: "bearer", token };
+
+  const basic = parseBasic(header);
+  if (basic) return { kind: "basic", ...basic };
+
+  return undefined;
 }
 
 export class Auth {
@@ -176,12 +158,6 @@ export class Auth {
     deleteAdminSession(this.db, tokenHash);
   }
 
-  async sessionFromRequest(req: Request): Promise<AdminIdentity | undefined> {
-    const token = parseCookie(req, SESSION_COOKIE);
-    const identity = token ? await this.sessionFromToken(token) : undefined;
-    return identity ?? this.basicFromRequest(req);
-  }
-
   async authenticateCredentials(
     username: string,
     password: string,
@@ -199,15 +175,19 @@ export class Auth {
     };
   }
 
-  async basicFromRequest(req: Request): Promise<AdminIdentity | undefined> {
-    const credentials = parseBasic(req.headers.get("authorization"));
-    if (!credentials) return undefined;
-    return this.authenticateCredentials(credentials.username, credentials.password);
+  /** Resolves a Bearer session token or Basic credentials; `undefined` otherwise. */
+  async identityFromRequest(req: Request): Promise<AdminIdentity | undefined> {
+    const credential = credentialFromRequest(req);
+    if (!credential) return undefined;
+
+    if (credential.kind === "bearer") return this.sessionFromToken(credential.token);
+    return this.authenticateCredentials(credential.username, credential.password);
   }
 
-  /** Admin identity from the same-origin session cookie or HTTP Basic. */
-  async adminFromRequest(req: Request): Promise<AdminIdentity | undefined> {
-    return this.sessionFromRequest(req);
+  /** The raw Bearer token of a request, for routes that revoke the session they were called with. */
+  sessionTokenFromRequest(req: Request): string | undefined {
+    const credential = credentialFromRequest(req);
+    return credential?.kind === "bearer" ? credential.token : undefined;
   }
 
   private purgeExpired(): void {
@@ -229,7 +209,7 @@ export async function requireAdmin(req: Request, auth: Auth, ip: string): Promis
     });
   }
 
-  const identity = await auth.sessionFromRequest(req);
+  const identity = await auth.identityFromRequest(req);
   if (!identity) {
     auth.recordFailure(ip);
     throw new HttpError(401, "Not authenticated.");

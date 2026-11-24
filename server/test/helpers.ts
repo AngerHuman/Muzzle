@@ -13,6 +13,9 @@ export interface TestContext {
   dir: string;
   staticDir: string;
   password: string;
+  /** The Bearer session token obtained by the most recent `login()`. */
+  token: string;
+  /** `cookie: muzzle_session=<token>` — for tests that check a cookie alone is refused. */
   cookie: string;
   api(path: string, init?: RequestInit): Promise<Response>;
   login(password?: string): Promise<string>;
@@ -66,10 +69,11 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
     dir,
     staticDir,
     password: overrides.password ?? TEST_PASSWORD,
+    token: "",
     cookie: "",
     api(path, init) {
       const headers = new Headers(init?.headers);
-      if (ctx.cookie) headers.set("cookie", ctx.cookie);
+      if (ctx.token) headers.set("authorization", `Bearer ${ctx.token}`);
       if (init?.body && !headers.has("content-type")) {
         headers.set("content-type", "application/json");
       }
@@ -80,9 +84,10 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
       if (response.status !== 200) {
         throw new Error(`Login failed: ${response.status} ${await response.text()}`);
       }
-      const setCookie = response.headers.get("set-cookie") ?? "";
-      ctx.cookie = setCookie.split(";")[0] ?? "";
-      return ctx.cookie;
+      const body = (await response.json()) as { token: string };
+      ctx.token = body.token;
+      ctx.cookie = `muzzle_session=${body.token}`;
+      return ctx.token;
     },
     loginAttempt(password) {
       return fetch(`${baseUrl}/api/auth/login`, {
@@ -344,9 +349,14 @@ export function bearerHeaders(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}` };
 }
 
-/** Cookie pass-through for admin WS connects (the browser production path). */
+/** Cookie pass-through for tests that assert a cookie alone is refused. */
 export function cookieHeaders(ctx: TestContext): Record<string, string> {
   return { cookie: ctx.cookie };
+}
+
+/** The admin WebSocket transport speaks Bearer (the web BFF's path). */
+export function adminWsHeaders(ctx: TestContext): Record<string, string> {
+  return bearerHeaders(ctx.token);
 }
 
 export function basicAuth(password = TEST_PASSWORD): string {

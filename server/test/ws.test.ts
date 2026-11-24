@@ -15,9 +15,6 @@ import {
   closeCodeFor,
   connectEnclave,
   connectWs,
-  cookieHeaders,
-  type ErrFrame,
-  isType,
   makeTestServer,
   type OkFrame,
   openEnclave,
@@ -31,9 +28,9 @@ import {
 
 const ctx = useTestServer();
 
-/** Connects an admin socket (browser path: session cookie) and waits for its snapshot. */
+/** Connects an admin socket (the web BFF path: Bearer session token) and waits for its snapshot. */
 async function connectAdmin(target: TestContext): Promise<WsConnection> {
-  const admin = connectWs(adminWsUrl(target), { headers: cookieHeaders(target) });
+  const admin = connectWs(adminWsUrl(target), { headers: bearerHeaders(target.token) });
   await admin.opened;
   await admin.waitFor((message) => isType(message, "snapshot"));
   return admin;
@@ -787,8 +784,8 @@ describe("admin WebSocket", () => {
     admin.close();
   });
 
-  test("admin WebSocket accepts the session cookie (browser path)", async () => {
-    const admin = connectWs(adminWsUrl(ctx), { headers: cookieHeaders(ctx) });
+  test("admin WebSocket accepts the Bearer session token (web BFF path)", async () => {
+    const admin = connectWs(adminWsUrl(ctx), { headers: bearerHeaders(ctx.token) });
     await admin.opened;
     const snapshot = await admin.waitFor<{ type: string }>((message) =>
       isType(message, "snapshot"),
@@ -892,11 +889,12 @@ describe("restart and persistence", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ password: "shutdown-password" }),
       });
-      const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const { token } = (await login.json()) as { token: string };
+      const authorization = `Bearer ${token}`;
 
       const build = await fetch(`${base}/api/enclaves/build`, {
         method: "POST",
-        headers: { "content-type": "application/json", cookie },
+        headers: { "content-type": "application/json", authorization },
         body: JSON.stringify({
           name: "shutdown-enclave",
           baseUrl: "http://127.0.0.1",
@@ -906,7 +904,7 @@ describe("restart and persistence", () => {
       });
       const built = (await build.json()) as { enclave: { id: string } };
       const download = await fetch(`${base}/api/enclaves/${built.enclave.id}/download`, {
-        headers: { cookie },
+        headers: { authorization },
       });
       const artifact = (await download.json()) as { runtime: { token: string } };
 
@@ -955,7 +953,7 @@ describe("restart and persistence", () => {
     };
 
     const first = await startMuzzleServer(options);
-    let cookie = "";
+    let token = "";
     try {
       const port = first.server.port;
       expect(port).toBeDefined();
@@ -965,7 +963,7 @@ describe("restart and persistence", () => {
         body: JSON.stringify({ password: "persist-password" }),
       });
       expect(response.status).toBe(200);
-      cookie = (response.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      token = ((await response.json()) as { token: string }).token;
     } finally {
       await first.stop();
     }
@@ -974,7 +972,7 @@ describe("restart and persistence", () => {
     try {
       const port = second.server.port;
       const response = await fetch(`http://127.0.0.1:${port}/api/auth/session`, {
-        headers: { cookie },
+        headers: { authorization: `Bearer ${token}` },
       });
       expect(response.status).toBe(200);
       const body = (await response.json()) as { authenticated: boolean };
