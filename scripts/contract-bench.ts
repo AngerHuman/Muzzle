@@ -65,7 +65,7 @@ await writeFile(join(staticDir, "index.html"), "<!doctype html><html><body>spa-o
 
 let server: ReturnType<typeof Bun.spawn> | null = null;
 const base = `http://127.0.0.1:${args.port}`;
-let cookie = "";
+let token = "";
 let startupMs: number | null = null;
 let rssKb: number | null = null;
 
@@ -154,15 +154,9 @@ async function login(password = args.password): Promise<Response> {
   });
 }
 
-function cookieFrom(response: Response): string {
-  const raw = response.headers.get("set-cookie") ?? "";
-  const match = /muzzle_session=([^;]+)/.exec(raw);
-  return match ? `muzzle_session=${match[1]}` : "";
-}
-
 async function api(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  if (cookie) headers.set("cookie", cookie);
+  if (token) headers.set("authorization", `Bearer ${token}`);
   if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
   return fetch(`${base}${path}`, { ...init, headers });
 }
@@ -189,9 +183,9 @@ function enclaveConnect(token: string): WebSocket {
   return new WebSocket(wsEnclaveUrl(), { headers: { authorization: `Bearer ${token}` } });
 }
 
-/** Admin transport: the same-origin session cookie (browser production path). */
+/** Admin transport: a Bearer session token (what the web BFF forwards). */
 function adminConnect(): WebSocket {
-  return new WebSocket(wsAdminUrl(), { headers: { cookie } });
+  return new WebSocket(wsAdminUrl(), { headers: { authorization: `Bearer ${token}` } });
 }
 
 interface MessageWaiter {
@@ -378,14 +372,19 @@ async function main(): Promise<Metrics> {
     assert(response.status === 401, `status ${response.status}`);
   });
 
-  await check("login sets session cookie", async () => {
+  await check("login returns a session token and no cookie", async () => {
     const response = await login();
     assert(response.ok, `status ${response.status}`);
-    cookie = cookieFrom(response);
-    assert(cookie.startsWith("muzzle_session="), "no muzzle_session cookie");
-    const body = (await response.json()) as { user?: { name?: string }; expiresAt?: string };
+    assert(!response.headers.has("set-cookie"), "server must not set a browser cookie");
+    const body = (await response.json()) as {
+      token?: string;
+      user?: { name?: string };
+      expiresAt?: string;
+    };
+    assert(typeof body.token === "string" && body.token.length > 0, "missing token");
     assert(body.user?.name, "missing user.name");
     assert(body.expiresAt, "missing expiresAt");
+    token = body.token;
   });
 
   await check("wrong password -> 401", async () => {
@@ -621,7 +620,7 @@ async function main(): Promise<Metrics> {
   await check("restart marks open sessions server_restart", async () => {
     await startServer();
     const response = await login();
-    cookie = cookieFrom(response);
+    token = ((await response.json()) as { token: string }).token;
     const client = await buildMockEnclave(`restart${Date.now().toString(36)}`);
     console.log(`[restart] enclave=${client.enclave.id} tokenSuffix=${client.token.slice(-8)}`);
     const ws = enclaveConnect(client.token);

@@ -1,14 +1,7 @@
 import { readJsonObject } from "../../core/http/body";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
-import {
-  type Auth,
-  parseCookie,
-  requireAdmin,
-  SESSION_COOKIE,
-  SESSION_TTL_SECONDS,
-  sessionCookie,
-} from "./service";
+import { type Auth, requireAdmin } from "./service";
 import type { LoginResponse, SessionResponse } from "./types";
 
 export interface AuthRouteDeps {
@@ -35,13 +28,18 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
   router.add("/api/auth/logout", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      const token = parseCookie(req, SESSION_COOKIE);
+      const token = deps.auth.sessionTokenFromRequest(req);
       if (token) await deps.auth.deleteSession(token);
-      return json({ ok: true }, 200, { "set-cookie": sessionCookie(req, "", 0) });
+      return json({ ok: true });
     },
   });
 }
 
+/**
+ * Exchanges the server password for a session token. The response carries no
+ * cookie: a browser session is the caller's to build (the web BFF encrypts the
+ * token into its own cookie), and a CLI just sends it back as a Bearer.
+ */
 async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   const retryAfter = auth.rateLimit(ip);
 
@@ -66,11 +64,10 @@ async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   auth.clearFailures(ip);
   const { token, identity } = await auth.createSession();
   const response: LoginResponse = {
+    token,
     user: identity.user,
     expiresAt: identity.expiresAt,
   };
 
-  return json(response, 200, {
-    "set-cookie": sessionCookie(req, token, SESSION_TTL_SECONDS),
-  });
+  return json(response);
 }

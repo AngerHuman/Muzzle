@@ -47,7 +47,12 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 │ React UI (web/dist)          │
 │ fetch('/api/*', credentials) │
 └──────────────┬───────────────┘
-               │ HTTP + cookie muzzle_session
+               │ HttpOnly cookie веб-консоли (BFF)
+               ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Web BFF — своя кука, свой Origin-check, прокси /api и /ws     │
+└──────────────┬───────────────────────────────────────────────┘
+               │ HTTP + Authorization: Bearer <session token>
                ▼
 ┌──────────────────────────────────────────────────────────────┐
 │ Bun.serve (server/src/app.ts)                                 │
@@ -83,8 +88,8 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 2. Роутер (`core/http/router.ts`) выбирает маршрут из таблиц, которые
    зарегистрировали фичи. Статический сегмент приоритетнее параметра; если путь
    совпал, а метод нет — `405` с `Allow`.
-3. Для защищённых маршрутов `requireAdmin()` из `features/auth` проверяет cookie
-   `muzzle_session` или HTTP Basic.
+3. Для защищённых маршрутов `requireAdmin()` из `features/auth` проверяет
+   `Authorization: Bearer <token>` или HTTP Basic.
 4. Валидация тела и полей выполняется в `validation.ts` соответствующей фичи.
 5. Сервис фичи читает/пишет SQLite синхронно через `bun:sqlite`; SQL живёт в
    `repository.ts` соответствующей фичи, `service.ts` и `routes.ts` его не
@@ -103,8 +108,9 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
    затем `Authorization: Bearer <token>`: SHA-256 по `enclaves.token_hash` и
    `revoked_at IS NULL`. Невалидный токен всё равно апгрейдится, после чего
    сокет закрывается кодом `4401`.
-3. Для `/ws/admin` проверяется тот же лимит, затем cookie `muzzle_session` или
-   HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.
+3. Для `/ws/admin` проверяется тот же лимит, затем `Authorization: Bearer
+   <session token>` или HTTP Basic. Невалидный admin получает HTTP `401` до
+   апгрейда.
 4. `features/hub/service.ts` проверяет единственный слот сессии энклава
    (конфликт/takeover, см. `docs/protocol-v1.md`), создаёт строку в `sessions`, отправляет
    `welcome`/`snapshot` и рассылает события админам.
@@ -168,10 +174,10 @@ server/
 │   │       ├── response.ts   # json/error/CORS/preflight/errorResponse
 │   │       └── router.ts     # method-aware route table, decodeParam
 │   └── features/
-│       ├── auth/             # cookie/Basic, admin_sessions, rate limit
+│       ├── auth/             # Bearer/Basic, admin_sessions, rate limit
 │       │   ├── index.ts      # публичный API фичи
 │       │   ├── routes.ts     # /api/auth/*
-│       │   ├── service.ts    # Auth, cookie helpers, requireAdmin
+│       │   ├── service.ts    # Auth, credential parsing, requireAdmin
 │       │   ├── repository.ts # admin_sessions SQL
 │       │   └── types.ts
 │       ├── enclaves/         # enclaves CRUD, токены, артефакты, build queue
@@ -382,12 +388,14 @@ production, он печатается один раз при старте — с
 
 ### Админская сессия
 
-- `POST /api/auth/login` с `{ "password": "..." }`.
-- При успехе создаётся opaque-токен (32 случайных байта, base64url), в
-  `admin_sessions` пишется только его SHA-256.
-- Cookie: `muzzle_session=<token>; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200`.
-  `Secure` добавляется, если запрос пришёл по HTTPS или с
-  `x-forwarded-proto: https`.
+- `POST /api/auth/login` с `{ "password": "..." }` возвращает
+  `{ token, user, expiresAt }`. Куку сервер **не ставит**: транспорт — дело
+  вызывающего клиента.
+- Opaque-токен (32 случайных байта, base64url); в `admin_sessions` пишется
+  только его SHA-256.
+- Дальше токен ходит как `Authorization: Bearer <token>`. Веб-консоль получает
+  его от своего BFF и держит в `HttpOnly`-куке самого BFF; CLI и мобильный
+  клиент шлют его напрямую.
 - TTL — 12 часов. Сессии переживают рестарт сервера.
 - Неверный пароль — `401 {"error":"Incorrect password."}`.
 - Пустой/отсутствующий пароль — `400`.
@@ -411,7 +419,8 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 `admin_sessions`; `GET /api/auth/session` в этом случае возвращает
 `expiresAt = сейчас + 12 ч`.
 
-`POST /api/auth/logout` удаляет хеш сессии из БД и ставит cookie с `Max-Age=0`.
+`POST /api/auth/logout` с Bearer удаляет хеш сессии из БД. Cookie не ставит:
+её чистит BFF, который её и выдал.
 
 ### Токены энклав
 
@@ -431,8 +440,10 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 - Enclave: `GET /ws/enclave` с `Authorization: Bearer <raw>` — **только**
   Bearer. Query-передача токена удалена (заодно исчез баг, из-за которого
   невалидный query перекрывал валидный Bearer).
-- Admin: `GET /ws/admin` с same-origin cookie `muzzle_session` (браузерный
-  путь) или HTTP Basic (CLI/инструменты). `?auth_token=<base64(...)>` удалён:
+- Admin: `GET /ws/admin` с `Authorization: Bearer <session token>` (веб-консоль
+  открывает сокет через свой BFF) или HTTP Basic (CLI/инструменты). Cookie на
+  upgrade не принимается: браузер не может поставить заголовок, поэтому этот
+  путь всегда идёт через BFF. `?auth_token=<base64(...)>` удалён:
   base64-пароль больше не путешествует в URL и логах прокси.
 - Оба upgrade'а сначала проверяют общий per-IP credential-лимит (8/60 с):
   при исчерпании — HTTP `429` с `retry-after` до какой-либо работы с
@@ -520,26 +531,26 @@ bun run seed -- --force  # очистить secrets/enclaves/sessions и зас�
 Все ответы — JSON, кроме скачивания файла и статики. Ошибки всегда
 `{ "error": "<string>" }`. API-ответы имеют `cache-control: no-store`.
 
-| Метод  | Путь                                          | Auth          | Ответ / поведение                        |
-| ------ | --------------------------------------------- | ------------- | ---------------------------------------- |
-| GET    | `/api/health`                                 | public        | `{ "ok": true, "mock": false }`          |
-| POST   | `/api/auth/login`                             | public        | `{ user, expiresAt }` + cookie           |
-| GET    | `/api/auth/session`                           | session/Basic | `{ authenticated, user, expiresAt }`     |
-| POST   | `/api/auth/logout`                            | session/Basic | `{ "ok": true }`, cookie очищается       |
-| GET    | `/api/enclaves`                               | admin         | `EnclaveRecord[]`                        |
-| GET    | `/api/enclaves/:id`                           | admin         | `EnclaveRecord`, отсутствует → `404`     |
-| POST   | `/api/enclaves/build`                         | admin         | `201 { enclave, fileName }`              |
-| GET    | `/api/enclaves/:id/download`                  | admin         | файл, `Content-Disposition: attachment`  |
-| DELETE | `/api/enclaves/:id`                           | admin         | `204`, энклав отозван                    |
-| POST   | `/api/enclaves/:id/revoke`                    | admin         | `200 EnclaveRecord`                      |
-| GET    | `/api/enclaves/:id/sessions`                  | admin         | `SessionRecord[]`, новые сверху          |
-| GET    | `/api/sessions?enclaveId=&active=true&limit=` | admin         | `SessionRecord[]`, по умолчанию 100      |
-| GET    | `/api/secrets`                                | admin         | `SecretRecord[]`                         |
-| POST   | `/api/secrets`                                | admin         | `201 SecretRecord`, дубликат → `409`     |
-| PATCH  | `/api/secrets/:id`                            | admin         | частичное обновление, `200 SecretRecord` |
-| DELETE | `/api/secrets/:id`                            | admin         | `204`                                    |
-| GET    | `/api/stats`                                  | admin         | агрегаты                                 |
-| GET    | `/`, статика                                  | public        | `MUZZLE_STATIC_DIR` + SPA fallback       |
+| Метод  | Путь                                          | Auth         | Ответ / поведение                        |
+| ------ | --------------------------------------------- | ------------ | ---------------------------------------- |
+| GET    | `/api/health`                                 | public       | `{ "ok": true, "mock": false }`          |
+| POST   | `/api/auth/login`                             | public       | `{ token, user, expiresAt }`             |
+| GET    | `/api/auth/session`                           | Bearer/Basic | `{ authenticated, user, expiresAt }`     |
+| POST   | `/api/auth/logout`                            | Bearer/Basic | `{ "ok": true }`, сессия отозвана        |
+| GET    | `/api/enclaves`                               | admin        | `EnclaveRecord[]`                        |
+| GET    | `/api/enclaves/:id`                           | admin        | `EnclaveRecord`, отсутствует → `404`     |
+| POST   | `/api/enclaves/build`                         | admin        | `201 { enclave, fileName }`              |
+| GET    | `/api/enclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`  |
+| DELETE | `/api/enclaves/:id`                           | admin        | `204`, энклав отозван                    |
+| POST   | `/api/enclaves/:id/revoke`                    | admin        | `200 EnclaveRecord`                      |
+| GET    | `/api/enclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху          |
+| GET    | `/api/sessions?enclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100      |
+| GET    | `/api/secrets`                                | admin        | `SecretRecord[]`                         |
+| POST   | `/api/secrets`                                | admin        | `201 SecretRecord`, дубликат → `409`     |
+| PATCH  | `/api/secrets/:id`                            | admin        | частичное обновление, `200 SecretRecord` |
+| DELETE | `/api/secrets/:id`                            | admin        | `204`                                    |
+| GET    | `/api/stats`                                  | admin        | агрегаты                                 |
+| GET    | `/`, статика                                  | public       | `MUZZLE_STATIC_DIR` + SPA fallback       |
 
 `EnclaveRecord` содержит дополнительные поля `connected`, `activeSessions`
 (всегда `0` или `1` — одна активная сессия на энклаву), `lastSeenAt`,
@@ -552,29 +563,29 @@ heartbeat — по истории, счётчики конфликтов хра�
 # health
 curl -s http://localhost:8081/api/health
 
-# login
-curl -s -c cookies.txt -H 'content-type: application/json' \
-  -d '{"password":"muzzle"}' http://localhost:8081/api/auth/login
+# login -> {"token": "...", ...}; keep the token for the calls below
+TOKEN=$(curl -s -H 'content-type: application/json' \
+  -d '{"password":"muzzle"}' http://localhost:8081/api/auth/login | jq -r .token)
 
 # session
-curl -s -b cookies.txt http://localhost:8081/api/auth/session
+curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/auth/session
 
 # build (mock)
-curl -s -b cookies.txt -H 'content-type: application/json' \
+curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"name":"hermes-anime","baseUrl":"http://192.168.1.100","port":8081,"target":"bun-linux-x64"}' \
   http://localhost:8081/api/enclaves/build
 
 # download
-curl -s -b cookies.txt -OJ http://localhost:8081/api/enclaves/cl_xxx/download
+curl -s -H "authorization: Bearer $TOKEN" -OJ http://localhost:8081/api/enclaves/cl_xxx/download
 
 # secrets
-curl -s -b cookies.txt http://localhost:8081/api/secrets
-curl -s -b cookies.txt -H 'content-type: application/json' \
+curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/secrets
+curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"key":"emby_key","value":"secret","modes":{"plain":false,"inject":false,"rest":true},"allowedDomains":["192.168.1.50:8096"]}' \
   http://localhost:8081/api/secrets
 
 # stats
-curl -s -b cookies.txt http://localhost:8081/api/stats
+curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/stats
 ```
 
 ### Валидация

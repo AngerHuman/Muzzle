@@ -1,33 +1,45 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
-import { Auth, parseCookie, SESSION_COOKIE, sessionCookie } from "./service";
+import { Auth, credentialFromRequest, requireAdmin } from "./service";
 
-describe("auth cookies", () => {
-  test("parses a named cookie and ignores the rest", () => {
-    const req = new Request("http://localhost/", {
-      headers: { cookie: `theme=dark; ${SESSION_COOKIE}=abc%20123; other=1` },
+function bearer(token: string): Request {
+  return new Request("http://localhost/", {
+    headers: { authorization: `Bearer ${token}` },
+  });
+}
+
+function basicRequest(): Request {
+  const basic = Buffer.from("operator:secret").toString("base64");
+  return new Request("http://localhost/", { headers: { authorization: `Basic ${basic}` } });
+}
+
+describe("credential parsing", () => {
+  test("reads a Bearer token before falling back to Basic", () => {
+    expect(credentialFromRequest(bearer("abc"))).toEqual({ kind: "bearer", token: "abc" });
+    expect(credentialFromRequest(basicRequest())).toEqual({
+      kind: "basic",
+      username: "operator",
+      password: "secret",
     });
-    expect(parseCookie(req, SESSION_COOKIE)).toBe("abc 123");
-    expect(parseCookie(req, "missing")).toBeUndefined();
-    expect(parseCookie(new Request("http://localhost/"), SESSION_COOKIE)).toBeUndefined();
   });
 
-  test("sets the documented attributes and Secure only behind HTTPS", () => {
-    const plain = sessionCookie(new Request("http://localhost/"), "token", 43_200);
-    expect(plain).toContain("muzzle_session=token");
-    expect(plain).toContain("Path=/");
-    expect(plain).toContain("HttpOnly");
-    expect(plain).toContain("SameSite=Strict");
-    expect(plain).toContain("Max-Age=43200");
-    expect(plain).not.toContain("Secure");
-
-    const secure = sessionCookie(new Request("https://localhost/"), "token", 43_200);
-    expect(secure).toContain("Secure");
-
-    const cleared = sessionCookie(new Request("http://localhost/"), "", 0);
-    expect(cleared).toContain("Max-Age=0");
-    expect(cleared).toContain("Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+  test("ignores cookies, malformed headers and other schemes", () => {
+    expect(
+      credentialFromRequest(
+        new Request("http://localhost/", { headers: { cookie: "muzzle_session=abc" } }),
+      ),
+    ).toBeUndefined();
+    expect(
+      credentialFromRequest(
+        new Request("http://localhost/", { headers: { authorization: "Bearer   " } }),
+      ),
+    ).toBeUndefined();
+    expect(
+      credentialFromRequest(
+        new Request("http://localhost/", { headers: { authorization: "Digest abc" } }),
+      ),
+    ).toBeUndefined();
   });
 });
 
@@ -51,24 +63,65 @@ describe("Auth service", () => {
     }
   });
 
-  test("persists sessions and accepts Basic credentials", async () => {
+  test("persists sessions and accepts Bearer and Basic credentials", async () => {
     const db = openDatabase(":memory:");
     try {
       const auth = new Auth(db, loadConfig({ password: "secret", dbPath: ":memory:" }, {}));
       const { token, identity } = await auth.createSession();
       expect(identity.user).toEqual({ name: "operator", role: "Administrator" });
 
-      const stored = await auth.sessionFromToken(token);
-      expect(stored?.user.name).toBe("operator");
+      expect((await auth.sessionFromToken(token))?.user.name).toBe("operator");
+      expect((await auth.identityFromRequest(bearer(token)))?.user.role).toBe("Administrator");
+      expect(auth.sessionTokenFromRequest(bearer(token))).toBe(token);
 
-      const basic = Buffer.from("operator:secret").toString("base64");
-      const req = new Request("http://localhost/", {
-        headers: { authorization: `Basic ${basic}` },
-      });
-      expect((await auth.sessionFromRequest(req))?.user.role).toBe("Administrator");
+      expect((await auth.identityFromRequest(basicRequest()))?.user.role).toBe("Administrator");
+      // Basic is not a session token and cannot be revoked.
+      expect(auth.sessionTokenFromRequest(basicRequest())).toBeUndefined();
 
       await auth.deleteSession(token);
       expect(await auth.sessionFromToken(token)).toBeUndefined();
+      expect(await auth.identityFromRequest(bearer(token))).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("expired sessions are rejected and pruned", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      const auth = new Auth(db, loadConfig({ password: "secret", dbPath: ":memory:" }, {}));
+      const { token } = await auth.createSession();
+
+      db.query("UPDATE admin_sessions SET expires_at = ?").run(
+        new Date(Date.now() - 1_000).toISOString(),
+      );
+
+      expect(await auth.sessionFromToken(token)).toBeUndefined();
+      const rows = db.query("SELECT COUNT(*) AS count FROM admin_sessions").get() as {
+        count: number;
+      };
+      expect(rows.count).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("requireAdmin accepts Bearer, rejects cookies, and records failures", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      const auth = new Auth(db, loadConfig({ password: "secret", dbPath: ":memory:" }, {}));
+
+      const cookieOnly = new Request("http://localhost/", {
+        headers: { cookie: "muzzle_session=whatever" },
+      });
+      await expect(requireAdmin(cookieOnly, auth, "10.0.0.9")).rejects.toThrow(
+        "Not authenticated.",
+      );
+      expect(auth.rateLimit("10.0.0.9")).toBeUndefined();
+
+      const { token } = await auth.createSession();
+      const identity = await requireAdmin(bearer(token), auth, "10.0.0.10");
+      expect(identity.user.name).toBe("operator");
     } finally {
       db.close();
     }

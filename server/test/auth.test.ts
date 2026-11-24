@@ -17,36 +17,42 @@ describe("health and authentication", () => {
     expect(await response.json()).toEqual({ error: "Incorrect password." });
   });
 
-  test("login sets the session cookie and returns the user", async () => {
+  test("login returns a session token and no cookie", async () => {
     const response = await ctx.loginAttempt(ctx.password);
     expect(response.status).toBe(200);
 
     const body = (await response.json()) as {
+      token: string;
       user: { name: string; role: string };
       expiresAt: string;
     };
+    expect(body.token.length).toBeGreaterThan(20);
     expect(body.user).toEqual({ name: "operator", role: "Administrator" });
     expect(Number.isNaN(Date.parse(body.expiresAt))).toBe(false);
 
-    const cookie = response.headers.get("set-cookie") ?? "";
-    expect(cookie).toContain("muzzle_session=");
-    expect(cookie).toContain("Path=/");
-    expect(cookie).toContain("HttpOnly");
-    expect(cookie).toContain("SameSite=Strict");
-    expect(cookie).toContain("Max-Age=43200");
+    // The transport is the caller's: the server never sets a browser cookie.
+    expect(response.headers.has("set-cookie")).toBe(false);
   });
 
-  test("the session cookie becomes Secure behind an HTTPS proxy", async () => {
-    const response = await fetch(`${ctx.baseUrl}/api/auth/login`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-forwarded-proto": "https",
-      },
-      body: JSON.stringify({ password: ctx.password }),
+  test("the session token authenticates as a Bearer", async () => {
+    const login = await ctx.loginAttempt(ctx.password);
+    const { token } = (await login.json()) as { token: string };
+
+    const response = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      headers: { authorization: `Bearer ${token}` },
     });
     expect(response.status).toBe(200);
-    expect(response.headers.get("set-cookie") ?? "").toContain("Secure");
+    const body = (await response.json()) as { authenticated: boolean; user: { name: string } };
+    expect(body.authenticated).toBe(true);
+    expect(body.user.name).toBe("operator");
+  });
+
+  test("a cookie alone is not a credential", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      headers: { cookie: ctx.cookie },
+    });
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Not authenticated." });
   });
 
   test("session endpoint returns the authenticated user", async () => {
@@ -77,15 +83,20 @@ describe("health and authentication", () => {
     expect(body.authenticated).toBe(true);
   });
 
-  test("logout clears the cookie and invalidates the session", async () => {
-    const cookie = ctx.cookie;
-    const response = await ctx.api("/api/auth/logout", { method: "POST" });
+  test("logout revokes the Bearer session", async () => {
+    const login = await ctx.loginAttempt(ctx.password);
+    const { token } = (await login.json()) as { token: string };
+
+    const response = await fetch(`${ctx.baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+    });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
-    expect(response.headers.get("set-cookie") ?? "").toContain("Max-Age=0");
+    expect(response.headers.has("set-cookie")).toBe(false);
 
     const after = await fetch(`${ctx.baseUrl}/api/auth/session`, {
-      headers: { cookie },
+      headers: { authorization: `Bearer ${token}` },
     });
     expect(after.status).toBe(401);
   });
