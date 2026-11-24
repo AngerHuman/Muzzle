@@ -34,10 +34,8 @@ WebSocket-протокол написаны руками, а код разлож
    подключения при живой сессии закрывается (политика конфликта: reject /
    takeover по staleness), считается и рассылается админам как инцидент.
 
-Статус: инвариант **энфорсится** — одна активная сессия на энклаву, политика
-конфликтов stale-aware takeover (см. «Конфликт сессий» в §8). «Одна активная
-сессия» превращает копирование бинаря из тихого события в детектируемый
-инцидент: два хоста будут драться за один слот, и каждый конфликт виден.
+Энфорсится на сервере: одна активная сессия на энклаву — reject `4409` /
+stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
 
 ---
 
@@ -87,8 +85,8 @@ WebSocket-протокол написаны руками, а код разлож
 3. Для защищённых маршрутов `requireAdmin()` из `features/auth` проверяет cookie
    `muzzle_session` или HTTP Basic.
 4. Валидация тела и полей выполняется в `validation.ts` соответствующей фичи.
-5. Сервис фичи читает/пишет SQLite через свой `repository.ts` синхронно, через
-   `bun:sqlite`.
+5. Сервис фичи читает/пишет SQLite синхронно через `bun:sqlite` (SQL живёт в
+   `repository.ts`, а у sessions — прямо в `service.ts`).
 6. Ответ сериализуется в JSON, ошибки всегда имеют вид `{ "error": "..." }`.
 7. Все API-ответы получают `cache-control: no-store`; для разрешённого Origin
    добавляются CORS-заголовки с `Access-Control-Allow-Credentials: true`.
@@ -131,7 +129,8 @@ WebSocket-протокол написаны руками, а код разлож
   протекает** в `message`/`close`/`pong` (проверено на Bun 1.4.4; `enterWith`
   в `open` тоже не помогает — каждое WS-событие отдельная задача). Поэтому
   каждый event-хендлер `Hub` ре-энтерится через `withSocketContext(ws, ...)`.
-  Per-message `eventId` появится вместе с протоколом поверх WS.
+  Поля `enclaveId`/`sessionId` в `AppContext` зарезервированы под будущий
+  клиентский протокол поверх WS; per-message `eventId` появится вместе с ним.
 - **Чего в контексте нет:** долгоживущие зависимости (`db`, `hub`,
   `buildQueue`) передаются явно через composition root; ссылки на `Request`
   или сокеты в контекст не кладутся — только строки, чтобы не держать
@@ -153,7 +152,7 @@ server/
 │   ├── core/                 # общая инфраструктура, не знает про фичи
 │   │   ├── config.ts         # env -> ServerConfig
 │   │   ├── crypto.ts         # SHA-256, random hex/base64url, constant time
-│   │   ├── db.ts             # schema, PRAGMA, reconcileOpenSessions
+│   │   ├── db.ts             # schema, PRAGMA, открытие БД
 │   │   ├── errors.ts         # HttpError
 │   │   ├── validation.ts     # общие примитивы валидации
 │   │   ├── ws.ts             # WS transport helpers
@@ -186,8 +185,7 @@ server/
 │       ├── sessions/         # история сессий, heartbeat, reconcile
 │       │   ├── index.ts
 │       │   ├── routes.ts
-│       │   ├── service.ts
-│       │   ├── repository.ts
+│       │   ├── service.ts    # SQL истории сессий живёт здесь
 │       │   └── types.ts
 │       ├── hub/              # WS transport, presence, snapshot, broadcast
 │       │   ├── index.ts
@@ -308,19 +306,6 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
   приходится держать в голове (например, enclaves не должен импортировать hub,
   поэтому hub передаётся в routes через узкий интерфейс `EnclaveRuntime`).
 
-### Когда этот стиль — плохой выбор
-
-- Маленький сервис с одной предметной областью: накладные расходы на
-  `core/` + `features/` больше, чем выгода.
-- Домен, который в основном состоит из сквозных отчётов/агрегатов по многим
-  таблицам: каждый такой отчёт либо дублирует SQL, либо требует широких
-  публичных API.
-- Если нужны независимые деплойменты/масштабирование по фичам — это уже
-  микросервисы или отдельные пакеты, а не папки в одном процессе.
-- Если команда ещё не договорилась о границах: фичи начнут импортировать друг
-  друга через deep-import, и архитектурный тест будет постоянным источником
-  конфликтов.
-
 ---
 
 ## 4. Конфигурация
@@ -399,6 +384,9 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 ### Токены энклав
 
 - Генерируются при сборке: `ag_live_` + 24 случайных байта в hex.
+- Префиксы `cl_` (id энклавы) и `ag_live_` (токен) — **замороженный формат
+  данных** (решение владельца): они вшиты в уже выданные бинарники и
+  mock-манифесты, переименовывать их нельзя.
 - В БД хранятся только `token_hash` (SHA-256 hex) и `token_prefix` (последние
   8 символов).
 - API возвращает маску `"••••••••" + token_prefix`; сырой токен не попадает ни
@@ -736,6 +724,7 @@ bun run seed -- --force
 bun test
 bun run typecheck
 bun run check
+bun run bench:server    # внешний контрактный бенчмарк: 19 проверок
 ```
 
 Переменные для локального запуска:
@@ -748,15 +737,10 @@ MUZZLE_WEB_PASSWORD=change-me \
 bun server/src/index.ts
 ```
 
-Сборка UI (в отдельном worktree/каталоге `web/`):
-
-```bash
-cd web
-bun install
-bun run build        # результат обычно в web/dist
-```
-
-Затем сервер раздаст `web/dist` (или укажите `MUZZLE_STATIC_DIR`).
+UI живёт в параллельном worktree (`web/`) и в этот сервер не входит. Собранный
+бандл нужно положить в `MUZZLE_STATIC_DIR` — сервер раздаст его с того же
+origin (SPA fallback). `MUZZLE_STATIC_DIR=/app/web/dist` в Dockerfile —
+заглушка до решения по стратегии сборки UI.
 
 ### Компиляция в один бинарник
 
@@ -783,65 +767,29 @@ docker compose up --build
 
 ## 12. Тесты
 
-`bun test` запускает серверные тесты, feature-local unit-тесты и существующие
-тесты `clients/basic`. Интеграционные сценарии (`server/test`):
+`bun test` запускает интеграционные сценарии (`server/test`), feature-local
+unit-тесты (`src/features/*/*.test.ts`) и тесты `clients/basic`. Тесты поднимают
+сервер на случайном порту с временной БД (`useTestServer` в `helpers.ts`) и
+останавливают его через `stop(true)`.
 
-1. Публичный `/api/health`.
-2. Login: неверный пароль, cookie, session, logout, Basic, malformed JSON.
-3. Rate limit: 8 неудач → 401, 9-я → 429 + `Retry-After`.
-4. Secrets: массив, create/list/patch/delete, 409, 422, отсутствие утечки value.
-5. Enclaves: mock build, массив, download + `Content-Disposition`, downloads,
-   revoke → 410, DELETE, валидация, stats.
-6. Enclave WS: welcome, ping/pong, 4401, Bearer, история, `active=true`,
-   idle → 4408 `heartbeat_timeout`, revoke → 4403, второе подключение при
-   fresh-сессии → 4409 `session_conflict` (+ `session.conflict` админам,
-   `conflict_count`), stale-takeover → 4410 `superseded`, реконнект после
-   close → `welcome`, сиротская строка → `server_restart`.
-7. Admin WS: snapshot, ping/pong, `enclave.connected`, `enclave.disconnected`,
-   `enclave.revoked`, `secret.created`, cookie auth, 401 до апгрейда.
-8. Рестарт: открытая сессия → `server_restart`; graceful shutdown → `server_shutdown`; admin-сессия переживает рестарт.
-9. Статика/SPA, path traversal, JSON 404 для `/api/nope`, CORS preflight.
-10. Конфигурация (demo/env/alias/generated/overrides) и demo-seed
-    (идемпотентность, `--force`, хеши токенов).
-11. Архитектурные границы: deep cross-feature imports, импорты из `core` в
-    фичи, импорты фич в composition root, наличие `index.ts` у каждой фичи.
+| Файл                   | Гарантия                                                                 |
+| ---------------------- | ------------------------------------------------------------------------ |
+| `auth.test.ts`         | cookie/Basic-сессии, logout, rate limit `429`, валидация тела            |
+| `enclaves.test.ts`     | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow` |
+| `secrets.test.ts`      | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`  |
+| `ws.test.ts`           | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт    |
+| `static.test.ts`       | SPA fallback, статика, path traversal, CORS, JSON `404`                  |
+| `context.test.ts`      | request-scoped `x-request-id` (ALS) для API и ошибок                     |
+| `config.test.ts`       | env/alias/demo/generated пароли, overrides                               |
+| `seed.test.ts`         | идемпотентность seed, `--force`, хеши токенов                            |
+| `architecture.test.ts` | границы feature-sliced импортов (deep-import, core→feature и т.д.)       |
 
-Дополнительно `server/src/features/*/*.test.ts` проверяют без поднятия сервера:
-cookie/Basic/rate limit, валидацию и маскирование, записи enclaves/secrets/
-sessions и агрегаты stats на `:memory:` БД.
-
-Тесты используют временную БД/директорию и случайный порт (`port: 0`), серверы
-останавливаются через `stop(true)`, БД закрывается.
+Внешний контракт дополнительно закреплён бенчем `bun run bench:server`
+(19 проверок через публичный HTTP/WS, включая рестарт-реконсиляцию).
 
 ---
 
-## 13. Tradeoffs этого варианта
-
-### Что было легко
-
-- `Bun.serve` даёт HTTP и WebSocket в одном объекте; `server.upgrade()` и
-  `websocket` handler покрывают весь хаб без `ws`.
-- `bun:sqlite` синхронный: сервисы получаются простыми функциями, без
-  connection pool и async-обёрток.
-- `Bun.file`/`Bun.write` закрывают статику, скачивание артефактов и mock-сборку.
-- Web Crypto (`crypto.subtle.digest`, `getRandomValues`) достаточен для
-  SHA-256, токенов и constant-time сравнения.
-- `bun build --compile` собирает сервер в один бинарник без node_modules.
-
-### Что было сложнее
-
-- Ручной роутинг: нужно аккуратно разбирать сегменты, методы, query и
-  возвращать `405`/`404`, не пропуская auth.
-- Cookie/Basic/CORS/static — всё вручную; легко ошибиться в `Secure`,
-  `SameSite`, `Max-Age`, `Vary: Origin`, path traversal.
-- WebSocket state machine: единственный слот сессии на энклаву, stale-aware
-  takeover, presence, heartbeat, close reasons, реконсиляция при рестарте,
-  корректная остановка.
-- Валидация и маскирование секретов без схемы/ORM: каждое поле проверяется
-  вручную.
-- Ошибки SQLite (UNIQUE) приходится распознавать по тексту сообщения.
-
-### Bun compatibility notes
+## 13. Bun compatibility notes
 
 - `Bun.serve` принимает `fetch(req, server)` и `websocket`; `server.upgrade`
   должен вызываться до возврата из `fetch`.
