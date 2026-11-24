@@ -20,7 +20,7 @@ export interface HubWsHandlerDeps {
 /**
  * The hub's single Bun.WebSocketHandler: fans raw socket events out to the
  * role transports. Bun does not carry the upgrade-time ALS store into WS
- * events (verified on Bun 1.4.4), so every event is re-entered with the
+ * events (verified on Bun 1.4.x), so every event is re-entered with the
  * socket's own context.
  */
 function handlerFor(deps: HubWsHandlerDeps, ws: MuzzleSocket): WsRoleHandler {

@@ -3,7 +3,7 @@ import type { EnclaveSession } from "../enclave/session";
 import { Api, type SecretSummary } from ".";
 
 /**
- * Secrets ops over the live enclave WS session (server/README.md §8 "Ops v1").
+ * Secrets ops over the live enclave WS session (docs/protocol-v1.md "Ops v1").
  *
  * One `op` frame per call, exactly one `ok`/`err` back, matched by `opId`.
  * No caching: every tool call pays a fresh round-trip, and every failure mode
