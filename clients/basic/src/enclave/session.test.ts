@@ -3,6 +3,7 @@ import { WsApi } from "../api/ws";
 import {
   createDefaultBackoff,
   createEnclaveSession,
+  type EnclaveLimits,
   type EnclaveSession,
   enclaveWsUrl,
 } from "./session";
@@ -14,10 +15,18 @@ type FakeSocket = Bun.ServerWebSocket<{ handshake: number }>;
 interface FakeHubOptions {
   /** Sent in `welcome`; controls the client's app-ping cadence. */
   heartbeatIntervalMs?: number;
+  /** Overrides merged into `welcome.limits`. */
+  limits?: Partial<EnclaveLimits>;
+  /** Methods advertised in `welcome.capabilities` (default: all three). */
+  capabilities?: string[];
+  /** The first N handshakes receive a `welcome` with an invalid `sessionId`. */
+  malformedWelcomeHandshakes?: number;
   /** Custom open behavior (close codes, terminates); default sends a welcome. */
   onOpen?: (ws: FakeSocket) => void;
   /** The first N handshakes are closed with `4409 session_conflict`. */
   conflicts?: number;
+  /** This exact handshake is closed with `4409` (after an earlier welcome). */
+  conflictAt?: number;
 }
 
 interface FakeHub {
@@ -27,6 +36,8 @@ interface FakeHub {
   lastAuthorization(): string | null;
   pings(): Array<Record<string, unknown>>;
   ops(): Array<Record<string, unknown>>;
+  /** Pushes a raw frame to every open socket (protocol-level errors). */
+  broadcast(payload: Record<string, unknown>): void;
   /** Abruptly kills every open socket (the client sees close code 1006). */
   terminateAll(): void;
   stop(): Promise<void>;
@@ -72,6 +83,24 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
           ws.close(4409, "session_conflict");
           return;
         }
+        if (options.conflictAt === ws.data.handshake) {
+          ws.close(4409, "session_conflict");
+          return;
+        }
+        if (
+          options.malformedWelcomeHandshakes !== undefined &&
+          ws.data.handshake <= options.malformedWelcomeHandshakes
+        ) {
+          ws.send(
+            JSON.stringify({
+              type: "welcome",
+              sessionId: 42,
+              heartbeatIntervalMs: 5_000,
+              protocolVersion: 1,
+            }),
+          );
+          return;
+        }
         sendWelcome(ws);
       },
       message(ws, message) {
@@ -110,8 +139,10 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
           maxConcurrentOps: 4,
           opsPerWindow: 20,
           windowMs: 10_000,
+          sessionStaleMs: 60_000,
+          ...options.limits,
         },
-        capabilities: ["secrets.list", "secrets.get", "secrets.inject"],
+        capabilities: options.capabilities ?? ["secrets.list", "secrets.get", "secrets.inject"],
       }),
     );
   }
@@ -139,6 +170,10 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
 
     if (payload.method === "secrets.get" || payload.method === "secrets.inject") {
       if (params.key === "silent-forever" || params.key === "hang") return;
+      if (params.key === "no-code") {
+        ws.send(JSON.stringify({ type: "err", opId, message: "broken" }));
+        return;
+      }
       if (params.key === "my_token") {
         ws.send(JSON.stringify({ type: "ok", opId, result: { value: "fake-secret-value" } }));
         return;
@@ -171,6 +206,9 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     lastAuthorization: () => state.lastAuthorization,
     pings: () => state.pings,
     ops: () => state.ops,
+    broadcast(payload) {
+      for (const ws of sockets) ws.send(JSON.stringify(payload));
+    },
     terminateAll() {
       for (const ws of sockets) ws.terminate();
     },
@@ -388,6 +426,72 @@ describe("enclave session", () => {
     await Bun.sleep(80);
     expect(hub.handshakes()).toBe(3);
   });
+
+  test("welcome limits are parsed and exposed", async () => {
+    const hub = startFakeHub({
+      limits: { maxConcurrentOps: 3, sessionStaleMs: 1_234 },
+    });
+    const session = track(
+      createEnclaveSession({ baseUrl: hub.httpUrl(), token: TOKEN, log: () => {} }),
+    );
+
+    await waitFor(() => session.isReady());
+
+    expect(session.limits()).toEqual({
+      maxOpFrameBytes: 131_072,
+      maxConcurrentOps: 3,
+      opsPerWindow: 20,
+      windowMs: 10_000,
+      sessionStaleMs: 1_234,
+    });
+  });
+
+  test("4409 pacing derives from the advertised sessionStaleMs", async () => {
+    const hub = startFakeHub({ conflictAt: 2, limits: { sessionStaleMs: 20 } });
+    const session = track(
+      createEnclaveSession({
+        baseUrl: hub.httpUrl(),
+        token: TOKEN,
+        backoff: () => 5,
+        log: () => {},
+      }),
+    );
+
+    await waitFor(() => session.isReady());
+    expect(session.limits().sessionStaleMs).toBe(20);
+
+    // Force a reconnect whose handshake 2 is rejected with 4409: the retry
+    // delay now comes from the advertised 20 ms stale window, not the 60 s default.
+    const started = Date.now();
+    hub.terminateAll();
+    await waitFor(() => session.state() !== "ready");
+    await waitFor(() => session.isReady() && hub.handshakes() === 3);
+    const elapsed = Date.now() - started;
+
+    expect(hub.handshakes()).toBe(3);
+    expect(elapsed).toBeGreaterThanOrEqual(20);
+    expect(elapsed).toBeLessThan(1_000);
+  });
+
+  test("a malformed welcome closes the socket and a second handshake follows", async () => {
+    const hub = startFakeHub({ malformedWelcomeHandshakes: 1 });
+    const states: string[] = [];
+    const session = track(
+      createEnclaveSession({
+        baseUrl: hub.httpUrl(),
+        token: TOKEN,
+        backoff: () => 5,
+        log: () => {},
+      }),
+    );
+    session.onStateChange((change) => states.push(change.state));
+
+    await waitFor(() => session.isReady());
+
+    expect(hub.handshakes()).toBe(2);
+    expect(states).toContain("backoff");
+    expect(session.sessionId()).toBe("sess-2");
+  });
 });
 
 describe("WsApi over the enclave session", () => {
@@ -494,5 +598,66 @@ describe("WsApi over the enclave session", () => {
     expect(session.protocolVersion()).toBeNull();
     expect(session.hasSecretsProtocol()).toBe(false);
     await expect(api.get("my_token")).rejects.toThrow("muzzle: server has no secrets protocol");
+  });
+
+  test("a protocol-level err (opId null) fails every pending op immediately", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    const pending = api.get("hang");
+    await waitFor(() => hub.ops().length === 1);
+
+    hub.broadcast({
+      type: "err",
+      opId: null,
+      code: "server_error",
+      message: "Internal server error.",
+    });
+
+    await expect(pending).rejects.toThrow("muzzle: server_error: Internal server error.");
+  });
+
+  test("an oversized op frame is rejected locally without reaching the server", async () => {
+    const hub = startFakeHub({ limits: { maxOpFrameBytes: 100 } });
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    await expect(api.getForInject("my_token", "TOKEN", "sh", ["x".repeat(200)])).rejects.toThrow(
+      "muzzle: op secrets.inject exceeds 100 bytes",
+    );
+    expect(hub.ops()).toHaveLength(0);
+  });
+
+  test("a fifth concurrent op is rejected locally", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    const pending = [api.get("hang"), api.get("hang"), api.get("hang"), api.get("hang")];
+    for (const op of pending) op.catch(() => {});
+    await waitFor(() => hub.ops().length === 4);
+
+    await expect(api.get("hang")).rejects.toThrow("muzzle: too many concurrent ops (max 4)");
+    expect(hub.ops()).toHaveLength(4);
+  });
+
+  test("the advertised capabilities gate each call", async () => {
+    const hub = startFakeHub({ capabilities: ["secrets.list"] });
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    await expect(api.get("my_token")).rejects.toThrow(
+      "muzzle: server does not support secrets.get",
+    );
+    expect(hub.ops()).toHaveLength(0);
+  });
+
+  test("an err frame without a code is malformed_response", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    await expect(api.get("no-code")).rejects.toThrow("muzzle: malformed_response: broken");
   });
 });
