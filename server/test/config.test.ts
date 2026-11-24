@@ -76,7 +76,10 @@ describe("configuration", () => {
     const tinyHeartbeat = loadConfig({}, { MUZZLE_SESSION_HEARTBEAT_MS: "5000" });
     expect(tinyHeartbeat.sessionStaleMs).toBe(10_000);
 
-    const explicit = loadConfig({}, { MUZZLE_SESSION_STALE_MS: "7000" });
+    const explicit = loadConfig(
+      {},
+      { MUZZLE_SESSION_HEARTBEAT_MS: "5000", MUZZLE_SESSION_STALE_MS: "7000" },
+    );
     expect(explicit.sessionStaleMs).toBe(7000);
 
     const override = loadConfig({ sessionStaleMs: 123 }, { MUZZLE_SESSION_STALE_MS: "9000" });
@@ -84,6 +87,33 @@ describe("configuration", () => {
 
     const invalid = loadConfig({}, { MUZZLE_SESSION_STALE_MS: "nope" });
     expect(invalid.sessionStaleMs).toBe(60_000);
+  });
+
+  test("sessionStaleMs never drops below heartbeat + 1", () => {
+    const below = loadConfig(
+      {},
+      { MUZZLE_SESSION_HEARTBEAT_MS: "5000", MUZZLE_SESSION_STALE_MS: "1000" },
+    );
+    expect(below.sessionStaleMs).toBe(5_001);
+
+    const equal = loadConfig(
+      {},
+      { MUZZLE_SESSION_HEARTBEAT_MS: "5000", MUZZLE_SESSION_STALE_MS: "5000" },
+    );
+    expect(equal.sessionStaleMs).toBe(5_001);
+  });
+
+  test("opsMaxConcurrent defaults to 4 and reads MUZZLE_OPS_MAX_CONCURRENT", () => {
+    expect(loadConfig({}, {}).opsMaxConcurrent).toBe(4);
+
+    const configured = loadConfig({}, { MUZZLE_OPS_MAX_CONCURRENT: "8" });
+    expect(configured.opsMaxConcurrent).toBe(8);
+
+    const fallback = loadConfig({}, { MUZZLE_OPS_MAX_CONCURRENT: "nope" });
+    expect(fallback.opsMaxConcurrent).toBe(4);
+
+    const override = loadConfig({ opsMaxConcurrent: 2 }, { MUZZLE_OPS_MAX_CONCURRENT: "8" });
+    expect(override.opsMaxConcurrent).toBe(2);
   });
 
   test("ops knobs read the environment and fall back on invalid values", () => {

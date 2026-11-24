@@ -23,6 +23,8 @@ export interface ServerConfig {
   opsWindowMs: number;
   /** Raw WS frame cap for enclave messages; larger frames get `bad_request`. */
   opsFrameBytes: number;
+  /** In-flight ops advertised to and accepted from one connection. */
+  opsMaxConcurrent: number;
   seedFilePath?: string;
   seedDemo: boolean;
 }
@@ -80,6 +82,14 @@ export function loadConfig(
     overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000);
   const sessionTimeoutMs =
     overrides.sessionTimeoutMs ?? positiveInt(env.MUZZLE_SESSION_TIMEOUT_MS, 90_000);
+  // A stale window shorter than one heartbeat would let a live peer be displaced
+  // between pings, so the floor is heartbeat + 1 ms.
+  const sessionStaleMs =
+    overrides.sessionStaleMs ??
+    Math.max(
+      positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2),
+      heartbeatIntervalMs + 1,
+    );
 
   return {
     port: overrides.port ?? positiveInt(env.API_PORT, 8081),
@@ -99,11 +109,11 @@ export function loadConfig(
         .filter(Boolean),
     heartbeatIntervalMs,
     sessionTimeoutMs,
-    sessionStaleMs:
-      overrides.sessionStaleMs ?? positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2),
+    sessionStaleMs,
     opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20),
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
     opsFrameBytes: overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, 131_072),
+    opsMaxConcurrent: overrides.opsMaxConcurrent ?? positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, 4),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
   };

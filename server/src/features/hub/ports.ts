@@ -33,9 +33,28 @@ export interface EnclaveConnection {
  */
 export type AdmitDecision = { type: "accept" } | { type: "conflict" };
 
+/** Limits the server advertises in `welcome.limits` (client mirrors them). */
+export interface EnclaveOpsLimits {
+  maxOpFrameBytes: number;
+  maxConcurrentOps: number;
+  opsPerWindow: number;
+  windowMs: number;
+  sessionStaleMs: number;
+}
+
+/** What the ops handler tells the hub to put in `welcome`. */
+export interface EnclaveOpsDescriptor {
+  protocolVersion: number;
+  capabilities: readonly string[];
+  limits: EnclaveOpsLimits;
+}
+
 /** The hub routes op messages to this handler; it never closes sockets. */
 export interface EnclaveOpsHandler {
+  describe(): EnclaveOpsDescriptor;
   handle(conn: EnclaveConnection, payload: Record<string, unknown>): void;
+  /** An oversized frame; the handler owns the error code/message. */
+  oversize(conn: EnclaveConnection, bytes: number): void;
 }
 
 /** The ops protocol version advertised in `welcome.protocolVersion`. */
@@ -54,6 +73,8 @@ export interface EnclaveTransportEvents {
   /** Slot arbitration happens here: one live connection per enclave. */
   admit(conn: EnclaveConnection): AdmitDecision;
   message(conn: EnclaveConnection, payload: Record<string, unknown>): void;
+  /** A pre-parse frame over the cap; the ops handler owns the error frame. */
+  oversize(conn: EnclaveConnection, bytes: number): void;
   /** A liveness signal that is not a domain message (WS pong frames today). */
   heartbeat(conn: EnclaveConnection): void;
   /** The adapter already mapped the observed close code to a reason. */

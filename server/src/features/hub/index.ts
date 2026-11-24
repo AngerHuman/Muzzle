@@ -4,7 +4,9 @@ export type {
   AdmitDecision,
   EnclaveConnection,
   EnclaveIdentity,
+  EnclaveOpsDescriptor,
   EnclaveOpsHandler,
+  EnclaveOpsLimits,
   EnclaveTransportEvents,
 } from "./ports";
 export {

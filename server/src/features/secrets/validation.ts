@@ -18,16 +18,25 @@ export interface ValidatedSecretPatch {
 }
 
 const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-export const SECRET_KEY_RE = KEY_RE;
 const MAX_VALUE_BYTES = 64 * 1024;
 const MAX_SCOPE_ITEMS = 32;
 const MAX_SCOPE_LENGTH = 255;
 
 export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, rest: true };
 
+/**
+ * Trimmed key used by both the REST validator and the ops envelope; null means
+ * "invalid", so callers can fail closed without throwing.
+ */
+export function parseSecretKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const key = value.trim();
+  return KEY_RE.test(key) ? key : null;
+}
+
 export function validateSecretKey(value: unknown): string {
-  const key = typeof value === "string" ? value.trim() : "";
-  if (!KEY_RE.test(key)) {
+  const key = parseSecretKey(value);
+  if (key === null) {
     invalid(
       "Key must be 1–128 characters and use only letters, numbers, dots, dashes or underscores.",
     );

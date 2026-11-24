@@ -1,9 +1,15 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import { isRecord } from "../../core/validation";
-import { type EnclaveConnection, type EnclaveOpsHandler, MAX_CONCURRENT_OPS } from "../hub";
-import { listSecrets, revealSecret } from "./service";
-import { SECRET_KEY_RE } from "./validation";
+import {
+  ENCLAVE_OPS_CAPABILITIES,
+  ENCLAVE_PROTOCOL_VERSION,
+  type EnclaveConnection,
+  type EnclaveOpsDescriptor,
+  type EnclaveOpsHandler,
+} from "../hub";
+import { listSecrets, revealSecret, type SecretRevealResult } from "./service";
+import { parseSecretKey } from "./validation";
 
 /**
  * The M2 op envelope over an enclave WS session (server/README.md §8 "Ops v1"):
@@ -19,8 +25,10 @@ import { SECRET_KEY_RE } from "./validation";
 
 const MAX_OP_ID = 2 ** 31 - 1;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
-const MAX_COMMAND_LENGTH = 4096;
-const MAX_ARGS = 256;
+// The 128 KiB frame cap dominates in practice: 1024-char commands and 128 args
+// only exist to stop pathological payloads that still fit under it.
+const MAX_COMMAND_LENGTH = 1024;
+const MAX_ARGS = 128;
 
 const CODE_MESSAGES = {
   unknown_op: "Unknown operation.",
@@ -77,6 +85,38 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
     conn.send(frame);
   };
 
+  /** One shared, exhaustive mapping from `revealSecret` failures to op errors. */
+  const sendRevealError = (
+    conn: EnclaveConnection,
+    opId: number,
+    revealed: Extract<SecretRevealResult, { error: string }>,
+  ): void => {
+    switch (revealed.error) {
+      case "not_found":
+        sendErr(conn, opId, "not_found");
+        return;
+      case "mode_forbidden":
+        sendErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
+        return;
+      case "bin_not_allowed":
+        sendErr(conn, opId, "bin_not_allowed", {
+          reason: "scope",
+          scope: "bins",
+          command: revealed.command,
+        });
+        return;
+      case "scope_corrupt":
+        console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
+        sendErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
+        return;
+      default: {
+        const never: never = revealed;
+        void never;
+        sendErr(conn, opId, "server_error");
+      }
+    }
+  };
+
   const rateGate = (conn: EnclaveConnection, now: number): number | null => {
     const enclaveId = conn.identity.enclaveId;
     const recent = recentOps(enclaveId, now);
@@ -107,24 +147,15 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
     }
 
     if (method === "secrets.get") {
-      const key = params.key;
-      if (typeof key !== "string" || !SECRET_KEY_RE.test(key)) {
+      const key = parseSecretKey(params.key);
+      if (key === null) {
         sendErr(conn, opId, "bad_request");
         return;
       }
 
       const revealed = revealSecret(db, key, "plain");
       if ("error" in revealed) {
-        if (revealed.error === "not_found") sendErr(conn, opId, "not_found");
-        else if (revealed.error === "mode_forbidden") {
-          sendErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
-        } else {
-          sendErr(conn, opId, "bin_not_allowed", {
-            reason: "scope",
-            scope: "bins",
-            command: revealed.command,
-          });
-        }
+        sendRevealError(conn, opId, revealed);
         return;
       }
 
@@ -134,7 +165,7 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
 
     if (method === "secrets.inject") {
       const { key, envVar, command, args } = params;
-      const validKey = typeof key === "string" && SECRET_KEY_RE.test(key);
+      const parsedKey = parseSecretKey(key);
       const validEnvVar = typeof envVar === "string" && ENV_VAR_RE.test(envVar);
       const validCommand =
         typeof command === "string" && command.length > 0 && command.length <= MAX_COMMAND_LENGTH;
@@ -144,23 +175,14 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
           args.length <= MAX_ARGS &&
           args.every((item) => typeof item === "string" && item.length <= MAX_COMMAND_LENGTH));
 
-      if (!validKey || !validEnvVar || !validCommand || !validArgs) {
+      if (parsedKey === null || !validEnvVar || !validCommand || !validArgs) {
         sendErr(conn, opId, "bad_request");
         return;
       }
 
-      const revealed = revealSecret(db, key, "inject", command);
+      const revealed = revealSecret(db, parsedKey, "inject", command);
       if ("error" in revealed) {
-        if (revealed.error === "not_found") sendErr(conn, opId, "not_found");
-        else if (revealed.error === "mode_forbidden") {
-          sendErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
-        } else {
-          sendErr(conn, opId, "bin_not_allowed", {
-            reason: "scope",
-            scope: "bins",
-            command: revealed.command,
-          });
-        }
+        sendRevealError(conn, opId, revealed);
         return;
       }
 
@@ -183,13 +205,8 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
         ? rawOpId
         : null;
 
-    const method = payload.method;
-    const params = payload.params;
-    if (opId === null || typeof method !== "string" || !isRecord(params)) {
-      sendErr(conn, opId, "bad_request");
-      return;
-    }
-
+    // Admission order matters: every `op` frame — valid or not — consumes the
+    // window, and a rate-limited frame never extends it.
     const now = Date.now();
     const retryAfterMs = rateGate(conn, now);
     if (retryAfterMs !== null) {
@@ -197,8 +214,15 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       return;
     }
 
+    const method = payload.method;
+    const params = payload.params;
+    if (opId === null || typeof method !== "string" || !isRecord(params)) {
+      sendErr(conn, opId, "bad_request");
+      return;
+    }
+
     const active = inFlight.get(conn) ?? 0;
-    if (active >= MAX_CONCURRENT_OPS) {
+    if (active >= config.opsMaxConcurrent) {
       sendErr(conn, opId, "busy");
       return;
     }
@@ -215,7 +239,20 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
     }
   };
 
+  const describe = (): EnclaveOpsDescriptor => ({
+    protocolVersion: ENCLAVE_PROTOCOL_VERSION,
+    capabilities: [...ENCLAVE_OPS_CAPABILITIES],
+    limits: {
+      maxOpFrameBytes: config.opsFrameBytes,
+      maxConcurrentOps: config.opsMaxConcurrent,
+      opsPerWindow: config.opsLimit,
+      windowMs: config.opsWindowMs,
+      sessionStaleMs: config.sessionStaleMs,
+    },
+  });
+
   return {
+    describe,
     handle(conn, payload) {
       try {
         handle(conn, payload);
@@ -223,6 +260,12 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
         // `handle` already answers server_error; this is the last line of
         // defence so a defect can never close (or crash) the socket.
       }
+    },
+    oversize(conn, _bytes) {
+      sendErr(conn, null, "bad_request", {
+        reason: "too_large",
+        maxBytes: config.opsFrameBytes,
+      });
     },
   };
 }
