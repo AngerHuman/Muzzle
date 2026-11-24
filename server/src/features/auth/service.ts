@@ -82,12 +82,6 @@ function parseBasic(header: string | null): { username: string; password: string
   };
 }
 
-export function parseBasicCredentials(
-  header: string | null,
-): { username: string; password: string } | undefined {
-  return parseBasic(header);
-}
-
 export class Auth {
   readonly user: SessionUser;
   private readonly failedAttempts = new Map<string, number[]>();
@@ -225,17 +219,10 @@ export class Auth {
 
     if (!authToken) return undefined;
 
-    let decoded: string;
-    try {
-      decoded = Buffer.from(authToken, "base64").toString("utf8");
-    } catch {
-      return undefined;
-    }
+    const credentials = parseBasic(`Basic ${authToken}`);
+    if (!credentials) return undefined;
 
-    const separator = decoded.indexOf(":");
-    if (separator === -1) return undefined;
-
-    return this.authenticateCredentials(decoded.slice(0, separator), decoded.slice(separator + 1));
+    return this.authenticateCredentials(credentials.username, credentials.password);
   }
 
   private purgeExpired(): void {

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import { currentContext, withSocketContext } from "../../core/context";
-import { closeSocket, parseWsPayload, sendJson, trySendJson } from "../../core/ws";
+import { closeSocket, parseWsPayload, trySendJson } from "../../core/ws";
 import {
   type EnclavePresence,
   getEnclaveRecord,
@@ -267,7 +267,7 @@ export class Hub implements PresenceSource {
       if (!this.adminSockets.has(ws)) return;
       ws.data.lastActivity = now;
       if (payload.type === "ping") {
-        sendJson(ws, {
+        trySendJson(ws, {
           type: "pong",
           ts: typeof payload.ts === "number" ? payload.ts : null,
           serverTime: new Date(now).toISOString(),
@@ -283,7 +283,7 @@ export class Hub implements PresenceSource {
     touchSession(this.db, connection.sessionId, new Date(now).toISOString());
 
     if (payload.type === "ping") {
-      sendJson(ws, {
+      trySendJson(ws, {
         type: "pong",
         ts: typeof payload.ts === "number" ? payload.ts : null,
         serverTime: new Date(now).toISOString(),
@@ -363,7 +363,7 @@ export class Hub implements PresenceSource {
   }
 
   private sendSnapshot(ws: MuzzleSocket): void {
-    sendJson(ws, {
+    trySendJson(ws, {
       type: "snapshot",
       stats: getStats(this.db, this.connectedEnclaveCount()),
       enclaves: listEnclaves(this.db, this),

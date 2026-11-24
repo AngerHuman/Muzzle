@@ -12,7 +12,6 @@ export {
   recordConflict,
 } from "./service";
 export type {
-  BuildEnclaveInput,
   BuildEnclaveResponse,
   BuildTarget,
   EnclaveCredentials,
@@ -23,4 +22,4 @@ export type {
   NewEnclaveRow,
   PresenceSource,
 } from "./types";
-export { BUILD_TARGETS, EMPTY_PRESENCE, isBuildTarget } from "./types";
+export { BUILD_TARGETS, isBuildTarget } from "./types";

@@ -2,7 +2,6 @@ export type { AuthRouteDeps } from "./routes";
 export { registerAuthRoutes } from "./routes";
 export {
   Auth,
-  parseBasicCredentials,
   parseCookie,
   requireAdmin,
   SESSION_COOKIE,

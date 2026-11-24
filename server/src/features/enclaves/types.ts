@@ -32,13 +32,6 @@ export interface EnclaveRecord {
   lastConflictAt: string | null;
 }
 
-export interface BuildEnclaveInput {
-  name: string;
-  baseUrl: string;
-  port: number;
-  target: BuildTarget;
-}
-
 export interface BuildEnclaveResponse {
   enclave: EnclaveRecord;
   fileName: string;
@@ -49,12 +42,6 @@ export interface EnclavePresence {
   activeSessions: number;
   lastSeenAt: string | null;
 }
-
-export const EMPTY_PRESENCE: EnclavePresence = {
-  connected: false,
-  activeSessions: 0,
-  lastSeenAt: null,
-};
 
 export interface EnclaveRow {
   id: string;
