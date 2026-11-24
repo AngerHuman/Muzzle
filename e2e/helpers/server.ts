@@ -59,7 +59,7 @@ async function waitFor(
  */
 export class E2eServer {
   private proc: ServerChild | undefined;
-  private cookie = "";
+  private token = "";
   private stdoutTail = new OutputTail();
   private stderrTail = new OutputTail();
   private port = 0;
@@ -163,12 +163,13 @@ export class E2eServer {
     if (response.status !== 200) {
       throw new Error(`login failed: ${response.status} ${await response.text()}`);
     }
-    this.cookie = (response.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const body = (await response.json()) as { token?: string };
+    this.token = body.token ?? "";
   }
 
   api(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
-    if (this.cookie) headers.set("cookie", this.cookie);
+    if (this.token) headers.set("authorization", `Bearer ${this.token}`);
     if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
     return fetch(`${this.baseUrl}${path}`, { ...init, headers });
   }

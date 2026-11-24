@@ -1,12 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  ApiError,
-  login as apiLogin,
-  logout as apiLogout,
-  fetchSession,
-  type SessionResponse,
-  UNAUTHORIZED_EVENT,
-} from "./api";
+import { ApiError, logout as apiLogout, fetchSession, UNAUTHORIZED_EVENT } from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
 import { Topbar } from "./components/Topbar";
@@ -138,15 +131,6 @@ export function App() {
     document.title = title;
   }, [auth.status, route]);
 
-  const handleLogin = useCallback(
-    async (password: string) => {
-      const session: SessionResponse = { ...(await apiLogin(password)), authenticated: true };
-      setAuth({ status: "authenticated", user: session.user });
-      navigate(route === "/secrets" ? "/secrets" : "/clients", { replace: true });
-    },
-    [navigate, route],
-  );
-
   const handleLogout = useCallback(async () => {
     try {
       await apiLogout();
@@ -167,12 +151,7 @@ export function App() {
   }
 
   if (auth.status === "anonymous") {
-    return (
-      <>
-        <LoginPage onLogin={handleLogin} />
-        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
-      </>
-    );
+    return <LoginPage />;
   }
 
   return (

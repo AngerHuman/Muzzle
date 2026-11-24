@@ -47,12 +47,26 @@ describe("health and authentication", () => {
     expect(body.user.name).toBe("operator");
   });
 
-  test("a cookie alone is not a credential", async () => {
+  test("a cookie alone authenticates (the pairing-link path)", async () => {
     const response = await fetch(`${ctx.baseUrl}/api/auth/session`, {
       headers: { cookie: ctx.cookie },
     });
-    expect(response.status).toBe(401);
-    expect(await response.json()).toEqual({ error: "Not authenticated." });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      authenticated: true,
+      user: expect.anything(),
+      expiresAt: expect.any(String),
+    });
+  });
+
+  test("a cross-site mutation with a cookie is blocked before the route", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/secrets`, {
+      method: "POST",
+      headers: { cookie: ctx.cookie, origin: "https://evil.example" },
+      body: JSON.stringify({ name: "x", secret: "y" }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Cross-site request blocked." });
   });
 
   test("session endpoint returns the authenticated user", async () => {
@@ -83,7 +97,7 @@ describe("health and authentication", () => {
     expect(body.authenticated).toBe(true);
   });
 
-  test("logout revokes the Bearer session", async () => {
+  test("logout revokes the session and clears the cookie", async () => {
     const login = await ctx.loginAttempt(ctx.password);
     const { token } = (await login.json()) as { token: string };
 
@@ -93,7 +107,7 @@ describe("health and authentication", () => {
     });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
-    expect(response.headers.has("set-cookie")).toBe(false);
+    expect(response.headers.get("set-cookie") ?? "").toContain("Max-Age=0");
 
     const after = await fetch(`${ctx.baseUrl}/api/auth/session`, {
       headers: { authorization: `Bearer ${token}` },
@@ -137,6 +151,79 @@ describe("health and authentication", () => {
     } finally {
       await memory.cleanup();
     }
+  });
+});
+
+describe("pairing links", () => {
+  test("issuing a link is an admin action", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/pair`, { method: "POST" });
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Not authenticated." });
+  });
+
+  test("a link redeems once for a session token and no cookie", async () => {
+    const issue = await fetch(`${ctx.baseUrl}/api/auth/pair`, {
+      method: "POST",
+      headers: { authorization: basicAuth() },
+    });
+    expect(issue.status).toBe(200);
+    expect(issue.headers.has("set-cookie")).toBe(false);
+
+    const { code, expires_in } = (await issue.json()) as {
+      code: string;
+      expires_in: number;
+    };
+    expect(code.length).toBeGreaterThan(20);
+    expect(expires_in).toBe(300);
+
+    const redeem = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    expect(redeem.status).toBe(200);
+    expect(redeem.headers.has("set-cookie")).toBe(false);
+
+    const body = (await redeem.json()) as { token: string; user: { name: string } };
+    expect(body.user.name).toBe("operator");
+
+    const session = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      headers: { authorization: `Bearer ${body.token}` },
+    });
+    expect(session.status).toBe(200);
+
+    const again = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    expect(again.status).toBe(401);
+    expect(await again.json()).toEqual({ error: "Pairing link is invalid or expired." });
+  });
+
+  test("unknown codes are rejected without touching the admin budget", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: "definitely-not-a-code" }),
+    });
+    expect(response.status).toBe(401);
+
+    const stillAdmin = await fetch(`${ctx.baseUrl}/api/auth/pair`, {
+      method: "POST",
+      headers: { authorization: basicAuth() },
+    });
+    expect(stillAdmin.status).toBe(200);
+  });
+
+  test("a missing code returns 400", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Pairing code is required." });
   });
 });
 

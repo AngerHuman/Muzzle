@@ -15,6 +15,9 @@ import {
   closeCodeFor,
   connectEnclave,
   connectWs,
+  cookieHeaders,
+  type ErrFrame,
+  isType,
   makeTestServer,
   type OkFrame,
   openEnclave,
@@ -28,7 +31,7 @@ import {
 
 const ctx = useTestServer();
 
-/** Connects an admin socket (the web BFF path: Bearer session token) and waits for its snapshot. */
+/** Connects an admin socket (a tool: Bearer session token) and waits for its snapshot. */
 async function connectAdmin(target: TestContext): Promise<WsConnection> {
   const admin = connectWs(adminWsUrl(target), { headers: bearerHeaders(target.token) });
   await admin.opened;
@@ -784,8 +787,18 @@ describe("admin WebSocket", () => {
     admin.close();
   });
 
-  test("admin WebSocket accepts the Bearer session token (web BFF path)", async () => {
+  test("admin WebSocket accepts the Bearer session token (tool path)", async () => {
     const admin = connectWs(adminWsUrl(ctx), { headers: bearerHeaders(ctx.token) });
+    await admin.opened;
+    const snapshot = await admin.waitFor<{ type: string }>((message) =>
+      isType(message, "snapshot"),
+    );
+    expect(snapshot.type).toBe("snapshot");
+    admin.close();
+  });
+
+  test("admin WebSocket accepts the pairing-link session cookie (browser path)", async () => {
+    const admin = connectWs(adminWsUrl(ctx), { headers: cookieHeaders(ctx) });
     await admin.opened;
     const snapshot = await admin.waitFor<{ type: string }>((message) =>
       isType(message, "snapshot"),

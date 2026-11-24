@@ -2,7 +2,6 @@ import type {
   BuildClientInput,
   BuildClientResponse,
   ClientRecord,
-  LoginResponse,
   SecretRecord,
   SessionUser,
 } from "./shared/types";
@@ -42,11 +41,7 @@ function notifyUnauthorized(response: Response) {
   }
 }
 
-async function request<T>(
-  path: string,
-  init?: RequestInit,
-  options?: { allowUnauthorized?: boolean },
-): Promise<T> {
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("content-type")) {
     headers.set("content-type", "application/json");
@@ -59,7 +54,7 @@ async function request<T>(
     cache: "no-store",
   });
 
-  if (!options?.allowUnauthorized) notifyUnauthorized(response);
+  notifyUnauthorized(response);
 
   if (!response.ok) {
     throw new ApiError(await errorMessage(response), response.status);
@@ -82,38 +77,32 @@ export async function fetchSession(): Promise<SessionResponse | null> {
   return (await response.json()) as SessionResponse;
 }
 
-export function login(password: string): Promise<LoginResponse> {
-  return request<LoginResponse>(
-    "/api/auth/login",
-    {
-      method: "POST",
-      body: JSON.stringify({ password }),
-    },
-    { allowUnauthorized: true },
-  );
-}
-
 export function logout(): Promise<{ ok: true }> {
   return request<{ ok: true }>("/api/auth/logout", { method: "POST" });
 }
 
 export function listClients(): Promise<ClientRecord[]> {
-  return request<ClientRecord[]>("/api/clients");
+  return request<ClientRecord[]>("/api/enclaves");
 }
 
 export function listSecrets(): Promise<SecretRecord[]> {
   return request<SecretRecord[]>("/api/secrets");
 }
 
-export function buildClient(input: BuildClientInput): Promise<BuildClientResponse> {
-  return request<BuildClientResponse>("/api/clients/build", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+export async function buildClient(input: BuildClientInput): Promise<BuildClientResponse> {
+  const response = await request<{ enclave: ClientRecord; fileName: string }>(
+    "/api/enclaves/build",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+
+  return { client: response.enclave, fileName: response.fileName };
 }
 
 export async function downloadClientArtifact(id: string): Promise<string> {
-  const response = await fetch(`/api/clients/${encodeURIComponent(id)}/download`, {
+  const response = await fetch(`/api/enclaves/${encodeURIComponent(id)}/download`, {
     credentials: "same-origin",
     cache: "no-store",
   });

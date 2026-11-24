@@ -400,6 +400,87 @@ async function main(): Promise<Metrics> {
     assert(body.user?.name, "missing user.name");
   });
 
+  await check("pairing link redeems once and keeps the bearer", async () => {
+    const issue = await api("/api/auth/pair", { method: "POST" });
+    assert(issue.ok, `issue status ${issue.status}`);
+    assert(!issue.headers.has("set-cookie"), "issuing a link must not set a cookie");
+
+    const { code, expires_in } = (await issue.json()) as { code?: string; expires_in?: number };
+    assert(typeof code === "string" && code.length > 20, "missing code");
+    assert(expires_in === 300, `unexpected expires_in ${expires_in}`);
+
+    const redeem = await fetch(`${base}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    assert(redeem.ok, `redeem status ${redeem.status}`);
+    assert(!redeem.headers.has("set-cookie"), "redeeming must not set a cookie");
+    const body = (await redeem.json()) as { token?: string };
+    assert(typeof body.token === "string" && body.token.length > 0, "missing token");
+
+    const again = await fetch(`${base}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    assert(again.status === 401, `second redeem status ${again.status}`);
+  });
+
+  let browserCookie = "";
+
+  await check("a link preview never spends the pairing code", async () => {
+    const issue = await api("/api/auth/pair", { method: "POST" });
+    const { code } = (await issue.json()) as { code: string };
+
+    const preview = await fetch(`${base}/auth/connect/${code}`, {
+      headers: { accept: "text/html" },
+    });
+    assert(preview.status === 200, `preview status ${preview.status}`);
+
+    const navigation = await fetch(`${base}/auth/connect/${code}`, {
+      headers: { accept: "text/html", "sec-fetch-mode": "navigate" },
+      redirect: "manual",
+    });
+    assert(navigation.status === 302, `navigation status ${navigation.status}`);
+    const setCookie = navigation.headers.get("set-cookie") ?? "";
+    assert(setCookie.includes("HttpOnly"), "cookie is not HttpOnly");
+    assert(setCookie.includes("SameSite=Lax"), "cookie is not SameSite=Lax");
+    browserCookie = setCookie.split(";")[0] ?? "";
+    assert(browserCookie.length > 20, "missing browser cookie");
+  });
+
+  await check("the browser cookie authenticates /api directly", async () => {
+    const response = await fetch(`${base}/api/auth/session`, {
+      headers: { cookie: browserCookie },
+    });
+    assert(response.ok, `status ${response.status}`);
+    const body = (await response.json()) as { authenticated?: boolean };
+    assert(body.authenticated === true, "missing authenticated:true");
+  });
+
+  await check("cross-site mutations with the cookie are blocked", async () => {
+    const response = await fetch(`${base}/api/secrets`, {
+      method: "POST",
+      headers: {
+        cookie: browserCookie,
+        origin: "https://evil.example",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    assert(response.status === 403, `status ${response.status}`);
+  });
+
+  await check("logout clears the browser cookie", async () => {
+    const response = await fetch(`${base}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: browserCookie, origin: base },
+    });
+    assert(response.ok, `status ${response.status}`);
+    assert((response.headers.get("set-cookie") ?? "").includes("Max-Age=0"), "cookie not cleared");
+  });
+
   await check("enclaves is an array", async () => {
     const body = await json<unknown>("/api/enclaves");
     assert(Array.isArray(body), "response is not an array");
