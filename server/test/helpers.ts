@@ -201,10 +201,10 @@ export function sendOp(
   connection.ws.send(JSON.stringify({ type: "op", opId, method, params }));
 }
 
-/** Waits for the single `ok`/`err` frame echoing `opId`. */
+/** Waits for the single `ok`/`err` frame echoing `opId` (`null` = protocol-level). */
 export function opResponse<T>(
   connection: WsConnection,
-  opId: number,
+  opId: number | null,
   timeoutMs = 2_000,
 ): Promise<T> {
   return connection.waitFor<T>(
