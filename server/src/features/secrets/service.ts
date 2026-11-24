@@ -65,7 +65,9 @@ function parseAllowedBins(raw: string): AllowedBins {
     return { kind: "invalid" };
   }
 
-  if (!Array.isArray(parsed) || parsed.length === 0) return { kind: "invalid" };
+  if (!Array.isArray(parsed)) return { kind: "invalid" };
+  // Any empty array is allow-all, however it was serialised (`[]`, `[ ]`).
+  if (parsed.length === 0) return { kind: "allow_all" };
   if (!parsed.every((item): item is string => typeof item === "string")) {
     return { kind: "invalid" };
   }

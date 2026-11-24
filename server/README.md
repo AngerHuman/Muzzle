@@ -684,8 +684,9 @@ ping'ами.
 `tools/list` от `capabilities` не перестраивается: MCP-клиенты кешируют список, а
 на старте сессия может быть ещё не готова — пустой список сломал бы запуск.
 Отсутствие `protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has
-no secrets protocol»). M3 добавит `"secrets.rest"` в welcome; клиентский путь
-остаётся дормантным и включается per-call capabilities-гейтом.
+no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и новый клиентский
+путь; старые бинари этот метод не содержат и на вызов получат
+`server does not support secrets.rest` от per-call capabilities-гейта.
 
 #### Конверт
 
@@ -786,9 +787,9 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome; клие�
 
 Новые секреты создаются с режимами `{plain:false, inject:true, rest:true}` и
 пустыми скоупами: такой секрет сразу инжектируем в **любой** бинарь. `plain`
-включается только явно. Нечитаемый `allowed_bins` (не `""`/`"[]"` и не JSON-массив
-строк) — fail-closed: `server_error` с `reason:"scope_corrupt"`, значение не
-отпускается.
+включается только явно. Нечитаемый `allowed_bins` (не пустая строка/пустой
+JSON-массив и не JSON-массив строк) — fail-closed: `server_error` с
+`reason:"scope_corrupt"`, значение не отпускается.
 
 #### Inject — это не containment
 
@@ -821,8 +822,8 @@ containment появится с серверным `rest` (M3), где знач�
 адресу (DNS-pin против rebinding), редакция секрета из ответа до truncation,
 капы размеров; upstream-ошибки — аддитивные коды (`upstream_timeout` и т. п.).
 Поток остаётся «один op → один `ok`/`err`» (async внутри сервера; in-flight
-cap становится нагрузочным). Клиентский путь дормантный и включается
-capabilities-гейтом.
+cap становится нагрузочным). Клиентский путь появится вместе с M3-методом:
+бинари, в которых его нет, получат отказ per-call capabilities-гейта.
 
 #### Кэш значений запрещён
 
