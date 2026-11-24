@@ -632,6 +632,10 @@ HTTP `400 {"error":"Unknown WebSocket path."}`.
 Сервер также шлёт WS ping-фреймы. Если за `MUZZLE_SESSION_TIMEOUT_MS` не было
 ни pong, ни сообщения — close `4408 heartbeat_timeout`.
 
+Клиентская сторона контракта (connect с Bearer, welcome → ready, app-level
+ping, close-код политика: `4401`/`4403` — терминально, остальное — реконнект
+с backoff) реализована в `clients/basic` — `src/enclave/session.ts`.
+
 ### Конфликт сессий (single active session)
 
 Инвариант «бинарь = хост» энфорсится на upgrade: при подключении к
