@@ -1,5 +1,8 @@
 import type { AppContext } from "../../core/context";
+import type { EnclaveOpsHandler as CoreEnclaveOpsHandler, OpsPeer } from "../../core/ops";
 import type { CloseReason } from "./types";
+
+export type { EnclaveOpsDescriptor, EnclaveOpsLimits } from "../../core/ops";
 
 export interface EnclaveIdentity {
   enclaveId: string;
@@ -13,7 +16,7 @@ export interface EnclaveIdentity {
  * Live connection as the domain sees it. No Bun types, no `.ws`: the WS
  * mechanics live in the adapter that created this object.
  */
-export interface EnclaveConnection {
+export interface EnclaveConnection extends OpsPeer {
   readonly identity: EnclaveIdentity;
   /** Set by the hub once the session row exists (`admit`). */
   sessionId: string;
@@ -33,29 +36,8 @@ export interface EnclaveConnection {
  */
 export type AdmitDecision = { type: "accept" } | { type: "conflict" };
 
-/** Limits the server advertises in `welcome.limits` (client mirrors them). */
-export interface EnclaveOpsLimits {
-  maxOpFrameBytes: number;
-  maxConcurrentOps: number;
-  opsPerWindow: number;
-  windowMs: number;
-  sessionStaleMs: number;
-}
-
-/** What the ops handler tells the hub to put in `welcome`. */
-export interface EnclaveOpsDescriptor {
-  protocolVersion: number;
-  capabilities: readonly string[];
-  limits: EnclaveOpsLimits;
-}
-
 /** The hub routes op messages to this handler; it never closes sockets. */
-export interface EnclaveOpsHandler {
-  describe(): EnclaveOpsDescriptor;
-  handle(conn: EnclaveConnection, payload: Record<string, unknown>): void;
-  /** An oversized frame; the handler owns the error code/message. */
-  oversize(conn: EnclaveConnection, bytes: number): void;
-}
+export type EnclaveOpsHandler = CoreEnclaveOpsHandler<EnclaveConnection>;
 
 export interface EnclaveTransportEvents {
   /** Slot arbitration happens here: one live connection per enclave. */

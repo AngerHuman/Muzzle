@@ -1,12 +1,15 @@
 import type { Database } from "bun:sqlite";
+import {
+  closeAllOpenSessionRows,
+  closeOpenEnclaveSessionRows,
+  closeSessionRow,
+  countSessionRows,
+  findSessionRow,
+  insertSessionRow,
+  listSessionRows,
+  touchSessionRow,
+} from "./repository";
 import type { NewSession, SessionFilter, SessionRecord, SessionRow } from "./types";
-
-const SESSION_SELECT = `
-  SELECT s.id, s.enclave_id, s.connected_at, s.disconnected_at, s.last_heartbeat_at,
-         s.remote_addr, s.user_agent, s.close_reason, c.name AS enclave_name
-  FROM sessions s
-  JOIN enclaves c ON c.id = s.enclave_id
-`;
 
 export function toSessionRecord(row: SessionRow): SessionRecord {
   const connectedMs = Date.parse(row.connected_at);
@@ -34,47 +37,22 @@ export function createSession(db: Database, session: NewSession): SessionRow {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  db.query(
-    `INSERT INTO sessions
-      (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
-       user_agent, close_reason)
-     VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)`,
-  ).run(id, session.enclaveId, now, now, session.remoteAddr, session.userAgent);
-
-  const row = getSessionRow(db, id);
-  if (!row) throw new Error("Session row disappeared after insert");
-  return row;
+  return insertSessionRow(db, id, session, now);
 }
 
 export function getSessionRow(db: Database, id: string): SessionRow | undefined {
-  return (db.query(`${SESSION_SELECT} WHERE s.id = ?`).get(id) as SessionRow | null) ?? undefined;
+  return findSessionRow(db, id);
 }
 
 export function listSessions(db: Database, filter: SessionFilter = {}): SessionRecord[] {
-  const where: string[] = [];
-  const values: Array<string | number> = [];
-
-  if (filter.enclaveId !== undefined) {
-    where.push("s.enclave_id = ?");
-    values.push(filter.enclaveId);
-  }
-  if (filter.active !== undefined) {
-    where.push(filter.active ? "s.disconnected_at IS NULL" : "s.disconnected_at IS NOT NULL");
-  }
-
   const requested = filter.limit ?? 100;
   const limit = Math.min(Math.max(Number.isFinite(requested) ? requested : 100, 1), 1_000);
-  const sql = `${SESSION_SELECT} ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-    ORDER BY s.connected_at DESC LIMIT ?`;
-  values.push(limit);
 
-  return (db.query(sql).all(...values) as SessionRow[]).map(toSessionRecord);
+  return listSessionRows(db, { ...filter, limit }).map(toSessionRecord);
 }
 
 export function touchSession(db: Database, id: string, now = new Date().toISOString()): void {
-  db.query(
-    "UPDATE sessions SET last_heartbeat_at = ? WHERE id = ? AND disconnected_at IS NULL",
-  ).run(now, id);
+  touchSessionRow(db, id, now);
 }
 
 export function closeSession(
@@ -83,14 +61,7 @@ export function closeSession(
   reason: string,
   now = new Date().toISOString(),
 ): boolean {
-  const result = db
-    .query(
-      `UPDATE sessions
-       SET disconnected_at = ?, close_reason = ?
-       WHERE id = ? AND disconnected_at IS NULL`,
-    )
-    .run(now, reason, id);
-  return result.changes > 0;
+  return closeSessionRow(db, id, reason, now) > 0;
 }
 
 export function closeAllOpenSessions(
@@ -98,13 +69,7 @@ export function closeAllOpenSessions(
   reason: string,
   now = new Date().toISOString(),
 ): number {
-  const result = db
-    .query(
-      `UPDATE sessions SET disconnected_at = ?, close_reason = ?
-       WHERE disconnected_at IS NULL`,
-    )
-    .run(now, reason);
-  return result.changes;
+  return closeAllOpenSessionRows(db, reason, now);
 }
 
 /**
@@ -117,19 +82,9 @@ export function closeOpenEnclaveSessions(
   reason: string,
   now = new Date().toISOString(),
 ): number {
-  const result = db
-    .query(
-      `UPDATE sessions SET disconnected_at = ?, close_reason = ?
-       WHERE enclave_id = ? AND disconnected_at IS NULL`,
-    )
-    .run(now, reason, enclaveId);
-  return result.changes;
+  return closeOpenEnclaveSessionRows(db, enclaveId, reason, now);
 }
 
 export function countSessions(db: Database, activeOnly = false): number {
-  const sql = activeOnly
-    ? "SELECT COUNT(*) AS count FROM sessions WHERE disconnected_at IS NULL"
-    : "SELECT COUNT(*) AS count FROM sessions";
-  const row = db.query(sql).get() as { count: number } | null;
-  return row?.count ?? 0;
+  return countSessionRows(db, activeOnly);
 }

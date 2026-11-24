@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
+import type { EnclaveOpsDescriptor, EnclaveOpsHandler, OpsPeer } from "../../core/ops";
 import { isRecord } from "../../core/validation";
-import { type EnclaveConnection, type EnclaveOpsDescriptor, type EnclaveOpsHandler } from "../hub";
 import { listSecretSummaries, revealSecret, type SecretRevealResult } from "./service";
 import { parseSecretKey } from "./validation";
 
@@ -63,7 +63,7 @@ const CODE_MESSAGES: Record<OpErrorCode, string> = {
 };
 
 interface OpContext {
-  conn: EnclaveConnection;
+  conn: OpsPeer;
   opId: number;
   params: Record<string, unknown>;
 }
@@ -96,7 +96,7 @@ function recentOps(
 function rateGate(
   opWindows: OpWindows,
   config: ServerConfig,
-  conn: EnclaveConnection,
+  conn: OpsPeer,
   now: number,
 ): number | null {
   const enclaveId = conn.identity.enclaveId;
@@ -111,12 +111,12 @@ function rateGate(
   return Math.max(1, config.opsWindowMs - (now - oldest));
 }
 
-function sendOpOk(conn: EnclaveConnection, opId: number, result: unknown): void {
+function sendOpOk(conn: OpsPeer, opId: number, result: unknown): void {
   conn.send({ type: "ok", opId, result });
 }
 
 function sendOpErr(
-  conn: EnclaveConnection,
+  conn: OpsPeer,
   opId: number | null,
   code: OpErrorCode,
   details?: Record<string, unknown>,
@@ -133,7 +133,7 @@ function sendOpErr(
 
 /** One shared, exhaustive mapping from `revealSecret` failures to op errors. */
 function sendRevealError(
-  conn: EnclaveConnection,
+  conn: OpsPeer,
   opId: number,
   revealed: Extract<SecretRevealResult, { error: string }>,
 ): void {
@@ -166,7 +166,7 @@ function sendRevealError(
 /** Sends the revealed value, mapping any failure to the frozen error registry. */
 function sendRevealed(
   db: Database,
-  conn: EnclaveConnection,
+  conn: OpsPeer,
   opId: number,
   key: string,
   mode: "plain" | "inject",
@@ -240,7 +240,7 @@ const OPS_METHODS: Record<OpsMethodName, (db: Database, ctx: OpContext) => void>
 
 function dispatchOp(
   db: Database,
-  conn: EnclaveConnection,
+  conn: OpsPeer,
   opId: number,
   method: string,
   params: Record<string, unknown>,
@@ -264,7 +264,7 @@ function handleOps(
   db: Database,
   opWindows: OpWindows,
   config: ServerConfig,
-  conn: EnclaveConnection,
+  conn: OpsPeer,
   payload: Record<string, unknown>,
 ): void {
   const opId = parseOpId(payload.opId);
