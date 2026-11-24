@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { startMuzzleServer } from "./app";
+import { type MuzzleServer, startMuzzleServer } from "./app";
 import type { ServerConfig } from "./core/config";
 
 export type { MuzzleServer } from "./app";
@@ -34,24 +34,28 @@ function startupBanner(config: ServerConfig, port: number): string {
   ].join("\n");
 }
 
+async function shutdown(
+  instance: MuzzleServer,
+  signal: string,
+  flag: { stopping: boolean },
+): Promise<void> {
+  if (flag.stopping) return;
+  flag.stopping = true;
+  console.log(`[muzzle-server] ${signal} received, shutting down`);
+  await instance.stop();
+  process.exit(0);
+}
+
 async function main(): Promise<void> {
   const instance = await startMuzzleServer();
   console.log(startupBanner(instance.config, instance.server.port ?? instance.config.port));
 
-  let stopping = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (stopping) return;
-    stopping = true;
-    console.log(`[muzzle-server] ${signal} received, shutting down`);
-    await instance.stop();
-    process.exit(0);
-  };
-
+  const flag = { stopping: false };
   process.on("SIGINT", () => {
-    void shutdown("SIGINT");
+    void shutdown(instance, "SIGINT", flag);
   });
   process.on("SIGTERM", () => {
-    void shutdown("SIGTERM");
+    void shutdown(instance, "SIGTERM", flag);
   });
 }
 

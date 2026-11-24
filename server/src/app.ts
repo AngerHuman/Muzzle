@@ -47,6 +47,33 @@ interface AppDeps {
   adminTransport: AdminWsTransport;
 }
 
+/**
+ * Runs `fn` in an HTTP request context when an id was minted (API/WS paths);
+ * a no-op for static requests. The guard → route → service pipeline (and
+ * error responses) then shares one AsyncLocalStorage store per request.
+ * Long-lived dependencies stay explicit in the composition root.
+ */
+function runWithRequestContext<T>(requestId: string | undefined, fn: () => T): T {
+  return requestId === undefined ? fn() : withAppContext({ kind: "http", requestId }, fn);
+}
+
+interface ServerHandle {
+  hub: Hub;
+  server: Bun.Server<SocketData>;
+  db: Database;
+}
+
+async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
+  if (flag.stopped) return;
+  flag.stopped = true;
+  handle.hub.shutdown();
+  try {
+    await handle.server.stop(true);
+  } finally {
+    handle.db.close();
+  }
+}
+
 /** Top-level HTTP composition: CORS, /ws/enclave + /ws/admin, API route table, static fallback. */
 class MuzzleApp {
   constructor(private readonly deps: AppDeps) {}
@@ -62,49 +89,60 @@ class MuzzleApp {
     const isApi = isApiPath(url.pathname);
     const requestId = isApi || isWs ? newRequestId() : undefined;
 
-    // Request-scoped context: the guard → route → service pipeline (and error
-    // responses) run inside one AsyncLocalStorage store per request. Long-lived
-    // dependencies stay explicit in the composition root.
-    const run = <T>(fn: () => T): T =>
-      requestId === undefined ? fn() : withAppContext({ kind: "http", requestId }, fn);
-
     let response: Response | undefined;
     try {
-      if (isWs) {
-        // The upgrade itself runs in an HTTP context so early 401/400/429
-        // responses carry x-request-id; WS events re-enter the socket's own
-        // context inside the hub's WS handler.
-        if (url.pathname === "/ws/enclave") {
-          response = await run(() => this.deps.enclaveTransport.upgrade(req, server));
-        } else if (url.pathname === "/ws/admin") {
-          response = await run(() => this.deps.adminTransport.upgrade(req, server));
-        } else {
-          response = run(() => errorJson("Unknown WebSocket path.", 400));
-        }
-        if (!response) return undefined;
-      } else if (isApi) {
-        const startedAt = performance.now();
-        response = await run(() =>
-          this.deps.router.handle(req, {
-            url,
-            ip: requestIp(server, req),
-          }),
-        );
-        const ms = (performance.now() - startedAt).toFixed(1);
-        // Access log. /api/health is polled by probes and would drown the log.
-        if (url.pathname !== "/api/health") {
-          console.log(
-            `[muzzle-server] ${req.method} ${url.pathname} ${response.status} ${ms}ms req=${requestId}`,
-          );
-        }
-      } else {
-        response = handleStaticRequest(req, url, this.deps.config);
-      }
+      if (isWs) response = await this.handleWs(url, req, server, requestId);
+      else if (isApi) response = await this.handleApi(url, req, server, requestId);
+      else response = handleStaticRequest(req, url, this.deps.config);
     } catch (error) {
-      response = run(() => errorResponse(error));
+      response = runWithRequestContext(requestId, () => errorResponse(error));
     }
 
-    return withCors(req, response, this.deps.config);
+    // A successful WS upgrade returns undefined: the socket is hijacked.
+    return response === undefined ? undefined : withCors(req, response, this.deps.config);
+  }
+
+  private async handleWs(
+    url: URL,
+    req: Request,
+    server: Bun.Server<SocketData>,
+    requestId: string | undefined,
+  ): Promise<Response | undefined> {
+    // The upgrade itself runs in an HTTP context so early 401/400/429
+    // responses carry x-request-id; WS events re-enter the socket's own
+    // context inside the hub's WS handler.
+    if (url.pathname === "/ws/enclave") {
+      return runWithRequestContext(requestId, () =>
+        this.deps.enclaveTransport.upgrade(req, server),
+      );
+    }
+    if (url.pathname === "/ws/admin") {
+      return runWithRequestContext(requestId, () => this.deps.adminTransport.upgrade(req, server));
+    }
+    return runWithRequestContext(requestId, () => errorJson("Unknown WebSocket path.", 400));
+  }
+
+  private async handleApi(
+    url: URL,
+    req: Request,
+    server: Bun.Server<SocketData>,
+    requestId: string | undefined,
+  ): Promise<Response> {
+    const startedAt = performance.now();
+    const response = await runWithRequestContext(requestId, () =>
+      this.deps.router.handle(req, {
+        url,
+        ip: requestIp(server, req),
+      }),
+    );
+    const ms = (performance.now() - startedAt).toFixed(1);
+    // Access log. /api/health is polled by probes and would drown the log.
+    if (url.pathname !== "/api/health") {
+      console.log(
+        `[muzzle-server] ${req.method} ${url.pathname} ${response.status} ${ms}ms req=${requestId}`,
+      );
+    }
+    return response;
   }
 }
 
@@ -190,17 +228,15 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     throw error;
   }
 
-  let stopped = false;
-  const stop = async (): Promise<void> => {
-    if (stopped) return;
-    stopped = true;
-    hub.shutdown();
-    try {
-      await server.stop(true);
-    } finally {
-      db.close();
-    }
-  };
+  const stopFlag = { stopped: false };
 
-  return { config, db, auth, hub, buildQueue, server, stop };
+  return {
+    config,
+    db,
+    auth,
+    hub,
+    buildQueue,
+    server,
+    stop: () => stopMuzzleServer({ hub, server, db }, stopFlag),
+  };
 }

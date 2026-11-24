@@ -36,19 +36,20 @@ interface Args {
   entry: string;
 }
 
+function argValue(argv: string[], name: string, fallback?: string): string | undefined {
+  const index = argv.indexOf(`--${name}`);
+  return index >= 0 ? argv[index + 1] : fallback;
+}
+
 function parseArgs(): Args {
   const argv = process.argv.slice(2);
-  const get = (name: string, fallback?: string) => {
-    const index = argv.indexOf(`--${name}`);
-    return index >= 0 ? argv[index + 1] : fallback;
-  };
-  const dir = get("dir", process.cwd()) ?? process.cwd();
+  const dir = argValue(argv, "dir", process.cwd()) ?? process.cwd();
   return {
-    label: get("label", basename(dir)) ?? basename(dir),
+    label: argValue(argv, "label", basename(dir)) ?? basename(dir),
     dir,
-    port: Number(get("port", "18112")),
-    password: get("password", "test") ?? "test",
-    entry: get("entry", "server/src/index.ts") ?? "server/src/index.ts",
+    port: Number(argValue(argv, "port", "18112")),
+    password: argValue(argv, "password", "test") ?? "test",
+    entry: argValue(argv, "entry", "server/src/index.ts") ?? "server/src/index.ts",
   };
 }
 
@@ -103,6 +104,15 @@ function envFor(extra: Record<string, string> = {}): Record<string, string> {
   } as Record<string, string>;
 }
 
+async function probeHealth(): Promise<boolean> {
+  try {
+    const response = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(500) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function startServer(extra: Record<string, string> = {}, measure = false): Promise<void> {
   const started = performance.now();
   const command = `exec bun ${JSON.stringify(args.entry)} >> ${JSON.stringify(logPath)} 2>&1`;
@@ -115,14 +125,9 @@ async function startServer(extra: Record<string, string> = {}, measure = false):
 
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(500) });
-      if (response.ok) {
-        if (measure) startupMs = Math.round(performance.now() - started);
-        return;
-      }
-    } catch {
-      // not up yet
+    if (await probeHealth()) {
+      if (measure) startupMs = Math.round(performance.now() - started);
+      return;
     }
     await Bun.sleep(10);
   }
@@ -189,38 +194,57 @@ function adminConnect(): WebSocket {
   return new WebSocket(wsAdminUrl(), { headers: { cookie } });
 }
 
+interface MessageWaiter {
+  ws: WebSocket;
+  predicate: (value: WsMessage) => boolean;
+  resolve: (value: WsMessage) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  onMessage: (event: MessageEvent) => void;
+  onClose: (event: CloseEvent) => void;
+}
+
+function parseWsMessage(data: unknown): WsMessage | undefined {
+  try {
+    return JSON.parse(String(data)) as WsMessage;
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanupWaiter(waiter: MessageWaiter): void {
+  clearTimeout(waiter.timer);
+  waiter.ws.removeEventListener("message", waiter.onMessage);
+  waiter.ws.removeEventListener("close", waiter.onClose);
+}
+
+function handleWaiterMessage(waiter: MessageWaiter, event: MessageEvent): void {
+  const value = parseWsMessage(event.data);
+  if (!value || !waiter.predicate(value)) return;
+  cleanupWaiter(waiter);
+  waiter.resolve(value);
+}
+
+function handleWaiterClose(waiter: MessageWaiter, event: CloseEvent): void {
+  cleanupWaiter(waiter);
+  waiter.reject(new Error(`WebSocket closed while waiting: ${event.code} ${event.reason}`));
+}
+
 function waitForMessage(
   ws: WebSocket,
   predicate: (value: WsMessage) => boolean,
   timeoutMs = 5_000,
 ): Promise<WsMessage> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
+    const waiter = { ws, predicate, resolve, reject } as MessageWaiter;
+    waiter.onMessage = handleWaiterMessage.bind(null, waiter);
+    waiter.onClose = handleWaiterClose.bind(null, waiter);
+    waiter.timer = setTimeout(() => {
+      cleanupWaiter(waiter);
       reject(new Error("timeout waiting for WebSocket message"));
     }, timeoutMs);
-    const onMessage = (event: MessageEvent) => {
-      try {
-        const value = JSON.parse(String(event.data)) as WsMessage;
-        if (predicate(value)) {
-          cleanup();
-          resolve(value);
-        }
-      } catch {
-        // ignore non-JSON frames
-      }
-    };
-    const onClose = (event: CloseEvent) => {
-      cleanup();
-      reject(new Error(`WebSocket closed while waiting: ${event.code} ${event.reason}`));
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      ws.removeEventListener("message", onMessage);
-      ws.removeEventListener("close", onClose);
-    };
-    ws.addEventListener("message", onMessage);
-    ws.addEventListener("close", onClose);
+    ws.addEventListener("message", waiter.onMessage);
+    ws.addEventListener("close", waiter.onClose);
   });
 }
 
@@ -308,13 +332,15 @@ async function measureLatency(): Promise<{ p50: number; p95: number; mean: numbe
     samples.push(performance.now() - started);
   }
   samples.sort((a, b) => a - b);
-  const percentile = (p: number) =>
-    samples[Math.min(samples.length - 1, Math.floor(p * samples.length))];
   return {
-    p50: Number(percentile(0.5).toFixed(2)),
-    p95: Number(percentile(0.95).toFixed(2)),
+    p50: Number(percentile(samples, 0.5).toFixed(2)),
+    p95: Number(percentile(samples, 0.95).toFixed(2)),
     mean: Number((samples.reduce((a, b) => a + b, 0) / samples.length).toFixed(2)),
   };
+}
+
+function percentile(sortedSamples: number[], p: number): number {
+  return sortedSamples[Math.min(sortedSamples.length - 1, Math.floor(p * sortedSamples.length))];
 }
 
 async function rss(): Promise<number | null> {

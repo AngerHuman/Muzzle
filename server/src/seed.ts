@@ -134,6 +134,10 @@ export interface SeedResult {
   sessions: number;
 }
 
+function isoAt(now: number, offsetMs: number): string {
+  return new Date(now + offsetMs).toISOString();
+}
+
 /**
  * Inserts the demo dataset used by the UI mock. Refuses to touch a non-empty
  * database unless `force` is set; with `force` the three demo tables are reset.
@@ -180,8 +184,7 @@ export async function seedDemo(
   );
 
   const now = Date.now();
-  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
-  const createdAt = iso(-45 * 24 * 60 * 60 * 1000);
+  const createdAt = isoAt(now, -45 * 24 * 60 * 60 * 1000);
 
   db.transaction(() => {
     for (const secret of DEMO_SECRETS) {
@@ -217,9 +220,9 @@ export async function seedDemo(
     insertSession.run(
       crypto.randomUUID(),
       "cl_7f3a91c2",
-      iso(-25 * 60 * 1000),
+      isoAt(now, -25 * 60 * 1000),
       null,
-      iso(-30 * 1000),
+      isoAt(now, -30 * 1000),
       "192.168.1.42",
       "muzzle-demo/0.1",
       null,
@@ -227,9 +230,9 @@ export async function seedDemo(
     insertSession.run(
       crypto.randomUUID(),
       "cl_b28e0d44",
-      iso(-2 * 60 * 60 * 1000),
-      iso(-110 * 60 * 1000),
-      iso(-111 * 60 * 1000),
+      isoAt(now, -2 * 60 * 60 * 1000),
+      isoAt(now, -110 * 60 * 1000),
+      isoAt(now, -111 * 60 * 1000),
       "10.0.0.18",
       "muzzle-demo/0.1",
       "enclave_closed",
@@ -237,9 +240,9 @@ export async function seedDemo(
     insertSession.run(
       crypto.randomUUID(),
       "cl_19aa63f0",
-      iso(-26 * 60 * 60 * 1000),
-      iso(-25 * 60 * 60 * 1000),
-      iso(-25.5 * 60 * 60 * 1000),
+      isoAt(now, -26 * 60 * 60 * 1000),
+      isoAt(now, -25 * 60 * 60 * 1000),
+      isoAt(now, -25.5 * 60 * 60 * 1000),
       "10.0.0.24",
       "muzzle-demo/0.1",
       "enclave_closed",
