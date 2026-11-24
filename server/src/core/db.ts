@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-export const SCHEMA = `
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS secrets (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
@@ -68,7 +68,7 @@ export function openDatabase(path: string): Database {
   return db;
 }
 
-export function countRows(db: Database, table: "secrets" | "enclaves" | "sessions"): number {
+function countRows(db: Database, table: "secrets" | "enclaves" | "sessions"): number {
   const row = db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number } | null;
   return row?.count ?? 0;
 }
