@@ -25,13 +25,11 @@ describe("enclaves API", () => {
     expect(built.enclave.status).toBe("active");
     expect(built.enclave.token.startsWith("••••••••")).toBe(true);
     expect(built.enclave.token).toHaveLength(16);
-    expect(built.enclave.token).not.toContain(built.token);
-    expect(built.token.startsWith("ag_live_")).toBe(true);
     expect(built.enclave.sizeBytes).toBeGreaterThan(0);
     expect(built.enclave.downloads).toBe(0);
     expect(built.fileName).toContain(built.enclave.name);
-    expect(built.fileName.endsWith(built.token.slice(-8))).toBe(true);
-    expect(JSON.stringify(built.enclave)).not.toContain(built.token);
+    // The mTLS private key must never leak into API records.
+    expect(JSON.stringify(built.enclave)).not.toContain(built.credentials.clientKey);
 
     const list = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
     expect(Array.isArray(list)).toBe(true);
@@ -52,12 +50,21 @@ describe("enclaves API", () => {
     const artifact = (await response.json()) as {
       mock: boolean;
       enclave: { id: string };
-      runtime: { token: string; tokenEmbedded: boolean };
+      runtime: {
+        protocol: string;
+        enclaveTcpPort: number;
+        clientCert: string;
+        clientKey: string;
+        serverCert: string;
+      };
     };
     expect(artifact.mock).toBe(true);
     expect(artifact.enclave.id).toBe(built.enclave.id);
-    expect(artifact.runtime.token).toBe(built.token);
-    expect(artifact.runtime.tokenEmbedded).toBe(true);
+    expect(artifact.runtime.protocol).toBe("muzzle-tcp-v1");
+    expect(artifact.runtime.enclaveTcpPort).toBe(ctx.tcpPort);
+    expect(artifact.runtime.clientCert).toBe(built.credentials.clientCert);
+    expect(artifact.runtime.clientKey).toBe(built.credentials.clientKey);
+    expect(artifact.runtime.serverCert).toBe(ctx.serverCert);
 
     const list = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
     const stored = list.find((enclave) => enclave.id === built.enclave.id);

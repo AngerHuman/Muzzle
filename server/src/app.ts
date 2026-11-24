@@ -6,13 +6,14 @@ import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
+import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import { Auth, registerAuthRoutes } from "./features/auth";
 import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
 import {
   AdminWsTransport,
   createHubWsHandler,
-  EnclaveWsTransport,
+  EnclaveTcpTransport,
   Hub,
   type SocketData,
 } from "./features/hub";
@@ -33,6 +34,10 @@ export interface MuzzleServer {
   auth: Auth;
   hub: Hub;
   buildQueue: BuildQueue;
+  /** Server TLS certificate; pinned into every enclave binary at build time. */
+  serverCertificate: ServerCertificate;
+  /** Bound enclave TCP (mTLS) port. */
+  enclaveTcpPort: number;
   server: Bun.Server<SocketData>;
   stop(): Promise<void>;
 }
@@ -43,7 +48,6 @@ interface AppDeps {
   auth: Auth;
   hub: Hub;
   router: Router;
-  enclaveTransport: EnclaveWsTransport;
   adminTransport: AdminWsTransport;
 }
 
@@ -59,6 +63,7 @@ function runWithRequestContext<T>(requestId: string | undefined, fn: () => T): T
 
 interface ServerHandle {
   hub: Hub;
+  enclaveTransport: EnclaveTcpTransport;
   server: Bun.Server<SocketData>;
   db: Database;
 }
@@ -66,6 +71,7 @@ interface ServerHandle {
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
   if (flag.stopped) return;
   flag.stopped = true;
+  handle.enclaveTransport.shutdown();
   handle.hub.shutdown();
   try {
     await handle.server.stop(true);
@@ -111,13 +117,14 @@ class MuzzleApp {
     // The upgrade itself runs in an HTTP context so early 401/400/429
     // responses carry x-request-id; WS events re-enter the socket's own
     // context inside the hub's WS handler.
-    if (url.pathname === "/ws/enclave") {
-      return runWithRequestContext(requestId, () =>
-        this.deps.enclaveTransport.upgrade(req, server),
-      );
-    }
     if (url.pathname === "/ws/admin") {
       return runWithRequestContext(requestId, () => this.deps.adminTransport.upgrade(req, server));
+    }
+    // Enclave channels moved to the dedicated mTLS TCP port (muzzle-tcp-v1).
+    if (url.pathname === "/ws/enclave") {
+      return runWithRequestContext(requestId, () =>
+        errorJson("Enclave channels use the dedicated TCP port, not WebSocket.", 400),
+      );
     }
     return runWithRequestContext(requestId, () => errorJson("Unknown WebSocket path.", 400));
   }
@@ -150,7 +157,23 @@ class MuzzleApp {
  * Opens the database, reconciles sessions left open by a crash, optionally
  * seeds data, and starts the HTTP + WebSocket server.
  */
+/**
+ * The enclave TCP channel needs Bun.listen TLS + getPeerX509Certificate,
+ * which only work from Bun 1.4.5 (on 1.4.0–1.4.4 the TLS listener silently
+ * stays plaintext). Fail fast with a clear message instead of a dead channel.
+ */
+function requireBunVersion(): void {
+  const [major = 0, minor = 0, patch = 0] = Bun.version.split(".").map(Number);
+  const ok = major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 5)));
+  if (!ok) {
+    throw new Error(
+      `Muzzle requires Bun >= 1.4.5 for the enclave mTLS TCP channel (muzzle-tcp-v1); running ${Bun.version}.`,
+    );
+  }
+}
+
 export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promise<MuzzleServer> {
+  requireBunVersion();
   const config = loadConfig(overrides);
   const db = openDatabase(config.dbPath);
   // Sessions left open by a crash are closed before the server accepts traffic.
@@ -175,13 +198,25 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     await seedDemo(db);
   }
 
+  const serverCertificate = ensureServerCertificate(config);
+  if (serverCertificate.source === "generated") {
+    console.warn(
+      `[muzzle-server] no MUZZLE_TLS_CERT_PATH/KEY_PATH set: using the self-signed server ` +
+        `certificate persisted next to the DB (fingerprint ${serverCertificate.fingerprint}). ` +
+        `Enclave binaries pin this cert at build time; configure MUZZLE_TLS_CERT_PATH for production.`,
+    );
+  }
   const auth = new Auth(db, config);
   const ops = createSecretsOpsHandler(db, config);
   const hub = new Hub(db, config, ops);
-  const enclaveTransport = new EnclaveWsTransport({
+  const enclaveTransport = new EnclaveTcpTransport({
     auth,
     db,
     events: hub,
+    serverCertPem: serverCertificate.certPem,
+    serverKeyPem: serverCertificate.keyPem,
+    host: config.enclaveTcpHost,
+    port: config.enclaveTcpPort,
     maxOpFrameBytes: config.opsFrameBytes,
     sessionStaleMs: config.sessionStaleMs,
   });
@@ -191,13 +226,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
 
   registerHealthRoutes(router, { config });
   registerAuthRoutes(router, { auth });
-  registerEnclaveRoutes(router, {
-    config,
-    db,
-    auth,
-    buildQueue,
-    runtime: hub,
-  });
   registerSecretRoutes(router, { db, auth, events: hub });
   registerSessionRoutes(router, { db, auth });
   registerStatsRoutes(router, {
@@ -206,14 +234,19 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     connectedEnclaves: () => hub.connectedEnclaveCount(),
   });
 
-  const app = new MuzzleApp({ config, db, auth, hub, router, enclaveTransport, adminTransport });
+  const app = new MuzzleApp({ config, db, auth, hub, router, adminTransport });
+  const tls =
+    config.tlsCertPath && config.tlsKeyPath
+      ? { cert: Bun.file(config.tlsCertPath), key: Bun.file(config.tlsKeyPath) }
+      : undefined;
 
   let server: Bun.Server<SocketData>;
   try {
     server = Bun.serve<SocketData>({
       port: config.port,
+      tls,
       fetch: (req, socketServer) => app.handle(req, socketServer),
-      websocket: createHubWsHandler({ enclave: enclaveTransport, admin: adminTransport }),
+      websocket: createHubWsHandler({ admin: adminTransport }),
       error(error) {
         console.error(`[muzzle-server] unhandled server error: ${error.message}`);
         return Response.json(
@@ -228,6 +261,34 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     throw error;
   }
 
+  // The enclave channel: dedicated TCP listener with mutual TLS. Started after
+  // the HTTP server so a bind failure shuts everything down cleanly.
+  let enclaveTcpPort: number;
+  try {
+    enclaveTcpPort = enclaveTransport.start();
+  } catch (error) {
+    enclaveTransport.shutdown();
+    hub.shutdown();
+    void server.stop(true);
+    db.close();
+    throw error;
+  }
+  console.log(
+    `[muzzle-server] enclave mTLS TCP listener on ${config.enclaveTcpHost}:${enclaveTcpPort}`,
+  );
+
+  // Enclave routes are registered after the TCP listener is bound so builds
+  // embed the real enclave port, not the configured (possibly ephemeral) one.
+  registerEnclaveRoutes(router, {
+    config,
+    db,
+    auth,
+    buildQueue,
+    runtime: hub,
+    serverCertificate,
+    enclaveTcpPort,
+  });
+
   const stopFlag = { stopped: false };
 
   return {
@@ -236,7 +297,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     auth,
     hub,
     buildQueue,
+    serverCertificate,
+    enclaveTcpPort,
     server,
-    stop: () => stopMuzzleServer({ hub, server, db }, stopFlag),
+    stop: () => stopMuzzleServer({ hub, enclaveTransport, server, db }, stopFlag),
   };
 }

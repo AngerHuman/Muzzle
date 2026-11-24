@@ -7,6 +7,7 @@ const ROW: EnclaveRow = {
   name: "test-enclave",
   token_hash: "hash",
   token_prefix: "abcd1234",
+  cert_fingerprint: "fp",
   base_url: "http://127.0.0.1:8081",
   target: "bun-linux-x64",
   artifact_path: "/tmp/muzzle-test",

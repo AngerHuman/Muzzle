@@ -10,7 +10,7 @@ export type {
   EnclaveTransportEvents,
 } from "./ports";
 export { Hub } from "./service";
+export { EnclaveTcpTransport } from "./transport-tcp-enclave";
 export { AdminWsTransport } from "./transport-ws-admin";
-export { EnclaveWsTransport } from "./transport-ws-enclave";
 export type { SocketData } from "./types";
 export { createHubWsHandler } from "./ws-handler";

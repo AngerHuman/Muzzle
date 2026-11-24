@@ -3,13 +3,32 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerConfig } from "../src/core/config";
+import {
+  encodeFrame,
+  FRAME_BYE,
+  FrameParser,
+  FrameTooLarge,
+  frameTypeForPayload,
+} from "../src/core/frame";
 import type { BuildEnclaveResponse, EnclaveRecord } from "../src/features/enclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
+
+export interface MockEnclaveCredentials {
+  enclaveId: string;
+  clientCert: string;
+  clientKey: string;
+  serverCert: string;
+  tcpPort: number;
+}
 
 export interface TestContext {
   instance: MuzzleServer;
   baseUrl: string;
   wsUrl: string;
+  /** Bound enclave mTLS TCP port. */
+  tcpPort: number;
+  /** Server TLS certificate PEM (pin). */
+  serverCert: string;
   dir: string;
   staticDir: string;
   password: string;
@@ -19,13 +38,14 @@ export interface TestContext {
   loginAttempt(password: string): Promise<Response>;
   buildMockEnclave(name?: string): Promise<{
     enclave: EnclaveRecord;
-    token: string;
+    credentials: MockEnclaveCredentials;
     fileName: string;
   }>;
   cleanup(): Promise<void>;
 }
 
 const TEST_PASSWORD = "test-password";
+const credentialsByEnclaveId = new Map<string, MockEnclaveCredentials>();
 
 export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Promise<TestContext> {
   const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-test-"));
@@ -40,6 +60,7 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
 
   const instance = await startMuzzleServer({
     port: 0,
+    enclaveTcpPort: 0,
     password: TEST_PASSWORD,
     dbPath: join(dir, "muzzle.db"),
     artifactDir: join(dir, "artifacts"),
@@ -63,6 +84,8 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
     instance,
     baseUrl,
     wsUrl: `ws://127.0.0.1:${port}`,
+    tcpPort: instance.enclaveTcpPort,
+    serverCert: instance.serverCertificate.certPem,
     dir,
     staticDir,
     password: overrides.password ?? TEST_PASSWORD,
@@ -111,10 +134,26 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
         throw new Error(`Download failed: ${artifactResponse.status}`);
       }
 
-      const artifact = (await artifactResponse.json()) as { runtime: { token: string } };
+      const artifact = (await artifactResponse.json()) as {
+        runtime: {
+          enclaveTcpPort: number;
+          clientCert: string;
+          clientKey: string;
+          serverCert: string;
+        };
+      };
+      const credentials: MockEnclaveCredentials = {
+        enclaveId: body.enclave.id,
+        clientCert: artifact.runtime.clientCert,
+        clientKey: artifact.runtime.clientKey,
+        serverCert: artifact.runtime.serverCert,
+        tcpPort: artifact.runtime.enclaveTcpPort || ctx.tcpPort,
+      };
+      credentialsByEnclaveId.set(credentials.enclaveId, credentials);
+
       return {
         enclave: body.enclave,
-        token: artifact.runtime.token,
+        credentials,
         fileName: body.fileName,
       };
     },
@@ -130,8 +169,6 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
 /**
  * The standard per-file test server: starts in beforeAll, logs in before
  * each test (unless `{ login: false }`), and is torn down in afterAll.
- * The returned TestContext forwards to the server created inside beforeAll,
- * so every member reads as usual at call sites inside tests.
  */
 export function useTestServer(
   overrides: Partial<ServerConfig> = {},
@@ -162,12 +199,17 @@ export function useTestServer(
   });
 }
 
-export interface WsConnection {
-  ws: WebSocket;
+/** A live enclave TCP channel in tests; `send` writes one binary frame. */
+export interface TcpConnection {
+  socket: Bun.Socket<undefined>;
   messages: unknown[];
   opened: Promise<void>;
   closed: Promise<{ code: number; reason: string }>;
   waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs?: number): Promise<T>;
+  /** Sends one binary frame with a JSON-object payload. */
+  send(payload: Record<string, unknown>): void;
+  /** Sends one binary frame with a raw (possibly non-JSON) payload text. */
+  sendRaw(text: string, type?: number): void;
   close(code?: number, reason?: string): void;
 }
 
@@ -191,19 +233,19 @@ export function isType(message: unknown, type: string): boolean {
   );
 }
 
-/** Sends one Ops v1 request frame. */
+/** Sends one Ops v1 request frame over the enclave TCP channel. */
 export function sendOp(
-  connection: WsConnection,
+  connection: TcpConnection,
   opId: number,
   method: string,
   params: Record<string, unknown> = {},
 ): void {
-  connection.ws.send(JSON.stringify({ type: "op", opId, method, params }));
+  connection.send({ type: "op", opId, method, params });
 }
 
 /** Waits for the single `ok`/`err` frame echoing `opId` (`null` = protocol-level). */
 export function opResponse<T>(
-  connection: WsConnection,
+  connection: TcpConnection,
   opId: number | null,
   timeoutMs = 2_000,
 ): Promise<T> {
@@ -215,35 +257,196 @@ export function opResponse<T>(
   );
 }
 
-/** Connects an enclave socket and resolves once its `welcome` arrived. */
+function resolveCredentials(input: string | MockEnclaveCredentials): MockEnclaveCredentials {
+  if (typeof input !== "string") return input;
+  const found = credentialsByEnclaveId.get(input);
+  if (!found) {
+    throw new Error("Unknown enclave id: pass MockEnclaveCredentials or buildMockEnclave first");
+  }
+  return found;
+}
+
+interface ConnectOpts {
+  /** Override the client certificate (e.g. a rogue one). */
+  clientCert?: string;
+  clientKey?: string;
+  /** Override the pinned server certificate (e.g. a rogue server). */
+  serverCert?: string;
+  /** Present no client certificate at all. */
+  noClientCert?: boolean;
+}
+
+/**
+ * Opens an enclave mTLS TCP connection and resolves once `welcome` arrived.
+ * Raw frames are parsed with the shared `muzzle-tcp-v1` framing.
+ */
 export async function openEnclave(
-  wsUrl: string,
-  token: string,
-): Promise<{ connection: WsConnection; welcome: Record<string, unknown> }> {
-  const connection = connectWs(`${wsUrl}/ws/enclave`, { headers: bearerHeaders(token) });
-  await connection.opened;
+  ctx: TestContext,
+  credentialsInput: string | MockEnclaveCredentials,
+  opts: ConnectOpts = {},
+): Promise<{ connection: TcpConnection; welcome: Record<string, unknown> }> {
+  const credentials = resolveCredentials(credentialsInput);
+  const connection = await connectEnclaveTcp(ctx, credentials, opts);
   const welcome = await connection.waitFor<Record<string, unknown>>((message) =>
     isType(message, "welcome"),
   );
   return { connection, welcome };
 }
 
-/** Builds a mock enclave through the admin API, then opens its socket. */
+/** Low-level connect; resolves on TLS open, before any frame. */
+export function connectEnclaveTcp(
+  ctx: TestContext,
+  credentialsInput: string | MockEnclaveCredentials,
+  opts: ConnectOpts = {},
+): Promise<TcpConnection> {
+  const credentials = resolveCredentials(credentialsInput);
+
+  const messages: unknown[] = [];
+  const parser = new FrameParser(1_048_576);
+  let openedResolve!: () => void;
+  let openedReject!: (error: Error) => void;
+  let closedResolve!: (close: { code: number; reason: string }) => void;
+  const opened = new Promise<void>((resolve, reject) => {
+    openedResolve = resolve;
+    openedReject = reject;
+  });
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+    closedResolve = resolve;
+  });
+  let bye: { code: number; reason: string } | undefined;
+  let selfBye: { code: number; reason: string } | undefined;
+
+  return Bun.connect({
+    hostname: "127.0.0.1",
+    port: credentials.tcpPort || ctx.tcpPort,
+    tls: {
+      ...(opts.noClientCert
+        ? {}
+        : {
+            cert: opts.clientCert ?? credentials.clientCert,
+            key: opts.clientKey ?? credentials.clientKey,
+          }),
+      ca: opts.serverCert ?? credentials.serverCert,
+      serverName: "127.0.0.1",
+      rejectUnauthorized: true,
+    },
+    socket: {
+      open(socket) {
+        openedResolve();
+        void socket;
+      },
+      data(_socket, chunk) {
+        let frames: ReturnType<FrameParser["push"]>;
+        try {
+          frames = parser.push(chunk);
+        } catch (error) {
+          if (error instanceof FrameTooLarge) {
+            closedResolve({ code: 1009, reason: "frame_too_large" });
+            return;
+          }
+          throw error;
+        }
+        for (const frame of frames) {
+          if (frame.type === FRAME_BYE) {
+            try {
+              const parsed = JSON.parse(frame.payloadText) as { code?: number; reason?: string };
+              bye = {
+                code: typeof parsed.code === "number" ? parsed.code : 1002,
+                reason: typeof parsed.reason === "string" ? parsed.reason : "bye",
+              };
+            } catch {
+              bye = { code: 1002, reason: "bye" };
+            }
+            continue;
+          }
+          try {
+            messages.push(JSON.parse(frame.payloadText));
+          } catch {
+            messages.push(frame.payloadText);
+          }
+        }
+      },
+      close() {
+        closedResolve(bye ?? selfBye ?? { code: 1006, reason: "closed" });
+      },
+      error(socket, error) {
+        openedReject(new Error(`enclave tcp error: ${error.message}`));
+        void socket;
+      },
+    },
+  }).then((socket) => {
+    const connection: TcpConnection = {
+      socket,
+      messages,
+      opened,
+      closed,
+      async waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs = 2_000): Promise<T> {
+        const started = Date.now();
+        while (Date.now() - started < timeoutMs) {
+          const found = messages.find(predicate);
+          if (found !== undefined) return found as T;
+          await Bun.sleep(5);
+        }
+        throw new Error(`Timed out waiting for a TCP message: ${JSON.stringify(messages)}`);
+      },
+      send(payload) {
+        socket.write(encodeFrame(frameTypeForPayload(payload), payload));
+      },
+      sendRaw(text, type = 0x02) {
+        const frame = Buffer.allocUnsafe(5 + Buffer.byteLength(text, "utf8"));
+        const body = Buffer.from(text, "utf8");
+        frame.writeUInt32BE(1 + body.length, 0);
+        frame.writeUInt8(type, 4);
+        body.copy(frame, 5);
+        socket.write(frame);
+      },
+      close(code = 1000, reason = "done") {
+        selfBye = { code, reason };
+        try {
+          socket.write(encodeFrame(FRAME_BYE, { code, reason }));
+        } catch {
+          // Already gone.
+        }
+        socket.end();
+      },
+    };
+    return connection;
+  });
+}
+
+/**
+ * Runs an enclave TCP connect expecting the server to close it; resolves with
+ * the `bye` code/reason (or `1006` when the socket drops without one).
+ */
+export async function closeCodeForEnclave(
+  ctx: TestContext,
+  credentialsInput: string | MockEnclaveCredentials,
+  opts: ConnectOpts = {},
+): Promise<{ code: number; reason: string }> {
+  const connection = await connectEnclaveTcp(ctx, credentialsInput, opts);
+  return connection.closed;
+}
+
+/** Builds a mock enclave through the admin API, then opens its mTLS TCP channel. */
 export async function connectEnclave(ctx: TestContext): Promise<{
-  connection: WsConnection;
-  token: string;
+  connection: TcpConnection;
+  credentials: MockEnclaveCredentials;
   enclaveId: string;
   welcome: Record<string, unknown>;
 }> {
   const built = await ctx.buildMockEnclave();
-  const { connection, welcome } = await openEnclave(ctx.wsUrl, built.token);
-  return { connection, token: built.token, enclaveId: built.enclave.id, welcome };
+  const { connection, welcome } = await openEnclave(ctx, built.credentials);
+  return {
+    connection,
+    credentials: built.credentials,
+    enclaveId: built.enclave.id,
+    welcome,
+  };
 }
 
-const trackedConnections: WsConnection[] = [];
+const trackedConnections: TcpConnection[] = [];
 
-/** Registers a socket for the suite's `afterEach` close, so tests don't repeat it. */
-export function trackConnection(connection: WsConnection): WsConnection {
+export function trackConnection(connection: TcpConnection): TcpConnection {
   trackedConnections.push(connection);
   return connection;
 }
@@ -255,22 +458,18 @@ export async function closeTrackedConnections(): Promise<void> {
   }
 }
 
-export function connectWs(
-  url: string,
-  options?: { headers?: Record<string, string> },
-): WsConnection {
-  const ws = new WebSocket(url, options);
-  const messages: unknown[] = [];
+/** Raw WS connection (admin channel); messages arrive as parsed JSON. */
+export interface WsConnection {
+  ws: WebSocket;
+  messages: unknown[];
+  opened: Promise<void>;
+  closed: Promise<{ code: number; reason: string }>;
+  waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs?: number): Promise<T>;
+  close(code?: number, reason?: string): void;
+}
 
-  ws.addEventListener("message", (event) => {
-    try {
-      messages.push(JSON.parse(String(event.data)));
-    } catch {
-      messages.push(event.data);
-    }
-  });
-
-  const opened = new Promise<void>((resolve, reject) => {
+function waitSocketOpen(ws: WebSocket): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("WebSocket open timeout")), 2_000);
     ws.addEventListener(
       "open",
@@ -289,18 +488,36 @@ export function connectWs(
       { once: true },
     );
   });
+}
 
-  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+function waitSocketClosed(ws: WebSocket): Promise<{ code: number; reason: string }> {
+  return new Promise<{ code: number; reason: string }>((resolve) => {
     ws.addEventListener("close", (event) => {
       resolve({ code: event.code, reason: event.reason });
     });
+  });
+}
+
+export function connectWs(
+  url: string,
+  options?: { headers?: Record<string, string> },
+): WsConnection {
+  const ws = new WebSocket(url, options);
+  const messages: unknown[] = [];
+
+  ws.addEventListener("message", (event) => {
+    try {
+      messages.push(JSON.parse(String(event.data)));
+    } catch {
+      messages.push(event.data);
+    }
   });
 
   return {
     ws,
     messages,
-    opened,
-    closed,
+    opened: waitSocketOpen(ws),
+    closed: waitSocketClosed(ws),
     async waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs = 2_000): Promise<T> {
       const started = Date.now();
       while (Date.now() - started < timeoutMs) {
@@ -337,11 +554,6 @@ export function closeCodeFor(
 /** Admin WS endpoint: auth travels in headers (cookie or Basic), never the URL. */
 export function adminWsUrl(ctx: TestContext): string {
   return `${ctx.wsUrl}/ws/admin`;
-}
-
-/** Enclave WS endpoint headers: `Authorization: Bearer <token>`. */
-export function bearerHeaders(token: string): Record<string, string> {
-  return { authorization: `Bearer ${token}` };
 }
 
 /** Cookie pass-through for admin WS connects (the browser production path). */

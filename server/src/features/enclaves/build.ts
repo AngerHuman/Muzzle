@@ -10,7 +10,14 @@ export interface ArtifactBuildInput {
   name: string;
   target: BuildTarget;
   baseUrl: string;
-  token: string;
+  /** Enclave TCP channel port the built binary should dial (mTLS). */
+  enclaveTcpPort: number;
+  /** Self-signed client certificate (PEM) for mTLS; embedded in the binary. */
+  clientCert: string;
+  /** Private key (PEM) matching `clientCert`; embedded, never logged. */
+  clientKey: string;
+  /** Server TLS certificate (PEM); embedded as the pin (`ca`) for server verification. */
+  serverCertPem: string;
   fileName: string;
   createdAt: string;
 }
@@ -88,8 +95,11 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
       },
       runtime: {
         baseUrl: input.baseUrl,
-        token: input.token,
-        tokenEmbedded: true,
+        enclaveTcpPort: input.enclaveTcpPort,
+        clientCert: input.clientCert,
+        clientKey: input.clientKey,
+        serverCert: input.serverCertPem,
+        protocol: "muzzle-tcp-v1",
       },
       generatedAt: new Date().toISOString(),
     };
@@ -101,13 +111,17 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   const env: Record<string, string | undefined> = {
     ...process.env,
     BUN_BIN: process.execPath,
-    BASE_URL: input.baseUrl,
-    TOKEN: input.token,
     OUTFILE: outfile,
     BUILD_TARGET: input.target,
+    MUZZLE_EMBED_BASE_URL: input.baseUrl,
+    MUZZLE_EMBED_ENCLAVE_TCP_PORT: String(input.enclaveTcpPort),
+    MUZZLE_EMBED_CLIENT_CERT: input.clientCert,
+    MUZZLE_EMBED_CLIENT_KEY: input.clientKey,
+    MUZZLE_EMBED_SERVER_CERT: input.serverCertPem,
   };
   delete env.MUZZLE_WEB_PASSWORD;
   delete env.MUZZLE_SERVER_PASSWORD;
+  delete env.MUZZLE_TLS_KEY_PATH;
 
   const proc = Bun.spawn(["sh", input.config.buildScript], {
     env,
@@ -119,8 +133,8 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
 
   if (exitCode !== 0) {
     removeIfPresent(outfile);
-    const withoutToken = redact(stderr, input.token);
-    const detail = tail(redact(withoutToken, input.config.password));
+    const scrubbed = redact(redact(stderr, input.clientKey), input.clientCert);
+    const detail = tail(redact(scrubbed, input.config.password));
     throw new HttpError(
       502,
       detail

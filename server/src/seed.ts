@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { sha256Hex } from "./core/crypto";
 import { isDatabaseEmpty } from "./core/db";
+import { generateSelfSignedCert } from "./core/tls";
 
 interface DemoSecret {
   id: string;
@@ -162,6 +163,7 @@ export async function seedDemo(
     DEMO_ENCLAVES.map(async (enclave) => ({
       ...enclave,
       tokenHash: await sha256Hex(enclave.token),
+      certFingerprint: generateSelfSignedCert({ cn: enclave.id, days: 3650 }).fingerprint,
     })),
   );
 
@@ -172,9 +174,9 @@ export async function seedDemo(
   );
   const insertEnclave = db.prepare(
     `INSERT INTO enclaves
-      (id, name, token_hash, token_prefix, base_url, target, artifact_path,
+      (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target, artifact_path,
        artifact_size, downloads, created_at, revoked_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
   );
   const insertSession = db.prepare(
     `INSERT INTO sessions
@@ -208,6 +210,7 @@ export async function seedDemo(
         enclave.name,
         enclave.tokenHash,
         enclave.token.slice(-8),
+        enclave.certFingerprint,
         enclave.baseUrl,
         enclave.target,
         enclave.sizeBytes,

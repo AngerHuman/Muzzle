@@ -6,9 +6,9 @@ import {
   type OkFrame,
   opResponse,
   sendOp,
+  type TcpConnection,
   trackConnection,
   useTestServer,
-  type WsConnection,
 } from "./helpers";
 
 /**
@@ -22,7 +22,7 @@ afterEach(async () => {
   await closeTrackedConnections();
 });
 
-async function connect(): Promise<WsConnection> {
+async function connect(): Promise<TcpConnection> {
   const { connection } = await connectEnclave(ctx);
   return trackConnection(connection);
 }

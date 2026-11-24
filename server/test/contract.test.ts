@@ -14,9 +14,9 @@ import {
   isType,
   type OkFrame,
   opResponse,
+  type TcpConnection,
   trackConnection,
   useTestServer,
-  type WsConnection,
 } from "./helpers";
 
 /**
@@ -135,8 +135,8 @@ function expectedOpId(vector: ContractVector, index: number, repeat: number): nu
   return vector.send.opId ?? null;
 }
 
-async function pingPong(connection: WsConnection, ts: number): Promise<void> {
-  connection.ws.send(JSON.stringify({ type: "ping", ts }));
+async function pingPong(connection: TcpConnection, ts: number): Promise<void> {
+  connection.send({ type: "ping", ts });
   await connection.waitFor(
     (message) => isType(message, "pong") && (message as { ts?: unknown }).ts === ts,
   );
@@ -191,7 +191,7 @@ async function runVector(vector: ContractVector): Promise<void> {
   let response: unknown;
 
   for (let index = 0; index < repeat; index += 1) {
-    connection.ws.send(buildFrame(vector, index));
+    connection.sendRaw(buildFrame(vector, index));
     if (vector.expect.ignored) continue;
     response = await opResponse(connection, expectedOpId(vector, index, repeat));
   }

@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 import type { EnclaveRow, NewEnclaveRow } from "./types";
 
 const ENCLAVE_SELECT = `
-  SELECT id, name, token_hash, token_prefix, base_url, target, artifact_path,
-         artifact_size, downloads, conflict_count, last_conflict_at,
+  SELECT id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
+         artifact_path, artifact_size, downloads, conflict_count, last_conflict_at,
          created_at, revoked_at
   FROM enclaves
 `;
@@ -30,6 +30,17 @@ export function getEnclaveRowByTokenHash(db: Database, tokenHash: string): Encla
   );
 }
 
+/** mTLS lookup: the enclave TCP transport identifies peers by certificate fingerprint. */
+export function getEnclaveRowByCertFingerprint(
+  db: Database,
+  certFingerprint: string,
+): EnclaveRow | undefined {
+  const row = db
+    .query(`${ENCLAVE_SELECT} WHERE cert_fingerprint = ?`)
+    .get(certFingerprint) as EnclaveRow | null;
+  return row ?? undefined;
+}
+
 export function latestHeartbeatMap(db: Database): Map<string, string> {
   const rows = db
     .query(
@@ -54,14 +65,15 @@ export function latestHeartbeatFor(db: Database, enclaveId: string): string | nu
 export function insertEnclave(db: Database, enclave: NewEnclaveRow): EnclaveRow {
   db.query(
     `INSERT INTO enclaves
-      (id, name, token_hash, token_prefix, base_url, target, artifact_path,
+      (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target, artifact_path,
        artifact_size, downloads, created_at, revoked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`,
   ).run(
     enclave.id,
     enclave.name,
     enclave.tokenHash,
     enclave.tokenPrefix,
+    enclave.certFingerprint,
     enclave.baseUrl,
     enclave.target,
     enclave.artifactPath,
