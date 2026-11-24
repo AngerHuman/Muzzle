@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.4"
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run typecheck
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.4"
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
       # The temp dir holds a token-baked binary; the suite deletes it and
       # nothing from it is uploaded.

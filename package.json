@@ -1,6 +1,10 @@
 {
   "name": "muzzle",
   "private": true,
+  "engines": {
+    "bun": ">=1.4.5 <1.5.0"
+  },
+  "packageManager": "bun@1.4.5",
   "workspaces": [
     "server",
     "clients/basic",
@@ -24,8 +28,8 @@
     "verify": "bun run check && bun run typecheck && bun run test:coverage && bun run coverage:check && bun run bench:server && bun run test:e2e"
   },
   "devDependencies": {
-    "@biomejs/biome": "latest",
-    "@types/bun": "latest",
+    "@biomejs/biome": "2.6.8",
+    "@types/bun": "1.4.5",
     "typescript": "^7.0.2"
   }
 }
