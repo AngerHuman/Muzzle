@@ -10,7 +10,6 @@ RUN bun install --frozen-lockfile
 
 COPY server/src ./server/src
 COPY clients/basic ./clients/basic
-RUN chmod +x ./clients/basic/build.sh
 
 ENV API_PORT=8081
 ENV MUZZLE_DB_PATH=/app/data/muzzle.db

@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!!**/dist", "!**/*.db"]
+    "includes": ["**", "!**/dist", "!**/*.db"]
   },
   "formatter": {
     "enabled": true,
@@ -25,9 +25,6 @@
     }
   },
   "javascript": {
-    "parser": {
-      "unsafeParameterDecoratorsEnabled": true
-    },
     "formatter": {
       "quoteStyle": "double"
     }
