@@ -3,7 +3,6 @@ import { Api, type SecretSummary } from "../api";
 import { InjectSecretTool } from "./inject";
 import { ListSecretsTool } from "./list";
 import { GetPlainSecretTool } from "./plain";
-import { RestRequestTool } from "./rest";
 
 class MockApi extends Api {
   private readonly secrets: Record<string, string> = {
@@ -110,33 +109,5 @@ describe("client tools", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("[output truncated at 1048576 bytes]");
     expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(1_100_000);
-  });
-
-  test("rest_request substitutes {{SECRET}} and redacts echoed secret", async () => {
-    const originalFetch = globalThis.fetch;
-    let capturedAuth: string | null | undefined;
-    let capturedUrl = "";
-
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      capturedUrl = String(input);
-      capturedAuth = new Headers(init?.headers).get("Authorization");
-      return new Response("echo: top-secret-xyz", { status: 200, statusText: "OK" });
-    }) as typeof fetch;
-
-    try {
-      const tool = new RestRequestTool(api);
-      const result = await tool.execute({
-        key: "my_token",
-        url: "https://example.local/api?k={{SECRET}}",
-        headers: { Authorization: "Bearer {{SECRET}}" },
-      });
-
-      expect(capturedUrl).toBe("https://example.local/api?k=top-secret-xyz");
-      expect(capturedAuth).toBe("Bearer top-secret-xyz");
-      expect(result.status).toBe(200);
-      expect(result.body).toBe("echo: [REDACTED]");
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
   });
 });

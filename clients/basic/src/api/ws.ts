@@ -84,8 +84,30 @@ export class WsApi extends Api {
       return Promise.reject(new Error("muzzle: server has no secrets protocol"));
     }
 
+    // The catalog is static; the advertised capabilities gate each call. An
+    // empty list means a pre-ops welcome that already passed the protocol gate.
+    const capabilities = this.session.capabilities();
+    if (capabilities.length > 0 && !capabilities.includes(method)) {
+      return Promise.reject(new Error(`muzzle: server does not support ${method}`));
+    }
+
+    const limits = this.session.limits();
+    if (this.pending.size >= limits.maxConcurrentOps) {
+      return Promise.reject(
+        new Error(`muzzle: too many concurrent ops (max ${limits.maxConcurrentOps})`),
+      );
+    }
+
     const opId = this.nextOpId;
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
+
+    const frame = { type: "op", opId, method, params };
+    const frameBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
+    if (frameBytes > limits.maxOpFrameBytes) {
+      return Promise.reject(
+        new Error(`muzzle: op ${method} exceeds ${limits.maxOpFrameBytes} bytes`),
+      );
+    }
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -95,7 +117,7 @@ export class WsApi extends Api {
 
       this.pending.set(opId, { resolve, reject, timer });
 
-      if (!this.session.send({ type: "op", opId, method, params })) {
+      if (!this.session.send(frame)) {
         clearTimeout(timer);
         this.pending.delete(opId);
         reject(new Error("muzzle: enclave session lost (send failed)"));
@@ -104,6 +126,14 @@ export class WsApi extends Api {
   }
 
   private handleMessage(message: Record<string, unknown>): void {
+    // `opId: null` is a protocol-level failure, not an op-local answer: every
+    // pending op is already doomed, so fail them now instead of waiting out
+    // their individual deadlines.
+    if (message.type === "err" && message.opId === null) {
+      this.rejectAll(formatServerError(message));
+      return;
+    }
+
     if (message.type !== "ok" && message.type !== "err") return;
     if (typeof message.opId !== "number") return;
 
@@ -118,12 +148,7 @@ export class WsApi extends Api {
     }
 
     // Unknown error codes are rendered verbatim — never branched on locally.
-    const code = typeof message.code === "string" ? message.code : "unknown_op";
-    const text =
-      typeof message.message === "string" && message.message !== ""
-        ? message.message
-        : "operation failed";
-    op.reject(new Error(`muzzle: ${code}: ${text}`));
+    op.reject(new Error(formatServerError(message)));
   }
 
   private rejectAll(reason: string): void {
@@ -141,6 +166,20 @@ function readValue(result: Record<string, unknown>, method: string): string {
     throw new Error(`muzzle: ${method} returned a malformed result`);
   }
   return value;
+}
+
+/**
+ * The server registry is additive; unknown codes render verbatim. A frame with
+ * no code is malformed, never a real server code.
+ */
+function formatServerError(message: Record<string, unknown>): string {
+  const code =
+    typeof message.code === "string" && message.code !== "" ? message.code : "malformed_response";
+  const text =
+    typeof message.message === "string" && message.message !== ""
+      ? message.message
+      : "operation failed";
+  return `muzzle: ${code}: ${text}`;
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

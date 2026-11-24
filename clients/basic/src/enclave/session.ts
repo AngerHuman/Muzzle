@@ -7,11 +7,15 @@
  * - `4401`/`4403` — terminal: the token is invalid or revoked; one stderr
  *   line, no retry.
  * - `4409` — another host holds the session. A single conflict is a legitimate
- *   flap (retryable), but every retry waits out the server's stale window
- *   (`2 × heartbeatIntervalMs + 500 ms` jitter) instead of the normal backoff;
- *   three consecutive conflicts are terminal ("duplicate binary").
+ *   flap (retryable), but every retry waits out the server's advertised stale
+ *   window (`welcome.limits.sessionStaleMs + 500 ms` jitter) instead of the
+ *   normal backoff; three consecutive conflicts are terminal ("duplicate
+ *   binary").
  * - anything else (`4408`/`1001`/`1006`/`1011`/…) — transient: reconnect
  *   with backoff. A connect that never succeeds keeps trying.
+ * - a malformed `welcome` (bad `sessionId`/`heartbeatIntervalMs`) closes the
+ *   socket with `1002 bad_welcome`; the close handler schedules a fresh
+ *   handshake, so the client never sits in a zombie `connecting` state.
  *
  * Diagnostics go to the injected `log` (stderr by default). NOTHING is ever
  * written to stdout: stdout is the JSON-RPC channel.
@@ -25,6 +29,15 @@ export interface EnclaveSessionStateChange {
   closeCode?: number;
 }
 
+/** Server-advertised ops limits (server/README.md §8); defaults mirror the server. */
+export interface EnclaveLimits {
+  maxOpFrameBytes: number;
+  maxConcurrentOps: number;
+  opsPerWindow: number;
+  windowMs: number;
+  sessionStaleMs: number;
+}
+
 export interface EnclaveSession {
   state(): EnclaveSessionState;
   /** `sessionId` from the last `welcome`; null before the first one. */
@@ -34,6 +47,8 @@ export interface EnclaveSession {
   protocolVersion(): number | null;
   /** Methods advertised by `welcome.capabilities`; empty on pre-ops servers. */
   capabilities(): string[];
+  /** Limits from the last `welcome`, or the server defaults before one arrives. */
+  limits(): EnclaveLimits;
   /** True when the server advertised the M2 ops protocol. */
   hasSecretsProtocol(): boolean;
   /** Sends a JSON payload; false when the socket is gone (never throws). */
@@ -53,7 +68,7 @@ export interface EnclaveSessionOptions {
   backoff?: () => number;
   /**
    * Wait applied after a `4409` before reconnecting. Defaults to the server's
-   * stale window estimate: `2 × heartbeatIntervalMs + 500 ms` plus jitter.
+   * advertised stale window plus jitter (`limits.sessionStaleMs + 500..750 ms`).
    */
   staleDelayMs?: number;
   /** Diagnostics sink; defaults to stderr. */
@@ -65,7 +80,13 @@ const TERMINAL_MESSAGE = "enclave rejected: token invalid or revoked";
 const DUPLICATE_CLOSE_CODE = 4409;
 const DUPLICATE_LIMIT = 3;
 const DUPLICATE_MESSAGE = "this binary appears to be a duplicate; another host holds the session";
-const DEFAULT_HEARTBEAT_MS = 30_000;
+const DEFAULT_LIMITS: EnclaveLimits = {
+  maxOpFrameBytes: 131_072,
+  maxConcurrentOps: 4,
+  opsPerWindow: 20,
+  windowMs: 10_000,
+  sessionStaleMs: 60_000,
+};
 
 /** `http(s)://origin` → `ws(s)://origin/ws/enclave`. */
 export function enclaveWsUrl(baseUrl: string): string {
@@ -96,7 +117,7 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
   let sessionId: string | null = null;
   let protocolVersionValue: number | null = null;
   let capabilitiesValue: string[] = [];
-  let heartbeatIntervalMs: number | null = null;
+  let limitsValue: EnclaveLimits = { ...DEFAULT_LIMITS };
   let duplicateCount = 0;
   let stopped = false;
   let socket: WebSocket | undefined;
@@ -149,12 +170,12 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
 
   /**
    * `4409` means another host owns the slot; retrying before the server's
-   * stale window elapses would just re-conflict. Wait it out plus jitter.
+   * advertised stale window elapses would just re-conflict. Wait it out plus
+   * jitter.
    */
   const duplicateDelay = (): number => {
     if (options.staleDelayMs !== undefined) return options.staleDelayMs;
-    const heartbeat = heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
-    return heartbeat * 2 + 500 + Math.floor(Math.random() * 250);
+    return limitsValue.sessionStaleMs + 500 + Math.floor(Math.random() * 250);
   };
 
   const scheduleReconnect = (code: number, delayOverride?: number): void => {
@@ -189,11 +210,20 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
       if (!payload) return;
 
       if (payload.type === "welcome") {
-        if (typeof payload.sessionId !== "string") return;
-        if (typeof payload.heartbeatIntervalMs !== "number") return;
+        if (
+          typeof payload.sessionId !== "string" ||
+          payload.sessionId === "" ||
+          typeof payload.heartbeatIntervalMs !== "number" ||
+          !Number.isFinite(payload.heartbeatIntervalMs) ||
+          payload.heartbeatIntervalMs <= 0
+        ) {
+          // No zombie `connecting`: close so the close handler reconnects.
+          ws.close(1002, "bad_welcome");
+          return;
+        }
 
         sessionId = payload.sessionId;
-        heartbeatIntervalMs = payload.heartbeatIntervalMs;
+        limitsValue = parseLimits(payload.limits);
         protocolVersionValue =
           typeof payload.protocolVersion === "number" &&
           Number.isInteger(payload.protocolVersion) &&
@@ -256,6 +286,7 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
     isReady: () => state === "ready",
     protocolVersion: () => protocolVersionValue,
     capabilities: () => [...capabilitiesValue],
+    limits: () => ({ ...limitsValue }),
     hasSecretsProtocol: () => protocolVersionValue !== null && protocolVersionValue >= 1,
     send(payload) {
       const ws = socket;
@@ -299,4 +330,24 @@ function parseObject(text: string): Record<string, unknown> | undefined {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
   return parsed as Record<string, unknown>;
+}
+
+function positiveNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/** Each advertised limit is validated independently; a bad field falls back. */
+function parseLimits(raw: unknown): EnclaveLimits {
+  const source =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+
+  return {
+    maxOpFrameBytes: positiveNumber(source.maxOpFrameBytes, DEFAULT_LIMITS.maxOpFrameBytes),
+    maxConcurrentOps: positiveNumber(source.maxConcurrentOps, DEFAULT_LIMITS.maxConcurrentOps),
+    opsPerWindow: positiveNumber(source.opsPerWindow, DEFAULT_LIMITS.opsPerWindow),
+    windowMs: positiveNumber(source.windowMs, DEFAULT_LIMITS.windowMs),
+    sessionStaleMs: positiveNumber(source.sessionStaleMs, DEFAULT_LIMITS.sessionStaleMs),
+  };
 }
