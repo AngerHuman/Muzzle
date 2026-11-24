@@ -59,16 +59,17 @@
 
 ## 4. Статус
 
-| Сделано                                                                                                                                                                           | Не сделано                        |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| Клиент энклава: сессия по замороженному WS-контракту (`clients/basic`, `src/enclave/session.ts`) — Bearer handshake, welcome, app-ping, 4401/4403 → terminal, реконнект с backoff |                                   |
-| SQLite-схема + история сессий                                                                                                                                                     | MCP/JSON-RPC поверх WS для энклав |
-| WS-хаб: welcome, heartbeat, admin-события                                                                                                                                         | Серверный `rest`-прокси           |
-| Инвариант «одна активная сессия»: `4409`/`4410` + счётчики                                                                                                                        | Адаптер Vaultwarden/Bitwarden     |
-| Build/download/revoke энклав (mock и реальный скрипт)                                                                                                                             | mTLS клиент ↔ сервер              |
-| Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                               | Шифрование секретов at rest       |
-| Auth + WS-транспорт заморожены (протокол v1): `/ws/enclave` + `/ws/admin`, Bearer/Basic/cookie, rate limit 8/60 с на IP                                                           | Audit log                         |
-| Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                     | Слияние WebUI                     |
+| Сделано                                                                                                                                                                           | Не сделано                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Клиент энклава: сессия по замороженному WS-контракту (`clients/basic`, `src/enclave/session.ts`) — Bearer handshake, welcome, app-ping, 4401/4403 → terminal, реконнект с backoff |                                       |
+| Ops v1: `secrets.list` / `secrets.get` / `secrets.inject` поверх WS, серверный enforcement режимов                                                                                | `secrets.rest` (M3, спека заморожена) |
+| SQLite-схема + история сессий                                                                                                                                                     | Серверный `rest`-прокси               |
+| WS-хаб: welcome, heartbeat, admin-события                                                                                                                                         | Адаптер Vaultwarden/Bitwarden         |
+| Инвариант «одна активная сессия»: `4409`/`4410` + счётчики                                                                                                                        | mTLS клиент ↔ сервер                  |
+| Build/download/revoke энклав (mock и реальный скрипт)                                                                                                                             | Шифрование секретов at rest           |
+| Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                               | Audit log                             |
+| Auth + WS-транспорт заморожены (протокол v1): `/ws/enclave` + `/ws/admin`, Bearer/Basic/cookie, rate limit 8/60 с на IP                                                           | Слияние WebUI                         |
+| Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                     |                                       |
 
-Слой сессии у энклава теперь есть (строка выше); протокол секретов поверх
-WS-сессии — следующий шаг.
+Слой сессии и ops v1 (`list`/`get`/`inject`) у энклава есть. Следующий шаг
+протокола — серверный `secrets.rest` в M3.

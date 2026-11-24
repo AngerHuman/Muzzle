@@ -338,6 +338,9 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 | `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                                                      |
 | `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                               |
 | `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`. |
+| `MUZZLE_OPS_LIMIT` (`20`)                                            | Ops-сообщений на энклав в скользящем окне.                                                                             |
+| `MUZZLE_OPS_WINDOW_MS` (`10000`)                                     | Длина окна rate-limit'а ops.                                                                                           |
+| `MUZZLE_OPS_FRAME_BYTES` (`131072`)                                  | Cap сырого WS-фрейма энклава; больше — `err bad_request/too_large`.                                                    |
 | `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста.                          |
 | `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                                                    |
 
@@ -635,6 +638,144 @@ HTTP `400 {"error":"Unknown WebSocket path."}`.
 Клиентская сторона контракта (connect с Bearer, welcome → ready, app-level
 ping, close-код политика: `4401`/`4403` — терминально, остальное — реконнект
 с backoff) реализована в `clients/basic` — `src/enclave/session.ts`.
+
+### Ops v1 (секреты поверх WS)
+
+Аддитивное расширение замороженного welcome. `welcome` теперь несёт
+`protocolVersion` (int, сравнение `>=`), `limits` и `capabilities`; строка
+`heartbeatIntervalMs` и остальные поля не изменились.
+
+```json
+{
+  "type": "welcome",
+  "sessionId": "uuid",
+  "enclaveId": "cl_...",
+  "serverTime": "2026-11-23T19:00:00.000Z",
+  "heartbeatIntervalMs": 30000,
+  "protocolVersion": 1,
+  "limits": {
+    "maxOpFrameBytes": 131072,
+    "maxConcurrentOps": 4,
+    "opsPerWindow": 20,
+    "windowMs": 10000
+  },
+  "capabilities": ["secrets.list", "secrets.get", "secrets.inject"]
+}
+```
+
+Клиент строит список инструментов от `capabilities`; отсутствие
+`protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has no
+secrets protocol»). M3 добавит `"secrets.rest"` — старые бинари зажгут
+инструмент сами.
+
+#### Конверт
+
+Ровно один запрос = ровно один ответ; стримов и батчей нет.
+
+```json
+// enclave → server
+{ "type": "op", "opId": 1, "method": "secrets.get", "params": { "key": "emby_key" } }
+
+// server → enclave (успех)
+{ "type": "ok", "opId": 1, "result": { "value": "…" } }
+
+// server → enclave (отказ)
+{ "type": "err", "opId": 1, "code": "mode_forbidden",
+  "message": "Secret mode is disabled for this key.",
+  "details": { "reason": "mode", "mode": "plain" } }
+```
+
+- `opId` — целое `1..2^31-1`, выделяет отправитель, уникально в пределах
+  соединения; сервер echoing verbatim, клиент игнорирует неизвестные opId.
+- Не-JSON — молча игнорируется. Неизвестный `type` — тоже (deny-by-default).
+- Ops **никогда не закрывают сокет**: закрытия идут только по таблице close-кодов.
+- Неизвестный код ошибки клиент обязан отрендерить verbatim (`muzzle: <code>: <message>`)
+  и не бранчить на нём — реестр расширяется аддитивно.
+- Невалидный конверт (`opId`/`method`/`params`) → `err bad_request`; фрейм
+  больше `MUZZLE_OPS_FRAME_BYTES` → `err bad_request` с
+  `details {reason:"too_large", maxBytes}` ещё до `JSON.parse`.
+- Rate window: 20 ops / 10 s per `enclaveId` (скользящее окно). Превышение →
+  `err rate_limited` + `details {retryAfterMs}`; окно не тратится впустую —
+  отказ не продлевает его.
+- In-flight cap: 4 на соединение; 5-й параллельный op → `err busy`.
+  В M2 ops синхронные, поэтому счётчик структурный (нагрузку даст M3 `rest`).
+
+#### Каталог методов M2
+
+| Метод            | params                       | result                                                        | Гейт                        |
+| ---------------- | ---------------------------- | ------------------------------------------------------------- | --------------------------- |
+| `secrets.list`   | `{}`                         | `{secrets:[{key,modes:{plain,inject,rest}}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key}`                      | `{value}`                                                     | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?}` | `{value}`                                                     | `inject=1` + `allowed_bins` |
+
+- `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
+  `allowedBins`, `updatedAt` — только `{key, modes}`.
+- `secrets.get` — единственная точка выдачи значения «как текст».
+- `secrets.inject` отпускает значение только после проверки `basename(command)`
+  против `allowed_bins`; бинарь спавнит ребёнка с `{PATH, HOME, [envVar]: value}`
+  и не прокидывает gateway-окружение (`TOKEN`, `BASE_URL`).
+- Валидация: `key` — `/^[A-Za-z0-9_.-]{1,128}$/`, `envVar` —
+  `/^[A-Za-z_][A-Za-z0-9_]{0,255}$/`, `command` — 1..4096 символов, `args` —
+  массив строк (≤256 элементов, каждая ≤4096). Нарушение → `bad_request`.
+- Неизвестный метод (включая `secrets.rest` в M2) → `unknown_op`.
+
+#### Реестр ошибок (заморожен)
+
+| Код               | Когда                                                  | `details`                                |
+| ----------------- | ------------------------------------------------------ | ---------------------------------------- |
+| `unknown_op`      | метод не из каталога                                   | —                                        |
+| `bad_request`     | схема params/конверта невалидна, фрейм слишком большой | `{reason:"too_large",maxBytes}`          |
+| `not_found`       | ключа нет                                              | —                                        |
+| `mode_forbidden`  | режим выключен для ключа                               | `{reason:"mode",mode:"plain"\|"inject"}` |
+| `bin_not_allowed` | `command` не в `allowed_bins`                          | `{reason:"scope",scope:"bins",command}`  |
+| `busy`            | превышен in-flight cap                                 | —                                        |
+| `rate_limited`    | окно исчерпано                                         | `{retryAfterMs}`                         |
+| `server_error`    | внутренняя ошибка                                      | —                                        |
+
+Тонкие причины M3 (`MODE_PLAIN_OFF`, `DOMAIN_NOT_ALLOWED`, `UPSTREAM_TIMEOUT`)
+добавляются новыми кодами, не дробя `mode_forbidden`.
+
+#### Скоупы
+
+| Режим    | Кому значение          | Где проверка                              | Пустой скоуп                          |
+| -------- | ---------------------- | ----------------------------------------- | ------------------------------------- |
+| `plain`  | агенту (opt-in)        | сервер, `secrets.get`                     | —                                     |
+| `inject` | только env ребёнка     | сервер: `inject=1` + `allowed_bins`       | `[]` = allow-all (seed-совместимость) |
+| `rest`   | никому на хосте агента | сервер: `rest=1` + `allowed_domains` (M3) | `[]` = deny-all (SSRF)                |
+
+Асимметрия намеренная: `inject` сохраняет существующую локальную способность,
+`rest` дарит серверу новую сетевую. `[]` у inject — allow-all, потому что так
+ведут себя seed-импортированные секреты; UI обязан показывать «bins: any».
+`rest`-only секрет инертен: `get`/`inject` отвечают `mode_forbidden`, значение
+не выдаётся никаким путём.
+
+#### `secrets.rest` — M3, спека заморожена (кода в M2 нет)
+
+Метод уже отсутствует в `capabilities`, поэтому M2-сервер отвечает на него
+`unknown_op`. M3 реализует серверный прокси против этой схемы:
+
+| Поле             | Тип                     | Правило                                                                                      |
+| ---------------- | ----------------------- | -------------------------------------------------------------------------------------------- |
+| `params.key`     | string                  | `^[A-Za-z0-9_.-]{1,128}$`                                                                    |
+| `params.method`  | string?                 | `GET` по умолчанию; `GET/POST/PUT/PATCH/DELETE/HEAD`                                         |
+| `params.url`     | string                  | абсолютный `http(s)`; после подстановки `{{SECRET}}` хост обязан входить в `allowed_domains` |
+| `params.headers` | object?                 | значения могут содержать `{{SECRET}}`; `Host`/`Content-Length` не переопределяются           |
+| `params.body`    | string?                 | ≤64 KiB, может содержать `{{SECRET}}`                                                        |
+| result           | `{status,headers,body}` | upstream-ответ после редакции секрета; body ≤1 MiB                                           |
+
+Инварианты M3: `rest=1` + домен-матчинг (пустой `allowed_domains` = deny-all),
+`redirect: "manual"` (3xx не преследуются), резолв и подключение к одному
+адресу (DNS-pin против rebinding), редакция секрета из ответа до truncation,
+капы размеров; upstream-ошибки — аддитивные коды (`upstream_timeout` и т. п.).
+Поток остаётся «один op → один `ok`/`err`» (async внутри сервера; in-flight
+cap становится нагрузочным). Клиентский путь дормантный и включается
+capabilities-гейтом.
+
+#### Кэш значений запрещён
+
+Каждый tool call тянет свежее значение через op; бинарь не кэширует секреты
+между вызовами. Push-инвалидация (`secret.changed`) появится в M3+; до неё
+единственный способ получить новое значение — новый op.
 
 ### Конфликт сессий (single active session)
 

@@ -354,6 +354,422 @@ describe("enclave WebSocket", () => {
   });
 });
 
+describe("enclave ops", () => {
+  async function createSecret(body: Record<string, unknown>): Promise<string> {
+    const key = (body.key as string | undefined) ?? `op_${crypto.randomUUID().slice(0, 8)}`;
+    const response = await ctx.api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({ ...body, key }),
+    });
+    expect(response.status).toBe(201);
+    return key;
+  }
+
+  async function connectEnclave(): Promise<{
+    connection: WsConnection;
+    token: string;
+    enclaveId: string;
+  }> {
+    const built = await ctx.buildMockEnclave();
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
+    await connection.opened;
+    const welcome = await connection.waitFor<{ type: string }>((message) =>
+      isType(message, "welcome"),
+    );
+    expect(welcome.type).toBe("welcome");
+    return { connection, token: built.token, enclaveId: built.enclave.id };
+  }
+
+  function sendOp(
+    connection: WsConnection,
+    opId: number,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): void {
+    connection.ws.send(JSON.stringify({ type: "op", opId, method, params }));
+  }
+
+  function opResponse<T>(connection: WsConnection, opId: number, timeoutMs = 2_000): Promise<T> {
+    return connection.waitFor<T>(
+      (message) =>
+        (isType(message, "ok") || isType(message, "err")) &&
+        (message as { opId?: unknown }).opId === opId,
+      timeoutMs,
+    );
+  }
+
+  interface OkFrame {
+    type: "ok";
+    opId: number;
+    result: Record<string, unknown>;
+  }
+
+  interface ErrFrame {
+    type: "err";
+    opId: number | null;
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  }
+
+  test("welcome advertises protocolVersion, limits and capabilities", async () => {
+    const built = await ctx.buildMockEnclave();
+    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
+    await connection.opened;
+    const welcome = await connection.waitFor<{
+      protocolVersion: number;
+      limits: {
+        maxOpFrameBytes: number;
+        maxConcurrentOps: number;
+        opsPerWindow: number;
+        windowMs: number;
+      };
+      capabilities: string[];
+    }>((message) => isType(message, "welcome"));
+
+    expect(welcome.protocolVersion).toBe(1);
+    expect(welcome.limits).toEqual({
+      maxOpFrameBytes: 131_072,
+      maxConcurrentOps: 4,
+      opsPerWindow: 20,
+      windowMs: 10_000,
+    });
+    expect(welcome.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.list returns keys and modes but no values or scopes", async () => {
+    const plainKey = await createSecret({
+      value: "list-plain-value",
+      modes: { plain: true, inject: false, rest: false },
+    });
+    await createSecret({
+      value: "list-inject-value",
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 1, "secrets.list");
+    const frame = await opResponse<OkFrame>(connection, 1);
+    expect(frame.type).toBe("ok");
+    const result = frame.result as {
+      secrets: Array<{ key: string; modes: Record<string, boolean> }>;
+      total: number;
+      truncated: boolean;
+    };
+    expect(Array.isArray(result.secrets)).toBe(true);
+    expect(result.total).toBe(result.secrets.length);
+    expect(result.truncated).toBe(false);
+
+    const plain = result.secrets.find((entry) => entry.key === plainKey);
+    expect(plain?.modes).toEqual({ plain: true, inject: false, rest: false });
+
+    const payload = JSON.stringify(frame);
+    for (const forbidden of [
+      "value",
+      "maskedValue",
+      "allowedDomains",
+      "allowedBins",
+      "updatedAt",
+      "list-plain-value",
+      "list-inject-value",
+    ]) {
+      expect(payload).not.toContain(forbidden);
+    }
+    for (const entry of result.secrets) {
+      expect(Object.keys(entry).sort()).toEqual(["key", "modes"]);
+    }
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.get releases a plain value", async () => {
+    const key = await createSecret({
+      value: "plain-release-value",
+      modes: { plain: true, inject: false, rest: false },
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 11, "secrets.get", { key });
+    const frame = await opResponse<OkFrame>(connection, 11);
+    expect(frame.type).toBe("ok");
+    expect(frame.result.value).toBe("plain-release-value");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.get denies a non-plain secret with mode_forbidden", async () => {
+    const key = await createSecret({
+      value: "hidden-inject-only",
+      modes: { plain: false, inject: true, rest: false },
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 12, "secrets.get", { key });
+    const frame = await opResponse<ErrFrame>(connection, 12);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("mode_forbidden");
+    expect(frame.details?.mode).toBe("plain");
+    expect(JSON.stringify(frame)).not.toContain("hidden-inject-only");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.get on an unknown key is not_found", async () => {
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 13, "secrets.get", { key: "definitely_absent" });
+    const frame = await opResponse<ErrFrame>(connection, 13);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("not_found");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.inject releases the value for an allowed binary", async () => {
+    const key = await createSecret({
+      value: "inject-sh-value",
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 21, "secrets.inject", { key, envVar: "TOKEN", command: "sh", args: ["-c"] });
+    const frame = await opResponse<OkFrame>(connection, 21);
+    expect(frame.type).toBe("ok");
+    expect(frame.result.value).toBe("inject-sh-value");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.inject rejects a binary outside allowed_bins", async () => {
+    const key = await createSecret({
+      value: "inject-bin-gated",
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 22, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
+    const frame = await opResponse<ErrFrame>(connection, 22);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("bin_not_allowed");
+    expect(frame.details?.command).toBe("curl");
+    expect(JSON.stringify(frame)).not.toContain("inject-bin-gated");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("an empty allowed_bins list allows any binary", async () => {
+    const key = await createSecret({
+      value: "inject-open-value",
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: [],
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 23, "secrets.inject", {
+      key,
+      envVar: "OPEN_VAL",
+      command: "/opt/tools/anything",
+    });
+    const frame = await opResponse<OkFrame>(connection, 23);
+    expect(frame.type).toBe("ok");
+    expect(frame.result.value).toBe("inject-open-value");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.inject denies a non-inject secret with mode_forbidden", async () => {
+    const key = await createSecret({
+      value: "plain-only-value",
+      modes: { plain: true, inject: false, rest: false },
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 24, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
+    const frame = await opResponse<ErrFrame>(connection, 24);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("mode_forbidden");
+    expect(frame.details?.mode).toBe("inject");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("an unknown method is unknown_op and the socket stays usable", async () => {
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 31, "secrets.put", { key: "x" });
+    const frame = await opResponse<ErrFrame>(connection, 31);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("unknown_op");
+
+    // `secrets.rest` is M3: the method name is not in the M2 catalog either.
+    sendOp(connection, 32, "secrets.rest");
+    const rest = await opResponse<ErrFrame>(connection, 32);
+    expect(rest.code).toBe("unknown_op");
+
+    connection.ws.send(JSON.stringify({ type: "ping", ts: 55 }));
+    const pong = await connection.waitFor<{ type: string; ts: number }>((message) =>
+      isType(message, "pong"),
+    );
+    expect(pong.ts).toBe(55);
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("a malformed op is bad_request", async () => {
+    const { connection } = await connectEnclave();
+
+    connection.ws.send(JSON.stringify({ type: "op", method: "secrets.list", params: {} }));
+    const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
+    expect(frame.code).toBe("bad_request");
+    expect(frame.opId).toBeNull();
+
+    connection.ws.send(JSON.stringify({ type: "op", opId: 41, method: "secrets.get" }));
+    const noParams = await opResponse<ErrFrame>(connection, 41);
+    expect(noParams.code).toBe("bad_request");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("the op rate window answers rate_limited", async () => {
+    const { connection } = await connectEnclave();
+
+    for (let opId = 1; opId <= 25; opId += 1) {
+      sendOp(connection, opId, "secrets.list");
+    }
+
+    const limited = await connection.waitFor<ErrFrame>(
+      (message) => isType(message, "err") && (message as ErrFrame).code === "rate_limited",
+    );
+    expect(typeof limited.details?.retryAfterMs).toBe("number");
+    expect(Number(limited.details?.retryAfterMs)).toBeGreaterThan(0);
+    expect(Number(limited.details?.retryAfterMs)).toBeLessThanOrEqual(10_000);
+
+    await connection.waitFor(
+      (message) => isType(message, "err") && (message as ErrFrame).code === "rate_limited",
+    );
+    // Drain: all 25 are answered and exactly 20 passed the window.
+    const frames = await (async () => {
+      const started = Date.now();
+      while (Date.now() - started < 2_000) {
+        const answered = connection.messages.filter(
+          (message) => isType(message, "ok") || isType(message, "err"),
+        );
+        if (answered.length >= 25) return answered;
+        await Bun.sleep(5);
+      }
+      return connection.messages.filter(
+        (message) => isType(message, "ok") || isType(message, "err"),
+      );
+    })();
+    expect(frames.filter((message) => isType(message, "ok"))).toHaveLength(20);
+    expect(
+      frames.filter(
+        (message) => isType(message, "err") && (message as ErrFrame).code === "rate_limited",
+      ),
+    ).toHaveLength(5);
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("responses echo the request opId", async () => {
+    const key = await createSecret({
+      value: "correlation-value",
+      modes: { plain: true, inject: false, rest: false },
+    });
+    const { connection } = await connectEnclave();
+
+    sendOp(connection, 700, "secrets.list");
+    sendOp(connection, 701, "secrets.get", { key });
+
+    const list = await opResponse<OkFrame>(connection, 700);
+    const get = await opResponse<OkFrame>(connection, 701);
+    expect(list.opId).toBe(700);
+    expect(get.opId).toBe(701);
+    expect(get.result.value).toBe("correlation-value");
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("an op from a superseded socket is ignored", async () => {
+    const built = await ctx.buildMockEnclave();
+    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
+    await first.opened;
+    const oldWelcome = await first.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+
+    ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
+
+    const second = connectWs(`${ctx.wsUrl}/ws/enclave`, {
+      headers: bearerHeaders(built.token),
+    });
+    await second.opened;
+    const newWelcome = await second.waitFor<{ sessionId: string }>((message) =>
+      isType(message, "welcome"),
+    );
+    expect(newWelcome.sessionId).not.toBe(oldWelcome.sessionId);
+
+    try {
+      sendOp(first, 900, "secrets.list");
+    } catch {
+      // The displaced socket may already be gone; the invariant is "no reply".
+    }
+    await Bun.sleep(120);
+    const firstAnswers = first.messages.filter(
+      (message) => isType(message, "ok") || isType(message, "err"),
+    );
+    expect(firstAnswers).toHaveLength(0);
+
+    sendOp(second, 901, "secrets.list");
+    const answer = await opResponse<OkFrame>(second, 901);
+    expect(answer.type).toBe("ok");
+
+    second.close();
+    await second.closed;
+  });
+
+  test("an oversized frame is bad_request/too_large", async () => {
+    const { connection } = await connectEnclave();
+
+    const padding = "x".repeat(131_072);
+    connection.ws.send(
+      JSON.stringify({ type: "op", opId: 1, method: "secrets.list", params: { padding } }),
+    );
+
+    const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
+    expect(frame.code).toBe("bad_request");
+    expect(frame.details?.reason).toBe("too_large");
+    expect(frame.details?.maxBytes).toBe(131_072);
+
+    connection.close();
+    await connection.closed;
+  });
+});
+
 describe("admin WebSocket", () => {
   test("snapshot, ping/pong, enclave events and secret events", async () => {
     const admin = await connectAdmin(ctx);

@@ -248,6 +248,23 @@ function waitForClose(ws: WebSocket, timeoutMs = 5_000): Promise<CloseEvent> {
   });
 }
 
+/** Sends one op and waits for the frame echoing its opId. */
+async function opRequest(
+  ws: WebSocket,
+  opId: number,
+  method: string,
+  params: Record<string, unknown> = {},
+  timeoutMs = 5_000,
+): Promise<WsMessage> {
+  const response = waitForMessage(
+    ws,
+    (message) => (message.type === "ok" || message.type === "err") && message.opId === opId,
+    timeoutMs,
+  );
+  ws.send(JSON.stringify({ type: "op", opId, method, params }));
+  return response;
+}
+
 interface BuiltEnclave {
   enclave: { id: string; name: string; token: string; sizeBytes: number; status: string };
   fileName: string;
@@ -586,6 +603,131 @@ async function main(): Promise<Metrics> {
       ),
       `no server_restart session: ${JSON.stringify(sessions)}`,
     );
+  });
+
+  await check("secrets ops: list + get over live session", async () => {
+    const stamp = Date.now().toString(36);
+    const plainKey = `bench_plain_${stamp}`;
+    const injectKey = `bench_inject_${stamp}`;
+
+    const plain = await api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({
+        key: plainKey,
+        value: "plain-bench-value",
+        modes: { plain: true, inject: false, rest: false },
+      }),
+    });
+    assert(plain.status === 201, `plain create -> ${plain.status}`);
+    const inject = await api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({
+        key: injectKey,
+        value: "inject-bench-value",
+        modes: { plain: false, inject: true, rest: false },
+      }),
+    });
+    assert(inject.status === 201, `inject create -> ${inject.status}`);
+
+    const enclave = await buildMockEnclave(`ops${stamp}`);
+    const ws = enclaveConnect(enclave.token);
+    const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
+    await waitForOpen(ws);
+    const welcome = await welcomePromise;
+    assert(welcome.protocolVersion === 1, `protocolVersion ${String(welcome.protocolVersion)}`);
+    const capabilities = welcome.capabilities as unknown;
+    assert(Array.isArray(capabilities), "welcome.capabilities is not an array");
+    for (const method of ["secrets.list", "secrets.get", "secrets.inject"]) {
+      assert(capabilities.includes(method), `capabilities missing ${method}`);
+    }
+    const limits = welcome.limits as { maxOpFrameBytes?: number } | undefined;
+    assert(limits?.maxOpFrameBytes === 131_072, "limits.maxOpFrameBytes mismatch");
+
+    const list = await opRequest(ws, 1, "secrets.list");
+    assert(list.type === "ok", `list -> ${JSON.stringify(list)}`);
+    const listed = list.result as {
+      secrets?: Array<{ key?: string; modes?: unknown }>;
+      total?: number;
+    };
+    assert(Array.isArray(listed.secrets), "list.secrets is not an array");
+    const listedKeys = listed.secrets.map((entry) => entry.key);
+    assert(listedKeys.includes(plainKey), "plain secret missing from list");
+    assert(listedKeys.includes(injectKey), "inject secret missing from list");
+    for (const entry of listed.secrets) {
+      assert(entry.modes && typeof entry.modes === "object", "secret entry missing modes");
+    }
+    const listPayload = JSON.stringify(list);
+    assert(!listPayload.includes('"value"'), "list leaked a value field");
+    assert(!listPayload.includes("maskedValue"), "list leaked maskedValue");
+    assert(!listPayload.includes("plain-bench-value"), "list leaked the plain value");
+
+    const got = await opRequest(ws, 2, "secrets.get", { key: plainKey });
+    assert(got.type === "ok", `get -> ${JSON.stringify(got)}`);
+    assert(
+      (got.result as { value?: string }).value === "plain-bench-value",
+      "get returned a wrong value",
+    );
+
+    const denied = await opRequest(ws, 3, "secrets.get", { key: injectKey });
+    assert(denied.type === "err", `denied get did not answer err: ${JSON.stringify(denied)}`);
+    assert(denied.code === "mode_forbidden", `denied code ${String(denied.code)}`);
+
+    const unknown = await opRequest(ws, 4, "no.such");
+    assert(unknown.type === "err", "unknown method did not answer err");
+    assert(unknown.code === "unknown_op", `unknown code ${String(unknown.code)}`);
+
+    ws.close(1000, "bench");
+    await waitForClose(ws);
+  });
+
+  await check("inject gate + revoke breaks live session", async () => {
+    const stamp = Date.now().toString(36);
+    const key = `bench_inject_gate_${stamp}`;
+    const created = await api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({
+        key,
+        value: "gated-inject-value",
+        modes: { plain: false, inject: true, rest: false },
+        allowedBins: ["sh"],
+      }),
+    });
+    assert(created.status === 201, `create -> ${created.status}`);
+
+    const enclave = await buildMockEnclave(`gate${stamp}`);
+    const ws = enclaveConnect(enclave.token);
+    const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
+    await waitForOpen(ws);
+    await welcomePromise;
+
+    const allowed = await opRequest(ws, 1, "secrets.inject", {
+      key,
+      envVar: "TOKEN",
+      command: "sh",
+      args: ["-c", "true"],
+    });
+    assert(allowed.type === "ok", `inject -> ${JSON.stringify(allowed)}`);
+    assert(
+      (allowed.result as { value?: string }).value === "gated-inject-value",
+      "inject returned a wrong value",
+    );
+
+    const blocked = await opRequest(ws, 2, "secrets.inject", {
+      key,
+      envVar: "TOKEN",
+      command: "curl",
+    });
+    assert(blocked.type === "err", "blocked inject did not answer err");
+    assert(blocked.code === "bin_not_allowed", `blocked code ${String(blocked.code)}`);
+
+    const closePromise = waitForClose(ws);
+    const revoked = await api(`/api/enclaves/${enclave.enclave.id}`, { method: "DELETE" });
+    assert([200, 204].includes(revoked.status), `revoke -> ${revoked.status}`);
+    const closed = await closePromise;
+    assert(closed.code === 4403, `live session close code ${closed.code}`);
+
+    const reconnect = await waitForClose(enclaveConnect(enclave.token));
+    assert(reconnect.code === 4401, `revoked reconnect close code ${reconnect.code}`);
   });
 
   await stopServer();

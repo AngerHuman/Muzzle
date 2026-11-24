@@ -17,6 +17,12 @@ export interface ServerConfig {
   sessionTimeoutMs: number;
   /** A live socket with no activity for this long is stale and may be displaced. */
   sessionStaleMs: number;
+  /** Op messages allowed per enclave within `opsWindowMs` (sliding window). */
+  opsLimit: number;
+  /** Sliding window length for the op rate limit. */
+  opsWindowMs: number;
+  /** Raw WS frame cap for enclave messages; larger frames get `bad_request`. */
+  opsFrameBytes: number;
   seedFilePath?: string;
   seedDemo: boolean;
 }
@@ -95,6 +101,9 @@ export function loadConfig(
     sessionTimeoutMs,
     sessionStaleMs:
       overrides.sessionStaleMs ?? positiveInt(env.MUZZLE_SESSION_STALE_MS, heartbeatIntervalMs * 2),
+    opsLimit: overrides.opsLimit ?? positiveInt(env.MUZZLE_OPS_LIMIT, 20),
+    opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
+    opsFrameBytes: overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, 131_072),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
   };

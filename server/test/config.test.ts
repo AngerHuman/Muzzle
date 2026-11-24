@@ -13,6 +13,9 @@ describe("configuration", () => {
     expect(config.staticDir).toBe("web/dist");
     expect(config.heartbeatIntervalMs).toBe(30_000);
     expect(config.sessionTimeoutMs).toBe(90_000);
+    expect(config.opsLimit).toBe(20);
+    expect(config.opsWindowMs).toBe(10_000);
+    expect(config.opsFrameBytes).toBe(131_072);
     expect(config.corsOrigins).toEqual(["http://localhost:3000", "http://localhost:5173"]);
   });
 
@@ -81,5 +84,34 @@ describe("configuration", () => {
 
     const invalid = loadConfig({}, { MUZZLE_SESSION_STALE_MS: "nope" });
     expect(invalid.sessionStaleMs).toBe(60_000);
+  });
+
+  test("ops knobs read the environment and fall back on invalid values", () => {
+    const configured = loadConfig(
+      {},
+      {
+        MUZZLE_OPS_LIMIT: "5",
+        MUZZLE_OPS_WINDOW_MS: "2500",
+        MUZZLE_OPS_FRAME_BYTES: "4096",
+      },
+    );
+    expect(configured.opsLimit).toBe(5);
+    expect(configured.opsWindowMs).toBe(2500);
+    expect(configured.opsFrameBytes).toBe(4096);
+
+    const invalid = loadConfig(
+      {},
+      {
+        MUZZLE_OPS_LIMIT: "nope",
+        MUZZLE_OPS_WINDOW_MS: "-1",
+        MUZZLE_OPS_FRAME_BYTES: "0",
+      },
+    );
+    expect(invalid.opsLimit).toBe(20);
+    expect(invalid.opsWindowMs).toBe(10_000);
+    expect(invalid.opsFrameBytes).toBe(131_072);
+
+    const override = loadConfig({ opsLimit: 3 }, { MUZZLE_OPS_LIMIT: "99" });
+    expect(override.opsLimit).toBe(3);
   });
 });

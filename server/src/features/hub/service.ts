@@ -25,8 +25,10 @@ import type {
   AdminNotifications,
   AdmitDecision,
   EnclaveConnection,
+  EnclaveOpsHandler,
   EnclaveTransportEvents,
 } from "./ports";
+import { ENCLAVE_OPS_CAPABILITIES, ENCLAVE_PROTOCOL_VERSION, MAX_CONCURRENT_OPS } from "./ports";
 import type { CloseReason } from "./types";
 
 /**
@@ -51,6 +53,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   constructor(
     private readonly db: Database,
     private readonly config: ServerConfig,
+    private readonly ops?: EnclaveOpsHandler,
   ) {
     this.heartbeatTimer = setInterval(() => this.sendPings(), config.heartbeatIntervalMs);
     const sweepMs = Math.max(20, Math.min(15_000, Math.floor(config.sessionTimeoutMs / 3)));
@@ -145,6 +148,14 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
         enclaveId,
         serverTime: new Date(now).toISOString(),
         heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+        protocolVersion: ENCLAVE_PROTOCOL_VERSION,
+        limits: {
+          maxOpFrameBytes: this.config.opsFrameBytes,
+          maxConcurrentOps: MAX_CONCURRENT_OPS,
+          opsPerWindow: this.config.opsLimit,
+          windowMs: this.config.opsWindowMs,
+        },
+        capabilities: [...ENCLAVE_OPS_CAPABILITIES],
       });
 
       const enclaveRecord = getEnclaveRecord(this.db, enclaveId, this);
@@ -177,7 +188,15 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
         ts: typeof payload.ts === "number" ? payload.ts : null,
         serverTime: new Date(now).toISOString(),
       });
+      return;
     }
+
+    if (payload.type === "op" && this.ops) {
+      this.ops.handle(connection, payload);
+      return;
+    }
+    // Unknown payload types are ignored (deny-by-default), and the ops path
+    // never closes the socket: only the frozen CloseReason table does that.
   }
 
   /** Any sign of life keeps the slot (and its session row) fresh. */
