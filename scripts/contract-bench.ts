@@ -339,8 +339,17 @@ async function measureLatency(): Promise<{ p50: number; p95: number; mean: numbe
   };
 }
 
+/** Extracts `enclave.id` from a WS event payload without trusting its shape. */
+function messageEnclaveId(message: WsMessage): string | undefined {
+  const enclave = message.enclave;
+  if (typeof enclave !== "object" || enclave === null || !("id" in enclave)) return undefined;
+  return typeof enclave.id === "string" ? enclave.id : undefined;
+}
+
 function percentile(sortedSamples: number[], p: number): number {
-  return sortedSamples[Math.min(sortedSamples.length - 1, Math.floor(p * sortedSamples.length))];
+  return (
+    sortedSamples[Math.min(sortedSamples.length - 1, Math.floor(p * sortedSamples.length))] ?? 0
+  );
 }
 
 async function rss(): Promise<number | null> {
@@ -485,6 +494,7 @@ async function main(): Promise<Metrics> {
 
   await check("second concurrent session rejected 4409 (single-session invariant)", async () => {
     assert(built, "no built enclave");
+    const enclave = built.enclave;
     const admin = adminConnect();
     const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
     const conflictPromise = waitForMessage(admin, (message) => message.type === "session.conflict");
@@ -501,11 +511,11 @@ async function main(): Promise<Metrics> {
     assert(secondClose.code === 4409, `second close code ${secondClose.code}`);
 
     const conflict = await conflictPromise;
-    assert(conflict.enclave?.id === built.enclave.id, "conflict event enclave mismatch");
+    assert(messageEnclaveId(conflict) === enclave.id, "conflict event enclave mismatch");
     assert(conflict.occurredAt, "conflict event missing occurredAt");
 
     const list = await json<Array<{ id: string; conflictCount?: number }>>("/api/enclaves");
-    const row = list.find((item) => item.id === built.enclave.id);
+    const row = list.find((item) => item.id === enclave.id);
     assert((row?.conflictCount ?? 0) >= 1, "conflictCount not exposed or not incremented");
 
     const pongPromise = waitForMessage(first, (message) => message.type === "pong");
@@ -522,6 +532,7 @@ async function main(): Promise<Metrics> {
 
   await check("admin WS snapshot + enclave.connected event", async () => {
     assert(built, "no built enclave");
+    const enclave = built.enclave;
     const admin = adminConnect();
     const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
     await waitForOpen(admin);
@@ -534,7 +545,7 @@ async function main(): Promise<Metrics> {
     const client = enclaveConnect(built.token);
     await waitForOpen(client);
     const event = await connectedPromise;
-    assert(event.enclave?.id === built.enclave.id, "event enclave mismatch");
+    assert(messageEnclaveId(event) === enclave.id, "event enclave mismatch");
     const disconnectedPromise = waitForMessage(
       admin,
       (message) => message.type === "enclave.disconnected",
