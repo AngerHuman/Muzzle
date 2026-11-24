@@ -11,6 +11,7 @@
     "seed": "bun server/src/seed.ts",
     "dev:web": "bun --cwd web dev",
     "build:client": "./clients/basic/build.sh",
+    "bench:server": "bun scripts/contract-bench.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",
     "typecheck": "bun --filter '*' typecheck"
