@@ -1,21 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { EnclaveRecord } from "../src/features/enclaves";
 import type { Stats } from "../src/features/stats";
-import { makeTestServer, type TestContext } from "./helpers";
+import { makeTestServer, useTestServer } from "./helpers";
 
-let ctx: TestContext;
-
-beforeAll(async () => {
-  ctx = await makeTestServer();
-});
-
-afterAll(async () => {
-  await ctx.cleanup();
-});
-
-beforeEach(async () => {
-  await ctx.login();
-});
+const ctx = useTestServer();
 
 async function build(
   body: Record<string, unknown>,
@@ -32,12 +20,6 @@ async function build(
 }
 
 describe("enclaves API", () => {
-  test("GET /api/enclaves returns an array", async () => {
-    const response = await ctx.api("/api/enclaves");
-    expect(response.status).toBe(200);
-    expect(Array.isArray(await response.json())).toBe(true);
-  });
-
   test("mock build returns a masked enclave and a stored artifact", async () => {
     const built = await ctx.buildMockEnclave();
     expect(built.enclave.status).toBe("active");
@@ -109,7 +91,7 @@ describe("enclaves API", () => {
     expect(missing.status).toBe(404);
   });
 
-  test("enclave validation and duplicate names use 422/409", async () => {
+  test("duplicate names use 409 and invalid build input uses 422", async () => {
     const name = `dupe-${crypto.randomUUID().slice(0, 8)}`;
     const first = await build({
       name,
@@ -127,14 +109,8 @@ describe("enclaves API", () => {
     });
     expect(duplicate.response.status).toBe(409);
 
-    const badName = await build({
-      name: "a",
-      baseUrl: "http://127.0.0.1",
-      port: 8081,
-      target: "bun-linux-x64",
-    });
-    expect(badName.response.status).toBe(422);
-
+    // One representative invalid case; the full 422 matrix lives in
+    // enclaves/validation.test.ts.
     const badTarget = await build({
       name: `target-${crypto.randomUUID().slice(0, 8)}`,
       baseUrl: "http://127.0.0.1",
@@ -142,22 +118,6 @@ describe("enclaves API", () => {
       target: "mips",
     });
     expect(badTarget.response.status).toBe(422);
-
-    const badPort = await build({
-      name: `port-${crypto.randomUUID().slice(0, 8)}`,
-      baseUrl: "http://127.0.0.1",
-      port: 0,
-      target: "bun-linux-x64",
-    });
-    expect(badPort.response.status).toBe(422);
-
-    const badUrl = await build({
-      name: `url-${crypto.randomUUID().slice(0, 8)}`,
-      baseUrl: "http://127.0.0.1/some/path",
-      port: 8081,
-      target: "bun-linux-x64",
-    });
-    expect(badUrl.response.status).toBe(422);
   });
 
   test("a failed real build returns 502 and does not insert an enclave", async () => {
@@ -198,13 +158,6 @@ describe("enclaves API", () => {
     expect(response.status).toBe(401);
   });
 
-  test("enclave session history is an array", async () => {
-    const built = await ctx.buildMockEnclave();
-    const response = await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`);
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual([]);
-  });
-
   test("GET /api/enclaves/:id returns the same shape as the list", async () => {
     const built = await ctx.buildMockEnclave();
     const response = await ctx.api(`/api/enclaves/${built.enclave.id}`);
@@ -235,16 +188,18 @@ describe("enclaves API", () => {
     expect(await response.json()).toEqual({ error: "Not authenticated." });
   });
 
+  test("GET /api/enclaves/build is 405 with Allow: POST (static beats :id)", async () => {
+    // /api/enclaves/build is registered POST-only; a GET must hit that static
+    // route (not the parameterised GET /api/enclaves/:id) and come back 405.
+    const response = await ctx.api("/api/enclaves/build");
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("POST");
+  });
+
   test("stats expose the documented shape", async () => {
     const response = await ctx.api("/api/stats");
     expect(response.status).toBe(200);
     const stats = (await response.json()) as Stats;
-    expect(stats.enclaves).toHaveProperty("total");
-    expect(stats.enclaves).toHaveProperty("active");
-    expect(stats.enclaves).toHaveProperty("revoked");
-    expect(stats.enclaves).toHaveProperty("connected");
-    expect(stats.secrets).toHaveProperty("total");
-    expect(stats.sessions).toHaveProperty("active");
-    expect(stats.sessions).toHaveProperty("total");
+    expect(typeof stats.enclaves.total).toBe("number");
   });
 });

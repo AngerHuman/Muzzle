@@ -1,16 +1,8 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { makeTestServer, type TestContext } from "./helpers";
+import { makeTestServer, useTestServer } from "./helpers";
 
-let ctx: TestContext;
-
-beforeAll(async () => {
-  ctx = await makeTestServer();
-});
-
-afterAll(async () => {
-  await ctx.cleanup();
-});
+const ctx = useTestServer({}, { login: false });
 
 describe("static UI and SPA fallback", () => {
   test("serves index.html for the root and enclave-side routes", async () => {

@@ -1,20 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { SecretRecord } from "../src/features/secrets";
-import { makeTestServer, type TestContext } from "./helpers";
+import { useTestServer } from "./helpers";
 
-let ctx: TestContext;
-
-beforeAll(async () => {
-  ctx = await makeTestServer();
-});
-
-afterAll(async () => {
-  await ctx.cleanup();
-});
-
-beforeEach(async () => {
-  await ctx.login();
-});
+const ctx = useTestServer();
 
 async function createSecret(
   body: Record<string, unknown>,
@@ -28,15 +16,14 @@ async function createSecret(
 }
 
 describe("secrets API", () => {
-  test("GET /api/secrets returns an array", async () => {
-    const response = await ctx.api("/api/secrets");
-    expect(response.status).toBe(200);
-    expect(Array.isArray(await response.json())).toBe(true);
-  });
-
   test("create, list, patch and delete a secret", async () => {
     const key = `lifecycle_${crypto.randomUUID().slice(0, 8)}`;
     const value = "sk-proj-super-secret-value";
+
+    const beforeCreate = (await (await ctx.api("/api/secrets")).json()) as SecretRecord[];
+    expect(Array.isArray(beforeCreate)).toBe(true);
+    expect(beforeCreate.some((item) => item.key === key)).toBe(false);
+
     const created = await createSecret({
       key,
       value,
@@ -133,5 +120,11 @@ describe("secrets API", () => {
 
     const anonymous = await fetch(`${ctx.baseUrl}/api/secrets`);
     expect(anonymous.status).toBe(401);
+  });
+
+  test("DELETE /api/secrets is 405 with Allow: GET, POST", async () => {
+    const response = await ctx.api("/api/secrets", { method: "DELETE" });
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("GET, POST");
   });
 });
