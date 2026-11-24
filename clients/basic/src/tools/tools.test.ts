@@ -110,4 +110,26 @@ describe("client tools", () => {
     expect(result.stdout).toContain("[output truncated at 1048576 bytes]");
     expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(1_100_000);
   });
+
+  test("inject_secret redacts a secret straddling the 1 MiB boundary before truncating", async () => {
+    const tool = new InjectSecretTool(api);
+    // 1 048 570 bytes of `a`, then the secret, then one byte. The secret starts
+    // before the 1 MiB cap and ends after it: redaction must run on the full
+    // captured window or the raw value would survive in the truncated output.
+    const result = await tool.execute({
+      key: "my_token",
+      envVar: "INJECTED_VAL",
+      command: "sh",
+      args: [
+        "-c",
+        "head -c 1048570 /dev/zero | tr '\\0' 'a'; printf '%s' \"$INJECTED_VAL\"; printf 'b'",
+      ],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).not.toContain("top-secret-xyz");
+    expect(result.stdout).toContain("[output truncated at 1048576 bytes]");
+    expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(1_100_000);
+    expect(result.stdout.startsWith("a".repeat(1024))).toBe(true);
+  });
 });

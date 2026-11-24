@@ -32,7 +32,7 @@ const BEARER = /^Bearer\s+(.+)$/i;
  * newcomer (`4409`) and the invalid-token close (`4401`) are protocol errors,
  * never session close reasons, so they stay literal at their call sites.
  */
-const CLOSE_CODES: Record<CloseReason, { code: number; reason: string }> = {
+export const CLOSE_CODES: Record<CloseReason, { code: number; reason: string }> = {
   enclave_closed: { code: 1000, reason: "enclave_closed" },
   error: { code: 1011, reason: "session_failed" },
   heartbeat_timeout: { code: 4408, reason: "heartbeat_timeout" },

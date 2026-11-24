@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
 import type { EnclaveRecord } from "../src/features/enclaves";
+import { CLOSE_CODES } from "../src/features/hub/transport-ws-enclave";
+import type { CloseReason } from "../src/features/hub/types";
 import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
 import {
@@ -184,6 +186,28 @@ describe("enclave WebSocket", () => {
     const revoked = await closeCodeFor(`${ctx.wsUrl}/ws/enclave`, bearerHeaders(built.token));
     expect(revoked.code).toBe(4401);
     expect(revoked.reason).toBe("invalid_token");
+  });
+
+  test("every CloseReason maps to a frozen close code", () => {
+    // Keep this list frozen with the protocol: a new union member must fail
+    // here (and in the README table) before it can close a socket.
+    const reasons: CloseReason[] = [
+      "enclave_closed",
+      "error",
+      "heartbeat_timeout",
+      "revoked",
+      "server_restart",
+      "server_shutdown",
+      "superseded",
+    ];
+
+    expect(Object.keys(CLOSE_CODES).sort()).toEqual([...reasons].sort());
+    for (const reason of reasons) {
+      const mapped = CLOSE_CODES[reason];
+      expect(mapped.code).toBeGreaterThanOrEqual(1000);
+      expect(mapped.code).toBeLessThanOrEqual(4999);
+      expect(mapped.reason.length).toBeGreaterThan(0);
+    }
   });
 
   test("a second connect while a fresh session is live is rejected with 4409", async () => {
@@ -859,6 +883,7 @@ describe("restart and persistence", () => {
 
     const instance = await startMuzzleServer(options);
     let sessionId = "";
+    let socketClose: { code: number; reason: string } | undefined;
     try {
       const port = instance.server.port;
       const base = `http://127.0.0.1:${port}`;
@@ -893,9 +918,16 @@ describe("restart and persistence", () => {
         isType(message, "welcome"),
       );
       sessionId = welcome.sessionId;
+
+      // The socket must observe the graceful shutdown, not just the DB row.
+      const closed = connection.closed;
+      await instance.stop();
+      socketClose = await closed;
     } finally {
       await instance.stop();
     }
+
+    expect(socketClose).toEqual({ code: 1001, reason: "server_shutdown" });
 
     const db = openDatabase(options.dbPath);
     try {
