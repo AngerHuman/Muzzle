@@ -9,7 +9,13 @@ import { Router } from "./core/http/router";
 import { Auth, registerAuthRoutes } from "./features/auth";
 import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
-import { Hub, handleAdminUpgrade, handleEnclaveUpgrade, type SocketData } from "./features/hub";
+import {
+  AdminWsTransport,
+  createHubWsHandler,
+  EnclaveWsTransport,
+  Hub,
+  type SocketData,
+} from "./features/hub";
 import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import { handleStaticRequest } from "./features/static";
@@ -32,6 +38,8 @@ interface AppDeps {
   auth: Auth;
   hub: Hub;
   router: Router;
+  enclaveTransport: EnclaveWsTransport;
+  adminTransport: AdminWsTransport;
 }
 
 /** Top-level HTTP composition: CORS, /ws/enclave + /ws/admin, API route table, static fallback. */
@@ -60,12 +68,11 @@ class MuzzleApp {
       if (isWs) {
         // The upgrade itself runs in an HTTP context so early 401/400/429
         // responses carry x-request-id; WS events re-enter the socket's own
-        // context inside Hub.
-        const wsDeps = { auth: this.deps.auth, db: this.deps.db };
+        // context inside the hub's WS handler.
         if (url.pathname === "/ws/enclave") {
-          response = await run(() => handleEnclaveUpgrade(req, server, wsDeps));
+          response = await run(() => this.deps.enclaveTransport.upgrade(req, server));
         } else if (url.pathname === "/ws/admin") {
-          response = await run(() => handleAdminUpgrade(req, server, wsDeps));
+          response = await run(() => this.deps.adminTransport.upgrade(req, server));
         } else {
           response = run(() => errorJson("Unknown WebSocket path.", 400));
         }
@@ -127,6 +134,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
 
   const auth = new Auth(db, config);
   const hub = new Hub(db, config);
+  const enclaveTransport = new EnclaveWsTransport({ auth, db, events: hub });
+  const adminTransport = new AdminWsTransport({ auth, notifications: hub });
   const buildQueue = new BuildQueue(2);
   const router = new Router();
 
@@ -147,14 +156,14 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     connectedEnclaves: () => hub.connectedEnclaveCount(),
   });
 
-  const app = new MuzzleApp({ config, db, auth, hub, router });
+  const app = new MuzzleApp({ config, db, auth, hub, router, enclaveTransport, adminTransport });
 
   let server: Bun.Server<SocketData>;
   try {
     server = Bun.serve<SocketData>({
       port: config.port,
       fetch: (req, socketServer) => app.handle(req, socketServer),
-      websocket: hub.handler,
+      websocket: createHubWsHandler({ enclave: enclaveTransport, admin: adminTransport }),
       error(error) {
         console.error(`[muzzle-server] unhandled server error: ${error.message}`);
         return Response.json(

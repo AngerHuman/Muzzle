@@ -1,0 +1,66 @@
+import type { AppContext } from "../../core/context";
+import type { CloseReason } from "./types";
+
+export interface EnclaveIdentity {
+  enclaveId: string;
+  remoteAddr: string | null;
+  userAgent: string | null;
+  /** Ambient per-socket context, re-entered in every WS event handler. */
+  ctx: AppContext;
+}
+
+/**
+ * Live connection as the domain sees it. No Bun types, no `.ws`: the WS
+ * mechanics live in the adapter that created this object.
+ */
+export interface EnclaveConnection {
+  readonly identity: EnclaveIdentity;
+  /** Set by the hub once the session row exists (`admit`). */
+  sessionId: string;
+  lastActivity: number;
+  closeReason?: CloseReason;
+  /** Sends a JSON payload; false ⇒ the channel is dead or full. Never throws. */
+  send(payload: unknown): boolean;
+  /** D7: the adapter maps the reason to the WS close code. Never throws. */
+  close(reason: CloseReason): void;
+  /** Transport keepalive; a no-op is allowed. Never throws. */
+  ping(): void;
+}
+
+/**
+ * Newcomer arbitration result; the ADAPTER turns "conflict" into close `4409`
+ * (a protocol error, never a session close reason).
+ */
+export type AdmitDecision = { type: "accept" } | { type: "conflict" };
+
+export interface EnclaveTransportEvents {
+  /** Slot arbitration happens here: one live connection per enclave. */
+  admit(conn: EnclaveConnection): AdmitDecision;
+  message(conn: EnclaveConnection, payload: Record<string, unknown>): void;
+  /** A liveness signal that is not a domain message (WS pong frames today). */
+  heartbeat(conn: EnclaveConnection): void;
+  /** The adapter already mapped the observed close code to a reason. */
+  closed(conn: EnclaveConnection, reason: CloseReason): void;
+}
+
+export interface AdminChannel {
+  /** Sends a JSON payload; false ⇒ the channel is dead or full. Never throws. */
+  send(payload: unknown): boolean;
+  /**
+   * Admin closes are code-driven (`4408`/`1001`), not session-reason driven.
+   * Never throws.
+   */
+  close(code: number, reason: string): void;
+  /** Transport keepalive; a no-op is allowed. Never throws. */
+  ping(): void;
+}
+
+export interface AdminNotifications {
+  /** The adapter calls this on open; the domain replies with a snapshot. */
+  subscribe(channel: AdminChannel): void;
+  unsubscribe(channel: AdminChannel): void;
+  /** Any sign of life from an admin channel. */
+  heartbeat(channel: AdminChannel): void;
+  broadcast(payload: unknown): void;
+  shutdown(): void;
+}

@@ -1,0 +1,109 @@
+import { type AppContext, newRequestId } from "../../core/context";
+import { requestIp } from "../../core/http/body";
+import { errorJson } from "../../core/http/response";
+import { closeSocket, parseWsPayload, trySendJson } from "../../core/ws";
+import { type Auth } from "../auth";
+import type { AdminChannel, AdminNotifications } from "./ports";
+import type { SocketData } from "./types";
+
+type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
+
+export interface AdminTransportDeps {
+  auth: Auth;
+  notifications: AdminNotifications;
+}
+
+/** The Bun side of an admin subscription; the domain sees only the port. */
+class WsAdminChannel implements AdminChannel {
+  constructor(private readonly ws: MuzzleSocket) {}
+
+  send(payload: unknown): boolean {
+    return trySendJson(this.ws, payload);
+  }
+
+  close(code: number, reason: string): void {
+    closeSocket(this.ws, code, reason);
+  }
+
+  ping(): void {
+    try {
+      this.ws.ping();
+    } catch {
+      // The sweep closes channels that stopped responding.
+    }
+  }
+}
+
+/**
+ * Admin transport (`GET /ws/admin`): the same-origin session cookie (browser
+ * path) or HTTP Basic (tools). A bad identity gets HTTP `401` before the
+ * upgrade — an interactive browser reads HTTP statuses. Ping messages are
+ * answered here (transport keepalive); everything else is the one-way
+ * snapshot + event feed from the domain.
+ */
+export class AdminWsTransport {
+  private readonly channels = new Map<MuzzleSocket, WsAdminChannel>();
+
+  constructor(private readonly deps: AdminTransportDeps) {}
+
+  async upgrade(req: Request, server: Bun.Server<SocketData>): Promise<Response | undefined> {
+    if (req.method !== "GET") {
+      return errorJson("Method not allowed.", 405, { allow: "GET" });
+    }
+
+    const ip = requestIp(server, req);
+    const retryAfter = this.deps.auth.rateLimit(ip);
+    if (retryAfter !== undefined) {
+      return errorJson("Too many failed attempts. Try again in a minute.", 429, {
+        "retry-after": String(retryAfter),
+      });
+    }
+
+    const identity = await this.deps.auth.adminFromRequest(req);
+    if (!identity) {
+      this.deps.auth.recordFailure(ip);
+      return errorJson("Not authenticated.", 401);
+    }
+
+    const ctx: AppContext = { kind: "ws", requestId: newRequestId() };
+    const upgraded = server.upgrade(req, {
+      data: { role: "admin", ctx, user: identity.user },
+    });
+
+    return upgraded ? undefined : errorJson("Expected a WebSocket upgrade request.", 400);
+  }
+
+  open(ws: MuzzleSocket): void {
+    if (ws.data.role !== "admin") return;
+    const channel = new WsAdminChannel(ws);
+    this.channels.set(ws, channel);
+    this.deps.notifications.subscribe(channel);
+  }
+
+  message(ws: MuzzleSocket, message: string | Buffer): void {
+    const channel = this.channels.get(ws);
+    if (!channel) return;
+    const payload = parseWsPayload(message);
+    if (!payload) return;
+    this.deps.notifications.heartbeat(channel);
+    if (payload.type === "ping") {
+      trySendJson(ws, {
+        type: "pong",
+        ts: typeof payload.ts === "number" ? payload.ts : null,
+        serverTime: new Date().toISOString(),
+      });
+    }
+  }
+
+  pong(ws: MuzzleSocket): void {
+    const channel = this.channels.get(ws);
+    if (channel) this.deps.notifications.heartbeat(channel);
+  }
+
+  close(ws: MuzzleSocket): void {
+    const channel = this.channels.get(ws);
+    if (!channel) return;
+    this.channels.delete(ws);
+    this.deps.notifications.unsubscribe(channel);
+  }
+}

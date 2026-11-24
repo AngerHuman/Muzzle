@@ -94,8 +94,9 @@ stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
 ### Поток WebSocket
 
 1. `GET /ws/enclave` или `GET /ws/admin` приходит в обычный `fetch`; `app.ts`
-   передаёт его в `features/hub/routes.ts`. Любой другой путь `/ws*` —
-   HTTP `400 {"error":"Unknown WebSocket path."}` до апгрейда.
+   передаёт его в соответствующий транспорт фичи `hub`
+   (`transport-ws-enclave.ts` / `transport-ws-admin.ts`). Любой другой путь
+   `/ws*` — HTTP `400 {"error":"Unknown WebSocket path."}` до апгрейда.
 2. Для `/ws/enclave` сначала проверяется per-IP credential-лимит (см. §5),
    затем `Authorization: Bearer <token>`: SHA-256 по `enclaves.token_hash` и
    `revoked_at IS NULL`. Невалидный токен всё равно апгрейдится, после чего
@@ -130,7 +131,8 @@ stale-aware takeover `4410` (см. «Конфликт сессий» в §8).
   соединения. В Bun store, созданный вокруг `server.upgrade()`, **не
   протекает** в `message`/`close`/`pong` (проверено на Bun 1.4.4; `enterWith`
   в `open` тоже не помогает — каждое WS-событие отдельная задача). Поэтому
-  каждый event-хендлер `Hub` ре-энтерится через `withSocketContext(ws, ...)`.
+  `ws-handler.ts` (единственный `Bun.WebSocketHandler` хаба) ре-энтерит
+  каждое событие через `withSocketContext(ws, ...)`.
   Поля `enclaveId`/`sessionId` в `AppContext` зарезервированы под будущий
   клиентский протокол поверх WS; per-message `eventId` появится вместе с ним.
 - **Чего в контексте нет:** долгоживущие зависимости (`db`, `hub`,
@@ -189,11 +191,14 @@ server/
 │       │   ├── routes.ts
 │       │   ├── service.ts    # SQL истории сессий живёт здесь
 │       │   └── types.ts
-│       ├── hub/              # WS transport, presence, snapshot, broadcast
+│       ├── hub/              # WS-домен + адаптеры: presence, snapshot, broadcast
 │       │   ├── index.ts
-│       │   ├── routes.ts     # /ws/enclave + /ws/admin upgrade + auth
-│       │   ├── service.ts    # Hub
-│       │   └── types.ts
+│       │   ├── ports.ts      # порты: домен хаба не знает Bun-сокетов
+│       │   ├── service.ts    # Hub: слот, сессии, события (домен)
+│       │   ├── transport-ws-enclave.ts  # /ws/enclave: Bearer auth + WS-механика
+│       │   ├── transport-ws-admin.ts    # /ws/admin: cookie/Basic + WS-механика
+│       │   ├── types.ts
+│       │   └── ws-handler.ts # единственный Bun.WebSocketHandler (role fan-out)
 │       ├── health/           # GET /api/health
 │       │   ├── index.ts
 │       │   └── routes.ts
@@ -257,7 +262,10 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
    Зависимость всегда направлена от composition к фичам и от фич к core.
 4. Внутри фичи слои идут в одну сторону: `routes.ts` → `service.ts` →
    `repository.ts`. `repository.ts` знает SQL и `Database`, `service.ts` —
-   доменную логику, `routes.ts` — HTTP, auth, валидацию и события.
+   доменную логику, `routes.ts` — HTTP, auth, валидацию и события. У `hub`
+   роль `routes.ts` играют транспорт-адаптеры (`transport-ws-*.ts`,
+   `ws-handler.ts`): WS-механика, auth и close-коды живут в них, а домен в
+   `service.ts` видит только порты из `ports.ts` и не знает Bun-сокетов.
 5. Публичный API фичи — только `index.ts`. Если функция нужна снаружи, она
    экспортируется оттуда; всё остальное считается внутренним.
 
