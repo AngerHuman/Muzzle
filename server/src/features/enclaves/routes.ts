@@ -19,12 +19,11 @@ import {
   revokeEnclave as revokeEnclaveRow,
   toEnclaveRecord,
 } from "./service";
-import type { BuildEnclaveResponse, EnclavePresence, EnclaveRecord } from "./types";
+import type { BuildEnclaveResponse, EnclaveRecord, PresenceSource } from "./types";
 import { validateBuildInput } from "./validation";
 
 /** The parts of the WS hub the enclaves feature is allowed to use. */
-export interface EnclaveRuntime {
-  getPresence(enclaveId: string): EnclavePresence;
+export interface EnclaveRuntime extends PresenceSource {
   revokeEnclave(enclaveId: string): void;
 }
 

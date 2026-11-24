@@ -68,19 +68,6 @@ export function openDatabase(path: string): Database {
   return db;
 }
 
-/**
- * Sessions left open by a crash are closed as `server_restart` before the
- * server accepts traffic. A graceful shutdown marks them `server_shutdown`.
- */
-export function reconcileOpenSessions(db: Database, now = new Date().toISOString()): number {
-  const result = db
-    .query(
-      "UPDATE sessions SET disconnected_at = ?, close_reason = 'server_restart' WHERE disconnected_at IS NULL",
-    )
-    .run(now);
-  return result.changes;
-}
-
 export function countRows(db: Database, table: "secrets" | "enclaves" | "sessions"): number {
   const row = db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number } | null;
   return row?.count ?? 0;

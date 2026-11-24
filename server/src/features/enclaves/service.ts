@@ -8,7 +8,6 @@ import {
 } from "./repository";
 import {
   type BuildTarget,
-  EMPTY_PRESENCE,
   type EnclaveCredentials,
   type EnclavePresence,
   type EnclaveRecord,
@@ -16,6 +15,12 @@ import {
   type EnclaveStatus,
   type PresenceSource,
 } from "./types";
+
+const EMPTY_PRESENCE: EnclavePresence = {
+  connected: false,
+  activeSessions: 0,
+  lastSeenAt: null,
+};
 
 export function artifactFileName(name: string, tokenPrefix: string, target: BuildTarget): string {
   return `muzzle-${name}-${tokenPrefix}${target === "bun-windows-x64" ? ".exe" : ""}`;

@@ -10,10 +10,6 @@ export function trySendJson<T>(ws: MuzzleSocket<T>, payload: unknown): boolean {
   }
 }
 
-export function sendJson<T>(ws: MuzzleSocket<T>, payload: unknown): void {
-  trySendJson(ws, payload);
-}
-
 export function closeSocket<T>(ws: MuzzleSocket<T>, code: number, reason: string): void {
   try {
     ws.close(code, reason);

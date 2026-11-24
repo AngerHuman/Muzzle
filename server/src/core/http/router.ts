@@ -15,7 +15,6 @@ export type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promi
 export type RouteHandlers = Partial<Record<HttpMethod, RouteHandler>>;
 
 interface RouteDefinition {
-  pattern: string;
   segments: string[];
   paramCount: number;
   handlers: RouteHandlers;
@@ -58,7 +57,7 @@ export class Router {
     const segments = splitPath(pattern);
     const paramCount = segments.filter((segment) => segment.startsWith(":")).length;
 
-    this.routes.push({ pattern, segments, paramCount, handlers });
+    this.routes.push({ segments, paramCount, handlers });
     // More static segments first; Array#sort is stable, so equal routes keep
     // their registration order.
     this.routes.sort((left, right) => left.paramCount - right.paramCount);

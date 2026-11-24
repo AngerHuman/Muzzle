@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
-import { isDatabaseEmpty, openDatabase, reconcileOpenSessions } from "./core/db";
+import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
 import { errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
@@ -11,7 +11,7 @@ import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
 import { Hub, handleWebSocketUpgrade, type SocketData } from "./features/hub";
 import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
-import { registerSessionRoutes } from "./features/sessions";
+import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import { handleStaticRequest } from "./features/static";
 import { registerStatsRoutes } from "./features/stats";
 import { seedDemo } from "./seed";
@@ -101,7 +101,8 @@ class MuzzleApp {
 export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promise<MuzzleServer> {
   const config = loadConfig(overrides);
   const db = openDatabase(config.dbPath);
-  reconcileOpenSessions(db);
+  // Sessions left open by a crash are closed before the server accepts traffic.
+  closeAllOpenSessions(db, "server_restart");
 
   if (config.seedFilePath && countSecrets(db) === 0 && existsSync(config.seedFilePath)) {
     try {
