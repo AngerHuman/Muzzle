@@ -553,6 +553,7 @@ describe("enclave session", () => {
   test("a malformed welcome closes the socket and a second handshake follows", async () => {
     const hub = startFakeHub({ malformedWelcomeHandshakes: 1 });
     const states: string[] = [];
+    const messages: Array<Record<string, unknown>> = [];
     const session = track(
       createEnclaveSession({
         baseUrl: hub.httpUrl(),
@@ -562,12 +563,17 @@ describe("enclave session", () => {
       }),
     );
     session.onStateChange((change) => states.push(change.state));
+    session.onMessage((message) => messages.push(message));
 
     await waitFor(() => session.isReady());
 
     expect(hub.handshakes()).toBe(2);
     expect(states).toContain("backoff");
     expect(session.sessionId()).toBe("sess-2");
+    // The rejected welcome must not reach subscribers; only the accepted one does.
+    expect(messages.some((message) => message.type === "welcome" && message.sessionId === 42)).toBe(
+      false,
+    );
   });
 });
 

@@ -63,6 +63,7 @@ export interface EnclaveSession {
   stop(): void;
 }
 
+/** Captured once at creation; mutating the options object has no effect. */
 export interface EnclaveSessionOptions {
   baseUrl: string;
   token: string;
@@ -252,11 +253,11 @@ function handleWelcome(
   runtime: SessionRuntime,
   ws: WebSocket,
   payload: Record<string, unknown>,
-): void {
+): boolean {
   if (!isValidWelcome(payload)) {
     // No zombie `connecting`: close so the close handler reconnects.
     ws.close(1002, "bad_welcome");
-    return;
+    return false;
   }
 
   state.sessionId = payload.sessionId as string;
@@ -270,6 +271,7 @@ function handleWelcome(
   setState(state, "ready");
   startPingTimer(state, ws, payload.heartbeatIntervalMs as number);
   runtime.log(`enclave session ready (sessionId ${state.sessionId})`);
+  return true;
 }
 
 function onSocketMessage(
@@ -281,7 +283,7 @@ function onSocketMessage(
   const payload = parseObject(String(event.data));
   if (!payload) return;
 
-  if (payload.type === "welcome") handleWelcome(state, runtime, ws, payload);
+  if (payload.type === "welcome" && !handleWelcome(state, runtime, ws, payload)) return;
 
   for (const callback of state.messageCallbacks) {
     try {
