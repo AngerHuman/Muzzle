@@ -102,6 +102,22 @@ describe("ops admission hardening", () => {
     expect(JSON.stringify(frame)).not.toContain("scope-corrupt-value");
   });
 
+  test("an empty allowed_bins array is allow-all however it is serialised", async () => {
+    const key = await createSecret({
+      value: "spaced-empty-value",
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    updateSecretRow(dbPath(ctx), key, "allowed_bins", "[ ]");
+
+    const connection = await connectEnclave();
+    sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
+
+    const frame = await opResponse<OkFrame>(connection, 1);
+    expect(frame.type).toBe("ok");
+    expect(frame.result.value).toBe("spaced-empty-value");
+  });
+
   test("a path command is rejected when an allow-list exists", async () => {
     const key = await createSecret({
       value: "path-command-value",
