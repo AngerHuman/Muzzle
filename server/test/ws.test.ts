@@ -255,12 +255,7 @@ describe("enclave WebSocket", () => {
     );
 
     // Age the live connection beyond the stale window (in-process, no sleeps).
-    const hub = ctx.instance.hub as unknown as {
-      enclaveSockets: Map<unknown, { lastActivity: number }>;
-    };
-    for (const connection of hub.enclaveSockets.values()) {
-      connection.lastActivity = Date.now() - 10 * 60_000;
-    }
+    ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
 
     const second = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
     await second.opened;

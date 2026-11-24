@@ -21,7 +21,6 @@ export interface AdminSocketData {
   role: "admin";
   ctx: AppContext;
   user: SessionUser;
-  lastActivity: number;
 }
 
 export type SocketData = EnclaveSocketData | InvalidEnclaveSocketData | AdminSocketData;
@@ -34,11 +33,3 @@ export type CloseReason =
   | "server_restart"
   | "server_shutdown"
   | "superseded";
-
-export interface EnclaveConnection {
-  ws: Bun.ServerWebSocket<SocketData>;
-  enclaveId: string;
-  sessionId: string;
-  lastActivity: number;
-  closeReason?: CloseReason;
-}
