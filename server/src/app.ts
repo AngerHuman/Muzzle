@@ -16,7 +16,12 @@ import {
   Hub,
   type SocketData,
 } from "./features/hub";
-import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
+import {
+  countSecrets,
+  createSecretsOpsHandler,
+  importFlatSeedFile,
+  registerSecretRoutes,
+} from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import { handleStaticRequest } from "./features/static";
 import { registerStatsRoutes } from "./features/stats";
@@ -133,8 +138,14 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   }
 
   const auth = new Auth(db, config);
-  const hub = new Hub(db, config);
-  const enclaveTransport = new EnclaveWsTransport({ auth, db, events: hub });
+  const ops = createSecretsOpsHandler(db, config);
+  const hub = new Hub(db, config, ops);
+  const enclaveTransport = new EnclaveWsTransport({
+    auth,
+    db,
+    events: hub,
+    maxOpFrameBytes: config.opsFrameBytes,
+  });
   const adminTransport = new AdminWsTransport({ auth, notifications: hub });
   const buildQueue = new BuildQueue(2);
   const router = new Router();

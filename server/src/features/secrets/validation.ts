@@ -18,6 +18,7 @@ export interface ValidatedSecretPatch {
 }
 
 const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+export const SECRET_KEY_RE = KEY_RE;
 const MAX_VALUE_BYTES = 64 * 1024;
 const MAX_SCOPE_ITEMS = 32;
 const MAX_SCOPE_LENGTH = 255;

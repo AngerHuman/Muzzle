@@ -4,7 +4,13 @@ export type {
   AdmitDecision,
   EnclaveConnection,
   EnclaveIdentity,
+  EnclaveOpsHandler,
   EnclaveTransportEvents,
+} from "./ports";
+export {
+  ENCLAVE_OPS_CAPABILITIES,
+  ENCLAVE_PROTOCOL_VERSION,
+  MAX_CONCURRENT_OPS,
 } from "./ports";
 export { Hub } from "./service";
 export { AdminWsTransport } from "./transport-ws-admin";

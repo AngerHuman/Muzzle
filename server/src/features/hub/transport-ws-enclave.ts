@@ -14,6 +14,8 @@ export interface EnclaveTransportDeps {
   auth: Auth;
   db: Database;
   events: EnclaveTransportEvents;
+  /** Raw frame cap; an oversized message answers `err: bad_request/too_large`. */
+  maxOpFrameBytes: number;
 }
 
 const BEARER = /^Bearer\s+(.+)$/i;
@@ -175,6 +177,18 @@ export class EnclaveWsTransport {
   message(ws: MuzzleSocket, message: string | Buffer): void {
     const connection = this.connections.get(ws);
     if (!connection) return;
+    // Pre-parse frame guard: JSON.parse would happily commit an unbounded body.
+    const bytes = typeof message === "string" ? Buffer.byteLength(message, "utf8") : message.length;
+    if (bytes > this.deps.maxOpFrameBytes) {
+      connection.send({
+        type: "err",
+        opId: null,
+        code: "bad_request",
+        message: "Frame too large.",
+        details: { reason: "too_large", maxBytes: this.deps.maxOpFrameBytes },
+      });
+      return;
+    }
     const payload = parseWsPayload(message);
     if (!payload) return;
     this.deps.events.message(connection, payload);

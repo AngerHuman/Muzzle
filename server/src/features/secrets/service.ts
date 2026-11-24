@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { basename } from "node:path";
 import { HttpError } from "../../core/errors";
 import {
   countSecrets,
@@ -111,6 +112,42 @@ export function deleteSecret(db: Database, id: string): SecretRecord {
   const record = toSecretRecord(row);
   deleteSecretRow(db, id);
   return record;
+}
+
+export type SecretRevealResult =
+  | { value: string }
+  | { error: "not_found" }
+  | { error: "mode_forbidden"; mode: "plain" | "inject" }
+  | { error: "bin_not_allowed"; command: string };
+
+/**
+ * The single server-side authority that releases a raw secret value: the mode
+ * column and (for inject) the binary allow-list are checked here, never by the
+ * agent. An empty `allowed_bins` means allow-all — the seed-import contract.
+ */
+export function revealSecret(
+  db: Database,
+  key: string,
+  mode: "plain" | "inject",
+  command?: string,
+): SecretRevealResult {
+  const row = getSecretRowByKey(db, key);
+  if (!row) return { error: "not_found" };
+
+  if (mode === "plain") {
+    if (row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
+    return { value: row.value };
+  }
+
+  if (row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
+
+  const bins = parseList(row.allowed_bins);
+  const binary = basename(command ?? "");
+  if (bins.length > 0 && !bins.includes(binary)) {
+    return { error: "bin_not_allowed", command: binary };
+  }
+
+  return { value: row.value };
 }
 
 /**
