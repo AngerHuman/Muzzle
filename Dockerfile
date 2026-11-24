@@ -5,8 +5,10 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
+COPY scripts/package.json ./scripts/
+COPY e2e/package.json ./e2e/
 
-RUN bun install --frozen-lockfile
+RUN bun install --frozen-lockfile --production
 
 COPY server/src ./server/src
 COPY clients/basic ./clients/basic
