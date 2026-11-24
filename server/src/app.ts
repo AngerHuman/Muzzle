@@ -145,6 +145,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     db,
     events: hub,
     maxOpFrameBytes: config.opsFrameBytes,
+    sessionStaleMs: config.sessionStaleMs,
   });
   const adminTransport = new AdminWsTransport({ auth, notifications: hub });
   const buildQueue = new BuildQueue(2);

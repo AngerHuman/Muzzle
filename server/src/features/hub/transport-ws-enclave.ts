@@ -16,6 +16,11 @@ export interface EnclaveTransportDeps {
   events: EnclaveTransportEvents;
   /** Raw frame cap; an oversized message answers `err: bad_request/too_large`. */
   maxOpFrameBytes: number;
+  /**
+   * The operator-tuned stale window, carried in the `4409` close reason so a
+   * client that never received `welcome` can pace its retry.
+   */
+  sessionStaleMs: number;
 }
 
 const BEARER = /^Bearer\s+(.+)$/i;
@@ -168,7 +173,9 @@ export class EnclaveWsTransport {
 
     const decision = this.deps.events.admit(connection);
     if (decision.type === "conflict") {
-      closeSocket(ws, 4409, "session_conflict");
+      // `stale_ms` is additive to v1: a newcomer rejected before `welcome` has
+      // no `limits`, yet must know how long the live slot stays fresh.
+      closeSocket(ws, 4409, `session_conflict;stale_ms=${this.deps.sessionStaleMs}`);
       return;
     }
     this.connections.set(ws, connection);

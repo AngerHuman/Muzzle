@@ -7,10 +7,12 @@
  * - `4401`/`4403` — terminal: the token is invalid or revoked; one stderr
  *   line, no retry.
  * - `4409` — another host holds the session. A single conflict is a legitimate
- *   flap (retryable), but every retry waits out the server's advertised stale
- *   window (`welcome.limits.sessionStaleMs + 500 ms` jitter) instead of the
- *   normal backoff; three consecutive conflicts are terminal ("duplicate
- *   binary").
+ *   flap (retryable), but every retry waits out the server's stale window
+ *   instead of the normal backoff; three consecutive conflicts are terminal
+ *   ("duplicate binary"). The window comes from `welcome.limits.sessionStaleMs`
+ *   with `+500..750 ms` jitter, or — for a client rejected before its first
+ *   welcome — from the additive `stale_ms` in the close reason
+ *   (`session_conflict;stale_ms=<n>`).
  * - anything else (`4408`/`1001`/`1006`/`1011`/…) — transient: reconnect
  *   with backoff. A connect that never succeeds keeps trying.
  * - a malformed `welcome` (bad `sessionId`/`heartbeatIntervalMs`) closes the
@@ -67,8 +69,9 @@ export interface EnclaveSessionOptions {
   /** Called before every reconnect; defaults to 1 s doubling, capped at 30 s. */
   backoff?: () => number;
   /**
-   * Wait applied after a `4409` before reconnecting. Defaults to the server's
-   * advertised stale window plus jitter (`limits.sessionStaleMs + 500..750 ms`).
+   * Wait applied after a `4409` before reconnecting. Defaults to the stale
+   * window advertised in `welcome` (or carried by the close reason when no
+   * welcome was ever received) plus `500..750 ms` of jitter.
    */
   staleDelayMs?: number;
   /** Diagnostics sink; defaults to stderr. */
@@ -80,6 +83,9 @@ const TERMINAL_MESSAGE = "enclave rejected: token invalid or revoked";
 const DUPLICATE_CLOSE_CODE = 4409;
 const DUPLICATE_LIMIT = 3;
 const DUPLICATE_MESSAGE = "this binary appears to be a duplicate; another host holds the session";
+const STALE_MS_IN_REASON = /(?:^|;)stale_ms=(\d+)(?:;|$)/;
+/** Upper bound for a close-reason stale window; anything larger falls back. */
+const MAX_CLOSE_REASON_STALE_MS = 86_400_000;
 const DEFAULT_LIMITS: EnclaveLimits = {
   maxOpFrameBytes: 131_072,
   maxConcurrentOps: 4,
@@ -108,6 +114,22 @@ export function createDefaultBackoff(): () => number {
   };
 }
 
+/**
+ * Reads the additive `stale_ms` carried by the `4409` close reason
+ * (`session_conflict;stale_ms=<n>`). A client rejected before `welcome` has no
+ * advertised limits, so the close reason is its only source for the stale
+ * window. Malformed, absent or out-of-range values fall back to the caller.
+ */
+export function parseStaleFromCloseReason(reason: string): number | undefined {
+  const match = STALE_MS_IN_REASON.exec(reason);
+  if (!match) return undefined;
+
+  const value = Number(match[1]);
+  return Number.isInteger(value) && value >= 1 && value <= MAX_CLOSE_REASON_STALE_MS
+    ? value
+    : undefined;
+}
+
 export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSession {
   const backoff = options.backoff ?? createDefaultBackoff();
   const log = options.log ?? ((message: string) => console.error(message));
@@ -119,6 +141,7 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
   let capabilitiesValue: string[] = [];
   let limitsValue: EnclaveLimits = { ...DEFAULT_LIMITS };
   let duplicateCount = 0;
+  let staleFromCloseMs: number | undefined;
   let stopped = false;
   let socket: WebSocket | undefined;
   let pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -171,11 +194,13 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
   /**
    * `4409` means another host owns the slot; retrying before the server's
    * advertised stale window elapses would just re-conflict. Wait it out plus
-   * jitter.
+   * jitter. The close reason carries the window for clients that never saw a
+   * `welcome`; once a `welcome` arrives its value is authoritative.
    */
   const duplicateDelay = (): number => {
     if (options.staleDelayMs !== undefined) return options.staleDelayMs;
-    return limitsValue.sessionStaleMs + 500 + Math.floor(Math.random() * 250);
+    const staleMs = staleFromCloseMs ?? limitsValue.sessionStaleMs;
+    return staleMs + 500 + Math.floor(Math.random() * 250);
   };
 
   const scheduleReconnect = (code: number, delayOverride?: number): void => {
@@ -223,6 +248,9 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
         }
 
         sessionId = payload.sessionId;
+        // The welcome value is authoritative; a close-reason fallback captured
+        // before this handshake must not outlive it.
+        staleFromCloseMs = undefined;
         limitsValue = parseLimits(payload.limits);
         protocolVersionValue =
           typeof payload.protocolVersion === "number" &&
@@ -260,6 +288,8 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
       }
 
       if (event.code === DUPLICATE_CLOSE_CODE) {
+        const reasonStale = parseStaleFromCloseReason(event.reason);
+        if (reasonStale !== undefined) staleFromCloseMs = reasonStale;
         duplicateCount += 1;
         if (duplicateCount >= DUPLICATE_LIMIT) {
           setState("terminal", event.code);
