@@ -1,4 +1,4 @@
-export type MuzzleSocket<T> = Bun.ServerWebSocket<T>;
+type MuzzleSocket<T> = Bun.ServerWebSocket<T>;
 
 /** Sends a JSON payload; returns false when the socket is already gone. */
 export function trySendJson<T>(ws: MuzzleSocket<T>, payload: unknown): boolean {

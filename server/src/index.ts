@@ -13,7 +13,7 @@ function passwordLine(config: ServerConfig): string {
   return `${config.password} (generated — set MUZZLE_WEB_PASSWORD)`;
 }
 
-export function startupBanner(config: ServerConfig, port: number): string {
+function startupBanner(config: ServerConfig, port: number): string {
   const staticState = existsSync(config.staticDir) ? "" : " (not found)";
   const lines = [
     `Muzzle Server  http://localhost:${port}`,
@@ -34,7 +34,7 @@ export function startupBanner(config: ServerConfig, port: number): string {
   ].join("\n");
 }
 
-export async function main(): Promise<void> {
+async function main(): Promise<void> {
   const instance = await startMuzzleServer();
   console.log(startupBanner(instance.config, instance.server.port ?? instance.config.port));
 

@@ -1,4 +1,3 @@
-export type { SessionRouteDeps } from "./routes";
 export { registerSessionRoutes } from "./routes";
 export {
   closeAllOpenSessions,
@@ -11,4 +10,4 @@ export {
   toSessionRecord,
   touchSession,
 } from "./service";
-export type { NewSession, SessionFilter, SessionRecord, SessionRow } from "./types";
+export type { SessionRecord } from "./types";

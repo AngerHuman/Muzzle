@@ -1,18 +1,18 @@
 import { HttpError } from "../errors";
 import { errorJson } from "./response";
 
-export type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE" | "HEAD";
+type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE" | "HEAD";
 
-export interface RouteContext {
+interface RouteContext {
   url: URL;
   params: Record<string, string>;
   /** Client address, computed by the composition root. */
   ip: string;
 }
 
-export type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promise<Response>;
+type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promise<Response>;
 
-export type RouteHandlers = Partial<Record<HttpMethod, RouteHandler>>;
+type RouteHandlers = Partial<Record<HttpMethod, RouteHandler>>;
 
 interface RouteDefinition {
   segments: string[];

@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 
-export type PasswordSource = "env" | "demo" | "generated";
+type PasswordSource = "env" | "demo" | "generated";
 
 export interface ServerConfig {
   port: number;
