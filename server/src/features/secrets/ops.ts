@@ -201,7 +201,7 @@ function isValidCommand(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_COMMAND_LENGTH;
 }
 
-function isValidArgs(value: unknown): value is string[] {
+function isValidArgs(value: unknown): value is string[] | undefined {
   return (
     value === undefined ||
     (Array.isArray(value) &&
