@@ -1,5 +1,5 @@
 /**
- * Enclave session over the frozen v1 WS contract (server/README.md §8):
+ * Enclave session over the frozen v1 WS contract (docs/protocol-v1.md):
  * `GET /ws/enclave` with `Authorization: Bearer`, `welcome` → ready, and a
  * close-code driven retry policy — close codes are the binary's only
  * diagnostic channel.
@@ -31,7 +31,7 @@ export interface EnclaveSessionStateChange {
   closeCode?: number;
 }
 
-/** Server-advertised ops limits (server/README.md §8); defaults mirror the server. */
+/** Server-advertised ops limits (docs/protocol-v1.md); defaults mirror the server. */
 export interface EnclaveLimits {
   maxOpFrameBytes: number;
   maxConcurrentOps: number;

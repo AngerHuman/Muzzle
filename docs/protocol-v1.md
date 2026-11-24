@@ -1,0 +1,332 @@
+# Muzzle WebSocket Protocol v1
+
+> **Shared contract.** `server/`, `clients/*` and `e2e/` implement this
+> document. Server-side implementation lives in `server/src/features/hub/` and
+> `server/src/features/secrets/ops.ts`.
+
+> **Заморожено: протокол v1.** Пути (`/ws/enclave`, `/ws/admin`), методы auth
+> (Bearer для enclave; same-origin cookie или Basic для admin) и таблица
+> close-кодов ниже — контракт v1, зафиксированный до выпуска первого
+> бинарника энклава. Одноразовые connect-тикеты (замена Bearer для сред,
+> где заголовки недоступны) — в повестке проектирования MCP-протокола: это
+> browser-compat слот, а **не** возврат query-токена.
+
+Два endpoint'а: `GET /ws/enclave` и `GET /ws/admin`. Прочие пути `/ws*` —
+HTTP `400 {"error":"Unknown WebSocket path."}`.
+
+## Enclave
+
+После успешной аутентификации создаётся строка `sessions` и отправляется:
+
+```json
+{
+  "type": "welcome",
+  "sessionId": "uuid",
+  "enclaveId": "cl_...",
+  "serverTime": "2026-11-23T19:00:00.000Z",
+  "heartbeatIntervalMs": 30000
+}
+```
+
+Энклав может присылать:
+
+```json
+{ "type": "ping", "ts": 1730000000000 }
+```
+
+Ответ:
+
+```json
+{ "type": "pong", "ts": 1730000000000, "serverTime": "2026-11-23T19:00:01.000Z" }
+```
+
+Любое сообщение/pong обновляет `last_heartbeat_at`. Активная сессия у энклава
+**ровно одна** (см. ниже «Конфликт сессий»): `connected=true`, если слот занят,
+`activeSessions` — всегда `0` или `1`, `lastSeenAt` — последний heartbeat.
+История прошлых сессий (реконнекты) не ограничена.
+
+Сервер также шлёт WS ping-фреймы. Если за `MUZZLE_SESSION_TIMEOUT_MS` не было
+ни pong, ни сообщения — close `4408 heartbeat_timeout`.
+
+Клиентская сторона контракта реализована в `clients/basic`: `src/enclave/session.ts`
+(connect с Bearer, welcome → ready, app-ping, close-код политика) и `src/api/ws.ts`
+(`WsApi`: один op-фрейм → один ответ по `opId`, дедлайн 10 s, без кэша значений).
+
+Close-код политика клиента: `4401`/`4403` — терминально (токен невалиден/отозван);
+`4409` — слот занят другим хостом: одиночный конфликт ретраится после
+`limits.sessionStaleMs + 500..750 ms` джиттера (а не с обычным backoff), три
+конфликта подряд — терминально («this binary is a duplicate»); остальные коды
+(`4408`/`1001`/`1006`/`1011`/…) — реконнект с backoff. Malformed welcome (плохой
+`sessionId`/`heartbeatIntervalMs`) закрывает сокет `1002 bad_welcome`, после чего
+close-handler планирует новый handshake.
+
+Причина close `4409` несёт окно stale явно:
+`session_conflict;stale_ms=<MUZZLE_SESSION_STALE_MS>`. Это аддитивно к v1:
+клиент, отклонённый до первого `welcome`, ещё не получал `limits` и иначе не
+мог бы узнать операторское окно, кроме захардкоженного дефолта 60 s. Клиент
+парсит `stale_ms` (целое `1..86_400_000`) и использует его для задержки
+ретрая; после `welcome` значение из `limits.sessionStaleMs` снова
+авторитетно. Отсутствующий/битый `stale_ms` — фолбэк на advertised limits, затем
+на дефолт; терминальное поведение не меняется.
+
+## Ops v1 (секреты поверх WS)
+
+Аддитивное расширение замороженного welcome. `welcome` теперь несёт
+`protocolVersion` (int, сравнение `>=`), `limits` и `capabilities`; строка
+`heartbeatIntervalMs` и остальные поля не изменились.
+
+```json
+{
+  "type": "welcome",
+  "sessionId": "uuid",
+  "enclaveId": "cl_...",
+  "serverTime": "2026-11-23T19:00:00.000Z",
+  "heartbeatIntervalMs": 30000,
+  "protocolVersion": 1,
+  "limits": {
+    "maxOpFrameBytes": 131072,
+    "maxConcurrentOps": 4,
+    "opsPerWindow": 20,
+    "windowMs": 10000,
+    "sessionStaleMs": 60000
+  },
+  "capabilities": ["secrets.list", "secrets.get", "secrets.inject"]
+}
+```
+
+`sessionStaleMs` — то же окно, что `MUZZLE_SESSION_STALE_MS`; сервер гарантирует
+пол `≥ heartbeatIntervalMs + 1`, иначе живой пир мог бы быть вытеснен между
+ping'ами.
+
+Клиент поставляет **статический** каталог инструментов (`get_plain_secret`,
+`list_secrets`, `inject_secret`) и проверяет `capabilities` на каждом вызове.
+`tools/list` от `capabilities` не перестраивается: MCP-клиенты кешируют список, а
+на старте сессия может быть ещё не готова — пустой список сломал бы запуск.
+Отсутствие `protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has
+no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и новый клиентский
+путь; старые бинари этот метод не содержат и на вызов получат
+`server does not support secrets.rest` от per-call capabilities-гейта.
+
+### Конверт
+
+Ровно один запрос = ровно один ответ; стримов и батчей нет.
+
+```json
+// enclave → server
+{ "type": "op", "opId": 1, "method": "secrets.get", "params": { "key": "emby_key" } }
+
+// server → enclave (успех)
+{ "type": "ok", "opId": 1, "result": { "value": "…" } }
+
+// server → enclave (отказ)
+{ "type": "err", "opId": 1, "code": "mode_forbidden",
+  "message": "Secret mode is disabled for this key.",
+  "details": { "reason": "mode", "mode": "plain" } }
+```
+
+- `opId` — целое `1..2^31-1`, выделяет отправитель, уникально в пределах
+  соединения; сервер echoing verbatim, клиент игнорирует неизвестные opId.
+- Не-JSON — молча игнорируется. Неизвестный `type` — тоже (deny-by-default).
+- Ops **никогда не закрывают сокет**: закрытия идут только по таблице close-кодов.
+- Неизвестный код ошибки клиент обязан отрендерить verbatim (`muzzle: <code>: <message>`)
+  и не бранчить на нём — реестр расширяется аддитивно.
+- Невалидный конверт (`opId`/`method`/`params`) → `err bad_request` без `details`.
+  Фрейм больше `MUZZLE_OPS_FRAME_BYTES` → `err bad_request` с
+  `details {reason:"too_large", maxBytes}` ещё до `JSON.parse`; текст ошибки в
+  обоих случаях — один словарный (`Malformed operation request.`).
+- Rate window: 20 ops / 10 s per `enclaveId` (скользящее окно). **Любой** op-фрейм,
+  валидный или нет, расходует окно: malformed-фреймы тоже заряжаются. Превышение →
+  `err rate_limited` + `details {retryAfterMs}`; отказ окно не продлевает.
+- In-flight cap: 4 на соединение (`MUZZLE_OPS_MAX_CONCURRENT`), рекламируется в
+  `welcome.limits`. В M2 ops синхронные, поэтому `busy` в реестре зарезервирован
+  под M3 async `secrets.rest` и в M2 не выдаётся.
+- Клиент зеркалит `limits`: cap на размер op-фрейма и на конкурентные ops
+  проверяются локально до отправки. `err` с `opId: null` — протокольный сбой:
+  клиент немедленно роняет все pending ops. Отсутствующий `code` рендерится как
+  `malformed_response`, никогда как реальный серверный код.
+
+### Каталог методов M2
+
+| Метод            | params                       | result                                                        | Гейт                        |
+| ---------------- | ---------------------------- | ------------------------------------------------------------- | --------------------------- |
+| `secrets.list`   | `{}`                         | `{secrets:[{key,modes:{plain,inject,rest}}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key}`                      | `{value}`                                                     | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?}` | `{value}`                                                     | `inject=1` + `allowed_bins` |
+
+- `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
+  `allowedBins`, `updatedAt` — только `{key, modes}`. SQL-проекция вообще не
+  выбирает колонку `value`. Список ограничен 512 записями (`MAX_LIST_ENTRIES`,
+  сортировка по `key`); `total` — реальное число строк, `truncated = total > 512`.
+- Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
+  `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
+  `revealSecret`; `secrets.list` значение не отдаёт.
+- `secrets.inject` отпускает значение только после проверки `command` против
+  `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
+  отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.
+  Бинарь спавнит ребёнка с `{PATH, HOME, [envVar]: value}` и не прокидывает
+  gateway-окружение (`TOKEN`, `BASE_URL`).
+- Валидация: `key` — `/^[A-Za-z0-9_.-]{1,128}$/` (trim, как в REST),
+  `envVar` — `/^[A-Za-z_][A-Za-z0-9_]{0,255}$/`, `command` — 1..1024 символов,
+  `args` — массив строк (≤128 элементов, каждая ≤1024). Нарушение → `bad_request`.
+  Практический потолок задаёт 128 KiB frame cap: эти лимиты отсекают только
+  патологические payload'ы, которые ещё в него влезают.
+- Неизвестный метод (включая `secrets.rest` в M2) → `unknown_op`.
+
+### Реестр ошибок (заморожен)
+
+| Код               | Когда                                                | `details`                                |
+| ----------------- | ---------------------------------------------------- | ---------------------------------------- |
+| `unknown_op`      | метод не из каталога                                 | —                                        |
+| `bad_request`     | схема params/конверта невалидна                      | —                                        |
+| `bad_request`     | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                | `{reason:"too_large",maxBytes}`          |
+| `not_found`       | ключа нет                                            | —                                        |
+| `mode_forbidden`  | режим выключен для ключа                             | `{reason:"mode",mode:"plain"\|"inject"}` |
+| `bin_not_allowed` | `command` не в `allowed_bins`                        | `{reason:"scope",scope:"bins",command}`  |
+| `busy`            | зарезервирован под M3 async `secrets.rest`; в M2 нет | —                                        |
+| `rate_limited`    | окно исчерпано                                       | `{retryAfterMs}`                         |
+| `server_error`    | внутренняя ошибка                                    | —                                        |
+| `server_error`    | `allowed_bins` нечитаем (fail-closed)                | `{reason:"scope_corrupt",scope:"bins"}`  |
+
+Тонкие причины M3 (`MODE_PLAIN_OFF`, `DOMAIN_NOT_ALLOWED`, `UPSTREAM_TIMEOUT`)
+добавляются новыми кодами, не дробя `mode_forbidden`.
+
+### Скоупы
+
+| Режим    | Кому значение          | Где проверка                              | Пустой скоуп                          |
+| -------- | ---------------------- | ----------------------------------------- | ------------------------------------- |
+| `plain`  | агенту (opt-in)        | сервер, `secrets.get`                     | —                                     |
+| `inject` | только env ребёнка     | сервер: `inject=1` + `allowed_bins`       | `[]` = allow-all (seed-совместимость) |
+| `rest`   | никому на хосте агента | сервер: `rest=1` + `allowed_domains` (M3) | `[]` = deny-all (SSRF)                |
+
+Асимметрия намеренная: `inject` сохраняет существующую локальную способность,
+`rest` дарит серверу новую сетевую. `[]` у inject — allow-all, потому что так
+ведут себя seed-импортированные секреты; UI обязан показывать «bins: any».
+`rest`-only секрет инертен: `get`/`inject` отвечают `mode_forbidden`, значение
+не выдаётся никаким путём.
+
+Новые секреты создаются с режимами `{plain:false, inject:true, rest:true}` и
+пустыми скоупами: такой секрет сразу инжектируем в **любой** бинарь. `plain`
+включается только явно. Нечитаемый `allowed_bins` (не пустая строка/пустой
+JSON-массив и не JSON-массив строк) — fail-closed: `server_error` с
+`reason:"scope_corrupt"`, значение не отпускается.
+
+### Inject — это не containment
+
+`inject` сохраняет прежнюю локальную способность, а не создаёт песочницу.
+Значение пересекает провод и попадает в env дочернего процесса: бинарь (а значит,
+и агент, который его запускает) может его прочитать. `allowed_bins` фильтрует
+**имя файла**, а не поведение: при непустом списке `command` с `/` отвергается,
+так что обойти список подменой пути нельзя, но `sh -c` из списка остаётся
+code-exec с секретом в env. Редакция `stdout`/`stderr` — best-effort против
+случайной эхо-утечки; кодирование (base64, hex, разбиение) её обходит. Настоящий
+containment появится с серверным `rest` (M3), где значение вообще не покидает
+сервер.
+
+### `secrets.rest` — M3, спека заморожена (кода в M2 нет)
+
+Метод уже отсутствует в `capabilities`, поэтому M2-сервер отвечает на него
+`unknown_op`. M3 реализует серверный прокси против этой схемы:
+
+| Поле             | Тип                     | Правило                                                                                      |
+| ---------------- | ----------------------- | -------------------------------------------------------------------------------------------- |
+| `params.key`     | string                  | `^[A-Za-z0-9_.-]{1,128}$`                                                                    |
+| `params.method`  | string?                 | `GET` по умолчанию; `GET/POST/PUT/PATCH/DELETE/HEAD`                                         |
+| `params.url`     | string                  | абсолютный `http(s)`; после подстановки `{{SECRET}}` хост обязан входить в `allowed_domains` |
+| `params.headers` | object?                 | значения могут содержать `{{SECRET}}`; `Host`/`Content-Length` не переопределяются           |
+| `params.body`    | string?                 | ≤64 KiB, может содержать `{{SECRET}}`                                                        |
+| result           | `{status,headers,body}` | upstream-ответ после редакции секрета; body ≤1 MiB                                           |
+
+Инварианты M3: `rest=1` + домен-матчинг (пустой `allowed_domains` = deny-all),
+`redirect: "manual"` (3xx не преследуются), резолв и подключение к одному
+адресу (DNS-pin против rebinding), редакция секрета из ответа до truncation,
+капы размеров; upstream-ошибки — аддитивные коды (`upstream_timeout` и т. п.).
+Поток остаётся «один op → один `ok`/`err`» (async внутри сервера; in-flight
+cap становится нагрузочным). Клиентский путь появится вместе с M3-методом:
+бинари, в которых его нет, получат отказ per-call capabilities-гейта.
+
+### Кэш значений запрещён
+
+Каждый tool call тянет свежее значение через op; бинарь не кэширует секреты
+между вызовами. Push-инвалидация (`secret.changed`) появится в M3+; до неё
+единственный способ получить новое значение — новый op.
+
+## Конфликт сессий (single active session)
+
+Инвариант «бинарь = хост» энфорсится на upgrade: при подключении к
+`/ws/enclave` после проверки токена сервер ищет живой сокет этого энклава.
+
+1. **Живого сокета нет** → подключение проходит штатно (`welcome`, новая строка
+   `sessions`). Если при этом нашлась открытая строка `sessions` без сокета за
+   ней (остаток после рестарта, которого не закрыл reconcile, или демо-seed) —
+   она закрывается с `close_reason = 'server_restart'`.
+2. **Живой сокет есть и fresh** (была активность за последние
+   `MUZZLE_SESSION_STALE_MS`) → новичок **отклоняется**:
+   - upgrade проходит, затем close `4409 session_conflict;stale_ms=<n>`
+     (`<n>` — текущий `MUZZLE_SESSION_STALE_MS`, аддитивно к v1: новичок без
+     `welcome` иначе не знает операторское окно);
+   - `enclaves.conflict_count + 1`, `enclaves.last_conflict_at = now`
+     (инцидент «бинарь скопировали на второй хост»);
+   - админам рассылается `{ "type": "session.conflict", "enclave": EnclaveRecord,
+     "remoteAddr": <адрес новичка или null>, "occurredAt": <ISO> }`;
+   - в лог пишется warning с id энклава и адресом новичка (токен — никогда);
+   - существующая сессия не трогается и продолжает работать.
+3. **Живой сокет есть, но stale** (молчит дольше
+   `MUZZLE_SESSION_STALE_MS`) → **takeover**:
+   - старый сокет закрывается `4410 superseded`, его строка `sessions`
+     закрывается с `close_reason = 'superseded'`, админам приходит
+     `enclave.disconnected` с этой причиной;
+   - новичок подключается штатно (`welcome`, новая строка `sessions`).
+
+Takeover — это реконнект «после обрыва», он **не** считается конфликтом и
+`conflict_count` не увеличивает. `MUZZLE_SESSION_STALE_MS` по умолчанию вдвое
+больше интервала heartbeat (60 с при дефолтах), поэтому живой по сути энклав
+никогда не вытесняется.
+
+## Admin
+
+Сразу после подключения приходит snapshot:
+
+```json
+{
+  "type": "snapshot",
+  "stats": {
+    "enclaves": { "total": 4, "active": 3, "revoked": 1, "connected": 1 },
+    "secrets": { "total": 6 },
+    "sessions": { "active": 1, "total": 3 }
+  },
+  "enclaves": [],
+  "sessions": []
+}
+```
+
+События:
+
+```json
+{ "type": "enclave.connected", "enclave": {}, "session": {} }
+{ "type": "enclave.disconnected", "enclave": {}, "session": {} }
+{ "type": "enclave.revoked", "enclave": {} }
+{ "type": "session.conflict", "enclave": {}, "remoteAddr": "…", "occurredAt": "…" }
+{ "type": "secret.created", "secret": {} }
+{ "type": "secret.updated", "secret": {} }
+{ "type": "secret.deleted", "secret": {} }
+```
+
+Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и получать `pong`.
+
+## Close codes
+
+| Код    | Причина                            | Когда                                          |
+| ------ | ---------------------------------- | ---------------------------------------------- |
+| `4401` | `invalid_token`                    | Невалидный/отозванный токен энклава.           |
+| `4403` | `revoked`                          | Энклав отозван через API.                      |
+| `4408` | `heartbeat_timeout`                | Нет pong/сообщений дольше таймаута.            |
+| `4409` | `session_conflict;stale_ms=<n>`    | Новичок отклонён: у энклава есть fresh-сессия. |
+| `4410` | `superseded`                       | Старый сокет вытеснен (stale-aware takeover).  |
+| `1001` | `server_shutdown`                  | Корректная остановка сервера.                  |
+| `1011` | `session_failed`/`enclave_missing` | Внутренняя ошибка создания сессии.             |
+
+При закрытии сокета энклава пишутся `disconnected_at` и `close_reason`
+(`enclave_closed`, `error`, `heartbeat_timeout`, `revoked`, `superseded`,
+`server_shutdown`). При аварийном рестарте — `server_restart`.
+
+---

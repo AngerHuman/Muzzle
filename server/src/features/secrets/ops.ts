@@ -6,7 +6,7 @@ import { listSecretSummaries, revealSecret, type SecretRevealResult } from "./se
 import { parseSecretKey } from "./validation";
 
 /**
- * The M2 op envelope over an enclave WS session (server/README.md §8 "Ops v1"):
+ * The M2 op envelope over an enclave WS session (docs/protocol-v1.md "Ops v1"):
  *
  *   enclave → server  {"type":"op","opId":1,"method":"secrets.get","params":{...}}
  *   server → enclave  {"type":"ok","opId":1,"result":{...}}
@@ -33,7 +33,7 @@ export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
 
 /**
- * The frozen error registry (server/README.md §8). Additive only; clients
+ * The frozen error registry (docs/protocol-v1.md). Additive only; clients
  * render unknown codes verbatim. `busy` is reserved for the M3 async rest
  * proxy, and `server_error` has dedicated fault tests outside the matrix.
  */
@@ -252,7 +252,7 @@ function dispatchOp(
     : undefined;
   if (!handler) {
     // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
-    // frozen in README §8, but M3 ships the code.
+    // frozen in docs/protocol-v1.md, but M3 ships the code.
     sendOpErr(conn, opId, "unknown_op");
     return;
   }

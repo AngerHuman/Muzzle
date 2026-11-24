@@ -21,7 +21,7 @@ export function newRequestId(): string {
  * a service locator. The admin identity is NOT stored here: `requireAdmin`
  * returns it and route handlers use the return value directly.
  *
- * WebSocket caveat (verified on Bun 1.4.4): the store created around
+ * WebSocket caveat (verified on Bun 1.4.x): the store created around
  * `server.upgrade()` is visible in `open` but is NOT carried into
  * `message`/`close`/`pong` — every WS event is a separate task, and
  * `als.enterWith` inside `open` does not help. Socket context therefore lives

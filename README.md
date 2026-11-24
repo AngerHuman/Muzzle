@@ -1,0 +1,76 @@
+# Muzzle
+
+Self-hosted secrets gateway for AI agents. The agent gets a **compiled MCP binary**
+with no `.env` next to it; the server enforces per-secret modes (`plain`, `inject`,
+`rest`) and one active session per enclave.
+
+- Product brief and status: [`muzzle_mvp.md`](muzzle_mvp.md)
+- Frozen WebSocket contract v1: [`docs/protocol-v1.md`](docs/protocol-v1.md)
+- Server internals (architecture, REST, SQLite, build): [`server/README.md`](server/README.md)
+
+## Quick start
+
+Requires **Bun 1.4.5** (pinned in [`.bun-version`](.bun-version)); no runtime
+dependencies.
+
+```bash
+bun install --frozen-lockfile
+
+# demo data goes into ./data/muzzle.db; --force resets the demo tables
+bun run seed -- --force
+
+# http://localhost:8081 (set MUZZLE_SEED_DEMO=1 to seed on first start instead)
+MUZZLE_WEB_PASSWORD=change-me bun run start
+```
+
+The UI lives in a parallel worktree (`web/`). Point `MUZZLE_STATIC_DIR` at its
+build output and the server serves it on the same origin; without it the API
+still runs.
+
+## Repository map
+
+| Path                  | What it is                                                         |
+| --------------------- | ------------------------------------------------------------------ |
+| `server/`             | Bun HTTP + WS server, SQLite, enclave build/download/revoke        |
+| `clients/basic/`      | MCP client compiled to a single binary (`bun build --compile`)     |
+| `scripts/`            | external contract bench and the coverage-manifest gate             |
+| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`) |
+| `docs/protocol-v1.md` | WS contract shared by server, clients and e2e                      |
+| `web/`                | UI worktree, not tracked in this tree                              |
+
+Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`.
+
+## Commands
+
+| Command                                            | What it does                                     |
+| -------------------------------------------------- | ------------------------------------------------ |
+| `bun run dev:server`                               | server with `--watch`                            |
+| `bun run seed -- --force`                          | reset + seed demo secrets/enclaves/sessions      |
+| `bun test`                                         | unit + integration suite (208 tests)             |
+| `bun run test:e2e`                                 | 7 scenarios: compiled binary ↔ real server, ~3 s |
+| `bun run typecheck`                                | all four workspaces                              |
+| `bun run check`                                    | Biome                                            |
+| `bun run bench:server`                             | 22-check black-box contract bench                |
+| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)   |
+| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e  |
+
+## How it fits together
+
+1. An admin creates an enclave in the UI/API; the server compiles a client
+   binary with the enclave token baked in and records only its hash.
+2. The binary connects to `/ws/enclave` with `Authorization: Bearer`, receives
+   `welcome` (`limits`, `capabilities`) and serves MCP tools over stdio.
+3. Tool calls become `op` frames (`secrets.list/get/inject`); every mode and
+   `allowed_bins` check happens on the server. Ops never close the socket —
+   only the frozen close-code table does.
+4. A second connection with a fresh session is rejected (`4409`); a stale one
+   is superseded (`4410`). Revocation closes the live session (`4403`).
+
+`inject` is not a sandbox: the value reaches the binary and its child env, and
+`allowed_bins` filters a filename, not behaviour. Real containment arrives with
+the server-side `rest` proxy (M3); see `server/README.md` and
+`docs/protocol-v1.md`.
+
+## License
+
+No license file is present in this repository yet.

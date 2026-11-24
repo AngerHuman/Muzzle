@@ -27,7 +27,7 @@
 
 ## 2. Текущий стек
 
-- **Монорепозиторий:** Bun Workspaces (`server/`, `clients/basic`).
+- **Монорепозиторий:** Bun Workspaces (`server/`, `clients/basic`, `scripts/`, `e2e/`).
 - **Бэкенд (`server/`):** TypeScript + Bun (`Bun.serve`, `bun:sqlite`, Web Crypto),
   ноль runtime-зависимостей. Организация — вертикальные срезы `features/*`
   поверх общего `core/`; роутинг, cookie, CORS и валидация написаны руками.
@@ -37,8 +37,9 @@
   бандл из `MUZZLE_STATIC_DIR`.
 
 Этот файл — короткая сводка о состоянии проекта. **Единый источник правды о
-контракте** (REST API, WS-протокол, close-коды, схема SQLite, конфигурация,
-сборка энклав, тесты и бенч) — `server/README.md`.
+контракте** разделён: WS-протокол (пути, auth, welcome, ops, close-коды) —
+`docs/protocol-v1.md`; серверные детали (архитектура, REST API, SQLite,
+конфигурация, сборка энклав, тесты и бенч) — `server/README.md`.
 
 ## 3. Формат `secrets.json` (живой)
 
