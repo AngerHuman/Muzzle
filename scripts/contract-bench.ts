@@ -1,0 +1,600 @@
+#!/usr/bin/env bun
+/**
+ * External contract bench for the Muzzle server: starts the server from its
+ * public entrypoint on a temp SQLite DB and verifies the HTTP/WS contract
+ * end to end (19 checks), then prints startup/latency/RSS metrics.
+ *
+ * Usage:
+ *   bun scripts/contract-bench.ts [--dir <worktree>] [--port 18112]
+ *
+ * `--dir` defaults to the current working directory; the label defaults to
+ * the directory's basename. The server is started with MUZZLE_BUILD_MOCK=1
+ * and a known admin password; every check uses the public contract only.
+ */
+
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+type Check = { name: string; ok: boolean; detail?: string };
+type Metrics = {
+  label: string;
+  dir: string;
+  startupMs: number | null;
+  rssKb: number | null;
+  latencyMs: { p50: number; p95: number; mean: number } | null;
+  checks: Check[];
+  error?: string;
+};
+type WsMessage = Record<string, unknown>;
+
+interface Args {
+  label: string;
+  dir: string;
+  port: number;
+  password: string;
+  entry: string;
+}
+
+function parseArgs(): Args {
+  const argv = process.argv.slice(2);
+  const get = (name: string, fallback?: string) => {
+    const index = argv.indexOf(`--${name}`);
+    return index >= 0 ? argv[index + 1] : fallback;
+  };
+  const dir = get("dir", process.cwd()) ?? process.cwd();
+  return {
+    label: get("label", basename(dir)) ?? basename(dir),
+    dir,
+    port: Number(get("port", "18112")),
+    password: get("password", "test") ?? "test",
+    entry: get("entry", "server/src/index.ts") ?? "server/src/index.ts",
+  };
+}
+
+const args = parseArgs();
+const checks: Check[] = [];
+const tempRoot = await mkdtemp(join(tmpdir(), "muzzle-bench-"));
+const dbPath = join(tempRoot, "muzzle.db");
+const artifactDir = join(tempRoot, "artifacts");
+const staticDir = join(tempRoot, "static");
+const logPath = join(tempRoot, "server.log");
+await mkdir(staticDir, { recursive: true });
+await writeFile(join(staticDir, "index.html"), "<!doctype html><html><body>spa-ok</body></html>");
+
+let server: ReturnType<typeof Bun.spawn> | null = null;
+const base = `http://127.0.0.1:${args.port}`;
+let cookie = "";
+let startupMs: number | null = null;
+let rssKb: number | null = null;
+
+function record(name: string, ok: boolean, detail?: string) {
+  checks.push({ name, ok, detail });
+  const mark = ok ? "ok  " : "FAIL";
+  console.log(`[${mark}] ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+async function check(name: string, fn: () => Promise<unknown>) {
+  try {
+    const detail = await fn();
+    record(name, true, typeof detail === "string" ? detail : undefined);
+  } catch (error) {
+    record(name, false, error instanceof Error ? error.message : String(error));
+  }
+}
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function envFor(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    ...process.env,
+    NODE_ENV: "production",
+    API_PORT: String(args.port),
+    MUZZLE_WEB_PASSWORD: args.password,
+    MUZZLE_DB_PATH: dbPath,
+    MUZZLE_ARTIFACT_DIR: artifactDir,
+    MUZZLE_BUILD_MOCK: "1",
+    MUZZLE_STATIC_DIR: staticDir,
+    MUZZLE_SESSION_HEARTBEAT_MS: "1000",
+    MUZZLE_SESSION_TIMEOUT_MS: "5000",
+    ...extra,
+  } as Record<string, string>;
+}
+
+async function startServer(extra: Record<string, string> = {}, measure = false): Promise<void> {
+  const started = performance.now();
+  const command = `exec bun ${JSON.stringify(args.entry)} >> ${JSON.stringify(logPath)} 2>&1`;
+  server = Bun.spawn(["sh", "-c", command], {
+    cwd: args.dir,
+    env: envFor(extra),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(500) });
+      if (response.ok) {
+        if (measure) startupMs = Math.round(performance.now() - started);
+        return;
+      }
+    } catch {
+      // not up yet
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error(`server did not become healthy; see ${logPath}`);
+}
+
+async function stopServer(signal: number | NodeJS.Signals = "SIGTERM"): Promise<void> {
+  if (!server) return;
+  try {
+    server.kill(signal);
+  } catch {
+    // already dead
+  }
+  await Promise.race([server.exited, Bun.sleep(3_000)]);
+  server = null;
+  await Bun.sleep(150);
+}
+
+async function login(password = args.password): Promise<Response> {
+  return fetch(`${base}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+}
+
+function cookieFrom(response: Response): string {
+  const raw = response.headers.get("set-cookie") ?? "";
+  const match = /muzzle_session=([^;]+)/.exec(raw);
+  return match ? `muzzle_session=${match[1]}` : "";
+}
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (cookie) headers.set("cookie", cookie);
+  if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  return fetch(`${base}${path}`, { ...init, headers });
+}
+
+async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await api(path, init);
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`${init.method ?? "GET"} ${path} -> ${response.status}: ${text}`);
+  }
+  return JSON.parse(text) as T;
+}
+
+function wsUrl(query: string): string {
+  return `ws://127.0.0.1:${args.port}/ws?${query}`;
+}
+
+function waitForMessage(
+  ws: WebSocket,
+  predicate: (value: WsMessage) => boolean,
+  timeoutMs = 5_000,
+): Promise<WsMessage> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("timeout waiting for WebSocket message"));
+    }, timeoutMs);
+    const onMessage = (event: MessageEvent) => {
+      try {
+        const value = JSON.parse(String(event.data)) as WsMessage;
+        if (predicate(value)) {
+          cleanup();
+          resolve(value);
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    };
+    const onClose = (event: CloseEvent) => {
+      cleanup();
+      reject(new Error(`WebSocket closed while waiting: ${event.code} ${event.reason}`));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener("message", onMessage);
+      ws.removeEventListener("close", onClose);
+    };
+    ws.addEventListener("message", onMessage);
+    ws.addEventListener("close", onClose);
+  });
+}
+
+function waitForOpen(ws: WebSocket, timeoutMs = 5_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timeout opening WebSocket")), timeoutMs);
+    ws.addEventListener("open", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.addEventListener("error", () => {
+      clearTimeout(timer);
+      reject(new Error("WebSocket error during open"));
+    });
+  });
+}
+
+function waitForClose(ws: WebSocket, timeoutMs = 5_000): Promise<CloseEvent> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timeout closing WebSocket")), timeoutMs);
+    ws.addEventListener("close", (event) => {
+      clearTimeout(timer);
+      resolve(event);
+    });
+  });
+}
+
+interface BuiltEnclave {
+  enclave: { id: string; name: string; token: string; sizeBytes: number; status: string };
+  fileName: string;
+  token: string;
+}
+
+async function buildMockEnclave(name: string): Promise<BuiltEnclave> {
+  const response = await api("/api/enclaves/build", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      baseUrl: "http://127.0.0.1",
+      port: args.port,
+      target: "bun-linux-x64",
+    }),
+  });
+  const text = await response.text();
+  assert(response.status === 201, `build -> ${response.status}: ${text}`);
+  const payload = JSON.parse(text) as { enclave: BuiltEnclave["enclave"]; fileName: string };
+  const download = await api(`/api/enclaves/${payload.enclave.id}/download`);
+  assert(download.ok, `download -> ${download.status}`);
+  const body = await download.text();
+  let token = "";
+  try {
+    const artifact = JSON.parse(body) as { runtime?: { token?: string } };
+    token = artifact.runtime?.token ?? "";
+  } catch {
+    // real binary, no token available
+  }
+  assert(token, "mock artifact did not contain runtime.token");
+  return { ...payload, token };
+}
+
+async function measureLatency(): Promise<{ p50: number; p95: number; mean: number }> {
+  for (let i = 0; i < 20; i += 1) await api("/api/secrets");
+  const samples: number[] = [];
+  for (let i = 0; i < 200; i += 1) {
+    const started = performance.now();
+    const response = await api("/api/secrets");
+    await response.arrayBuffer();
+    samples.push(performance.now() - started);
+  }
+  samples.sort((a, b) => a - b);
+  const percentile = (p: number) =>
+    samples[Math.min(samples.length - 1, Math.floor(p * samples.length))];
+  return {
+    p50: Number(percentile(0.5).toFixed(2)),
+    p95: Number(percentile(0.95).toFixed(2)),
+    mean: Number((samples.reduce((a, b) => a + b, 0) / samples.length).toFixed(2)),
+  };
+}
+
+async function rss(): Promise<number | null> {
+  if (!server) return null;
+  try {
+    const result = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(server.pid)]);
+    const value = Number(result.stdout.toString().trim());
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function main(): Promise<Metrics> {
+  await startServer({}, true);
+
+  await check("health is public", async () => {
+    const response = await fetch(`${base}/api/health`);
+    assert(response.ok, `status ${response.status}`);
+    const body = (await response.json()) as { ok?: boolean };
+    assert(body.ok === true, "missing ok:true");
+  });
+
+  await check("unauthenticated enclaves -> 401", async () => {
+    const response = await fetch(`${base}/api/enclaves`);
+    assert(response.status === 401, `status ${response.status}`);
+  });
+
+  await check("login sets session cookie", async () => {
+    const response = await login();
+    assert(response.ok, `status ${response.status}`);
+    cookie = cookieFrom(response);
+    assert(cookie.startsWith("muzzle_session="), "no muzzle_session cookie");
+    const body = (await response.json()) as { user?: { name?: string }; expiresAt?: string };
+    assert(body.user?.name, "missing user.name");
+    assert(body.expiresAt, "missing expiresAt");
+  });
+
+  await check("wrong password -> 401", async () => {
+    const response = await login("definitely-wrong");
+    assert(response.status === 401, `status ${response.status}`);
+  });
+
+  await check("session endpoint returns user", async () => {
+    const body = await json<{ authenticated?: boolean; user?: { name?: string } }>(
+      "/api/auth/session",
+    );
+    assert(body.authenticated === true, "missing authenticated:true");
+    assert(body.user?.name, "missing user.name");
+  });
+
+  await check("enclaves is an array", async () => {
+    const body = await json<unknown>("/api/enclaves");
+    assert(Array.isArray(body), "response is not an array");
+  });
+
+  await check("secrets is an array", async () => {
+    const body = await json<unknown>("/api/secrets");
+    assert(Array.isArray(body), "response is not an array");
+  });
+
+  await check("secret create/list/patch/delete", async () => {
+    const key = `bench_${Date.now()}`;
+    const created = await json<{ id: string; key: string; modes: { plain: boolean } }>(
+      "/api/secrets",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          key,
+          value: "bench-value-1234",
+          modes: { plain: false, inject: true, rest: true },
+          allowedDomains: ["example.com"],
+          allowedBins: [],
+        }),
+      },
+    );
+    assert(created.key === key, "key mismatch");
+    assert(created.modes.plain === false, "plain should be false");
+    const list =
+      await json<Array<{ key: string; maskedValue: string; value?: string }>>("/api/secrets");
+    const row = list.find((item) => item.key === key);
+    assert(row, "created secret missing from list");
+    assert(row?.value === undefined, "list leaked value");
+    assert(row?.maskedValue, "missing maskedValue");
+    const patched = await json<{ modes: { plain: boolean } }>(`/api/secrets/${created.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ modes: { plain: true, inject: true, rest: true } }),
+    });
+    assert(patched.modes.plain === true, "patch did not toggle plain");
+    const deleted = await api(`/api/secrets/${created.id}`, { method: "DELETE" });
+    assert(deleted.status === 204, `delete status ${deleted.status}`);
+  });
+
+  let built: BuiltEnclave | null = null;
+
+  await check("build mock enclave + download", async () => {
+    built = await buildMockEnclave(`bench${Date.now().toString(36)}`);
+    assert(built.enclave.status === "active", "enclave not active");
+    assert(built.enclave.sizeBytes > 0, "sizeBytes is zero");
+    assert(built.fileName, "missing fileName");
+    assert(built.enclave.token.includes("•"), "token is not masked");
+  });
+
+  await check("enclave list contains built enclave", async () => {
+    assert(built, "no built enclave");
+    const list = await json<Array<{ id: string }>>("/api/enclaves");
+    assert(
+      list.some((item) => item.id === built?.enclave.id),
+      "built enclave missing",
+    );
+  });
+
+  await check("enclave WS welcome + ping/pong + session close", async () => {
+    assert(built, "no built enclave");
+    const ws = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
+    await waitForOpen(ws);
+    const welcome = await welcomePromise;
+    assert(welcome.sessionId, "welcome missing sessionId");
+    const pongPromise = waitForMessage(ws, (message) => message.type === "pong");
+    ws.send(JSON.stringify({ type: "ping", ts: 42 }));
+    const pong = await pongPromise;
+    assert(pong.ts === 42, "pong ts mismatch");
+    ws.close(1000, "bench");
+    await waitForClose(ws);
+    await Bun.sleep(100);
+    const sessions = await json<Array<{ disconnectedAt: string | null }>>(
+      `/api/enclaves/${built.enclave.id}/sessions`,
+    );
+    assert(sessions.length > 0, "no session recorded");
+    assert(
+      sessions.some((session) => session.disconnectedAt),
+      "session not closed",
+    );
+  });
+
+  await check("invalid enclave token closes 4401", async () => {
+    const ws = new WebSocket(wsUrl("role=enclave&token=not-a-real-token"));
+    const close = await waitForClose(ws, 5_000);
+    assert(close.code === 4401, `close code ${close.code}`);
+  });
+
+  await check("second concurrent session rejected 4409 (single-session invariant)", async () => {
+    assert(built, "no built enclave");
+    const admin = new WebSocket(
+      wsUrl(`role=admin&auth_token=${encodeURIComponent(btoa(`operator:${args.password}`))}`),
+    );
+    const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
+    const conflictPromise = waitForMessage(admin, (message) => message.type === "session.conflict");
+    await waitForOpen(admin);
+    await snapshotPromise;
+
+    const first = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const welcomeFirst = waitForMessage(first, (message) => message.type === "welcome");
+    await waitForOpen(first);
+    await welcomeFirst;
+
+    const second = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    const secondClose = await waitForClose(second, 5_000);
+    assert(secondClose.code === 4409, `second close code ${secondClose.code}`);
+
+    const conflict = await conflictPromise;
+    assert(conflict.enclave?.id === built.enclave.id, "conflict event enclave mismatch");
+    assert(conflict.occurredAt, "conflict event missing occurredAt");
+
+    const list = await json<Array<{ id: string; conflictCount?: number }>>("/api/enclaves");
+    const row = list.find((item) => item.id === built.enclave.id);
+    assert((row?.conflictCount ?? 0) >= 1, "conflictCount not exposed or not incremented");
+
+    const pongPromise = waitForMessage(first, (message) => message.type === "pong");
+    first.send(JSON.stringify({ type: "ping", ts: 7 }));
+    const pong = await pongPromise;
+    assert(pong.ts === 7, "existing session broken by the conflict attempt");
+
+    first.close(1000, "bench");
+    await waitForClose(first);
+    admin.close(1000, "bench");
+    await waitForClose(admin);
+    await Bun.sleep(100);
+  });
+
+  await check("admin WS snapshot + enclave.connected event", async () => {
+    assert(built, "no built enclave");
+    const admin = new WebSocket(
+      wsUrl(`role=admin&auth_token=${encodeURIComponent(btoa(`operator:${args.password}`))}`),
+    );
+    const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
+    await waitForOpen(admin);
+    const snapshot = await snapshotPromise;
+    assert(Array.isArray(snapshot.enclaves), "snapshot.enclaves is not an array");
+    const connectedPromise = waitForMessage(
+      admin,
+      (message) => message.type === "enclave.connected",
+    );
+    const client = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(built.token)}`));
+    await waitForOpen(client);
+    const event = await connectedPromise;
+    assert(event.enclave?.id === built.enclave.id, "event enclave mismatch");
+    const disconnectedPromise = waitForMessage(
+      admin,
+      (message) => message.type === "enclave.disconnected",
+    );
+    client.close(1000, "bench");
+    await disconnectedPromise;
+    admin.close(1000, "bench");
+    await waitForClose(admin);
+  });
+
+  await check("stats has expected shape", async () => {
+    const body = await json<{
+      enclaves?: { total?: number };
+      secrets?: { total?: number };
+      sessions?: { total?: number };
+    }>("/api/stats");
+    assert(typeof body.enclaves?.total === "number", "missing enclaves.total");
+    assert(typeof body.secrets?.total === "number", "missing secrets.total");
+    assert(typeof body.sessions?.total === "number", "missing sessions.total");
+  });
+
+  await check("SPA fallback serves index.html", async () => {
+    const response = await fetch(`${base}/clients`);
+    assert(response.ok, `status ${response.status}`);
+    const body = await response.text();
+    assert(body.includes("spa-ok"), "SPA fallback did not serve index.html");
+  });
+
+  await check("API 404 is JSON", async () => {
+    const response = await api("/api/definitely-not-a-route");
+    assert(response.status === 404, `status ${response.status}`);
+    const body = (await response.json()) as { error?: unknown };
+    assert(typeof body.error === "string", "error is not a string");
+  });
+
+  await check("revoke enclave -> download 410", async () => {
+    assert(built, "no built enclave");
+    const revoked = await api(`/api/enclaves/${built.enclave.id}`, { method: "DELETE" });
+    assert([200, 204].includes(revoked.status), `revoke status ${revoked.status}`);
+    const download = await api(`/api/enclaves/${built.enclave.id}/download`);
+    assert(download.status === 410, `download status ${download.status}`);
+  });
+
+  rssKb = await rss();
+  const latencyMs = await measureLatency();
+
+  await stopServer();
+
+  // Restart reconciliation: open a session, SIGKILL the server, restart on the
+  // same DB, and verify the open session was closed with server_restart.
+  await check("restart marks open sessions server_restart", async () => {
+    await startServer();
+    const response = await login();
+    cookie = cookieFrom(response);
+    const client = await buildMockEnclave(`restart${Date.now().toString(36)}`);
+    console.log(`[restart] enclave=${client.enclave.id} tokenSuffix=${client.token.slice(-8)}`);
+    const ws = new WebSocket(wsUrl(`role=enclave&token=${encodeURIComponent(client.token)}`));
+    await waitForOpen(ws);
+    await waitForMessage(ws, (message) => message.type === "welcome");
+    await stopServer(9);
+    await Bun.sleep(250);
+    await startServer();
+    const sessions = await json<
+      Array<{ closeReason: string | null; disconnectedAt: string | null }>
+    >(`/api/enclaves/${client.enclave.id}/sessions`);
+    assert(sessions.length > 0, "no sessions after restart");
+    assert(
+      sessions.some(
+        (session) => session.closeReason === "server_restart" && session.disconnectedAt,
+      ),
+      `no server_restart session: ${JSON.stringify(sessions)}`,
+    );
+  });
+
+  await stopServer();
+
+  return {
+    label: args.label,
+    dir: args.dir,
+    startupMs,
+    rssKb,
+    latencyMs,
+    checks,
+  };
+}
+
+let metrics: Metrics;
+try {
+  metrics = await main();
+} catch (error) {
+  metrics = {
+    label: args.label,
+    dir: args.dir,
+    startupMs,
+    rssKb,
+    latencyMs: null,
+    checks,
+    error: error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
+  };
+} finally {
+  await stopServer();
+  if (!process.env.KEEP) {
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  } else {
+    console.log(`kept temp dir: ${tempRoot}`);
+  }
+}
+
+const failed = metrics.checks.filter((check) => !check.ok);
+console.log("\n=== SUMMARY ===");
+console.log(JSON.stringify(metrics, null, 2));
+if (metrics.error) {
+  console.error(metrics.error);
+  process.exit(2);
+}
+if (failed.length > 0) process.exit(1);
