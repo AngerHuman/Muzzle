@@ -27,7 +27,7 @@ const MAX_ARGS = 128;
 
 /**
  * The frozen M2 method catalog. Exported for the executable contract matrix's
- * completeness check; `describe()` and dispatch both derive from this list.
+ * completeness check; `OPS_METHODS` and dispatch both derive from this list.
  */
 export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
@@ -68,197 +68,234 @@ interface OpContext {
   params: Record<string, unknown>;
 }
 
-export function createSecretsOpsHandler(db: Database, config: ServerConfig): EnclaveOpsHandler {
-  /** Sliding rate window per enclave id (same shape as `Auth.failedAttempts`). */
-  const opWindows = new Map<string, number[]>();
+/** Sliding rate window per enclave id (same shape as `Auth.failedAttempts`). */
+type OpWindows = Map<string, number[]>;
 
-  const recentOps = (enclaveId: string, now: number): number[] => {
-    const timestamps = opWindows.get(enclaveId) ?? [];
-    const recent = timestamps.filter((timestamp) => now - timestamp < config.opsWindowMs);
+function parseOpId(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
+    ? raw
+    : null;
+}
 
-    if (recent.length === 0) opWindows.delete(enclaveId);
-    else opWindows.set(enclaveId, recent);
+function recentOps(
+  opWindows: OpWindows,
+  windowMs: number,
+  enclaveId: string,
+  now: number,
+): number[] {
+  const timestamps = opWindows.get(enclaveId) ?? [];
+  const recent = timestamps.filter((timestamp) => now - timestamp < windowMs);
 
-    return recent;
-  };
+  if (recent.length === 0) opWindows.delete(enclaveId);
+  else opWindows.set(enclaveId, recent);
 
-  const sendOk = (conn: EnclaveConnection, opId: number, result: unknown): void => {
-    conn.send({ type: "ok", opId, result });
-  };
+  return recent;
+}
 
-  const sendErr = (
-    conn: EnclaveConnection,
-    opId: number | null,
-    code: OpErrorCode,
-    details?: Record<string, unknown>,
-  ): void => {
-    const frame: Record<string, unknown> = {
-      type: "err",
-      opId,
-      code,
-      message: CODE_MESSAGES[code],
-    };
-    if (details) frame.details = details;
-    conn.send(frame);
-  };
+/** Returns the ms to wait when limited, or null after charging the window. */
+function rateGate(
+  opWindows: OpWindows,
+  config: ServerConfig,
+  conn: EnclaveConnection,
+  now: number,
+): number | null {
+  const enclaveId = conn.identity.enclaveId;
+  const recent = recentOps(opWindows, config.opsWindowMs, enclaveId, now);
 
-  /** One shared, exhaustive mapping from `revealSecret` failures to op errors. */
-  const sendRevealError = (
-    conn: EnclaveConnection,
-    opId: number,
-    revealed: Extract<SecretRevealResult, { error: string }>,
-  ): void => {
-    switch (revealed.error) {
-      case "not_found":
-        sendErr(conn, opId, "not_found");
-        return;
-      case "mode_forbidden":
-        sendErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
-        return;
-      case "bin_not_allowed":
-        sendErr(conn, opId, "bin_not_allowed", {
-          reason: "scope",
-          scope: "bins",
-          command: revealed.command,
-        });
-        return;
-      case "scope_corrupt":
-        console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
-        sendErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
-        return;
-      default: {
-        const never: never = revealed;
-        void never;
-        sendErr(conn, opId, "server_error");
-      }
-    }
-  };
-
-  const rateGate = (conn: EnclaveConnection, now: number): number | null => {
-    const enclaveId = conn.identity.enclaveId;
-    const recent = recentOps(enclaveId, now);
-
-    if (recent.length >= config.opsLimit) {
-      const oldest = recent[0] ?? now;
-      return Math.max(1, config.opsWindowMs - (now - oldest));
-    }
-
+  if (recent.length < config.opsLimit) {
     opWindows.set(enclaveId, [...recent, now]);
     return null;
+  }
+
+  const oldest = recent[0] ?? now;
+  return Math.max(1, config.opsWindowMs - (now - oldest));
+}
+
+function sendOpOk(conn: EnclaveConnection, opId: number, result: unknown): void {
+  conn.send({ type: "ok", opId, result });
+}
+
+function sendOpErr(
+  conn: EnclaveConnection,
+  opId: number | null,
+  code: OpErrorCode,
+  details?: Record<string, unknown>,
+): void {
+  const frame: Record<string, unknown> = {
+    type: "err",
+    opId,
+    code,
+    message: CODE_MESSAGES[code],
   };
+  if (details) frame.details = details;
+  conn.send(frame);
+}
 
-  /**
-   * The single source of both `welcome.capabilities` and dispatch: a method
-   * cannot be advertised without a handler here, and vice versa. The record
-   * type makes a catalog entry without a handler a compile error.
-   */
-  const OPS_METHODS: Record<OpsMethodName, (ctx: OpContext) => void> = {
-    "secrets.list": ({ conn, opId }) => {
-      sendOk(conn, opId, listSecretSummaries(db));
-    },
-
-    "secrets.get": ({ conn, opId, params }) => {
-      const key = parseSecretKey(params.key);
-      if (key === null) {
-        sendErr(conn, opId, "bad_request");
-        return;
-      }
-
-      const revealed = revealSecret(db, key, "plain");
-      if ("error" in revealed) {
-        sendRevealError(conn, opId, revealed);
-        return;
-      }
-
-      sendOk(conn, opId, { value: revealed.value });
-    },
-
-    "secrets.inject": ({ conn, opId, params }) => {
-      const { key, envVar, command, args } = params;
-      const parsedKey = parseSecretKey(key);
-      const validEnvVar = typeof envVar === "string" && ENV_VAR_RE.test(envVar);
-      const validCommand =
-        typeof command === "string" && command.length > 0 && command.length <= MAX_COMMAND_LENGTH;
-      const validArgs =
-        args === undefined ||
-        (Array.isArray(args) &&
-          args.length <= MAX_ARGS &&
-          args.every((item) => typeof item === "string" && item.length <= MAX_COMMAND_LENGTH));
-
-      if (parsedKey === null || !validEnvVar || !validCommand || !validArgs) {
-        sendErr(conn, opId, "bad_request");
-        return;
-      }
-
-      const revealed = revealSecret(db, parsedKey, "inject", command);
-      if ("error" in revealed) {
-        sendRevealError(conn, opId, revealed);
-        return;
-      }
-
-      sendOk(conn, opId, { value: revealed.value });
-    },
-  };
-
-  const CAPABILITIES = [...OPS_METHOD_NAMES];
-
-  const dispatch = (
-    conn: EnclaveConnection,
-    opId: number,
-    method: string,
-    params: Record<string, unknown>,
-  ): void => {
-    // Own-property lookup: `toString`/`__proto__` must be unknown ops, not
-    // Object.prototype members silently answering nothing.
-    const handler = Object.hasOwn(OPS_METHODS, method)
-      ? OPS_METHODS[method as OpsMethodName]
-      : undefined;
-    if (!handler) {
-      // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
-      // frozen in README §8, but M3 ships the code.
-      sendErr(conn, opId, "unknown_op");
+/** One shared, exhaustive mapping from `revealSecret` failures to op errors. */
+function sendRevealError(
+  conn: EnclaveConnection,
+  opId: number,
+  revealed: Extract<SecretRevealResult, { error: string }>,
+): void {
+  switch (revealed.error) {
+    case "not_found":
+      sendOpErr(conn, opId, "not_found");
       return;
-    }
-
-    handler({ conn, opId, params });
-  };
-
-  const handle = (conn: EnclaveConnection, payload: Record<string, unknown>): void => {
-    const rawOpId = payload.opId;
-    const opId =
-      typeof rawOpId === "number" &&
-      Number.isInteger(rawOpId) &&
-      rawOpId >= 1 &&
-      rawOpId <= MAX_OP_ID
-        ? rawOpId
-        : null;
-
-    // Admission order matters: every `op` frame — valid or not — consumes the
-    // window, and a rate-limited frame never extends it.
-    const now = Date.now();
-    const retryAfterMs = rateGate(conn, now);
-    if (retryAfterMs !== null) {
-      sendErr(conn, opId, "rate_limited", { retryAfterMs });
+    case "mode_forbidden":
+      sendOpErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
       return;
-    }
-
-    const method = payload.method;
-    const params = payload.params;
-    if (opId === null || typeof method !== "string" || !isRecord(params)) {
-      sendErr(conn, opId, "bad_request");
+    case "bin_not_allowed":
+      sendOpErr(conn, opId, "bin_not_allowed", {
+        reason: "scope",
+        scope: "bins",
+        command: revealed.command,
+      });
       return;
+    case "scope_corrupt":
+      console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
+      sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
+      return;
+    default: {
+      const never: never = revealed;
+      void never;
+      sendOpErr(conn, opId, "server_error");
     }
+  }
+}
 
-    try {
-      dispatch(conn, opId, method, params);
-    } catch {
-      sendErr(conn, opId, "server_error");
-    }
-  };
+/** Sends the revealed value, mapping any failure to the frozen error registry. */
+function sendRevealed(
+  db: Database,
+  conn: EnclaveConnection,
+  opId: number,
+  key: string,
+  mode: "plain" | "inject",
+  command?: string,
+): void {
+  const revealed = revealSecret(db, key, mode, command);
+  if ("error" in revealed) {
+    sendRevealError(conn, opId, revealed);
+    return;
+  }
+  sendOpOk(conn, opId, { value: revealed.value });
+}
 
-  const describe = (): EnclaveOpsDescriptor => ({
+function opSecretsList(db: Database, ctx: OpContext): void {
+  sendOpOk(ctx.conn, ctx.opId, listSecretSummaries(db));
+}
+
+function opSecretsGet(db: Database, ctx: OpContext): void {
+  const key = parseSecretKey(ctx.params.key);
+  if (key === null) {
+    sendOpErr(ctx.conn, ctx.opId, "bad_request");
+    return;
+  }
+  sendRevealed(db, ctx.conn, ctx.opId, key, "plain");
+}
+
+function isValidEnvVar(value: unknown): value is string {
+  return typeof value === "string" && ENV_VAR_RE.test(value);
+}
+
+function isValidCommand(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_COMMAND_LENGTH;
+}
+
+function isValidArgs(value: unknown): value is string[] {
+  return (
+    value === undefined ||
+    (Array.isArray(value) &&
+      value.length <= MAX_ARGS &&
+      value.every((item) => typeof item === "string" && item.length <= MAX_COMMAND_LENGTH))
+  );
+}
+
+function opSecretsInject(db: Database, ctx: OpContext): void {
+  const { key, envVar, command, args } = ctx.params;
+  const parsedKey = parseSecretKey(key);
+
+  if (
+    parsedKey === null ||
+    !isValidEnvVar(envVar) ||
+    !isValidCommand(command) ||
+    !isValidArgs(args)
+  ) {
+    sendOpErr(ctx.conn, ctx.opId, "bad_request");
+    return;
+  }
+
+  sendRevealed(db, ctx.conn, ctx.opId, parsedKey, "inject", command);
+}
+
+/**
+ * The single source of both `welcome.capabilities` and dispatch: a method
+ * cannot be advertised without a handler here, and vice versa. The record
+ * type makes a catalog entry without a handler a compile error.
+ */
+const OPS_METHODS: Record<OpsMethodName, (db: Database, ctx: OpContext) => void> = {
+  "secrets.list": opSecretsList,
+  "secrets.get": opSecretsGet,
+  "secrets.inject": opSecretsInject,
+};
+
+function dispatchOp(
+  db: Database,
+  conn: EnclaveConnection,
+  opId: number,
+  method: string,
+  params: Record<string, unknown>,
+): void {
+  // Own-property lookup: `toString`/`__proto__` must be unknown ops, not
+  // Object.prototype members silently answering nothing.
+  const handler = Object.hasOwn(OPS_METHODS, method)
+    ? OPS_METHODS[method as OpsMethodName]
+    : undefined;
+  if (!handler) {
+    // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
+    // frozen in README §8, but M3 ships the code.
+    sendOpErr(conn, opId, "unknown_op");
+    return;
+  }
+
+  handler(db, { conn, opId, params });
+}
+
+function handleOps(
+  db: Database,
+  opWindows: OpWindows,
+  config: ServerConfig,
+  conn: EnclaveConnection,
+  payload: Record<string, unknown>,
+): void {
+  const opId = parseOpId(payload.opId);
+
+  // Admission order matters: every `op` frame — valid or not — consumes the
+  // window, and a rate-limited frame never extends it.
+  const now = Date.now();
+  const retryAfterMs = rateGate(opWindows, config, conn, now);
+  if (retryAfterMs !== null) {
+    sendOpErr(conn, opId, "rate_limited", { retryAfterMs });
+    return;
+  }
+
+  const method = payload.method;
+  const params = payload.params;
+  if (opId === null || typeof method !== "string" || !isRecord(params)) {
+    sendOpErr(conn, opId, "bad_request");
+    return;
+  }
+
+  try {
+    dispatchOp(db, conn, opId, method, params);
+  } catch {
+    sendOpErr(conn, opId, "server_error");
+  }
+}
+
+function describeOps(config: ServerConfig): EnclaveOpsDescriptor {
+  return {
     protocolVersion: ENCLAVE_PROTOCOL_VERSION,
-    capabilities: [...CAPABILITIES],
+    capabilities: [...OPS_METHOD_NAMES],
     limits: {
       maxOpFrameBytes: config.opsFrameBytes,
       maxConcurrentOps: config.opsMaxConcurrent,
@@ -266,19 +303,23 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       windowMs: config.opsWindowMs,
       sessionStaleMs: config.sessionStaleMs,
     },
-  });
+  };
+}
+
+export function createSecretsOpsHandler(db: Database, config: ServerConfig): EnclaveOpsHandler {
+  const opWindows: OpWindows = new Map();
 
   return {
-    describe,
+    describe: () => describeOps(config),
     handle(conn, payload) {
       try {
-        handle(conn, payload);
+        handleOps(db, opWindows, config, conn, payload);
       } catch {
         // Best-effort last line of defence: a defect must neither escape nor
-        // close the socket. `handle` itself already answers server_error for
-        // dispatch failures; this only covers the admission path.
+        // close the socket. `handleOps` itself already answers server_error
+        // for dispatch failures; this only covers the admission path.
         try {
-          sendErr(conn, null, "server_error");
+          sendOpErr(conn, null, "server_error");
         } catch {
           // The port contract says send() never throws; even if it did, the
           // socket is the transport's problem, not the ops handler's.
@@ -286,7 +327,7 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Enc
       }
     },
     oversize(conn, _bytes) {
-      sendErr(conn, null, "bad_request", {
+      sendOpErr(conn, null, "bad_request", {
         reason: "too_large",
         maxBytes: config.opsFrameBytes,
       });

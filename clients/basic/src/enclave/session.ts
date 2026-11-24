@@ -94,6 +94,32 @@ const DEFAULT_LIMITS: EnclaveLimits = {
   sessionStaleMs: 60_000,
 };
 
+/** Immutable per-session inputs, resolved once in `createEnclaveSession`. */
+interface SessionRuntime {
+  url: string;
+  token: string;
+  backoff: () => number;
+  log: (message: string) => void;
+  staleDelayMs?: number;
+}
+
+/** Mutable session state; every handler below takes it explicitly. */
+interface SessionState {
+  state: EnclaveSessionState;
+  sessionId: string | null;
+  protocolVersion: number | null;
+  capabilities: string[];
+  limits: EnclaveLimits;
+  duplicateCount: number;
+  staleFromCloseMs: number | undefined;
+  stopped: boolean;
+  socket: WebSocket | undefined;
+  pingTimer: ReturnType<typeof setInterval> | undefined;
+  reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  messageCallbacks: Array<(payload: Record<string, unknown>) => void>;
+  stateCallbacks: Array<(change: EnclaveSessionStateChange) => void>;
+}
+
 /** `http(s)://origin` → `ws(s)://origin/ws/enclave`. */
 export function enclaveWsUrl(baseUrl: string): string {
   const url = new URL(baseUrl);
@@ -130,196 +156,243 @@ export function parseStaleFromCloseReason(reason: string): number | undefined {
     : undefined;
 }
 
-export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSession {
-  const backoff = options.backoff ?? createDefaultBackoff();
-  const log = options.log ?? ((message: string) => console.error(message));
-  const url = enclaveWsUrl(options.baseUrl);
-
-  let state: EnclaveSessionState = "connecting";
-  let sessionId: string | null = null;
-  let protocolVersionValue: number | null = null;
-  let capabilitiesValue: string[] = [];
-  let limitsValue: EnclaveLimits = { ...DEFAULT_LIMITS };
-  let duplicateCount = 0;
-  let staleFromCloseMs: number | undefined;
-  let stopped = false;
-  let socket: WebSocket | undefined;
-  let pingTimer: ReturnType<typeof setInterval> | undefined;
-  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const messageCallbacks: Array<(payload: Record<string, unknown>) => void> = [];
-  const stateCallbacks: Array<(change: EnclaveSessionStateChange) => void> = [];
-
-  const setState = (next: EnclaveSessionState, closeCode?: number): void => {
-    state = next;
-    for (const callback of stateCallbacks) {
-      try {
-        callback({ state: next, closeCode });
-      } catch {
-        // A subscriber defect must not break the session's retry machinery.
-      }
-    }
-  };
-
-  const clearPingTimer = (): void => {
-    if (pingTimer !== undefined) {
-      clearInterval(pingTimer);
-      pingTimer = undefined;
-    }
-  };
-
-  const clearReconnectTimer = (): void => {
-    if (reconnectTimer !== undefined) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = undefined;
-    }
-  };
-
-  /**
-   * Belt-and-suspenders on top of Bun's automatic protocol pong: an
-   * app-level ping keeps the server's `last_heartbeat_at` fresh even through
-   * intermediaries that eat protocol frames.
-   */
-  const startPingTimer = (ws: WebSocket, intervalMs: number): void => {
-    clearPingTimer();
-    pingTimer = setInterval(() => {
-      try {
-        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
-      } catch {
-        // A dead socket fires its close event; the retry policy takes over.
-      }
-    }, intervalMs);
-  };
-
-  /**
-   * `4409` means another host owns the slot; retrying before the server's
-   * advertised stale window elapses would just re-conflict. Wait it out plus
-   * jitter. The close reason carries the window for clients that never saw a
-   * `welcome`; once a `welcome` arrives its value is authoritative.
-   */
-  const duplicateDelay = (): number => {
-    if (options.staleDelayMs !== undefined) return options.staleDelayMs;
-    const staleMs = staleFromCloseMs ?? limitsValue.sessionStaleMs;
-    return staleMs + 500 + Math.floor(Math.random() * 250);
-  };
-
-  const scheduleReconnect = (code: number, delayOverride?: number): void => {
-    if (stopped) return;
-    const delay = delayOverride ?? backoff();
-    setState("backoff", code);
-    log(`enclave websocket closed (${code}); reconnecting in ${delay}ms`);
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = undefined;
-      connect();
-    }, delay);
-  };
-
-  const connect = (): void => {
-    if (stopped) return;
-    setState("connecting");
-
-    let ws: WebSocket;
+function setState(state: SessionState, next: EnclaveSessionState, closeCode?: number): void {
+  state.state = next;
+  for (const callback of state.stateCallbacks) {
     try {
-      ws = new WebSocket(url, { headers: { authorization: `Bearer ${options.token}` } });
-    } catch (error) {
-      log(
-        `enclave websocket could not start: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      scheduleReconnect(0);
-      return;
+      callback({ state: next, closeCode });
+    } catch {
+      // A subscriber defect must not break the session's retry machinery.
     }
-    socket = ws;
+  }
+}
 
-    ws.addEventListener("message", (event) => {
-      const payload = parseObject(String(event.data));
-      if (!payload) return;
+function clearPingTimer(state: SessionState): void {
+  if (state.pingTimer === undefined) return;
+  clearInterval(state.pingTimer);
+  state.pingTimer = undefined;
+}
 
-      if (payload.type === "welcome") {
-        if (
-          typeof payload.sessionId !== "string" ||
-          payload.sessionId === "" ||
-          typeof payload.heartbeatIntervalMs !== "number" ||
-          !Number.isFinite(payload.heartbeatIntervalMs) ||
-          payload.heartbeatIntervalMs <= 0
-        ) {
-          // No zombie `connecting`: close so the close handler reconnects.
-          ws.close(1002, "bad_welcome");
-          return;
-        }
+function clearReconnectTimer(state: SessionState): void {
+  if (state.reconnectTimer === undefined) return;
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = undefined;
+}
 
-        sessionId = payload.sessionId;
-        // The welcome value is authoritative; a close-reason fallback captured
-        // before this handshake must not outlive it.
-        staleFromCloseMs = undefined;
-        limitsValue = parseLimits(payload.limits);
-        protocolVersionValue =
-          typeof payload.protocolVersion === "number" &&
-          Number.isInteger(payload.protocolVersion) &&
-          payload.protocolVersion > 0
-            ? payload.protocolVersion
-            : null;
-        capabilitiesValue = Array.isArray(payload.capabilities)
-          ? payload.capabilities.filter((item): item is string => typeof item === "string")
-          : [];
-        duplicateCount = 0;
-        setState("ready");
-        startPingTimer(ws, payload.heartbeatIntervalMs);
-        log(`enclave session ready (sessionId ${sessionId})`);
-      }
+/**
+ * Belt-and-suspenders on top of Bun's automatic protocol pong: an
+ * app-level ping keeps the server's `last_heartbeat_at` fresh even through
+ * intermediaries that eat protocol frames.
+ */
+function startPingTimer(state: SessionState, ws: WebSocket, intervalMs: number): void {
+  clearPingTimer(state);
+  state.pingTimer = setInterval(() => {
+    try {
+      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+    } catch {
+      // A dead socket fires its close event; the retry policy takes over.
+    }
+  }, intervalMs);
+}
 
-      for (const callback of messageCallbacks) {
-        try {
-          callback(payload);
-        } catch {
-          // Subscribers (the WsApi) own their errors; ops fail by timeout.
-        }
-      }
-    });
+/**
+ * `4409` means another host owns the slot; retrying before the server's
+ * advertised stale window elapses would just re-conflict. Wait it out plus
+ * jitter. The close reason carries the window for clients that never saw a
+ * `welcome`; once a `welcome` arrives its value is authoritative.
+ */
+function duplicateDelay(state: SessionState, runtime: SessionRuntime): number {
+  if (runtime.staleDelayMs !== undefined) return runtime.staleDelayMs;
+  const staleMs = state.staleFromCloseMs ?? state.limits.sessionStaleMs;
+  return staleMs + 500 + Math.floor(Math.random() * 250);
+}
 
-    ws.addEventListener("close", (event) => {
-      clearPingTimer();
-      if (socket !== ws || stopped) return;
-      socket = undefined;
+function scheduleReconnect(
+  state: SessionState,
+  runtime: SessionRuntime,
+  code: number,
+  delayOverride?: number,
+): void {
+  if (state.stopped) return;
+  const delay = delayOverride ?? runtime.backoff();
+  setState(state, "backoff", code);
+  runtime.log(`enclave websocket closed (${code}); reconnecting in ${delay}ms`);
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = undefined;
+    connect(state, runtime);
+  }, delay);
+}
 
-      if (TERMINAL_CLOSE_CODES.has(event.code)) {
-        setState("terminal", event.code);
-        log(TERMINAL_MESSAGE);
-        return;
-      }
+function isValidWelcome(payload: Record<string, unknown>): boolean {
+  return (
+    typeof payload.sessionId === "string" &&
+    payload.sessionId !== "" &&
+    typeof payload.heartbeatIntervalMs === "number" &&
+    Number.isFinite(payload.heartbeatIntervalMs) &&
+    payload.heartbeatIntervalMs > 0
+  );
+}
 
-      if (event.code === DUPLICATE_CLOSE_CODE) {
-        const reasonStale = parseStaleFromCloseReason(event.reason);
-        if (reasonStale !== undefined) staleFromCloseMs = reasonStale;
-        duplicateCount += 1;
-        if (duplicateCount >= DUPLICATE_LIMIT) {
-          setState("terminal", event.code);
-          log(DUPLICATE_MESSAGE);
-          return;
-        }
-        scheduleReconnect(event.code, duplicateDelay());
-        return;
-      }
+function readProtocolVersion(payload: Record<string, unknown>): number | null {
+  return typeof payload.protocolVersion === "number" &&
+    Number.isInteger(payload.protocolVersion) &&
+    payload.protocolVersion > 0
+    ? payload.protocolVersion
+    : null;
+}
 
-      scheduleReconnect(event.code);
-    });
+function readCapabilities(payload: Record<string, unknown>): string[] {
+  return Array.isArray(payload.capabilities)
+    ? payload.capabilities.filter((item): item is string => typeof item === "string")
+    : [];
+}
 
-    ws.addEventListener("error", () => {
-      // The close event follows and drives the retry policy.
-    });
+function handleWelcome(
+  state: SessionState,
+  runtime: SessionRuntime,
+  ws: WebSocket,
+  payload: Record<string, unknown>,
+): void {
+  if (!isValidWelcome(payload)) {
+    // No zombie `connecting`: close so the close handler reconnects.
+    ws.close(1002, "bad_welcome");
+    return;
+  }
+
+  state.sessionId = payload.sessionId as string;
+  // The welcome value is authoritative; a close-reason fallback captured
+  // before this handshake must not outlive it.
+  state.staleFromCloseMs = undefined;
+  state.limits = parseLimits(payload.limits);
+  state.protocolVersion = readProtocolVersion(payload);
+  state.capabilities = readCapabilities(payload);
+  state.duplicateCount = 0;
+  setState(state, "ready");
+  startPingTimer(state, ws, payload.heartbeatIntervalMs as number);
+  runtime.log(`enclave session ready (sessionId ${state.sessionId})`);
+}
+
+function onSocketMessage(
+  state: SessionState,
+  runtime: SessionRuntime,
+  ws: WebSocket,
+  event: MessageEvent,
+): void {
+  const payload = parseObject(String(event.data));
+  if (!payload) return;
+
+  if (payload.type === "welcome") handleWelcome(state, runtime, ws, payload);
+
+  for (const callback of state.messageCallbacks) {
+    try {
+      callback(payload);
+    } catch {
+      // Subscribers (the WsApi) own their errors; ops fail by timeout.
+    }
+  }
+}
+
+function handleDuplicateClose(
+  state: SessionState,
+  runtime: SessionRuntime,
+  event: CloseEvent,
+): void {
+  const reasonStale = parseStaleFromCloseReason(event.reason);
+  if (reasonStale !== undefined) state.staleFromCloseMs = reasonStale;
+  state.duplicateCount += 1;
+
+  if (state.duplicateCount >= DUPLICATE_LIMIT) {
+    setState(state, "terminal", event.code);
+    runtime.log(DUPLICATE_MESSAGE);
+    return;
+  }
+
+  scheduleReconnect(state, runtime, event.code, duplicateDelay(state, runtime));
+}
+
+function onSocketClose(
+  state: SessionState,
+  runtime: SessionRuntime,
+  ws: WebSocket,
+  event: CloseEvent,
+): void {
+  clearPingTimer(state);
+  if (state.socket !== ws || state.stopped) return;
+  state.socket = undefined;
+
+  if (TERMINAL_CLOSE_CODES.has(event.code)) {
+    setState(state, "terminal", event.code);
+    runtime.log(TERMINAL_MESSAGE);
+    return;
+  }
+
+  if (event.code === DUPLICATE_CLOSE_CODE) {
+    handleDuplicateClose(state, runtime, event);
+    return;
+  }
+
+  scheduleReconnect(state, runtime, event.code);
+}
+
+function connect(state: SessionState, runtime: SessionRuntime): void {
+  if (state.stopped) return;
+  setState(state, "connecting");
+
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(runtime.url, { headers: { authorization: `Bearer ${runtime.token}` } });
+  } catch (error) {
+    runtime.log(
+      `enclave websocket could not start: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    scheduleReconnect(state, runtime, 0);
+    return;
+  }
+  state.socket = ws;
+
+  ws.addEventListener("message", (event) => onSocketMessage(state, runtime, ws, event));
+  ws.addEventListener("close", (event) => onSocketClose(state, runtime, ws, event));
+  ws.addEventListener("error", () => {
+    // The close event follows and drives the retry policy.
+  });
+}
+
+export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSession {
+  const runtime: SessionRuntime = {
+    url: enclaveWsUrl(options.baseUrl),
+    token: options.token,
+    backoff: options.backoff ?? createDefaultBackoff(),
+    log: options.log ?? ((message: string) => console.error(message)),
+    staleDelayMs: options.staleDelayMs,
+  };
+  const state: SessionState = {
+    state: "connecting",
+    sessionId: null,
+    protocolVersion: null,
+    capabilities: [],
+    limits: { ...DEFAULT_LIMITS },
+    duplicateCount: 0,
+    staleFromCloseMs: undefined,
+    stopped: false,
+    socket: undefined,
+    pingTimer: undefined,
+    reconnectTimer: undefined,
+    messageCallbacks: [],
+    stateCallbacks: [],
   };
 
-  connect();
+  connect(state, runtime);
 
   return {
-    state: () => state,
-    sessionId: () => sessionId,
-    isReady: () => state === "ready",
-    protocolVersion: () => protocolVersionValue,
-    capabilities: () => [...capabilitiesValue],
-    limits: () => ({ ...limitsValue }),
-    hasSecretsProtocol: () => protocolVersionValue !== null && protocolVersionValue >= 1,
+    state: () => state.state,
+    sessionId: () => state.sessionId,
+    isReady: () => state.state === "ready",
+    protocolVersion: () => state.protocolVersion,
+    capabilities: () => [...state.capabilities],
+    limits: () => ({ ...state.limits }),
+    hasSecretsProtocol: () => state.protocolVersion !== null && state.protocolVersion >= 1,
     send(payload) {
-      const ws = socket;
+      const ws = state.socket;
       if (!ws || ws.readyState !== WebSocket.OPEN) return false;
       try {
         ws.send(JSON.stringify(payload));
@@ -329,19 +402,19 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
       }
     },
     onMessage(callback) {
-      messageCallbacks.push(callback);
+      state.messageCallbacks.push(callback);
     },
     onStateChange(callback) {
-      stateCallbacks.push(callback);
+      state.stateCallbacks.push(callback);
     },
     stop() {
-      if (stopped) return;
-      stopped = true;
-      clearPingTimer();
-      clearReconnectTimer();
-      const ws = socket;
-      socket = undefined;
-      setState("closed");
+      if (state.stopped) return;
+      state.stopped = true;
+      clearPingTimer(state);
+      clearReconnectTimer(state);
+      const ws = state.socket;
+      state.socket = undefined;
+      setState(state, "closed");
       try {
         ws?.close(1000, "client shutdown");
       } catch {

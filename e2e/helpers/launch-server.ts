@@ -5,7 +5,7 @@
  * readiness handshake, replacing any sleep-based polling of the port.
  */
 import { mkdirSync } from "node:fs";
-import { startMuzzleServer } from "../../server/src/index";
+import { type MuzzleServer, startMuzzleServer } from "../../server/src/index";
 
 function env(name: string): string {
   const value = process.env[name];
@@ -14,6 +14,21 @@ function env(name: string): string {
     process.exit(1);
   }
   return value;
+}
+
+async function shutdown(
+  instance: MuzzleServer,
+  signal: string,
+  flag: { stopping: boolean },
+): Promise<void> {
+  if (flag.stopping) return;
+  flag.stopping = true;
+  console.log(`[e2e-launcher] ${signal} received, shutting down`);
+  try {
+    await instance.stop();
+  } finally {
+    process.exit(0);
+  }
 }
 
 const password = env("E2E_PASSWORD");
@@ -42,23 +57,12 @@ try {
 
   console.log(`MUZZLE_E2E_PORT=${boundPort}`);
 
-  let stopping = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (stopping) return;
-    stopping = true;
-    console.log(`[e2e-launcher] ${signal} received, shutting down`);
-    try {
-      await instance.stop();
-    } finally {
-      process.exit(0);
-    }
-  };
-
+  const flag = { stopping: false };
   process.on("SIGTERM", () => {
-    void shutdown("SIGTERM");
+    void shutdown(instance, "SIGTERM", flag);
   });
   process.on("SIGINT", () => {
-    void shutdown("SIGINT");
+    void shutdown(instance, "SIGINT", flag);
   });
 } catch (error) {
   console.error(`[e2e-launcher] failed to start: ${error instanceof Error ? error.stack : error}`);

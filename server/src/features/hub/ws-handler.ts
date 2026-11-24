@@ -23,16 +23,18 @@ export interface HubWsHandlerDeps {
  * events (verified on Bun 1.4.4), so every event is re-entered with the
  * socket's own context.
  */
-export function createHubWsHandler(deps: HubWsHandlerDeps): Bun.WebSocketHandler<SocketData> {
-  const handlerFor = (ws: MuzzleSocket): WsRoleHandler =>
-    ws.data.role === "admin" ? deps.admin : deps.enclave;
+function handlerFor(deps: HubWsHandlerDeps, ws: MuzzleSocket): WsRoleHandler {
+  return ws.data.role === "admin" ? deps.admin : deps.enclave;
+}
 
+export function createHubWsHandler(deps: HubWsHandlerDeps): Bun.WebSocketHandler<SocketData> {
   return {
     data: {} as SocketData,
-    open: (ws) => withSocketContext(ws, () => handlerFor(ws).open(ws)),
-    message: (ws, message) => withSocketContext(ws, () => handlerFor(ws).message(ws, message)),
-    pong: (ws) => withSocketContext(ws, () => handlerFor(ws).pong(ws)),
+    open: (ws) => withSocketContext(ws, () => handlerFor(deps, ws).open(ws)),
+    message: (ws, message) =>
+      withSocketContext(ws, () => handlerFor(deps, ws).message(ws, message)),
+    pong: (ws) => withSocketContext(ws, () => handlerFor(deps, ws).pong(ws)),
     close: (ws, code, reason) =>
-      withSocketContext(ws, () => handlerFor(ws).close(ws, code, reason)),
+      withSocketContext(ws, () => handlerFor(deps, ws).close(ws, code, reason)),
   };
 }

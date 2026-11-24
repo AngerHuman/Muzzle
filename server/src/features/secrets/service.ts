@@ -204,22 +204,21 @@ export function revealSecret(
   const row = getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
 
-  if (mode === "plain") {
-    if (row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
-    return { value: row.value };
-  }
+  if (mode === "plain" && row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
+  if (mode === "plain") return { value: row.value };
 
   if (row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
 
   const allowed = parseAllowedBins(row.allowed_bins);
   if (allowed.kind === "invalid") return { error: "scope_corrupt" };
 
+  // An empty `allowed_bins` is allow-all (the seed-import contract); a list
+  // rejects any path outright and otherwise matches on the basename only.
   const commandText = command ?? "";
-  if (allowed.kind === "list") {
-    if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
-    const binary = basename(commandText);
-    if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
-  }
+  if (allowed.kind !== "list") return { value: row.value };
+  if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
+  const binary = basename(commandText);
+  if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
 
   return { value: row.value };
 }

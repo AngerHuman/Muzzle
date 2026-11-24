@@ -178,12 +178,8 @@ export class Auth {
 
   async sessionFromRequest(req: Request): Promise<AdminIdentity | undefined> {
     const token = parseCookie(req, SESSION_COOKIE);
-    if (token) {
-      const identity = await this.sessionFromToken(token);
-      if (identity) return identity;
-    }
-
-    return this.basicFromRequest(req);
+    const identity = token ? await this.sessionFromToken(token) : undefined;
+    return identity ?? this.basicFromRequest(req);
   }
 
   async authenticateCredentials(

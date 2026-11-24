@@ -204,15 +204,15 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   heartbeat(peer: EnclaveConnection | AdminChannel): void {
     const now = Date.now();
 
-    if ("identity" in peer) {
-      const connection = this.slotHolder(peer);
-      if (!connection) return;
-      connection.lastActivity = now;
-      this.touch(connection, now);
+    if (!("identity" in peer)) {
+      if (this.adminChannels.has(peer)) this.adminChannels.set(peer, now);
       return;
     }
 
-    if (this.adminChannels.has(peer)) this.adminChannels.set(peer, now);
+    const connection = this.slotHolder(peer);
+    if (!connection) return;
+    connection.lastActivity = now;
+    this.touch(connection, now);
   }
 
   closed(conn: EnclaveConnection, reason: CloseReason): void {

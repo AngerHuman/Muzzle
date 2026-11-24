@@ -34,15 +34,15 @@ export async function* readLines(
       const end = newline === -1 ? chunk.length : newline;
       const slice = chunk.subarray(offset, end);
 
+      if (!discarding && pendingBytes + slice.length > maxBytes) {
+        discarding = true;
+        pending = [];
+        pendingBytes = 0;
+      }
+
       if (!discarding) {
-        if (pendingBytes + slice.length > maxBytes) {
-          discarding = true;
-          pending = [];
-          pendingBytes = 0;
-        } else {
-          pending.push(Buffer.from(slice));
-          pendingBytes += slice.length;
-        }
+        pending.push(Buffer.from(slice));
+        pendingBytes += slice.length;
       }
 
       if (newline === -1) {
