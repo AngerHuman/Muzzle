@@ -2,9 +2,15 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
-  bearerHeaders,
-  connectWs,
+  closeTrackedConnections,
+  type ErrFrame,
+  isType,
+  type OkFrame,
+  connectEnclave as openTestEnclave,
+  opResponse,
+  sendOp,
   type TestContext,
+  trackConnection,
   useTestServer,
   type WsConnection,
   waitFor,
@@ -17,34 +23,10 @@ import {
  */
 
 const ctx = useTestServer({ opsLimit: 3, opsWindowMs: 60_000 });
-const connections: WsConnection[] = [];
 
 afterEach(async () => {
-  for (const connection of connections.splice(0)) {
-    connection.close();
-    await connection.closed;
-  }
+  await closeTrackedConnections();
 });
-
-interface OkFrame {
-  type: "ok";
-  opId: number;
-  result: Record<string, unknown>;
-}
-
-interface ErrFrame {
-  type: "err";
-  opId: number | null;
-  code: string;
-  message: string;
-  details?: Record<string, unknown>;
-}
-
-function isType(message: unknown, type: string): boolean {
-  return (
-    typeof message === "object" && message !== null && (message as { type?: unknown }).type === type
-  );
-}
 
 async function createSecret(body: Record<string, unknown>): Promise<string> {
   const key = (body.key as string | undefined) ?? `op_${crypto.randomUUID().slice(0, 8)}`;
@@ -57,32 +39,8 @@ async function createSecret(body: Record<string, unknown>): Promise<string> {
 }
 
 async function connectEnclave(): Promise<WsConnection> {
-  const built = await ctx.buildMockEnclave();
-  const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-    headers: bearerHeaders(built.token),
-  });
-  connections.push(connection);
-  await connection.opened;
-  await connection.waitFor((message) => isType(message, "welcome"));
-  return connection;
-}
-
-function sendOp(
-  connection: WsConnection,
-  opId: number,
-  method: string,
-  params: Record<string, unknown> = {},
-): void {
-  connection.ws.send(JSON.stringify({ type: "op", opId, method, params }));
-}
-
-function opResponse<T>(connection: WsConnection, opId: number, timeoutMs = 2_000): Promise<T> {
-  return connection.waitFor<T>(
-    (message) =>
-      (isType(message, "ok") || isType(message, "err")) &&
-      (message as { opId?: unknown }).opId === opId,
-    timeoutMs,
-  );
+  const { connection } = await openTestEnclave(ctx);
+  return trackConnection(connection);
 }
 
 function errFrames(connection: WsConnection): ErrFrame[] {

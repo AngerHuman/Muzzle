@@ -171,6 +171,90 @@ export interface WsConnection {
   close(code?: number, reason?: string): void;
 }
 
+export interface OkFrame {
+  type: "ok";
+  opId: number;
+  result: Record<string, unknown>;
+}
+
+export interface ErrFrame {
+  type: "err";
+  opId: number | null;
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export function isType(message: unknown, type: string): boolean {
+  return (
+    typeof message === "object" && message !== null && (message as { type?: unknown }).type === type
+  );
+}
+
+/** Sends one Ops v1 request frame. */
+export function sendOp(
+  connection: WsConnection,
+  opId: number,
+  method: string,
+  params: Record<string, unknown> = {},
+): void {
+  connection.ws.send(JSON.stringify({ type: "op", opId, method, params }));
+}
+
+/** Waits for the single `ok`/`err` frame echoing `opId`. */
+export function opResponse<T>(
+  connection: WsConnection,
+  opId: number,
+  timeoutMs = 2_000,
+): Promise<T> {
+  return connection.waitFor<T>(
+    (message) =>
+      (isType(message, "ok") || isType(message, "err")) &&
+      (message as { opId?: unknown }).opId === opId,
+    timeoutMs,
+  );
+}
+
+/** Connects an enclave socket and resolves once its `welcome` arrived. */
+export async function openEnclave(
+  wsUrl: string,
+  token: string,
+): Promise<{ connection: WsConnection; welcome: Record<string, unknown> }> {
+  const connection = connectWs(`${wsUrl}/ws/enclave`, { headers: bearerHeaders(token) });
+  await connection.opened;
+  const welcome = await connection.waitFor<Record<string, unknown>>((message) =>
+    isType(message, "welcome"),
+  );
+  return { connection, welcome };
+}
+
+/** Builds a mock enclave through the admin API, then opens its socket. */
+export async function connectEnclave(ctx: TestContext): Promise<{
+  connection: WsConnection;
+  token: string;
+  enclaveId: string;
+  welcome: Record<string, unknown>;
+}> {
+  const built = await ctx.buildMockEnclave();
+  const { connection, welcome } = await openEnclave(ctx.wsUrl, built.token);
+  return { connection, token: built.token, enclaveId: built.enclave.id, welcome };
+}
+
+const trackedConnections: WsConnection[] = [];
+
+/** Registers a socket for the suite's `afterEach` close, so tests don't repeat it. */
+export function trackConnection(connection: WsConnection): WsConnection {
+  trackedConnections.push(connection);
+  return connection;
+}
+
+export async function closeTrackedConnections(): Promise<void> {
+  for (const connection of trackedConnections.splice(0)) {
+    connection.close();
+    await connection.closed;
+  }
+}
+
 export function connectWs(
   url: string,
   options?: { headers?: Record<string, string> },

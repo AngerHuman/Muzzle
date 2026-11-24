@@ -11,9 +11,16 @@ import {
   basicAuth,
   bearerHeaders,
   closeCodeFor,
+  connectEnclave,
   connectWs,
   cookieHeaders,
+  type ErrFrame,
+  isType,
   makeTestServer,
+  type OkFrame,
+  openEnclave,
+  opResponse,
+  sendOp,
   type TestContext,
   useTestServer,
   type WsConnection,
@@ -33,18 +40,15 @@ async function connectAdmin(target: TestContext): Promise<WsConnection> {
 describe("enclave WebSocket", () => {
   test("welcome, ping/pong and session history", async () => {
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-
-    const welcome = await connection.waitFor<{
+    const opened = await openEnclave(ctx.wsUrl, built.token);
+    const connection = opened.connection;
+    const welcome = opened.welcome as {
       type: string;
       sessionId: string;
       enclaveId: string;
       serverTime: string;
       heartbeatIntervalMs: number;
-    }>((message) => isType(message, "welcome"));
+    };
 
     expect(welcome.type).toBe("welcome");
     expect(welcome.enclaveId).toBe(built.enclave.id);
@@ -104,13 +108,7 @@ describe("enclave WebSocket", () => {
 
   test("Authorization Bearer is accepted for enclave sockets", async () => {
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-    const welcome = await connection.waitFor<{ type: string; enclaveId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const { connection, welcome } = await openEnclave(ctx.wsUrl, built.token);
     expect(welcome.enclaveId).toBe(built.enclave.id);
     connection.close();
     await connection.closed;
@@ -125,13 +123,7 @@ describe("enclave WebSocket", () => {
     try {
       await short.login();
       const built = await short.buildMockEnclave();
-      const connection = connectWs(`${short.wsUrl}/ws/enclave`, {
-        headers: bearerHeaders(built.token),
-      });
-      await connection.opened;
-      const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
-        isType(message, "welcome"),
-      );
+      const { connection, welcome } = await openEnclave(short.wsUrl, built.token);
 
       const closed = await connection.closed;
       expect(closed.code).toBe(4408);
@@ -153,13 +145,7 @@ describe("enclave WebSocket", () => {
     const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-    const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const { connection, welcome } = await openEnclave(ctx.wsUrl, built.token);
 
     const response = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, {
       method: "POST",
@@ -204,9 +190,7 @@ describe("enclave WebSocket", () => {
     const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
-    await first.opened;
-    await first.waitFor<{ sessionId: string }>((message) => isType(message, "welcome"));
+    const { connection: first } = await openEnclave(ctx.wsUrl, built.token);
 
     const second = await closeCodeFor(`${ctx.wsUrl}/ws/enclave`, bearerHeaders(built.token));
     expect(second.code).toBe(4409);
@@ -248,20 +232,16 @@ describe("enclave WebSocket", () => {
     const admin = await connectAdmin(ctx);
 
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
-    await first.opened;
-    const welcome = await first.waitFor<{ sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const openedFirst = await openEnclave(ctx.wsUrl, built.token);
+    const first = openedFirst.connection;
+    const welcome = openedFirst.welcome as { sessionId: string };
 
     // Age the live connection beyond the stale window (in-process, no sleeps).
     ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
 
-    const second = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
-    await second.opened;
-    const newcomer = await second.waitFor<{ sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const openedSecond = await openEnclave(ctx.wsUrl, built.token);
+    const second = openedSecond.connection;
+    const newcomer = openedSecond.welcome as { sessionId: string };
     expect(newcomer.sessionId).not.toBe(welcome.sessionId);
 
     const displaced = await first.closed;
@@ -303,18 +283,12 @@ describe("enclave WebSocket", () => {
 
   test("an immediate reconnect after a normal close gets welcome (no conflict)", async () => {
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
-    await first.opened;
-    await first.waitFor<{ sessionId: string }>((message) => isType(message, "welcome"));
+    const { connection: first } = await openEnclave(ctx.wsUrl, built.token);
 
     first.close();
     await first.closed;
 
-    const second = connectWs(`${ctx.wsUrl}/ws/enclave`, { headers: bearerHeaders(built.token) });
-    await second.opened;
-    const welcome = await second.waitFor<{ type: string; sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const { connection: second, welcome } = await openEnclave(ctx.wsUrl, built.token);
     expect(welcome.type).toBe("welcome");
 
     second.close();
@@ -333,13 +307,7 @@ describe("enclave WebSocket", () => {
       )
       .run(orphanId, built.enclave.id, new Date().toISOString(), new Date().toISOString());
 
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-    const welcome = await connection.waitFor<{ sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const { connection, welcome } = await openEnclave(ctx.wsUrl, built.token);
     expect(welcome.sessionId).not.toBe(orphanId);
 
     const sessions = (await (
@@ -365,62 +333,11 @@ describe("enclave ops", () => {
     return key;
   }
 
-  async function connectEnclave(): Promise<{
-    connection: WsConnection;
-    token: string;
-    enclaveId: string;
-  }> {
-    const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-    const welcome = await connection.waitFor<{ type: string }>((message) =>
-      isType(message, "welcome"),
-    );
-    expect(welcome.type).toBe("welcome");
-    return { connection, token: built.token, enclaveId: built.enclave.id };
-  }
-
-  function sendOp(
-    connection: WsConnection,
-    opId: number,
-    method: string,
-    params: Record<string, unknown> = {},
-  ): void {
-    connection.ws.send(JSON.stringify({ type: "op", opId, method, params }));
-  }
-
-  function opResponse<T>(connection: WsConnection, opId: number, timeoutMs = 2_000): Promise<T> {
-    return connection.waitFor<T>(
-      (message) =>
-        (isType(message, "ok") || isType(message, "err")) &&
-        (message as { opId?: unknown }).opId === opId,
-      timeoutMs,
-    );
-  }
-
-  interface OkFrame {
-    type: "ok";
-    opId: number;
-    result: Record<string, unknown>;
-  }
-
-  interface ErrFrame {
-    type: "err";
-    opId: number | null;
-    code: string;
-    message: string;
-    details?: Record<string, unknown>;
-  }
-
   test("welcome advertises protocolVersion, limits and capabilities", async () => {
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-    const welcome = await connection.waitFor<{
+    const opened = await openEnclave(ctx.wsUrl, built.token);
+    const connection = opened.connection;
+    const welcome = opened.welcome as {
       protocolVersion: number;
       limits: {
         maxOpFrameBytes: number;
@@ -430,7 +347,7 @@ describe("enclave ops", () => {
         sessionStaleMs: number;
       };
       capabilities: string[];
-    }>((message) => isType(message, "welcome"));
+    };
 
     expect(welcome.protocolVersion).toBe(1);
     expect(welcome.limits).toEqual({
@@ -448,17 +365,11 @@ describe("enclave ops", () => {
 
   test("advertised capabilities come from the single dispatch catalog", async () => {
     const built = await ctx.buildMockEnclave();
-    const connection = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await connection.opened;
-    const welcome = await connection.waitFor<{ capabilities: string[] }>((message) =>
-      isType(message, "welcome"),
-    );
+    const { connection, welcome } = await openEnclave(ctx.wsUrl, built.token);
 
     // The table in secrets/ops.ts is the only source of both capabilities and
     // dispatch: a 4th method cannot be advertised without a handler entry.
-    expect([...welcome.capabilities].sort()).toEqual([
+    expect([...(welcome.capabilities as string[])].sort()).toEqual([
       "secrets.get",
       "secrets.inject",
       "secrets.list",
@@ -479,7 +390,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 1, "secrets.list");
     const frame = await opResponse<OkFrame>(connection, 1);
@@ -521,7 +432,7 @@ describe("enclave ops", () => {
       value: "plain-release-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 11, "secrets.get", { key });
     const frame = await opResponse<OkFrame>(connection, 11);
@@ -537,7 +448,7 @@ describe("enclave ops", () => {
       value: "hidden-inject-only",
       modes: { plain: false, inject: true, rest: false },
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 12, "secrets.get", { key });
     const frame = await opResponse<ErrFrame>(connection, 12);
@@ -551,7 +462,7 @@ describe("enclave ops", () => {
   });
 
   test("secrets.get on an unknown key is not_found", async () => {
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 13, "secrets.get", { key: "definitely_absent" });
     const frame = await opResponse<ErrFrame>(connection, 13);
@@ -568,7 +479,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 21, "secrets.inject", { key, envVar: "TOKEN", command: "sh", args: ["-c"] });
     const frame = await opResponse<OkFrame>(connection, 21);
@@ -585,7 +496,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 22, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
     const frame = await opResponse<ErrFrame>(connection, 22);
@@ -604,7 +515,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: [],
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 23, "secrets.inject", {
       key,
@@ -624,7 +535,7 @@ describe("enclave ops", () => {
       value: "plain-only-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 24, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
     const frame = await opResponse<ErrFrame>(connection, 24);
@@ -637,7 +548,7 @@ describe("enclave ops", () => {
   });
 
   test("an unknown method is unknown_op and the socket stays usable", async () => {
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 31, "secrets.put", { key: "x" });
     const frame = await opResponse<ErrFrame>(connection, 31);
@@ -660,7 +571,7 @@ describe("enclave ops", () => {
   });
 
   test("a malformed op is bad_request", async () => {
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     connection.ws.send(JSON.stringify({ type: "op", method: "secrets.list", params: {} }));
     const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
@@ -676,7 +587,7 @@ describe("enclave ops", () => {
   });
 
   test("the op rate window answers rate_limited", async () => {
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     for (let opId = 1; opId <= 25; opId += 1) {
       sendOp(connection, opId, "secrets.list");
@@ -722,7 +633,7 @@ describe("enclave ops", () => {
       value: "correlation-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 700, "secrets.list");
     sendOp(connection, 701, "secrets.get", { key });
@@ -739,23 +650,15 @@ describe("enclave ops", () => {
 
   test("an op from a superseded socket is ignored", async () => {
     const built = await ctx.buildMockEnclave();
-    const first = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await first.opened;
-    const oldWelcome = await first.waitFor<{ sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const openedFirst = await openEnclave(ctx.wsUrl, built.token);
+    const first = openedFirst.connection;
+    const oldWelcome = openedFirst.welcome as { sessionId: string };
 
     ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
 
-    const second = connectWs(`${ctx.wsUrl}/ws/enclave`, {
-      headers: bearerHeaders(built.token),
-    });
-    await second.opened;
-    const newWelcome = await second.waitFor<{ sessionId: string }>((message) =>
-      isType(message, "welcome"),
-    );
+    const openedSecond = await openEnclave(ctx.wsUrl, built.token);
+    const second = openedSecond.connection;
+    const newWelcome = openedSecond.welcome as { sessionId: string };
     expect(newWelcome.sessionId).not.toBe(oldWelcome.sessionId);
 
     try {
@@ -778,7 +681,7 @@ describe("enclave ops", () => {
   });
 
   test("an oversized frame is bad_request/too_large", async () => {
-    const { connection } = await connectEnclave();
+    const { connection } = await connectEnclave(ctx);
 
     const padding = "x".repeat(131_072);
     connection.ws.send(
@@ -1048,9 +951,3 @@ describe("restart and persistence", () => {
     }
   });
 });
-
-function isType(message: unknown, type: string): boolean {
-  return (
-    typeof message === "object" && message !== null && (message as { type?: unknown }).type === type
-  );
-}
