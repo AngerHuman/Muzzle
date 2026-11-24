@@ -2,7 +2,7 @@
 /**
  * External contract bench for the Muzzle server: starts the server from its
  * public entrypoint on a temp SQLite DB and verifies the HTTP/WS contract
- * end to end (20 checks), then prints startup/latency/RSS metrics.
+ * end to end (22 checks), then prints startup/latency/RSS metrics.
  *
  * Usage:
  *   bun scripts/contract-bench.ts [--dir <worktree>] [--port 18112]
