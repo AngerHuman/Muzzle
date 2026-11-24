@@ -635,13 +635,24 @@ async function main(): Promise<Metrics> {
     await waitForOpen(ws);
     const welcome = await welcomePromise;
     assert(welcome.protocolVersion === 1, `protocolVersion ${String(welcome.protocolVersion)}`);
-    const capabilities = welcome.capabilities as unknown;
-    assert(Array.isArray(capabilities), "welcome.capabilities is not an array");
-    for (const method of ["secrets.list", "secrets.get", "secrets.inject"]) {
-      assert(capabilities.includes(method), `capabilities missing ${method}`);
-    }
-    const limits = welcome.limits as { maxOpFrameBytes?: number } | undefined;
-    assert(limits?.maxOpFrameBytes === 131_072, "limits.maxOpFrameBytes mismatch");
+
+    // envFor() pins MUZZLE_SESSION_HEARTBEAT_MS=1000, so the default stale
+    // window (2 × heartbeat) is 2000; everything else is the server default.
+    const expectedLimits = {
+      maxOpFrameBytes: 131_072,
+      maxConcurrentOps: 4,
+      opsPerWindow: 20,
+      windowMs: 10_000,
+      sessionStaleMs: 2_000,
+    };
+    assert(
+      Bun.deepEquals(welcome.limits, expectedLimits),
+      `welcome.limits mismatch: ${JSON.stringify(welcome.limits)}`,
+    );
+    assert(
+      Bun.deepEquals(welcome.capabilities, ["secrets.list", "secrets.get", "secrets.inject"]),
+      `welcome.capabilities mismatch: ${JSON.stringify(welcome.capabilities)}`,
+    );
 
     const list = await opRequest(ws, 1, "secrets.list");
     assert(list.type === "ok", `list -> ${JSON.stringify(list)}`);
