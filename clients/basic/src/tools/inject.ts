@@ -97,7 +97,10 @@ export class InjectSecretTool extends Tool {
 
   private finalizeOutput(output: CappedOutput, secret: string): string {
     const redacted = this.redactSecret(output.text, secret);
-    if (!output.truncated) return redacted;
+    // Redaction can shorten the text (the secret becomes "[REDACTED]"), so the
+    // cap is checked on the redacted text, never on the raw bytes: a secret
+    // straddling the boundary is redacted first, then the result is truncated.
+    if (Buffer.byteLength(redacted, "utf8") <= MAX_OUTPUT_BYTES) return redacted;
     return `${truncateUtf8(redacted, MAX_OUTPUT_BYTES)}${TRUNCATION_MARKER}`;
   }
 }
