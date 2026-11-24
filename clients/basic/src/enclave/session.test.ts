@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { WsApi } from "../api/ws";
 import {
   createDefaultBackoff,
   createEnclaveSession,
@@ -15,6 +16,8 @@ interface FakeHubOptions {
   heartbeatIntervalMs?: number;
   /** Custom open behavior (close codes, terminates); default sends a welcome. */
   onOpen?: (ws: FakeSocket) => void;
+  /** The first N handshakes are closed with `4409 session_conflict`. */
+  conflicts?: number;
 }
 
 interface FakeHub {
@@ -23,6 +26,7 @@ interface FakeHub {
   handshakes(): number;
   lastAuthorization(): string | null;
   pings(): Array<Record<string, unknown>>;
+  ops(): Array<Record<string, unknown>>;
   /** Abruptly kills every open socket (the client sees close code 1006). */
   terminateAll(): void;
   stop(): Promise<void>;
@@ -45,6 +49,7 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     handshakes: 0,
     lastAuthorization: null as string | null,
     pings: [] as Array<Record<string, unknown>>,
+    ops: [] as Array<Record<string, unknown>>,
   };
   const sockets = new Set<FakeSocket>();
 
@@ -63,27 +68,27 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
           options.onOpen(ws);
           return;
         }
-        ws.send(
-          JSON.stringify({
-            type: "welcome",
-            sessionId: `sess-${ws.data.handshake}`,
-            enclaveId: "cl_test",
-            serverTime: new Date().toISOString(),
-            heartbeatIntervalMs: options.heartbeatIntervalMs ?? 5_000,
-          }),
-        );
+        if (options.conflicts !== undefined && ws.data.handshake <= options.conflicts) {
+          ws.close(4409, "session_conflict");
+          return;
+        }
+        sendWelcome(ws);
       },
       message(ws, message) {
         const payload = JSON.parse(String(message)) as Record<string, unknown>;
-        if (payload.type !== "ping") return;
-        state.pings.push(payload);
-        ws.send(
-          JSON.stringify({
-            type: "pong",
-            ts: typeof payload.ts === "number" ? payload.ts : null,
-            serverTime: new Date().toISOString(),
-          }),
-        );
+        if (payload.type === "ping") {
+          state.pings.push(payload);
+          ws.send(
+            JSON.stringify({
+              type: "pong",
+              ts: typeof payload.ts === "number" ? payload.ts : null,
+              serverTime: new Date().toISOString(),
+            }),
+          );
+          return;
+        }
+        if (payload.type !== "op") return;
+        answerOp(ws, payload);
       },
       close(ws) {
         sockets.delete(ws);
@@ -91,11 +96,81 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     },
   });
 
+  function sendWelcome(ws: FakeSocket): void {
+    ws.send(
+      JSON.stringify({
+        type: "welcome",
+        sessionId: `sess-${ws.data.handshake}`,
+        enclaveId: "cl_test",
+        serverTime: new Date().toISOString(),
+        heartbeatIntervalMs: options.heartbeatIntervalMs ?? 5_000,
+        protocolVersion: 1,
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+        },
+        capabilities: ["secrets.list", "secrets.get", "secrets.inject"],
+      }),
+    );
+  }
+
+  /** Minimal `secrets.*` responder for WsApi tests. */
+  function answerOp(ws: FakeSocket, payload: Record<string, unknown>): void {
+    state.ops.push(payload);
+    const opId = payload.opId;
+    const params = (payload.params ?? {}) as Record<string, unknown>;
+
+    if (payload.method === "secrets.list") {
+      ws.send(
+        JSON.stringify({
+          type: "ok",
+          opId,
+          result: {
+            secrets: [{ key: "my_token", modes: { plain: true, inject: false, rest: false } }],
+            total: 1,
+            truncated: false,
+          },
+        }),
+      );
+      return;
+    }
+
+    if (payload.method === "secrets.get" || payload.method === "secrets.inject") {
+      if (params.key === "silent-forever" || params.key === "hang") return;
+      if (params.key === "my_token") {
+        ws.send(JSON.stringify({ type: "ok", opId, result: { value: "fake-secret-value" } }));
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "err",
+          opId,
+          code: "mode_forbidden",
+          message: "Secret mode is disabled for this key.",
+          details: { reason: "mode", mode: "plain" },
+        }),
+      );
+      return;
+    }
+
+    ws.send(
+      JSON.stringify({
+        type: "err",
+        opId,
+        code: "unknown_op",
+        message: "Unknown operation.",
+      }),
+    );
+  }
+
   const hub: FakeHub = {
     httpUrl: () => `http://127.0.0.1:${server.port}`,
     handshakes: () => state.handshakes,
     lastAuthorization: () => state.lastAuthorization,
     pings: () => state.pings,
+    ops: () => state.ops,
     terminateAll() {
       for (const ws of sockets) ws.terminate();
     },
@@ -266,5 +341,158 @@ describe("enclave session", () => {
 
     expect(session.isReady()).toBe(false);
     expect(session.state()).not.toBe("terminal");
+  });
+
+  test("a single 4409 waits out the stale window (not the normal backoff) and reconnects", async () => {
+    const hub = startFakeHub({ conflicts: 1 });
+    let backoffCalls = 0;
+    const session = track(
+      createEnclaveSession({
+        baseUrl: hub.httpUrl(),
+        token: TOKEN,
+        staleDelayMs: 15,
+        backoff: () => {
+          backoffCalls += 1;
+          return 5;
+        },
+        log: () => {},
+      }),
+    );
+
+    await waitFor(() => session.isReady());
+
+    expect(hub.handshakes()).toBe(2);
+    // A 4409 retry is stale-window paced, never the normal reconnect backoff.
+    expect(backoffCalls).toBe(0);
+    expect(session.state()).toBe("ready");
+  });
+
+  test("three consecutive 4409 closes are terminal (duplicate binary)", async () => {
+    const hub = startFakeHub({ conflicts: 99 });
+    const lines: string[] = [];
+    const session = track(
+      createEnclaveSession({
+        baseUrl: hub.httpUrl(),
+        token: TOKEN,
+        staleDelayMs: 5,
+        backoff: () => 5,
+        log: (line) => lines.push(line),
+      }),
+    );
+
+    await waitFor(() => session.state() === "terminal");
+
+    expect(hub.handshakes()).toBe(3);
+    expect(lines.some((line) => line.includes("this binary appears to be a duplicate"))).toBe(true);
+
+    await Bun.sleep(80);
+    expect(hub.handshakes()).toBe(3);
+  });
+});
+
+describe("WsApi over the enclave session", () => {
+  function createApi(hub: FakeHub, options: { timeoutMs?: number } = {}) {
+    const session = track(
+      createEnclaveSession({ baseUrl: hub.httpUrl(), token: TOKEN, log: () => {} }),
+    );
+    const api = new WsApi({ baseUrl: hub.httpUrl(), token: TOKEN }, session, options);
+    return { api, session };
+  }
+
+  test("get returns the value from an ok frame", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(await api.get("my_token")).toBe("fake-secret-value");
+  });
+
+  test("list returns key/modes summaries", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(await api.list()).toEqual([
+      { key: "my_token", modes: { plain: true, inject: false, rest: false } },
+    ]);
+  });
+
+  test("getForInject sends secrets.inject and returns the value", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(await api.getForInject("my_token", "TOKEN", "sh", ["-c", "true"])).toBe(
+      "fake-secret-value",
+    );
+    const op = hub.ops().at(-1);
+    expect(op?.method).toBe("secrets.inject");
+    expect(op?.params).toEqual({
+      key: "my_token",
+      envVar: "TOKEN",
+      command: "sh",
+      args: ["-c", "true"],
+    });
+  });
+
+  test("server error codes are rendered verbatim", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    await expect(api.get("denied")).rejects.toThrow(
+      "muzzle: mode_forbidden: Secret mode is disabled for this key.",
+    );
+  });
+
+  test("a silent server times out the op", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub, { timeoutMs: 40 });
+    await waitFor(() => session.isReady());
+
+    await expect(api.get("silent-forever")).rejects.toThrow("timed out after 40ms");
+  });
+
+  test("ops fail fast while the session is not ready", async () => {
+    const hub = startFakeHub({ onOpen: () => {} });
+    const { api } = createApi(hub);
+
+    await expect(api.get("my_token")).rejects.toThrow(
+      "muzzle: enclave session down (state=connecting)",
+    );
+  });
+
+  test("closing the session rejects pending ops immediately", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    const pending = api.get("hang");
+    await waitFor(() => hub.ops().length === 1);
+    hub.terminateAll();
+
+    await expect(pending).rejects.toThrow("muzzle: enclave session lost (close 1006)");
+  });
+
+  test("a pre-ops server has no secrets protocol", async () => {
+    const hub = startFakeHub({
+      onOpen: (ws) => {
+        ws.send(
+          JSON.stringify({
+            type: "welcome",
+            sessionId: "sess-legacy",
+            enclaveId: "cl_test",
+            serverTime: new Date().toISOString(),
+            heartbeatIntervalMs: 5_000,
+          }),
+        );
+      },
+    });
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(session.protocolVersion()).toBeNull();
+    expect(session.hasSecretsProtocol()).toBe(false);
+    await expect(api.get("my_token")).rejects.toThrow("muzzle: server has no secrets protocol");
   });
 });
