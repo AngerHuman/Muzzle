@@ -10,7 +10,13 @@ class MockApi extends Api {
   };
 
   constructor() {
-    super({ baseUrl: "http://mock", token: "mock-token" });
+    super({
+      baseUrl: "http://mock",
+      tcpPort: 8443,
+      clientCert: "mock-cert",
+      clientKey: "mock-key",
+      serverCert: "mock-server-cert",
+    });
   }
 
   async get(key: string): Promise<string> {

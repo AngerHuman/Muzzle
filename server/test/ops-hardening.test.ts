@@ -9,10 +9,10 @@ import {
   connectEnclave as openTestEnclave,
   opResponse,
   sendOp,
+  type TcpConnection,
   type TestContext,
   trackConnection,
   useTestServer,
-  type WsConnection,
   waitFor,
 } from "./helpers";
 
@@ -38,12 +38,12 @@ async function createSecret(body: Record<string, unknown>): Promise<string> {
   return key;
 }
 
-async function connectEnclave(): Promise<WsConnection> {
+async function connectEnclave(): Promise<TcpConnection> {
   const { connection } = await openTestEnclave(ctx);
   return trackConnection(connection);
 }
 
-function errFrames(connection: WsConnection): ErrFrame[] {
+function errFrames(connection: TcpConnection): ErrFrame[] {
   return connection.messages.filter((message): message is ErrFrame => isType(message, "err"));
 }
 
@@ -66,7 +66,7 @@ describe("ops admission hardening", () => {
 
     for (let index = 0; index < 3; index += 1) {
       // No opId: malformed, but still charged against the window.
-      connection.ws.send(JSON.stringify({ type: "op", method: "secrets.list", params: {} }));
+      connection.send({ type: "op", method: "secrets.list", params: {} });
     }
 
     await waitFor(

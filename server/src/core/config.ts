@@ -21,10 +21,17 @@ export interface ServerConfig {
   opsLimit: number;
   /** Sliding window length for the op rate limit. */
   opsWindowMs: number;
-  /** Raw WS frame cap for enclave messages; larger frames get `bad_request`. */
+  /** Raw frame cap for enclave messages; larger frames get `bad_request`. */
   opsFrameBytes: number;
   /** In-flight ops advertised to and accepted from one connection. */
   opsMaxConcurrent: number;
+  /** Dedicated TCP+TLS port for enclave channels (`muzzle-tcp-v1`); 0 = ephemeral. */
+  enclaveTcpPort: number;
+  /** Bind host for the enclave TCP listener. */
+  enclaveTcpHost: string;
+  /** Optional PEM certificate & private key for TLS (HTTP `https://`/`wss://` and the enclave TCP port). */
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
   seedFilePath?: string;
   seedDemo: boolean;
 }
@@ -39,6 +46,13 @@ function positiveInt(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === "") return fallback;
   const value = Number(raw);
   return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+/** Like positiveInt but allows 0 (ephemeral port, used by tests). */
+function nonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
 function boolEnv(raw: string | undefined): boolean {
@@ -114,6 +128,10 @@ export function loadConfig(
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
     opsFrameBytes: overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, 131_072),
     opsMaxConcurrent: overrides.opsMaxConcurrent ?? positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, 4),
+    enclaveTcpPort: overrides.enclaveTcpPort ?? nonNegativeInt(env.MUZZLE_ENCLAVE_TCP_PORT, 8443),
+    enclaveTcpHost: overrides.enclaveTcpHost ?? (env.MUZZLE_ENCLAVE_TCP_HOST?.trim() || "0.0.0.0"),
+    tlsCertPath: overrides.tlsCertPath ?? env.MUZZLE_TLS_CERT_PATH?.trim(),
+    tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
   };

@@ -1,13 +1,18 @@
 type MuzzleSocket<T> = Bun.ServerWebSocket<T>;
 
-/** Sends a JSON payload; returns false when the socket is already gone. */
-export function trySendJson<T>(ws: MuzzleSocket<T>, payload: unknown): boolean {
+/** Sends a pre-serialized text frame; returns false when the socket is gone. */
+export function trySendText<T>(ws: MuzzleSocket<T>, text: string): boolean {
   try {
-    ws.send(JSON.stringify(payload));
+    ws.send(text);
     return true;
   } catch {
     return false;
   }
+}
+
+/** Sends a JSON payload; returns false when the socket is already gone. */
+export function trySendJson<T>(ws: MuzzleSocket<T>, payload: unknown): boolean {
+  return trySendText(ws, JSON.stringify(payload));
 }
 
 export function closeSocket<T>(ws: MuzzleSocket<T>, code: number, reason: string): void {

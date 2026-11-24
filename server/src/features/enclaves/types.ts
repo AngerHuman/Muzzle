@@ -48,6 +48,7 @@ export interface EnclaveRow {
   name: string;
   token_hash: string;
   token_prefix: string;
+  cert_fingerprint: string | null;
   base_url: string;
   target: string;
   artifact_path: string | null;
@@ -68,6 +69,7 @@ export interface NewEnclaveRow {
   name: string;
   tokenHash: string;
   tokenPrefix: string;
+  certFingerprint: string;
   baseUrl: string;
   target: BuildTarget;
   artifactPath: string;
@@ -80,5 +82,11 @@ export interface EnclaveCredentials {
   token: string;
   tokenHash: string;
   tokenPrefix: string;
+  /** Self-signed Ed25519 client certificate (PEM) for the enclave TCP channel. */
+  clientCert: string;
+  /** PKCS#8 PEM private key matching `clientCert`; embedded in the binary at build time. */
+  clientKey: string;
+  /** Normalized sha256 fingerprint of `clientCert`; stored server-side for mTLS lookup. */
+  certFingerprint: string;
   fileName: string;
 }

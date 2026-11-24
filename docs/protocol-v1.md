@@ -1,22 +1,59 @@
-# Muzzle WebSocket Protocol v1
+# Muzzle Protocol v1 — HTTP API, admin WebSocket, enclave TCP channel
 
 > **Shared contract.** `server/`, `clients/*` and `e2e/` implement this
 > document. Server-side implementation lives in `server/src/features/hub/` and
 > `server/src/features/secrets/ops.ts`.
 
-> **Заморожено: протокол v1.** Пути (`/ws/enclave`, `/ws/admin`), методы auth
-> (Bearer для enclave; same-origin cookie или Basic для admin) и таблица
-> close-кодов ниже — контракт v1, зафиксированный до выпуска первого
-> бинарника энклава. Одноразовые connect-тикеты (замена Bearer для сред,
-> где заголовки недоступны) — в повестке проектирования MCP-протокола: это
-> browser-compat слот, а **не** возврат query-токена.
+> **Заморожено: протокол v1.** Пути (`/ws/admin`), методы auth (same-origin
+> cookie или Basic для admin) и таблица close-кодов ниже — контракт v1.
+> Enclave-канал — выделенный TCP+TLS порт (`muzzle-tcp-v1`), см. ниже.
 
-Два endpoint'а: `GET /ws/enclave` и `GET /ws/admin`. Прочие пути `/ws*` —
-HTTP `400 {"error":"Unknown WebSocket path."}`.
+Два transport'а: `GET /ws/admin` (WebSocket, HTTP-порт `:8081`) и TCP+TLS порт
+энклава `MUZZLE_ENCLAVE_TCP_PORT` (дефолт `8443`). Прочие пути `/ws*` на
+HTTP-порту — `400 {"error":"Unknown WebSocket path."}`; `/ws/enclave` отвечает
+`400` — канал энклава живёт на TCP-порту.
 
-## Enclave
+## Enclave — mTLS TCP channel (`muzzle-tcp-v1`)
 
-После успешной аутентификации создаётся строка `sessions` и отправляется:
+Прямое TCP-соединение между энклавом и сервером (VPS с белым IP, проброс порта
+или общая VPN-сеть) + **mutual TLS** + бинарный length-prefixed протокол.
+Никаких L7-прокси на пути: транспортный TLS здесь не ломается, а прикладное
+E2EE поверх WS не нужно (сервер сам хранит секреты, так что «E2EE от сервера»
+не давало выигрыша в threat model).
+
+1. **Сертификаты (Zero CA, pin по fingerprint):**
+   - Сервер: self-signed Ed25519 сертификат из `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`;
+     если не задан — генерируется через `openssl` при старте (dev), fingerprint
+     логируется. Тот же сертификат обслуживает и HTTPS/WSS на HTTP-порту.
+   - Клиент (энклав): self-signed Ed25519 сертификат с `CN=<enclaveId>`,
+     генерируется при `POST /api/enclaves/build`. В SQLite (`enclaves.cert_fingerprint`)
+     сохраняется **только sha256-fingerprint** сертификата; `clientCert`/`clientKey`
+     и `serverCert` (pin) вшиваются в бинарник через `--env="MUZZLE_EMBED_*"`
+     (без засветки в `ps aux`, с отключённым автоподхватом `.env`/`bunfig.toml`).
+2. **TLS handshake = взаимная аутентификация (до `admit()`):**
+   - Сервер слушает TCP-порт с `requestCert: true, rejectUnauthorized: false` и в `open`
+     ищет `getPeerX509Certificate().fingerprint256` в `enclaves.cert_fingerprint`.
+     Нет сертификата / нет в БД → bye `4401 invalid_certificate`; `revoked_at` → bye `4403 revoked`.
+     Оба случая пишутся в per-IP rate limit; после 8 фейлов/60 с IP отклоняется
+     на уровне open (без bye).
+   - Клиент передаёт `ca = <вшитый serverCert>` и дополнительно сверяет
+     fingerprint peer-сертификата с вшитым (Bun 1.4.x не всегда отклоняет чужой
+     CA сам). Несовпадение → клиент уходит в терминальный `4402 untrusted_server`
+     без ретраев и без отправки данных.
+   - **Только после** успешного handshake сервер вызывает `admit()` (создаёт
+     строку `sessions` или отвечает `4409`/`4410`).
+3. **Бинарный фрейминг поверх TLS:**
+   - Каждый фрейм: `uint32BE bodyLen | uint8 type | body`, где `body` — UTF-8 JSON,
+     `bodyLen = 1 + jsonBytes`. Типы: `welcome 0x01`, `op 0x02`, `ok 0x03`,
+     `err 0x04`, `ping 0x05`, `pong 0x06`, `bye 0x7F`.
+   - Сервер закрывает соединение фреймом `bye {"code":4409,"reason":"session_conflict;stale_ms=<n>"}`
+     и `end()`; клиент читает code/reason из bye, иначе видит `1006`.
+   - Cap на размер фрейма: `max(512 KiB, 3 × MUZZLE_OPS_FRAME_BYTES)`; больше →
+     bye `1009 frame_too_large`. Внутренний JSON больше `MUZZLE_OPS_FRAME_BYTES` →
+     `err bad_request` с `details {reason:"too_large", maxBytes}`. Не-JSON фрейм
+     молча игнорируется (deny-by-default).
+
+После успешной mTLS-аутентификации создаётся строка `sessions` и первым фреймом (`welcome`) отправляется:
 
 ```json
 {
@@ -45,20 +82,21 @@ HTTP `400 {"error":"Unknown WebSocket path."}`.
 `activeSessions` — всегда `0` или `1`, `lastSeenAt` — последний heartbeat.
 История прошлых сессий (реконнекты) не ограничена.
 
-Сервер также шлёт WS ping-фреймы. Если за `MUZZLE_SESSION_TIMEOUT_MS` не было
-ни pong, ни сообщения — close `4408 heartbeat_timeout`.
+Сервер шлёт app-level ping-фреймы по `heartbeatIntervalMs`. Если за
+`MUZZLE_SESSION_TIMEOUT_MS` не было ни pong, ни сообщения — bye `4408 heartbeat_timeout`.
 
 Клиентская сторона контракта реализована в `clients/basic`: `src/enclave/session.ts`
-(connect с Bearer, welcome → ready, app-ping, close-код политика) и `src/api/ws.ts`
+(TLS connect с вшитым client cert + pin server cert по fingerprint, welcome → ready,
+app-ping, bye/close-код политика) и `src/api/ws.ts`
 (`WsApi`: один op-фрейм → один ответ по `opId`, дедлайн 10 s, без кэша значений).
 
-Close-код политика клиента: `4401`/`4403` — терминально (токен невалиден/отозван);
-`4409` — слот занят другим хостом: одиночный конфликт ретраится после
-`limits.sessionStaleMs + 500..750 ms` джиттера (а не с обычным backoff), три
-конфликта подряд — терминально («this binary is a duplicate»); остальные коды
-(`4408`/`1001`/`1006`/`1011`/…) — реконнект с backoff. Malformed welcome (плохой
-`sessionId`/`heartbeatIntervalMs`) закрывает сокет `1002 bad_welcome`, после чего
-close-handler планирует новый handshake.
+Close-код политика клиента: `4401`/`4402`/`4403` — терминально (сертификат
+невалиден/отозван, сервер не прошёл pin); `4409` — слот занят другим хостом:
+одиночный конфликт ретраится после `limits.sessionStaleMs + 500..750 ms`
+джиттера (а не с обычным backoff), три конфликта подряд — терминально
+(«this binary is a duplicate»); остальные коды (`4408`/`1001`/`1006`/`1011`/…) —
+реконнект с backoff. Malformed welcome (плохой `sessionId`/`heartbeatIntervalMs`)
+закрывает сокет `1002 bad_welcome`, после чего close-handler планирует новый connect.
 
 Причина close `4409` несёт окно stale явно:
 `session_conflict;stale_ms=<MUZZLE_SESSION_STALE_MS>`. Это аддитивно к v1:
@@ -69,7 +107,7 @@ close-handler планирует новый handshake.
 авторитетно. Отсутствующий/битый `stale_ms` — фолбэк на advertised limits, затем
 на дефолт; терминальное поведение не меняется.
 
-## Ops v1 (секреты поверх WS)
+## Ops v1 (секреты поверх enclave TCP-канала)
 
 Аддитивное расширение замороженного welcome. `welcome` теперь несёт
 `protocolVersion` (int, сравнение `>=`), `limits` и `capabilities`; строка
@@ -252,8 +290,8 @@ cap становится нагрузочным). Клиентский путь 
 
 ## Конфликт сессий (single active session)
 
-Инвариант «бинарь = хост» энфорсится на upgrade: при подключении к
-`/ws/enclave` после проверки токена сервер ищет живой сокет этого энклава.
+Инвариант «бинарь = хост» энфорсится при открытии TCP-соединения: после
+mTLS handshake (сертификат валиден) сервер ищет живой сокет этого энклава.
 
 1. **Живого сокета нет** → подключение проходит штатно (`welcome`, новая строка
    `sessions`). Если при этом нашлась открытая строка `sessions` без сокета за
@@ -261,7 +299,7 @@ cap становится нагрузочным). Клиентский путь 
    она закрывается с `close_reason = 'server_restart'`.
 2. **Живой сокет есть и fresh** (была активность за последние
    `MUZZLE_SESSION_STALE_MS`) → новичок **отклоняется**:
-   - upgrade проходит, затем close `4409 session_conflict;stale_ms=<n>`
+   - handshake проходит, затем bye `4409 session_conflict;stale_ms=<n>`
      (`<n>` — текущий `MUZZLE_SESSION_STALE_MS`, аддитивно к v1: новичок без
      `welcome` иначе не знает операторское окно);
    - `enclaves.conflict_count + 1`, `enclaves.last_conflict_at = now`
@@ -315,15 +353,18 @@ Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и 
 
 ## Close codes
 
-| Код    | Причина                            | Когда                                          |
-| ------ | ---------------------------------- | ---------------------------------------------- |
-| `4401` | `invalid_token`                    | Невалидный/отозванный токен энклава.           |
-| `4403` | `revoked`                          | Энклав отозван через API.                      |
-| `4408` | `heartbeat_timeout`                | Нет pong/сообщений дольше таймаута.            |
-| `4409` | `session_conflict;stale_ms=<n>`    | Новичок отклонён: у энклава есть fresh-сессия. |
-| `4410` | `superseded`                       | Старый сокет вытеснен (stale-aware takeover).  |
-| `1001` | `server_shutdown`                  | Корректная остановка сервера.                  |
-| `1011` | `session_failed`/`enclave_missing` | Внутренняя ошибка создания сессии.             |
+| Код    | Причина                         | Когда                                                                               |
+| ------ | ------------------------------- | ----------------------------------------------------------------------------------- |
+| `4401` | `invalid_certificate`           | Нет client-сертификата или fingerprint не в БД; также после per-IP rate limit.      |
+| `4402` | `untrusted_server`              | Клиент не прошёл pin server-сертификата (возможный MITM); терминально, без ретраев. |
+| `4403` | `revoked`                       | Энклав отозван через API.                                                           |
+| `4408` | `heartbeat_timeout`             | Нет pong/сообщений дольше таймаута.                                                 |
+| `4409` | `session_conflict;stale_ms=<n>` | Новичок отклонён: у энклава есть fresh-сессия.                                      |
+| `4410` | `superseded`                    | Старый сокет вытеснен (stale-aware takeover).                                       |
+| `1001` | `server_shutdown`               | Корректная остановка сервера.                                                       |
+| `1002` | `bad_welcome` (клиент→сервер)   | Malformed welcome: клиент закрывает сам себя.                                       |
+| `1009` | `frame_too_large`               | Фрейм больше wire-cap.                                                              |
+| `1011` | `session_failed`                | Внутренняя ошибка создания сессии.                                                  |
 
 При закрытии сокета энклава пишутся `disconnected_at` и `close_reason`
 (`enclave_closed`, `error`, `heartbeat_timeout`, `revoked`, `superseded`,

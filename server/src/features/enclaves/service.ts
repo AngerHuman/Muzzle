@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomHex, sha256Hex } from "../../core/crypto";
+import { generateSelfSignedCert } from "../../core/tls";
 import {
   getEnclaveRow,
   latestHeartbeatFor,
@@ -32,12 +33,20 @@ export async function createEnclaveCredentials(
 ): Promise<EnclaveCredentials> {
   const token = `ag_live_${randomHex(24)}`;
   const tokenPrefix = token.slice(-8);
+  const id = `cl_${randomHex(4)}`;
+  // mTLS identity: a self-signed Ed25519 client certificate per enclave. Only
+  // its fingerprint is stored server-side; the private key is embedded in the
+  // built binary and never leaves this process otherwise.
+  const client = generateSelfSignedCert({ cn: id, days: 3650 });
 
   return {
-    id: `cl_${randomHex(4)}`,
+    id,
     token,
     tokenHash: await sha256Hex(token),
     tokenPrefix,
+    clientCert: client.certPem,
+    clientKey: client.keyPem,
+    certFingerprint: client.fingerprint,
     fileName: artifactFileName(name, tokenPrefix, target),
   };
 }
@@ -97,6 +106,7 @@ export function getEnclaveRecord(
 export {
   countEnclaves,
   getEnclaveRow,
+  getEnclaveRowByCertFingerprint,
   getEnclaveRowByName,
   getEnclaveRowByTokenHash,
   incrementDownloads,
