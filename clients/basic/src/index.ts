@@ -1,6 +1,7 @@
 import type { Api } from "./api";
-import { HttpApi } from "./api/http";
+import { PendingApi } from "./api/pending";
 import { type Config, getConfig } from "./config";
+import { createEnclaveSession, type EnclaveSession } from "./enclave/session";
 import { readLines } from "./framing";
 import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
@@ -28,6 +29,7 @@ function log(msg: string) {
 interface State {
   api: Api;
   config: Config;
+  session: EnclaveSession;
   tools: Tool[];
 }
 
@@ -49,18 +51,27 @@ let state: State | undefined;
 function getState() {
   if (!state) {
     const config = getConfig();
-    const api = new HttpApi(config);
+    const api = new PendingApi(config);
+    const session = createEnclaveSession({
+      baseUrl: config.baseUrl,
+      token: config.token,
+      log,
+    });
     const tools: Tool[] = [
       new GetPlainSecretTool(api),
       new ListSecretsTool(api),
       new InjectSecretTool(api),
       new RestRequestTool(api),
     ];
-    state = { api, config, tools };
+    state = { api, config, session, tools };
   }
 
   return state;
 }
+
+// Bootstrap: the WS session connects (and retries) in the background while
+// stdio stays free to answer initialize/tools immediately.
+const { session } = getState();
 
 for await (const line of readLines(Bun.stdin.stream(), {
   onOversized: (bytes) => log(`Incoming message exceeded ${bytes} bytes, discarding`),
@@ -136,3 +147,8 @@ for await (const line of readLines(Bun.stdin.stream(), {
       }
   }
 }
+
+// stdin closed: the agent is gone. Stop the session so its timers and sockets
+// do not keep the process alive.
+session.stop();
+process.exit(0);
