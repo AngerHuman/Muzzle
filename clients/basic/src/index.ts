@@ -1,5 +1,5 @@
 import type { Api } from "./api";
-import { PendingApi } from "./api/pending";
+import { WsApi } from "./api/ws";
 import { type Config, getConfig } from "./config";
 import { createEnclaveSession, type EnclaveSession } from "./enclave/session";
 import { readLines } from "./framing";
@@ -7,19 +7,16 @@ import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
-import { RestRequestTool } from "./tools/rest";
 import { safeParse } from "./utils";
 
+// Tool results are private: they may contain a plain secret, so nothing from a
+// response is echoed to stderr. stdout stays the JSON-RPC channel.
 function respond(id: number, result: unknown) {
-  const out = JSON.stringify({ jsonrpc: "2.0", id, result });
-  log(`>>> ${out.slice(0, 300)}`);
-  console.log(out);
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
 }
 
 function respondError(id: number, code: number, message: string) {
-  const out = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
-  log(`>>> ${out.slice(0, 300)}`);
-  console.log(out);
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
 }
 
 function log(msg: string) {
@@ -51,17 +48,16 @@ let state: State | undefined;
 function getState() {
   if (!state) {
     const config = getConfig();
-    const api = new PendingApi(config);
     const session = createEnclaveSession({
       baseUrl: config.baseUrl,
       token: config.token,
       log,
     });
+    const api = new WsApi(config, session);
     const tools: Tool[] = [
       new GetPlainSecretTool(api),
       new ListSecretsTool(api),
       new InjectSecretTool(api),
-      new RestRequestTool(api),
     ];
     state = { api, config, session, tools };
   }

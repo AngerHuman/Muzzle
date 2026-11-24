@@ -8,8 +8,24 @@ interface InjectInput {
   cwd?: string;
 }
 
+/** Per-stream cap on child output returned to the agent. */
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+const TRUNCATION_MARKER = `\n…[output truncated at ${MAX_OUTPUT_BYTES} bytes]`;
+
+interface CappedOutput {
+  text: string;
+  truncated: boolean;
+}
+
 /**
- * Runs a local command with a secret injected into its environment and redacts the secret from output.
+ * Runs a local command with a secret injected into its environment and redacts
+ * the secret from output.
+ *
+ * The server has already gated `inject=1` and `allowed_bins`; this tool only
+ * spawns. The child environment is a whitelist (PATH, HOME, envVar) — the
+ * gateway's environment is never spread in — so the gateway token
+ * (`TOKEN`, `BASE_URL`) cannot be exfiltrated by a command like
+ * `sh -c 'echo $TOKEN'`.
  */
 export class InjectSecretTool extends Tool {
   name = "inject_secret";
@@ -49,28 +65,81 @@ export class InjectSecretTool extends Tool {
     if (!envVar) throw new Error("envVar is required");
     if (!command) throw new Error("command is required");
 
-    const secret = await this.api.get(key);
-    if (secret === undefined) {
-      throw new Error(`Secret "${key}" not found`);
-    }
+    const secret = await this.api.getForInject(key, envVar, command, args);
+
+    const childEnv: Record<string, string> = {};
+    if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
+    if (process.env.HOME !== undefined) childEnv.HOME = process.env.HOME;
+    childEnv[envVar] = secret;
 
     const proc = Bun.spawn([command, ...args], {
       cwd,
-      env: { ...process.env, [envVar]: secret },
+      env: childEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
 
-    const [stdoutRaw, stderrRaw, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    // Read a little past the cap so a secret straddling the 1 MiB boundary is
+    // still fully present when redaction runs (redact-then-truncate).
+    const readLimit = MAX_OUTPUT_BYTES + Buffer.byteLength(secret, "utf8");
+    const [stdout, stderr, exitCode] = await Promise.all([
+      readCapped(proc.stdout, readLimit),
+      readCapped(proc.stderr, readLimit),
       proc.exited,
     ]);
 
     return {
       exitCode,
-      stdout: this.redactSecret(stdoutRaw, secret),
-      stderr: this.redactSecret(stderrRaw, secret),
+      stdout: this.finalizeOutput(stdout, secret),
+      stderr: this.finalizeOutput(stderr, secret),
     };
   }
+
+  private finalizeOutput(output: CappedOutput, secret: string): string {
+    const redacted = this.redactSecret(output.text, secret);
+    if (!output.truncated) return redacted;
+    return `${truncateUtf8(redacted, MAX_OUTPUT_BYTES)}${TRUNCATION_MARKER}`;
+  }
+}
+
+async function readCapped(
+  stream: ReadableStream<Uint8Array> | undefined,
+  byteLimit: number,
+): Promise<CappedOutput> {
+  if (!stream) return { text: "", truncated: false };
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  let truncated = false;
+
+  // Past the cap the remainder is drained and discarded rather than cancelled:
+  // a cancelled pipe sends SIGPIPE to the child and turns its exit code into
+  // noise. Memory stays bounded either way.
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    if (truncated) continue;
+
+    if (bytes + value.length > byteLimit) {
+      const keep = byteLimit - bytes;
+      if (keep > 0) chunks.push(value.subarray(0, keep));
+      bytes = byteLimit;
+      truncated = true;
+      continue;
+    }
+
+    chunks.push(value);
+    bytes += value.length;
+  }
+
+  const text = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
+  return { text, truncated };
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  const buffer = Buffer.from(text, "utf8");
+  if (buffer.length <= maxBytes) return text;
+  return buffer.subarray(0, maxBytes).toString("utf8");
 }

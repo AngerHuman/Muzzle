@@ -1,5 +1,9 @@
 import { Tool } from ".";
 
+// M3: server-side rest proxy. See server/README.md §8 "secrets.rest" (spec frozen).
+// The tool is deliberately NOT registered in src/index.ts until the server
+// advertises the `secrets.rest` capability.
+
 interface RestInput {
   key: string;
   url: string;
@@ -51,9 +55,6 @@ export class RestRequestTool extends Tool {
     if (!url) throw new Error("url is required");
 
     const secret = await this.api.get(key);
-    if (secret === undefined) {
-      throw new Error(`Secret "${key}" not found`);
-    }
 
     const resolvedUrl = url.replaceAll(SECRET_PLACEHOLDER, secret);
     const resolvedHeaders: Record<string, string> = {};
