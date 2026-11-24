@@ -57,18 +57,6 @@ export interface EnclaveOpsHandler {
   oversize(conn: EnclaveConnection, bytes: number): void;
 }
 
-/** The ops protocol version advertised in `welcome.protocolVersion`. */
-export const ENCLAVE_PROTOCOL_VERSION = 1;
-
-/**
- * Methods the server accepts in M2; served in `welcome.capabilities`.
- * M3 adds `"secrets.rest"` additively — old binaries light the tool up from it.
- */
-export const ENCLAVE_OPS_CAPABILITIES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
-
-/** Per-connection in-flight op cap; enforced by the ops handler, advertised in welcome. */
-export const MAX_CONCURRENT_OPS = 4;
-
 export interface EnclaveTransportEvents {
   /** Slot arbitration happens here: one live connection per enclave. */
   admit(conn: EnclaveConnection): AdmitDecision;

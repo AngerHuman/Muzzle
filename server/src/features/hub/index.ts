@@ -9,11 +9,6 @@ export type {
   EnclaveOpsLimits,
   EnclaveTransportEvents,
 } from "./ports";
-export {
-  ENCLAVE_OPS_CAPABILITIES,
-  ENCLAVE_PROTOCOL_VERSION,
-  MAX_CONCURRENT_OPS,
-} from "./ports";
 export { Hub } from "./service";
 export { AdminWsTransport } from "./transport-ws-admin";
 export { EnclaveWsTransport } from "./transport-ws-enclave";

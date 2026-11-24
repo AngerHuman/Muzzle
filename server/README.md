@@ -734,7 +734,9 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome; клие�
 | `secrets.inject` | `{key,envVar,command,args?}` | `{value}`                                                     | `inject=1` + `allowed_bins` |
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
-  `allowedBins`, `updatedAt` — только `{key, modes}`.
+  `allowedBins`, `updatedAt` — только `{key, modes}`. SQL-проекция вообще не
+  выбирает колонку `value`. Список ограничен 512 записями (`MAX_LIST_ENTRIES`,
+  сортировка по `key`); `total` — реальное число строк, `truncated = total > 512`.
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.
