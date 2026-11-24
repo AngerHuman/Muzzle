@@ -14,7 +14,8 @@
     "bench:server": "bun scripts/contract-bench.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",
-    "typecheck": "bun --filter '*' typecheck"
+    "typecheck": "bun --filter '*' typecheck && tsc --noEmit -p e2e/tsconfig.json",
+    "test:e2e": "bun test ./e2e/binary.e2e.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "latest",
