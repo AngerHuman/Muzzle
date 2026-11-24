@@ -36,13 +36,9 @@ export type CloseReason =
   | "superseded";
 
 export interface EnclaveConnection {
+  ws: Bun.ServerWebSocket<SocketData>;
   enclaveId: string;
   sessionId: string;
   lastActivity: number;
   closeReason?: CloseReason;
-}
-
-export interface PresenceEntry {
-  count: number;
-  lastSeen: number;
 }

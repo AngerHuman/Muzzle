@@ -22,22 +22,20 @@ import {
   touchSession,
 } from "../sessions";
 import { getStats } from "../stats";
-import type {
-  CloseReason,
-  EnclaveConnection,
-  EnclaveSocketData,
-  PresenceEntry,
-  SocketData,
-} from "./types";
+import type { CloseReason, EnclaveConnection, EnclaveSocketData, SocketData } from "./types";
 
 type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 
+/**
+ * One live socket per enclave: the map is keyed by enclave id, so a second
+ * connection for the same enclave is structurally impossible — `open()` either
+ * rejects the newcomer or displaces the existing entry first.
+ */
 export class Hub implements PresenceSource {
   readonly handler: Bun.WebSocketHandler<SocketData>;
 
-  private readonly enclaveSockets = new Map<MuzzleSocket, EnclaveConnection>();
+  private readonly enclaveSockets = new Map<string, EnclaveConnection>();
   private readonly adminSockets = new Set<MuzzleSocket>();
-  private readonly presence = new Map<string, PresenceEntry>();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
@@ -60,39 +58,32 @@ export class Hub implements PresenceSource {
     this.sweepTimer = setInterval(() => this.sweep(), sweepMs);
   }
 
+  /** Presence is derived from the socket map: the slot is either held or free. */
   getPresence(enclaveId: string): EnclavePresence {
-    const entry = this.presence.get(enclaveId);
-    if (!entry || entry.count === 0) {
+    const connection = this.enclaveSockets.get(enclaveId);
+    if (!connection) {
       return { connected: false, activeSessions: 0, lastSeenAt: null };
     }
 
     return {
       connected: true,
-      activeSessions: entry.count,
-      lastSeenAt: new Date(entry.lastSeen).toISOString(),
+      activeSessions: 1,
+      lastSeenAt: new Date(connection.lastActivity).toISOString(),
     };
   }
 
   connectedEnclaveCount(): number {
-    let count = 0;
-    for (const entry of this.presence.values()) {
-      if (entry.count > 0) count += 1;
-    }
-    return count;
-  }
-
-  adminCount(): number {
-    return this.adminSockets.size;
+    return this.enclaveSockets.size;
   }
 
   revokeEnclave(enclaveId: string): void {
     const record = getEnclaveRecord(this.db, enclaveId, this);
     if (record) this.broadcast({ type: "enclave.revoked", enclave: record });
 
-    for (const [ws, connection] of Array.from(this.enclaveSockets.entries())) {
-      if (connection.enclaveId !== enclaveId) continue;
+    const connection = this.enclaveSockets.get(enclaveId);
+    if (connection) {
       connection.closeReason = "revoked";
-      closeSocket(ws, 4403, "revoked");
+      closeSocket(connection.ws, 4403, "revoked");
     }
   }
 
@@ -114,13 +105,12 @@ export class Hub implements PresenceSource {
     clearInterval(this.sweepTimer);
     closeAllOpenSessions(this.db, "server_shutdown");
 
-    const enclaves = Array.from(this.enclaveSockets.keys());
+    const enclaves = Array.from(this.enclaveSockets.values());
     const admins = Array.from(this.adminSockets);
     this.enclaveSockets.clear();
     this.adminSockets.clear();
-    this.presence.clear();
 
-    for (const ws of enclaves) closeSocket(ws, 1001, "server_shutdown");
+    for (const connection of enclaves) closeSocket(connection.ws, 1001, "server_shutdown");
     for (const ws of admins) closeSocket(ws, 1001, "server_shutdown");
   }
 
@@ -150,14 +140,14 @@ export class Hub implements PresenceSource {
     }
 
     const now = Date.now();
-    const live = this.liveConnectionFor(data.enclaveId);
+    const live = this.enclaveSockets.get(data.enclaveId);
 
-    if (live && now - live.connection.lastActivity < this.config.sessionStaleMs) {
+    if (live && now - live.lastActivity < this.config.sessionStaleMs) {
       this.rejectConflictingConnection(ws, data, now);
       return;
     }
 
-    if (live) this.supersede(live.ws, live.connection);
+    if (live) this.supersede(live);
 
     let sessionId: string | undefined;
     try {
@@ -172,12 +162,12 @@ export class Hub implements PresenceSource {
       });
       sessionId = session.id;
 
-      this.enclaveSockets.set(ws, {
+      this.enclaveSockets.set(data.enclaveId, {
+        ws,
         enclaveId: data.enclaveId,
         sessionId: session.id,
         lastActivity: now,
       });
-      this.bumpPresence(data.enclaveId, now);
 
       ws.send(
         JSON.stringify({
@@ -201,16 +191,6 @@ export class Hub implements PresenceSource {
       if (sessionId) closeSession(this.db, sessionId, "error");
       closeSocket(ws, 1011, "session_failed");
     }
-  }
-
-  /** The one live socket currently holding the enclave's session slot, if any. */
-  private liveConnectionFor(
-    enclaveId: string,
-  ): { ws: MuzzleSocket; connection: EnclaveConnection } | undefined {
-    for (const [ws, connection] of this.enclaveSockets) {
-      if (connection.enclaveId === enclaveId) return { ws, connection };
-    }
-    return undefined;
   }
 
   /**
@@ -247,12 +227,19 @@ export class Hub implements PresenceSource {
   }
 
   /** Stale-aware takeover: displace the silent socket so the newcomer connects. */
-  private supersede(ws: MuzzleSocket, connection: EnclaveConnection): void {
+  private supersede(connection: EnclaveConnection): void {
     connection.closeReason = "superseded";
-    this.enclaveSockets.delete(ws);
-    this.dropPresence(connection.enclaveId);
-    closeSocket(ws, 4410, "superseded");
+    this.enclaveSockets.delete(connection.enclaveId);
+    closeSocket(connection.ws, 4410, "superseded");
     this.finishDisconnection(connection.enclaveId, connection.sessionId, "superseded");
+  }
+
+  /** The live connection behind this socket, if the socket still holds the slot. */
+  private connectionFor(ws: MuzzleSocket): EnclaveConnection | undefined {
+    const data = ws.data;
+    if (data.role !== "enclave") return undefined;
+    const connection = this.enclaveSockets.get(data.enclaveId);
+    return connection && connection.ws === ws ? connection : undefined;
   }
 
   /** Closes the session row and shows the displacement to admin sockets. */
@@ -289,14 +276,11 @@ export class Hub implements PresenceSource {
       return;
     }
 
-    if (ws.data.role !== "enclave") return;
-
-    const connection = this.enclaveSockets.get(ws);
+    const connection = this.connectionFor(ws);
     if (!connection) return;
 
     connection.lastActivity = now;
     touchSession(this.db, connection.sessionId, new Date(now).toISOString());
-    this.touchPresence(connection.enclaveId, now);
 
     if (payload.type === "ping") {
       sendJson(ws, {
@@ -315,12 +299,11 @@ export class Hub implements PresenceSource {
       return;
     }
 
-    const connection = this.enclaveSockets.get(ws);
+    const connection = this.connectionFor(ws);
     if (!connection) return;
 
     connection.lastActivity = now;
     touchSession(this.db, connection.sessionId, new Date(now).toISOString());
-    this.touchPresence(connection.enclaveId, now);
   }
 
   private close(ws: MuzzleSocket, code: number, _reason: string): void {
@@ -329,13 +312,10 @@ export class Hub implements PresenceSource {
       return;
     }
 
-    if (ws.data.role !== "enclave") return;
-
-    const connection = this.enclaveSockets.get(ws);
+    const connection = this.connectionFor(ws);
     if (!connection) return;
 
-    this.enclaveSockets.delete(ws);
-    this.dropPresence(connection.enclaveId);
+    this.enclaveSockets.delete(connection.enclaveId);
 
     const reason = connection.closeReason ?? this.closeReasonForCode(code);
     this.finishDisconnection(connection.enclaveId, connection.sessionId, reason);
@@ -348,9 +328,9 @@ export class Hub implements PresenceSource {
   }
 
   private sendPings(): void {
-    for (const ws of Array.from(this.enclaveSockets.keys())) {
+    for (const connection of Array.from(this.enclaveSockets.values())) {
       try {
-        ws.ping();
+        connection.ws.ping();
       } catch {
         // The sweep closes sockets that stopped responding.
       }
@@ -368,10 +348,10 @@ export class Hub implements PresenceSource {
     const now = Date.now();
     const timeout = this.config.sessionTimeoutMs;
 
-    for (const [ws, connection] of Array.from(this.enclaveSockets.entries())) {
+    for (const connection of Array.from(this.enclaveSockets.values())) {
       if (now - connection.lastActivity <= timeout) continue;
       connection.closeReason = "heartbeat_timeout";
-      closeSocket(ws, 4408, "heartbeat_timeout");
+      closeSocket(connection.ws, 4408, "heartbeat_timeout");
     }
 
     for (const ws of Array.from(this.adminSockets)) {
@@ -389,29 +369,5 @@ export class Hub implements PresenceSource {
       enclaves: listEnclaves(this.db, this),
       sessions: listSessions(this.db, { limit: 100 }),
     });
-  }
-
-  private bumpPresence(enclaveId: string, now: number): void {
-    const entry = this.presence.get(enclaveId);
-    if (entry) {
-      entry.count += 1;
-      entry.lastSeen = now;
-    } else {
-      this.presence.set(enclaveId, { count: 1, lastSeen: now });
-    }
-  }
-
-  private touchPresence(enclaveId: string, now: number): void {
-    const entry = this.presence.get(enclaveId);
-    if (entry) entry.lastSeen = now;
-  }
-
-  private dropPresence(enclaveId: string): void {
-    const entry = this.presence.get(enclaveId);
-    if (!entry) return;
-
-    entry.count -= 1;
-    entry.lastSeen = Date.now();
-    if (entry.count <= 0) this.presence.delete(enclaveId);
   }
 }
