@@ -7,6 +7,5 @@ export type {
   EnclaveConnection,
   EnclaveSocketData,
   InvalidEnclaveSocketData,
-  PresenceEntry,
   SocketData,
 } from "./types";
