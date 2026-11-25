@@ -46,6 +46,7 @@ describe("configuration", () => {
     expect(config.passwordSource).toBe("generated");
     expect(config.password.length).toBeGreaterThan(20);
     expect(config.password).not.toBe("muzzle");
+    expect(config.corsOrigins).toEqual([]);
   });
 
   test("explicit overrides win over the environment", () => {

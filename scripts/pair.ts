@@ -6,6 +6,9 @@
  * the `Host` header the API saw.
  */
 
+// Top-level `await` needs a module: this turns the CLI script into one.
+export {};
+
 const base = (process.env.MUZZLE_URL ?? "http://127.0.0.1:8081").replace(/\/+$/, "");
 const username = process.env.MUZZLE_USERNAME ?? "operator";
 const password = process.env.MUZZLE_PASSWORD;

@@ -52,17 +52,17 @@ export async function handlePairingLink(
   try {
     code = decodeURIComponent(match[1] ?? "");
   } catch {
-    return redirect(req, "/login?pairing=invalid");
+    return redirect("/login?pairing=invalid");
   }
 
   const token = code ? await deps.redeem(code) : undefined;
-  if (!token) return redirect(req, "/login?pairing=expired");
+  if (!token) return redirect("/login?pairing=expired");
 
-  return redirect(req, "/clients", deps.cookie(req, token));
+  return redirect("/clients", deps.cookie(req, token));
 }
 
-function redirect(req: Request, path: string, cookie?: string): Response {
-  const headers = new Headers({ location: new URL(path, req.url).toString() });
+function redirect(path: string, cookie?: string): Response {
+  const headers = new Headers({ location: path });
   if (cookie) headers.append("set-cookie", cookie);
   return new Response(null, { status: 302, headers });
 }

@@ -13,6 +13,7 @@ RUN bun install --frozen-lockfile --production
 COPY server/src ./server/src
 COPY clients/basic ./clients/basic
 
+ENV NODE_ENV=production
 ENV API_PORT=8081
 ENV MUZZLE_DB_PATH=/app/data/muzzle.db
 ENV MUZZLE_ARTIFACT_DIR=/app/data/artifacts

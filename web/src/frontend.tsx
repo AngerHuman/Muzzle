@@ -20,7 +20,11 @@ const app = (
 
 // https://bun.com/docs/bundler/hot-reloading#import-meta-hot-data
 type HotData = { root?: Root };
-const hotData = import.meta.hot.data as HotData;
-const root = hotData.root ?? createRoot(elem);
-hotData.root = root;
-root.render(app);
+if (import.meta.hot) {
+  const hotData = import.meta.hot.data as HotData;
+  const root = hotData.root ?? createRoot(elem);
+  hotData.root = root;
+  root.render(app);
+} else {
+  createRoot(elem).render(app);
+}

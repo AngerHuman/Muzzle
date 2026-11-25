@@ -23,32 +23,35 @@ bun run seed -- --force
 MUZZLE_WEB_PASSWORD=change-me bun run start
 ```
 
-The UI lives in a parallel worktree (`web/`). Point `MUZZLE_STATIC_DIR` at its
-build output and the server serves it on the same origin; without it the API
-still runs.
+The UI is the `web/` workspace: build it (`bun run build:web`) and the server
+serves `web/dist` on the same origin via `MUZZLE_STATIC_DIR`; without the build
+output the API still runs. For development, `bun run dev:web` starts a Vite dev
+server (HMR) that talks to the real server directly over CORS — see
+[`web/README.md`](web/README.md).
 
 ## Repository map
 
-| Path                  | What it is                                                         |
-| --------------------- | ------------------------------------------------------------------ |
-| `server/`             | Bun HTTP + WS server, SQLite, enclave build/download/revoke        |
-| `clients/basic/`      | MCP client compiled to a single binary (`bun build --compile`)     |
-| `scripts/`            | external contract bench and the coverage-manifest gate             |
-| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`) |
-| `docs/protocol-v1.md` | WS contract shared by server, clients and e2e                      |
-| `web/`                | UI worktree, not tracked in this tree                              |
+| Path                  | What it is                                                          |
+| --------------------- | ------------------------------------------------------------------- |
+| `server/`             | Bun HTTP + WS server, SQLite, enclave build/download/revoke         |
+| `clients/basic/`      | MCP client compiled to a single binary (`bun build --compile`)      |
+| `scripts/`            | external contract bench and the coverage-manifest gate              |
+| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)  |
+| `docs/protocol-v1.md` | WS contract shared by server, clients and e2e                       |
+| `web/`                | React SPA console (Vite dev server; built bundles served by server) |
 
-Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`.
+Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 
 ## Commands
 
 | Command                                            | What it does                                     |
 | -------------------------------------------------- | ------------------------------------------------ |
 | `bun run dev:server`                               | server with `--watch`                            |
+| `bun run dev:web`                                  | Vite dev server for the console (with HMR)       |
 | `bun run seed -- --force`                          | reset + seed demo secrets/enclaves/sessions      |
 | `bun test`                                         | unit + integration suite (208 tests)             |
 | `bun run test:e2e`                                 | 7 scenarios: compiled binary ↔ real server, ~3 s |
-| `bun run typecheck`                                | all four workspaces                              |
+| `bun run typecheck`                                | all five workspaces                              |
 | `bun run check`                                    | Biome                                            |
 | `bun run bench:server`                             | 22-check black-box contract bench                |
 | `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)   |

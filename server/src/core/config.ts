@@ -77,7 +77,9 @@ export function loadConfig(
   env: Record<string, string | undefined> = process.env,
 ): ServerConfig {
   const { password, passwordSource } = resolvePassword(env, overrides);
-  const corsRaw = env.MUZZLE_CORS_ORIGIN ?? "http://localhost:3000,http://localhost:5173";
+  const isProd = (env.NODE_ENV ?? "development") === "production";
+  const corsRaw =
+    env.MUZZLE_CORS_ORIGIN ?? (isProd ? "" : "http://localhost:3000,http://localhost:5173");
   const heartbeatIntervalMs =
     overrides.heartbeatIntervalMs ?? positiveInt(env.MUZZLE_SESSION_HEARTBEAT_MS, 30_000);
   const sessionTimeoutMs =

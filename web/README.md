@@ -16,16 +16,28 @@ bun run build:web      # produces web/dist
 bun run dev:server     # http://localhost:8081 — API + SPA
 ```
 
-During development, rebuild on change in a second terminal and refresh the
-browser:
+During development, run the Vite dev server (HMR) in a second terminal:
 
 ```bash
-bun run dev:web        # bun build --watch, no minify
+bun run dev:server     # the real Muzzle process on :8081
+bun run dev:web        # Vite dev server on http://localhost:5173
 ```
 
-There is deliberately no dev proxy and no second server: the process that serves
-the SPA is the process that answers `/api` and `/ws`, which is also the
-production topology.
+Like opencode, the dev server does not proxy anything: the SPA talks to the
+real server directly over CORS, and the dev origin must be allowlisted on the
+server (`http://localhost:5173` already is, via the `MUZZLE_CORS_ORIGIN`
+default; also the CSRF guard lets allowlisted origins post with a cookie). The
+API origin is injected at dev time as `import.meta.env.VITE_API_BASE` from
+`MUZZLE_URL` (default `http://localhost:8081`); production builds keep the
+same-origin relative calls. There is still deliberately no proxy and no second
+server process: the process that answers `/api` in dev is the real
+production-like server.
+
+The pairing link still points at the server origin (`MUZZLE_PUBLIC_URL`,
+default `:8081`) — that is where the session cookie is set; the SameSite=Lax
+cookie then travels with the SPA's cross-port fetches because ports do not
+split a site. After redeeming a link, open `http://localhost:5173` in the
+browser (the server-origin redirect only serves a UI if `web/dist` exists).
 
 ## Authentication
 

@@ -126,4 +126,33 @@ describe("Auth service", () => {
       db.close();
     }
   });
+
+  test("reads the cookie matching the request port and falls back from stale cookies to Bearer", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      const auth = new Auth(db, loadConfig({ password: "secret", dbPath: ":memory:" }, {}));
+      const { token } = await auth.createSession();
+
+      const multiPort = new Request("http://localhost:8082/api/auth/session", {
+        headers: {
+          host: "localhost:8082",
+          cookie: `muzzle_session_8081=other-instance; muzzle_session_8082=${token}`,
+        },
+      });
+      const fromPort = await auth.identityFromRequest(multiPort);
+      expect(fromPort?.user.name).toBe("operator");
+
+      const staleCookieWithBearer = new Request("http://localhost:8082/api/auth/session", {
+        headers: {
+          host: "localhost:8082",
+          cookie: "muzzle_session_8082=expired-or-bogus",
+          authorization: `Bearer ${token}`,
+        },
+      });
+      const fallback = await auth.identityFromRequest(staleCookieWithBearer);
+      expect(fallback?.user.name).toBe("operator");
+    } finally {
+      db.close();
+    }
+  });
 });
