@@ -6,22 +6,42 @@ export function cookieName(req: Request, prefix: string): string {
   return port && /^\d+$/.test(port) ? `${prefix}_${port}` : prefix;
 }
 
-/** Reads the first non-empty cookie whose name is `prefix` or `prefix_<port>`. */
-export function readCookie(header: string | null, prefix: string): string | undefined {
+/**
+ * Reads the non-empty cookie matching `cookieName(req, prefix)` for this
+ * host/port, falling back to an un-suffixed `prefix` cookie (but never a
+ * cookie belonging to another port).
+ */
+export function readCookie(req: Request, prefix: string): string | undefined {
+  const header = req.headers.get("cookie");
   if (!header) return undefined;
+
+  const expected = cookieName(req, prefix);
+  let fallback: string | undefined;
 
   for (const entry of header.split(";")) {
     const separator = entry.indexOf("=");
     if (separator === -1) continue;
 
     const name = entry.slice(0, separator).trim();
-    if (name !== prefix && !name.startsWith(`${prefix}_`)) continue;
+    if (name !== expected && name !== prefix) continue;
 
-    const value = entry.slice(separator + 1).trim();
-    if (value.length > 0) return value;
+    const raw = entry.slice(separator + 1).trim();
+    if (raw.length === 0) continue;
+
+    const value = decodeCookieValue(raw);
+    if (name === expected) return value;
+    fallback ??= value;
   }
 
-  return undefined;
+  return fallback;
+}
+
+function decodeCookieValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 /**

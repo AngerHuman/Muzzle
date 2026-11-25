@@ -8,6 +8,14 @@ import type {
 
 export const UNAUTHORIZED_EVENT = "muzzle:unauthorized";
 
+/**
+ * API origin. Empty (same-origin) in production, where the SPA is served by
+ * the Muzzle process itself; the Vite dev server injects the real Muzzle
+ * origin via `import.meta.env.VITE_API_BASE` (MUZZLE_URL), so the SPA talks
+ * to it directly over CORS instead of through a proxy.
+ */
+export const API_BASE = import.meta.env?.VITE_API_BASE ?? "";
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -47,10 +55,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set("content-type", "application/json");
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers,
-    credentials: "same-origin",
+    credentials: "include",
     cache: "no-store",
   });
 
@@ -64,8 +72,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export async function fetchSession(): Promise<SessionResponse | null> {
-  const response = await fetch("/api/auth/session", {
-    credentials: "same-origin",
+  const response = await fetch(`${API_BASE}/api/auth/session`, {
+    credentials: "include",
     cache: "no-store",
   });
 
@@ -102,8 +110,8 @@ export async function buildClient(input: BuildClientInput): Promise<BuildClientR
 }
 
 export async function downloadClientArtifact(id: string): Promise<string> {
-  const response = await fetch(`/api/enclaves/${encodeURIComponent(id)}/download`, {
-    credentials: "same-origin",
+  const response = await fetch(`${API_BASE}/api/enclaves/${encodeURIComponent(id)}/download`, {
+    credentials: "include",
     cache: "no-store",
   });
 

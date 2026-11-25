@@ -57,18 +57,24 @@ export type AdminCredential =
   | { kind: "bearer"; token: string }
   | { kind: "basic"; username: string; password: string };
 
-export function credentialFromRequest(req: Request): AdminCredential | undefined {
-  const cookie = readCookie(req.headers.get("cookie"), SESSION_COOKIE);
-  if (cookie) return { kind: "cookie", token: cookie, value: cookie };
+export function credentialsFromRequest(req: Request): AdminCredential[] {
+  const credentials: AdminCredential[] = [];
+
+  const cookie = readCookie(req, SESSION_COOKIE);
+  if (cookie) credentials.push({ kind: "cookie", token: cookie, value: cookie });
 
   const header = req.headers.get("authorization");
   const token = parseBearer(header);
-  if (token) return { kind: "bearer", token };
+  if (token) credentials.push({ kind: "bearer", token });
 
   const basic = parseBasic(header);
-  if (basic) return { kind: "basic", ...basic };
+  if (basic) credentials.push({ kind: "basic", ...basic });
 
-  return undefined;
+  return credentials;
+}
+
+export function credentialFromRequest(req: Request): AdminCredential | undefined {
+  return credentialsFromRequest(req)[0];
 }
 
 export class Auth {
@@ -164,7 +170,7 @@ export class Auth {
   }
 
   async sessionFromRequest(req: Request): Promise<AdminIdentity | undefined> {
-    const token = readCookie(req.headers.get("cookie"), SESSION_COOKIE);
+    const token = readCookie(req, SESSION_COOKIE);
     return token ? this.sessionFromToken(token) : undefined;
   }
 
@@ -187,13 +193,14 @@ export class Auth {
 
   /** Resolves a session cookie, a Bearer session token or Basic credentials. */
   async identityFromRequest(req: Request): Promise<AdminIdentity | undefined> {
-    const credential = credentialFromRequest(req);
-    if (!credential) return undefined;
-
-    if (credential.kind === "basic") {
-      return this.authenticateCredentials(credential.username, credential.password);
+    for (const credential of credentialsFromRequest(req)) {
+      const identity =
+        credential.kind === "basic"
+          ? await this.authenticateCredentials(credential.username, credential.password)
+          : await this.sessionFromToken(credential.token);
+      if (identity) return identity;
     }
-    return this.sessionFromToken(credential.token);
+    return undefined;
   }
 
   /** The raw session token of a request, for routes that revoke it. */

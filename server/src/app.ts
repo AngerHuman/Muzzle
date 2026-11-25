@@ -75,16 +75,24 @@ interface ServerHandle {
 /**
  * CSRF guard for cookie-authenticated browsers: a browser POST sends `Origin`,
  * and a cross-site one does not match the request host, so the session cookie
- * (SameSite=Lax) cannot be ridden by another site. Tools authenticate with
- * Bearer/Basic and send no cookie; same-origin posts match and pass. A missing
- * Origin is a non-browser call — allowed.
+ * (SameSite=Lax) cannot be ridden by another site. Origins explicitly
+ * allowlisted in `MUZZLE_CORS_ORIGIN` are an operator decision and pass — this
+ * is what lets the Vite dev server talk to a real Muzzle process. Tools
+ * authenticate with Bearer/Basic and send no cookie; same-origin posts match
+ * and pass. A missing Origin is a non-browser call — allowed.
  */
-function crossSiteMutation(req: Request, url: URL): boolean {
+function crossSiteMutation(req: Request, url: URL, allowedOrigins: readonly string[]): boolean {
   if (req.method === "GET" || req.method === "HEAD") return false;
   if (!req.headers.get("cookie")) return false;
 
   const origin = req.headers.get("origin");
-  return origin !== null ? new URL(origin).host !== url.host : false;
+  if (origin === null) return false;
+  if (allowedOrigins.includes(origin)) return false;
+  try {
+    return new URL(origin).host !== url.host;
+  } catch {
+    return true;
+  }
 }
 
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
@@ -166,7 +174,9 @@ class MuzzleApp {
   ): Promise<Response> {
     const startedAt = performance.now();
     const response = await runWithRequestContext(requestId, () => {
-      if (crossSiteMutation(req, url)) return errorJson("Cross-site request blocked.", 403);
+      if (crossSiteMutation(req, url, this.deps.config.corsOrigins)) {
+        return errorJson("Cross-site request blocked.", 403);
+      }
       return this.deps.router.handle(req, {
         url,
         ip: requestIp(server, req),

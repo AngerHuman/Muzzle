@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { basicAuth, makeTestServer, useTestServer } from "./helpers";
 
-const ctx = useTestServer();
+const ctx = useTestServer({ corsOrigins: ["http://localhost:5173"] });
 
 describe("health and authentication", () => {
   test("GET /api/health is public", async () => {
@@ -67,6 +67,34 @@ describe("health and authentication", () => {
     });
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: "Cross-site request blocked." });
+  });
+
+  test("a malformed or null Origin header is blocked as cross-site instead of 500", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/secrets`, {
+      method: "POST",
+      headers: { cookie: ctx.cookie, origin: "null" },
+      body: JSON.stringify({ name: "x", secret: "y" }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Cross-site request blocked." });
+  });
+
+  test("an origin allowlisted in MUZZLE_CORS_ORIGIN passes the CSRF guard", async () => {
+    const response = await fetch(`${ctx.baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: ctx.cookie, origin: "http://localhost:5173" },
+    });
+    expect(response.status).toBe(200);
+
+    // The guard is not a blanket pass: a cookie post from any other origin
+    // stays blocked (re-login because the logout above revoked the session).
+    await ctx.login();
+    const blocked = await fetch(`${ctx.baseUrl}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: ctx.cookie, origin: "http://localhost:3000" },
+    });
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toEqual({ error: "Cross-site request blocked." });
   });
 
   test("session endpoint returns the authenticated user", async () => {
