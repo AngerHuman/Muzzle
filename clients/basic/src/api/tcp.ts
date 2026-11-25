@@ -3,7 +3,7 @@ import type { EnclaveSession } from "../enclave/session";
 import { Api, type SecretSummary } from ".";
 
 /**
- * Secrets ops over the live enclave WS session (docs/protocol-v1.md "Ops v1").
+ * Secrets ops over the live enclave TCP session (docs/protocol-v1.md "Ops v1").
  *
  * One `op` frame per call, exactly one `ok`/`err` back, matched by `opId`.
  * No caching: every tool call pays a fresh round-trip, and every failure mode
@@ -19,12 +19,12 @@ interface PendingOp {
   timer: ReturnType<typeof setTimeout>;
 }
 
-export interface WsApiOptions {
+export interface TcpApiOptions {
   /** Per-op deadline; flat 10 s by default. */
   timeoutMs?: number;
 }
 
-export class WsApi extends Api {
+export class TcpApi extends Api {
   private nextOpId = 1;
   private readonly pending = new Map<number, PendingOp>();
   private readonly timeoutMs: number;
@@ -32,7 +32,7 @@ export class WsApi extends Api {
   constructor(
     config: Config,
     private readonly session: EnclaveSession,
-    options: WsApiOptions = {},
+    options: TcpApiOptions = {},
   ) {
     super(config);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_OP_TIMEOUT_MS;

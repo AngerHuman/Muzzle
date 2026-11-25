@@ -3,7 +3,12 @@ import type { SocketData } from "./types";
 
 type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 
-/** Per-socket events for one role; implemented by that role's transport. */
+export interface HubWsHandlerDeps {
+  /** Handles `admin` sockets. Enclave channels live on the dedicated TCP port. */
+  admin: WsRoleHandler;
+}
+
+/** Per-socket events for the admin role; implemented by its transport. */
 export interface WsRoleHandler {
   open(ws: MuzzleSocket): void;
   message(ws: MuzzleSocket, message: string | Buffer): void;
@@ -11,30 +16,17 @@ export interface WsRoleHandler {
   close(ws: MuzzleSocket, code: number, reason: string): void;
 }
 
-export interface HubWsHandlerDeps {
-  /** Handles `enclave` and `invalid-enclave` sockets. */
-  enclave: WsRoleHandler;
-  admin: WsRoleHandler;
-}
-
 /**
- * The hub's single Bun.WebSocketHandler: fans raw socket events out to the
- * role transports. Bun does not carry the upgrade-time ALS store into WS
- * events (verified on Bun 1.4.x), so every event is re-entered with the
- * socket's own context.
+ * The hub's single Bun.WebSocketHandler for admin sockets. Bun does not carry
+ * the upgrade-time ALS store into WS events (verified on Bun 1.4.x), so every
+ * event is re-entered with the socket's own context.
  */
-function handlerFor(deps: HubWsHandlerDeps, ws: MuzzleSocket): WsRoleHandler {
-  return ws.data.role === "admin" ? deps.admin : deps.enclave;
-}
-
 export function createHubWsHandler(deps: HubWsHandlerDeps): Bun.WebSocketHandler<SocketData> {
   return {
     data: {} as SocketData,
-    open: (ws) => withSocketContext(ws, () => handlerFor(deps, ws).open(ws)),
-    message: (ws, message) =>
-      withSocketContext(ws, () => handlerFor(deps, ws).message(ws, message)),
-    pong: (ws) => withSocketContext(ws, () => handlerFor(deps, ws).pong(ws)),
-    close: (ws, code, reason) =>
-      withSocketContext(ws, () => handlerFor(deps, ws).close(ws, code, reason)),
+    open: (ws) => withSocketContext(ws, () => deps.admin.open(ws)),
+    message: (ws, message) => withSocketContext(ws, () => deps.admin.message(ws, message)),
+    pong: (ws) => withSocketContext(ws, () => deps.admin.pong(ws)),
+    close: (ws, code, reason) => withSocketContext(ws, () => deps.admin.close(ws, code, reason)),
   };
 }

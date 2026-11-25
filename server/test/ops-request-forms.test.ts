@@ -6,9 +6,9 @@ import {
   type OkFrame,
   opResponse,
   sendOp,
+  type TcpConnection,
   trackConnection,
   useTestServer,
-  type WsConnection,
 } from "./helpers";
 
 /**
@@ -23,7 +23,7 @@ afterEach(async () => {
   await closeTrackedConnections();
 });
 
-async function connect(): Promise<WsConnection> {
+async function connect(): Promise<TcpConnection> {
   const { connection } = await connectEnclave(ctx);
   return trackConnection(connection);
 }
@@ -81,7 +81,7 @@ describe("op request forms", () => {
     const connection = await connect();
     const max = ctx.instance.config.opsFrameBytes;
 
-    connection.ws.send(listFrameOfSize(max));
+    connection.sendRaw(listFrameOfSize(max));
     const frame = await opResponse<OkFrame>(connection, 1);
     expect(frame.type).toBe("ok");
     expect(frame.opId).toBe(1);
@@ -91,7 +91,7 @@ describe("op request forms", () => {
     const connection = await connect();
     const max = ctx.instance.config.opsFrameBytes;
 
-    connection.ws.send(listFrameOfSize(max + 1));
+    connection.sendRaw(listFrameOfSize(max + 1));
     const frame = await connection.waitFor<ErrFrame>(
       (message) =>
         typeof message === "object" &&

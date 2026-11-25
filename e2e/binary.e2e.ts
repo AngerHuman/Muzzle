@@ -195,7 +195,7 @@ describe("compiled binary against a separate server process", () => {
     "5. revoke: live session ends, a revoked copy is terminal without retries",
     async () => {
       await server.revoke(primaryEnclave.enclaveId);
-      await primary.waitForStderr("enclave rejected: token invalid or revoked");
+      await primary.waitForStderr("enclave rejected: client certificate invalid or revoked");
 
       // The session is terminal: the next call fails immediately instead of
       // waiting for the 10 s op deadline.
@@ -216,11 +216,13 @@ describe("compiled binary against a separate server process", () => {
       // and the process stays alive (stdio is independent of the WS session).
       const revoked = spawn(primaryEnclave.binaryPath);
       await revoked.initialize();
-      await revoked.waitForStderr("enclave rejected: token invalid or revoked");
+      await revoked.waitForStderr("enclave rejected: client certificate invalid or revoked");
       await expect(revoked.callTool("list_secrets")).rejects.toThrow(/enclave session down/);
 
       await Bun.sleep(700);
-      expect(revoked.stderrLineCount("enclave rejected: token invalid or revoked")).toBe(1);
+      expect(
+        revoked.stderrLineCount("enclave rejected: client certificate invalid or revoked"),
+      ).toBe(1);
       expect(revoked.alive()).toBe(true);
       await revoked.stop();
     },

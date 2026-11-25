@@ -5,6 +5,7 @@ import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
+import type { ServerCertificate } from "../../core/tls";
 import { type Auth, requireAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
@@ -33,6 +34,10 @@ export interface EnclaveRouteDeps {
   auth: Auth;
   buildQueue: BuildQueue;
   runtime: EnclaveRuntime;
+  /** Server TLS certificate; its PEM is pinned into every built enclave binary. */
+  serverCertificate: ServerCertificate;
+  /** Bound enclave mTLS TCP port; embedded into every built enclave binary. */
+  enclaveTcpPort: number;
 }
 
 export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): void {
@@ -108,7 +113,10 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
       name: input.name,
       target: input.target,
       baseUrl: input.baseUrl,
-      token: credentials.token,
+      enclaveTcpPort: deps.enclaveTcpPort,
+      clientCert: credentials.clientCert,
+      clientKey: credentials.clientKey,
+      serverCertPem: deps.serverCertificate.certPem,
       fileName: credentials.fileName,
       createdAt,
     }),
@@ -120,6 +128,7 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
       name: input.name,
       tokenHash: credentials.tokenHash,
       tokenPrefix: credentials.tokenPrefix,
+      certFingerprint: credentials.certFingerprint,
       baseUrl: input.baseUrl,
       target: input.target,
       artifactPath,

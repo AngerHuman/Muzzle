@@ -36,12 +36,14 @@ const dbPath = env("E2E_DB_PATH");
 const artifactDir = env("E2E_ARTIFACT_DIR");
 const staticDir = env("E2E_STATIC_DIR");
 const port = Number(process.env.E2E_PORT ?? "0");
+const enclaveTcpPort = Number(process.env.E2E_ENCLAVE_TCP_PORT ?? "0");
 
 mkdirSync(staticDir, { recursive: true });
 
 try {
   const instance = await startMuzzleServer({
     port,
+    enclaveTcpPort,
     password,
     dbPath,
     artifactDir,
@@ -56,6 +58,7 @@ try {
   }
 
   console.log(`MUZZLE_E2E_PORT=${boundPort}`);
+  console.log(`MUZZLE_E2E_ENCLAVE_TCP_PORT=${instance.enclaveTcpPort}`);
 
   const flag = { stopping: false };
   process.on("SIGTERM", () => {

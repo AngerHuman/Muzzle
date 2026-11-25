@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS enclaves (
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
   token_hash TEXT NOT NULL UNIQUE,
   token_prefix TEXT NOT NULL,
+  cert_fingerprint TEXT UNIQUE,
   base_url TEXT NOT NULL,
   target TEXT NOT NULL,
   artifact_path TEXT,

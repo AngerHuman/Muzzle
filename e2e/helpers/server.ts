@@ -26,7 +26,12 @@ function hostTarget(): string {
   throw new Error(`Unsupported e2e host: ${platform}/${arch}`);
 }
 
-function childEnv(dir: string, password: string, port?: number): Record<string, string> {
+function childEnv(
+  dir: string,
+  password: string,
+  port?: number,
+  enclaveTcpPort?: number,
+): Record<string, string> {
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
     HOME: process.env.HOME ?? dir,
@@ -36,7 +41,18 @@ function childEnv(dir: string, password: string, port?: number): Record<string, 
     E2E_PASSWORD: password,
   };
   if (port !== undefined) env.E2E_PORT = String(port);
+  // Fixed enclave TCP port: the compiled binary has it baked in, so restarts
+  // must rebind the same port.
+  if (enclaveTcpPort !== undefined) env.E2E_ENCLAVE_TCP_PORT = String(enclaveTcpPort);
   return env;
+}
+
+/** Grabs a free TCP port and releases it (small race window, acceptable in tests). */
+function freePort(): number {
+  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const port = listener.port;
+  listener.stop();
+  return port;
 }
 
 async function waitFor(
@@ -63,6 +79,7 @@ export class E2eServer {
   private stdoutTail = new OutputTail();
   private stderrTail = new OutputTail();
   private port = 0;
+  private enclaveTcpPort = 0;
 
   private constructor(
     readonly dir: string,
@@ -73,7 +90,8 @@ export class E2eServer {
     const dir = await mkdtemp(join(tmpdir(), "muzzle-e2e-"));
     const server = new E2eServer(dir, `e2e-${crypto.randomUUID()}`);
     try {
-      await server.spawn();
+      server.enclaveTcpPort = freePort();
+      await server.spawn(undefined, server.enclaveTcpPort);
       await server.login();
       return server;
     } catch (error) {
@@ -100,14 +118,14 @@ export class E2eServer {
   }
 
   /** Spawns the launcher and waits for its explicit port line, then /api/health. */
-  private async spawn(port?: number): Promise<void> {
+  private async spawn(port?: number, enclaveTcpPort?: number): Promise<void> {
     this.stdoutTail = new OutputTail();
     this.stderrTail = new OutputTail();
     this.port = 0;
 
     const launcher = join(import.meta.dir, "launch-server.ts");
     const proc = Bun.spawn([process.execPath, launcher], {
-      env: childEnv(this.dir, this.password, port),
+      env: childEnv(this.dir, this.password, port, enclaveTcpPort),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -275,14 +293,15 @@ export class E2eServer {
    */
   async restart(): Promise<void> {
     const port = this.port;
+    const enclaveTcpPort = this.enclaveTcpPort;
     await this.stopProcess();
 
     try {
-      await this.spawn(port);
+      await this.spawn(port, enclaveTcpPort);
     } catch {
       await this.stopProcess();
       await Bun.sleep(300);
-      await this.spawn(port);
+      await this.spawn(port, enclaveTcpPort);
     }
   }
 

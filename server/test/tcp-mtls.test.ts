@@ -1,0 +1,185 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { TcpApi } from "../../clients/basic/src/api/tcp";
+import { createEnclaveSession, type EnclaveSession } from "../../clients/basic/src/enclave/session";
+import { generateSelfSignedCert } from "../src/core/tls";
+import {
+  closeCodeForEnclave,
+  closeTrackedConnections,
+  openEnclave,
+  trackConnection,
+  useTestServer,
+  waitFor,
+} from "./helpers";
+
+const ctx = useTestServer();
+const sessions: EnclaveSession[] = [];
+
+afterEach(async () => {
+  for (const session of sessions.splice(0)) session.stop();
+  await closeTrackedConnections();
+});
+
+describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
+  test("valid client certificate completes the session and serves ops", async () => {
+    const built = await ctx.buildMockEnclave();
+    const { connection, welcome } = await trackConnection2(openEnclave(ctx, built.credentials));
+
+    expect(welcome.type).toBe("welcome");
+    expect(welcome.enclaveId).toBe(built.enclave.id);
+
+    connection.send({ type: "op", opId: 7, method: "secrets.list", params: {} });
+    const ok = await connection.waitFor<{ type: string; opId: number; result: unknown }>(
+      (message) =>
+        typeof message === "object" &&
+        message !== null &&
+        (message as { type?: unknown }).type === "ok" &&
+        (message as { opId?: unknown }).opId === 7,
+    );
+    expect(ok.type).toBe("ok");
+    expect(Array.isArray((ok.result as { secrets?: unknown }).secrets)).toBe(true);
+  });
+
+  test("no client certificate is rejected with bye 4401", async () => {
+    const built = await ctx.buildMockEnclave();
+    const closed = await closeCodeForEnclave(ctx, built.credentials, { noClientCert: true });
+    expect(closed.code).toBe(4401);
+    expect(closed.reason).toBe("invalid_certificate");
+  });
+
+  test("a rogue client certificate is rejected with bye 4401", async () => {
+    const built = await ctx.buildMockEnclave();
+    const rogue = generateSelfSignedCert({ cn: "cl_rogue", days: 1 });
+    const closed = await closeCodeForEnclave(ctx, built.credentials, {
+      clientCert: rogue.certPem,
+      clientKey: rogue.keyPem,
+    });
+    expect(closed.code).toBe(4401);
+    expect(closed.reason).toBe("invalid_certificate");
+  });
+
+  test("a revoked enclave certificate is rejected with bye 4403", async () => {
+    const built = await ctx.buildMockEnclave();
+    const revoke = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, { method: "POST" });
+    expect(revoke.status).toBe(200);
+
+    const closed = await closeCodeForEnclave(ctx, built.credentials);
+    expect(closed.code).toBe(4403);
+    expect(closed.reason).toBe("revoked");
+  });
+
+  test("a second concurrent connection gets bye 4409 with the stale window", async () => {
+    const built = await ctx.buildMockEnclave();
+    const { connection: first } = await trackConnection2(openEnclave(ctx, built.credentials));
+
+    const second = await closeCodeForEnclave(ctx, built.credentials);
+    expect(second.code).toBe(4409);
+    expect(second.reason).toBe(`session_conflict;stale_ms=${ctx.instance.config.sessionStaleMs}`);
+
+    // The live session is untouched.
+    first.send({ type: "ping", ts: 3 });
+    const pong = await first.waitFor<{ type: string; ts: number }>(
+      (message) =>
+        typeof message === "object" &&
+        message !== null &&
+        (message as { type?: unknown }).type === "pong",
+    );
+    expect(pong.ts).toBe(3);
+  });
+
+  test("the wire carries binary frames, not JSON text", async () => {
+    const built = await ctx.buildMockEnclave();
+    // Raw TLS-level peek: inspect the first bytes the server sends — a binary
+    // frame header `uint32BE len | uint8 type | …`, never `{"type":...`.
+    const firstChunk = await new Promise<Buffer>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no data")), 2_000);
+      Bun.connect({
+        hostname: "127.0.0.1",
+        port: ctx.tcpPort,
+        tls: {
+          cert: built.credentials.clientCert,
+          key: built.credentials.clientKey,
+          ca: built.credentials.serverCert,
+          serverName: "127.0.0.1",
+          rejectUnauthorized: true,
+        },
+        socket: {
+          data(socket, chunk) {
+            clearTimeout(timer);
+            resolve(chunk);
+            socket.end();
+          },
+          error(_socket, error) {
+            clearTimeout(timer);
+            reject(error);
+          },
+        },
+      }).catch(reject);
+    });
+
+    expect(firstChunk.length).toBeGreaterThanOrEqual(5);
+    expect(firstChunk[0]).not.toBe(0x7b); // '{' would mean cleartext JSON
+    const bodyLen = firstChunk.readUInt32BE(0);
+    expect(bodyLen).toBe(firstChunk.length - 4);
+    expect(firstChunk.readUInt8(4)).toBe(0x01); // FRAME_WELCOME
+  });
+
+  test("EnclaveSession + TcpApi complete ops over mTLS and a rogue server pin is terminal 4402", async () => {
+    const built = await ctx.buildMockEnclave();
+    const rogueServer = generateSelfSignedCert({
+      cn: "rogue-server",
+      days: 1,
+      sans: ["IP:127.0.0.1"],
+    });
+
+    const session = createEnclaveSession({
+      baseUrl: ctx.baseUrl,
+      tcpPort: ctx.tcpPort,
+      clientCert: built.credentials.clientCert,
+      clientKey: built.credentials.clientKey,
+      serverCert: built.credentials.serverCert,
+      log: () => {},
+    });
+    sessions.push(session);
+    const api = new TcpApi(
+      {
+        baseUrl: ctx.baseUrl,
+        tcpPort: ctx.tcpPort,
+        clientCert: built.credentials.clientCert,
+        clientKey: built.credentials.clientKey,
+        serverCert: built.credentials.serverCert,
+      },
+      session,
+    );
+
+    await waitFor(() => session.isReady());
+    const listed = await api.list();
+    expect(Array.isArray(listed)).toBe(true);
+    session.stop();
+
+    // Rogue server certificate → pin mismatch → terminal 4402, no retry.
+    const rogueSession = createEnclaveSession({
+      baseUrl: ctx.baseUrl,
+      tcpPort: ctx.tcpPort,
+      clientCert: built.credentials.clientCert,
+      clientKey: built.credentials.clientKey,
+      serverCert: rogueServer.certPem,
+      backoff: () => 5,
+      log: () => {},
+    });
+    sessions.push(rogueSession);
+    await waitFor(() => rogueSession.state() === "terminal");
+    expect(rogueSession.state()).toBe("terminal");
+  });
+});
+
+/** openEnclave + trackConnection combo used above. */
+async function trackConnection2(
+  promise: Promise<{ connection: ReturnType<typeof trackConnection>; welcome: unknown }>,
+): Promise<{ connection: ReturnType<typeof trackConnection>; welcome: Record<string, unknown> }> {
+  const result = await promise;
+  trackConnection(result.connection);
+  return result as {
+    connection: ReturnType<typeof trackConnection>;
+    welcome: Record<string, unknown>;
+  };
+}

@@ -1,5 +1,5 @@
 import type { Api } from "./api";
-import { WsApi } from "./api/ws";
+import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
 import { createEnclaveSession, type EnclaveSession } from "./enclave/session";
 import { readLines } from "./framing";
@@ -50,10 +50,13 @@ function getState() {
     const config = getConfig();
     const session = createEnclaveSession({
       baseUrl: config.baseUrl,
-      token: config.token,
+      tcpPort: config.tcpPort,
+      clientCert: config.clientCert,
+      clientKey: config.clientKey,
+      serverCert: config.serverCert,
       log,
     });
-    const api = new WsApi(config, session);
+    const api = new TcpApi(config, session);
     const tools: Tool[] = [
       new GetPlainSecretTool(api),
       new ListSecretsTool(api),

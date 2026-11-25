@@ -1,26 +1,30 @@
+import { X509Certificate } from "node:crypto";
+import { encodeFrame, FRAME_BYE, FrameParser, FrameTooLarge, frameTypeForPayload } from "./frame";
+
+/** `AA:BB:…` → `aabb…` so fingerprints compare as plain strings. */
+function normalizeFingerprint(fingerprint: string): string {
+  return fingerprint.replace(/:/g, "").toLowerCase();
+}
+
 /**
- * Enclave session over the frozen v1 WS contract (docs/protocol-v1.md):
- * `GET /ws/enclave` with `Authorization: Bearer`, `welcome` → ready, and a
- * close-code driven retry policy — close codes are the binary's only
- * diagnostic channel.
+ * Enclave session over the Muzzle TCP contract (`docs/protocol-v1.md`,
+ * `muzzle-tcp-v1`): a direct TLS connection to the server's dedicated enclave
+ * port with mutual authentication — the binary presents its embedded
+ * self-signed client certificate, and the server certificate is pinned
+ * (embedded as the only trust anchor), so a MITM/rogue server fails the TLS
+ * handshake and lands in terminal `4402`.
  *
- * - `4401`/`4403` — terminal: the token is invalid or revoked; one stderr
- *   line, no retry.
- * - `4409` — another host holds the session. A single conflict is a legitimate
- *   flap (retryable), but every retry waits out the server's stale window
- *   instead of the normal backoff; three consecutive conflicts are terminal
- *   ("duplicate binary"). The window comes from `welcome.limits.sessionStaleMs`
- *   with `+500..750 ms` jitter, or — for a client rejected before its first
- *   welcome — from the additive `stale_ms` in the close reason
- *   (`session_conflict;stale_ms=<n>`).
- * - anything else (`4408`/`1001`/`1006`/`1011`/…) — transient: reconnect
- *   with backoff. A connect that never succeeds keeps trying.
- * - a malformed `welcome` (bad `sessionId`/`heartbeatIntervalMs`) closes the
- *   socket with `1002 bad_welcome`; the close handler schedules a fresh
- *   handshake, so the client never sits in a zombie `connecting` state.
+ * After the handshake every message is a binary frame
+ * (`uint32BE len | uint8 type | JSON`); a server-initiated close arrives as a
+ * `bye` frame carrying the close code.
  *
- * Diagnostics go to the injected `log` (stderr by default). NOTHING is ever
- * written to stdout: stdout is the JSON-RPC channel.
+ * Close-code retry policy:
+ * - `4401`/`4402`/`4403` — terminal: bad/revoked client certificate or
+ *   untrusted server identity; one stderr line, no retry.
+ * - `4409` — another host holds the session; waits out the stale window +
+ *   jitter, 3 consecutive conflicts → terminal ("duplicate binary").
+ * - anything else (`4408`/`1001`/`1002`/`1006`/`1011`/…) — transient:
+ *   reconnect with backoff.
  */
 
 export type EnclaveSessionState = "connecting" | "ready" | "backoff" | "terminal" | "closed";
@@ -53,7 +57,7 @@ export interface EnclaveSession {
   limits(): EnclaveLimits;
   /** True when the server advertised the M2 ops protocol. */
   hasSecretsProtocol(): boolean;
-  /** Sends a JSON payload; false when the socket is gone (never throws). */
+  /** Sends a JSON payload as one binary frame; false when the socket is gone. */
   send(payload: unknown): boolean;
   /** Calls `callback` for every parsed JSON message from the server. */
   onMessage(callback: (payload: Record<string, unknown>) => void): void;
@@ -63,15 +67,21 @@ export interface EnclaveSession {
   stop(): void;
 }
 
-/** Captured once at creation; mutating the options object has no effect. */
 export interface EnclaveSessionOptions {
   baseUrl: string;
-  token: string;
+  /** Enclave mTLS TCP port on the server host. */
+  tcpPort: number;
+  /** Self-signed client certificate (PEM). */
+  clientCert: string;
+  /** Private key (PEM) matching `clientCert`. */
+  clientKey: string;
+  /** Server TLS certificate (PEM), pinned as the only trust anchor. */
+  serverCert: string;
   /** Called before every reconnect; defaults to 1 s doubling, capped at 30 s. */
   backoff?: () => number;
   /**
    * Wait applied after a `4409` before reconnecting. Defaults to the stale
-   * window advertised in `welcome` (or carried by the close reason when no
+   * window advertised in `welcome` (or carried by the bye reason when no
    * welcome was ever received) plus `500..750 ms` of jitter.
    */
   staleDelayMs?: number;
@@ -79,14 +89,19 @@ export interface EnclaveSessionOptions {
   log?: (message: string) => void;
 }
 
-const TERMINAL_CLOSE_CODES = new Set([4401, 4403]);
-const TERMINAL_MESSAGE = "enclave rejected: token invalid or revoked";
+const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403]);
+const TERMINAL_MESSAGE = "enclave rejected: client certificate invalid or revoked";
+const UNTRUSTED_SERVER_CODE = 4402;
+const UNTRUSTED_SERVER_MESSAGE =
+  "enclave rejected server: TLS certificate pin check failed (possible MITM)";
 const DUPLICATE_CLOSE_CODE = 4409;
 const DUPLICATE_LIMIT = 3;
 const DUPLICATE_MESSAGE = "this binary appears to be a duplicate; another host holds the session";
 const STALE_MS_IN_REASON = /(?:^|;)stale_ms=(\d+)(?:;|$)/;
 /** Upper bound for a close-reason stale window; anything larger falls back. */
 const MAX_CLOSE_REASON_STALE_MS = 86_400_000;
+/** Wire-frame cap: inner cap + TLS/frame overhead headroom. */
+const WIRE_FRAME_CAP = 524_288;
 const DEFAULT_LIMITS: EnclaveLimits = {
   maxOpFrameBytes: 131_072,
   maxConcurrentOps: 4,
@@ -95,10 +110,17 @@ const DEFAULT_LIMITS: EnclaveLimits = {
   sessionStaleMs: 60_000,
 };
 
+type TcpSocket = Bun.Socket<undefined>;
+
 /** Immutable per-session inputs, resolved once in `createEnclaveSession`. */
 interface SessionRuntime {
-  url: string;
-  token: string;
+  host: string;
+  tcpPort: number;
+  clientCert: string;
+  clientKey: string;
+  serverCert: string;
+  /** sha256 fingerprint of the pinned server certificate (hex, normalized). */
+  serverCertFingerprint: string;
   backoff: () => number;
   log: (message: string) => void;
   staleDelayMs?: number;
@@ -114,21 +136,19 @@ interface SessionState {
   duplicateCount: number;
   staleFromCloseMs: number | undefined;
   stopped: boolean;
-  socket: WebSocket | undefined;
+  socket: TcpSocket | undefined;
+  /** Set in `open` when the peer certificate fingerprint != pinned server cert. */
+  pinMismatch: boolean;
+  /** Last socket error text (only a narrow certificate-related match means 4402). */
+  lastError: string | undefined;
+  parser: FrameParser;
+  /** Close code/reason delivered by a `bye` frame before the socket closed. */
+  byeCode: number | undefined;
+  byeReason: string;
   pingTimer: ReturnType<typeof setInterval> | undefined;
   reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   messageCallbacks: Array<(payload: Record<string, unknown>) => void>;
   stateCallbacks: Array<(change: EnclaveSessionStateChange) => void>;
-}
-
-/** `http(s)://origin` → `ws(s)://origin/ws/enclave`. */
-export function enclaveWsUrl(baseUrl: string): string {
-  const url = new URL(baseUrl);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = "/ws/enclave";
-  url.search = "";
-  url.hash = "";
-  return url.toString();
 }
 
 /** 1 s, doubling, capped at 30 s. */
@@ -142,10 +162,8 @@ export function createDefaultBackoff(): () => number {
 }
 
 /**
- * Reads the additive `stale_ms` carried by the `4409` close reason
- * (`session_conflict;stale_ms=<n>`). A client rejected before `welcome` has no
- * advertised limits, so the close reason is its only source for the stale
- * window. Malformed, absent or out-of-range values fall back to the caller.
+ * Reads the additive `stale_ms` carried by the `4409` bye reason
+ * (`session_conflict;stale_ms=<n>`).
  */
 export function parseStaleFromCloseReason(reason: string): number | undefined {
   const match = STALE_MS_IN_REASON.exec(reason);
@@ -180,28 +198,25 @@ function clearReconnectTimer(state: SessionState): void {
   state.reconnectTimer = undefined;
 }
 
-/**
- * Belt-and-suspenders on top of Bun's automatic protocol pong: an
- * app-level ping keeps the server's `last_heartbeat_at` fresh even through
- * intermediaries that eat protocol frames.
- */
-function startPingTimer(state: SessionState, ws: WebSocket, intervalMs: number): void {
+function sendFrame(state: SessionState, payload: unknown): boolean {
+  const socket = state.socket;
+  if (!socket) return false;
+  try {
+    socket.write(encodeFrame(frameTypeForPayload(payload), payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** App-level ping keeps the server's `last_heartbeat_at` fresh. */
+function startPingTimer(state: SessionState, intervalMs: number): void {
   clearPingTimer(state);
   state.pingTimer = setInterval(() => {
-    try {
-      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
-    } catch {
-      // A dead socket fires its close event; the retry policy takes over.
-    }
+    sendFrame(state, { type: "ping", ts: Date.now() });
   }, intervalMs);
 }
 
-/**
- * `4409` means another host owns the slot; retrying before the server's
- * advertised stale window elapses would just re-conflict. Wait it out plus
- * jitter. The close reason carries the window for clients that never saw a
- * `welcome`; once a `welcome` arrives its value is authoritative.
- */
 function duplicateDelay(state: SessionState, runtime: SessionRuntime): number {
   if (runtime.staleDelayMs !== undefined) return runtime.staleDelayMs;
   const staleMs = state.staleFromCloseMs ?? state.limits.sessionStaleMs;
@@ -217,10 +232,10 @@ function scheduleReconnect(
   if (state.stopped) return;
   const delay = delayOverride ?? runtime.backoff();
   setState(state, "backoff", code);
-  runtime.log(`enclave websocket closed (${code}); reconnecting in ${delay}ms`);
+  runtime.log(`enclave channel closed (${code}); reconnecting in ${delay}ms`);
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = undefined;
-    connect(state, runtime);
+    void connect(state, runtime);
   }, delay);
 }
 
@@ -251,118 +266,262 @@ function readCapabilities(payload: Record<string, unknown>): string[] {
 function handleWelcome(
   state: SessionState,
   runtime: SessionRuntime,
-  ws: WebSocket,
   payload: Record<string, unknown>,
 ): boolean {
   if (!isValidWelcome(payload)) {
     // No zombie `connecting`: close so the close handler reconnects.
-    ws.close(1002, "bad_welcome");
+    closeSocket(state, 1002, "bad_welcome");
     return false;
   }
 
   state.sessionId = payload.sessionId as string;
-  // The welcome value is authoritative; a close-reason fallback captured
-  // before this handshake must not outlive it.
   state.staleFromCloseMs = undefined;
   state.limits = parseLimits(payload.limits);
   state.protocolVersion = readProtocolVersion(payload);
   state.capabilities = readCapabilities(payload);
   state.duplicateCount = 0;
   setState(state, "ready");
-  startPingTimer(state, ws, payload.heartbeatIntervalMs as number);
+  startPingTimer(state, payload.heartbeatIntervalMs as number);
   runtime.log(`enclave session ready (sessionId ${state.sessionId})`);
   return true;
 }
 
-function onSocketMessage(
+function dispatchMessage(
   state: SessionState,
   runtime: SessionRuntime,
-  ws: WebSocket,
-  event: MessageEvent,
+  payload: Record<string, unknown>,
 ): void {
-  const payload = parseObject(String(event.data));
-  if (!payload) return;
+  if (payload.type === "welcome" && !handleWelcome(state, runtime, payload)) return;
 
-  if (payload.type === "welcome" && !handleWelcome(state, runtime, ws, payload)) return;
+  // Answer server-initiated pings (hub heartbeat) so the channel is not
+  // one-way; our own app-level ping timer stays as the liveness fallback.
+  if (payload.type === "ping") {
+    sendFrame(state, {
+      type: "pong",
+      ts: typeof payload.ts === "number" ? payload.ts : null,
+    });
+    return;
+  }
 
   for (const callback of state.messageCallbacks) {
     try {
       callback(payload);
     } catch {
-      // Subscribers (the WsApi) own their errors; ops fail by timeout.
+      // Subscribers (the api) own their errors; ops fail by timeout.
     }
+  }
+}
+
+function onData(state: SessionState, runtime: SessionRuntime, chunk: Buffer): void {
+  if (state.stopped) return;
+
+  let frames: ReturnType<FrameParser["push"]>;
+  try {
+    frames = state.parser.push(chunk);
+  } catch (error) {
+    if (error instanceof FrameTooLarge) {
+      closeSocket(state, 1009, "frame_too_large");
+      return;
+    }
+    throw error;
+  }
+
+  for (const frame of frames) {
+    if (frame.type === FRAME_BYE) {
+      let bye: { code?: unknown; reason?: unknown } = {};
+      try {
+        bye = JSON.parse(frame.payloadText) as { code?: unknown; reason?: unknown };
+      } catch {
+        // Malformed bye: fall through to a plain socket close.
+      }
+      state.byeCode = typeof bye.code === "number" ? bye.code : 1002;
+      state.byeReason = typeof bye.reason === "string" ? bye.reason : "bye";
+      const socket = state.socket;
+      try {
+        socket?.end();
+      } catch {
+        // Already closing.
+      }
+      return;
+    }
+
+    const payload = parseObject(frame.payloadText);
+    if (!payload) {
+      closeSocket(state, 1002, "protocol_error");
+      return;
+    }
+    dispatchMessage(state, runtime, payload);
   }
 }
 
 function handleDuplicateClose(
   state: SessionState,
   runtime: SessionRuntime,
-  event: CloseEvent,
+  code: number,
+  reason: string,
 ): void {
-  const reasonStale = parseStaleFromCloseReason(event.reason);
+  const reasonStale = parseStaleFromCloseReason(reason);
   if (reasonStale !== undefined) state.staleFromCloseMs = reasonStale;
   state.duplicateCount += 1;
 
   if (state.duplicateCount >= DUPLICATE_LIMIT) {
-    setState(state, "terminal", event.code);
+    setState(state, "terminal", code);
     runtime.log(DUPLICATE_MESSAGE);
     return;
   }
 
-  scheduleReconnect(state, runtime, event.code, duplicateDelay(state, runtime));
+  scheduleReconnect(state, runtime, code, duplicateDelay(state, runtime));
 }
 
-function onSocketClose(
-  state: SessionState,
-  runtime: SessionRuntime,
-  ws: WebSocket,
-  event: CloseEvent,
-): void {
+function onSocketClose(state: SessionState, runtime: SessionRuntime): void {
   clearPingTimer(state);
-  if (state.socket !== ws || state.stopped) return;
+  if (state.stopped) return;
+  const socket = state.socket;
+  if (!socket) return;
   state.socket = undefined;
 
-  if (TERMINAL_CLOSE_CODES.has(event.code)) {
-    setState(state, "terminal", event.code);
-    runtime.log(TERMINAL_MESSAGE);
+  const hadBye = state.byeCode !== undefined;
+  const code = state.byeCode ?? 1006;
+  const reason = state.byeReason;
+  state.byeCode = undefined;
+  state.byeReason = "";
+  const lastError = state.lastError;
+  state.lastError = undefined;
+  const pinMismatch = state.pinMismatch;
+  state.pinMismatch = false;
+
+  // A pinned-server-cert mismatch is terminal 4402 regardless of whether a
+  // (possibly forged) bye frame arrived before the terminate took effect.
+  if (pinMismatch || (!hadBye && code === 1006 && lastError && isUntrustedServerError(lastError))) {
+    setState(state, "terminal", UNTRUSTED_SERVER_CODE);
+    runtime.log(UNTRUSTED_SERVER_MESSAGE);
     return;
   }
 
-  if (event.code === DUPLICATE_CLOSE_CODE) {
-    handleDuplicateClose(state, runtime, event);
+  if (TERMINAL_CLOSE_CODES.has(code)) {
+    setState(state, "terminal", code);
+    runtime.log(code === UNTRUSTED_SERVER_CODE ? UNTRUSTED_SERVER_MESSAGE : TERMINAL_MESSAGE);
     return;
   }
 
-  scheduleReconnect(state, runtime, event.code);
+  if (code === DUPLICATE_CLOSE_CODE) {
+    handleDuplicateClose(state, runtime, code, reason);
+    return;
+  }
+
+  scheduleReconnect(state, runtime, code);
 }
 
-function connect(state: SessionState, runtime: SessionRuntime): void {
+function closeSocket(state: SessionState, code: number, reason: string): void {
+  const socket = state.socket;
+  if (!socket) return;
+  state.byeCode = code;
+  state.byeReason = reason;
+  try {
+    socket.write(encodeFrame(FRAME_BYE, { code, reason }));
+  } catch {
+    // Already gone.
+  }
+  try {
+    socket.end();
+  } catch {
+    // Already gone; the close event drives the retry policy.
+  }
+}
+
+/**
+ * Only a real certificate/pin mismatch is terminal 4402. Generic network or
+ * transient TLS errors (handshake resets, timeouts, resets mid-handshake)
+ * must keep retrying, so they are deliberately NOT matched here.
+ */
+function isUntrustedServerError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /pin mismatch|certificate|self-signed/i.test(message);
+}
+
+/** Server identity is pinned by certificate fingerprint, checked on every open. */
+function serverCertMatches(socket: TcpSocket, expectedFingerprint: string): boolean {
+  try {
+    const peer = socket.getPeerX509Certificate();
+    return peer !== undefined && normalizeFingerprint(peer.fingerprint256) === expectedFingerprint;
+  } catch {
+    return false;
+  }
+}
+
+async function connect(state: SessionState, runtime: SessionRuntime): Promise<void> {
   if (state.stopped) return;
+  state.byeCode = undefined;
+  state.byeReason = "";
+  state.pinMismatch = false;
   setState(state, "connecting");
 
-  let ws: WebSocket;
+  let socket: TcpSocket;
   try {
-    ws = new WebSocket(runtime.url, { headers: { authorization: `Bearer ${runtime.token}` } });
+    socket = await Bun.connect({
+      hostname: runtime.host,
+      port: runtime.tcpPort,
+      tls: {
+        cert: runtime.clientCert,
+        key: runtime.clientKey,
+        // Pin: the embedded server certificate is the only trust anchor.
+        ca: runtime.serverCert,
+        serverName: runtime.host,
+        rejectUnauthorized: true,
+      },
+      socket: {
+        open: (socket) => {
+          // Bun 1.4.x does not reliably enforce `ca` pinning on connect, so
+          // the pinned server certificate is verified by fingerprint here.
+          // terminate() (SO_LINGER=0) kills the socket immediately: end() would
+          // only send FIN and let a rogue server slip a forged bye frame in.
+          if (!serverCertMatches(socket, runtime.serverCertFingerprint)) {
+            state.pinMismatch = true;
+            state.lastError = "TLS certificate pin mismatch (certificate verify failed)";
+            try {
+              socket.terminate();
+            } catch {
+              // Already gone.
+            }
+          }
+        },
+        data: (_socket, chunk) => onData(state, runtime, chunk),
+        close: () => onSocketClose(state, runtime),
+        error: (_socket, error) => {
+          // The close event follows and drives the retry policy; remember the
+          // error text so a TLS pin failure can be classified as 4402.
+          state.lastError = error.message;
+        },
+      },
+    });
   } catch (error) {
+    if (state.stopped) return;
+    if (isUntrustedServerError(error)) {
+      setState(state, "terminal", UNTRUSTED_SERVER_CODE);
+      runtime.log(UNTRUSTED_SERVER_MESSAGE);
+      return;
+    }
     runtime.log(
-      `enclave websocket could not start: ${error instanceof Error ? error.message : String(error)}`,
+      `enclave channel could not connect: ${error instanceof Error ? error.message : String(error)}`,
     );
     scheduleReconnect(state, runtime, 0);
     return;
   }
-  state.socket = ws;
 
-  ws.addEventListener("message", (event) => onSocketMessage(state, runtime, ws, event));
-  ws.addEventListener("close", (event) => onSocketClose(state, runtime, ws, event));
-  ws.addEventListener("error", () => {
-    // The close event follows and drives the retry policy.
-  });
+  state.socket = socket;
 }
 
 export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSession {
+  const url = new URL(options.baseUrl);
   const runtime: SessionRuntime = {
-    url: enclaveWsUrl(options.baseUrl),
-    token: options.token,
+    host: url.hostname,
+    tcpPort: options.tcpPort,
+    clientCert: options.clientCert,
+    clientKey: options.clientKey,
+    serverCert: options.serverCert,
+    serverCertFingerprint: normalizeFingerprint(
+      new X509Certificate(options.serverCert).fingerprint256,
+    ),
     backoff: options.backoff ?? createDefaultBackoff(),
     log: options.log ?? ((message: string) => console.error(message)),
     staleDelayMs: options.staleDelayMs,
@@ -377,13 +536,18 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
     staleFromCloseMs: undefined,
     stopped: false,
     socket: undefined,
+    pinMismatch: false,
+    lastError: undefined,
+    parser: new FrameParser(Math.max(WIRE_FRAME_CAP, DEFAULT_LIMITS.maxOpFrameBytes * 3)),
+    byeCode: undefined,
+    byeReason: "",
     pingTimer: undefined,
     reconnectTimer: undefined,
     messageCallbacks: [],
     stateCallbacks: [],
   };
 
-  connect(state, runtime);
+  void connect(state, runtime);
 
   return {
     state: () => state.state,
@@ -394,14 +558,7 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
     limits: () => ({ ...state.limits }),
     hasSecretsProtocol: () => state.protocolVersion !== null && state.protocolVersion >= 1,
     send(payload) {
-      const ws = state.socket;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-      try {
-        ws.send(JSON.stringify(payload));
-        return true;
-      } catch {
-        return false;
-      }
+      return sendFrame(state, payload);
     },
     onMessage(callback) {
       state.messageCallbacks.push(callback);
@@ -414,13 +571,20 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
       state.stopped = true;
       clearPingTimer(state);
       clearReconnectTimer(state);
-      const ws = state.socket;
+      const socket = state.socket;
       state.socket = undefined;
       setState(state, "closed");
-      try {
-        ws?.close(1000, "client shutdown");
-      } catch {
-        // Already gone.
+      if (socket) {
+        try {
+          socket.write(encodeFrame(FRAME_BYE, { code: 1000, reason: "client_shutdown" }));
+        } catch {
+          // Already gone.
+        }
+        try {
+          socket.end();
+        } catch {
+          // Already gone.
+        }
       }
     },
   };
