@@ -1,6 +1,14 @@
 import { Icon } from "../icons";
 
-export function Topbar({ title, onOpenMenu }: { title: string; onOpenMenu: () => void }) {
+export function Topbar({
+  title,
+  mockApi,
+  onOpenMenu,
+}: {
+  title: string;
+  mockApi: boolean;
+  onOpenMenu: () => void;
+}) {
   return (
     <header className="topbar">
       <div className="topbar__left">
@@ -20,10 +28,12 @@ export function Topbar({ title, onOpenMenu }: { title: string; onOpenMenu: () =>
       </div>
 
       <div className="topbar__right">
-        <span className="env-pill" title="Mock API · in-memory data">
-          <span className="status-dot status-dot--pulse" />
-          <span className="env-pill__label">Mock API</span>
-        </span>
+        {mockApi ? (
+          <span className="env-pill" title="Mock API · in-memory data">
+            <span className="status-dot status-dot--pulse" />
+            <span className="env-pill__label">Mock API</span>
+          </span>
+        ) : null}
         <span className="topbar__chat">
           <Icon name="shield" size={14} />
           Zero-exposure

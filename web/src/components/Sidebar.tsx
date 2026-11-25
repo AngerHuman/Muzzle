@@ -16,6 +16,7 @@ const navigation: NavItem[] = [
 export function Sidebar({
   path,
   user,
+  mockApi,
   menuOpen,
   onNavigate,
   onLogout,
@@ -23,6 +24,7 @@ export function Sidebar({
 }: {
   path: string;
   user: SessionUser;
+  mockApi: boolean;
   menuOpen: boolean;
   onNavigate: (path: string) => void;
   onLogout: () => void;
@@ -94,13 +96,15 @@ export function Sidebar({
         </nav>
 
         <div className="sidebar__bottom">
-          <div className="mock-card">
-            <div className="mock-card__head">
-              <span className="status-dot status-dot--pulse" />
-              <span>Mock API</span>
+          {mockApi ? (
+            <div className="mock-card">
+              <div className="mock-card__head">
+                <span className="status-dot status-dot--pulse" />
+                <span>Mock API</span>
+              </div>
+              <p>Clients and secrets are served from an in-memory demo store.</p>
             </div>
-            <p>Clients and secrets are served from an in-memory demo store.</p>
-          </div>
+          ) : null}
 
           <div className="sidebar__user">
             <span className="avatar">{initials(user.name)}</span>

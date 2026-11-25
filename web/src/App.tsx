@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, logout as apiLogout, fetchSession, UNAUTHORIZED_EVENT } from "./api";
+import {
+  ApiError,
+  logout as apiLogout,
+  fetchHealth,
+  fetchSession,
+  UNAUTHORIZED_EVENT,
+} from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
 import { Topbar } from "./components/Topbar";
@@ -33,6 +39,7 @@ export function App() {
   const [auth, setAuth] = useState<AuthState>({ status: "checking" });
   const [route, setRoute] = useState<Route>(readRoute);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [mockApi, setMockApi] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastId = useRef(0);
 
@@ -82,6 +89,25 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  // The mock badge is a health fact, not a constant: a real server reports
+  // `mock: false` and the pill/card stay hidden.
+  useEffect(() => {
+    if (auth.status !== "authenticated") return;
+
+    let cancelled = false;
+    fetchHealth()
+      .then((health) => {
+        if (!cancelled) setMockApi(health.mock);
+      })
+      .catch(() => {
+        if (!cancelled) setMockApi(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [auth.status]);
 
   useEffect(() => {
     const onPopState = () => setRoute(readRoute());
@@ -159,6 +185,7 @@ export function App() {
       <Sidebar
         path={route}
         user={auth.user}
+        mockApi={mockApi}
         menuOpen={menuOpen}
         onNavigate={(path) => navigate(path === "/secrets" ? "/secrets" : "/clients")}
         onLogout={() => void handleLogout()}
@@ -168,6 +195,7 @@ export function App() {
       <div className="app-main">
         <Topbar
           title={route === "/secrets" ? "Secrets" : "Clients"}
+          mockApi={mockApi}
           onOpenMenu={() => setMenuOpen(true)}
         />
         <main className="app-content">

@@ -32,6 +32,16 @@ export interface SessionResponse {
   expiresAt: string;
 }
 
+/** `mock: true` means builds are faked and data lives in memory, not SQLite. */
+export interface HealthResponse {
+  ok: true;
+  mock: boolean;
+}
+
+export function fetchHealth(): Promise<HealthResponse> {
+  return request<HealthResponse>("/api/health");
+}
+
 async function errorMessage(response: Response): Promise<string> {
   try {
     const payload = (await response.json()) as { error?: unknown };
