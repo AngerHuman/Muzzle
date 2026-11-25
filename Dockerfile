@@ -1,3 +1,24 @@
+# ---- web console build ----------------------------------------------------
+# Bundle the SPA with `bun build`: the dev server (Vite) is a devDependency
+# and never enters the image; only its compiled output does.
+FROM oven/bun:1.4.5 AS web
+
+WORKDIR /app
+
+COPY package.json bun.lock tsconfig.base.json ./
+COPY server/package.json server/tsconfig.json ./server/
+COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
+COPY scripts/package.json ./scripts/
+COPY e2e/package.json ./e2e/
+COPY web/package.json web/tsconfig.json ./web/
+
+# Production deps suffice: react/react-dom are runtime deps of the workspace.
+RUN bun install --frozen-lockfile --production
+
+COPY web/src ./web/src
+RUN bun --cwd web build
+
+# ---- runtime ----------------------------------------------------------------
 FROM oven/bun:1.4.5
 
 WORKDIR /app
@@ -12,6 +33,7 @@ RUN bun install --frozen-lockfile --production
 
 COPY server/src ./server/src
 COPY clients/basic ./clients/basic
+COPY --from=web /app/web/dist ./web/dist
 
 ENV NODE_ENV=production
 ENV API_PORT=8081

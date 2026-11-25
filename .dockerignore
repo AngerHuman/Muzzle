@@ -4,7 +4,7 @@ node_modules
 .gitignore
 data
 dist
-web
+**/dist
 docs
 experiments
 coverage
