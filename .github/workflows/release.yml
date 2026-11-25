@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  # Cross-compile the enclave client binary for every supported build target
+  # (bun build --compile works from a single Linux runner).
+  build:
+    strategy:
+      matrix:
+        target: [bun-linux-x64, bun-linux-arm64, bun-darwin-arm64, bun-darwin-x64, bun-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - run: bun install --frozen-lockfile
+
+      - name: Build client binary
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          name="muzzle-client-${{ matrix.target }}"
+          case "${{ matrix.target }}" in *windows*) name="$name.exe" ;; esac
+          OUTFILE="dist/$name" ./clients/basic/build.sh
+
+      - name: Smoke test (runnable targets only)
+        if: matrix.target == 'bun-linux-x64'
+        run: |
+          # Without MUZZLE_EMBED_* the binary must boot and exit non-zero
+          # with a clear config error — never hang on a network call.
+          set +e
+          out=$(timeout 10 ./dist/muzzle-client-bun-linux-x64 2>&1)
+          code=$?
+          set -e
+          echo "$out" | head -5
+          if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+            echo "expected a fast config-error exit, got $code"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: muzzle-client-${{ matrix.target }}
+          path: dist/muzzle-client-*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

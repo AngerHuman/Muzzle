@@ -9,7 +9,10 @@ permissions:
 
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -24,13 +27,16 @@ jobs:
       - run: bun run bench:server
       - uses: actions/upload-artifact@v7
         with:
-          name: coverage-lcov
+          name: coverage-lcov-${{ matrix.os }}
           path: coverage/lcov.info
           retention-days: 7
 
   e2e:
     needs: unit
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
