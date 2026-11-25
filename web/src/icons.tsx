@@ -9,6 +9,7 @@ export type IconName =
   | "clock"
   | "clients"
   | "download"
+  | "edit"
   | "eye"
   | "eye-off"
   | "globe"
@@ -23,6 +24,7 @@ export type IconName =
   | "server"
   | "shield"
   | "terminal"
+  | "trash"
   | "x";
 
 const paths: Record<IconName, ReactNode> = {
@@ -65,6 +67,12 @@ const paths: Record<IconName, ReactNode> = {
       <path d="M12 3v11" />
       <path d="m7.5 9.5 4.5 4.5 4.5-4.5" />
       <path d="M5 20h14" />
+    </>
+  ),
+  edit: (
+    <>
+      <path d="M4 20h4l10-10a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+      <path d="m14.5 6.5 3 3" />
     </>
   ),
   eye: (
@@ -165,6 +173,15 @@ const paths: Record<IconName, ReactNode> = {
       <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
       <path d="m7.5 9 3 3-3 3" />
       <path d="M13 15h3.5" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 7h16" />
+      <path d="M9.5 7V4.8h5V7" />
+      <path d="M6.5 7l.9 12a1.6 1.6 0 0 0 1.6 1.5h6a1.6 1.6 0 0 0 1.6-1.5l.9-12" />
+      <path d="M10.5 11v6" />
+      <path d="M13.5 11v6" />
     </>
   ),
   x: (

@@ -200,7 +200,11 @@ export function App() {
         />
         <main className="app-content">
           <div className="page-transition" key={route}>
-            {route === "/secrets" ? <SecretsPage /> : <ClientsPage notify={notify} />}
+            {route === "/secrets" ? (
+              <SecretsPage notify={notify} />
+            ) : (
+              <ClientsPage notify={notify} />
+            )}
           </div>
         </main>
       </div>
