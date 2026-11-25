@@ -105,6 +105,7 @@ export function getEnclaveRecord(
 
 export {
   countEnclaves,
+  deleteEnclaveRow,
   getEnclaveRow,
   getEnclaveRowByCertFingerprint,
   getEnclaveRowByName,

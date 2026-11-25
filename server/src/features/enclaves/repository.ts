@@ -93,6 +93,14 @@ export function revokeEnclave(db: Database, id: string, now = new Date().toISOSt
   return result.changes > 0;
 }
 
+/**
+ * Hard-deletes the enclave row; `sessions` rows cascade (see the schema).
+ * True when a row was actually removed, false for an unknown id.
+ */
+export function deleteEnclaveRow(db: Database, id: string): boolean {
+  return db.query("DELETE FROM enclaves WHERE id = ?").run(id).changes > 0;
+}
+
 export function incrementDownloads(db: Database, id: string): void {
   db.query("UPDATE enclaves SET downloads = downloads + 1 WHERE id = ?").run(id);
 }

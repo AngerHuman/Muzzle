@@ -86,15 +86,38 @@ describe("enclaves API", () => {
     });
   });
 
-  test("DELETE revokes with 204 and unknown enclaves return 404", async () => {
+  test("DELETE removes the row and the artifact; the id is gone afterwards", async () => {
     const built = await ctx.buildMockEnclave();
-    const deleted = await ctx.api(`/api/enclaves/${built.enclave.id}`, { method: "DELETE" });
+    const id = built.enclave.id;
+
+    const deleted = await ctx.api(`/api/enclaves/${id}`, { method: "DELETE" });
     expect(deleted.status).toBe(204);
 
-    const download = await ctx.api(`/api/enclaves/${built.enclave.id}/download`);
-    expect(download.status).toBe(410);
+    // Hard delete, not revoke: every lookup is 404 now.
+    const record = await ctx.api(`/api/enclaves/${id}`);
+    expect(record.status).toBe(404);
 
-    const missing = await ctx.api("/api/enclaves/cl_missing/download");
+    const download = await ctx.api(`/api/enclaves/${id}/download`);
+    expect(download.status).toBe(404);
+
+    const list = (await (await ctx.api("/api/enclaves")).json()) as { id: string }[];
+    expect(list.some((item) => item.id === id)).toBe(false);
+
+    // A deleted enclave releases its name for a rebuild.
+    const rebuilt = await ctx.api("/api/enclaves/build", {
+      method: "POST",
+      body: JSON.stringify({
+        name: built.enclave.name,
+        baseUrl: "http://127.0.0.1",
+        port: 80,
+        target: "bun-linux-x64",
+      }),
+    });
+    expect(rebuilt.status).toBe(201);
+  });
+
+  test("DELETE on an unknown enclave returns 404", async () => {
+    const missing = await ctx.api("/api/enclaves/cl_missing", { method: "DELETE" });
     expect(missing.status).toBe(404);
   });
 

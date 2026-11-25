@@ -142,6 +142,11 @@ export async function buildClient(input: BuildClientInput): Promise<BuildClientR
   return { client: response.enclave, fileName: response.fileName };
 }
 
+/** Hard-deletes the client: its record, stored artifact and live session. */
+export function deleteClient(id: string): Promise<void> {
+  return request<void>(`/api/enclaves/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 export async function downloadClientArtifact(id: string): Promise<string> {
   const response = await fetch(`${API_BASE}/api/enclaves/${encodeURIComponent(id)}/download`, {
     credentials: "include",
