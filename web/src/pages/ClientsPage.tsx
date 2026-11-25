@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, buildClient, downloadClientArtifact, listClients } from "../api";
+import { ApiError, buildClient, deleteClient, downloadClientArtifact, listClients } from "../api";
 import { BuildClientDialog } from "../components/BuildClientDialog";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../components/Ui";
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
@@ -13,6 +14,9 @@ export function ClientsPage({ notify }: { notify: Notify }) {
   const [error, setError] = useState<string | null>(null);
   const [buildOpen, setBuildOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ClientRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -60,6 +64,28 @@ export function ClientsPage({ notify }: { notify: Notify }) {
 
   const active = clients?.filter((client) => client.status === "active").length ?? 0;
   const revoked = clients?.filter((client) => client.status === "revoked").length ?? 0;
+
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+
+    setDeleting(true);
+    setDeleteError(null);
+
+    try {
+      await deleteClient(pendingDelete.id);
+      setClients((current) =>
+        current ? current.filter((client) => client.id !== pendingDelete.id) : current,
+      );
+      notify("Client deleted", pendingDelete.name, "success");
+      setPendingDelete(null);
+    } catch (failure) {
+      setDeleteError(
+        failure instanceof ApiError ? failure.message : "The client could not be deleted.",
+      );
+    } finally {
+      setDeleting(false);
+    }
+  }
   const now = new Date();
   const buildsThisMonth =
     clients?.filter((client) => {
@@ -226,6 +252,18 @@ export function ClientsPage({ notify }: { notify: Notify }) {
                               <Icon name="download" size={16} />
                             )}
                           </button>
+                          <button
+                            className="icon-button icon-button--bordered icon-button--danger"
+                            type="button"
+                            onClick={() => {
+                              setDeleteError(null);
+                              setPendingDelete(client);
+                            }}
+                            title={`Delete ${client.name}`}
+                            aria-label={`Delete ${client.name}`}
+                          >
+                            <Icon name="trash" size={15} />
+                          </button>
                         </span>
                       </td>
                     </tr>
@@ -256,6 +294,20 @@ export function ClientsPage({ notify }: { notify: Notify }) {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete client?"
+        description={`“${pendingDelete?.name ?? ""}” will be removed completely: its record, the stored artifact and any live session. Its binary stops working, and the name can be reused for a new build. Revoke instead if you only want to cut off access.`}
+        confirmLabel="Delete client"
+        pending={deleting}
+        error={deleteError}
+        onConfirm={() => void confirmDelete()}
+        onClose={() => {
+          if (deleting) return;
+          setPendingDelete(null);
+        }}
+      />
 
       <BuildClientDialog
         open={buildOpen}

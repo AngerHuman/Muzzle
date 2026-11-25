@@ -256,9 +256,18 @@ export class E2eServer {
   }
 
   async revoke(enclaveId: string): Promise<void> {
+    // Soft revoke; DELETE is a hard delete (record gone -> 404, not 410/4403).
+    const response = await this.api(`/api/enclaves/${enclaveId}/revoke`, { method: "POST" });
+    if (response.status !== 200) {
+      throw new Error(`revoke failed: ${response.status} ${await response.text()}`);
+    }
+  }
+
+  /** Hard-deletes the enclave: record, artifact and live session. */
+  async deleteEnclave(enclaveId: string): Promise<void> {
     const response = await this.api(`/api/enclaves/${enclaveId}`, { method: "DELETE" });
     if (response.status !== 204) {
-      throw new Error(`revoke failed: ${response.status} ${await response.text()}`);
+      throw new Error(`delete failed: ${response.status} ${await response.text()}`);
     }
   }
 

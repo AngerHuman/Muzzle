@@ -792,7 +792,10 @@ async function main(): Promise<Metrics> {
 
   await check("revoke enclave -> download 410", async () => {
     assert(built, "no built enclave");
-    const revoked = await api(`/api/enclaves/${built.enclave.id}`, { method: "DELETE" });
+    // Soft revoke specifically; DELETE is a hard delete (record gone, 404s).
+    const revoked = await api(`/api/enclaves/${built.enclave.id}/revoke`, {
+      method: "POST",
+    });
     assert([200, 204].includes(revoked.status), `revoke status ${revoked.status}`);
     const download = await api(`/api/enclaves/${built.enclave.id}/download`);
     assert(download.status === 410, `download status ${download.status}`);
@@ -980,7 +983,11 @@ async function main(): Promise<Metrics> {
     assert(blocked.code === "bin_not_allowed", `blocked code ${String(blocked.code)}`);
 
     const closePromise = waitForClose(ws);
-    const revoked = await api(`/api/enclaves/${enclave.enclave.id}`, { method: "DELETE" });
+    // Revoke specifically (DELETE is a hard delete: no reconnection at all,
+    // the row is gone, so it cannot assert the 4403 reconnect path).
+    const revoked = await api(`/api/enclaves/${enclave.enclave.id}/revoke`, {
+      method: "POST",
+    });
     assert([200, 204].includes(revoked.status), `revoke -> ${revoked.status}`);
     const closed = await closePromise;
     assert(closed.code === 4403, `live session close code ${closed.code}`);

@@ -11,6 +11,7 @@ import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
 import {
   createEnclaveCredentials,
+  deleteEnclaveRow,
   getEnclaveRecord,
   getEnclaveRow,
   getEnclaveRowByName,
@@ -89,7 +90,7 @@ export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): v
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      await revokeEnclave(decodeParam(ctx.params.id), deps);
+      await deleteEnclave(decodeParam(ctx.params.id), deps);
       return empty(204);
     },
   });
@@ -186,4 +187,19 @@ async function revokeEnclave(id: string, deps: EnclaveRouteDeps): Promise<Enclav
   const record = getEnclaveRecord(deps.db, id, deps.runtime);
   if (!record) throw new HttpError(404, "Enclave not found.");
   return record;
+}
+
+/**
+ * Hard delete: the row (sessions cascade), the stored artifact and any live
+ * session all go away. Unlike revoke, a rebuilt enclave may reuse the name.
+ */
+async function deleteEnclave(id: string, deps: EnclaveRouteDeps): Promise<void> {
+  const row = getEnclaveRow(deps.db, id);
+  if (!row) throw new HttpError(404, "Enclave not found.");
+
+  // Kick the live socket first (no-op without one), then remove the row so
+  // the connection cannot re-admit itself during the delete.
+  deps.runtime.revokeEnclave(id);
+  if (!deleteEnclaveRow(deps.db, id)) throw new HttpError(404, "Enclave not found.");
+  if (row.artifact_path) removeIfPresent(row.artifact_path);
 }
