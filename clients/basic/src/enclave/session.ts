@@ -11,8 +11,14 @@ function normalizeFingerprint(fingerprint: string): string {
  * `muzzle-tcp-v1`): a direct TLS connection to the server's dedicated enclave
  * port with mutual authentication — the binary presents its embedded
  * self-signed client certificate, and the server certificate is pinned
- * (embedded as the only trust anchor), so a MITM/rogue server fails the TLS
- * handshake and lands in terminal `4402`.
+ * (embedded as the only trust anchor): a MITM/rogue server fails the
+ * per-connection fingerprint check in `open` and lands in terminal `4402`.
+ *
+ * Server identity is deliberately name-agnostic: the anchor is the certificate
+ * itself, not the hostname it is dialed by, so a binary works unchanged over
+ * `http://muzzle`, a MagicDNS name or a bare IP. Chain/hostname verification
+ * (`rejectUnauthorized`) is therefore off — see the comment in `connect` for
+ * why Bun's built-in hostname check must never gate the handshake.
  *
  * After the handshake every message is a binary frame
  * (`uint32BE len | uint8 type | JSON`); a server-initiated close arrives as a
@@ -85,6 +91,13 @@ export interface EnclaveSessionOptions {
    * welcome was ever received) plus `500..750 ms` of jitter.
    */
   staleDelayMs?: number;
+  /**
+   * Watchdog from dialing until the first server response bytes. Covers both
+   * a hanging `connect` and a TCP-established socket whose TLS handshake
+   * never completes — both would otherwise leave the session in
+   * `connecting` forever with zero diagnostics. Defaults to 15 s.
+   */
+  welcomeTimeoutMs?: number;
   /** Diagnostics sink; defaults to stderr. */
   log?: (message: string) => void;
 }
@@ -109,6 +122,8 @@ const DEFAULT_LIMITS: EnclaveLimits = {
   windowMs: 10_000,
   sessionStaleMs: 60_000,
 };
+/** Default for the `welcomeTimeoutMs` watchdog (see `EnclaveSessionOptions`). */
+const DEFAULT_WELCOME_TIMEOUT_MS = 15_000;
 
 type TcpSocket = Bun.Socket<undefined>;
 
@@ -124,6 +139,8 @@ interface SessionRuntime {
   backoff: () => number;
   log: (message: string) => void;
   staleDelayMs?: number;
+  /** Watchdog window from dialing to the first server bytes. */
+  welcomeTimeoutMs: number;
 }
 
 /** Mutable session state; every handler below takes it explicitly. */
@@ -137,6 +154,16 @@ interface SessionState {
   staleFromCloseMs: number | undefined;
   stopped: boolean;
   socket: TcpSocket | undefined;
+  /**
+   * Bumped by every connect attempt (and by the watchdog firing); socket
+   * callbacks carry the generation they belong to, so a zombie socket from
+   * a superseded attempt can never touch the live session state.
+   */
+  connectGen: number;
+  /** First-server-bytes watchdog timer for the current attempt. */
+  welcomeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** True once the current attempt received anything from the server. */
+  receivedAny: boolean;
   /** Set in `open` when the peer certificate fingerprint != pinned server cert. */
   pinMismatch: boolean;
   /** Last socket error text (only a narrow certificate-related match means 4402). */
@@ -196,6 +223,53 @@ function clearReconnectTimer(state: SessionState): void {
   if (state.reconnectTimer === undefined) return;
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = undefined;
+}
+
+/**
+ * Watchdog for the current connect attempt: from dialing until the first
+ * server bytes. Some failure modes are silent both ways — a hanging
+ * `Bun.connect` or a TCP-established socket whose TLS handshake never
+ * completes produce no error and no close — and would strand the session in
+ * `connecting` forever. On expiry the attempt is detached (`connectGen`),
+ * its socket is killed and the session retries with a clear log line.
+ */
+function startWelcomeTimer(state: SessionState, runtime: SessionRuntime, gen: number): void {
+  clearWelcomeTimer(state);
+  if (state.stopped) return;
+
+  state.welcomeTimer = setTimeout(() => {
+    state.welcomeTimer = undefined;
+    // A zombie check first: a newer attempt (or close) already owns the state.
+    if (state.stopped || gen !== state.connectGen) return;
+
+    state.connectGen += 1; // detach the stalled attempt's socket callbacks
+    clearWelcomeTimer(state);
+    const socket = state.socket;
+    state.socket = undefined;
+    state.lastError = undefined;
+    state.pinMismatch = false;
+
+    if (socket) {
+      try {
+        socket.terminate();
+      } catch {
+        // Already gone.
+      }
+    }
+
+    runtime.log(
+      `enclave channel stalled: no server response from ${runtime.host}:${runtime.tcpPort} ` +
+        `within ${runtime.welcomeTimeoutMs}ms — the TLS handshake did not complete ` +
+        `(wrong address, silent drop, or a server-side failure); retrying`,
+    );
+    scheduleReconnect(state, runtime, 1006);
+  }, runtime.welcomeTimeoutMs);
+}
+
+function clearWelcomeTimer(state: SessionState): void {
+  if (state.welcomeTimer === undefined) return;
+  clearTimeout(state.welcomeTimer);
+  state.welcomeTimer = undefined;
 }
 
 function sendFrame(state: SessionState, payload: unknown): boolean {
@@ -315,6 +389,13 @@ function dispatchMessage(
 function onData(state: SessionState, runtime: SessionRuntime, chunk: Buffer): void {
   if (state.stopped) return;
 
+  // Any bytes mean the handshake completed and the server spoke; the watchdog
+  // has done its job.
+  if (!state.receivedAny) {
+    state.receivedAny = true;
+    clearWelcomeTimer(state);
+  }
+
   let frames: ReturnType<FrameParser["push"]>;
   try {
     frames = state.parser.push(chunk);
@@ -375,6 +456,7 @@ function handleDuplicateClose(
 
 function onSocketClose(state: SessionState, runtime: SessionRuntime): void {
   clearPingTimer(state);
+  clearWelcomeTimer(state);
   if (state.stopped) return;
   const socket = state.socket;
   if (!socket) return;
@@ -383,6 +465,7 @@ function onSocketClose(state: SessionState, runtime: SessionRuntime): void {
   const hadBye = state.byeCode !== undefined;
   const code = state.byeCode ?? 1006;
   const reason = state.byeReason;
+  const silent = !hadBye && !state.receivedAny;
   state.byeCode = undefined;
   state.byeReason = "";
   const lastError = state.lastError;
@@ -407,6 +490,18 @@ function onSocketClose(state: SessionState, runtime: SessionRuntime): void {
   if (code === DUPLICATE_CLOSE_CODE) {
     handleDuplicateClose(state, runtime, code, reason);
     return;
+  }
+
+  // A close before any server bytes is the classic silent TLS failure: the
+  // handshake was aborted and the server never spoke (or could not — an
+  // interceptor dropped it). Say so instead of a bare `1006`.
+  if (silent && !pinMismatch) {
+    runtime.log(
+      `enclave channel: ${runtime.host}:${runtime.tcpPort} closed the connection ` +
+        `before sending any data — usually a failed TLS handshake; check the dial ` +
+        `address and the server logs (server identity is the pinned certificate, ` +
+        `not the hostname)`,
+    );
   }
 
   scheduleReconnect(state, runtime, code);
@@ -454,7 +549,13 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
   state.byeCode = undefined;
   state.byeReason = "";
   state.pinMismatch = false;
+  state.receivedAny = false;
   setState(state, "connecting");
+
+  // Supersede any previous attempt: its late socket callbacks become no-ops.
+  state.connectGen += 1;
+  const gen = state.connectGen;
+  startWelcomeTimer(state, runtime, gen);
 
   let socket: TcpSocket;
   try {
@@ -464,15 +565,27 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
       tls: {
         cert: runtime.clientCert,
         key: runtime.clientKey,
-        // Pin: the embedded server certificate is the only trust anchor.
+        // Kept for handshake compatibility: BoringSSL only completes the
+        // handshake against a known anchor when the embedded cert is offered.
         ca: runtime.serverCert,
         serverName: runtime.host,
-        rejectUnauthorized: true,
+        // Identity is the embedded server certificate, verified by the
+        // fingerprint pin in `open` below — deliberately NOT by X.509 chain
+        // and hostname validation. On Linux, Bun's `rejectUnauthorized`
+        // also enforces a SAN/hostname match, which would tie every binary
+        // to whatever DNS name the server certificate happens to carry:
+        // dialing the server by a name missing from the SAN (an IP, a
+        // MagicDNS alias, a renamed host) aborts the handshake with zero
+        // bytes and no error — silently. The pin is stricter than
+        // CA+hostname verification (an exact-match certificate, not a
+        // chain), so nothing is lost by turning the hostname check off.
+        rejectUnauthorized: false,
       },
       socket: {
         open: (socket) => {
-          // Bun 1.4.x does not reliably enforce `ca` pinning on connect, so
-          // the pinned server certificate is verified by fingerprint here.
+          if (state.stopped || gen !== state.connectGen) return;
+          // Bun 1.4.x does not reliably enforce `ca` pinning on the client,
+          // so the pinned server certificate is verified by fingerprint here.
           // terminate() (SO_LINGER=0) kills the socket immediately: end() would
           // only send FIN and let a rogue server slip a forged bye frame in.
           if (!serverCertMatches(socket, runtime.serverCertFingerprint)) {
@@ -485,9 +598,17 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
             }
           }
         },
-        data: (_socket, chunk) => onData(state, runtime, chunk),
-        close: () => onSocketClose(state, runtime),
+        data: (_socket, chunk) => {
+          if (state.stopped || gen !== state.connectGen) return;
+          onData(state, runtime, chunk);
+        },
+        close: () => {
+          if (gen !== state.connectGen) return; // zombie socket from a superseded attempt
+          clearWelcomeTimer(state);
+          onSocketClose(state, runtime);
+        },
         error: (_socket, error) => {
+          if (state.stopped || gen !== state.connectGen) return;
           // The close event follows and drives the retry policy; remember the
           // error text so a TLS pin failure can be classified as 4402.
           state.lastError = error.message;
@@ -495,7 +616,8 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
       },
     });
   } catch (error) {
-    if (state.stopped) return;
+    if (state.stopped || gen !== state.connectGen) return;
+    clearWelcomeTimer(state);
     if (isUntrustedServerError(error)) {
       setState(state, "terminal", UNTRUSTED_SERVER_CODE);
       runtime.log(UNTRUSTED_SERVER_MESSAGE);
@@ -505,6 +627,17 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
       `enclave channel could not connect: ${error instanceof Error ? error.message : String(error)}`,
     );
     scheduleReconnect(state, runtime, 0);
+    return;
+  }
+
+  // The watchdog fired while `connect` was in flight: this socket belongs to
+  // a superseded attempt — kill it and let the newer attempt own the session.
+  if (state.stopped || gen !== state.connectGen) {
+    try {
+      socket.terminate();
+    } catch {
+      // Already gone.
+    }
     return;
   }
 
@@ -525,6 +658,7 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
     backoff: options.backoff ?? createDefaultBackoff(),
     log: options.log ?? ((message: string) => console.error(message)),
     staleDelayMs: options.staleDelayMs,
+    welcomeTimeoutMs: options.welcomeTimeoutMs ?? DEFAULT_WELCOME_TIMEOUT_MS,
   };
   const state: SessionState = {
     state: "connecting",
@@ -536,6 +670,9 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
     staleFromCloseMs: undefined,
     stopped: false,
     socket: undefined,
+    connectGen: 0,
+    welcomeTimer: undefined,
+    receivedAny: false,
     pinMismatch: false,
     lastError: undefined,
     parser: new FrameParser(Math.max(WIRE_FRAME_CAP, DEFAULT_LIMITS.maxOpFrameBytes * 3)),
@@ -571,6 +708,7 @@ export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSes
       state.stopped = true;
       clearPingTimer(state);
       clearReconnectTimer(state);
+      clearWelcomeTimer(state);
       const socket = state.socket;
       state.socket = undefined;
       setState(state, "closed");

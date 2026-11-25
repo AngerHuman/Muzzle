@@ -322,6 +322,62 @@ describe("enclave session", () => {
     expect(session.sessionId()).toBe("sess-1");
   });
 
+  test("a dial hostname outside the server certificate SAN still handshakes", async () => {
+    // `muzzle.localhost` resolves to 127.0.0.1 on macOS and on CI's
+    // systemd-resolved, but it is NOT in the pinned certificate's SAN
+    // (`IP:127.0.0.1`, `DNS:localhost`). Identity is the fingerprint pin, so
+    // the handshake must not care (rejectUnauthorized would have aborted it
+    // on Linux — the production incident this test guards against).
+    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const session = track(connect(hub, { baseUrl: `http://muzzle.localhost:${hub.tcpPort()}` }));
+
+    await waitFor(() => session.isReady());
+
+    expect(session.state()).toBe("ready");
+    expect(hub.handshakes()).toBe(1);
+  });
+
+  test("a stalled handshake trips the welcome watchdog and retries with a diagnostic", async () => {
+    // A plain TCP listener that accepts and never sends a byte: the TLS
+    // handshake can never complete and NO error or close follows — without
+    // the watchdog the session would hang in `connecting` silently.
+    const stalled = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+
+    const lines: string[] = [];
+    const delays: number[] = [];
+    let watchdogFirings = 0;
+    const session = track(
+      createEnclaveSession({
+        baseUrl: `http://127.0.0.1:${stalled.port}`,
+        tcpPort: stalled.port,
+        clientCert: CLIENT_CERT.certPem,
+        clientKey: CLIENT_CERT.keyPem,
+        serverCert: SERVER_CERT.certPem,
+        welcomeTimeoutMs: 60,
+        backoff: () => {
+          delays.push(5);
+          return 5;
+        },
+        log: (line) => {
+          if (line.includes("stalled")) watchdogFirings += 1;
+          lines.push(line);
+        },
+      }),
+    );
+
+    try {
+      await waitFor(() => watchdogFirings >= 2);
+    } finally {
+      session.stop();
+      stalled.stop();
+    }
+
+    // Each firing explains itself instead of hanging on a bare 1006.
+    expect(lines.some((line) => line.includes("stalled: no server response"))).toBe(true);
+    expect(delays.length).toBeGreaterThanOrEqual(1);
+    expect(session.state()).not.toBe("terminal");
+  });
+
   test("a rogue server certificate is terminal 4402 (pin check fails)", async () => {
     const rogue = makeCert("rogue-server", ["IP:127.0.0.1"]);
     const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
