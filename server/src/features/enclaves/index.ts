@@ -4,6 +4,7 @@ export {
   countEnclaves,
   getEnclaveRecord,
   getEnclaveRow,
+  getEnclaveRowByCertFingerprint,
   getEnclaveRowByTokenHash,
   listEnclaves,
   recordConflict,

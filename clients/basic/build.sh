@@ -6,18 +6,22 @@ ENTRYPOINT="${SCRIPT_DIR}/src/index.ts"
 OUTFILE="${OUTFILE:-dist/muzzle-client}"
 BUN_BIN="${BUN_BIN:-$(command -v bun 2>/dev/null || echo "${HOME}/.bun/bin/bun")}"
 
-set -- "${BUN_BIN}" build --compile "${ENTRYPOINT}"
+if [ -n "${BASE_URL:-}" ] && [ -z "${MUZZLE_EMBED_BASE_URL:-}" ]; then
+  export MUZZLE_EMBED_BASE_URL="${BASE_URL}"
+fi
+
+if [ -n "${TOKEN:-}" ] && [ -z "${MUZZLE_EMBED_TOKEN:-}" ]; then
+  export MUZZLE_EMBED_TOKEN="${TOKEN}"
+fi
+
+set -- "${BUN_BIN}" build --compile \
+  --no-compile-autoload-dotenv \
+  --no-compile-autoload-bunfig \
+  --env="MUZZLE_EMBED_*" \
+  "${ENTRYPOINT}"
 
 if [ -n "${BUILD_TARGET:-}" ]; then
   set -- "$@" --target="${BUILD_TARGET}"
-fi
-
-if [ -n "${BASE_URL:-}" ]; then
-  set -- "$@" --define "process.env.BASE_URL=\"${BASE_URL}\""
-fi
-
-if [ -n "${TOKEN:-}" ]; then
-  set -- "$@" --define "process.env.TOKEN=\"${TOKEN}\""
 fi
 
 set -- "$@" --outfile "${OUTFILE}"

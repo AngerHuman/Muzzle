@@ -53,6 +53,7 @@ describe("configuration", () => {
     const config = loadConfig(
       {
         port: 0,
+        enclaveTcpPort: 0,
         password: "override",
         dbPath: ":memory:",
         staticDir: "/tmp/static",

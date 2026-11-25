@@ -15,6 +15,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "../server/src/core/frame";
 
 type Check = { name: string; ok: boolean; detail?: string };
 type Metrics = {
@@ -100,6 +101,7 @@ function envFor(extra: Record<string, string> = {}): Record<string, string> {
     MUZZLE_STATIC_DIR: staticDir,
     MUZZLE_SESSION_HEARTBEAT_MS: "1000",
     MUZZLE_SESSION_TIMEOUT_MS: "5000",
+    MUZZLE_ENCLAVE_TCP_PORT: String(args.port + 1),
     ...extra,
   } as Record<string, string>;
 }
@@ -170,17 +172,124 @@ async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-function wsEnclaveUrl(): string {
-  return `ws://127.0.0.1:${args.port}/ws/enclave`;
-}
-
 function wsAdminUrl(): string {
   return `ws://127.0.0.1:${args.port}/ws/admin`;
 }
 
-/** Enclave transport: Bearer only (the contract has no query-token fallback). */
-function enclaveConnect(token: string): WebSocket {
-  return new WebSocket(wsEnclaveUrl(), { headers: { authorization: `Bearer ${token}` } });
+interface EnclaveBenchCreds {
+  clientCert: string;
+  clientKey: string;
+  serverCert: string;
+  tcpPort: number;
+}
+
+const credsByEnclaveId = new Map<string, EnclaveBenchCreds>();
+
+/**
+ * Minimal WebSocket-shaped adapter over the enclave mTLS TCP channel, so the
+ * bench's waiters (open/message/close) keep working unchanged.
+ */
+class TcpWsAdapter {
+  private readonly listeners = new Map<string, Set<(event: never) => void>>();
+  private socket: Bun.Socket<undefined> | undefined;
+  private readonly parser = new FrameParser(1_048_576);
+  private bye: { code: number; reason: string } | undefined;
+
+  private constructor() {}
+
+  static async connect(creds: EnclaveBenchCreds | undefined): Promise<TcpWsAdapter> {
+    const adapter = new TcpWsAdapter();
+    const socket = await Bun.connect({
+      hostname: "127.0.0.1",
+      port: creds?.tcpPort ?? args.port + 1,
+      tls: creds
+        ? {
+            cert: creds.clientCert,
+            key: creds.clientKey,
+            ca: creds.serverCert,
+            serverName: "127.0.0.1",
+            rejectUnauthorized: true,
+          }
+        : { rejectUnauthorized: false },
+      socket: {
+        open(s) {
+          adapter.socket = s;
+          adapter.emit("open", {} as never);
+        },
+        data(_s, chunk) {
+          for (const frame of adapter.parser.push(chunk)) {
+            if (frame.type === FRAME_BYE) {
+              try {
+                const parsed = JSON.parse(frame.payloadText) as { code?: number; reason?: string };
+                adapter.bye = {
+                  code: typeof parsed.code === "number" ? parsed.code : 1002,
+                  reason: typeof parsed.reason === "string" ? parsed.reason : "bye",
+                };
+              } catch {
+                adapter.bye = { code: 1002, reason: "bye" };
+              }
+              continue;
+            }
+            adapter.emit("message", { data: frame.payloadText } as never);
+          }
+        },
+        close() {
+          adapter.emit("close", (adapter.bye ?? { code: 1006, reason: "closed" }) as never);
+        },
+        error(_s, error) {
+          adapter.emit("error", error as never);
+        },
+      },
+    });
+    adapter.socket = socket;
+    adapter.emit("open", {} as never);
+    return adapter;
+  }
+
+  addEventListener(type: string, fn: (event: never) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(fn);
+  }
+
+  removeEventListener(type: string, fn: (event: never) => void): void {
+    this.listeners.get(type)?.delete(fn);
+  }
+
+  private emit(type: string, event: never): void {
+    for (const fn of this.listeners.get(type) ?? []) fn(event);
+  }
+
+  send(data: string): void {
+    const text =
+      typeof data === "string" ? data : Buffer.from(data as ArrayBuffer).toString("utf8");
+    let payload: unknown = text;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      // Raw non-JSON payload: send as-is with the op frame type.
+    }
+    this.socket?.write(encodeFrame(frameTypeForPayload(payload), payload));
+  }
+
+  close(code = 1000, reason = ""): void {
+    this.bye = { code, reason };
+    try {
+      this.socket?.write(encodeFrame(FRAME_BYE, { code, reason }));
+    } catch {
+      // Already gone.
+    }
+    this.socket?.end();
+  }
+}
+
+/** Enclave transport: mTLS TCP (`muzzle-tcp-v1`); unknown ids connect without a client cert. */
+async function enclaveConnect(enclaveId: string): Promise<WebSocket> {
+  const creds = credsByEnclaveId.get(enclaveId);
+  return (await TcpWsAdapter.connect(creds)) as unknown as WebSocket;
 }
 
 /** Admin transport: a Bearer session token (what the web BFF forwards). */
@@ -286,7 +395,7 @@ async function opRequest(
 interface BuiltEnclave {
   enclave: { id: string; name: string; token: string; sizeBytes: number; status: string };
   fileName: string;
-  token: string;
+  enclaveId: string;
 }
 
 async function buildMockEnclave(name: string): Promise<BuiltEnclave> {
@@ -305,15 +414,35 @@ async function buildMockEnclave(name: string): Promise<BuiltEnclave> {
   const download = await api(`/api/enclaves/${payload.enclave.id}/download`);
   assert(download.ok, `download -> ${download.status}`);
   const body = await download.text();
-  let token = "";
   try {
-    const artifact = JSON.parse(body) as { runtime?: { token?: string } };
-    token = artifact.runtime?.token ?? "";
+    const artifact = JSON.parse(body) as {
+      runtime?: {
+        enclaveTcpPort?: number;
+        clientCert?: string;
+        clientKey?: string;
+        serverCert?: string;
+      };
+    };
+    if (
+      artifact.runtime?.clientCert &&
+      artifact.runtime?.clientKey &&
+      artifact.runtime?.serverCert
+    ) {
+      credsByEnclaveId.set(payload.enclave.id, {
+        clientCert: artifact.runtime.clientCert,
+        clientKey: artifact.runtime.clientKey,
+        serverCert: artifact.runtime.serverCert,
+        tcpPort: artifact.runtime.enclaveTcpPort || args.port + 1,
+      });
+    }
   } catch {
-    // real binary, no token available
+    // real binary, no embedded credentials available
   }
-  assert(token, "mock artifact did not contain runtime.token");
-  return { ...payload, token };
+  assert(
+    credsByEnclaveId.has(payload.enclave.id),
+    "mock artifact did not contain mTLS credentials",
+  );
+  return { ...payload, enclaveId: payload.enclave.id };
 }
 
 async function measureLatency(): Promise<{ p50: number; p95: number; mean: number }> {
@@ -544,7 +673,7 @@ async function main(): Promise<Metrics> {
 
   await check("enclave WS welcome + ping/pong + session close", async () => {
     assert(built, "no built enclave");
-    const ws = enclaveConnect(built.token);
+    const ws = await enclaveConnect(built.enclaveId);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     const welcome = await welcomePromise;
@@ -567,7 +696,7 @@ async function main(): Promise<Metrics> {
   });
 
   await check("invalid enclave token closes 4401", async () => {
-    const ws = enclaveConnect("not-a-real-token");
+    const ws = await enclaveConnect("not-a-real-token");
     const close = await waitForClose(ws, 5_000);
     assert(close.code === 4401, `close code ${close.code}`);
   });
@@ -581,12 +710,12 @@ async function main(): Promise<Metrics> {
     await waitForOpen(admin);
     await snapshotPromise;
 
-    const first = enclaveConnect(built.token);
+    const first = await enclaveConnect(built.enclaveId);
     const welcomeFirst = waitForMessage(first, (message) => message.type === "welcome");
     await waitForOpen(first);
     await welcomeFirst;
 
-    const second = enclaveConnect(built.token);
+    const second = await enclaveConnect(built.enclaveId);
     const secondClose = await waitForClose(second, 5_000);
     assert(secondClose.code === 4409, `second close code ${secondClose.code}`);
 
@@ -622,7 +751,7 @@ async function main(): Promise<Metrics> {
       admin,
       (message) => message.type === "enclave.connected",
     );
-    const client = enclaveConnect(built.token);
+    const client = await enclaveConnect(built.enclaveId);
     await waitForOpen(client);
     const event = await connectedPromise;
     assert(messageEnclaveId(event) === enclave.id, "event enclave mismatch");
@@ -703,8 +832,10 @@ async function main(): Promise<Metrics> {
     const response = await login();
     token = ((await response.json()) as { token: string }).token;
     const client = await buildMockEnclave(`restart${Date.now().toString(36)}`);
-    console.log(`[restart] enclave=${client.enclave.id} tokenSuffix=${client.token.slice(-8)}`);
-    const ws = enclaveConnect(client.token);
+    console.log(
+      `[restart] enclave=${client.enclave.id} tokenSuffix=${client.enclave.token.slice(-8)}`,
+    );
+    const ws = await enclaveConnect(client.enclaveId);
     await waitForOpen(ws);
     await waitForMessage(ws, (message) => message.type === "welcome");
     await stopServer(9);
@@ -747,7 +878,7 @@ async function main(): Promise<Metrics> {
     assert(inject.status === 201, `inject create -> ${inject.status}`);
 
     const enclave = await buildMockEnclave(`ops${stamp}`);
-    const ws = enclaveConnect(enclave.token);
+    const ws = await enclaveConnect(enclave.enclaveId);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     const welcome = await welcomePromise;
@@ -823,7 +954,7 @@ async function main(): Promise<Metrics> {
     assert(created.status === 201, `create -> ${created.status}`);
 
     const enclave = await buildMockEnclave(`gate${stamp}`);
-    const ws = enclaveConnect(enclave.token);
+    const ws = await enclaveConnect(enclave.enclaveId);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     await welcomePromise;
@@ -854,8 +985,8 @@ async function main(): Promise<Metrics> {
     const closed = await closePromise;
     assert(closed.code === 4403, `live session close code ${closed.code}`);
 
-    const reconnect = await waitForClose(enclaveConnect(enclave.token));
-    assert(reconnect.code === 4401, `revoked reconnect close code ${reconnect.code}`);
+    const reconnect = await waitForClose(await enclaveConnect(enclave.enclaveId));
+    assert(reconnect.code === 4403, `revoked reconnect close code ${reconnect.code}`);
   });
 
   await stopServer();

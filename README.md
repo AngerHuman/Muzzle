@@ -60,9 +60,11 @@ Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 ## How it fits together
 
 1. An admin creates an enclave in the UI/API; the server compiles a client
-   binary with the enclave token baked in and records only its hash.
-2. The binary connects to `/ws/enclave` with `Authorization: Bearer`, receives
-   `welcome` (`limits`, `capabilities`) and serves MCP tools over stdio.
+   binary with its mTLS client certificate and the pinned server certificate
+   baked in; only the certificate fingerprint is stored server-side.
+2. The binary opens a mutual-TLS TCP connection to the enclave port
+   (`MUZZLE_ENCLAVE_TCP_PORT`, default `8443`), receives `welcome` (`limits`,
+   `capabilities`) as a binary frame and serves MCP tools over stdio.
 3. Tool calls become `op` frames (`secrets.list/get/inject`); every mode and
    `allowed_bins` check happens on the server. Ops never close the socket —
    only the frozen close-code table does.
