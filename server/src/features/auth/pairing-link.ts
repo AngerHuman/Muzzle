@@ -2,14 +2,29 @@ import { errorJson } from "../../core/http/response";
 
 const PAIRING_PATH = /^\/auth\/connect\/([^/]+)$/;
 
-const LINK_PREVIEW_PAGE = `<!doctype html>
+/** Escape a path for an HTML attribute (only `&`, `"`, `<`, `>` matter here). */
+function escapeAttribute(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+/**
+ * Fallback for requests that do not look like a top-level navigation. The
+ * code stays unspent until the link is followed: unfurls never click.
+ */
+function previewPage(path: string): string {
+  return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Muzzle pairing link</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="font-family:system-ui;background:#08090b;color:#e6e6e6;padding:2rem">
 <p>This is a Muzzle pairing link.</p>
-<p>Open it in a browser to sign in. Messaging apps and link previews do not
-redeem it.</p>
+<p><a href="${escapeAttribute(path)}?confirm=1" style="color:#b6f24a">Sign in to Muzzle</a>
+— messaging apps and link previews do not redeem it.</p>
 </body></html>`;
+}
 
 export interface PairingLinkDeps {
   /** Exchanges the one-time code for a session token; `undefined` if it is gone. */
@@ -24,8 +39,10 @@ export interface PairingLinkDeps {
  * to the console.
  *
  * A request that looks like a link preview (HTML `Accept` without
- * `Sec-Fetch-Mode: navigate`) gets a friendly page and does NOT spend the code:
- * messaging apps unfurl links, and an unfurl must not burn the login.
+ * `Sec-Fetch-Mode: navigate`) gets a page with an explicit link instead, and
+ * the code stays unspent: messaging apps unfurl links, and an unfurl must not
+ * burn the login. Following that link (`?confirm=1`) always redeems, because a
+ * browser that strips `Sec-Fetch-*` must still be able to sign in.
  */
 export async function handlePairingLink(
   req: Request,
@@ -41,9 +58,10 @@ export async function handlePairingLink(
 
   const wantsHtml = (req.headers.get("accept") ?? "").includes("text/html");
   const isNavigation = req.headers.get("sec-fetch-mode") === "navigate";
+  const confirmed = url.searchParams.get("confirm") === "1";
 
-  if (wantsHtml && !isNavigation) {
-    return new Response(LINK_PREVIEW_PAGE, {
+  if (wantsHtml && !isNavigation && !confirmed) {
+    return new Response(previewPage(url.pathname), {
       headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
     });
   }
