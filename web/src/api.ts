@@ -2,6 +2,8 @@ import type {
   BuildClientInput,
   BuildClientResponse,
   ClientRecord,
+  SecretDraft,
+  SecretPatch,
   SecretRecord,
   SessionUser,
 } from "./shared/types";
@@ -78,6 +80,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(await errorMessage(response), response.status);
   }
 
+  // 204 responses (DELETE) carry no body.
+  if (response.status === 204) return undefined as T;
+
   return (await response.json()) as T;
 }
 
@@ -105,6 +110,24 @@ export function listClients(): Promise<ClientRecord[]> {
 
 export function listSecrets(): Promise<SecretRecord[]> {
   return request<SecretRecord[]>("/api/secrets");
+}
+
+export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
+  return request<SecretRecord>("/api/secrets", {
+    method: "POST",
+    body: JSON.stringify(draft),
+  });
+}
+
+export function updateSecret(id: string, patch: SecretPatch): Promise<SecretRecord> {
+  return request<SecretRecord>(`/api/secrets/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteSecret(id: string): Promise<void> {
+  return request<void>(`/api/secrets/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function buildClient(input: BuildClientInput): Promise<BuildClientResponse> {

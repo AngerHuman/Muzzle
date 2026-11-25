@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, listSecrets } from "../api";
+import { ApiError, createSecret, deleteSecret, listSecrets, updateSecret } from "../api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { SecretDialog } from "../components/SecretDialog";
+import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../components/Ui";
 import { formatRelative } from "../format";
 import { Icon } from "../icons";
-import type { SecretModes, SecretRecord } from "../shared/types";
+import type { SecretDraft, SecretModes, SecretRecord } from "../shared/types";
 
 type ModeKey = keyof SecretModes;
 type ModeFilter = "all" | ModeKey;
@@ -14,12 +17,19 @@ const modes: { key: ModeKey; label: string; description: string }[] = [
   { key: "rest", label: "REST", description: "Request executed by the gateway" },
 ];
 
-export function SecretsPage() {
+/** `null` means the dialog is closed. */
+type DialogState = { secret: SecretRecord | null } | null;
+
+export function SecretsPage({ notify }: { notify: Notify }) {
   const [secrets, setSecrets] = useState<SecretRecord[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<ModeFilter>("all");
+  const [dialog, setDialog] = useState<DialogState>(null);
+  const [pendingDelete, setPendingDelete] = useState<SecretRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -73,12 +83,69 @@ export function SecretsPage() {
 
   const filtering = query.trim().length > 0 || mode !== "all";
 
+  async function saveSecret(draft: SecretDraft) {
+    const editing = dialog?.secret ?? null;
+
+    if (editing) {
+      // An empty value means "keep the stored one", so it is left out of the patch.
+      const { value, ...rest } = draft;
+      const updated = await updateSecret(editing.id, value === "" ? rest : draft);
+
+      setSecrets((current) =>
+        current
+          ? current.map((secret) => (secret.id === updated.id ? updated : secret))
+          : [updated],
+      );
+      notify("Secret updated", updated.key, "success");
+    } else {
+      const created = await createSecret(draft);
+
+      // The server lists secrets by ascending creation time; keep the table in step.
+      setSecrets((current) => (current ? [...current, created] : [created]));
+      notify("Secret added", created.key, "success");
+    }
+
+    setDialog(null);
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+
+    setDeleting(true);
+    setDeleteError(null);
+
+    try {
+      await deleteSecret(pendingDelete.id);
+      setSecrets((current) =>
+        current ? current.filter((secret) => secret.id !== pendingDelete.id) : current,
+      );
+      notify("Secret deleted", pendingDelete.key, "success");
+      setPendingDelete(null);
+    } catch (failure) {
+      setDeleteError(
+        failure instanceof ApiError ? failure.message : "The secret could not be deleted.",
+      );
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <div className="page">
       <PageHeader
         eyebrow="Vault inventory"
         title="Secrets"
         description="Every credential the gateway can broker, with the access modes it is allowed to use."
+        actions={
+          <button
+            className="button button--primary"
+            type="button"
+            onClick={() => setDialog({ secret: null })}
+          >
+            <Icon name="plus" size={16} />
+            Add secret
+          </button>
+        }
       />
 
       <div className="stats-grid stats-grid--four">
@@ -86,7 +153,7 @@ export function SecretsPage() {
           icon="key"
           label="Total secrets"
           value={secrets ? counts.total : "—"}
-          detail="in the mock vault"
+          detail="in the vault"
         />
         <StatCard
           icon="eye"
@@ -198,11 +265,14 @@ export function SecretsPage() {
                   </th>
                   <th className="col-scope">Scope</th>
                   <th className="col-updated">Updated</th>
+                  <th className="th-actions">
+                    <span className="visually-hidden">Actions</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 {loading && !secrets ? (
-                  <TableLoading columns={6} rows={6} />
+                  <TableLoading columns={7} rows={6} />
                 ) : filtered.length > 0 ? (
                   filtered.map((secret) => (
                     <tr key={secret.id}>
@@ -231,18 +301,43 @@ export function SecretsPage() {
                           {formatRelative(secret.updatedAt)}
                         </span>
                       </td>
+                      <td className="td-actions">
+                        <span className="row-actions">
+                          <button
+                            className="icon-button icon-button--bordered"
+                            type="button"
+                            onClick={() => setDialog({ secret })}
+                            title={`Edit ${secret.key}`}
+                            aria-label={`Edit ${secret.key}`}
+                          >
+                            <Icon name="edit" size={15} />
+                          </button>
+                          <button
+                            className="icon-button icon-button--bordered icon-button--danger"
+                            type="button"
+                            onClick={() => {
+                              setDeleteError(null);
+                              setPendingDelete(secret);
+                            }}
+                            title={`Delete ${secret.key}`}
+                            aria-label={`Delete ${secret.key}`}
+                          >
+                            <Icon name="trash" size={15} />
+                          </button>
+                        </span>
+                      </td>
                     </tr>
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={6}>
+                    <td colSpan={7}>
                       <EmptyState
                         icon={filtering ? "search" : "key"}
                         title={filtering ? "No secrets match" : "No secrets in the vault"}
                         description={
                           filtering
                             ? "Try another key, domain or access mode."
-                            : "The gateway does not have any credentials yet."
+                            : "Add the first credential the gateway is allowed to broker."
                         }
                         action={
                           filtering ? (
@@ -256,7 +351,16 @@ export function SecretsPage() {
                             >
                               Clear filters
                             </button>
-                          ) : undefined
+                          ) : (
+                            <button
+                              className="button button--primary button--small"
+                              type="button"
+                              onClick={() => setDialog({ secret: null })}
+                            >
+                              <Icon name="plus" size={15} />
+                              Add secret
+                            </button>
+                          )
                         }
                       />
                     </td>
@@ -277,6 +381,27 @@ export function SecretsPage() {
           </span>
         </div>
       </section>
+
+      <SecretDialog
+        open={dialog !== null}
+        secret={dialog?.secret ?? null}
+        onClose={() => setDialog(null)}
+        onSubmit={saveSecret}
+      />
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete secret?"
+        description={`“${pendingDelete?.key ?? ""}” will be removed from the vault. Agents holding it lose access immediately.`}
+        confirmLabel="Delete secret"
+        pending={deleting}
+        error={deleteError}
+        onConfirm={() => void confirmDelete()}
+        onClose={() => {
+          if (deleting) return;
+          setPendingDelete(null);
+        }}
+      />
     </div>
   );
 }

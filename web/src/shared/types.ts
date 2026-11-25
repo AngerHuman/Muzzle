@@ -41,6 +41,17 @@ export interface SecretRecord {
   updatedAt: string;
 }
 
+export interface SecretDraft {
+  key: string;
+  /** Empty on edit means "keep the stored value". */
+  value: string;
+  modes: SecretModes;
+  allowedDomains: string[];
+  allowedBins: string[];
+}
+
+export type SecretPatch = Partial<SecretDraft>;
+
 export interface SessionUser {
   name: string;
   role: string;
