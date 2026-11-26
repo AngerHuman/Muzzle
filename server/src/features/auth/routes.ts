@@ -103,8 +103,10 @@ function crossOrigin(req: Request, url: URL, allowedOrigins: readonly string[]):
 }
 
 /**
- * Shared redeem pipeline for both public endpoints: format check, guess
- * budgets (429), single-use consume (401), then a fresh admin session.
+ * Shared redeem pipeline for both public endpoints: origin check, guess
+ * budget (429, before any body parsing — a banned client must not make the
+ * server read megabytes), format check, single-use consume (401), then a
+ * fresh admin session.
  */
 async function redeemPairingCode(
   req: Request,
@@ -114,6 +116,15 @@ async function redeemPairingCode(
 ): Promise<Response | { token: string; identity: AdminIdentity }> {
   if (crossOrigin(req, url, deps.corsOrigins)) {
     return errorJson("Cross-site request blocked.", 403);
+  }
+
+  // Read-only check, moved before body parsing: a rate-limited client gets
+  // 429 without the server reading or JSON-parsing its request body.
+  const retryAfter = deps.pairing.retryAfter(ip);
+  if (retryAfter !== undefined) {
+    return errorJson("Too many pairing attempts. Try again in a minute.", 429, {
+      "retry-after": String(retryAfter),
+    });
   }
 
   const body = await readJsonObject(req);
@@ -126,13 +137,6 @@ async function redeemPairingCode(
   if (code === undefined) {
     // Wrong shape, not a guess: rejected without spending the guess budget.
     return errorJson("Pairing code is invalid or expired.", 401);
-  }
-
-  const retryAfter = deps.pairing.retryAfter(ip);
-  if (retryAfter !== undefined) {
-    return errorJson("Too many pairing attempts. Try again in a minute.", 429, {
-      "retry-after": String(retryAfter),
-    });
   }
 
   if (!deps.pairing.consume(code)) {

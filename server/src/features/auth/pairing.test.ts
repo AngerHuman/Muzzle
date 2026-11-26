@@ -40,6 +40,28 @@ describe("PairingCodes", () => {
     expect(pairing.consume(codes[39] ?? "")).toBe(true);
   });
 
+  test("issued codes never collide with live ones (10^6 space, re-rolled)", () => {
+    const pairing = new PairingCodes();
+    const codes = Array.from({ length: 40 }, () => pairing.issue().code);
+    expect(new Set(codes).size).toBe(codes.length);
+  });
+
+  test("prune drops failure entries whose whole window expired", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    pairing.recordFailure("1.2.3.4", now);
+    pairing.recordFailure("5.6.7.8", now + 1_000);
+    expect((pairing as unknown as { failuresByIp: Map<string, number[]> }).failuresByIp.size).toBe(
+      2,
+    );
+
+    pairing.issue(now + 61_000); // triggers prune
+    expect((pairing as unknown as { failuresByIp: Map<string, number[]> }).failuresByIp.size).toBe(
+      0,
+    );
+  });
+
   test("revoke drops a code without redeeming it (banner rotation)", () => {
     const pairing = new PairingCodes();
     const { code } = pairing.issue();

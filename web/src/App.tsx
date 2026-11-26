@@ -177,7 +177,18 @@ export function App() {
   }
 
   if (auth.status === "anonymous") {
-    return <LoginPage onAuthenticated={(user) => setAuth({ status: "authenticated", user })} />;
+    return (
+      <LoginPage
+        onAuthenticated={(user) => {
+          // Switch the route in the same batch as the auth state: otherwise
+          // the first authenticated render still has route === "/login",
+          // ClientsPage mounts once under key="/login" and remounts (double
+          // GET /api/enclaves) when the effect below navigates to /clients.
+          setAuth({ status: "authenticated", user });
+          if (route === "/login") navigate("/clients", { replace: true });
+        }}
+      />
+    );
   }
 
   return (

@@ -33,11 +33,14 @@ same-origin relative calls. There is still deliberately no proxy and no second
 server process: the process that answers `/api` in dev is the real
 production-like server.
 
-The login page lives on the server origin (`MUZZLE_PUBLIC_URL`, default
-`:8081`) — that is where the session cookie is set; the SameSite=Lax cookie
-then travels with the SPA's cross-port fetches because ports do not split a
-site. After entering a pairing code, open `http://localhost:5173` in the
-browser (the server origin only serves a UI if `web/dist` exists).
+In dev the login page is the SPA itself on the Vite origin
+(`http://localhost:5173/login`); it POSTs the code cross-origin to
+`http://localhost:8081/api/auth/pair/redeem`, which sets the session cookie on
+the **API host** (`localhost:8081`). The SameSite=Lax cookie then travels with
+the SPA's cross-port fetches because ports do not split a site. In production
+the SPA is served by the Muzzle process itself, so everything is same-origin.
+Open the UI on the same host the cookie was set on — the cookie is host-only,
+so `127.0.0.1` and `localhost` do not share it.
 
 ## Authentication
 
@@ -62,8 +65,8 @@ What happens on the login page:
 2. The visitor types the code; the SPA posts it to `POST /api/auth/pair/redeem`.
    On success the server creates the session and sets an `HttpOnly`,
    `SameSite=Lax`, port-scoped cookie (`muzzle_session_<port>`) holding the
-   domain session token; the SPA then reads `/api/auth/session` and lands on
-   `/clients`.
+   domain session token; the SPA takes the identity from the redeem response
+   itself and lands on `/clients` (no second `/api/auth/session` round-trip).
 3. A code is single-use and valid for five minutes; a wrong or expired code is
    `401`, and five bad guesses from one IP within a minute are `429` (a global
    burst of 25 failures blocks redeeming for a minute). A cross-origin POST is
@@ -81,6 +84,7 @@ The pages call the real server API:
 | ------ | ---------------------------- | ----------------------------------------- |
 | GET    | `/api/health`                | Public health probe                       |
 | GET    | `/api/auth/session`          | Current session (`401` when signed out)   |
+| POST   | `/api/auth/pair/redeem`      | Pairing code → session cookie (login)     |
 | POST   | `/api/auth/logout`           | Revokes the session and clears the cookie |
 | GET    | `/api/enclaves`              | Enclaves                                  |
 | POST   | `/api/enclaves/build`        | Builds a client artifact                  |

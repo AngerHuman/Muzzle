@@ -368,6 +368,32 @@ describe("pairing code rate limiting", () => {
       await limited.cleanup();
     }
   });
+
+  test("a rate-limited client gets 429 even with a malformed body (budget checked before parsing)", async () => {
+    const limited = await makeTestServer();
+
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: "000000" }),
+        });
+      }
+
+      const blocked = await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{not-json",
+      });
+      expect(blocked.status).toBe(429);
+      expect(await blocked.json()).toEqual({
+        error: "Too many pairing attempts. Try again in a minute.",
+      });
+    } finally {
+      await limited.cleanup();
+    }
+  });
 });
 
 describe("pairing code origin allowlist", () => {

@@ -10,7 +10,10 @@
 // Top-level `await` needs a module: this turns the CLI script into one.
 export {};
 
-const base = (process.env.MUZZLE_URL ?? "http://127.0.0.1:8081").replace(/\/+$/, "");
+// `localhost` (not 127.0.0.1) matches the server banner and the Vite default:
+// the session cookie is host-only, so the printed URL must be the same host
+// the operator will open in the browser.
+const base = (process.env.MUZZLE_URL ?? "http://localhost:8081").replace(/\/+$/, "");
 const username = process.env.MUZZLE_WEB_USERNAME ?? process.env.MUZZLE_USERNAME ?? "operator";
 const password = process.env.MUZZLE_PASSWORD;
 const publicUrl = (process.env.MUZZLE_PUBLIC_URL ?? base).replace(/\/+$/, "");

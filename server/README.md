@@ -447,7 +447,7 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
   origin можно переопределить через `MUZZLE_PUBLIC_URL`.
 - `POST /api/auth/pair/redeem` с `{ code }` — браузерный обмен: при успехе
   ставит HttpOnly-cookie (`core/cookies.ts`) и возвращает
-  `{ ok, user, expiresAt }`; фронт затем читает `/api/auth/session`.
+  `{ ok, user, expiresAt }`; фронт берёт identity прямо из этого ответа.
 - `POST /api/auth/pair/consume` с `{ code }` — тот же обмен для не-браузерных
   клиентов: возвращает `{ token, user, expiresAt }` и ничего не кукает.
 - Код одноразовый; повторный обмен — `401`. Ввод принимается как `123456`,
