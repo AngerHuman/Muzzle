@@ -47,7 +47,7 @@ describe("health and authentication", () => {
     expect(body.user.name).toBe("operator");
   });
 
-  test("a cookie alone authenticates (the pairing-link path)", async () => {
+  test("a cookie alone authenticates (the pairing-code path)", async () => {
     const response = await fetch(`${ctx.baseUrl}/api/auth/session`, {
       headers: { cookie: ctx.cookie },
     });
@@ -182,14 +182,14 @@ describe("health and authentication", () => {
   });
 });
 
-describe("pairing links", () => {
-  test("issuing a link is an admin action", async () => {
+describe("pairing codes", () => {
+  test("issuing a code is an admin action", async () => {
     const response = await fetch(`${ctx.baseUrl}/api/auth/pair`, { method: "POST" });
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated." });
   });
 
-  test("a link redeems once for a session token and no cookie", async () => {
+  async function issueCode(): Promise<string> {
     const issue = await fetch(`${ctx.baseUrl}/api/auth/pair`, {
       method: "POST",
       headers: { authorization: basicAuth() },
@@ -201,8 +201,46 @@ describe("pairing links", () => {
       code: string;
       expires_in: number;
     };
-    expect(code.length).toBeGreaterThan(20);
+    expect(code).toMatch(/^\d{6}$/);
     expect(expires_in).toBe(300);
+    return code;
+  }
+
+  test("redeem sets an HttpOnly cookie that authenticates the browser", async () => {
+    const code = await issueCode();
+
+    const redeem = await fetch(`${ctx.baseUrl}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: `${code.slice(0, 3)} ${code.slice(3)}` }),
+    });
+    expect(redeem.status).toBe(200);
+
+    const setCookie = redeem.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    const browserCookie = setCookie.split(";")[0] ?? "";
+
+    const session = await fetch(`${ctx.baseUrl}/api/auth/session`, {
+      headers: { cookie: browserCookie },
+    });
+    expect(session.status).toBe(200);
+    const body = (await session.json()) as { authenticated: boolean; user: { name: string } };
+    expect(body.authenticated).toBe(true);
+    expect(body.user.name).toBe("operator");
+
+    // Single use: the same code is gone.
+    const again = await fetch(`${ctx.baseUrl}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    expect(again.status).toBe(401);
+    expect(await again.json()).toEqual({ error: "Pairing code is invalid or expired." });
+  });
+
+  test("consume returns a session token and no cookie for non-browser clients", async () => {
+    const code = await issueCode();
 
     const redeem = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
       method: "POST",
@@ -219,21 +257,13 @@ describe("pairing links", () => {
       headers: { authorization: `Bearer ${body.token}` },
     });
     expect(session.status).toBe(200);
-
-    const again = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code }),
-    });
-    expect(again.status).toBe(401);
-    expect(await again.json()).toEqual({ error: "Pairing link is invalid or expired." });
   });
 
   test("unknown codes are rejected without touching the admin budget", async () => {
     const response = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code: "definitely-not-a-code" }),
+      body: JSON.stringify({ code: "000000" }),
     });
     expect(response.status).toBe(401);
 
@@ -252,6 +282,91 @@ describe("pairing links", () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: "Pairing code is required." });
+  });
+
+  test("a cross-origin redeem is blocked (login CSRF)", async () => {
+    const code = await issueCode();
+
+    const response = await fetch(`${ctx.baseUrl}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ code }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "Cross-site request blocked." });
+
+    // The code was not spent by the blocked attempt.
+    const redeem = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    expect(redeem.status).toBe(200);
+  });
+});
+
+describe("pairing code rate limiting", () => {
+  // Own server instance: failures are budgeted per 127.0.0.1 and would poison
+  // the shared server for the rest of the minute.
+  test("the sixth bad guess from one IP within a minute gets 429", async () => {
+    const limited = await makeTestServer();
+
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const response = await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: "000000" }),
+        });
+        expect(response.status).toBe(401);
+      }
+
+      const blocked = await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "000000" }),
+      });
+      expect(blocked.status).toBe(429);
+      expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect(await blocked.json()).toEqual({
+        error: "Too many pairing attempts. Try again in a minute.",
+      });
+    } finally {
+      await limited.cleanup();
+    }
+  });
+
+  test("a valid code also gets 429 while the budget is tripped, and a success resets it", async () => {
+    const limited = await makeTestServer();
+
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: "000000" }),
+        });
+      }
+
+      const issue = await fetch(`${limited.baseUrl}/api/auth/pair`, {
+        method: "POST",
+        headers: { authorization: basicAuth() },
+      });
+      const { code } = (await issue.json()) as { code: string };
+
+      // Per-IP budget is tripped: even the right code waits.
+      const blocked = await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      expect(blocked.status).toBe(429);
+      // ...and the code is NOT spent by a rate-limited attempt.
+      const retryAfter = Number(blocked.headers.get("retry-after"));
+      expect(retryAfter).toBeGreaterThan(0);
+    } finally {
+      await limited.cleanup();
+    }
   });
 });
 

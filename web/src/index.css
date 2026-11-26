@@ -3042,3 +3042,21 @@ code {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ── Pairing code form ───────────────────────────────────────────── */
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.login-form__code {
+  font-size: 20px;
+  letter-spacing: 0.35em;
+  text-align: center;
+}
+
+.login-form__submit {
+  justify-content: center;
+}

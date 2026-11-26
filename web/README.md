@@ -33,38 +33,41 @@ same-origin relative calls. There is still deliberately no proxy and no second
 server process: the process that answers `/api` in dev is the real
 production-like server.
 
-The pairing link still points at the server origin (`MUZZLE_PUBLIC_URL`,
-default `:8081`) — that is where the session cookie is set; the SameSite=Lax
-cookie then travels with the SPA's cross-port fetches because ports do not
-split a site. After redeeming a link, open `http://localhost:5173` in the
-browser (the server-origin redirect only serves a UI if `web/dist` exists).
+The login page lives on the server origin (`MUZZLE_PUBLIC_URL`, default
+`:8081`) — that is where the session cookie is set; the SameSite=Lax cookie
+then travels with the SPA's cross-port fetches because ports do not split a
+site. After entering a pairing code, open `http://localhost:5173` in the
+browser (the server origin only serves a UI if `web/dist` exists).
 
 ## Authentication
 
-The browser cannot sign in with a password. The only entry point is a one-time
-pairing link generated from the machine running Muzzle:
+The browser cannot sign in with a password. The only entry point is a
+one-time six-digit pairing code printed in the server banner on startup (and
+rotated every 5 minutes) or generated on demand:
 
 ```bash
 MUZZLE_PASSWORD=... bun run pair
-# Open this link in a browser (valid 5 min, single use):
-# http://127.0.0.1:8081/auth/connect/<code>
+# Pairing code (valid 5 min, single use): 123 456
+# Open http://127.0.0.1:8081/login in a browser and enter the code.
 ```
 
-`bun run pair` talks to `POST /api/auth/pair` with HTTP Basic and prints the link
-itself, so the URL never depends on the `Host` header the API saw. Useful
+`bun run pair` talks to `POST /api/auth/pair` with HTTP Basic and prints the
+code itself, so the URL never depends on the `Host` header the API saw. Useful
 environment variables: `MUZZLE_URL` (API origin), `MUZZLE_PASSWORD`,
-`MUZZLE_WEB_USERNAME`, `MUZZLE_PUBLIC_URL` (the origin printed in the link).
+`MUZZLE_WEB_USERNAME`, `MUZZLE_PUBLIC_URL` (the origin printed in the hint).
 
-What happens on the link:
+What happens on the login page:
 
 1. The SPA is public; unauthenticated visitors land on `/login`.
-2. `GET /auth/connect/<code>` is handled by the main server process
-   (`server/src/features/auth/pairing-link.ts`). A real navigation redeems the
-   code, sets an `HttpOnly`, `SameSite=Lax`, port-scoped cookie
-   (`muzzle_session_<port>`) holding the domain session token and redirects to
+2. The visitor types the code; the SPA posts it to `POST /api/auth/pair/redeem`.
+   On success the server creates the session and sets an `HttpOnly`,
+   `SameSite=Lax`, port-scoped cookie (`muzzle_session_<port>`) holding the
+   domain session token; the SPA then reads `/api/auth/session` and lands on
    `/clients`.
-3. Link previews (`Accept: text/html` without `Sec-Fetch-Mode: navigate`) get a
-   "open in a browser" page and do not spend the code. `HEAD` never spends it.
+3. A code is single-use and valid for five minutes; a wrong or expired code is
+   `401`, and five bad guesses from one IP within a minute are `429` (a global
+   burst of 25 failures blocks redeeming for a minute). A cross-origin POST is
+   rejected with `403` (login CSRF) without spending the code.
 4. The cookie authenticates `/api` and `/ws/admin` directly
    (cookie → Bearer → Basic); page JavaScript never sees the token. Cross-site
    mutations carrying a cookie are blocked by an Origin check.

@@ -1,5 +1,11 @@
-export { PAIRING_TTL_MS, PAIRING_TTL_SECONDS, PairingCodes } from "./pairing";
-export { handlePairingLink, type PairingLinkDeps } from "./pairing-link";
+export {
+  formatPairingCode,
+  normalizePairingCode,
+  PAIRING_CODE_DIGITS,
+  PAIRING_TTL_MS,
+  PAIRING_TTL_SECONDS,
+  PairingCodes,
+} from "./pairing";
 export { registerAuthRoutes } from "./routes";
 export type { AdminCredential } from "./service";
 export {

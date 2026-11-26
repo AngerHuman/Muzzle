@@ -1,13 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { PAIRING_TTL_MS, PairingCodes } from "./pairing";
+import {
+  formatPairingCode,
+  normalizePairingCode,
+  PAIRING_CODE_DIGITS,
+  PAIRING_TTL_MS,
+  PairingCodes,
+} from "./pairing";
 
 describe("PairingCodes", () => {
-  test("issues unique codes that redeem once", () => {
+  test("issues unique 6-digit codes that redeem once", () => {
     const pairing = new PairingCodes();
     const first = pairing.issue();
     const second = pairing.issue();
 
     expect(first.code).not.toBe(second.code);
+    expect(first.code).toMatch(/^\d{6}$/);
     expect(first.expiresIn).toBe(PAIRING_TTL_MS / 1000);
     expect(pairing.consume(first.code)).toBe(true);
     expect(pairing.consume(first.code)).toBe(false);
@@ -31,5 +38,86 @@ describe("PairingCodes", () => {
     // The oldest were evicted; the newest still work.
     expect(pairing.consume(codes[0] ?? "")).toBe(false);
     expect(pairing.consume(codes[39] ?? "")).toBe(true);
+  });
+
+  test("revoke drops a code without redeeming it (banner rotation)", () => {
+    const pairing = new PairingCodes();
+    const { code } = pairing.issue();
+
+    pairing.revoke(code);
+    expect(pairing.consume(code)).toBe(false);
+  });
+});
+
+describe("PairingCodes guess budgets", () => {
+  test("five failures from one IP within a minute block the sixth", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    expect(pairing.retryAfter("1.2.3.4", now)).toBeUndefined();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      pairing.recordFailure("1.2.3.4", now + attempt * 1_000);
+    }
+
+    const retryAfter = pairing.retryAfter("1.2.3.4", now + 5_000);
+    expect(retryAfter).toBeGreaterThan(0);
+    // Another IP is unaffected by this IP's budget.
+    expect(pairing.retryAfter("5.6.7.8", now + 5_000)).toBeUndefined();
+  });
+
+  test("the per-IP window slides: failures older than a minute stop counting", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      pairing.recordFailure("1.2.3.4", now + attempt * 1_000);
+    }
+    expect(pairing.retryAfter("1.2.3.4", now + 5_000)).toBeDefined();
+    expect(pairing.retryAfter("1.2.3.4", now + 61_000)).toBeUndefined();
+  });
+
+  test("25 global failures block every IP for a minute", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      pairing.recordFailure(`10.0.0.${attempt}`, now + attempt * 100);
+    }
+
+    expect(pairing.retryAfter("1.2.3.4", now + 3_000)).toBeGreaterThan(0);
+    // The block lasts 60 s from the 25th failure (now + 2_400).
+    expect(pairing.retryAfter("1.2.3.4", now + 63_000)).toBeUndefined();
+  });
+
+  test("a successful redeem clears both budgets", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      pairing.recordFailure("1.2.3.4", now + attempt * 1_000);
+    }
+    expect(pairing.retryAfter("1.2.3.4", now + 5_000)).toBeDefined();
+
+    const { code } = pairing.issue(now + 5_000);
+    expect(pairing.consume(code, now + 5_000)).toBe(true);
+    pairing.clearFailures("1.2.3.4");
+
+    expect(pairing.retryAfter("1.2.3.4", now + 6_000)).toBeUndefined();
+  });
+});
+
+describe("pairing code formatting", () => {
+  test("formatPairingCode groups digits as XXX XXX", () => {
+    expect(formatPairingCode("123456")).toBe("123 456");
+    expect(PAIRING_CODE_DIGITS).toBe(6);
+  });
+
+  test("normalizePairingCode accepts digits, spaces and dashes", () => {
+    expect(normalizePairingCode("123456")).toBe("123456");
+    expect(normalizePairingCode("123 456")).toBe("123456");
+    expect(normalizePairingCode("123-456")).toBe("123456");
+    expect(normalizePairingCode("12345")).toBeUndefined();
+    expect(normalizePairingCode("1234567")).toBeUndefined();
+    expect(normalizePairingCode("abcdef")).toBeUndefined();
   });
 });

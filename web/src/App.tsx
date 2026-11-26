@@ -157,6 +157,12 @@ export function App() {
     document.title = title;
   }, [auth.status, route]);
 
+  // Re-reads the session after a pairing-code sign-in set the cookie.
+  const refreshAuth = useCallback(async () => {
+    const session = await fetchSession().catch(() => null);
+    if (session) setAuth({ status: "authenticated", user: session.user });
+  }, []);
+
   const handleLogout = useCallback(async () => {
     try {
       await apiLogout();
@@ -177,7 +183,7 @@ export function App() {
   }
 
   if (auth.status === "anonymous") {
-    return <LoginPage />;
+    return <LoginPage onAuthenticated={() => void refreshAuth()} />;
   }
 
   return (

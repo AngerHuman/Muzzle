@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
-import { serializeCookie } from "./core/cookies";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
@@ -10,11 +9,10 @@ import { Router } from "./core/http/router";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import {
   Auth,
-  handlePairingLink,
+  formatPairingCode,
+  PAIRING_TTL_MS,
   PairingCodes,
   registerAuthRoutes,
-  SESSION_COOKIE,
-  SESSION_TTL_SECONDS,
 } from "./features/auth";
 import { BuildQueue, registerEnclaveRoutes } from "./features/enclaves";
 import { registerHealthRoutes } from "./features/health";
@@ -54,10 +52,39 @@ interface AppDeps {
   config: ServerConfig;
   db: Database;
   auth: Auth;
-  pairing: PairingCodes;
   hub: Hub;
   router: Router;
   adminTransport: AdminWsTransport;
+}
+
+/**
+ * Prints the current pairing code to the server log and rotates it every
+ * TTL: the operator reads the code from the banner (or `bun run pair`) and
+ * types it into the login page. The previous banner code is revoked on each
+ * rotation, so only one banner code is live at a time. Returns a stop
+ * function that clears the interval (the process must not be kept alive by
+ * the timer after shutdown).
+ */
+function startPairingBanner(pairing: PairingCodes, port: number): () => void {
+  let current: string | undefined;
+
+  const rotate = () => {
+    if (current !== undefined) pairing.revoke(current);
+    const issued = pairing.issue();
+    current = issued.code;
+    const minutes = Math.max(1, Math.round(issued.expiresIn / 60));
+    console.log(
+      `[muzzle-server] pairing code: ${formatPairingCode(issued.code)} — ` +
+        `open http://localhost:${port}/login and enter it (valid ${minutes} min, single use)`,
+    );
+  };
+
+  rotate();
+  const timer = setInterval(rotate, PAIRING_TTL_MS);
+  return () => {
+    clearInterval(timer);
+    if (current !== undefined) pairing.revoke(current);
+  };
 }
 
 /**
@@ -75,6 +102,7 @@ interface ServerHandle {
   enclaveTransport: EnclaveTcpTransport;
   server: Bun.Server<SocketData>;
   db: Database;
+  stopPairingBanner: () => void;
 }
 
 /**
@@ -103,6 +131,7 @@ function crossSiteMutation(req: Request, url: URL, allowedOrigins: readonly stri
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {
   if (flag.stopped) return;
   flag.stopped = true;
+  handle.stopPairingBanner();
   handle.enclaveTransport.shutdown();
   handle.hub.shutdown();
   try {
@@ -122,18 +151,6 @@ class MuzzleApp {
     if (req.method === "OPTIONS") {
       return preflight(this.deps.config, req.headers.get("origin"));
     }
-
-    // A pairing link is the browser's only way in and lives outside /api.
-    const link = await handlePairingLink(req, url, {
-      redeem: async (code) => {
-        if (!this.deps.pairing.consume(code)) return undefined;
-        const { token } = await this.deps.auth.createSession();
-        return token;
-      },
-      cookie: (request, token) =>
-        serializeCookie(request, SESSION_COOKIE, token, SESSION_TTL_SECONDS),
-    });
-    if (link) return withCors(req, link, this.deps.config);
 
     const isWs = url.pathname.startsWith("/ws");
     const isApi = isApiPath(url.pathname);
@@ -287,7 +304,6 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     config,
     db,
     auth,
-    pairing,
     hub,
     router,
     adminTransport,
@@ -334,6 +350,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     `[muzzle-server] enclave mTLS TCP listener on ${config.enclaveTcpHost}:${enclaveTcpPort}`,
   );
 
+  const stopPairingBanner = startPairingBanner(pairing, server.port ?? config.port);
+
   // Enclave routes are registered after the TCP listener is bound so builds
   // embed the real enclave port, not the configured (possibly ephemeral) one.
   registerEnclaveRoutes(router, {
@@ -357,6 +375,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     serverCertificate,
     enclaveTcpPort,
     server,
-    stop: () => stopMuzzleServer({ hub, enclaveTransport, server, db }, stopFlag),
+    stop: () =>
+      stopMuzzleServer({ hub, enclaveTransport, server, db, stopPairingBanner }, stopFlag),
   };
 }

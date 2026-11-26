@@ -26,10 +26,10 @@ export interface SessionResponse {
 }
 
 /**
- * What the CLI gets from `POST /api/auth/pair`. The code is embedded in a
- * link the operator opens in a browser (`GET /auth/connect/:code` exchanges it
- * for a session cookie), or redeemed by non-browser clients via
- * `POST /api/auth/pair/consume`.
+ * What the CLI gets from `POST /api/auth/pair` (and what the server banner
+ * prints on startup). The code is six digits, typed by hand into the login
+ * page (`POST /api/auth/pair/redeem` exchanges it for a session cookie), or
+ * redeemed by non-browser clients via `POST /api/auth/pair/consume`.
  */
 export interface PairingResponse {
   code: string;

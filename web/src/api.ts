@@ -104,6 +104,17 @@ export function logout(): Promise<{ ok: true }> {
   return request<{ ok: true }>("/api/auth/logout", { method: "POST" });
 }
 
+/**
+ * Exchanges a pairing code for the HttpOnly session cookie. The server sets
+ * the cookie on the response; page JavaScript never sees the raw token.
+ */
+export function redeemPairCode(code: string): Promise<{ ok: true }> {
+  return request<{ ok: true }>("/api/auth/pair/redeem", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+}
+
 export function listClients(): Promise<ClientRecord[]> {
   return request<ClientRecord[]>("/api/enclaves");
 }

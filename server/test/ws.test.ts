@@ -793,7 +793,7 @@ describe("admin WebSocket", () => {
     admin.close();
   });
 
-  test("admin WebSocket accepts the pairing-link session cookie (browser path)", async () => {
+  test("admin WebSocket accepts the pairing-code session cookie (browser path)", async () => {
     const admin = connectWs(adminWsUrl(ctx), { headers: cookieHeaders(ctx) });
     await admin.opened;
     const snapshot = await admin.waitFor<{ type: string }>((message) =>
