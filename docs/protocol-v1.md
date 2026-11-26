@@ -196,7 +196,7 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 | Метод            | params                       | result                                                        | Гейт                        |
 | ---------------- | ---------------------------- | ------------------------------------------------------------- | --------------------------- |
 | `secrets.list`   | `{}`                         | `{secrets:[{key,modes:{plain,inject,rest}}],total,truncated}` | нет                         |
-| `secrets.get`    | `{key}`                      | `{value}`                                                     | `plain=1`                   |
+| `secrets.get`    | `{key,field?}`               | `{value}`                                                     | `plain=1`                   |
 | `secrets.inject` | `{key,envVar,command,args?}` | `{value}`                                                     | `inject=1` + `allowed_bins` |
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
@@ -206,6 +206,11 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.
+- У типизированных секреток (REST-поля `type`/`data`: `login`, `card`,
+  `identity`, `note`, `text`) `secrets.get` принимает опциональный `field`
+  (`/^[A-Za-z0-9_.-]{1,64}$/`); без него отдаётся primary-поле типа
+  (`password` для login, `number` для card, `username` для identity, `value`
+  для text/note). Неизвестное поле — `bad_request` с `details:{reason:"field",field}`.
 - `secrets.inject` отпускает значение только после проверки `command` против
   `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
   отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.

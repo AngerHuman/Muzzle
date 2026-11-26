@@ -1,10 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
 import type { SecretRow } from "./types";
+import {
+  parseSecretData,
+  primaryFieldValue,
+  type SecretData,
+  type SecretType,
+  withPrimaryField,
+} from "./types";
 import type { ValidatedSecretCreate, ValidatedSecretPatch } from "./validation";
 
 const SECRET_SELECT = `
-  SELECT id, key, value, plain, inject, rest, allowed_domains, allowed_bins,
+  SELECT id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins,
          created_at, updated_at
   FROM secrets
 `;
@@ -43,18 +50,25 @@ export function countSecrets(db: Database): number {
   return row?.count ?? 0;
 }
 
+/** Row `data` parsed against the row's stored type, degrading to legacy text. */
+export function rowSecretData(row: SecretRow): SecretData {
+  return parseSecretData(row.type, row.data, row.value);
+}
+
 export function insertSecretRow(db: Database, input: ValidatedSecretCreate): SecretRow {
   const now = new Date().toISOString();
   const id = `sec_${randomHex(4)}`;
 
   db.query(
     `INSERT INTO secrets
-      (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.key,
-    input.value,
+    primaryFieldValue(input.data),
+    input.type,
+    JSON.stringify(input.data),
     input.modes.plain ? 1 : 0,
     input.modes.inject ? 1 : 0,
     input.modes.rest ? 1 : 0,
@@ -81,10 +95,23 @@ export function updateSecretRow(
     columns.push("key = ?");
     values.push(patch.key);
   }
-  if (patch.value !== undefined) {
-    columns.push("value = ?");
-    values.push(patch.value);
+
+  // `data`/`type`/`value` are resolved together so the `value` column always
+  // mirrors the primary field of the resulting payload.
+  if (patch.type !== undefined || patch.data !== undefined || patch.value !== undefined) {
+    const type: SecretType = patch.type ?? (row.type as SecretType);
+    let data = patch.data ?? rowSecretData(row);
+    if (patch.data !== undefined && patch.data.type !== type) {
+      // Validation guarantees data matches the target type; keep the invariant
+      // explicit for direct repository callers.
+      data = { ...patch.data, type } as SecretData;
+    }
+    if (patch.value !== undefined) data = withPrimaryField(data, patch.value);
+
+    columns.push("value = ?", "type = ?", "data = ?");
+    values.push(primaryFieldValue(data), type, JSON.stringify(data));
   }
+
   if (patch.modes !== undefined) {
     columns.push("plain = ?", "inject = ?", "rest = ?");
     values.push(
@@ -126,13 +153,20 @@ export function insertSeedSecretRows(
 ): void {
   const insert = db.prepare(
     `INSERT INTO secrets
-      (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, ?, 0, 1, 1, '[]', '[]', ?, ?)`,
+      (id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, ?, 'text', ?, 0, 1, 1, '[]', '[]', ?, ?)`,
   );
 
   db.transaction(() => {
     for (const [key, value] of entries) {
-      insert.run(`sec_${randomHex(4)}`, key, value, now, now);
+      insert.run(
+        `sec_${randomHex(4)}`,
+        key,
+        value,
+        JSON.stringify({ type: "text", value }),
+        now,
+        now,
+      );
     }
   })();
 }

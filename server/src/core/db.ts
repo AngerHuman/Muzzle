@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS secrets (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
   value TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'text',
+  data TEXT NOT NULL DEFAULT '{}',
   plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
   inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
   rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
@@ -56,6 +58,35 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
 `;
 
+/**
+ * Adds the typed-secret columns (`type`, `data`) to databases created before
+ * they existed and backfills legacy rows as `text` secrets whose `data` mirrors
+ * the old flat `value`. Fresh databases get the columns from SCHEMA, so this
+ * is a no-op for them.
+ */
+function migrateSecretsTable(db: Database): void {
+  const columns = db.query("PRAGMA table_info(secrets)").all() as { name: string }[];
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has("type")) {
+    db.exec("ALTER TABLE secrets ADD COLUMN type TEXT NOT NULL DEFAULT 'text'");
+  }
+  if (!names.has("data")) {
+    db.exec("ALTER TABLE secrets ADD COLUMN data TEXT NOT NULL DEFAULT '{}'");
+  }
+
+  const legacy = db
+    .query("SELECT id, value FROM secrets WHERE type = 'text' AND data = '{}'")
+    .all() as { id: string; value: string }[];
+  if (legacy.length === 0) return;
+
+  const update = db.prepare("UPDATE secrets SET data = ? WHERE id = ?");
+  db.transaction(() => {
+    for (const row of legacy) {
+      update.run(JSON.stringify({ type: "text", value: row.value }), row.id);
+    }
+  })();
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -66,6 +97,7 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
+  migrateSecretsTable(db);
   return db;
 }
 
