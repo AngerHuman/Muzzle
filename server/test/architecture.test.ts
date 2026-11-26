@@ -386,3 +386,19 @@ describe("architecture: feature-sliced boundaries", () => {
     expect(findFeatureCycles().map((cycle) => cycle.join(" → "))).toEqual([]);
   });
 });
+
+describe("architecture: server/web contract constants", () => {
+  // web is a separate workspace and cannot import server internals, so the
+  // pairing code length lives in both places; this test keeps them in sync.
+  test("web login code length matches the server pairing code length", () => {
+    const serverSource = readFileSync(join(SRC, "features/auth/pairing.ts"), "utf8");
+    const webSource = readFileSync(
+      resolve(import.meta.dir, "../../web/src/pages/LoginPage.tsx"),
+      "utf8",
+    );
+    const serverDigits = /PAIRING_CODE_DIGITS\s*=\s*(\d+)/u.exec(serverSource)?.[1];
+    const webDigits = /CODE_DIGITS\s*=\s*(\d+)/u.exec(webSource)?.[1];
+    expect(serverDigits).toBeDefined();
+    expect(webDigits).toBe(serverDigits);
+  });
+});
