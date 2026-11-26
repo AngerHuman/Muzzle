@@ -435,15 +435,16 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 - При старте сервера в лог печатается баннер
   `pairing code: 123 456 — open http://localhost:<port>/login and enter it
-  (valid 5 min, single use)`; по истечении TTL код автоматически ротируется
-  (старый отзывается, печатается новый). Ручная ротация — `bun run pair`.
+  (valid 5 min, single use)`; код ротируется по истечении TTL **или сразу
+  после успешного погашения** (старый отзывается, печатается новый — в логе
+  никогда не висит уже потраченный код). Ручная ротация — `bun run pair`.
 - `POST /api/auth/pair` (только админ: Bearer или Basic) возвращает
   `{ code, expires_in: 300 }` — тот же 6-значный код. Коды живут в памяти и
   умирают вместе с процессом; в БД не пишутся. Одновременно хранится не больше
   32 кодов, старые вытесняются.
 - `bun run pair` (в корне репо) отправляет Basic-запрос и печатает код
   (`123 456`) и адрес `<origin>/login`. Пароль берётся из `MUZZLE_PASSWORD`,
-  адрес — из `MUZZLE_URL` (по умолчанию `http://127.0.0.1:8081`), публичный
+  адрес — из `MUZZLE_URL` (по умолчанию `http://localhost:8081`), публичный
   origin можно переопределить через `MUZZLE_PUBLIC_URL`.
 - `POST /api/auth/pair/redeem` с `{ code }` — браузерный обмен: при успехе
   ставит HttpOnly-cookie (`core/cookies.ts`) и возвращает

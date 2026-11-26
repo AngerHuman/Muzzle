@@ -51,6 +51,9 @@ export class PairingCodes {
   private globalFailures: number[] = [];
   private blockedUntil = 0;
 
+  /** Called with the code on every successful consume (the banner uses it to rotate at once). */
+  onConsume: ((code: string) => void) | undefined;
+
   issue(now = Date.now()): { code: string; expiresIn: number } {
     this.prune(now);
 
@@ -99,11 +102,13 @@ export class PairingCodes {
     }
   }
 
-  /** A successful redeem clears both budgets: one right guess is not an attack. */
+  /**
+   * A successful redeem clears only the caller's per-IP budget. The global
+   * window is deliberately NOT reset here: one operator's success must not
+   * hand an ongoing brute-force a fresh 25-guess budget mid-window.
+   */
   clearFailures(ip: string): void {
     this.failuresByIp.delete(ip);
-    this.globalFailures = [];
-    this.blockedUntil = 0;
   }
 
   /** Deletes the code whether or not it is still valid: one attempt per code. */
@@ -112,7 +117,11 @@ export class PairingCodes {
     if (expiresAt === undefined) return false;
 
     this.codes.delete(code);
-    return expiresAt > now;
+    if (expiresAt > now) {
+      this.onConsume?.(code);
+      return true;
+    }
+    return false;
   }
 
   private recentGlobalFailures(now: number): number[] {

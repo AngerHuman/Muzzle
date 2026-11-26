@@ -51,7 +51,7 @@ rotated every 5 minutes) or generated on demand:
 ```bash
 MUZZLE_PASSWORD=... bun run pair
 # Pairing code (valid 5 min, single use): 123 456
-# Open http://127.0.0.1:8081/login in a browser and enter the code.
+# Open http://localhost:8081/login in a browser and enter the code.
 ```
 
 `bun run pair` talks to `POST /api/auth/pair` with HTTP Basic and prints the

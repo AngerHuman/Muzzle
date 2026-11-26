@@ -15,14 +15,19 @@ export {};
 // the operator will open in the browser.
 const base = (process.env.MUZZLE_URL ?? "http://localhost:8081").replace(/\/+$/, "");
 const username = process.env.MUZZLE_WEB_USERNAME ?? process.env.MUZZLE_USERNAME ?? "operator";
-const password = process.env.MUZZLE_PASSWORD;
+// Same precedence as the server config: MUZZLE_WEB_PASSWORD, then the legacy
+// MUZZLE_SERVER_PASSWORD, then MUZZLE_PASSWORD.
+const password =
+  process.env.MUZZLE_WEB_PASSWORD ??
+  process.env.MUZZLE_SERVER_PASSWORD ??
+  process.env.MUZZLE_PASSWORD;
 const publicUrl = (process.env.MUZZLE_PUBLIC_URL ?? base).replace(/\/+$/, "");
 
 if (!password) {
   console.error(
     [
-      "Set MUZZLE_PASSWORD to the gateway password before pairing.",
-      "The server prints it on first start; it is also MUZZLE_PASSWORD there.",
+      "Set MUZZLE_WEB_PASSWORD to the gateway password before pairing.",
+      "The server prints it on first start; it reads MUZZLE_WEB_PASSWORD (or MUZZLE_SERVER_PASSWORD).",
     ].join("\n"),
   );
   process.exit(1);
