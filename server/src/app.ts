@@ -59,11 +59,12 @@ interface AppDeps {
 
 /**
  * Prints the current pairing code to the server log and rotates it every
- * TTL: the operator reads the code from the banner (or `bun run pair`) and
- * types it into the login page. The previous banner code is revoked on each
- * rotation, so only one banner code is live at a time. Returns a stop
- * function that clears the interval (the process must not be kept alive by
- * the timer after shutdown).
+ * TTL — and immediately when the banner code is redeemed, so the log never
+ * keeps showing a spent code until the timer fires. The operator reads the
+ * code from the banner (or `bun run pair`) and types it into the login page.
+ * The previous banner code is revoked on each rotation, so only one banner
+ * code is live at a time. Returns a stop function that clears the interval
+ * (the process must not be kept alive by the timer after shutdown).
  */
 function startPairingBanner(pairing: PairingCodes, port: number): () => void {
   let current: string | undefined;
@@ -80,9 +81,13 @@ function startPairingBanner(pairing: PairingCodes, port: number): () => void {
   };
 
   rotate();
+  pairing.onConsume = (code) => {
+    if (code === current) rotate();
+  };
   const timer = setInterval(rotate, PAIRING_TTL_MS);
   return () => {
     clearInterval(timer);
+    pairing.onConsume = undefined;
     if (current !== undefined) pairing.revoke(current);
   };
 }

@@ -153,20 +153,43 @@ describe("PairingCodes guess budgets", () => {
     expect(pairing.consume(code, now + 5_000)).toBe(true);
   });
 
-  test("a successful redeem clears both budgets", () => {
+  test("a successful redeem clears only the caller's per-IP budget, not the global window", () => {
     const pairing = new PairingCodes();
     const now = 1_000_000;
 
+    // 5 failures from the operator's IP trip its per-IP budget (and count as
+    // 5 of the 25 global failures).
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      pairing.recordFailure("1.2.3.4", now + attempt * 1_000);
+      pairing.recordFailure("1.2.3.4", now + attempt * 100);
     }
-    expect(pairing.retryAfter("1.2.3.4", now + 5_000)).toBeDefined();
+    expect(pairing.retryAfter("1.2.3.4", now + 500)).toBeDefined();
 
-    const { code } = pairing.issue(now + 5_000);
-    expect(pairing.consume(code, now + 5_000)).toBe(true);
+    const { code } = pairing.issue(now + 500);
+    expect(pairing.consume(code, now + 500)).toBe(true);
     pairing.clearFailures("1.2.3.4");
 
-    expect(pairing.retryAfter("1.2.3.4", now + 6_000)).toBeUndefined();
+    // Per-IP budget of the redeeming IP is cleared...
+    expect(pairing.retryAfter("1.2.3.4", now + 600)).toBeUndefined();
+    // ...but the 5 global failures still count: 20 more from anywhere reach
+    // 25 and trigger the global ban. (If clearFailures reset the global
+    // window, 20 < 25 and there would be no ban.)
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      pairing.recordFailure(`10.0.0.${attempt}`, now + 600 + attempt * 100);
+    }
+    expect(pairing.retryAfter("9.9.9.9", now + 2_700)).toBeGreaterThan(0);
+  });
+
+  test("onConsume fires only on a successful redeem", () => {
+    const pairing = new PairingCodes();
+    const consumed: string[] = [];
+    pairing.onConsume = (code) => consumed.push(code);
+
+    expect(pairing.consume("000000")).toBe(false);
+    expect(consumed).toEqual([]);
+
+    const { code } = pairing.issue();
+    expect(pairing.consume(code)).toBe(true);
+    expect(consumed).toEqual([code]);
   });
 });
 
