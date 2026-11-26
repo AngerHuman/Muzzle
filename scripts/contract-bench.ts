@@ -12,7 +12,7 @@
  * and a known admin password; every check uses the public contract only.
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "../server/src/core/frame";
@@ -529,13 +529,13 @@ async function main(): Promise<Metrics> {
     assert(body.user?.name, "missing user.name");
   });
 
-  await check("pairing link redeems once and keeps the bearer", async () => {
+  await check("pairing code is six digits and redeems once for a bearer", async () => {
     const issue = await api("/api/auth/pair", { method: "POST" });
     assert(issue.ok, `issue status ${issue.status}`);
-    assert(!issue.headers.has("set-cookie"), "issuing a link must not set a cookie");
+    assert(!issue.headers.has("set-cookie"), "issuing a code must not set a cookie");
 
     const { code, expires_in } = (await issue.json()) as { code?: string; expires_in?: number };
-    assert(typeof code === "string" && code.length > 20, "missing code");
+    assert(typeof code === "string" && /^\d{6}$/.test(code), `expected 6 digits, got ${code}`);
     assert(expires_in === 300, `unexpected expires_in ${expires_in}`);
 
     const redeem = await fetch(`${base}/api/auth/pair/consume`, {
@@ -544,7 +544,7 @@ async function main(): Promise<Metrics> {
       body: JSON.stringify({ code }),
     });
     assert(redeem.ok, `redeem status ${redeem.status}`);
-    assert(!redeem.headers.has("set-cookie"), "redeeming must not set a cookie");
+    assert(!redeem.headers.has("set-cookie"), "consume must not set a cookie");
     const body = (await redeem.json()) as { token?: string };
     assert(typeof body.token === "string" && body.token.length > 0, "missing token");
 
@@ -558,25 +558,66 @@ async function main(): Promise<Metrics> {
 
   let browserCookie = "";
 
-  await check("a link preview never spends the pairing code", async () => {
+  await check("redeem sets the HttpOnly browser cookie once", async () => {
     const issue = await api("/api/auth/pair", { method: "POST" });
     const { code } = (await issue.json()) as { code: string };
 
-    const preview = await fetch(`${base}/auth/connect/${code}`, {
-      headers: { accept: "text/html" },
+    const redeem = await fetch(`${base}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: `${code.slice(0, 3)} ${code.slice(3)}` }),
     });
-    assert(preview.status === 200, `preview status ${preview.status}`);
-
-    const navigation = await fetch(`${base}/auth/connect/${code}`, {
-      headers: { accept: "text/html", "sec-fetch-mode": "navigate" },
-      redirect: "manual",
-    });
-    assert(navigation.status === 302, `navigation status ${navigation.status}`);
-    const setCookie = navigation.headers.get("set-cookie") ?? "";
+    assert(redeem.status === 200, `redeem status ${redeem.status}`);
+    const setCookie = redeem.headers.get("set-cookie") ?? "";
     assert(setCookie.includes("HttpOnly"), "cookie is not HttpOnly");
     assert(setCookie.includes("SameSite=Lax"), "cookie is not SameSite=Lax");
     browserCookie = setCookie.split(";")[0] ?? "";
     assert(browserCookie.length > 20, "missing browser cookie");
+
+    const again = await fetch(`${base}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    assert(again.status === 401, `second redeem status ${again.status}`);
+  });
+
+  await check("a cross-origin redeem is blocked and does not spend the code", async () => {
+    const issue = await api("/api/auth/pair", { method: "POST" });
+    const { code } = (await issue.json()) as { code: string };
+
+    const blocked = await fetch(`${base}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ code }),
+    });
+    assert(blocked.status === 403, `blocked status ${blocked.status}`);
+
+    const redeem = await fetch(`${base}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    assert(redeem.ok, `code spent by a blocked attempt: ${redeem.status}`);
+  });
+
+  await check("the sixth bad guess from one IP gets 429", async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const response = await fetch(`${base}/api/auth/pair/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "000000" }),
+      });
+      assert(response.status === 401, `attempt ${attempt} status ${response.status}`);
+    }
+
+    const blocked = await fetch(`${base}/api/auth/pair/consume`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: "000000" }),
+    });
+    assert(blocked.status === 429, `blocked status ${blocked.status}`);
+    assert(Number(blocked.headers.get("retry-after")) > 0, "missing retry-after");
   });
 
   await check("the browser cookie authenticates /api directly", async () => {
@@ -994,6 +1035,13 @@ async function main(): Promise<Metrics> {
 
     const reconnect = await waitForClose(await enclaveConnect(enclave.enclaveId));
     assert(reconnect.code === 4403, `revoked reconnect close code ${reconnect.code}`);
+  });
+
+  await check("startup log prints a six-digit pairing code banner", async () => {
+    const log = await readFile(logPath, "utf8");
+    const match = /pairing code: (\d{3} \d{3})/.exec(log);
+    assert(match, "no pairing code banner in the server log");
+    assert(/\/login/.test(log), "banner does not mention the login page");
   });
 
   await stopServer();

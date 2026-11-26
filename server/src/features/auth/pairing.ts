@@ -1,5 +1,3 @@
-import { randomToken } from "../../core/crypto";
-
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const PAIRING_TTL_SECONDS = PAIRING_TTL_MS / 1000;
 
@@ -7,17 +5,50 @@ export const PAIRING_TTL_SECONDS = PAIRING_TTL_MS / 1000;
 const MAX_OUTSTANDING = 32;
 
 /**
+ * Six numeric digits, like Zeroclaw's default pairing code: short enough to
+ * type by hand into the login page, long enough that the rate limits below
+ * make guessing infeasible.
+ */
+export const PAIRING_CODE_DIGITS = 6;
+const CODE_SPACE = 10 ** PAIRING_CODE_DIGITS;
+
+/** Uniform 6-digit code: rejection sampling over 32 random bits, no modulo bias. */
+function randomPairingCode(): string {
+  const limit = Math.floor(0x1_0000_0000 / CODE_SPACE) * CODE_SPACE;
+  let value = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
+  while (value >= limit) {
+    value = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
+  }
+  return String(value % CODE_SPACE).padStart(PAIRING_CODE_DIGITS, "0");
+}
+
+/**
+ * Guess budgets for `consume`/`redeem`. Unlike a 32-byte token, a 6-digit code
+ * has only 10^6 values, so a bad guess must be budgeted: per-IP sliding window
+ * plus a global block after a burst of failures from anywhere. These budgets
+ * are deliberately separate from the admin credential budget in `service.ts`
+ * — spraying codes must not lock the operator out of `/api/auth/pair`.
+ */
+const MAX_FAILURES_PER_IP = 5;
+const FAILURE_WINDOW_MS = 60_000;
+const MAX_GLOBAL_FAILURES = 25;
+const GLOBAL_BLOCK_MS = 60_000;
+
+/**
  * Single-use pairing codes. They live in memory only: a restart invalidates
- * every outstanding link, which is acceptable for a five-minute login aid and
+ * every outstanding code, which is acceptable for a five-minute login aid and
  * keeps them out of the database (same trade-off as OpenCode's pairing cache).
  *
- * Codes are 32 random bytes, so guessing one is infeasible; that is why
- * `consume` has no rate limit of its own and why a bad guess is not recorded
- * against the shared admin credential budget — otherwise a stranger could lock
- * the operator out of `/api/auth/pair` by spraying codes.
+ * Codes are issued by the server banner on startup (rotated every TTL) and by
+ * `POST /api/auth/pair` (`bun run pair`); the browser redeems one on the login
+ * page (`POST /api/auth/pair/redeem`), non-browser clients via
+ * `POST /api/auth/pair/consume`.
  */
 export class PairingCodes {
   private readonly codes = new Map<string, number>();
+  private readonly failuresByIp = new Map<string, number[]>();
+  private globalFailures = 0;
+  private blockedUntil = 0;
 
   issue(now = Date.now()): { code: string; expiresIn: number } {
     this.prune(now);
@@ -27,12 +58,46 @@ export class PairingCodes {
       if (!oldest.done) this.codes.delete(oldest.value);
     }
 
-    const code = randomToken(32);
+    const code = randomPairingCode();
     this.codes.set(code, now + PAIRING_TTL_MS);
     return { code, expiresIn: PAIRING_TTL_SECONDS };
   }
 
-  /** Deletes the code whether or not it is still valid: one attempt per link. */
+  /** Drops a code without redeeming it (banner rotation replaces the old one). */
+  revoke(code: string): void {
+    this.codes.delete(code);
+  }
+
+  /** Seconds until the caller may try again; `undefined` when the budget allows it. */
+  retryAfter(ip: string, now = Date.now()): number | undefined {
+    if (this.blockedUntil > now) {
+      return Math.max(1, Math.ceil((this.blockedUntil - now) / 1000));
+    }
+
+    const attempts = this.recentFailures(ip, now);
+    if (attempts.length < MAX_FAILURES_PER_IP) return undefined;
+    const oldest = attempts[0] ?? now;
+    return Math.max(1, Math.ceil((oldest + FAILURE_WINDOW_MS - now) / 1000));
+  }
+
+  recordFailure(ip: string, now = Date.now()): void {
+    const attempts = this.recentFailures(ip, now);
+    this.failuresByIp.set(ip, [...attempts, now]);
+
+    this.globalFailures += 1;
+    if (this.globalFailures >= MAX_GLOBAL_FAILURES) {
+      this.blockedUntil = now + GLOBAL_BLOCK_MS;
+    }
+  }
+
+  /** A successful redeem clears both budgets: one right guess is not an attack. */
+  clearFailures(ip: string): void {
+    this.failuresByIp.delete(ip);
+    this.globalFailures = 0;
+    this.blockedUntil = 0;
+  }
+
+  /** Deletes the code whether or not it is still valid: one attempt per code. */
   consume(code: string, now = Date.now()): boolean {
     const expiresAt = this.codes.get(code);
     if (expiresAt === undefined) return false;
@@ -41,9 +106,36 @@ export class PairingCodes {
     return expiresAt > now;
   }
 
+  private recentFailures(ip: string, now: number): number[] {
+    const attempts = this.failuresByIp.get(ip) ?? [];
+    const recent = attempts.filter((timestamp) => now - timestamp < FAILURE_WINDOW_MS);
+
+    if (recent.length === 0) {
+      this.failuresByIp.delete(ip);
+    } else {
+      this.failuresByIp.set(ip, recent);
+    }
+
+    return recent;
+  }
+
   private prune(now: number): void {
     for (const [code, expiresAt] of this.codes) {
       if (expiresAt <= now) this.codes.delete(code);
     }
   }
+}
+
+/** `123456` → `123 456` for banners and the CLI; the API always uses the bare digits. */
+export function formatPairingCode(code: string): string {
+  const digits = code.replace(/\D/g, "");
+  return digits.length === PAIRING_CODE_DIGITS
+    ? `${digits.slice(0, 3)} ${digits.slice(3)}`
+    : digits;
+}
+
+/** Accepts `123456`, `123 456`, `123-456`; returns bare digits or `undefined`. */
+export function normalizePairingCode(raw: string): string | undefined {
+  const digits = raw.replace(/\D/g, "");
+  return digits.length === PAIRING_CODE_DIGITS ? digits : undefined;
 }

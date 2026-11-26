@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## Unreleased — pairing link replaced by a six-digit pairing code
+
+Вход в веб-консоль больше не по одноразовой ссылке `/auth/connect/:code`, а по
+6-значному коду (как в Zeroclaw), который оператор вводит вручную на `/login`.
+
+- При старте сервера в лог печатается баннер `pairing code: 123 456 …`;
+  каждые 5 минут код автоматически ротируется (старый отзывается). Ручная
+  ротация — `bun run pair`, теперь печатает код вместо ссылки.
+- `POST /api/auth/pair` возвращает 6-значный код; новый публичный
+  `POST /api/auth/pair/redeem` для браузера ставит HttpOnly-cookie;
+  `POST /api/auth/pair/consume` как раньше возвращает Bearer-токен CLI.
+- Защита подбора: 5 неудач с одного IP за 60 с → `429`; 25 неудач подряд со
+  всех IP → глобальная блокировка на 60 с; чужой `Origin` → `403`. Бюджеты
+  отделены от credential-лимита `requireAdmin`.
+- Удалены `GET /auth/connect/:code` и `auth/pairing-link.ts` (защита от
+  link-preview больше не нужна — ссылки нет).
+
 ## Unreleased — enclave channel over direct TCP + mTLS (`muzzle-tcp-v1`)
 
 Замена прикладного E2EE (`muzzle-e2ee-v1` поверх WebSocket, коммит `0992802`)

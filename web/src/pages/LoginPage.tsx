@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useState } from "react";
+import { ApiError, redeemPairCode } from "../api";
 import { Icon, LogoMark } from "../icons";
 
 const capabilities = [
@@ -25,18 +26,48 @@ const modes = [
   { name: "rest", detail: "server-side calls" },
 ];
 
+const CODE_DIGITS = 6;
+
+interface LoginPageProps {
+  /** Called after the server accepted the code and set the session cookie. */
+  onAuthenticated: () => void;
+}
+
 /**
  * The console has no password form: the only way in is a single-use pairing
- * link, so the page teaches the CLI step instead of collecting a secret.
+ * code printed in the server banner (or by `bun run pair`), typed by hand —
+ * so the page teaches the CLI step instead of collecting a secret.
  */
-export function LoginPage() {
-  const error = pairingError();
+export function LoginPage({ onAuthenticated }: LoginPageProps) {
+  const [code, setCode] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    if (window.location.search) {
-      window.history.replaceState(null, "", window.location.pathname);
+  const digits = code.replace(/\D/g, "");
+  const canSubmit = digits.length === CODE_DIGITS && !submitting;
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!canSubmit) return;
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      await redeemPairCode(digits);
+      onAuthenticated();
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 429) {
+        setError("Too many attempts. Wait a minute and try a new code.");
+      } else if (cause instanceof ApiError && cause.status === 401) {
+        setError("This code is invalid or has expired. Generate a new one and try again.");
+      } else {
+        setError("Sign-in failed. Is the server reachable?");
+      }
+      setCode("");
+    } finally {
+      setSubmitting(false);
     }
-  }, []);
+  };
 
   return (
     <div className="login">
@@ -112,24 +143,49 @@ export function LoginPage() {
             <Icon name="lock" size={21} />
           </span>
           <span className="eyebrow">Restricted workspace</span>
-          <h2>Sign in with a pairing link</h2>
+          <h2>Sign in with a pairing code</h2>
           <p className="login-card__intro">
-            There is no password form. On the machine running Muzzle, generate a one-time link and
-            open it in this browser.
+            There is no password form. The server banner prints a six-digit code (or run{" "}
+            <code>bun run pair</code> on the host); type it here.
           </p>
 
-          {error ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{error}</span>
-            </div>
-          ) : null}
+          <form className="login-form" onSubmit={(event) => void handleSubmit(event)}>
+            <label className="field">
+              <span className="field__label">Pairing code</span>
+              <input
+                className="input input--mono login-form__code"
+                value={code}
+                onChange={(event) => setCode(event.target.value.replace(/[^\d\s-]/g, ""))}
+                placeholder="123 456"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={CODE_DIGITS + 1}
+                disabled={submitting}
+                aria-label="Six-digit pairing code"
+              />
+            </label>
+
+            {error ? (
+              <div className="form-error" role="alert">
+                <Icon name="alert" size={16} />
+                <span>{error}</span>
+              </div>
+            ) : null}
+
+            <button
+              className="button button--primary login-form__submit"
+              type="submit"
+              disabled={!canSubmit}
+            >
+              Sign in
+            </button>
+          </form>
 
           <ol className="login-steps">
             <li>
               <span className="login-steps__index">1</span>
               <div>
-                <strong>Run the pairing command</strong>
+                <strong>Read the code from the server banner</strong>
                 <pre className="login-code">
                   <code>bun run pair</code>
                 </pre>
@@ -138,10 +194,10 @@ export function LoginPage() {
             <li>
               <span className="login-steps__index">2</span>
               <div>
-                <strong>Open the printed link</strong>
+                <strong>Enter it above</strong>
                 <p>
-                  It is valid for five minutes and works once. Opening it here signs this browser in
-                  and returns you to the console.
+                  The code is valid for five minutes and works once. Signing in sets an HTTP-only
+                  session cookie in this browser.
                 </p>
               </div>
             </li>
@@ -150,8 +206,8 @@ export function LoginPage() {
           <div className="login-card__hint">
             <Icon name="info" size={15} />
             <p>
-              <code>bun run pair</code> asks for the gateway password (the server prints it on first
-              start), then issues the link. Link previews in chat apps do not spend it.
+              The banner code rotates every five minutes; <code>bun run pair</code> asks for the
+              gateway password and prints a fresh one on demand.
             </p>
           </div>
 
@@ -163,17 +219,4 @@ export function LoginPage() {
       </section>
     </div>
   );
-}
-
-function pairingError(): string | null {
-  if (typeof window === "undefined") return null;
-
-  const reason = new URLSearchParams(window.location.search).get("pairing");
-  if (reason === "expired") {
-    return "This pairing link has expired or was already used. Generate a new one with bun run pair.";
-  }
-  if (reason === "invalid") {
-    return "This pairing link is malformed. Generate a new one with bun run pair.";
-  }
-  return null;
 }

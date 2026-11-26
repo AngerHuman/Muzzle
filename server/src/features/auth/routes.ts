@@ -1,9 +1,9 @@
 import { readJsonObject } from "../../core/http/body";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
-import type { PairingCodes } from "./pairing";
+import { normalizePairingCode, type PairingCodes } from "./pairing";
 import { type Auth, requireAdmin } from "./service";
-import type { LoginResponse, PairingResponse, SessionResponse } from "./types";
+import type { AdminIdentity, LoginResponse, PairingResponse, SessionResponse } from "./types";
 
 export interface AuthRouteDeps {
   auth: Auth;
@@ -15,9 +15,9 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
     POST: (req, ctx) => login(req, ctx.ip, deps.auth),
   });
 
-  // Pairing links are the browser's only way in. Issuing one is an admin
-  // action (the CLI sends Basic); redeeming one is public, because the code is
-  // the credential.
+  // Issuing a pairing code is an admin action (the CLI sends Basic). The
+  // server banner issues one on startup and rotates it every TTL; `bun run
+  // pair` does the same on demand.
   router.add("/api/auth/pair", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
@@ -27,19 +27,27 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
     },
   });
 
+  // Redeeming a code is public, because the code is the credential. The
+  // browser path (`/api/auth/pair/redeem`) sets the HttpOnly session cookie;
+  // the CLI path (`/api/auth/pair/consume`) returns the bearer token.
+  router.add("/api/auth/pair/redeem", {
+    POST: async (req, ctx) => {
+      const redeemed = await redeemPairingCode(req, ctx.url, ctx.ip, deps);
+      if (redeemed instanceof Response) return redeemed;
+
+      const { token, identity } = redeemed;
+      return json({ ok: true as const, user: identity.user, expiresAt: identity.expiresAt }, 200, {
+        "set-cookie": deps.auth.setSessionCookie(req, token),
+      });
+    },
+  });
+
   router.add("/api/auth/pair/consume", {
-    POST: async (req) => {
-      const body = await readJsonObject(req);
-      const code = body.code;
+    POST: async (req, ctx) => {
+      const redeemed = await redeemPairingCode(req, ctx.url, ctx.ip, deps);
+      if (redeemed instanceof Response) return redeemed;
 
-      if (typeof code !== "string" || code.length === 0) {
-        return errorJson("Pairing code is required.", 400);
-      }
-      if (code.length > 256 || !deps.pairing.consume(code)) {
-        return errorJson("Pairing link is invalid or expired.", 401);
-      }
-
-      const { token, identity } = await deps.auth.createSession();
+      const { token, identity } = redeemed;
       const response: LoginResponse = {
         token,
         user: identity.user,
@@ -74,8 +82,67 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
 }
 
 /**
+ * A cross-site page must not be able to redeem a code into the visitor's
+ * browser (login CSRF): a public POST is fine without `Origin` (CLI) or from
+ * this origin, anything else is rejected. Cookie-carrying cross-site
+ * mutations are already blocked globally in the composition root.
+ */
+function crossOrigin(req: Request, url: URL): boolean {
+  const origin = req.headers.get("origin");
+  if (origin === null) return false;
+  try {
+    return new URL(origin).host !== url.host;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Shared redeem pipeline for both public endpoints: format check, guess
+ * budgets (429), single-use consume (401), then a fresh admin session.
+ */
+async function redeemPairingCode(
+  req: Request,
+  url: URL,
+  ip: string,
+  deps: AuthRouteDeps,
+): Promise<Response | { token: string; identity: AdminIdentity }> {
+  if (crossOrigin(req, url)) {
+    return errorJson("Cross-site request blocked.", 403);
+  }
+
+  const body = await readJsonObject(req);
+  const raw = body.code;
+  if (typeof raw !== "string" || raw.length === 0) {
+    return errorJson("Pairing code is required.", 400);
+  }
+
+  const code = normalizePairingCode(raw);
+  if (code === undefined) {
+    // Wrong shape, not a guess: rejected without spending the guess budget.
+    return errorJson("Pairing code is invalid or expired.", 401);
+  }
+
+  const retryAfter = deps.pairing.retryAfter(ip);
+  if (retryAfter !== undefined) {
+    return errorJson("Too many pairing attempts. Try again in a minute.", 429, {
+      "retry-after": String(retryAfter),
+    });
+  }
+
+  if (!deps.pairing.consume(code)) {
+    deps.pairing.recordFailure(ip);
+    return errorJson("Pairing code is invalid or expired.", 401);
+  }
+
+  deps.pairing.clearFailures(ip);
+  const { token, identity } = await deps.auth.createSession();
+  return { token, identity };
+}
+
+/**
  * Exchanges the server password for a session token. Kept for the CLI and
- * mobile/TUI clients; the browser signs in with a pairing link instead.
+ * mobile/TUI clients; the browser signs in with a pairing code instead.
  */
 async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   const retryAfter = auth.rateLimit(ip);

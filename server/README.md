@@ -47,14 +47,13 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 │ React UI (web/dist)          │
 │ fetch('/api/*', credentials) │
 └──────────────┬───────────────┘
-               │ HttpOnly session-cookie (ставит GET /auth/connect/:code)
+               │ HttpOnly session-cookie (ставит POST /api/auth/pair/redeem)
                ▼
 ┌──────────────────────────────────────────────────────────────┐
 │ Bun.serve (server/src/app.ts)                                 │
 │                                                               │
 │  fetch(req, server)                                           │
 │    ├─ OPTIONS ──────────────► CORS preflight                  │
-│    ├─ /auth/connect/:code ──► auth/pairing-link (код → cookie) │
 │    ├─ /api/* ───────────────► Router (feature route tables)   │
 │    │                           cookie/Bearer/Basic, Origin-   │
 │    │                           guard для cookie-мутаций:      │
@@ -107,7 +106,7 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
    ищется в `enclaves.cert_fingerprint`; нет/отозван → bye `4401`/`4403`.
    Далее бинарные фреймы `uint32BE len | uint8 type | JSON` (`core/frame.ts`).
 3. Для `/ws/admin` проверяется тот же per-IP лимит, затем cookie `muzzle_session`
-   (браузерный путь из pairing-ссылки), `Authorization: Bearer <session token>`
+   (браузерный путь из pairing-кода), `Authorization: Bearer <session token>`
    или HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.
 4. `features/hub/service.ts` проверяет единственный слот сессии энклава
    (конфликт/takeover, см. `docs/protocol-v1.md`), создаёт строку в `sessions`, отправляет
@@ -175,9 +174,8 @@ server/
 │   └── features/
 │       ├── auth/             # cookie/Bearer/Basic, pairing, admin_sessions, rate limit
 │       │   ├── index.ts      # публичный API фичи
-│       │   ├── pairing.ts    # одноразовые коды для /auth/connect
-│       │   ├── pairing-link.ts # GET /auth/connect: код → HttpOnly-cookie, 302
-│       │   ├── routes.ts     # /api/auth/*
+│       │   ├── pairing.ts    # одноразовые 6-значные коды + лимиты на подбор
+│       │   ├── routes.ts     # /api/auth/* (pair/redeem/consume)
 │       │   ├── service.ts    # Auth, credential parsing (cookie/Bearer/Basic), requireAdmin
 │       │   ├── repository.ts # admin_sessions SQL
 │       │   └── types.ts
@@ -399,8 +397,9 @@ production, он печатается один раз при старте — с
 - Opaque-токен (32 случайных байта, base64url); в `admin_sessions` пишется
   только его SHA-256.
 - Дальше токен ходит как `Authorization: Bearer <token>`. Веб-консоль входит
-  по pairing-ссылке: `GET /auth/connect/:code` обменивает код на сессию и
-  ставит cookie в `HttpOnly`; CLI и мобильный клиент шлют Bearer напрямую.
+  по 6-значному pairing-коду: `POST /api/auth/pair/redeem` обменивает код на
+  сессию и ставит cookie в `HttpOnly`; CLI и мобильный клиент шлют Bearer
+  напрямую (код обменивают через `POST /api/auth/pair/consume`).
 - TTL — 12 часов. Сессии переживают рестарт сервера.
 - Неверный пароль — `401 {"error":"Incorrect password."}`.
 - Пустой/отсутствующий пароль — `400`.
@@ -426,31 +425,39 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 `POST /api/auth/logout` с любым credential (cookie, Bearer, Basic) удаляет хеш
 сессии из БД и возвращает `set-cookie` с `Max-Age=0`, чтобы браузер сбросил
-куку, выданную `/auth/connect`.
+куку, выданную `/api/auth/pair/redeem`.
 
-### Pairing-ссылки (вход в веб-консоль)
+### Pairing-коды (вход в веб-консоль)
 
-Браузер не вводит пароль: единственный вход — одноразовая ссылка.
+Браузер не вводит пароль: единственный вход — одноразовый 6-значный код
+(как в Zeroclaw), который оператор читает из баннера сервера и вводит вручную
+на странице `/login`.
 
+- При старте сервера в лог печатается баннер
+  `pairing code: 123 456 — open http://localhost:<port>/login and enter it
+  (valid 5 min, single use)`; по истечении TTL код автоматически ротируется
+  (старый отзывается, печатается новый). Ручная ротация — `bun run pair`.
 - `POST /api/auth/pair` (только админ: Bearer или Basic) возвращает
-  `{ code, expires_in: 300 }`. Код — 32 случайных байта, живёт в памяти и
-  умирает вместе с процессом; в БД не пишется. Одновременно хранится не больше
+  `{ code, expires_in: 300 }` — тот же 6-значный код. Коды живут в памяти и
+  умирают вместе с процессом; в БД не пишутся. Одновременно хранится не больше
   32 кодов, старые вытесняются.
-- `bun run pair` (в корне репо) отправляет Basic-запрос и печатает ссылку
-  `<origin>/auth/connect/<code>`. Пароль берётся из `MUZZLE_PASSWORD`, адрес —
-  из `MUZZLE_URL` (по умолчанию `http://127.0.0.1:8081`), публичный origin можно
-  переопределить через `MUZZLE_PUBLIC_URL`.
-- `GET /auth/connect/:code` обрабатывает `auth/pairing-link.ts` прямо в
-  основном процессе (no BFF): настоящая навигация обменивает код на доменную
-  сессию, ставит HttpOnly-cookie (`core/cookies.ts`) и редиректит на `/clients`.
-  Запрос, похожий на превью ссылки (`Accept: text/html` без
-  `Sec-Fetch-Mode: navigate`), получает страницу «откройте в
-  браузере» и **не** тратит код. `HEAD` не тратит код никогда (`405`).
+- `bun run pair` (в корне репо) отправляет Basic-запрос и печатает код
+  (`123 456`) и адрес `<origin>/login`. Пароль берётся из `MUZZLE_PASSWORD`,
+  адрес — из `MUZZLE_URL` (по умолчанию `http://127.0.0.1:8081`), публичный
+  origin можно переопределить через `MUZZLE_PUBLIC_URL`.
+- `POST /api/auth/pair/redeem` с `{ code }` — браузерный обмен: при успехе
+  ставит HttpOnly-cookie (`core/cookies.ts`) и возвращает
+  `{ ok, user, expiresAt }`; фронт затем читает `/api/auth/session`.
 - `POST /api/auth/pair/consume` с `{ code }` — тот же обмен для не-браузерных
   клиентов: возвращает `{ token, user, expiresAt }` и ничего не кукает.
-  Код одноразовый; повторный обмен — `401`. Неудачная попытка не расходует
-  общий бюджет `requireAdmin`, иначе посторонний мог бы заблокировать выдачу
-  ссылок.
+- Код одноразовый; повторный обмен — `401`. Ввод принимается как `123456`,
+  `123 456` или `123-456`.
+- Защита подбора (код всего 10⁶ вариантов): 5 неудачных попыток с одного IP за
+  60 секунд → `429` с `Retry-After`; после 25 неудач со всех IP подряд —
+  глобальная блокировка на 60 секунд. Успешный обмен очищает оба бюджета.
+  Лимиты **отдельны** от общего credential-бюджета `requireAdmin`, иначе
+  спам кодов заблокировал бы выдачу новых кодов. POST с чужим `Origin` →
+  `403` (login CSRF), код при этом не тратится.
 
 ### Токены энклав
 
@@ -473,7 +480,7 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
   сертификат по fingerprint. Неизвестный/отозванный сертификат → bye
   `4401`/`4403`.
 - Admin: `GET /ws/admin` с same-origin cookie `muzzle_session` (браузерный
-  путь из pairing-ссылки), `Authorization: Bearer <session token>` или
+  путь из pairing-кода), `Authorization: Bearer <session token>` или
   HTTP Basic (CLI/инструменты).
 - Enclave TCP и admin upgrade сначала проверяют per-IP credential-лимит
   (8/60 с): при исчерпании admin получает HTTP `429` с `retry-after`, а
@@ -560,28 +567,29 @@ bun run seed -- --force  # очистить secrets/enclaves/sessions и зас�
 Все ответы — JSON, кроме скачивания файла и статики. Ошибки всегда
 `{ "error": "<string>" }`. API-ответы имеют `cache-control: no-store`.
 
-| Метод  | Путь                                          | Auth         | Ответ / поведение                           |
-| ------ | --------------------------------------------- | ------------ | ------------------------------------------- |
-| GET    | `/api/health`                                 | public       | `{ "ok": true, "mock": false }`             |
-| POST   | `/api/auth/login`                             | public       | `{ token, user, expiresAt }`                |
-| POST   | `/api/auth/pair`                              | Bearer/Basic | `{ code, expires_in }` — одноразовая ссылка |
-| POST   | `/api/auth/pair/consume`                      | public       | `{ token, user, expiresAt }` по коду        |
-| GET    | `/api/auth/session`                           | Bearer/Basic | `{ authenticated, user, expiresAt }`        |
-| POST   | `/api/auth/logout`                            | Bearer/Basic | `{ "ok": true }`, сессия отозвана           |
-| GET    | `/api/enclaves`                               | admin        | `EnclaveRecord[]`                           |
-| GET    | `/api/enclaves/:id`                           | admin        | `EnclaveRecord`, отсутствует → `404`        |
-| POST   | `/api/enclaves/build`                         | admin        | `201 { enclave, fileName }`                 |
-| GET    | `/api/enclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`     |
-| DELETE | `/api/enclaves/:id`                           | admin        | `204`, энклав отозван                       |
-| POST   | `/api/enclaves/:id/revoke`                    | admin        | `200 EnclaveRecord`                         |
-| GET    | `/api/enclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху             |
-| GET    | `/api/sessions?enclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100         |
-| GET    | `/api/secrets`                                | admin        | `SecretRecord[]`                            |
-| POST   | `/api/secrets`                                | admin        | `201 SecretRecord`, дубликат → `409`        |
-| PATCH  | `/api/secrets/:id`                            | admin        | частичное обновление, `200 SecretRecord`    |
-| DELETE | `/api/secrets/:id`                            | admin        | `204`                                       |
-| GET    | `/api/stats`                                  | admin        | агрегаты                                    |
-| GET    | `/`, статика                                  | public       | `MUZZLE_STATIC_DIR` + SPA fallback          |
+| Метод  | Путь                                          | Auth         | Ответ / поведение                          |
+| ------ | --------------------------------------------- | ------------ | ------------------------------------------ |
+| GET    | `/api/health`                                 | public       | `{ "ok": true, "mock": false }`            |
+| POST   | `/api/auth/login`                             | public       | `{ token, user, expiresAt }`               |
+| POST   | `/api/auth/pair`                              | Bearer/Basic | `{ code, expires_in }` — 6-значный код     |
+| POST   | `/api/auth/pair/redeem`                       | public       | cookie + `{ ok, user, expiresAt }` по коду |
+| POST   | `/api/auth/pair/consume`                      | public       | `{ token, user, expiresAt }` по коду       |
+| GET    | `/api/auth/session`                           | Bearer/Basic | `{ authenticated, user, expiresAt }`       |
+| POST   | `/api/auth/logout`                            | Bearer/Basic | `{ "ok": true }`, сессия отозвана          |
+| GET    | `/api/enclaves`                               | admin        | `EnclaveRecord[]`                          |
+| GET    | `/api/enclaves/:id`                           | admin        | `EnclaveRecord`, отсутствует → `404`       |
+| POST   | `/api/enclaves/build`                         | admin        | `201 { enclave, fileName }`                |
+| GET    | `/api/enclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`    |
+| DELETE | `/api/enclaves/:id`                           | admin        | `204`, энклав отозван                      |
+| POST   | `/api/enclaves/:id/revoke`                    | admin        | `200 EnclaveRecord`                        |
+| GET    | `/api/enclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху            |
+| GET    | `/api/sessions?enclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100        |
+| GET    | `/api/secrets`                                | admin        | `SecretRecord[]`                           |
+| POST   | `/api/secrets`                                | admin        | `201 SecretRecord`, дубликат → `409`       |
+| PATCH  | `/api/secrets/:id`                            | admin        | частичное обновление, `200 SecretRecord`   |
+| DELETE | `/api/secrets/:id`                            | admin        | `204`                                      |
+| GET    | `/api/stats`                                  | admin        | агрегаты                                   |
+| GET    | `/`, статика                                  | public       | `MUZZLE_STATIC_DIR` + SPA fallback         |
 
 `EnclaveRecord` содержит дополнительные поля `connected`, `activeSessions`
 (всегда `0` или `1` — одна активная сессия на энклаву), `lastSeenAt`,

@@ -1,9 +1,10 @@
 /**
- * `bun run pair` — issues a one-time browser login link.
+ * `bun run pair` — issues a one-time pairing code for the web console.
  *
  * The command authenticates with HTTP Basic, exactly like the CLI tools the
- * server already supports, and builds the link itself so it never depends on
- * the `Host` header the API saw.
+ * server already supports, and prints the code together with the login URL
+ * so it never depends on the `Host` header the API saw. The server banner
+ * prints the same kind of code on startup and rotates it every five minutes.
  */
 
 // Top-level `await` needs a module: this turns the CLI script into one.
@@ -45,8 +46,7 @@ if (!response.ok) {
 
 const { code, expires_in } = (await response.json()) as { code: string; expires_in: number };
 const minutes = Math.max(1, Math.round(expires_in / 60));
+const pretty = code.replace(/(\d{3})(\d{3})/, "$1 $2");
 
-console.log(`Open this link in a browser (valid ${minutes} min, single use):`);
-console.log(`${publicUrl}/auth/connect/${encodeURIComponent(code)}`);
-console.log("");
-console.log("Link previews in chat apps do not spend it; only a real page load does.");
+console.log(`Pairing code (valid ${minutes} min, single use): ${pretty}`);
+console.log(`Open ${publicUrl}/login in a browser and enter the code.`);

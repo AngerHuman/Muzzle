@@ -35,11 +35,11 @@
   stdin/stdout, собирается в один бинарник через `bun build --compile`.
 - **WebUI (`web/`):** React 19 + Bun, SPA для управления энклавами и секретами.
   Своего сервера нет: `bun run build:web` собирает `web/dist`, который раздаёт
-  основной процесс из `MUZZLE_STATIC_DIR`. Вход — только pairing-ссылка
-  (`bun run pair`); cookie ставит `GET /auth/connect/:code`
-  (`auth/pairing-link.ts` + `core/cookies.ts`), `/ws/admin` и `/api`
-  аутентифицируются cookie/Bearer/Basic напрямую, кросс-сайтовые изменения с
-  cookie блокирует origin-check в `app.ts`.
+  основной процесс из `MUZZLE_STATIC_DIR`. Вход — только 6-значный pairing-код
+  из баннера сервера (ротация каждые 5 мин) или `bun run pair`; cookie ставит
+  `POST /api/auth/pair/redeem` (`auth/routes.ts` + `core/cookies.ts`),
+  `/ws/admin` и `/api` аутентифицируются cookie/Bearer/Basic напрямую,
+  кросс-сайтовые изменения с cookie блокирует origin-check в `app.ts`.
 
 Этот файл — короткая сводка о состоянии проекта. **Единый источник правды о
 контракте** разделён: WS-протокол (пути, auth, welcome, ops, close-коды) —
@@ -77,7 +77,7 @@ rest:true}` и пустыми скоупами — он сразу инжект�
 | Build/download/revoke энклав (mock и реальный скрипт)                                                                                                                                                                                                                                | Шифрование секретов at rest                    |
 | Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                                                                                                                                  | Audit log                                      |
 | Auth + транспорт заморожены (протокол v1): TCP+TLS mTLS порт энклава + `/ws/admin`, cookie/Bearer/Basic для admin, rate limit 8/60 с на IP                                                                                                                                           | Мульти-пользовательские роли                   |
-| WebUI: pairing-only вход, cookie ставит `/auth/connect`, `/api` и `/ws/admin` — напрямую в одном процессе                                                                                                                                                                            |                                                |
+| WebUI: pairing-only вход кодом, cookie ставит `/api/auth/pair/redeem`, `/api` и `/ws/admin` — напрямую в одном процессе                                                                                                                                                              |                                                |
 | Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                                                                                                                        |                                                |
 | Testing gates: coverage-manifest (presence файлов, без % threshold), исполняемая ops-v1 матрица, e2e A (скомпилированный бинарь + отдельный сервер, 30 s), CI unit/e2e                                                                                                               | —                                              |
 
