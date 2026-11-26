@@ -39,6 +39,9 @@ class MockApi extends Api {
       fields: Object.fromEntries(
         Object.entries(fields).map(([name, value]) => [name, Buffer.byteLength(value, "utf8")]),
       ),
+      ...(key === "site_login"
+        ? { uris: [{ uri: "https://example.com/login", match: "host" }] }
+        : {}),
     }));
   }
 
@@ -67,6 +70,7 @@ describe("client tools", () => {
       username: Buffer.byteLength("alice@example.com", "utf8"),
       password: Buffer.byteLength("login-pw-value", "utf8"),
     });
+    expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
     expect(login?.modes).toEqual({ plain: true, inject: true, rest: false });
   });
 

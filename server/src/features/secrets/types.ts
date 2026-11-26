@@ -13,8 +13,8 @@ export interface SecretModes {
 export const SECRET_TYPES = ["text", "login", "card", "identity", "note"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
-/** Bitwarden URI match strategies for login entries. */
-export const URI_MATCHES = ["default", "exact", "startsWith", "regex", "never"] as const;
+/** Bitwarden UriMatchType strategies for login entries (0=default … 5=never). */
+export const URI_MATCHES = ["default", "host", "startsWith", "exact", "regex", "never"] as const;
 export type UriMatch = (typeof URI_MATCHES)[number];
 
 export interface LoginUri {

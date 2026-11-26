@@ -22,6 +22,7 @@ export interface SecretSummaryRow {
   rest: number;
   value_bytes: number;
   fields_json: string;
+  uris_json: string;
 }
 
 /**
@@ -41,7 +42,11 @@ export function listSecretSummaryRows(db: Database, limit: number): SecretSummar
                           WHEN j.type = 'text' THEN length(CAST(j.value AS BLOB))
                           ELSE 0
                         END)
-                        FROM json_each(secrets.data) j WHERE j.key <> 'type'), '{}') AS fields_json
+                        FROM json_each(secrets.data) j WHERE j.key <> 'type'), '{}') AS fields_json,
+              -- URIs are not secret (Bitwarden shows them on the item), so the
+              -- raw [{uri, match}] array is projected verbatim for agents.
+              COALESCE((SELECT j.value FROM json_each(secrets.data) j
+                        WHERE j.key = 'uris' AND j.type = 'array'), '[]') AS uris_json
        FROM secrets ORDER BY key LIMIT ?`,
     )
     .all(limit) as SecretSummaryRow[];

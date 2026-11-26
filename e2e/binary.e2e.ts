@@ -123,6 +123,7 @@ describe("compiled binary against a separate server process", () => {
         modes: unknown;
         valueBytes: number;
         fields: Record<string, number>;
+        uris?: { uri: string; match: string }[];
       }>;
 
       expect(entries.map((entry) => entry.key)).toEqual(
@@ -134,8 +135,13 @@ describe("compiled binary against a separate server process", () => {
           "e2e_login",
         ]),
       );
+      const allowedKeys = ["fields", "key", "modes", "type", "uris", "valueBytes"];
       for (const entry of entries) {
-        expect(Object.keys(entry).sort()).toEqual(["fields", "key", "modes", "type", "valueBytes"]);
+        const keys = Object.keys(entry).sort();
+        for (const key of keys) expect(allowedKeys).toContain(key);
+        expect(keys).toEqual(
+          expect.arrayContaining(["fields", "key", "modes", "type", "valueBytes"]),
+        );
       }
       const login = entries.find((entry) => entry.key === "e2e_login");
       expect(login?.type).toBe("login");
@@ -146,6 +152,7 @@ describe("compiled binary against a separate server process", () => {
         totp: 0,
         uris: 1,
       });
+      expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "startsWith" }]);
       expect(text).not.toContain("maskedValue");
       for (const value of Object.values(values)) expect(text).not.toContain(value);
 
