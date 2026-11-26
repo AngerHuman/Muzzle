@@ -7,8 +7,7 @@
  * prints the same kind of code on startup and rotates it every five minutes.
  */
 
-// Top-level `await` needs a module: this turns the CLI script into one.
-export {};
+import { formatPairingCode } from "../server/src/features/auth/pairing";
 
 // `localhost` (not 127.0.0.1) matches the server banner and the Vite default:
 // the session cookie is host-only, so the printed URL must be the same host
@@ -54,7 +53,7 @@ if (!response.ok) {
 
 const { code, expires_in } = (await response.json()) as { code: string; expires_in: number };
 const minutes = Math.max(1, Math.round(expires_in / 60));
-const pretty = code.replace(/(\d{3})(\d{3})/, "$1 $2");
+const pretty = formatPairingCode(code);
 
 console.log(`Pairing code (valid ${minutes} min, single use): ${pretty}`);
 console.log(`Open ${publicUrl}/login in a browser and enter the code.`);

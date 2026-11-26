@@ -4,6 +4,7 @@ import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/conf
 import { newRequestId, withAppContext } from "./core/context";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
 import { isApiPath, requestIp } from "./core/http/body";
+import { crossOrigin } from "./core/http/origin";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
@@ -122,15 +123,7 @@ interface ServerHandle {
 function crossSiteMutation(req: Request, url: URL, allowedOrigins: readonly string[]): boolean {
   if (req.method === "GET" || req.method === "HEAD") return false;
   if (!req.headers.get("cookie")) return false;
-
-  const origin = req.headers.get("origin");
-  if (origin === null) return false;
-  if (allowedOrigins.includes(origin)) return false;
-  try {
-    return new URL(origin).host !== url.host;
-  } catch {
-    return true;
-  }
+  return crossOrigin(req, url, allowedOrigins);
 }
 
 async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }): Promise<void> {

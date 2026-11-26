@@ -1,4 +1,5 @@
 import { readJsonObject } from "../../core/http/body";
+import { crossOrigin } from "../../core/http/origin";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
 import { normalizePairingCode, type PairingCodes } from "./pairing";
@@ -84,26 +85,8 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
 }
 
 /**
- * A cross-site page must not be able to redeem a code into the visitor's
- * browser (login CSRF): a public POST is fine without `Origin` (CLI), from
- * this origin, or from an origin the operator allowlisted in
- * MUZZLE_CORS_ORIGIN (that is what lets the Vite dev server on :5173 sign in
- * against a real Muzzle process). Anything else is rejected. Cookie-carrying
- * cross-site mutations are already blocked globally in the composition root.
- */
-function crossOrigin(req: Request, url: URL, allowedOrigins: readonly string[]): boolean {
-  const origin = req.headers.get("origin");
-  if (origin === null) return false;
-  if (allowedOrigins.includes(origin)) return false;
-  try {
-    return new URL(origin).host !== url.host;
-  } catch {
-    return true;
-  }
-}
-
-/**
- * Shared redeem pipeline for both public endpoints: origin check, guess
+ * Shared redeem pipeline for both public endpoints: origin check (login CSRF —
+ * a cross-site page must not redeem a code into the visitor's browser), guess
  * budget (429, before any body parsing — a banned client must not make the
  * server read megabytes), format check, single-use consume (401), then a
  * fresh admin session.
