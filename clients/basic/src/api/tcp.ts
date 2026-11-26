@@ -1,6 +1,6 @@
 import type { Config } from "../config";
 import type { EnclaveSession } from "../enclave/session";
-import { Api, type SecretSummary } from ".";
+import { Api, assertValidField, type SecretSummary } from ".";
 
 /**
  * Secrets ops over the live enclave TCP session (docs/protocol-v1.md "Ops v1").
@@ -46,8 +46,13 @@ export class TcpApi extends Api {
     });
   }
 
-  async get(key: string): Promise<string> {
-    const result = await this.request("secrets.get", { key });
+  async get(key: string, field?: string): Promise<string> {
+    if (field !== undefined) assertValidField(field);
+    // An old server ignores the unknown `field` param and answers with the
+    // primary field; only new servers honour it.
+    const params: Record<string, unknown> = { key };
+    if (field !== undefined) params.field = field;
+    const result = await this.request("secrets.get", params);
     return readValue(result, "secrets.get");
   }
 
@@ -65,9 +70,12 @@ export class TcpApi extends Api {
     envVar: string,
     command: string,
     args?: string[],
+    field?: string,
   ): Promise<string> {
+    if (field !== undefined) assertValidField(field);
     const params: Record<string, unknown> = { key, envVar, command };
     if (args !== undefined) params.args = args;
+    if (field !== undefined) params.field = field;
     const result = await this.request("secrets.inject", params);
     return readValue(result, "secrets.inject");
   }

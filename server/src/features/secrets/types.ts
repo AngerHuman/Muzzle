@@ -63,6 +63,34 @@ export type SecretData =
       licenseNumber?: string;
     };
 
+/** Every field a type can carry, in stable order — drives `secrets.list` metadata. */
+export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = {
+  text: ["value"],
+  note: ["value"],
+  login: ["username", "password", "totp", "uris"],
+  card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
+  identity: [
+    "title",
+    "firstName",
+    "middleName",
+    "lastName",
+    "address1",
+    "address2",
+    "address3",
+    "city",
+    "state",
+    "postalCode",
+    "country",
+    "company",
+    "email",
+    "phone",
+    "ssn",
+    "username",
+    "passportNumber",
+    "licenseNumber",
+  ],
+};
+
 /** The field revealed by default (and mirrored into the `value` column). */
 export function primaryFieldFor(type: SecretType): string {
   switch (type) {

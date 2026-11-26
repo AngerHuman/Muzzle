@@ -36,18 +36,28 @@
         "secrets": [
           {
             "key": "m_inject_only",
+            "type": "text",
             "modes": {
               "plain": false,
               "inject": true,
               "rest": false
+            },
+            "valueBytes": 13,
+            "fields": {
+              "value": 13
             }
           },
           {
             "key": "m_plain",
+            "type": "text",
             "modes": {
               "plain": true,
               "inject": false,
               "rest": false
+            },
+            "valueBytes": 7,
+            "fields": {
+              "value": 7
             }
           }
         ]
@@ -243,6 +253,80 @@
       "result": {
         "value": "inject-ok-value"
       }
+    }
+  },
+  {
+    "id": "inject.field_ok",
+    "secrets": [
+      {
+        "key": "m_inject_login",
+        "type": "login",
+        "data": {
+          "username": "inject-user@example.com",
+          "password": "inject-pw-value"
+        },
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_login",
+        "envVar": "SITE_USER",
+        "command": "sh",
+        "field": "username"
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "result": {
+        "value": "inject-user@example.com"
+      }
+    }
+  },
+  {
+    "id": "inject.field_not_found",
+    "secrets": [
+      {
+        "key": "m_inject_login2",
+        "type": "login",
+        "data": {
+          "password": "inject-pw-value-2"
+        },
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_login2",
+        "envVar": "SITE_TOTP",
+        "command": "sh",
+        "field": "totp"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request",
+      "details": {
+        "reason": "field",
+        "field": "totp"
+      },
+      "noValue": true
     }
   },
   {

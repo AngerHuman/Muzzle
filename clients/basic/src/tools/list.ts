@@ -1,12 +1,14 @@
 import { Tool } from ".";
 
 /**
- * Lists available secret keys and their enabled modes from the Muzzle server.
- * The server exposes `{key, modes}` only — never values, ids or scopes.
+ * Lists available secrets from the Muzzle server: key, type, enabled modes and
+ * per-field byte lengths (`fields`, `valueBytes` — 0 means empty). The server
+ * never sends values, ids or scopes.
  */
 export class ListSecretsTool extends Tool {
   name = "list_secrets";
-  description = "List available secret keys and their enabled modes";
+  description =
+    "List available secrets with their type, enabled modes and field lengths (never values)";
   inputSchema = {
     type: "object",
     properties: {},

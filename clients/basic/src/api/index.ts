@@ -6,14 +6,32 @@ export interface SecretModes {
   rest: boolean;
 }
 
-/** What `secrets.list` exposes: never a value, id or scope. */
+/**
+ * What `secrets.list` exposes: never a value, id or scope — only the key,
+ * modes, type and per-field byte lengths. `type`/`valueBytes`/`fields` are
+ * optional because a pre-typed server does not send them.
+ */
 export interface SecretSummary {
   key: string;
   modes: SecretModes;
+  type?: string;
+  valueBytes?: number;
+  fields?: Record<string, number>;
+}
+
+/** Same wire rule as the server: `/^[A-Za-z0-9_.-]{1,64}$/`. */
+export const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+export function assertValidField(field: string): void {
+  if (!FIELD_RE.test(field)) {
+    throw new Error(
+      "muzzle: field must be 1–64 chars of letters, numbers, dots, dashes or underscores",
+    );
+  }
 }
 
 export abstract class Api {
-  abstract get(key: string): Promise<string>;
+  abstract get(key: string, field?: string): Promise<string>;
 
   abstract list(): Promise<SecretSummary[]>;
 
@@ -22,6 +40,7 @@ export abstract class Api {
     envVar: string,
     command: string,
     args?: string[],
+    field?: string,
   ): Promise<string>;
 
   constructor(protected readonly config: Config) {}

@@ -190,15 +190,18 @@ function opSecretsList(db: Database, ctx: OpContext): void {
 
 const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
+/** `undefined` = absent (reveal the primary field), `null` = malformed. */
+function parseFieldParam(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  return typeof value === "string" && FIELD_RE.test(value) ? value : null;
+}
+
 function opSecretsGet(db: Database, ctx: OpContext): void {
   const key = parseSecretKey(ctx.params.key);
   // Optional `field` selects a typed payload field (e.g. "username" of a login);
   // without it the type's primary field is revealed.
-  const field = ctx.params.field;
-  if (
-    key === null ||
-    (field !== undefined && (typeof field !== "string" || !FIELD_RE.test(field)))
-  ) {
+  const field = parseFieldParam(ctx.params.field);
+  if (key === null || field === null) {
     sendOpErr(ctx.conn, ctx.opId, "bad_request");
     return;
   }
@@ -223,11 +226,13 @@ function isValidArgs(value: unknown): value is string[] | undefined {
 }
 
 function opSecretsInject(db: Database, ctx: OpContext): void {
-  const { key, envVar, command, args } = ctx.params;
+  const { key, envVar, command, args, field } = ctx.params;
   const parsedKey = parseSecretKey(key);
+  const parsedField = parseFieldParam(field);
 
   if (
     parsedKey === null ||
+    parsedField === null ||
     !isValidEnvVar(envVar) ||
     !isValidCommand(command) ||
     !isValidArgs(args)
@@ -236,7 +241,7 @@ function opSecretsInject(db: Database, ctx: OpContext): void {
     return;
   }
 
-  sendRevealed(db, ctx.conn, ctx.opId, parsedKey, "inject", command);
+  sendRevealed(db, ctx.conn, ctx.opId, parsedKey, "inject", command, parsedField);
 }
 
 /**

@@ -16,18 +16,34 @@ export function listSecretRows(db: Database): SecretRow[] {
 
 export interface SecretSummaryRow {
   key: string;
+  type: string;
   plain: number;
   inject: number;
   rest: number;
+  value_bytes: number;
+  fields_json: string;
 }
 
 /**
- * Projection used by `secrets.list`: deliberately never selects `value`, so
- * plaintext cannot leak into the ops response by construction.
+ * Projection used by `secrets.list`: deliberately never selects `value` or
+ * `data` as text — lengths are computed inside SQLite (`length(CAST(... AS
+ * BLOB))` for bytes, `json_array_length` for arrays), so plaintext cannot
+ * leak into the ops response by construction.
  */
 export function listSecretSummaryRows(db: Database, limit: number): SecretSummaryRow[] {
   return db
-    .query("SELECT key, plain, inject, rest FROM secrets ORDER BY key LIMIT ?")
+    .query(
+      `SELECT key, type, plain, inject, rest,
+              length(CAST(value AS BLOB)) AS value_bytes,
+              COALESCE((SELECT json_group_object(j.key,
+                        CASE
+                          WHEN j.type = 'array' THEN json_array_length(j.value)
+                          WHEN j.type = 'text' THEN length(CAST(j.value AS BLOB))
+                          ELSE 0
+                        END)
+                        FROM json_each(secrets.data) j WHERE j.key <> 'type'), '{}') AS fields_json
+       FROM secrets ORDER BY key LIMIT ?`,
+    )
     .all(limit) as SecretSummaryRow[];
 }
 

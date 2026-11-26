@@ -28,10 +28,22 @@ import {
 
 interface ContractSecret {
   key: string;
-  value: string;
+  value?: string;
+  type?: string;
+  data?: Record<string, unknown>;
   modes: { plain: boolean; inject: boolean; rest: boolean };
   allowedBins?: string[];
   allowedDomains?: string[];
+}
+
+/** Every plaintext string a fixture carries, for `noValue` leak checks. */
+function fixturePlaintexts(secret: ContractSecret): string[] {
+  const values: string[] = [];
+  if (typeof secret.value === "string") values.push(secret.value);
+  for (const value of Object.values(secret.data ?? {})) {
+    if (typeof value === "string") values.push(value);
+  }
+  return values;
 }
 
 interface ContractCorruption {
@@ -164,7 +176,19 @@ function checkResponse(vector: ContractVector, response: unknown, path: string):
     expect((response as OkFrame | ErrFrame).opId, `${path}.opId`).toBe(expected.opId);
   }
   if (expected.noValue) {
-    expect(JSON.stringify(response), `${path} must not carry a value`).not.toContain('"value"');
+    const payload = JSON.stringify(response);
+    for (const secret of vector.secrets ?? []) {
+      for (const plaintext of fixturePlaintexts(secret)) {
+        expect(payload, `${path} must not carry a value`).not.toContain(plaintext);
+      }
+    }
+    if ((response as OkFrame).type === "ok") {
+      const result = (response as OkFrame).result;
+      expect(
+        typeof result === "object" && result !== null && Object.hasOwn(result, "value"),
+        `${path}.result must not carry a value key`,
+      ).toBe(false);
+    }
   }
 }
 
