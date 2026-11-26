@@ -5,9 +5,11 @@ import { ListSecretsTool } from "./list";
 import { GetPlainSecretTool } from "./plain";
 
 class MockApi extends Api {
-  private readonly secrets: Record<string, string> = {
-    my_token: "top-secret-xyz",
+  private readonly secrets: Record<string, Record<string, string>> = {
+    my_token: { value: "top-secret-xyz" },
+    site_login: { username: "alice@example.com", password: "login-pw-value" },
   };
+  lastInjectField: string | undefined;
 
   constructor() {
     super({
@@ -19,32 +21,53 @@ class MockApi extends Api {
     });
   }
 
-  async get(key: string): Promise<string> {
-    const value = this.secrets[key];
-    if (value === undefined) throw new Error(`muzzle: not_found: Secret not found.`);
+  async get(key: string, field?: string): Promise<string> {
+    const fields = this.secrets[key];
+    if (fields === undefined) throw new Error(`muzzle: not_found: Secret not found.`);
+    const name = field ?? (fields.password !== undefined ? "password" : "value");
+    const value = fields[name];
+    if (value === undefined) throw new Error(`muzzle: bad_request: field "${name}" not present.`);
     return value;
   }
 
   async list(): Promise<SecretSummary[]> {
-    return Object.keys(this.secrets).map((key) => ({
+    return Object.entries(this.secrets).map(([key, fields]) => ({
       key,
+      type: key === "site_login" ? "login" : "text",
       modes: { plain: true, inject: true, rest: false },
+      valueBytes: Buffer.byteLength(fields.value ?? fields.password ?? "", "utf8"),
+      fields: Object.fromEntries(
+        Object.entries(fields).map(([name, value]) => [name, Buffer.byteLength(value, "utf8")]),
+      ),
     }));
   }
 
-  async getForInject(key: string): Promise<string> {
-    return this.get(key);
+  async getForInject(
+    key: string,
+    _envVar: string,
+    _command: string,
+    _args?: string[],
+    field?: string,
+  ): Promise<string> {
+    this.lastInjectField = field;
+    return this.get(key, field);
   }
 }
 
 describe("client tools", () => {
   const api = new MockApi();
 
-  test("list_secrets returns keys with modes", async () => {
+  test("list_secrets returns keys with modes and type metadata", async () => {
     const tool = new ListSecretsTool(api);
-    expect(await tool.execute()).toEqual([
-      { key: "my_token", modes: { plain: true, inject: true, rest: false } },
-    ]);
+    const result = (await tool.execute()) as SecretSummary[];
+    expect(result).toHaveLength(2);
+    const login = result.find((entry) => entry.key === "site_login");
+    expect(login?.type).toBe("login");
+    expect(login?.fields).toEqual({
+      username: Buffer.byteLength("alice@example.com", "utf8"),
+      password: Buffer.byteLength("login-pw-value", "utf8"),
+    });
+    expect(login?.modes).toEqual({ plain: true, inject: true, rest: false });
   });
 
   test("get_plain_secret returns value", async () => {
@@ -57,6 +80,38 @@ describe("client tools", () => {
     await expect(tool.execute({ key: "missing" })).rejects.toThrow(
       "muzzle: not_found: Secret not found.",
     );
+  });
+
+  test("get_plain_secret with field returns that field of a typed secret", async () => {
+    const tool = new GetPlainSecretTool(api);
+    expect(await tool.execute({ key: "site_login", field: "username" })).toBe("alice@example.com");
+    expect(await tool.execute({ key: "site_login" })).toBe("login-pw-value");
+    await expect(tool.execute({ key: "site_login", field: "totp" })).rejects.toThrow(
+      'field "totp" not present',
+    );
+  });
+
+  test("get_plain_secret rejects a malformed field before any round-trip", async () => {
+    const tool = new GetPlainSecretTool(api);
+    await expect(tool.execute({ key: "site_login", field: "bad field!" })).rejects.toThrow(
+      "field must be 1–64 chars",
+    );
+  });
+
+  test("inject_secret passes field through and redacts the field value", async () => {
+    const tool = new InjectSecretTool(api);
+    const result = await tool.execute({
+      key: "site_login",
+      field: "username",
+      envVar: "SITE_USER",
+      command: "sh",
+      args: ["-c", "echo user:$SITE_USER"],
+    });
+
+    expect(api.lastInjectField).toBe("username");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("user:[REDACTED]");
+    expect(result.stdout).not.toContain("alice@example.com");
   });
 
   test("inject_secret injects env var and redacts secret from stdout and stderr", async () => {

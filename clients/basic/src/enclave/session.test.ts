@@ -201,7 +201,15 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
         type: "ok",
         opId,
         result: {
-          secrets: [{ key: "my_token", modes: { plain: true, inject: false, rest: false } }],
+          secrets: [
+            {
+              key: "my_token",
+              type: "login",
+              modes: { plain: true, inject: false, rest: false },
+              valueBytes: 17,
+              fields: { username: 9, password: 17, totp: 0, uris: 1 },
+            },
+          ],
           total: 1,
           truncated: false,
         },
@@ -216,6 +224,21 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
         return;
       }
       if (params.key === "my_token") {
+        const field = params.field;
+        if (field === "username") {
+          send({ type: "ok", opId, result: { value: "fake-user" } });
+          return;
+        }
+        if (typeof field === "string") {
+          send({
+            type: "err",
+            opId,
+            code: "bad_request",
+            message: "Malformed operation request.",
+            details: { reason: "field", field },
+          });
+          return;
+        }
         send({ type: "ok", opId, result: { value: "fake-secret-value" } });
         return;
       }
@@ -663,14 +686,67 @@ describe("TcpApi over the enclave session", () => {
     expect(await api.get("my_token")).toBe("fake-secret-value");
   });
 
-  test("list returns key/modes summaries", async () => {
+  test("list returns key/modes summaries with type metadata", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
     expect(await api.list()).toEqual([
-      { key: "my_token", modes: { plain: true, inject: false, rest: false } },
+      {
+        key: "my_token",
+        type: "login",
+        modes: { plain: true, inject: false, rest: false },
+        valueBytes: 17,
+        fields: { username: 9, password: 17, totp: 0, uris: 1 },
+      },
     ]);
+  });
+
+  test("get with field sends params.field and returns the field value", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(await api.get("my_token", "username")).toBe("fake-user");
+    const op = hub.ops().at(-1);
+    expect(op?.method).toBe("secrets.get");
+    expect(op?.params).toEqual({ key: "my_token", field: "username" });
+  });
+
+  test("get without field sends no field param", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(await api.get("my_token")).toBe("fake-secret-value");
+    expect(hub.ops().at(-1)?.params).toEqual({ key: "my_token" });
+  });
+
+  test("a malformed field is rejected client-side without a round-trip", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    const before = hub.ops().length;
+    await expect(api.get("my_token", "bad field!")).rejects.toThrow("field must be 1–64 chars");
+    expect(hub.ops().length).toBe(before);
+  });
+
+  test("getForInject forwards field in secrets.inject params", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    expect(await api.getForInject("my_token", "SITE_USER", "sh", undefined, "username")).toBe(
+      "fake-user",
+    );
+    const op = hub.ops().at(-1);
+    expect(op?.params).toEqual({
+      key: "my_token",
+      envVar: "SITE_USER",
+      command: "sh",
+      field: "username",
+    });
   });
 
   test("getForInject sends secrets.inject and returns the value", async () => {

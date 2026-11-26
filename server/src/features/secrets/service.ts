@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { basename } from "node:path";
 import { HttpError } from "../../core/errors";
+import { isRecord } from "../../core/validation";
 import {
   countSecrets,
   deleteSecretRow,
@@ -16,6 +17,8 @@ import {
 import {
   primaryFieldFor,
   primaryFieldValue,
+  SECRET_FIELD_NAMES,
+  SECRET_TYPES,
   type SecretData,
   type SecretModes,
   type SecretRecord,
@@ -142,7 +145,12 @@ const MAX_LIST_ENTRIES = 512;
 
 export interface SecretSummary {
   key: string;
+  type: SecretType;
   modes: SecretModes;
+  /** UTF-8 byte length of the primary field (what `secrets.get` reveals by default). */
+  valueBytes: number;
+  /** Every field of the type → UTF-8 byte length (arrays: element count); 0 means empty. */
+  fields: Record<string, number>;
 }
 
 export interface SecretSummaryList {
@@ -160,14 +168,40 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
   const total = countSecrets(db);
 
   return {
-    secrets: rows.map((row) => ({
-      key: row.key,
-      modes: {
-        plain: row.plain === 1,
-        inject: row.inject === 1,
-        rest: row.rest === 1,
-      },
-    })),
+    secrets: rows.map((row) => {
+      const type = (SECRET_TYPES as readonly string[]).includes(row.type)
+        ? (row.type as SecretType)
+        : "text";
+      // Zero-fill every field of the type so agents can see which ones are
+      // empty, then overlay the measured lengths from the SQL projection.
+      const fields: Record<string, number> = {};
+      for (const name of SECRET_FIELD_NAMES[type]) fields[name] = 0;
+      try {
+        const parsed: unknown = JSON.parse(row.fields_json);
+        if (isRecord(parsed)) {
+          for (const [name, value] of Object.entries(parsed)) {
+            if (typeof value === "number") fields[name] = value;
+          }
+        }
+      } catch {
+        // A corrupt blob degrades to all-zero field lengths, never to a leak.
+      }
+      // The `value` column always mirrors the primary field, so its length is
+      // authoritative even when `data` is missing (legacy/direct inserts).
+      fields[primaryFieldFor(type)] = row.value_bytes;
+
+      return {
+        key: row.key,
+        type,
+        modes: {
+          plain: row.plain === 1,
+          inject: row.inject === 1,
+          rest: row.rest === 1,
+        },
+        valueBytes: row.value_bytes,
+        fields,
+      };
+    }),
     total,
     truncated: total > MAX_LIST_ENTRIES,
   };

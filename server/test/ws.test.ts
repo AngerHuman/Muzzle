@@ -424,7 +424,13 @@ describe("enclave ops", () => {
     const frame = await opResponse<OkFrame>(connection, 1);
     expect(frame.type).toBe("ok");
     const result = frame.result as {
-      secrets: Array<{ key: string; modes: Record<string, boolean> }>;
+      secrets: Array<{
+        key: string;
+        type: string;
+        modes: Record<string, boolean>;
+        valueBytes: number;
+        fields: Record<string, number>;
+      }>;
       total: number;
       truncated: boolean;
     };
@@ -434,10 +440,13 @@ describe("enclave ops", () => {
 
     const plain = result.secrets.find((entry) => entry.key === plainKey);
     expect(plain?.modes).toEqual({ plain: true, inject: false, rest: false });
+    // The un-frozen list shape also carries type and per-field byte lengths.
+    expect(plain?.type).toBe("text");
+    expect(plain?.valueBytes).toBe(Buffer.byteLength("list-plain-value", "utf8"));
+    expect(plain?.fields).toEqual({ value: Buffer.byteLength("list-plain-value", "utf8") });
 
     const payload = JSON.stringify(frame);
     for (const forbidden of [
-      "value",
       "maskedValue",
       "allowedDomains",
       "allowedBins",
@@ -448,7 +457,7 @@ describe("enclave ops", () => {
       expect(payload).not.toContain(forbidden);
     }
     for (const entry of result.secrets) {
-      expect(Object.keys(entry).sort()).toEqual(["key", "modes"]);
+      expect(Object.keys(entry).sort()).toEqual(["fields", "key", "modes", "type", "valueBytes"]);
     }
 
     connection.close();

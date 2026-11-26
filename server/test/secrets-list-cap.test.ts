@@ -31,7 +31,10 @@ describe("secrets.list summary cap", () => {
     // The page is ordered by key, so the last row of the 513 is not included.
     expect(keys.at(-1)).toBe("cap_0511");
     for (const entry of listing.secrets) {
-      expect(Object.keys(entry).sort()).toEqual(["key", "modes"]);
+      expect(Object.keys(entry).sort()).toEqual(["fields", "key", "modes", "type", "valueBytes"]);
+      expect(entry.type).toBe("text");
+      expect(entry.valueBytes).toBeGreaterThan(0);
+      expect(entry.fields).toEqual({ value: entry.valueBytes });
       expect(JSON.stringify(entry)).not.toContain("value-");
     }
   });

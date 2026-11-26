@@ -19,6 +19,8 @@ const values = {
   inject: `inject-${crypto.randomUUID()}`,
   gated: `gated-${crypto.randomUUID()}`,
   deniedInject: `denied-${crypto.randomUUID()}`,
+  loginUser: `user-${crypto.randomUUID()}@example.com`,
+  loginPassword: `pw-${crypto.randomUUID()}`,
 };
 
 const children = new Set<McpProcess>();
@@ -60,6 +62,17 @@ beforeAll(async () => {
     key: "e2e_denied_inject",
     value: values.deniedInject,
     modes: { plain: true, inject: false, rest: false },
+  });
+  await server.createSecret({
+    key: "e2e_login",
+    type: "login",
+    data: {
+      username: values.loginUser,
+      password: values.loginPassword,
+      uris: [{ uri: "https://example.com/login", match: "startsWith" }],
+    },
+    modes: { plain: true, inject: true, rest: false },
+    allowedBins: ["sh"],
   });
 
   primaryEnclave = await server.buildEnclave("primary");
@@ -104,15 +117,35 @@ describe("compiled binary against a separate server process", () => {
     "2. list_secrets exposes only key+modes; get_plain_secret enforces plain",
     async () => {
       const text = await primary.callTool("list_secrets");
-      const entries = JSON.parse(text) as Array<{ key: string; modes: unknown }>;
+      const entries = JSON.parse(text) as Array<{
+        key: string;
+        type: string;
+        modes: unknown;
+        valueBytes: number;
+        fields: Record<string, number>;
+      }>;
 
       expect(entries.map((entry) => entry.key)).toEqual(
-        expect.arrayContaining(["e2e_plain", "e2e_inject", "e2e_gated", "e2e_denied_inject"]),
+        expect.arrayContaining([
+          "e2e_plain",
+          "e2e_inject",
+          "e2e_gated",
+          "e2e_denied_inject",
+          "e2e_login",
+        ]),
       );
       for (const entry of entries) {
-        expect(Object.keys(entry).sort()).toEqual(["key", "modes"]);
+        expect(Object.keys(entry).sort()).toEqual(["fields", "key", "modes", "type", "valueBytes"]);
       }
-      expect(text).not.toContain('"value"');
+      const login = entries.find((entry) => entry.key === "e2e_login");
+      expect(login?.type).toBe("login");
+      expect(login?.valueBytes).toBe(Buffer.byteLength(values.loginPassword, "utf8"));
+      expect(login?.fields).toEqual({
+        username: Buffer.byteLength(values.loginUser, "utf8"),
+        password: Buffer.byteLength(values.loginPassword, "utf8"),
+        totp: 0,
+        uris: 1,
+      });
       expect(text).not.toContain("maskedValue");
       for (const value of Object.values(values)) expect(text).not.toContain(value);
 
@@ -120,6 +153,36 @@ describe("compiled binary against a separate server process", () => {
       await expect(primary.callTool("get_plain_secret", { key: "e2e_inject" })).rejects.toThrow(
         "mode_forbidden",
       );
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "2b. typed secrets: primary field by default, any field via `field`",
+    async () => {
+      // Default reveal of a login secret is its primary field (password).
+      expect(await primary.callTool("get_plain_secret", { key: "e2e_login" })).toBe(
+        values.loginPassword,
+      );
+      expect(
+        await primary.callTool("get_plain_secret", { key: "e2e_login", field: "username" }),
+      ).toBe(values.loginUser);
+      await expect(
+        primary.callTool("get_plain_secret", { key: "e2e_login", field: "totp" }),
+      ).rejects.toThrow("bad_request");
+
+      // inject_secret honours `field` too and redacts the revealed field value.
+      const raw = await primary.callTool("inject_secret", {
+        key: "e2e_login",
+        field: "username",
+        envVar: "SITE_USER",
+        command: "sh",
+        args: ["-c", 'printf "%s\\n" "$SITE_USER"'],
+      });
+      const result = JSON.parse(raw) as { exitCode: number; stdout: string };
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("[REDACTED]");
+      expect(result.stdout).not.toContain(values.loginUser);
     },
     TEST_TIMEOUT,
   );

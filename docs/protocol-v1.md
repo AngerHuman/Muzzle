@@ -144,8 +144,9 @@ Close-код политика клиента: `4401`/`4402`/`4403` — терм�
 пол `≥ heartbeatIntervalMs + 1`, иначе живой пир мог бы быть вытеснен между
 ping'ами.
 
-Клиент поставляет **статический** каталог инструментов (`get_plain_secret`,
-`list_secrets`, `inject_secret`) и проверяет `capabilities` на каждом вызове.
+Клиент поставляет **статический** каталог инструментов (`get_plain_secret` и
+`inject_secret` принимают опциональный `field` для типизированных секреток,
+`list_secrets` показывает type/fields/valueBytes) и проверяет `capabilities` на каждом вызове.
 `tools/list` от `capabilities` не перестраивается: MCP-клиенты кешируют список, а
 на старте сессия может быть ещё не готова — пустой список сломал бы запуск.
 Отсутствие `protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has
@@ -193,24 +194,31 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 ### Каталог методов M2
 
-| Метод            | params                       | result                                                        | Гейт                        |
-| ---------------- | ---------------------------- | ------------------------------------------------------------- | --------------------------- |
-| `secrets.list`   | `{}`                         | `{secrets:[{key,modes:{plain,inject,rest}}],total,truncated}` | нет                         |
-| `secrets.get`    | `{key,field?}`               | `{value}`                                                     | `plain=1`                   |
-| `secrets.inject` | `{key,envVar,command,args?}` | `{value}`                                                     | `inject=1` + `allowed_bins` |
+| Метод            | params                              | result                                                           | Гейт                        |
+| ---------------- | ----------------------------------- | ---------------------------------------------------------------- | --------------------------- |
+| `secrets.list`   | `{}`                                | `{secrets:[{key,type,modes,valueBytes,fields}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key,field?}`                      | `{value}`                                                        | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                        | `inject=1` + `allowed_bins` |
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
-  `allowedBins`, `updatedAt` — только `{key, modes}`. SQL-проекция вообще не
-  выбирает колонку `value`. Список ограничен 512 записями (`MAX_LIST_ENTRIES`,
-  сортировка по `key`); `total` — реальное число строк, `truncated = total > 512`.
+  `allowedBins`, `updatedAt`. Запись — `{key, type, modes, valueBytes, fields}`:
+  `valueBytes` — длина primary-поля в байтах, `fields` — все поля типа с
+  длиной значения в байтах (массивы, напр. `uris`, — числом элементов; `0` =
+  поле пустое). SQL-проекция не выбирает `value`/`data` как текст: длины
+  считаются в самом запросе (`length(CAST(... AS BLOB))`, `json_each`), так что
+  plaintext не может утечь в ops-ответ по построению. Список ограничен 512
+  записями (`MAX_LIST_ENTRIES`, сортировка по `key`); `total` — реальное число
+  строк, `truncated = total > 512`.
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.
 - У типизированных секреток (REST-поля `type`/`data`: `login`, `card`,
-  `identity`, `note`, `text`) `secrets.get` принимает опциональный `field`
-  (`/^[A-Za-z0-9_.-]{1,64}$/`); без него отдаётся primary-поле типа
-  (`password` для login, `number` для card, `username` для identity, `value`
-  для text/note). Неизвестное поле — `bad_request` с `details:{reason:"field",field}`.
+  `identity`, `note`, `text`) `secrets.get` и `secrets.inject` принимают
+  опциональный `field` (`/^[A-Za-z0-9_.-]{1,64}$/`); без него отдаётся
+  primary-поле типа (`password` для login, `number` для card, `username` для
+  identity, `value` для text/note). Неизвестное поле — `bad_request` с
+  `details:{reason:"field",field}`. Старый сервер без поддержки `field`
+  параметр просто игнорирует и отдаёт primary-поле.
 - `secrets.inject` отпускает значение только после проверки `command` против
   `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
   отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.

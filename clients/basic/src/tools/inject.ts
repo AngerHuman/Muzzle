@@ -1,3 +1,4 @@
+import { assertValidField } from "../api";
 import { Tool } from ".";
 
 interface InjectInput {
@@ -6,6 +7,7 @@ interface InjectInput {
   command: string;
   args?: string[];
   cwd?: string;
+  field?: string;
 }
 
 /** Per-stream cap on child output returned to the agent. */
@@ -55,17 +57,24 @@ export class InjectSecretTool extends Tool {
         type: "string",
         description: "Optional working directory",
       },
+      field: {
+        type: "string",
+        description:
+          "Optional field of a typed secret to inject instead of the primary one " +
+          '(e.g. "username" of a login). The revealed field value is redacted from output.',
+      },
     },
     required: ["key", "envVar", "command"],
   };
 
   async execute(input: unknown) {
-    const { key, envVar, command, args = [], cwd } = input as Partial<InjectInput>;
+    const { key, envVar, command, args = [], cwd, field } = input as Partial<InjectInput>;
     if (!key) throw new Error("key is required");
     if (!envVar) throw new Error("envVar is required");
     if (!command) throw new Error("command is required");
+    if (field !== undefined) assertValidField(field);
 
-    const secret = await this.api.getForInject(key, envVar, command, args);
+    const secret = await this.api.getForInject(key, envVar, command, args, field);
 
     const childEnv: Record<string, string> = {};
     if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
