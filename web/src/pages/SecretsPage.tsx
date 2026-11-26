@@ -6,7 +6,12 @@ import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../components/Ui";
 import { formatRelative } from "../format";
 import { Icon } from "../icons";
-import type { SecretDraft, SecretModes, SecretRecord } from "../shared/types";
+import {
+  SECRET_TYPE_LABELS,
+  type SecretDraft,
+  type SecretModes,
+  type SecretRecord,
+} from "../shared/types";
 
 type ModeKey = keyof SecretModes;
 type ModeFilter = "all" | ModeKey;
@@ -70,7 +75,11 @@ export function SecretsPage({ notify }: { notify: Notify }) {
 
       const haystack = [
         secret.key,
+        secret.type,
         secret.maskedValue,
+        ...Object.values(secret.maskedFields).flatMap((value) =>
+          typeof value === "string" ? [value] : [],
+        ),
         ...secret.allowedDomains,
         ...secret.allowedBins,
       ]
@@ -87,9 +96,8 @@ export function SecretsPage({ notify }: { notify: Notify }) {
     const editing = dialog?.secret ?? null;
 
     if (editing) {
-      // An empty value means "keep the stored one", so it is left out of the patch.
-      const { value, ...rest } = draft;
-      const updated = await updateSecret(editing.id, value === "" ? rest : draft);
+      // Empty fields are simply not sent: the server keeps the stored values.
+      const updated = await updateSecret(editing.id, draft);
 
       setSecrets((current) =>
         current
@@ -282,8 +290,14 @@ export function SecretsPage({ notify }: { notify: Notify }) {
                             <Icon name="key" size={16} />
                           </span>
                           <span className="secret-cell__copy">
-                            <span className="secret-cell__key">{secret.key}</span>
-                            <span className="secret-cell__value">{secret.maskedValue}</span>
+                            <span className="secret-cell__key">
+                              {secret.key}
+                              <span className="type-badge">{SECRET_TYPE_LABELS[secret.type]}</span>
+                            </span>
+                            <span className="secret-cell__value">
+                              {secret.maskedValue}
+                              {visibleSummary(secret) ? ` · ${visibleSummary(secret)}` : ""}
+                            </span>
                           </span>
                         </div>
                       </td>
@@ -404,6 +418,20 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       />
     </div>
   );
+}
+
+/** Non-sensitive payload fields (username, URIs, brand…) shown next to the masked value. */
+function visibleSummary(secret: SecretRecord): string {
+  return Object.entries(secret.maskedFields)
+    .filter(([name, value]) => {
+      if (name === "type") return false;
+      if (Array.isArray(value)) return value.length > 0;
+      return typeof value === "string" && value !== "" && !value.includes("•");
+    })
+    .map(([name, value]) =>
+      Array.isArray(value) ? `${name}: ${value.length}` : `${name}: ${value}`,
+    )
+    .join(", ");
 }
 
 function ModeState({ label, enabled }: { label: string; enabled: boolean }) {

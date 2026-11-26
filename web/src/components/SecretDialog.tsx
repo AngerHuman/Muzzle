@@ -2,7 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ApiError } from "../api";
 import { Icon } from "../icons";
-import type { SecretDraft, SecretModes, SecretRecord } from "../shared/types";
+import {
+  primaryFieldFor,
+  SECRET_FIELDS,
+  SECRET_TYPE_LABELS,
+  SECRET_TYPES,
+  type SecretDraft,
+  type SecretModes,
+  type SecretRecord,
+  type SecretType,
+} from "../shared/types";
 
 const MODE_OPTIONS: { key: keyof SecretModes; label: string; description: string }[] = [
   { key: "plain", label: "Plain", description: "Raw value is handed to the agent" },
@@ -28,6 +37,31 @@ function scopeText(items: string[]): string {
   return items.join(", ");
 }
 
+/** Visible (unmasked) string fields of a stored record, keyed by field name. */
+function visibleFieldsOf(secret: SecretRecord | null): Record<string, string> {
+  if (!secret) return {};
+  const visible: Record<string, string> = {};
+  for (const [name, value] of Object.entries(secret.maskedFields)) {
+    if (name === "type" || name === "uris") continue;
+    if (typeof value === "string" && value !== "" && !value.includes("•")) {
+      visible[name] = value;
+    }
+  }
+  return visible;
+}
+
+function urisTextOf(secret: SecretRecord | null): string {
+  if (!secret) return "";
+  const uris = secret.maskedFields.uris;
+  if (!Array.isArray(uris)) return "";
+  return uris
+    .map((entry) =>
+      typeof entry === "object" && entry !== null && "uri" in entry ? String(entry.uri) : "",
+    )
+    .filter((uri) => uri !== "")
+    .join("\n");
+}
+
 interface Props {
   open: boolean;
   /** `null` creates a new secret; a record edits it. */
@@ -39,7 +73,9 @@ interface Props {
 export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const editing = secret !== null;
   const [key, setKey] = useState("");
-  const [value, setValue] = useState("");
+  const [type, setType] = useState<SecretType>("text");
+  const [fields, setFields] = useState<Record<string, string>>({});
+  const [uris, setUris] = useState("");
   const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: true });
   const [domains, setDomains] = useState("");
   const [bins, setBins] = useState("");
@@ -50,8 +86,13 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   useEffect(() => {
     if (!open) return;
 
+    const storedType = secret?.type ?? "text";
     setKey(secret?.key ?? "");
-    setValue("");
+    setType(storedType);
+    // On edit only the visible fields can be prefilled; sensitive fields stay
+    // blank and an empty input means "keep the stored value".
+    setFields(editing ? visibleFieldsOf(secret ?? null) : {});
+    setUris(editing ? urisTextOf(secret ?? null) : "");
     setModes(secret?.modes ?? { plain: false, inject: true, rest: true });
     setDomains(scopeText(secret?.allowedDomains ?? []));
     setBins(scopeText(secret?.allowedBins ?? []));
@@ -60,7 +101,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
 
     const timer = window.setTimeout(() => keyRef.current?.focus(), 80);
     return () => window.clearTimeout(timer);
-  }, [open, secret]);
+  }, [open, secret, editing]);
 
   useEffect(() => {
     if (!open) return;
@@ -81,6 +122,13 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
 
   if (!open) return null;
 
+  const fieldDefs = SECRET_FIELDS[type];
+
+  function setField(name: string, value: string) {
+    setFields((current) => ({ ...current, [name]: value }));
+    if (error) setError(null);
+  }
+
   function toggleMode(mode: keyof SecretModes) {
     setModes((current) => ({ ...current, [mode]: !current[mode] }));
     if (error) setError(null);
@@ -99,9 +147,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       return;
     }
 
-    const cleanValue = value.trim();
-    if (!editing && cleanValue === "") {
-      setError("A secret needs a value.");
+    const primary = primaryFieldFor(type);
+    if (!editing && (fields[primary]?.trim() ?? "") === "") {
+      setError(`A ${SECRET_TYPE_LABELS[type].toLowerCase()} secret needs a ${primary}.`);
       return;
     }
 
@@ -118,7 +166,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     try {
       await onSubmit({
         key: cleanKey,
-        value: cleanValue,
+        type,
+        fields,
+        uris,
         modes,
         allowedDomains: parsedDomains,
         allowedBins: parsedBins,
@@ -189,28 +239,85 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
           </div>
 
           <div className="field">
-            <label className="field__label" htmlFor="secret-value">
-              Value
+            <label className="field__label" htmlFor="secret-type">
+              Type
             </label>
-            <input
-              id="secret-value"
-              className="input input--mono"
-              type="password"
-              value={value}
-              onChange={(event) => {
-                setValue(event.target.value);
-                if (error) setError(null);
-              }}
-              placeholder={editing ? `${secret?.maskedValue ?? ""} (unchanged)` : "sk-…"}
-              autoComplete="off"
-              spellCheck={false}
-            />
+            <div className="select-wrap">
+              <select
+                id="secret-type"
+                className="select"
+                value={type}
+                disabled={editing}
+                onChange={(event) => {
+                  setType(event.target.value as SecretType);
+                  setFields({});
+                  setUris("");
+                  if (error) setError(null);
+                }}
+              >
+                {SECRET_TYPES.map((option) => (
+                  <option key={option} value={option}>
+                    {SECRET_TYPE_LABELS[option]}
+                  </option>
+                ))}
+              </select>
+              <Icon name="chevron-down" size={16} />
+            </div>
             <span className="field__hint">
               {editing
-                ? "Leave blank to keep the stored value. It is never shown again."
-                : "Up to 64 KiB. The gateway masks it after saving."}
+                ? "The type of an existing secret cannot be changed."
+                : "Login keeps username, password, TOTP and URIs together in one entry."}
             </span>
           </div>
+
+          <div className="field-row field-row--stacked">
+            {fieldDefs.map((field) => (
+              <div className="field" key={field.name}>
+                <label className="field__label" htmlFor={`secret-field-${field.name}`}>
+                  {field.label}
+                  {field.primary ? " *" : ""}
+                </label>
+                <input
+                  id={`secret-field-${field.name}`}
+                  className={`input ${field.mono ? "input--mono" : ""}`}
+                  type={field.secret ? "password" : "text"}
+                  value={fields[field.name] ?? ""}
+                  onChange={(event) => setField(field.name, event.target.value)}
+                  placeholder={
+                    editing
+                      ? field.secret
+                        ? "unchanged"
+                        : (fields[field.name] ?? field.placeholder ?? "")
+                      : (field.placeholder ?? "")
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+            ))}
+          </div>
+
+          {type === "login" ? (
+            <div className="field">
+              <label className="field__label" htmlFor="secret-uris">
+                URIs
+              </label>
+              <textarea
+                id="secret-uris"
+                className="input input--mono input--area"
+                value={uris}
+                onChange={(event) => {
+                  setUris(event.target.value);
+                  if (error) setError(null);
+                }}
+                placeholder={"https://example.com/login\nhttps://app.example.com"}
+                autoComplete="off"
+                spellCheck={false}
+                rows={3}
+              />
+              <span className="field__hint">One per line; used for autofill matching.</span>
+            </div>
+          ) : null}
 
           <fieldset className="field field--modes">
             <legend className="field__label">Access modes</legend>

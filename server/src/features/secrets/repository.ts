@@ -1,14 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
 import type { SecretRow } from "./types";
-import {
-  parseSecretData,
-  primaryFieldValue,
-  type SecretData,
-  type SecretType,
-  withPrimaryField,
-} from "./types";
-import type { ValidatedSecretCreate, ValidatedSecretPatch } from "./validation";
+import { parseSecretData, primaryFieldValue, type SecretData } from "./types";
+import type { ResolvedSecretPatch, ValidatedSecretCreate } from "./validation";
 
 const SECRET_SELECT = `
   SELECT id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins,
@@ -86,7 +80,7 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
 export function updateSecretRow(
   db: Database,
   row: SecretRow,
-  patch: ValidatedSecretPatch,
+  patch: ResolvedSecretPatch,
 ): SecretRow {
   const columns: string[] = [];
   const values: Array<string | number> = [];
@@ -96,21 +90,10 @@ export function updateSecretRow(
     values.push(patch.key);
   }
 
-  // `data`/`type`/`value` are resolved together so the `value` column always
-  // mirrors the primary field of the resulting payload.
-  if (patch.type !== undefined || patch.data !== undefined || patch.value !== undefined) {
-    const type: SecretType = patch.type ?? (row.type as SecretType);
-    let data = patch.data ?? rowSecretData(row);
-    if (patch.data !== undefined && patch.data.type !== type) {
-      // Validation guarantees data matches the target type; keep the invariant
-      // explicit for direct repository callers.
-      data = { ...patch.data, type } as SecretData;
-    }
-    if (patch.value !== undefined) data = withPrimaryField(data, patch.value);
-
-    columns.push("value = ?", "type = ?", "data = ?");
-    values.push(primaryFieldValue(data), type, JSON.stringify(data));
-  }
+  // `type`/`data` arrive fully resolved (merged + validated by the service), so
+  // the `value` column always mirrors the primary field of the final payload.
+  columns.push("value = ?", "type = ?", "data = ?");
+  values.push(primaryFieldValue(patch.data), patch.type, JSON.stringify(patch.data));
 
   if (patch.modes !== undefined) {
     columns.push("plain = ?", "inject = ?", "rest = ?");

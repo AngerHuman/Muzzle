@@ -22,7 +22,12 @@ import {
   type SecretRow,
   type SecretType,
 } from "./types";
-import type { ValidatedSecretCreate, ValidatedSecretPatch } from "./validation";
+import {
+  type ResolvedSecretPatch,
+  type ValidatedSecretCreate,
+  type ValidatedSecretPatch,
+  validateSecretData,
+} from "./validation";
 
 const KNOWN_PREFIXES = ["sk-proj-", "sk-", "ghp_", "xoxb-"];
 
@@ -183,6 +188,28 @@ export function createSecret(db: Database, input: ValidatedSecretCreate): Secret
   }
 }
 
+/**
+ * Merges a wire-level patch with the stored payload: `data` fields are applied
+ * on top of the existing ones (absent means "unchanged"), `value` rewrites the
+ * primary field, and a type change replaces the payload wholesale (the wire
+ * validator requires a full `data` in that case). The merged payload is then
+ * validated as a whole, so a patch can never leave the record invalid.
+ */
+function resolvePatch(row: SecretRow, patch: ValidatedSecretPatch): ResolvedSecretPatch {
+  const type = patch.type ?? (row.type as SecretType);
+
+  let data: SecretData;
+  if (patch.type !== undefined && patch.type !== row.type) {
+    data = validateSecretData(type, patch.data ?? {});
+  } else {
+    const merged: Record<string, unknown> = { ...rowSecretData(row), ...(patch.data ?? {}) };
+    if (patch.value !== undefined) merged[primaryFieldFor(type)] = patch.value;
+    data = validateSecretData(type, merged);
+  }
+
+  return { ...patch, type, data };
+}
+
 export function updateSecret(
   db: Database,
   row: SecretRow,
@@ -196,7 +223,7 @@ export function updateSecret(
   }
 
   try {
-    return toSecretRecord(updateSecretRow(db, row, patch));
+    return toSecretRecord(updateSecretRow(db, row, resolvePatch(row, patch)));
   } catch (error) {
     if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
       throw new HttpError(409, `A secret with key "${patch.key ?? row.key}" already exists.`);

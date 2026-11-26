@@ -21,10 +21,23 @@ export interface ValidatedSecretCreate {
 export interface ValidatedSecretPatch {
   key?: string;
   type?: SecretType;
-  /** Already validated against the target type (patch type, else current). */
-  data?: SecretData;
-  /** Shorthand for the primary field of the target type; merged by the repository. */
+  /**
+   * Partial payload: only the present fields are checked here; the service
+   * merges them with the stored `data` and validates the result as a whole.
+   */
+  data?: Record<string, unknown>;
+  /** Shorthand for the primary field of the target type; merged by the service. */
   value?: string;
+  modes?: Partial<SecretModes>;
+  allowedDomains?: string[];
+  allowedBins?: string[];
+}
+
+/** Resolved patch handed to the repository: type and data are final. */
+export interface ResolvedSecretPatch {
+  key?: string;
+  type: SecretType;
+  data: SecretData;
   modes?: Partial<SecretModes>;
   allowedDomains?: string[];
   allowedBins?: string[];
@@ -204,6 +217,29 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
   return data;
 }
 
+/**
+ * Lenient per-field check for PATCH payloads: every present field must be a
+ * valid value, but required fields may be absent — they are inherited from the
+ * stored payload during the merge and the merged result is fully validated.
+ */
+export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
+  if (!isRecord(raw)) invalid("Secret data must be an object.");
+
+  for (const [name, value] of Object.entries(raw)) {
+    if (name === "uris") {
+      readUris(value);
+      continue;
+    }
+    if (typeof value !== "string" || value.length === 0) {
+      invalid(`Field "${name}" must be a non-empty string.`);
+    }
+    if (Buffer.byteLength(value, "utf8") > MAX_FIELD_BYTES) {
+      invalid(`Field "${name}" must be at most 64 KiB.`);
+    }
+  }
+  return raw;
+}
+
 function readModes(value: unknown, defaults: SecretModes): SecretModes {
   if (value === undefined) return { ...defaults };
   return { ...defaults, ...readModesPatch(value) };
@@ -299,7 +335,7 @@ export function validateSecretPatch(
     }
   }
   if ("data" in body) {
-    patch.data = validateSecretData(patch.type ?? currentType, body.data);
+    patch.data = validateSecretDataPatch(body.data);
   }
 
   return patch;
