@@ -122,6 +122,66 @@ describe("secrets API", () => {
     expect(anonymous.status).toBe(401);
   });
 
+  test("typed login secret: create with data, masked fields, no plaintext leak", async () => {
+    const key = `login_${crypto.randomUUID().slice(0, 8)}`;
+    const created = await createSecret({
+      key,
+      type: "login",
+      data: {
+        username: "alice@example.com",
+        password: "sk-proj-typed-secret-pw",
+        uris: [{ uri: "https://example.com", match: "exact" }],
+      },
+    });
+    expect(created.response.status).toBe(201);
+    const record = created.record;
+    if (!record) return;
+
+    expect(record.type).toBe("login");
+    expect(record.maskedValue).toBe("sk-proj-••••••••");
+    expect(record.maskedFields).toEqual({
+      username: "alice@example.com",
+      password: "sk-proj-••••••••",
+      uris: [{ uri: "https://example.com", match: "exact" }],
+    });
+
+    const response = await ctx.api("/api/secrets");
+    const text = await response.text();
+    expect(text).not.toContain("typed-secret-pw");
+
+    const patched = await ctx.api(`/api/secrets/${record.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        data: { type: "login", password: "ghp_rotated-token-123", username: "alice" },
+      }),
+    });
+    expect(patched.status).toBe(200);
+    const updated = (await patched.json()) as SecretRecord;
+    expect(updated.maskedValue).toBe("ghp_••••••••");
+    expect(updated.maskedFields).toEqual({ password: "ghp_••••••••", username: "alice" });
+
+    // `value` sugar maps onto the card primary field (number), so it is valid…
+    const cardViaValue = await createSecret({
+      key: `${key}_card`,
+      type: "card",
+      value: "4242424242424242",
+    });
+    expect(cardViaValue.response.status).toBe(201);
+    expect(cardViaValue.record?.type).toBe("card");
+    // …but a card payload without `number` is a 422.
+    const badCard = await createSecret({
+      key: `${key}_bad`,
+      type: "card",
+      data: { brand: "visa" },
+    });
+    expect(badCard.response.status).toBe(422);
+
+    if (cardViaValue.record) {
+      await ctx.api(`/api/secrets/${cardViaValue.record.id}`, { method: "DELETE" });
+    }
+    await ctx.api(`/api/secrets/${record.id}`, { method: "DELETE" });
+  });
+
   test("DELETE /api/secrets is 405 with Allow: GET, POST", async () => {
     const response = await ctx.api("/api/secrets", { method: "DELETE" });
     expect(response.status).toBe(405);

@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openDatabase } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import {
@@ -7,10 +11,11 @@ import {
   getSecretRow,
   listSecrets,
   maskSecretValue,
+  revealSecret,
   toSecretRecord,
   updateSecret,
 } from "./service";
-import type { SecretRow } from "./types";
+import type { SecretRow, SecretType } from "./types";
 import { validateSecretCreate, validateSecretPatch } from "./validation";
 
 describe("secret masking", () => {
@@ -29,6 +34,8 @@ describe("secret masking", () => {
       id: "sec_test",
       key: "demo_key",
       value: "sk-proj-super-secret",
+      type: "text",
+      data: JSON.stringify({ type: "text", value: "sk-proj-super-secret" }),
       plain: 0,
       inject: 1,
       rest: 1,
@@ -41,7 +48,9 @@ describe("secret masking", () => {
     expect(toSecretRecord(row)).toEqual({
       id: "sec_test",
       key: "demo_key",
+      type: "text",
       maskedValue: "sk-proj-••••••••",
+      maskedFields: { value: "sk-proj-••••••••" },
       modes: { plain: false, inject: true, rest: true },
       allowedDomains: ["example.com"],
       allowedBins: ["curl"],
@@ -92,6 +101,190 @@ describe("secret service", () => {
       expect(() => deleteSecret(db, "sec_missing")).toThrow("Secret not found.");
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("typed secrets", () => {
+  test("login payload: masked fields, primary value column, field-gated reveal", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const created = createSecret(
+        db,
+        validateSecretCreate({
+          key: "site_login",
+          type: "login",
+          data: {
+            username: "alice@example.com",
+            password: "sk-proj-hunter2hunter2",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [{ uri: "https://example.com/login", match: "startsWith" }],
+          },
+          modes: { plain: true, inject: true, rest: true },
+        }),
+      );
+
+      expect(created.type).toBe("login");
+      expect(created.maskedValue).toBe("sk-proj-••••••••");
+      expect(created.maskedFields).toEqual({
+        username: "alice@example.com",
+        password: "sk-proj-••••••••",
+        totp: "••••••••3PXP",
+        uris: [{ uri: "https://example.com/login", match: "startsWith" }],
+      });
+
+      const row = getSecretRow(db, created.id);
+      expect(row?.value).toBe("sk-proj-hunter2hunter2");
+      expect(row?.type).toBe("login");
+
+      // Default reveal is the primary field (password); `field` selects others.
+      expect(revealSecret(db, "site_login", "plain")).toEqual({ value: "sk-proj-hunter2hunter2" });
+      expect(revealSecret(db, "site_login", "plain", undefined, "username")).toEqual({
+        value: "alice@example.com",
+      });
+      expect(revealSecret(db, "site_login", "plain", undefined, "totp")).toEqual({
+        value: "JBSWY3DPEHPK3PXP",
+      });
+      expect(revealSecret(db, "site_login", "plain", undefined, "nope")).toEqual({
+        error: "field_not_found",
+        field: "nope",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("flat value shorthand maps onto the primary field of the type", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const created = createSecret(
+        db,
+        validateSecretCreate({
+          key: "card_via_value",
+          type: "card",
+          value: "4242424242424242",
+          modes: { plain: true, inject: true, rest: true },
+        }),
+      );
+      expect(created.type).toBe("card");
+      expect(created.maskedFields).toEqual({ number: "••••••••4242" });
+      expect(revealSecret(db, "card_via_value", "plain")).toEqual({ value: "4242424242424242" });
+
+      const row = getSecretRow(db, created.id);
+      if (!row) throw new Error("missing row");
+      const patched = updateSecret(
+        db,
+        row,
+        validateSecretPatch(
+          { data: { type: "card", number: "4111111111111111", code: "123" } },
+          row.type as SecretType,
+        ),
+      );
+      expect(patched.maskedFields).toEqual({ number: "••••••••1111", code: "••••••••" });
+      expect(revealSecret(db, "card_via_value", "plain", undefined, "code")).toEqual({
+        value: "123",
+      });
+
+      // `value` sugar on patch rewrites the primary field and the value column.
+      const repacked = updateSecret(
+        db,
+        getSecretRow(db, created.id) as SecretRow,
+        validateSecretPatch({ value: "5555555555554444" }, "card"),
+      );
+      expect(repacked.maskedValue).toBe("••••••••4444");
+      expect(revealSecret(db, "card_via_value", "plain")).toEqual({ value: "5555555555554444" });
+      // Non-primary fields survive a value-only patch.
+      expect(revealSecret(db, "card_via_value", "plain", undefined, "code")).toEqual({
+        value: "123",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("mode enforcement still precedes field resolution", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "denied",
+          type: "login",
+          data: { password: "pw", username: "bob" },
+          modes: { plain: false, inject: false, rest: false },
+        }),
+      );
+      expect(revealSecret(db, "denied", "plain", undefined, "username")).toEqual({
+        error: "mode_forbidden",
+        mode: "plain",
+      });
+      expect(revealSecret(db, "denied", "inject", "sh", "username")).toEqual({
+        error: "mode_forbidden",
+        mode: "inject",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("validation rejects bad typed payloads", () => {
+    expect(() =>
+      validateSecretCreate({ key: "k", type: "login", data: { username: "x" } }),
+    ).toThrow();
+    expect(() =>
+      validateSecretCreate({
+        key: "k",
+        type: "login",
+        data: { password: "p", uris: [{ uri: "u", match: "bogus" }] },
+      }),
+    ).toThrow();
+    expect(() => validateSecretCreate({ key: "k", type: "identity", data: {} })).toThrow();
+    expect(() => validateSecretCreate({ key: "k", type: "wat", value: "v" })).toThrow();
+    expect(() =>
+      validateSecretCreate({ key: "k", value: "v", data: { type: "text", value: "v" } }),
+    ).toThrow();
+    // Changing type without a matching data payload is a 422.
+    expect(() => validateSecretPatch({ type: "card" }, "login")).toThrow();
+  });
+
+  test("migrates a legacy database: old rows become text secrets with mirrored data", () => {
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-migration-"));
+    try {
+      const path = join(dir, "legacy.db");
+      const legacy = new Database(path, { create: true });
+      legacy.exec(`
+        CREATE TABLE secrets (
+          id TEXT PRIMARY KEY,
+          key TEXT NOT NULL UNIQUE,
+          value TEXT NOT NULL,
+          plain INTEGER NOT NULL DEFAULT 0,
+          inject INTEGER NOT NULL DEFAULT 1,
+          rest INTEGER NOT NULL DEFAULT 1,
+          allowed_domains TEXT NOT NULL DEFAULT '[]',
+          allowed_bins TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      legacy
+        .query(
+          "INSERT INTO secrets (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at) VALUES ('sec_a', 'old_key', 'old-secret-value', 0, 1, 1, '[]', '[]', '2026-01-01', '2026-01-01')",
+        )
+        .run();
+      legacy.close();
+
+      const db = openDatabase(path);
+      try {
+        const row = getSecretRow(db, "sec_a");
+        expect(row?.type).toBe("text");
+        expect(JSON.parse(row?.data ?? "{}")).toEqual({ type: "text", value: "old-secret-value" });
+        expect(revealSecret(db, "old_key", "inject", "sh")).toEqual({ value: "old-secret-value" });
+        expect(toSecretRecord(row as SecretRow).type).toBe("text");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

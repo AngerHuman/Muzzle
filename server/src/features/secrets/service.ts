@@ -10,9 +10,18 @@ import {
   insertSeedSecretRows,
   listSecretRows,
   listSecretSummaryRows,
+  rowSecretData,
   updateSecretRow,
 } from "./repository";
-import type { SecretModes, SecretRecord, SecretRow } from "./types";
+import {
+  primaryFieldFor,
+  primaryFieldValue,
+  type SecretData,
+  type SecretModes,
+  type SecretRecord,
+  type SecretRow,
+  type SecretType,
+} from "./types";
 import type { ValidatedSecretCreate, ValidatedSecretPatch } from "./validation";
 
 const KNOWN_PREFIXES = ["sk-proj-", "sk-", "ghp_", "xoxb-"];
@@ -75,17 +84,43 @@ function parseAllowedBins(raw: string): AllowedBins {
   return { kind: "list", bins: parsed };
 }
 
+/**
+ * Fields masked in the public record per type; everything else (usernames,
+ * URIs, card brand, names, addresses) is shown verbatim.
+ */
+const SENSITIVE_FIELDS: Record<SecretType, readonly string[]> = {
+  text: ["value"],
+  note: ["value"],
+  login: ["password", "totp"],
+  card: ["number", "code"],
+  identity: ["ssn", "passportNumber", "licenseNumber"],
+};
+
+function maskSecretFields(data: SecretData): Record<string, unknown> {
+  const sensitive = new Set(SENSITIVE_FIELDS[data.type]);
+  const masked: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(data)) {
+    if (field === "type") continue;
+    masked[field] =
+      typeof value === "string" && sensitive.has(field) ? maskSecretValue(value) : value;
+  }
+  return masked;
+}
+
 export function toSecretRecord(row: SecretRow): SecretRecord {
   const modes: SecretModes = {
     plain: row.plain === 1,
     inject: row.inject === 1,
     rest: row.rest === 1,
   };
+  const data = rowSecretData(row);
 
   return {
     id: row.id,
     key: row.key,
-    maskedValue: maskSecretValue(row.value),
+    type: data.type,
+    maskedValue: maskSecretValue(primaryFieldValue(data)),
+    maskedFields: maskSecretFields(data),
     modes,
     allowedDomains: parseList(row.allowed_domains),
     allowedBins: parseList(row.allowed_bins),
@@ -184,6 +219,7 @@ export type SecretRevealResult =
   | { error: "not_found" }
   | { error: "mode_forbidden"; mode: "plain" | "inject" }
   | { error: "bin_not_allowed"; command: string }
+  | { error: "field_not_found"; field: string }
   | { error: "scope_corrupt" };
 
 /**
@@ -200,12 +236,18 @@ export function revealSecret(
   key: string,
   mode: "plain" | "inject",
   command?: string,
+  field?: string,
 ): SecretRevealResult {
   const row = getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
 
   if (mode === "plain" && row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
-  if (mode === "plain") return { value: row.value };
+  if (mode === "plain") {
+    const target = field ?? primaryFieldFor(row.type as SecretType);
+    const value = (rowSecretData(row) as Record<string, unknown>)[target];
+    if (typeof value !== "string") return { error: "field_not_found", field: target };
+    return { value };
+  }
 
   if (row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
 
@@ -215,12 +257,18 @@ export function revealSecret(
   // An empty `allowed_bins` is allow-all (the seed-import contract); a list
   // rejects any path outright and otherwise matches on the basename only.
   const commandText = command ?? "";
-  if (allowed.kind !== "list") return { value: row.value };
+  const data = rowSecretData(row) as Record<string, unknown>;
+  const target = field ?? primaryFieldFor(row.type as SecretType);
+  const value = data[target];
+  const resolve = (): SecretRevealResult =>
+    typeof value === "string" ? { value } : { error: "field_not_found", field: target };
+
+  if (allowed.kind !== "list") return resolve();
   if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
   const binary = basename(commandText);
   if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
 
-  return { value: row.value };
+  return resolve();
 }
 
 /**

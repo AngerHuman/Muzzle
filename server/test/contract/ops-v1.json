@@ -146,6 +146,74 @@
     }
   },
   {
+    "id": "get.field_ok",
+    "secrets": [
+      {
+        "key": "m_login",
+        "type": "login",
+        "data": {
+          "username": "alice@example.com",
+          "password": "login-secret-pw"
+        },
+        "modes": {
+          "plain": true,
+          "inject": false,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_login",
+        "field": "username"
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "result": {
+        "value": "alice@example.com"
+      }
+    }
+  },
+  {
+    "id": "get.field_not_found",
+    "secrets": [
+      {
+        "key": "m_login2",
+        "type": "login",
+        "data": {
+          "password": "login-secret-pw-2"
+        },
+        "modes": {
+          "plain": true,
+          "inject": false,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_login2",
+        "field": "totp"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request",
+      "details": {
+        "reason": "field",
+        "field": "totp"
+      },
+      "noValue": true
+    }
+  },
+  {
     "id": "inject.ok",
     "secrets": [
       {

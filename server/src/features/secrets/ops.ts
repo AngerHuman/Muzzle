@@ -151,6 +151,9 @@ function sendRevealError(
         command: revealed.command,
       });
       return;
+    case "field_not_found":
+      sendOpErr(conn, opId, "bad_request", { reason: "field", field: revealed.field });
+      return;
     case "scope_corrupt":
       console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
       sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
@@ -171,8 +174,9 @@ function sendRevealed(
   key: string,
   mode: "plain" | "inject",
   command?: string,
+  field?: string,
 ): void {
-  const revealed = revealSecret(db, key, mode, command);
+  const revealed = revealSecret(db, key, mode, command, field);
   if ("error" in revealed) {
     sendRevealError(conn, opId, revealed);
     return;
@@ -184,13 +188,21 @@ function opSecretsList(db: Database, ctx: OpContext): void {
   sendOpOk(ctx.conn, ctx.opId, listSecretSummaries(db));
 }
 
+const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
 function opSecretsGet(db: Database, ctx: OpContext): void {
   const key = parseSecretKey(ctx.params.key);
-  if (key === null) {
+  // Optional `field` selects a typed payload field (e.g. "username" of a login);
+  // without it the type's primary field is revealed.
+  const field = ctx.params.field;
+  if (
+    key === null ||
+    (field !== undefined && (typeof field !== "string" || !FIELD_RE.test(field)))
+  ) {
     sendOpErr(ctx.conn, ctx.opId, "bad_request");
     return;
   }
-  sendRevealed(db, ctx.conn, ctx.opId, key, "plain");
+  sendRevealed(db, ctx.conn, ctx.opId, key, "plain", undefined, field);
 }
 
 function isValidEnvVar(value: unknown): value is string {

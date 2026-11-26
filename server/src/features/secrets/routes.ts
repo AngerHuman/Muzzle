@@ -4,6 +4,7 @@ import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import { createSecret, deleteSecret, getSecretRow, listSecrets, updateSecret } from "./service";
+import type { SecretType } from "./types";
 import { validateSecretCreate, validateSecretPatch } from "./validation";
 
 export interface SecretEvents {
@@ -39,7 +40,7 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       const row = getSecretRow(deps.db, id);
       if (!row) return errorJson("Secret not found.", 404);
 
-      const patch = validateSecretPatch(await readJsonObject(req));
+      const patch = validateSecretPatch(await readJsonObject(req), row.type as SecretType);
       const record = updateSecret(deps.db, row, patch);
       deps.events.broadcast({ type: "secret.updated", secret: record });
       return json(record);
