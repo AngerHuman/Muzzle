@@ -158,7 +158,12 @@ describe("secrets API", () => {
     expect(patched.status).toBe(200);
     const updated = (await patched.json()) as SecretRecord;
     expect(updated.maskedValue).toBe("ghp_••••••••");
-    expect(updated.maskedFields).toEqual({ password: "ghp_••••••••", username: "alice" });
+    // PATCH merges: fields absent from the payload (uris here) are kept.
+    expect(updated.maskedFields).toEqual({
+      password: "ghp_••••••••",
+      username: "alice",
+      uris: [{ uri: "https://example.com", match: "exact" }],
+    });
 
     // `value` sugar maps onto the card primary field (number), so it is valid…
     const cardViaValue = await createSecret({

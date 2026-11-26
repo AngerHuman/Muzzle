@@ -3,10 +3,10 @@ import type {
   BuildClientResponse,
   ClientRecord,
   SecretDraft,
-  SecretPatch,
   SecretRecord,
   SessionUser,
 } from "./shared/types";
+import { draftToCreateBody, draftToPatchBody } from "./shared/types";
 
 export const UNAUTHORIZED_EVENT = "muzzle:unauthorized";
 
@@ -141,14 +141,14 @@ export function listSecrets(): Promise<SecretRecord[]> {
 export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
   return request<SecretRecord>("/api/secrets", {
     method: "POST",
-    body: JSON.stringify(draft),
+    body: JSON.stringify(draftToCreateBody(draft)),
   });
 }
 
-export function updateSecret(id: string, patch: SecretPatch): Promise<SecretRecord> {
+export function updateSecret(id: string, draft: SecretDraft): Promise<SecretRecord> {
   return request<SecretRecord>(`/api/secrets/${encodeURIComponent(id)}`, {
     method: "PATCH",
-    body: JSON.stringify(patch),
+    body: JSON.stringify(draftToPatchBody(draft)),
   });
 }
 
