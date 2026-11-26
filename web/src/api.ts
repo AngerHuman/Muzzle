@@ -109,13 +109,25 @@ export function logout(): Promise<{ ok: true }> {
  * the cookie on the response; page JavaScript never sees the raw token, only
  * the identity it may show.
  */
-export function redeemPairCode(
+export async function redeemPairCode(
   code: string,
 ): Promise<{ ok: true; user: SessionUser; expiresAt: string }> {
-  return request<{ ok: true; user: SessionUser; expiresAt: string }>("/api/auth/pair/redeem", {
+  // Deliberately not the shared request() helper: a 401 here means "wrong
+  // code at the login form", not "session expired", so it must NOT dispatch
+  // UNAUTHORIZED_EVENT (which would yank an already-open page to /login).
+  const response = await fetch(`${API_BASE}/api/auth/pair/redeem`, {
     method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({ code }),
+    credentials: "include",
+    cache: "no-store",
   });
+
+  if (!response.ok) {
+    throw new ApiError(await errorMessage(response), response.status);
+  }
+
+  return (await response.json()) as { ok: true; user: SessionUser; expiresAt: string };
 }
 
 export function listClients(): Promise<ClientRecord[]> {

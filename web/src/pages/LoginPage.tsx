@@ -61,7 +61,11 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
       if (cause instanceof ApiError && cause.status === 429) {
         setError("Too many attempts. Wait a minute and try a new code.");
       } else if (cause instanceof ApiError && cause.status === 401) {
-        setError("This code is invalid or has expired. Generate a new one and try again.");
+        // A wrong guess does NOT spend the issued code (only an exact match
+        // consumes it), so a typo can simply be retried within the budget.
+        setError(
+          "Wrong code, or it expired. Check the digits — a fresh code is in the server banner.",
+        );
       } else if (cause instanceof ApiError) {
         setError(cause.message);
       } else {

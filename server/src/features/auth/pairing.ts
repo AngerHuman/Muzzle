@@ -59,7 +59,12 @@ export class PairingCodes {
       if (!oldest.done) this.codes.delete(oldest.value);
     }
 
-    const code = randomPairingCode();
+    // The code space is only 10^6, so re-roll on collision: two live codes
+    // must never be identical (a Map.set would silently overwrite one).
+    let code = randomPairingCode();
+    while (this.codes.has(code)) {
+      code = randomPairingCode();
+    }
     this.codes.set(code, now + PAIRING_TTL_MS);
     return { code, expiresIn: PAIRING_TTL_SECONDS };
   }
@@ -131,6 +136,14 @@ export class PairingCodes {
     for (const [code, expiresAt] of this.codes) {
       if (expiresAt <= now) this.codes.delete(code);
     }
+    // Dead IPs (one-off failures from a rotating address) must not pile up
+    // in memory until restart: drop entries whose whole window has expired.
+    for (const [ip, attempts] of this.failuresByIp) {
+      if (attempts.every((timestamp) => now - timestamp >= FAILURE_WINDOW_MS)) {
+        this.failuresByIp.delete(ip);
+      }
+    }
+    this.globalFailures = this.recentGlobalFailures(now);
   }
 }
 
