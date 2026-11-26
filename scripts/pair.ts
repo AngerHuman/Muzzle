@@ -11,7 +11,7 @@
 export {};
 
 const base = (process.env.MUZZLE_URL ?? "http://127.0.0.1:8081").replace(/\/+$/, "");
-const username = process.env.MUZZLE_USERNAME ?? "operator";
+const username = process.env.MUZZLE_WEB_USERNAME ?? process.env.MUZZLE_USERNAME ?? "operator";
 const password = process.env.MUZZLE_PASSWORD;
 const publicUrl = (process.env.MUZZLE_PUBLIC_URL ?? base).replace(/\/+$/, "");
 

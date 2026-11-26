@@ -89,6 +89,48 @@ describe("PairingCodes guess budgets", () => {
     expect(pairing.retryAfter("1.2.3.4", now + 63_000)).toBeUndefined();
   });
 
+  test("global failures live in a sliding window: spread-out failures never ban", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    // 24 failures now, one more a minute later: the window has aged out the
+    // first 24, so the count is 1, not 25 — no global ban.
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+      pairing.recordFailure("10.0.0.1", now + attempt * 100);
+    }
+    pairing.recordFailure("10.0.0.2", now + 61_000);
+
+    expect(pairing.retryAfter("1.2.3.4", now + 61_000)).toBeUndefined();
+  });
+
+  test("one failure after the ban expired does not re-ban (the ban consumed the burst)", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      pairing.recordFailure(`10.0.0.${attempt}`, now + attempt * 100);
+    }
+    expect(pairing.retryAfter("9.9.9.9", now + 3_000)).toBeGreaterThan(0);
+
+    // Ban expired; a single stray failure must not chain into a new ban.
+    pairing.recordFailure("10.0.0.99", now + 63_000);
+    expect(pairing.retryAfter("9.9.9.9", now + 63_500)).toBeUndefined();
+  });
+
+  test("a rate-limited attempt does not consume the code (routes check retryAfter first)", () => {
+    const pairing = new PairingCodes();
+    const now = 1_000_000;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      pairing.recordFailure("1.2.3.4", now + attempt * 1_000);
+    }
+    expect(pairing.retryAfter("1.2.3.4", now + 5_000)).toBeDefined();
+
+    // The route returns 429 before calling consume(), so the code is intact.
+    const { code } = pairing.issue(now + 5_000);
+    expect(pairing.consume(code, now + 5_000)).toBe(true);
+  });
+
   test("a successful redeem clears both budgets", () => {
     const pairing = new PairingCodes();
     const now = 1_000_000;
@@ -119,5 +161,14 @@ describe("pairing code formatting", () => {
     expect(normalizePairingCode("12345")).toBeUndefined();
     expect(normalizePairingCode("1234567")).toBeUndefined();
     expect(normalizePairingCode("abcdef")).toBeUndefined();
+  });
+
+  test("normalizePairingCode rejects garbage and oversized input before scanning", () => {
+    // Letters anywhere: not a code, even if six digits hide inside.
+    expect(normalizePairingCode("abc12def34ghi56")).toBeUndefined();
+    expect(normalizePairingCode("http://127.0.0.1")).toBeUndefined();
+    // Way over the 32-char cap: rejected without regex work.
+    expect(normalizePairingCode(`1${"2".repeat(1_000_000)}`)).toBeUndefined();
+    expect(normalizePairingCode(" ".repeat(40))).toBeUndefined();
   });
 });

@@ -3044,16 +3044,11 @@ code {
 }
 
 /* ── Pairing code form ───────────────────────────────────────────── */
-.login-form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-top: 20px;
-}
-
 .login-form__code {
   font-size: 20px;
   letter-spacing: 0.35em;
+  /* Compensate the trailing letter-spacing so centered text stays optically centered. */
+  text-indent: 0.35em;
   text-align: center;
 }
 

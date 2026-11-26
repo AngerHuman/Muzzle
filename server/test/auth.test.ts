@@ -336,7 +336,7 @@ describe("pairing code rate limiting", () => {
     }
   });
 
-  test("a valid code also gets 429 while the budget is tripped, and a success resets it", async () => {
+  test("a valid code gets 429 while the per-IP budget is tripped (and is not spent)", async () => {
     const limited = await makeTestServer();
 
     try {
@@ -354,19 +354,40 @@ describe("pairing code rate limiting", () => {
       });
       const { code } = (await issue.json()) as { code: string };
 
-      // Per-IP budget is tripped: even the right code waits.
+      // Per-IP budget is tripped: even the right code waits. The route checks
+      // the budget before consume(), so the code stays unspent — the unit test
+      // in pairing.test.ts pins that invariant directly on PairingCodes.
       const blocked = await fetch(`${limited.baseUrl}/api/auth/pair/consume`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ code }),
       });
       expect(blocked.status).toBe(429);
-      // ...and the code is NOT spent by a rate-limited attempt.
-      const retryAfter = Number(blocked.headers.get("retry-after"));
-      expect(retryAfter).toBeGreaterThan(0);
+      expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
     } finally {
       await limited.cleanup();
     }
+  });
+});
+
+describe("pairing code origin allowlist", () => {
+  test("a redeem from a MUZZLE_CORS_ORIGIN origin passes (Vite dev server)", async () => {
+    const code = await (async () => {
+      const issue = await fetch(`${ctx.baseUrl}/api/auth/pair`, {
+        method: "POST",
+        headers: { authorization: basicAuth() },
+      });
+      return ((await issue.json()) as { code: string }).code;
+    })();
+
+    // ctx is configured with corsOrigins: ["http://localhost:5173"].
+    const response = await fetch(`${ctx.baseUrl}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost:5173" },
+      body: JSON.stringify({ code }),
+    });
+    expect(response.status).toBe(200);
+    expect((response.headers.get("set-cookie") ?? "").includes("HttpOnly")).toBe(true);
   });
 });
 

@@ -47,7 +47,8 @@ const GLOBAL_BLOCK_MS = 60_000;
 export class PairingCodes {
   private readonly codes = new Map<string, number>();
   private readonly failuresByIp = new Map<string, number[]>();
-  private globalFailures = 0;
+  /** Global failures as timestamps in the same sliding window (never a bare counter). */
+  private globalFailures: number[] = [];
   private blockedUntil = 0;
 
   issue(now = Date.now()): { code: string; expiresIn: number } {
@@ -84,16 +85,19 @@ export class PairingCodes {
     const attempts = this.recentFailures(ip, now);
     this.failuresByIp.set(ip, [...attempts, now]);
 
-    this.globalFailures += 1;
-    if (this.globalFailures >= MAX_GLOBAL_FAILURES) {
+    this.globalFailures = [...this.recentGlobalFailures(now), now];
+    if (this.globalFailures.length >= MAX_GLOBAL_FAILURES) {
       this.blockedUntil = now + GLOBAL_BLOCK_MS;
+      // The ban consumes the burst: after it expires the count starts from
+      // zero, so one stray failure per minute cannot re-ban forever.
+      this.globalFailures = [];
     }
   }
 
   /** A successful redeem clears both budgets: one right guess is not an attack. */
   clearFailures(ip: string): void {
     this.failuresByIp.delete(ip);
-    this.globalFailures = 0;
+    this.globalFailures = [];
     this.blockedUntil = 0;
   }
 
@@ -104,6 +108,10 @@ export class PairingCodes {
 
     this.codes.delete(code);
     return expiresAt > now;
+  }
+
+  private recentGlobalFailures(now: number): number[] {
+    return this.globalFailures.filter((timestamp) => now - timestamp < FAILURE_WINDOW_MS);
   }
 
   private recentFailures(ip: string, now: number): number[] {
@@ -134,8 +142,15 @@ export function formatPairingCode(code: string): string {
     : digits;
 }
 
-/** Accepts `123456`, `123 456`, `123-456`; returns bare digits or `undefined`. */
+/**
+ * Accepts `123456`, `123 456`, `123-456`; returns bare digits or `undefined`.
+ * Anything longer than 32 chars or containing characters other than digits,
+ * spaces and dashes is rejected before any scanning, so a huge body cannot be
+ * regex-worked into a code.
+ */
 export function normalizePairingCode(raw: string): string | undefined {
+  if (raw.length > 32) return undefined;
+  if (!/^[\d\s-]+$/.test(raw)) return undefined;
   const digits = raw.replace(/\D/g, "");
   return digits.length === PAIRING_CODE_DIGITS ? digits : undefined;
 }

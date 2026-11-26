@@ -291,7 +291,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const router = new Router();
 
   registerHealthRoutes(router, { config });
-  registerAuthRoutes(router, { auth, pairing });
+  registerAuthRoutes(router, { auth, pairing, corsOrigins: config.corsOrigins });
   registerSecretRoutes(router, { db, auth, events: hub });
   registerSessionRoutes(router, { db, auth });
   registerStatsRoutes(router, {
