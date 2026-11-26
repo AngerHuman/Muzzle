@@ -106,10 +106,13 @@ export function logout(): Promise<{ ok: true }> {
 
 /**
  * Exchanges a pairing code for the HttpOnly session cookie. The server sets
- * the cookie on the response; page JavaScript never sees the raw token.
+ * the cookie on the response; page JavaScript never sees the raw token, only
+ * the identity it may show.
  */
-export function redeemPairCode(code: string): Promise<{ ok: true }> {
-  return request<{ ok: true }>("/api/auth/pair/redeem", {
+export function redeemPairCode(
+  code: string,
+): Promise<{ ok: true; user: SessionUser; expiresAt: string }> {
+  return request<{ ok: true; user: SessionUser; expiresAt: string }>("/api/auth/pair/redeem", {
     method: "POST",
     body: JSON.stringify({ code }),
   });

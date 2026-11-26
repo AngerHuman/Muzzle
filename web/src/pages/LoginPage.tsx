@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ApiError, redeemPairCode } from "../api";
 import { Icon, LogoMark } from "../icons";
+import type { SessionUser } from "../shared/types";
 
 const capabilities = [
   {
@@ -29,8 +30,8 @@ const modes = [
 const CODE_DIGITS = 6;
 
 interface LoginPageProps {
-  /** Called after the server accepted the code and set the session cookie. */
-  onAuthenticated: () => void;
+  /** Called with the identity from the redeem response once the cookie is set. */
+  onAuthenticated: (user: SessionUser) => void;
 }
 
 /**
@@ -39,12 +40,13 @@ interface LoginPageProps {
  * so the page teaches the CLI step instead of collecting a secret.
  */
 export function LoginPage({ onAuthenticated }: LoginPageProps) {
-  const [code, setCode] = useState("");
+  // Only digits are stored; the input renders them grouped as "123 456".
+  const [digits, setDigits] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const digits = code.replace(/\D/g, "");
   const canSubmit = digits.length === CODE_DIGITS && !submitting;
+  const display = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -53,17 +55,19 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
     setSubmitting(true);
     setError(null);
     try {
-      await redeemPairCode(digits);
-      onAuthenticated();
+      const { user } = await redeemPairCode(digits);
+      onAuthenticated(user);
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 429) {
         setError("Too many attempts. Wait a minute and try a new code.");
       } else if (cause instanceof ApiError && cause.status === 401) {
         setError("This code is invalid or has expired. Generate a new one and try again.");
+      } else if (cause instanceof ApiError) {
+        setError(cause.message);
       } else {
         setError("Sign-in failed. Is the server reachable?");
       }
-      setCode("");
+      setDigits("");
     } finally {
       setSubmitting(false);
     }
@@ -154,12 +158,13 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               <span className="field__label">Pairing code</span>
               <input
                 className="input input--mono login-form__code"
-                value={code}
-                onChange={(event) => setCode(event.target.value.replace(/[^\d\s-]/g, ""))}
+                value={display}
+                onChange={(event) =>
+                  setDigits(event.target.value.replace(/\D/g, "").slice(0, CODE_DIGITS))
+                }
                 placeholder="123 456"
                 inputMode="numeric"
                 autoComplete="one-time-code"
-                maxLength={CODE_DIGITS + 1}
                 disabled={submitting}
                 aria-label="Six-digit pairing code"
               />

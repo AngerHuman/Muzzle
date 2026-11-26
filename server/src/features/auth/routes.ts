@@ -8,6 +8,8 @@ import type { AdminIdentity, LoginResponse, PairingResponse, SessionResponse } f
 export interface AuthRouteDeps {
   auth: Auth;
   pairing: PairingCodes;
+  /** Origins allowed to POST cross-origin (MUZZLE_CORS_ORIGIN, e.g. the Vite dev server). */
+  corsOrigins: readonly string[];
 }
 
 export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
@@ -83,13 +85,16 @@ export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
 
 /**
  * A cross-site page must not be able to redeem a code into the visitor's
- * browser (login CSRF): a public POST is fine without `Origin` (CLI) or from
- * this origin, anything else is rejected. Cookie-carrying cross-site
- * mutations are already blocked globally in the composition root.
+ * browser (login CSRF): a public POST is fine without `Origin` (CLI), from
+ * this origin, or from an origin the operator allowlisted in
+ * MUZZLE_CORS_ORIGIN (that is what lets the Vite dev server on :5173 sign in
+ * against a real Muzzle process). Anything else is rejected. Cookie-carrying
+ * cross-site mutations are already blocked globally in the composition root.
  */
-function crossOrigin(req: Request, url: URL): boolean {
+function crossOrigin(req: Request, url: URL, allowedOrigins: readonly string[]): boolean {
   const origin = req.headers.get("origin");
   if (origin === null) return false;
+  if (allowedOrigins.includes(origin)) return false;
   try {
     return new URL(origin).host !== url.host;
   } catch {
@@ -107,7 +112,7 @@ async function redeemPairingCode(
   ip: string,
   deps: AuthRouteDeps,
 ): Promise<Response | { token: string; identity: AdminIdentity }> {
-  if (crossOrigin(req, url)) {
+  if (crossOrigin(req, url, deps.corsOrigins)) {
     return errorJson("Cross-site request blocked.", 403);
   }
 

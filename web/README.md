@@ -73,10 +73,6 @@ What happens on the login page:
    mutations carrying a cookie are blocked by an Origin check.
 5. Logout revokes the session and clears the cookie.
 
-A malformed, expired, or already-used link redirects to
-`/login?pairing=expired` (or `invalid`) and the page explains how to mint a new
-one.
-
 ## API
 
 The pages call the real server API:

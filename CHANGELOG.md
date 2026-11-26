@@ -11,9 +11,10 @@
 - `POST /api/auth/pair` возвращает 6-значный код; новый публичный
   `POST /api/auth/pair/redeem` для браузера ставит HttpOnly-cookie;
   `POST /api/auth/pair/consume` как раньше возвращает Bearer-токен CLI.
-- Защита подбора: 5 неудач с одного IP за 60 с → `429`; 25 неудач подряд со
-  всех IP → глобальная блокировка на 60 с; чужой `Origin` → `403`. Бюджеты
-  отделены от credential-лимита `requireAdmin`.
+- Защита подбора: 5 неудач с одного IP за 60 с → `429`; 25 неудач в
+  скользящем окне 60 с со всех IP → глобальная блокировка на 60 с (бан
+  сбрасывает счётчик); `Origin` вне хоста и `MUZZLE_CORS_ORIGIN` → `403`.
+  Бюджеты отделены от credential-лимита `requireAdmin`.
 - Удалены `GET /auth/connect/:code` и `auth/pairing-link.ts` (защита от
   link-preview больше не нужна — ссылки нет).
 
