@@ -1,5 +1,70 @@
 [
   {
+    "id": "list.login_uris",
+    "secrets": [
+      {
+        "key": "m_login_list",
+        "type": "login",
+        "data": {
+          "username": "list-user@example.com",
+          "password": "list-pw-value",
+          "uris": [
+            {
+              "uri": "https://example.com/login",
+              "match": "startsWith"
+            },
+            {
+              "uri": "https://app.example.com",
+              "match": "host"
+            }
+          ]
+        },
+        "modes": {
+          "plain": true,
+          "inject": true,
+          "rest": false
+        }
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {}
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "noValue": true,
+      "result": {
+        "total": 1,
+        "truncated": false,
+        "secrets": [
+          {
+            "key": "m_login_list",
+            "type": "login",
+            "valueBytes": 13,
+            "fields": {
+              "username": 21,
+              "password": 13,
+              "totp": 0,
+              "uris": 2
+            },
+            "uris": [
+              {
+                "uri": "https://example.com/login",
+                "match": "startsWith"
+              },
+              {
+                "uri": "https://app.example.com",
+                "match": "host"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
     "id": "list.ok",
     "secrets": [
       {
@@ -31,7 +96,7 @@
       "opId": 1,
       "noValue": true,
       "result": {
-        "total": 2,
+        "total": 3,
         "truncated": false,
         "secrets": [
           {
@@ -46,6 +111,32 @@
             "fields": {
               "value": 13
             }
+          },
+          {
+            "key": "m_login_list",
+            "type": "login",
+            "modes": {
+              "plain": true,
+              "inject": true,
+              "rest": false
+            },
+            "valueBytes": 13,
+            "fields": {
+              "username": 21,
+              "password": 13,
+              "totp": 0,
+              "uris": 2
+            },
+            "uris": [
+              {
+                "uri": "https://example.com/login",
+                "match": "startsWith"
+              },
+              {
+                "uri": "https://app.example.com",
+                "match": "host"
+              }
+            ]
           },
           {
             "key": "m_plain",

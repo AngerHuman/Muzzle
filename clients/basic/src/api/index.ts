@@ -6,10 +6,16 @@ export interface SecretModes {
   rest: boolean;
 }
 
+export interface SecretUri {
+  uri: string;
+  /** Bitwarden UriMatchType: default | host | startsWith | exact | regex | never. */
+  match: string;
+}
+
 /**
  * What `secrets.list` exposes: never a value, id or scope — only the key,
- * modes, type and per-field byte lengths. `type`/`valueBytes`/`fields` are
- * optional because a pre-typed server does not send them.
+ * modes, type, per-field byte lengths and (for logins) the URIs. The extra
+ * keys are optional because a pre-typed server does not send them.
  */
 export interface SecretSummary {
   key: string;
@@ -17,6 +23,7 @@ export interface SecretSummary {
   type?: string;
   valueBytes?: number;
   fields?: Record<string, number>;
+  uris?: SecretUri[];
 }
 
 /** Same wire rule as the server: `/^[A-Za-z0-9_.-]{1,64}$/`. */

@@ -418,6 +418,15 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
+    const loginKey = await createSecret({
+      type: "login",
+      data: {
+        username: "list-user@example.com",
+        password: "list-login-pw",
+        uris: [{ uri: "https://example.com/login", match: "host" }],
+      },
+      modes: { plain: true, inject: false, rest: false },
+    });
     const { connection } = await connectEnclave(ctx);
 
     sendOp(connection, 1, "secrets.list");
@@ -430,6 +439,7 @@ describe("enclave ops", () => {
         modes: Record<string, boolean>;
         valueBytes: number;
         fields: Record<string, number>;
+        uris?: { uri: string; match: string }[];
       }>;
       total: number;
       truncated: boolean;
@@ -445,6 +455,17 @@ describe("enclave ops", () => {
     expect(plain?.valueBytes).toBe(Buffer.byteLength("list-plain-value", "utf8"));
     expect(plain?.fields).toEqual({ value: Buffer.byteLength("list-plain-value", "utf8") });
 
+    // Login URIs are not secret and are listed verbatim with their match strategy.
+    const login = result.secrets.find((entry) => entry.key === loginKey);
+    expect(login?.type).toBe("login");
+    expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
+    expect(login?.fields).toEqual({
+      username: Buffer.byteLength("list-user@example.com", "utf8"),
+      password: Buffer.byteLength("list-login-pw", "utf8"),
+      totp: 0,
+      uris: 1,
+    });
+
     const payload = JSON.stringify(frame);
     for (const forbidden of [
       "maskedValue",
@@ -456,8 +477,14 @@ describe("enclave ops", () => {
     ]) {
       expect(payload).not.toContain(forbidden);
     }
+    const allowedKeys = ["fields", "key", "modes", "type", "uris", "valueBytes"];
     for (const entry of result.secrets) {
-      expect(Object.keys(entry).sort()).toEqual(["fields", "key", "modes", "type", "valueBytes"]);
+      const keys = Object.keys(entry).sort();
+      expect(keys).toEqual([...keys].sort());
+      for (const key of keys) expect(allowedKeys).toContain(key);
+      expect(keys).toEqual(
+        expect.arrayContaining(["fields", "key", "modes", "type", "valueBytes"]),
+      );
     }
 
     connection.close();

@@ -15,6 +15,7 @@ import {
   updateSecretRow,
 } from "./repository";
 import {
+  type LoginUri,
   primaryFieldFor,
   primaryFieldValue,
   SECRET_FIELD_NAMES,
@@ -24,6 +25,7 @@ import {
   type SecretRecord,
   type SecretRow,
   type SecretType,
+  URI_MATCHES,
 } from "./types";
 import {
   type ResolvedSecretPatch,
@@ -143,6 +145,23 @@ export function listSecrets(db: Database): SecretRecord[] {
 /** `secrets.list` returns at most this many entries per op frame. */
 const MAX_LIST_ENTRIES = 512;
 
+/** Lenient parse of the projected `uris` array; malformed entries are dropped. */
+function parseSummaryUris(raw: string): LoginUri[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is LoginUri =>
+        isRecord(entry) &&
+        typeof entry.uri === "string" &&
+        typeof entry.match === "string" &&
+        (URI_MATCHES as readonly string[]).includes(entry.match),
+    );
+  } catch {
+    return [];
+  }
+}
+
 export interface SecretSummary {
   key: string;
   type: SecretType;
@@ -151,6 +170,8 @@ export interface SecretSummary {
   valueBytes: number;
   /** Every field of the type → UTF-8 byte length (arrays: element count); 0 means empty. */
   fields: Record<string, number>;
+  /** Login URIs verbatim (not secret) so agents know where the login applies. */
+  uris?: LoginUri[];
 }
 
 export interface SecretSummaryList {
@@ -190,6 +211,8 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
       // authoritative even when `data` is missing (legacy/direct inserts).
       fields[primaryFieldFor(type)] = row.value_bytes;
 
+      const uris = parseSummaryUris(row.uris_json);
+
       return {
         key: row.key,
         type,
@@ -200,6 +223,7 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
         },
         valueBytes: row.value_bytes,
         fields,
+        ...(uris.length > 0 ? { uris } : {}),
       };
     }),
     total,

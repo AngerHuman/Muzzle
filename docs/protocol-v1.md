@@ -201,14 +201,16 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 | `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                        | `inject=1` + `allowed_bins` |
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
-  `allowedBins`, `updatedAt`. Запись — `{key, type, modes, valueBytes, fields}`:
-  `valueBytes` — длина primary-поля в байтах, `fields` — все поля типа с
-  длиной значения в байтах (массивы, напр. `uris`, — числом элементов; `0` =
-  поле пустое). SQL-проекция не выбирает `value`/`data` как текст: длины
-  считаются в самом запросе (`length(CAST(... AS BLOB))`, `json_each`), так что
-  plaintext не может утечь в ops-ответ по построению. Список ограничен 512
-  записями (`MAX_LIST_ENTRIES`, сортировка по `key`); `total` — реальное число
-  строк, `truncated = total > 512`.
+  `allowedBins`, `updatedAt`. Запись — `{key, type, modes, valueBytes, fields}`
+  плюс опциональный `uris: [{uri, match}]` у login-записей (URI не секретны,
+  match — стратегия из набора `default|host|startsWith|exact|regex|never`,
+  как UriMatchType в Bitwarden). `valueBytes` — длина primary-поля в байтах,
+  `fields` — все поля типа с длиной значения в байтах (массивы, напр. `uris`, —
+  числом элементов; `0` = поле пустое). SQL-проекция не выбирает `value`/`data`
+  как текст: длины считаются в самом запросе (`length(CAST(... AS BLOB))`,
+  `json_each`), так что plaintext не может утечь в ops-ответ по построению.
+  Список ограничен 512 записями (`MAX_LIST_ENTRIES`, сортировка по `key`);
+  `total` — реальное число строк, `truncated = total > 512`.
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.

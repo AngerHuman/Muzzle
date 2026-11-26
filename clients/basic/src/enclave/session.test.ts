@@ -208,6 +208,7 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
               modes: { plain: true, inject: false, rest: false },
               valueBytes: 17,
               fields: { username: 9, password: 17, totp: 0, uris: 1 },
+              uris: [{ uri: "https://example.com/login", match: "host" }],
             },
           ],
           total: 1,
@@ -698,6 +699,7 @@ describe("TcpApi over the enclave session", () => {
         modes: { plain: true, inject: false, rest: false },
         valueBytes: 17,
         fields: { username: 9, password: 17, totp: 0, uris: 1 },
+        uris: [{ uri: "https://example.com/login", match: "host" }],
       },
     ]);
   });
