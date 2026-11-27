@@ -204,9 +204,12 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
   `allowedBins`, `updatedAt` и никогда не раскрывает ни содержимого, ни
   размеров. Запись — `{key, type, modes, fields}` плюс опциональный
-  `uris: [{uri, match}]` у login-записей (URI не секретны, match — стратегия
+  `uris: [{uri, match}]` у login-записей. URI — не секрет, но агентам уходит
+  **урезанная форма** `scheme://host[:port]/path`: query, fragment и userinfo
+  (`user:pass@`, `?api_key=…`) не покидают сервер — полный URI хранится в
+  хранилище и виден только оператору в REST-консоли. `match` — стратегия
   из набора `default|host|startsWith|exact|regex|never`, как UriMatchType в
-  Bitwarden). `fields` — карта присутствия строковых полей типа: непустое
+  Bitwarden. `fields` — карта присутствия строковых полей типа: непустое
   поле — `"<REDACTED>"`, отсутствующее или пустое — `"EMPTY"`; длины и
   содержимое не раскрываются никогда (`uris` — не строковое поле, оно видно
   verbatim рядом, поэтому в `fields` не входит). SQL-проекция не выбирает

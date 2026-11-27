@@ -180,6 +180,47 @@ describe("corrupt data blobs", () => {
       db.close();
     }
   });
+
+  test("login URIs reach agents stripped: no query, fragment or userinfo", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "dirty_login",
+          type: "login",
+          data: {
+            password: "pw",
+            uris: [
+              {
+                uri: "https://user:pass@example.com/login?next=/a&token=secret#frag",
+                match: "host",
+              },
+              { uri: "http://grafana.home.arpa:3000/d/abc?kiosk", match: "startsWith" },
+              { uri: "web+widget:plain-no-parse", match: "default" },
+            ],
+          },
+        }),
+      );
+
+      const listing = listSecretSummaries(db);
+      const entry = listing.secrets[0];
+      expect(entry?.uris).toEqual([
+        { uri: "https://example.com/login", match: "host" },
+        { uri: "http://grafana.home.arpa:3000/d/abc", match: "startsWith" },
+        { uri: "web+widget:plain-no-parse", match: "default" },
+      ]);
+      // The secrets stay in the vault: the REST view shows them verbatim.
+      const record = toSecretRecord(getSecretRowByKey(db, "dirty_login") as SecretRow);
+      expect(record.maskedFields.uris).toEqual([
+        { uri: "https://user:pass@example.com/login?next=/a&token=secret#frag", match: "host" },
+        { uri: "http://grafana.home.arpa:3000/d/abc?kiosk", match: "startsWith" },
+        { uri: "web+widget:plain-no-parse", match: "default" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("typed secrets", () => {
