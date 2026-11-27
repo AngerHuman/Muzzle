@@ -49,7 +49,6 @@ describe("secret masking", () => {
       id: "sec_test",
       key: "demo_key",
       type: "text",
-      maskedValue: "sk-proj-••••••••",
       maskedFields: { value: "sk-proj-••••••••" },
       modes: { plain: false, inject: true, rest: true },
       allowedDomains: ["example.com"],
@@ -202,7 +201,6 @@ describe("typed secrets", () => {
       );
 
       expect(created.type).toBe("login");
-      expect(created.maskedValue).toBe("sk-proj-••••••••");
       expect(created.maskedFields).toEqual({
         username: "alice@example.com",
         password: "sk-proj-••••••••",
@@ -220,8 +218,14 @@ describe("typed secrets", () => {
         uris: [{ uri: "https://example.com/login", match: "startsWith" }],
       });
 
-      // Default reveal is the primary field (password); `field` selects others.
-      expect(revealSecret(db, "site_login", "plain")).toEqual({ value: "sk-proj-hunter2hunter2" });
+      // Multi-field types have no implicit field: the caller names one.
+      expect(revealSecret(db, "site_login", "plain")).toEqual({
+        error: "field_required",
+        type: "login",
+      });
+      expect(revealSecret(db, "site_login", "plain", undefined, "password")).toEqual({
+        value: "sk-proj-hunter2hunter2",
+      });
       expect(revealSecret(db, "site_login", "plain", undefined, "username")).toEqual({
         value: "alice@example.com",
       });
@@ -237,49 +241,37 @@ describe("typed secrets", () => {
     }
   });
 
-  test("flat value shorthand maps onto the primary field of the type", () => {
+  test("the flat value shorthand is the single `value` field of text/note", () => {
     const db = openDatabase(":memory:");
     try {
       const created = createSecret(
         db,
         validateSecretCreate({
-          key: "card_via_value",
-          type: "card",
-          value: "4242424242424242",
+          key: "text_via_value",
+          value: "plain-text-value",
           modes: { plain: true, inject: true, rest: true },
         }),
       );
-      expect(created.type).toBe("card");
-      expect(created.maskedFields).toEqual({ number: "••••••••4242" });
-      expect(revealSecret(db, "card_via_value", "plain")).toEqual({ value: "4242424242424242" });
+      expect(created.type).toBe("text");
+      expect(revealSecret(db, "text_via_value", "plain")).toEqual({ value: "plain-text-value" });
 
+      // Multi-field types reject the shorthand: there is no field to map onto.
+      expect(() =>
+        validateSecretCreate({ key: "card_via_value", type: "card", value: "4242424242424242" }),
+      ).toThrow();
+
+      // `value` sugar on a multi-field type is a 422…
+      expect(() => validateSecretPatch({ value: "5555555555554444" }, "card")).toThrow();
+      // …and on text it rewrites the `value` field inside `data`.
       const row = getSecretRow(db, created.id);
       if (!row) throw new Error("missing row");
-      const patched = updateSecret(
-        db,
-        row,
-        validateSecretPatch(
-          { data: { type: "card", number: "4111111111111111", code: "123" } },
-          row.type as SecretType,
-        ),
-      );
-      expect(patched.maskedFields).toEqual({ number: "••••••••1111", code: "••••••••" });
-      expect(revealSecret(db, "card_via_value", "plain", undefined, "code")).toEqual({
-        value: "123",
-      });
-
-      // `value` sugar on patch rewrites the primary field inside `data`.
       const repacked = updateSecret(
         db,
-        getSecretRow(db, created.id) as SecretRow,
-        validateSecretPatch({ value: "5555555555554444" }, "card"),
+        row,
+        validateSecretPatch({ value: "rewritten-value" }, row.type as SecretType),
       );
-      expect(repacked.maskedValue).toBe("••••••••4444");
-      expect(revealSecret(db, "card_via_value", "plain")).toEqual({ value: "5555555555554444" });
-      // Non-primary fields survive a value-only patch.
-      expect(revealSecret(db, "card_via_value", "plain", undefined, "code")).toEqual({
-        value: "123",
-      });
+      expect(repacked.maskedFields).toEqual({ value: "••••••••alue" });
+      expect(revealSecret(db, "text_via_value", "plain")).toEqual({ value: "rewritten-value" });
     } finally {
       db.close();
     }
@@ -321,7 +313,6 @@ describe("typed secrets", () => {
         data: { password: "p", uris: [{ uri: "u", match: "bogus" }] },
       }),
     ).toThrow();
-    expect(() => validateSecretCreate({ key: "k", type: "identity", data: {} })).toThrow();
     expect(() => validateSecretCreate({ key: "k", type: "wat", value: "v" })).toThrow();
     expect(() =>
       validateSecretCreate({ key: "k", value: "v", data: { type: "text", value: "v" } }),

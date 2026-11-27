@@ -159,6 +159,9 @@ function sendRevealError(
     case "field_not_found":
       sendOpErr(conn, opId, "bad_request", { reason: "field", field: revealed.field });
       return;
+    case "field_required":
+      sendOpErr(conn, opId, "bad_request", { reason: "field_required", type: revealed.type });
+      return;
     case "scope_corrupt":
       console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
       sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
@@ -217,7 +220,7 @@ function parsePagingParam(value: unknown, min: number, max: number): number | un
 
 const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
-/** `undefined` = absent (reveal the primary field), `null` = malformed. */
+/** `undefined` = absent (default `value` for single-field types), `null` = malformed. */
 function parseFieldParam(value: unknown): string | undefined | null {
   if (value === undefined) return undefined;
   return typeof value === "string" && FIELD_RE.test(value) ? value : null;
@@ -225,8 +228,8 @@ function parseFieldParam(value: unknown): string | undefined | null {
 
 function opSecretsGet(db: Database, ctx: OpContext): void {
   const key = parseSecretKey(ctx.params.key);
-  // Optional `field` selects a typed payload field (e.g. "username" of a login);
-  // without it the type's primary field is revealed.
+  // Optional `field` selects a typed payload field (e.g. "username" of a
+  // login); multi-field types require it, text/note default to `value`.
   const field = parseFieldParam(ctx.params.field);
   if (key === null || field === null) {
     sendOpErr(ctx.conn, ctx.opId, "bad_request");

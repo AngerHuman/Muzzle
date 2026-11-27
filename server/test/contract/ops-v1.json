@@ -365,6 +365,27 @@
     }
   },
   {
+    "id": "get.field_required",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_login"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request",
+      "details": {
+        "reason": "field_required",
+        "type": "login"
+      },
+      "noValue": true
+    }
+  },
+  {
     "id": "inject.ok",
     "secrets": [
       {

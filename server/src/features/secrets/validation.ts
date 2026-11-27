@@ -1,7 +1,6 @@
 import { invalid, isRecord } from "../../core/validation";
 import type { SecretModes } from "./types";
 import {
-  primaryFieldFor,
   SECRET_TYPES,
   type SecretData,
   type SecretType,
@@ -26,7 +25,7 @@ export interface ValidatedSecretPatch {
    * merges them with the stored `data` and validates the result as a whole.
    */
   data?: Record<string, unknown>;
-  /** Shorthand for the primary field of the target type; merged by the service. */
+  /** Shorthand for the single `value` field of text/note secrets; merged by the service. */
   value?: string;
   modes?: Partial<SecretModes>;
   allowedDomains?: string[];
@@ -134,27 +133,6 @@ function readUris(value: unknown): { uri: string; match: UriMatch }[] {
   });
 }
 
-const IDENTITY_FIELDS = [
-  "title",
-  "firstName",
-  "middleName",
-  "lastName",
-  "address1",
-  "address2",
-  "address3",
-  "city",
-  "state",
-  "postalCode",
-  "country",
-  "company",
-  "email",
-  "phone",
-  "ssn",
-  "username",
-  "passportNumber",
-  "licenseNumber",
-] as const;
-
 /** Validates a `data` payload against its secret type; throws 422 on any violation. */
 export function validateSecretData(type: SecretType, raw: unknown): SecretData {
   if (!isRecord(raw)) invalid("Secret data must be an object.");
@@ -188,20 +166,6 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
         expYear: readStringField(raw, "expYear", false),
         code: readStringField(raw, "code", false),
       };
-      break;
-    }
-    case "identity": {
-      const record: Record<string, string> = { type };
-      let filled = 0;
-      for (const name of IDENTITY_FIELDS) {
-        const value = readStringField(raw, name, false);
-        if (value !== undefined) {
-          record[name] = value;
-          filled += 1;
-        }
-      }
-      if (filled === 0) invalid("Identity secrets need at least one non-empty field.");
-      data = record as SecretData;
       break;
     }
     default: {
@@ -297,9 +261,10 @@ export function validateSecretCreate(body: Record<string, unknown>): ValidatedSe
     }
     data = validateSecretData(type, body.data);
   } else {
-    // Legacy shorthand: a flat value maps onto the type's primary field.
+    // Legacy shorthand: a flat value is the single `value` field — only
+    // text/note have one; login/card answer with their missing required field.
     const value = validateSecretValue(body.value);
-    data = { type, [primaryFieldFor(type)]: value } as SecretData;
+    data = validateSecretData(type, { type, value });
   }
 
   return {
@@ -319,7 +284,12 @@ export function validateSecretPatch(
   const patch: ValidatedSecretPatch = {};
 
   if ("key" in body) patch.key = validateSecretKey(body.key);
-  if ("value" in body) patch.value = validateSecretValue(body.value);
+  if ("value" in body) {
+    if (currentType === "login" || currentType === "card") {
+      invalid('The "value" shorthand only applies to text/note secrets; use "data".');
+    }
+    patch.value = validateSecretValue(body.value);
+  }
   if ("modes" in body) patch.modes = readModesPatch(body.modes);
   if ("allowedDomains" in body) {
     patch.allowedDomains = readScope(body.allowedDomains, "Allowed domains");

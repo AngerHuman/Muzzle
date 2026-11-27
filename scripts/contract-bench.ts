@@ -679,11 +679,11 @@ async function main(): Promise<Metrics> {
     assert(created.key === key, "key mismatch");
     assert(created.modes.plain === false, "plain should be false");
     const list =
-      await json<Array<{ key: string; maskedValue: string; value?: string }>>("/api/secrets");
+      await json<Array<{ key: string; maskedFields?: Record<string, unknown> }>>("/api/secrets");
     const row = list.find((item) => item.key === key);
     assert(row, "created secret missing from list");
-    assert(row?.value === undefined, "list leaked value");
-    assert(row?.maskedValue, "missing maskedValue");
+    assert(!("value" in row), "list leaked value");
+    assert(row?.maskedFields?.value, "missing maskedFields.value");
     const patched = await json<{ modes: { plain: boolean } }>(`/api/secrets/${created.id}`, {
       method: "PATCH",
       body: JSON.stringify({ modes: { plain: true, inject: true, rest: true } }),

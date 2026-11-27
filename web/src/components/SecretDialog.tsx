@@ -7,7 +7,7 @@ import {
   MAX_SCOPE_ITEM_LENGTH,
   MAX_URI_BYTES,
   MAX_URIS,
-  primaryFieldFor,
+  requiredFieldsFor,
   SECRET_FIELDS,
   SECRET_TYPE_LABELS,
   SECRET_TYPES,
@@ -172,9 +172,11 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       return;
     }
 
-    const primary = primaryFieldFor(type);
-    if (!editing && (fields[primary]?.trim() ?? "") === "") {
-      setError(`A ${SECRET_TYPE_LABELS[type].toLowerCase()} secret needs a ${primary}.`);
+    // Create-time parity with the server: every required field of the type
+    // must be filled (requiredFieldsFor, not a "primary" field).
+    const missing = requiredFieldsFor(type).find((name) => (fields[name]?.trim() ?? "") === "");
+    if (!editing && missing !== undefined) {
+      setError(`A ${SECRET_TYPE_LABELS[type].toLowerCase()} secret needs a ${missing}.`);
       return;
     }
 
@@ -332,7 +334,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
               <div className="field" key={field.name}>
                 <label className="field__label" htmlFor={`secret-field-${field.name}`}>
                   {field.label}
-                  {field.primary ? " *" : ""}
+                  {field.required ? " *" : ""}
                 </label>
                 <input
                   id={`secret-field-${field.name}`}

@@ -24,7 +24,11 @@ class MockApi extends Api {
   async get(key: string, field?: string): Promise<string> {
     const fields = this.secrets[key];
     if (fields === undefined) throw new Error(`muzzle: not_found: Secret not found.`);
-    const name = field ?? (fields.password !== undefined ? "password" : "value");
+    // Mirror the server: multi-field types (login) have no implicit field.
+    const name = field ?? (fields.password !== undefined ? undefined : "value");
+    if (name === undefined) {
+      throw new Error('muzzle: bad_request: this secret type requires an explicit "field".');
+    }
     const value = fields[name];
     if (value === undefined) throw new Error(`muzzle: bad_request: field "${name}" not present.`);
     return value;
@@ -89,7 +93,8 @@ describe("client tools", () => {
   test("get_plain_secret with field returns that field of a typed secret", async () => {
     const tool = new GetPlainSecretTool(api);
     expect(await tool.execute({ key: "site_login", field: "username" })).toBe("alice@example.com");
-    expect(await tool.execute({ key: "site_login" })).toBe("login-pw-value");
+    // Multi-field types have no implicit field: the caller names one.
+    await expect(tool.execute({ key: "site_login" })).rejects.toThrow("requires an explicit");
     await expect(tool.execute({ key: "site_login", field: "totp" })).rejects.toThrow(
       'field "totp" not present',
     );

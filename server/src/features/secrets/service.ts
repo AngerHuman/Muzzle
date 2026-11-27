@@ -15,10 +15,9 @@ import {
   updateSecretRow,
 } from "./repository";
 import {
+  defaultFieldFor,
   type LoginUri,
   parseStoredData,
-  primaryFieldFor,
-  primaryFieldValue,
   SECRET_FIELD_NAMES,
   SECRET_TYPES,
   type SecretData,
@@ -97,14 +96,13 @@ function parseAllowedBins(raw: string): AllowedBins {
 
 /**
  * Fields masked in the public record per type; everything else (usernames,
- * URIs, card brand, names, addresses) is shown verbatim.
+ * URIs, card brand, names) is shown verbatim.
  */
 const SENSITIVE_FIELDS: Record<SecretType, readonly string[]> = {
   text: ["value"],
   note: ["value"],
   login: ["password", "totp"],
   card: ["number", "code"],
-  identity: ["ssn", "passportNumber", "licenseNumber"],
 };
 
 function maskSecretFields(data: SecretData): Record<string, unknown> {
@@ -136,7 +134,6 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
     key: row.key,
     type,
     ...(corrupt ? { corrupt: true } : {}),
-    maskedValue: maskSecretValue(primaryFieldValue(data)),
     maskedFields: corrupt ? {} : maskSecretFields(data),
     modes,
     allowedDomains: parseList(row.allowed_domains),
@@ -326,7 +323,7 @@ function resolvePatch(row: SecretRow, patch: ValidatedSecretPatch): ResolvedSecr
     data = validateSecretData(type, patch.data ?? {});
   } else {
     const merged: Record<string, unknown> = { ...parseStoredData(row).data, ...(patch.data ?? {}) };
-    if (patch.value !== undefined) merged[primaryFieldFor(type)] = patch.value;
+    if (patch.value !== undefined) merged.value = patch.value;
     data = validateSecretData(type, merged);
   }
 
@@ -370,6 +367,7 @@ export type SecretRevealResult =
   | { error: "mode_forbidden"; mode: "plain" | "inject" }
   | { error: "bin_not_allowed"; command: string }
   | { error: "field_not_found"; field: string }
+  | { error: "field_required"; type: SecretType }
   | { error: "data_corrupt" }
   | { error: "scope_corrupt" };
 
@@ -381,6 +379,10 @@ export type SecretRevealResult =
  * When an allow-list exists, a `command` containing `/` is rejected instead of
  * being basename-matched: users name the binary (`sh`) and let PATH resolve it,
  * so a path can never smuggle a binary past the list.
+ *
+ * Multi-field types (login, card) have no implicit "primary" field: the caller
+ * must name the field (`field_required` otherwise); text/note default to
+ * `value`.
  */
 export function revealSecret(
   db: Database,
@@ -401,9 +403,13 @@ export function revealSecret(
   const { data, corrupt } = parseStoredData(row);
   if (corrupt) return { error: "data_corrupt" };
 
+  const type = row.type as SecretType;
+  const target = field ?? defaultFieldFor(type);
+  if (target === undefined) return { error: "field_required", type };
+
+  const value = (data as Record<string, unknown>)[target];
+
   if (mode === "plain") {
-    const target = field ?? primaryFieldFor(row.type as SecretType);
-    const value = (data as Record<string, unknown>)[target];
     if (typeof value !== "string") return { error: "field_not_found", field: target };
     return { value };
   }
@@ -414,8 +420,6 @@ export function revealSecret(
   // An empty `allowed_bins` is allow-all (the seed-import contract); a list
   // rejects any path outright and otherwise matches on the basename only.
   const commandText = command ?? "";
-  const target = field ?? primaryFieldFor(row.type as SecretType);
-  const value = (data as Record<string, unknown>)[target];
   const resolve = (): SecretRevealResult =>
     typeof value === "string" ? { value } : { error: "field_not_found", field: target };
 

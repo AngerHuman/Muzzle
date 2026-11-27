@@ -3,7 +3,9 @@ import { Tool } from ".";
 
 export class GetPlainSecretTool extends Tool {
   name = "get_plain_secret";
-  description = "Get secret as a plain text";
+  description =
+    "Get a secret value as plain text. Text/note secrets reveal their single `value` field; " +
+    "login and card secrets require an explicit `field` (see list_secrets for the field names)";
   inputSchema = {
     type: "object",
     properties: {
@@ -14,8 +16,8 @@ export class GetPlainSecretTool extends Tool {
       field: {
         type: "string",
         description:
-          'Optional field of a typed secret (e.g. "username", "password", "totp" for a login). ' +
-          "Omit to get the primary field (password for login, number for card, value for text/note).",
+          'Field of a typed secret (e.g. "username", "password", "totp" for a login; "number" for a card). ' +
+          "Required for login/card secrets; omit for text/note (the value field).",
       },
     },
     required: ["key"],

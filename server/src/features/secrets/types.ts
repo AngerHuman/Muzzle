@@ -7,11 +7,11 @@ export interface SecretModes {
 /**
  * Vaultwarden-style typed payloads (Bitwarden cipher types). Every secret
  * carries exactly one `type` and one `data` object shaped by that type — the
- * single source of truth for the payload; the legacy flat `value` column was
- * dropped (the REST `value` parameter is only a shorthand for the primary
- * field).
+ * single source of truth for the payload. There is no "primary" field: only
+ * the single-field types (text, note) have an implicit `value` field; multi-
+ * field types (login, card) require the caller to name the field explicitly.
  */
-export const SECRET_TYPES = ["text", "login", "card", "identity", "note"] as const;
+export const SECRET_TYPES = ["text", "login", "card", "note"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
 /** Bitwarden UriMatchType strategies for login entries (0=default … 5=never). */
@@ -41,27 +41,6 @@ export type SecretData =
       expMonth?: string;
       expYear?: string;
       code?: string;
-    }
-  | {
-      type: "identity";
-      title?: string;
-      firstName?: string;
-      middleName?: string;
-      lastName?: string;
-      address1?: string;
-      address2?: string;
-      address3?: string;
-      city?: string;
-      state?: string;
-      postalCode?: string;
-      country?: string;
-      company?: string;
-      email?: string;
-      phone?: string;
-      ssn?: string;
-      username?: string;
-      passportNumber?: string;
-      licenseNumber?: string;
     };
 
 /** Every field a type can carry, in stable order — drives `secrets.list` metadata. */
@@ -70,46 +49,15 @@ export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = {
   note: ["value"],
   login: ["username", "password", "totp", "uris"],
   card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
-  identity: [
-    "title",
-    "firstName",
-    "middleName",
-    "lastName",
-    "address1",
-    "address2",
-    "address3",
-    "city",
-    "state",
-    "postalCode",
-    "country",
-    "company",
-    "email",
-    "phone",
-    "ssn",
-    "username",
-    "passportNumber",
-    "licenseNumber",
-  ],
 };
 
-/** The field revealed by default (and targeted by the REST `value` shorthand). */
-export function primaryFieldFor(type: SecretType): string {
-  switch (type) {
-    case "login":
-      return "password";
-    case "card":
-      return "number";
-    case "identity":
-      return "username";
-    default:
-      return "value";
-  }
-}
-
-export function primaryFieldValue(data: SecretData): string {
-  const field = primaryFieldFor(data.type);
-  const value = (data as Record<string, unknown>)[field];
-  return typeof value === "string" ? value : "";
+/**
+ * The field addressed when no explicit `field` is requested. Only the
+ * single-field types (text, note) have one — multi-field types (login, card)
+ * require the caller to name the field; there is no "primary" field.
+ */
+export function defaultFieldFor(type: SecretType): string | undefined {
+  return type === "text" || type === "note" ? "value" : undefined;
 }
 
 /**
@@ -146,7 +94,6 @@ export interface SecretRecord {
   type: SecretType;
   /** Set only when the stored `data` blob is unreadable or type-mismatched. */
   corrupt?: boolean;
-  maskedValue: string;
   /** Per-field view of `data`: sensitive fields masked, the rest verbatim. */
   maskedFields: Record<string, unknown>;
   modes: SecretModes;

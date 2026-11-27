@@ -38,8 +38,8 @@ describe("secrets API", () => {
     if (!record) return;
 
     expect(record.key).toBe(key);
-    expect(record.maskedValue).toBe("sk-proj-••••••••");
-    expect(record.maskedValue).not.toContain("super-secret");
+    expect(record.maskedFields.value).toBe("sk-proj-••••••••");
+    expect(JSON.stringify(record)).not.toContain("super-secret");
     expect(record.modes).toEqual({ plain: false, inject: true, rest: true });
     expect(record.allowedDomains).toEqual(["example.com"]);
     expect(record.allowedBins).toEqual(["curl"]);
@@ -138,7 +138,6 @@ describe("secrets API", () => {
     if (!record) return;
 
     expect(record.type).toBe("login");
-    expect(record.maskedValue).toBe("sk-proj-••••••••");
     expect(record.maskedFields).toEqual({
       username: "alice@example.com",
       password: "sk-proj-••••••••",
@@ -157,7 +156,6 @@ describe("secrets API", () => {
     });
     expect(patched.status).toBe(200);
     const updated = (await patched.json()) as SecretRecord;
-    expect(updated.maskedValue).toBe("ghp_••••••••");
     // PATCH merges: fields absent from the payload (uris here) are kept.
     expect(updated.maskedFields).toEqual({
       password: "ghp_••••••••",
@@ -165,15 +163,14 @@ describe("secrets API", () => {
       uris: [{ uri: "https://example.com", match: "exact" }],
     });
 
-    // `value` sugar maps onto the card primary field (number), so it is valid…
+    // The `value` shorthand is only for text/note: a card create with it is a 422.
     const cardViaValue = await createSecret({
       key: `${key}_card`,
       type: "card",
       value: "4242424242424242",
     });
-    expect(cardViaValue.response.status).toBe(201);
-    expect(cardViaValue.record?.type).toBe("card");
-    // …but a card payload without `number` is a 422.
+    expect(cardViaValue.response.status).toBe(422);
+    // …and a card payload without `number` is a 422 too.
     const badCard = await createSecret({
       key: `${key}_bad`,
       type: "card",
@@ -181,9 +178,6 @@ describe("secrets API", () => {
     });
     expect(badCard.response.status).toBe(422);
 
-    if (cardViaValue.record) {
-      await ctx.api(`/api/secrets/${cardViaValue.record.id}`, { method: "DELETE" });
-    }
     await ctx.api(`/api/secrets/${record.id}`, { method: "DELETE" });
   });
 

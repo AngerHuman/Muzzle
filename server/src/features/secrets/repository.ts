@@ -40,7 +40,7 @@ export function listSecretSummaryRows(db: Database, limit: number, offset = 0): 
               CASE
                 WHEN json_valid(secrets.data)
                      AND json_extract(secrets.data, '$.type') = secrets.type
-                     AND secrets.type IN ('text', 'login', 'card', 'identity', 'note')
+                     AND secrets.type IN ('text', 'login', 'card', 'note')
                 THEN 0 ELSE 1
               END AS data_corrupt,
               COALESCE((SELECT json_group_object(j.key,
@@ -50,8 +50,7 @@ export function listSecretSummaryRows(db: Database, limit: number, offset = 0): 
                         END)
                         FROM json_each(CASE WHEN json_valid(secrets.data)
                                             THEN secrets.data ELSE '{}' END) j
-                        WHERE j.key <> 'type'), '{}') AS fields_json,
-              -- URIs are not secret (Bitwarden shows them on the item), so the
+                        WHERE j.key <> 'type'), '{}') AS fields_json,              -- URIs are not secret (Bitwarden shows them on the item), so the
               -- raw [{uri, match}] array is projected verbatim for agents.
               COALESCE((SELECT j.value FROM json_each(CASE WHEN json_valid(secrets.data)
                                                            THEN secrets.data ELSE '{}' END) j
