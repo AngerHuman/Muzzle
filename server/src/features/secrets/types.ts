@@ -99,6 +99,12 @@ export interface SecretRecord {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  /**
+   * Non-secret annotation stored in plaintext (e.g. the host an API key
+   * belongs to, `http://192.0.2.10:8096`). Never masked, shown in REST
+   * records and in `secrets.list` summaries when non-empty.
+   */
+  note: string;
   updatedAt: string;
 }
 
@@ -112,6 +118,7 @@ export interface SecretRow {
   rest: number;
   allowed_domains: string;
   allowed_bins: string;
+  note: string;
   created_at: string;
   updated_at: string;
 }

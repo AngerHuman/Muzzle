@@ -152,6 +152,7 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
     modes,
     allowedDomains: parseList(row.allowed_domains),
     allowedBins: parseList(row.allowed_bins),
+    note: row.note,
     updatedAt: row.updated_at,
   };
 }
@@ -236,6 +237,11 @@ export interface SecretSummary {
    * fragment and userinfo are stripped; the full URI stays in the vault.
    */
   uris?: LoginUri[];
+  /**
+   * Non-secret annotation (e.g. the host an API key belongs to), sent verbatim
+   * only when non-empty. Never a payload value — it is stored outside `data`.
+   */
+  note?: string;
 }
 
 export interface SecretSummaryList {
@@ -351,6 +357,7 @@ function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
     ...(corrupt ? { corrupt: true } : {}),
     fields,
     ...(uris.length > 0 ? { uris } : {}),
+    ...(row.note !== "" ? { note: row.note } : {}),
   };
 }
 

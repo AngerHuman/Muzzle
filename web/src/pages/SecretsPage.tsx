@@ -76,6 +76,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       const haystack = [
         secret.key,
         secret.type,
+        secret.note,
         ...Object.values(secret.maskedFields).flatMap((value) =>
           typeof value === "string" ? [value] : [],
         ),
@@ -443,6 +444,7 @@ function rowSubtitle(secret: SecretRecord): string {
   const parts = [
     typeof maskedEntry?.[1] === "string" ? maskedEntry[1] : "",
     visibleSummary(secret),
+    secret.note,
   ];
   return parts.filter((part) => part !== "").join(" · ");
 }

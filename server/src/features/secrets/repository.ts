@@ -4,7 +4,7 @@ import type { SecretRow } from "./types";
 import type { ResolvedSecretPatch, ValidatedSecretCreate } from "./validation";
 
 const SECRET_SELECT = `
-  SELECT id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins,
+  SELECT id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, note,
          created_at, updated_at
   FROM secrets
 `;
@@ -22,6 +22,8 @@ export interface SecretSummaryRow {
   data_corrupt: number;
   fields_json: string;
   uris_json: string;
+  /** Non-secret annotation, projected verbatim (never a payload field). */
+  note: string;
 }
 
 /**
@@ -37,7 +39,7 @@ export interface SecretSummaryRow {
 export function listSecretSummaryRows(db: Database, limit: number, offset = 0): SecretSummaryRow[] {
   return db
     .query(
-      `SELECT key, type, plain, inject, rest,
+      `SELECT key, type, plain, inject, rest, note,
               CASE
                 WHEN json_valid(secrets.data)
                      AND json_extract(secrets.data, '$.type') = secrets.type
@@ -79,8 +81,8 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
 
   db.query(
     `INSERT INTO secrets
-      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.key,
@@ -91,6 +93,7 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
     input.modes.rest ? 1 : 0,
     JSON.stringify(input.allowedDomains),
     JSON.stringify(input.allowedBins),
+    input.note,
     now,
     now,
   );
@@ -140,6 +143,10 @@ export function updateSecretRow(
     columns.push("allowed_bins = ?");
     values.push(JSON.stringify(patch.allowedBins));
   }
+  if (patch.note !== undefined) {
+    columns.push("note = ?");
+    values.push(patch.note);
+  }
 
   columns.push("updated_at = ?");
   values.push(new Date().toISOString());
@@ -163,8 +170,8 @@ export function insertSeedSecretRows(
 ): void {
   const insert = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, 'text', ?, 0, 1, 1, '[]', '[]', ?, ?)`,
+      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
+     VALUES (?, ?, 'text', ?, 0, 1, 1, '[]', '[]', '', ?, ?)`,
   );
 
   db.transaction(() => {

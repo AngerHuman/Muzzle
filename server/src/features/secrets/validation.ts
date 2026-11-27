@@ -15,6 +15,7 @@ export interface ValidatedSecretCreate {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  note: string;
 }
 
 export interface ValidatedSecretPatch {
@@ -30,6 +31,8 @@ export interface ValidatedSecretPatch {
   modes?: Partial<SecretModes>;
   allowedDomains?: string[];
   allowedBins?: string[];
+  /** Non-secret annotation; an explicit `null` clears it to "". */
+  note?: string;
 }
 
 /** Resolved patch handed to the repository: type and data are final. */
@@ -40,6 +43,7 @@ export interface ResolvedSecretPatch {
   modes?: Partial<SecretModes>;
   allowedDomains?: string[];
   allowedBins?: string[];
+  note?: string;
 }
 
 const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -50,6 +54,8 @@ const MAX_URIS = 16;
 const MAX_URI_BYTES = 2048;
 const MAX_SCOPE_ITEMS = 32;
 const MAX_SCOPE_LENGTH = 255;
+/** Cap for the non-secret `note` annotation (host, URL, a short remark). */
+export const MAX_NOTE_BYTES = 4 * 1024;
 
 export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, rest: true };
 
@@ -232,6 +238,25 @@ function readModesPatch(value: unknown): Partial<SecretModes> {
   return modes;
 }
 
+/**
+ * The `note` annotation: a non-secret, plaintext remark (e.g. the host an API
+ * key belongs to). Absent = "" on create; on patch an explicit `null` also
+ * clears it. Trimmed like keys and scopes — it is human metadata, not a payload.
+ */
+function readNote(value: unknown, allowNull: boolean): string {
+  if (value === undefined) return "";
+  if (value === null) {
+    if (!allowNull) invalid('Field "note" must be a string.');
+    return "";
+  }
+  if (typeof value !== "string") invalid('Field "note" must be a string or null.');
+  const trimmed = value.trim();
+  if (Buffer.byteLength(trimmed, "utf8") > MAX_NOTE_BYTES) {
+    invalid(`Field "note" must be at most ${MAX_NOTE_BYTES} bytes.`);
+  }
+  return trimmed;
+}
+
 function readScope(value: unknown, label: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) {
@@ -278,6 +303,7 @@ export function validateSecretCreate(body: Record<string, unknown>): ValidatedSe
     modes: readModes(body.modes, DEFAULT_SECRET_MODES),
     allowedDomains: readScope(body.allowedDomains, "Allowed domains"),
     allowedBins: readScope(body.allowedBins, "Allowed binaries"),
+    note: readNote(body.note, false),
   };
 }
 
@@ -307,6 +333,7 @@ export function validateSecretPatch(
     patch.allowedDomains = readScope(body.allowedDomains, "Allowed domains");
   }
   if ("allowedBins" in body) patch.allowedBins = readScope(body.allowedBins, "Allowed binaries");
+  if ("note" in body) patch.note = readNote(body.note, true);
 
   if ("type" in body) {
     const type = parseSecretType(body.type);

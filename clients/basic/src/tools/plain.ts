@@ -5,7 +5,11 @@ export class GetPlainSecretTool extends Tool {
   name = "get_plain_secret";
   description =
     "Get a secret value as plain text. Text/note secrets reveal their single `value` field; " +
-    "login and card secrets require an explicit `field` (see list_secrets for the field names)";
+    "login and card secrets require an explicit `field` (see list_secrets for the field names). " +
+    "Using the value with curl via inject_secret: args are passed to the process directly (no shell, " +
+    "so $VAR does not expand) — let curl read the env var itself, e.g. " +
+    'curl --variable %MEDIA_TOKEN --expand-header "X-Media-Token: {{MEDIA_TOKEN}}" http://192.0.2.10:8096/System/Info ' +
+    "(host often lives in the secret's `note` from list_secrets)";
   inputSchema = {
     type: "object",
     properties: {

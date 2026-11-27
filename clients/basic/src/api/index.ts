@@ -14,7 +14,8 @@ export interface SecretUri {
 
 /**
  * What `secrets.list` exposes: never a value, size, id or scope — only the
- * key, modes, type, per-field presence markers and (for logins) the URIs.
+ * key, modes, type, per-field presence markers, the non-secret `note`
+ * annotation (e.g. the host an API key belongs to) and, for logins, the URIs.
  * `"<REDACTED>"` = the string field is non-empty, `"EMPTY"` = absent or
  * empty. The extra keys are optional because a pre-typed server does not
  * send them.
@@ -25,6 +26,7 @@ export interface SecretSummary {
   type?: string;
   fields?: Record<string, string>;
   uris?: SecretUri[];
+  note?: string;
 }
 
 /** The full `secrets.list` envelope: paging state travels with the page. */
