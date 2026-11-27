@@ -225,12 +225,15 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.
 - У типизированных секреток (REST-поля `type`/`data`: `login`, `card`,
-  `identity`, `note`, `text`) `secrets.get` и `secrets.inject` принимают
-  опциональный `field` (`/^[A-Za-z0-9_.-]{1,64}$/`); без него отдаётся
-  primary-поле типа (`password` для login, `number` для card, `username` для
-  identity, `value` для text/note). Неизвестное поле — `bad_request` с
-  `details:{reason:"field",field}`. Старый сервер без поддержки `field`
-  параметр просто игнорирует и отдаёт primary-поле.
+  `note`, `text`) `secrets.get` и `secrets.inject` принимают опциональный
+  `field` (`/^[A-Za-z0-9_.-]{1,64}$/`). Понятия «главного» поля нет:
+  одно-полейные `text`/`note` без `field` отдают своё единственное поле
+  `value`; мульти-полейные `login`/`card` **требуют** явный `field` — без
+  него `bad_request` с `details:{reason:"field_required",type}`. Имена полей
+  агент видит в `secrets.list` (`fields`). Неизвестное поле — `bad_request`
+  с `details:{reason:"field",field}`. Старый сервер без поддержки `field`
+  параметр просто игнорирует и отдаёт значение как для text — оператор
+  обязан пересобрать энклавы до типизации секретов (ADR-10 в CHANGELOG).
 - `secrets.inject` отпускает значение только после проверки `command` против
   `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
   отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.
@@ -245,19 +248,20 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 ### Реестр ошибок (заморожен)
 
-| Код               | Когда                                                | `details`                                |
-| ----------------- | ---------------------------------------------------- | ---------------------------------------- |
-| `unknown_op`      | метод не из каталога                                 | —                                        |
-| `bad_request`     | схема params/конверта невалидна                      | —                                        |
-| `bad_request`     | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                | `{reason:"too_large",maxBytes}`          |
-| `not_found`       | ключа нет                                            | —                                        |
-| `mode_forbidden`  | режим выключен для ключа                             | `{reason:"mode",mode:"plain"\|"inject"}` |
-| `bin_not_allowed` | `command` не в `allowed_bins`                        | `{reason:"scope",scope:"bins",command}`  |
-| `busy`            | зарезервирован под M3 async `secrets.rest`; в M2 нет | —                                        |
-| `rate_limited`    | окно исчерпано                                       | `{retryAfterMs}`                         |
-| `server_error`    | внутренняя ошибка                                    | —                                        |
-| `server_error`    | `allowed_bins` нечитаем (fail-closed)                | `{reason:"scope_corrupt",scope:"bins"}`  |
-| `server_error`    | `data` нечитаем или не совпадает с `type` строки     | `{reason:"data_corrupt"}`                |
+| Код               | Когда                                                | `details`                                                   |
+| ----------------- | ---------------------------------------------------- | ----------------------------------------------------------- |
+| `unknown_op`      | метод не из каталога                                 | —                                                           |
+| `bad_request`     | схема params/конверта невалидна                      | —                                                           |
+| `bad_request`     | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                | `{reason:"too_large",maxBytes}`                             |
+| `bad_request`     | метод есть, но params невалидны для типа секрета     | `{reason:"field",field}` / `{reason:"field_required",type}` |
+| `not_found`       | ключа нет                                            | —                                                           |
+| `mode_forbidden`  | режим выключен для ключа                             | `{reason:"mode",mode:"plain"\|"inject"}`                    |
+| `bin_not_allowed` | `command` не в `allowed_bins`                        | `{reason:"scope",scope:"bins",command}`                     |
+| `busy`            | зарезервирован под M3 async `secrets.rest`; в M2 нет | —                                                           |
+| `rate_limited`    | окно исчерпано                                       | `{retryAfterMs}`                                            |
+| `server_error`    | внутренняя ошибка                                    | —                                                           |
+| `server_error`    | `allowed_bins` нечитаем (fail-closed)                | `{reason:"scope_corrupt",scope:"bins"}`                     |
+| `server_error`    | `data` нечитаем или не совпадает с `type` строки     | `{reason:"data_corrupt"}`                                   |
 
 Тонкие причины M3 (`MODE_PLAIN_OFF`, `DOMAIN_NOT_ALLOWED`, `UPSTREAM_TIMEOUT`)
 добавляются новыми кодами, не дробя `mode_forbidden`.

@@ -171,15 +171,18 @@ describe("compiled binary against a separate server process", () => {
   );
 
   test(
-    "2b. typed secrets: primary field by default, any field via `field`",
+    "2b. typed secrets: multi-field types require `field`, text reveals by default",
     async () => {
-      // Default reveal of a login secret is its primary field (password).
-      expect(await primary.callTool("get_plain_secret", { key: "e2e_login" })).toBe(
-        values.loginPassword,
+      // Multi-field types have no implicit field: the caller names one.
+      await expect(primary.callTool("get_plain_secret", { key: "e2e_login" })).rejects.toThrow(
+        "bad_request",
       );
       expect(
         await primary.callTool("get_plain_secret", { key: "e2e_login", field: "username" }),
       ).toBe(values.loginUser);
+      expect(
+        await primary.callTool("get_plain_secret", { key: "e2e_login", field: "password" }),
+      ).toBe(values.loginPassword);
       await expect(
         primary.callTool("get_plain_secret", { key: "e2e_login", field: "totp" }),
       ).rejects.toThrow("bad_request");

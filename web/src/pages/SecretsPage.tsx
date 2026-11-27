@@ -76,7 +76,6 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       const haystack = [
         secret.key,
         secret.type,
-        secret.maskedValue,
         ...Object.values(secret.maskedFields).flatMap((value) =>
           typeof value === "string" ? [value] : [],
         ),
@@ -294,10 +293,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
                               {secret.key}
                               <span className="type-badge">{SECRET_TYPE_LABELS[secret.type]}</span>
                             </span>
-                            <span className="secret-cell__value">
-                              {secret.maskedValue}
-                              {visibleSummary(secret) ? ` · ${visibleSummary(secret)}` : ""}
-                            </span>
+                            <span className="secret-cell__value">{rowSubtitle(secret)}</span>
                           </span>
                         </div>
                       </td>
@@ -432,6 +428,23 @@ function visibleSummary(secret: SecretRecord): string {
       Array.isArray(value) ? `${name}: ${value.length}` : `${name}: ${value}`,
     )
     .join(", ");
+}
+
+/**
+ * Row subtitle: one masked field (the password/number/value mask) followed by
+ * the verbatim fields — no "primary" concept, the shape falls out of the
+ * payload itself.
+ */
+function rowSubtitle(secret: SecretRecord): string {
+  if (secret.corrupt) return "unreadable payload";
+  const maskedEntry = Object.entries(secret.maskedFields).find(
+    ([name, value]) => name !== "type" && typeof value === "string" && value.includes("•"),
+  );
+  const parts = [
+    typeof maskedEntry?.[1] === "string" ? maskedEntry[1] : "",
+    visibleSummary(secret),
+  ];
+  return parts.filter((part) => part !== "").join(" · ");
 }
 
 function ModeState({ label, enabled }: { label: string; enabled: boolean }) {

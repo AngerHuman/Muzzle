@@ -514,7 +514,7 @@ PRAGMA busy_timeout = 5000;
 
 Схема создаётся идемпотентно (`CREATE TABLE IF NOT EXISTS`):
 
-- `secrets` — `id`, `key` (UNIQUE), `type` (`text|login|card|identity|note`),
+- `secrets` — `id`, `key` (UNIQUE), `type` (`text|login|card|note`),
   `data` (JSON-блоб типизированного payload'а — единственный источник истины;
   legacy-колонка `value` дропнута миграцией), `plain`, `inject`, `rest`,
   `allowed_domains` (JSON-массив), `allowed_bins` (JSON-массив), timestamps.
@@ -651,7 +651,9 @@ curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/stats
 
 ### Маскирование
 
-`maskedValue` строится так:
+Чувствительные поля `maskedFields` (см. `SENSITIVE_FIELDS` в
+`features/secrets/service.ts`: `value` у text/note, `password`/`totp` у login,
+`number`/`code` у card) маскируются так:
 
 - есть `=` → часть до `=` сохраняется, остальное маскируется
   (`bb_session=••••••••`);
@@ -659,7 +661,8 @@ curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/stats
   остальное маскируется;
 - иначе `••••••••` + последние 4 символа.
 
-Полное значение не возвращается из `GET /api/secrets` никогда.
+Остальные поля (`username`, `brand`, URIs…) отдаются verbatim. Полное значение
+не возвращается из `GET /api/secrets` никогда.
 
 ---
 

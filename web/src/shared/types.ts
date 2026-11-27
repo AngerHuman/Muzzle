@@ -31,14 +31,13 @@ export interface SecretModes {
   rest: boolean;
 }
 
-export const SECRET_TYPES = ["text", "login", "card", "identity", "note"] as const;
+export const SECRET_TYPES = ["text", "login", "card", "note"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
 export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
   text: "Text",
   login: "Login",
   card: "Card",
-  identity: "Identity",
   note: "Note",
 };
 
@@ -47,53 +46,33 @@ export interface SecretFieldDef {
   label: string;
   /** Masked in API responses and rendered as a password input. */
   secret?: boolean;
-  /** The field revealed by default to agents; required on create. */
-  primary?: boolean;
+  /** The server requires this field to be non-empty on create. */
+  required?: boolean;
   placeholder?: string;
   mono?: boolean;
 }
 
 export const SECRET_FIELDS: Record<SecretType, SecretFieldDef[]> = {
-  text: [{ name: "value", label: "Value", secret: true, primary: true, placeholder: "sk-…" }],
-  note: [{ name: "value", label: "Note", secret: true, primary: true }],
+  text: [{ name: "value", label: "Value", secret: true, required: true, placeholder: "sk-…" }],
+  note: [{ name: "value", label: "Note", secret: true, required: true }],
   login: [
     { name: "username", label: "Username", placeholder: "alice@example.com", mono: true },
-    { name: "password", label: "Password", secret: true, primary: true },
+    { name: "password", label: "Password", secret: true, required: true },
     { name: "totp", label: "TOTP secret", secret: true, mono: true },
   ],
   card: [
-    { name: "number", label: "Card number", secret: true, primary: true, mono: true },
+    { name: "number", label: "Card number", secret: true, required: true, mono: true },
     { name: "cardholderName", label: "Cardholder" },
     { name: "brand", label: "Brand", placeholder: "visa" },
     { name: "expMonth", label: "Exp. month", placeholder: "08" },
     { name: "expYear", label: "Exp. year", placeholder: "2030" },
     { name: "code", label: "Security code", secret: true, mono: true },
   ],
-  identity: [
-    { name: "title", label: "Title" },
-    { name: "firstName", label: "First name" },
-    { name: "middleName", label: "Middle name" },
-    { name: "lastName", label: "Last name" },
-    { name: "username", label: "Username", mono: true },
-    { name: "company", label: "Company" },
-    { name: "email", label: "Email", mono: true },
-    { name: "phone", label: "Phone" },
-    { name: "address1", label: "Address" },
-    { name: "address2", label: "Address 2" },
-    { name: "address3", label: "Address 3" },
-    { name: "city", label: "City" },
-    { name: "state", label: "State / region" },
-    { name: "postalCode", label: "Postal code" },
-    { name: "country", label: "Country" },
-    { name: "ssn", label: "SSN", secret: true, mono: true },
-    { name: "passportNumber", label: "Passport no.", secret: true, mono: true },
-    { name: "licenseNumber", label: "License no.", secret: true, mono: true },
-  ],
 };
 
-/** Primary field per type: what `secrets.get` reveals when no `field` is given. */
-export function primaryFieldFor(type: SecretType): string {
-  return SECRET_FIELDS[type].find((field) => field.primary)?.name ?? "value";
+/** Fields the server requires to be non-empty on create (validation parity). */
+export function requiredFieldsFor(type: SecretType): string[] {
+  return SECRET_FIELDS[type].filter((field) => field.required).map((field) => field.name);
 }
 
 export interface SecretRecord {
@@ -102,7 +81,6 @@ export interface SecretRecord {
   type: SecretType;
   /** Set only when the stored payload is unreadable or type-mismatched. */
   corrupt?: boolean;
-  maskedValue: string;
   /** Per-field view of the payload: sensitive fields masked, the rest verbatim. */
   maskedFields: Record<string, unknown>;
   modes: SecretModes;

@@ -60,8 +60,8 @@ export class InjectSecretTool extends Tool {
       field: {
         type: "string",
         description:
-          "Optional field of a typed secret to inject instead of the primary one " +
-          '(e.g. "username" of a login). The revealed field value is redacted from output.',
+          'Field of a typed secret to inject (e.g. "username" of a login). Required for ' +
+          "login/card secrets; omit for text/note. The revealed field value is redacted from output.",
       },
     },
     required: ["key", "envVar", "command"],
