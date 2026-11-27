@@ -281,7 +281,10 @@ export function validateSecretCreate(body: Record<string, unknown>): ValidatedSe
 
 export function validateSecretPatch(
   body: Record<string, unknown>,
-  currentType: SecretType = "text",
+  // Required on purpose: the `value` shorthand and the type-change rule both
+  // depend on the row's current type, and guessing "text" would silently
+  // accept a shorthand that the real type forbids.
+  currentType: SecretType,
 ): ValidatedSecretPatch {
   const patch: ValidatedSecretPatch = {};
 

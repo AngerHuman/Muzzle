@@ -79,7 +79,11 @@ describe("secret service", () => {
       expect(row).toBeDefined();
       if (!row) return;
 
-      const updated = updateSecret(db, row, validateSecretPatch({ modes: { plain: true } }));
+      const updated = updateSecret(
+        db,
+        row,
+        validateSecretPatch({ modes: { plain: true } }, row.type as SecretType),
+      );
       expect(updated.modes).toEqual({ plain: true, inject: true, rest: true });
 
       const deleted = deleteSecret(db, created.id);
