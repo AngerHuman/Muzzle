@@ -25,16 +25,15 @@ interface CappedOutput {
  *
  * The server has already gated `inject=1` and `allowed_bins`; this tool only
  * spawns. The child environment is a whitelist (PATH, HOME, envVar) — the
- * gateway's environment is never spread in — so the gateway token
- * (`TOKEN`, `BASE_URL`) cannot be exfiltrated by a command like
- * `sh -c 'echo $TOKEN'`.
+ * gateway's own environment is never spread in — so gateway credentials
+ * cannot be exfiltrated by a command like `sh -c 'echo $TOKEN'`.
  */
 export class InjectSecretTool extends Tool {
   name = "inject_secret";
   description =
     "Execute a command with a secret injected into an environment variable; redacts the secret from stdout/stderr. " +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
-    'use the binary\'s own env expansion instead, e.g. curl --variable %TOKEN --expand-header "X-Api-Key: {{TOKEN}}"';
+    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (any envVar name works)';
   inputSchema = {
     type: "object",
     properties: {

@@ -3,9 +3,9 @@ import { McpProcess } from "./helpers/mcp";
 import { type BuiltExclave, E2eServer } from "./helpers/server";
 
 /**
- * E2E variant A: the compiled client binary (a separate process, token baked
- * at build time) against the real server (a separate process, real SQLite, WS
- * and build endpoint). Budget: 30 s wall, 15 s per test, 60 s setup.
+ * E2E variant A: the compiled exclave artifact (a separate process, credentials
+ * baked at build time) against the real server (a separate process, real SQLite,
+ * TCP channel and build endpoint). Budget: 30 s wall, 15 s per test, 60 s setup.
  *
  * Run with `bun run test:e2e`. `KEEP=1` keeps the temp dir (it contains a live
  * token) and prints its path for diagnostics; never upload it.

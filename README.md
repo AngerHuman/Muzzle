@@ -31,14 +31,14 @@ server (HMR) that talks to the real server directly over CORS — see
 
 ## Repository map
 
-| Path                  | What it is                                                               |
-| --------------------- | ------------------------------------------------------------------------ |
-| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke              |
-| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`) |
-| `scripts/`            | external contract bench and the coverage-manifest gate                   |
-| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)       |
-| `docs/protocol-v1.md` | WS contract shared by server, clients and e2e                            |
-| `web/`                | React SPA console (Vite dev server; built bundles served by server)      |
+| Path                  | What it is                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------ |
+| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke                          |
+| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)             |
+| `scripts/`            | external contract bench and the coverage-manifest gate                               |
+| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)                   |
+| `docs/protocol-v1.md` | HTTP API + admin WS + exclave TCP contract, shared by server, exclave binary and e2e |
+| `web/`                | React SPA console (Vite dev server; built bundles served by server)                  |
 
 Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 
@@ -49,7 +49,7 @@ Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 | `bun run dev:server`                               | server with `--watch`                            |
 | `bun run dev:web`                                  | Vite dev server for the console (with HMR)       |
 | `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions      |
-| `bun test`                                         | unit + integration suite (208 tests)             |
+| `bun test`                                         | unit + integration suite (295 tests)             |
 | `bun run test:e2e`                                 | 7 scenarios: compiled binary ↔ real server, ~3 s |
 | `bun run typecheck`                                | all five workspaces                              |
 | `bun run check`                                    | Biome                                            |
