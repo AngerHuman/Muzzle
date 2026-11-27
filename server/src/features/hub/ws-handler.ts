@@ -4,7 +4,7 @@ import type { SocketData } from "./types";
 type MuzzleSocket = Bun.ServerWebSocket<SocketData>;
 
 export interface HubWsHandlerDeps {
-  /** Handles `admin` sockets. Enclave channels live on the dedicated TCP port. */
+  /** Handles `admin` sockets. Exclave channels live on the dedicated TCP port. */
   admin: WsRoleHandler;
 }
 

@@ -190,13 +190,13 @@ function parseSummaryUris(raw: string): LoginUri[] {
  * Agent-safe form of a login URI: `scheme://host[:port]/path`. Query strings,
  * fragments and userinfo (`user:pass@`, `?api_key=…`) never leave the server —
  * they stay in the vault for the operator (REST view) and for future matching,
- * but the ops list is readable by every enclave holding a valid certificate.
+ * but the ops list is readable by every exclave holding a valid certificate.
  * Works without the URL parser so odd, non-URL strings degrade predictably.
  */
 function stripUriForAgents(raw: string): string {
   // Query and fragment are cut from the whole string first: a `?`/`#` may
   // precede the first `/` (or the URI may have no path at all), and leaving
-  // either in would leak tokens to every enclave through `secrets.list`.
+  // either in would leak tokens to every exclave through `secrets.list`.
   const withoutSuffix = raw.split(/[?#]/)[0] ?? raw;
   const schemeEnd = withoutSuffix.indexOf("://");
   const scheme = schemeEnd === -1 ? "" : withoutSuffix.slice(0, schemeEnd + 3);

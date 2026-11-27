@@ -1,31 +1,31 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { TcpApi } from "../../clients/basic/src/api/tcp";
-import { createEnclaveSession, type EnclaveSession } from "../../clients/basic/src/enclave/session";
+import { createExclaveSession, type ExclaveSession } from "../../clients/basic/src/exclave/session";
 import { generateSelfSignedCert } from "../src/core/tls";
 import {
-  closeCodeForEnclave,
+  closeCodeForExclave,
   closeTrackedConnections,
-  openEnclave,
+  openExclave,
   trackConnection,
   useTestServer,
   waitFor,
 } from "./helpers";
 
 const ctx = useTestServer();
-const sessions: EnclaveSession[] = [];
+const sessions: ExclaveSession[] = [];
 
 afterEach(async () => {
   for (const session of sessions.splice(0)) session.stop();
   await closeTrackedConnections();
 });
 
-describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
+describe("exclave mTLS TCP channel (muzzle-tcp-v1)", () => {
   test("valid client certificate completes the session and serves ops", async () => {
-    const built = await ctx.buildMockEnclave();
-    const { connection, welcome } = await trackConnection2(openEnclave(ctx, built.credentials));
+    const built = await ctx.buildMockExclave();
+    const { connection, welcome } = await trackConnection2(openExclave(ctx, built.credentials));
 
     expect(welcome.type).toBe("welcome");
-    expect(welcome.enclaveId).toBe(built.enclave.id);
+    expect(welcome.exclaveId).toBe(built.exclave.id);
 
     connection.send({ type: "op", opId: 7, method: "secrets.list", params: {} });
     const ok = await connection.waitFor<{ type: string; opId: number; result: unknown }>(
@@ -40,16 +40,16 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
   });
 
   test("no client certificate is rejected with bye 4401", async () => {
-    const built = await ctx.buildMockEnclave();
-    const closed = await closeCodeForEnclave(ctx, built.credentials, { noClientCert: true });
+    const built = await ctx.buildMockExclave();
+    const closed = await closeCodeForExclave(ctx, built.credentials, { noClientCert: true });
     expect(closed.code).toBe(4401);
     expect(closed.reason).toBe("invalid_certificate");
   });
 
   test("a rogue client certificate is rejected with bye 4401", async () => {
-    const built = await ctx.buildMockEnclave();
-    const rogue = generateSelfSignedCert({ cn: "cl_rogue", days: 1 });
-    const closed = await closeCodeForEnclave(ctx, built.credentials, {
+    const built = await ctx.buildMockExclave();
+    const rogue = generateSelfSignedCert({ cn: "ex_rogue", days: 1 });
+    const closed = await closeCodeForExclave(ctx, built.credentials, {
       clientCert: rogue.certPem,
       clientKey: rogue.keyPem,
     });
@@ -57,21 +57,21 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
     expect(closed.reason).toBe("invalid_certificate");
   });
 
-  test("a revoked enclave certificate is rejected with bye 4403", async () => {
-    const built = await ctx.buildMockEnclave();
-    const revoke = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, { method: "POST" });
+  test("a revoked exclave certificate is rejected with bye 4403", async () => {
+    const built = await ctx.buildMockExclave();
+    const revoke = await ctx.api(`/api/exclaves/${built.exclave.id}/revoke`, { method: "POST" });
     expect(revoke.status).toBe(200);
 
-    const closed = await closeCodeForEnclave(ctx, built.credentials);
+    const closed = await closeCodeForExclave(ctx, built.credentials);
     expect(closed.code).toBe(4403);
     expect(closed.reason).toBe("revoked");
   });
 
   test("a second concurrent connection gets bye 4409 with the stale window", async () => {
-    const built = await ctx.buildMockEnclave();
-    const { connection: first } = await trackConnection2(openEnclave(ctx, built.credentials));
+    const built = await ctx.buildMockExclave();
+    const { connection: first } = await trackConnection2(openExclave(ctx, built.credentials));
 
-    const second = await closeCodeForEnclave(ctx, built.credentials);
+    const second = await closeCodeForExclave(ctx, built.credentials);
     expect(second.code).toBe(4409);
     expect(second.reason).toBe(`session_conflict;stale_ms=${ctx.instance.config.sessionStaleMs}`);
 
@@ -87,7 +87,7 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
   });
 
   test("the wire carries binary frames, not JSON text", async () => {
-    const built = await ctx.buildMockEnclave();
+    const built = await ctx.buildMockExclave();
     // Raw TLS-level peek: inspect the first bytes the server sends — a binary
     // frame header `uint32BE len | uint8 type | …`, never `{"type":...`.
     const firstChunk = await new Promise<Buffer>((resolve, reject) => {
@@ -123,15 +123,15 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
     expect(firstChunk.readUInt8(4)).toBe(0x01); // FRAME_WELCOME
   });
 
-  test("EnclaveSession + TcpApi complete ops over mTLS and a rogue server pin is terminal 4402", async () => {
-    const built = await ctx.buildMockEnclave();
+  test("ExclaveSession + TcpApi complete ops over mTLS and a rogue server pin is terminal 4402", async () => {
+    const built = await ctx.buildMockExclave();
     const rogueServer = generateSelfSignedCert({
       cn: "rogue-server",
       days: 1,
       sans: ["IP:127.0.0.1"],
     });
 
-    const session = createEnclaveSession({
+    const session = createExclaveSession({
       baseUrl: ctx.baseUrl,
       tcpPort: ctx.tcpPort,
       clientCert: built.credentials.clientCert,
@@ -158,7 +158,7 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
     session.stop();
 
     // Rogue server certificate → pin mismatch → terminal 4402, no retry.
-    const rogueSession = createEnclaveSession({
+    const rogueSession = createExclaveSession({
       baseUrl: ctx.baseUrl,
       tcpPort: ctx.tcpPort,
       clientCert: built.credentials.clientCert,
@@ -173,7 +173,7 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
   });
 });
 
-/** openEnclave + trackConnection combo used above. */
+/** openExclave + trackConnection combo used above. */
 async function trackConnection2(
   promise: Promise<{ connection: ReturnType<typeof trackConnection>; welcome: unknown }>,
 ): Promise<{ connection: ReturnType<typeof trackConnection>; welcome: Record<string, unknown> }> {

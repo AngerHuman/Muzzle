@@ -1,5 +1,5 @@
 /**
- * Binary framing for the enclave TCP channel (`muzzle-tcp-v1`).
+ * Binary framing for the exclave TCP channel (`muzzle-tcp-v1`).
  *
  * Every message on the wire is:
  *   `uint32BE bodyLen | uint8 type | body`   where body = UTF-8 JSON,

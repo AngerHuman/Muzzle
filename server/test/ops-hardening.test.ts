@@ -6,7 +6,7 @@ import {
   type ErrFrame,
   isType,
   type OkFrame,
-  connectEnclave as openTestEnclave,
+  connectExclave as openTestExclave,
   opResponse,
   sendOp,
   type TcpConnection,
@@ -38,8 +38,8 @@ async function createSecret(body: Record<string, unknown>): Promise<string> {
   return key;
 }
 
-async function connectEnclave(): Promise<TcpConnection> {
-  const { connection } = await openTestEnclave(ctx);
+async function connectExclave(): Promise<TcpConnection> {
+  const { connection } = await openTestExclave(ctx);
   return trackConnection(connection);
 }
 
@@ -62,7 +62,7 @@ function dbPath(target: TestContext): string {
 
 describe("ops admission hardening", () => {
   test("malformed op frames consume the rate window and the next op is rate_limited", async () => {
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
 
     for (let index = 0; index < 3; index += 1) {
       // No opId: malformed, but still charged against the window.
@@ -90,7 +90,7 @@ describe("ops admission hardening", () => {
     });
     updateSecretRow(dbPath(ctx), key, "allowed_bins", "not-json");
 
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
     sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
 
     const frame = await opResponse<ErrFrame>(connection, 1);
@@ -110,7 +110,7 @@ describe("ops admission hardening", () => {
     });
     updateSecretRow(dbPath(ctx), key, "allowed_bins", "[ ]");
 
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
     sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
 
     const frame = await opResponse<OkFrame>(connection, 1);
@@ -124,7 +124,7 @@ describe("ops admission hardening", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
 
     sendOp(connection, 1, "secrets.inject", {
       key,
@@ -145,7 +145,7 @@ describe("ops admission hardening", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: [],
     });
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
 
     sendOp(connection, 1, "secrets.inject", {
       key,
@@ -170,7 +170,7 @@ describe("ops admission hardening", () => {
       value: "trim-parity-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
 
     sendOp(connection, 1, "secrets.get", { key: `  ${key}  ` });
     const frame = await opResponse<OkFrame>(connection, 1);
@@ -184,7 +184,7 @@ describe("ops admission hardening", () => {
       note: "http://192.0.2.10:8096",
       modes: { plain: false, inject: true, rest: false },
     });
-    const connection = await connectEnclave();
+    const connection = await connectExclave();
 
     sendOp(connection, 1, "secrets.list", {});
     const frame = await opResponse<OkFrame>(connection, 1);

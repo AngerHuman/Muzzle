@@ -1,7 +1,7 @@
 import type {
-  BuildClientInput,
-  BuildClientResponse,
-  ClientRecord,
+  BuildExclaveInput,
+  BuildExclaveResponse,
+  ExclaveRecord,
   SecretDraft,
   SecretRecord,
   SessionUser,
@@ -130,8 +130,8 @@ export async function redeemPairCode(
   return (await response.json()) as { ok: true; user: SessionUser; expiresAt: string };
 }
 
-export function listClients(): Promise<ClientRecord[]> {
-  return request<ClientRecord[]>("/api/enclaves");
+export function listExclaves(): Promise<ExclaveRecord[]> {
+  return request<ExclaveRecord[]>("/api/exclaves");
 }
 
 export function listSecrets(): Promise<SecretRecord[]> {
@@ -156,25 +156,25 @@ export function deleteSecret(id: string): Promise<void> {
   return request<void>(`/api/secrets/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function buildClient(input: BuildClientInput): Promise<BuildClientResponse> {
-  const response = await request<{ enclave: ClientRecord; fileName: string }>(
-    "/api/enclaves/build",
+export async function buildExclave(input: BuildExclaveInput): Promise<BuildExclaveResponse> {
+  const response = await request<{ exclave: ExclaveRecord; fileName: string }>(
+    "/api/exclaves/build",
     {
       method: "POST",
       body: JSON.stringify(input),
     },
   );
 
-  return { client: response.enclave, fileName: response.fileName };
+  return { exclave: response.exclave, fileName: response.fileName };
 }
 
-/** Hard-deletes the client: its record, stored artifact and live session. */
-export function deleteClient(id: string): Promise<void> {
-  return request<void>(`/api/enclaves/${encodeURIComponent(id)}`, { method: "DELETE" });
+/** Hard-deletes the exclave: its record, stored artifact and live session. */
+export function deleteExclave(id: string): Promise<void> {
+  return request<void>(`/api/exclaves/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function downloadClientArtifact(id: string): Promise<string> {
-  const response = await fetch(`${API_BASE}/api/enclaves/${encodeURIComponent(id)}/download`, {
+export async function downloadExclaveArtifact(id: string): Promise<string> {
+  const response = await fetch(`${API_BASE}/api/exclaves/${encodeURIComponent(id)}/download`, {
     credentials: "include",
     cache: "no-store",
   });
@@ -187,7 +187,7 @@ export async function downloadClientArtifact(id: string): Promise<string> {
 
   const blob = await response.blob();
   const disposition = response.headers.get("content-disposition") ?? "";
-  const fileName = /filename="?([^";]+)"?/i.exec(disposition)?.[1] ?? "muzzle-client.json";
+  const fileName = /filename="?([^";]+)"?/i.exec(disposition)?.[1] ?? "muzzle-exclave.json";
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
 

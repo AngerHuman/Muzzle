@@ -1,7 +1,7 @@
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
-import { createEnclaveSession, type EnclaveSession } from "./enclave/session";
+import { createExclaveSession, type ExclaveSession } from "./exclave/session";
 import { readLines } from "./framing";
 import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
@@ -26,7 +26,7 @@ function log(msg: string) {
 interface State {
   api: Api;
   config: Config;
-  session: EnclaveSession;
+  session: ExclaveSession;
   tools: Tool[];
 }
 
@@ -48,7 +48,7 @@ let state: State | undefined;
 function getState() {
   if (!state) {
     const config = getConfig();
-    const session = createEnclaveSession({
+    const session = createExclaveSession({
       baseUrl: config.baseUrl,
       tcpPort: config.tcpPort,
       clientCert: config.clientCert,

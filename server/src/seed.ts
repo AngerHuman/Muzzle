@@ -13,7 +13,7 @@ interface DemoSecret {
   updatedAt: string;
 }
 
-interface DemoEnclave {
+interface DemoExclave {
   id: string;
   name: string;
   token: string;
@@ -82,11 +82,11 @@ const DEMO_SECRETS: DemoSecret[] = [
   },
 ];
 
-const DEMO_ENCLAVES: DemoEnclave[] = [
+const DEMO_EXCLAVES: DemoExclave[] = [
   {
-    id: "cl_7f3a91c2",
+    id: "ex_7f3a91c2",
     name: "demo-media",
-    token: "ag_live_9f8a7b6c41d2e5a0",
+    token: "ex_live_9f8a7b6c41d2e5a0",
     baseUrl: "http://192.0.2.100:8081",
     target: "bun-linux-x64",
     sizeBytes: 109_576_192,
@@ -95,9 +95,9 @@ const DEMO_ENCLAVES: DemoEnclave[] = [
     revokedAt: null,
   },
   {
-    id: "cl_b28e0d44",
+    id: "ex_b28e0d44",
     name: "demo-bot",
-    token: "ag_live_4c1e8d2a77f0b913",
+    token: "ex_live_4c1e8d2a77f0b913",
     baseUrl: "https://muzzle.example.com:8443",
     target: "bun-darwin-arm64",
     sizeBytes: 108_003_328,
@@ -106,9 +106,9 @@ const DEMO_ENCLAVES: DemoEnclave[] = [
     revokedAt: null,
   },
   {
-    id: "cl_19aa63f0",
+    id: "ex_19aa63f0",
     name: "demo-tracker",
-    token: "ag_live_2f9b0e6c14a8d372",
+    token: "ex_live_2f9b0e6c14a8d372",
     baseUrl: "http://10.0.0.24:8081",
     target: "bun-darwin-x64",
     sizeBytes: 111_149_056,
@@ -117,9 +117,9 @@ const DEMO_ENCLAVES: DemoEnclave[] = [
     revokedAt: null,
   },
   {
-    id: "cl_a4c17b8e",
+    id: "ex_a4c17b8e",
     name: "demo-lab",
-    token: "ag_live_8d3c5a1f902be647",
+    token: "ex_live_8d3c5a1f902be647",
     baseUrl: "http://10.0.0.42:8081",
     target: "bun-windows-x64",
     sizeBytes: 106_954_752,
@@ -131,7 +131,7 @@ const DEMO_ENCLAVES: DemoEnclave[] = [
 
 export interface SeedResult {
   secrets: number;
-  enclaves: number;
+  exclaves: number;
   sessions: number;
 }
 
@@ -154,16 +154,16 @@ export async function seedDemo(
   if (options.force) {
     db.transaction(() => {
       db.exec("DELETE FROM sessions;");
-      db.exec("DELETE FROM enclaves;");
+      db.exec("DELETE FROM exclaves;");
       db.exec("DELETE FROM secrets;");
     })();
   }
 
-  const enclaves = await Promise.all(
-    DEMO_ENCLAVES.map(async (enclave) => ({
-      ...enclave,
-      tokenHash: await sha256Hex(enclave.token),
-      certFingerprint: generateSelfSignedCert({ cn: enclave.id, days: 3650 }).fingerprint,
+  const exclaves = await Promise.all(
+    DEMO_EXCLAVES.map(async (exclave) => ({
+      ...exclave,
+      tokenHash: await sha256Hex(exclave.token),
+      certFingerprint: generateSelfSignedCert({ cn: exclave.id, days: 3650 }).fingerprint,
     })),
   );
 
@@ -172,15 +172,15 @@ export async function seedDemo(
       (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
      VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const insertEnclave = db.prepare(
-    `INSERT INTO enclaves
+  const insertExclave = db.prepare(
+    `INSERT INTO exclaves
       (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target, artifact_path,
        artifact_size, downloads, created_at, revoked_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
   );
   const insertSession = db.prepare(
     `INSERT INTO sessions
-      (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
+      (id, exclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
        user_agent, close_reason)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
@@ -204,25 +204,25 @@ export async function seedDemo(
       );
     }
 
-    for (const enclave of enclaves) {
-      insertEnclave.run(
-        enclave.id,
-        enclave.name,
-        enclave.tokenHash,
-        enclave.token.slice(-8),
-        enclave.certFingerprint,
-        enclave.baseUrl,
-        enclave.target,
-        enclave.sizeBytes,
-        enclave.downloads,
-        enclave.createdAt,
-        enclave.revokedAt,
+    for (const exclave of exclaves) {
+      insertExclave.run(
+        exclave.id,
+        exclave.name,
+        exclave.tokenHash,
+        exclave.token.slice(-8),
+        exclave.certFingerprint,
+        exclave.baseUrl,
+        exclave.target,
+        exclave.sizeBytes,
+        exclave.downloads,
+        exclave.createdAt,
+        exclave.revokedAt,
       );
     }
 
     insertSession.run(
       crypto.randomUUID(),
-      "cl_7f3a91c2",
+      "ex_7f3a91c2",
       isoAt(now, -25 * 60 * 1000),
       null,
       isoAt(now, -30 * 1000),
@@ -232,29 +232,29 @@ export async function seedDemo(
     );
     insertSession.run(
       crypto.randomUUID(),
-      "cl_b28e0d44",
+      "ex_b28e0d44",
       isoAt(now, -2 * 60 * 60 * 1000),
       isoAt(now, -110 * 60 * 1000),
       isoAt(now, -111 * 60 * 1000),
       "10.0.0.18",
       "muzzle-demo/0.1",
-      "enclave_closed",
+      "exclave_closed",
     );
     insertSession.run(
       crypto.randomUUID(),
-      "cl_19aa63f0",
+      "ex_19aa63f0",
       isoAt(now, -26 * 60 * 60 * 1000),
       isoAt(now, -25 * 60 * 60 * 1000),
       isoAt(now, -25.5 * 60 * 60 * 1000),
       "10.0.0.24",
       "muzzle-demo/0.1",
-      "enclave_closed",
+      "exclave_closed",
     );
   })();
 
   return {
     secrets: DEMO_SECRETS.length,
-    enclaves: DEMO_ENCLAVES.length,
+    exclaves: DEMO_EXCLAVES.length,
     sessions: 3,
   };
 }
@@ -269,7 +269,7 @@ if (import.meta.main) {
   try {
     const result = await seedDemo(db, { force });
     console.log(
-      `Seeded ${result.secrets} secrets, ${result.enclaves} enclaves, ${result.sessions} sessions into ${config.dbPath}.`,
+      `Seeded ${result.secrets} secrets, ${result.exclaves} exclaves, ${result.sessions} sessions into ${config.dbPath}.`,
     );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

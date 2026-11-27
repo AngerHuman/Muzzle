@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { EnclaveOpsDescriptor } from "../src/features/hub";
+import type { ExclaveOpsDescriptor } from "../src/features/hub";
 import {
   createSecretsOpsHandler,
   OPS_ERROR_CODES,
@@ -10,7 +10,7 @@ import {
 import { SECRET_FIELD_NAMES, type SecretType } from "../src/features/secrets/types";
 import {
   closeTrackedConnections,
-  connectEnclave,
+  connectExclave,
   type ErrFrame,
   isType,
   type OkFrame,
@@ -236,7 +236,7 @@ async function runVector(vector: ContractVector): Promise<void> {
       .query(`UPDATE secrets SET ${corruption.column} = ? WHERE key = ?`)
       .run(corruption.value, corruption.key);
   }
-  const { connection } = await connectEnclave(ctx);
+  const { connection } = await connectExclave(ctx);
   trackConnection(connection);
 
   const repeat = vector.send.repeat ?? 1;
@@ -282,7 +282,7 @@ describe("Ops v1 contract completeness", () => {
     "server_error",
   ]);
 
-  function descriptor(): EnclaveOpsDescriptor {
+  function descriptor(): ExclaveOpsDescriptor {
     return createSecretsOpsHandler(ctx.instance.db, ctx.instance.config).describe();
   }
 

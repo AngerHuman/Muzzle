@@ -5,12 +5,12 @@ import { dirname, join } from "node:path";
 import { createSelfSignedEd25519Cert } from "./x509";
 
 /**
- * X.509 helpers for the enclave TCP channel (`muzzle-tcp-v1`).
+ * X.509 helpers for the exclave TCP channel (`muzzle-tcp-v1`).
  *
  * Certificates are self-signed Ed25519, generated in-process (see `x509.ts`)
  * — no openssl CLI dependency (stock macOS ships LibreSSL without Ed25519,
  * slim Docker images may lack openssl entirely). Identity is established by
- * sha256 fingerprint of the DER certificate, pinned in the enclave binary at
+ * sha256 fingerprint of the DER certificate, pinned in the exclave binary at
  * build time — no CA, no CRL, no OCSP.
  */
 
@@ -55,8 +55,8 @@ export interface ServerCertificate {
  * Resolves the server TLS certificate: from `MUZZLE_TLS_CERT_PATH`/`KEY_PATH`
  * when configured, otherwise a self-signed Ed25519 cert persisted next to the
  * database (`<dbDir>/server-cert.pem` / `server-key.pem`), so server restarts
- * keep the same identity and enclave binaries can pin it. The PEM is handed
- * to enclave builds so binaries can pin it.
+ * keep the same identity and exclave binaries can pin it. The PEM is handed
+ * to exclave builds so binaries can pin it.
  */
 export function ensureServerCertificate(config: {
   tlsCertPath?: string;

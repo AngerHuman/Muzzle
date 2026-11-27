@@ -7,8 +7,8 @@ function normalizeFingerprint(fingerprint: string): string {
 }
 
 /**
- * Enclave session over the Muzzle TCP contract (`docs/protocol-v1.md`,
- * `muzzle-tcp-v1`): a direct TLS connection to the server's dedicated enclave
+ * Exclave session over the Muzzle TCP contract (`docs/protocol-v1.md`,
+ * `muzzle-tcp-v1`): a direct TLS connection to the server's dedicated exclave
  * port with mutual authentication — the binary presents its embedded
  * self-signed client certificate, and the server certificate is pinned
  * (embedded as the only trust anchor): a MITM/rogue server fails the
@@ -33,16 +33,16 @@ function normalizeFingerprint(fingerprint: string): string {
  *   reconnect with backoff.
  */
 
-export type EnclaveSessionState = "connecting" | "ready" | "backoff" | "terminal" | "closed";
+export type ExclaveSessionState = "connecting" | "ready" | "backoff" | "terminal" | "closed";
 
-export interface EnclaveSessionStateChange {
-  state: EnclaveSessionState;
+export interface ExclaveSessionStateChange {
+  state: ExclaveSessionState;
   /** The observed close code for close-driven transitions. */
   closeCode?: number;
 }
 
 /** Server-advertised ops limits (docs/protocol-v1.md); defaults mirror the server. */
-export interface EnclaveLimits {
+export interface ExclaveLimits {
   maxOpFrameBytes: number;
   maxConcurrentOps: number;
   opsPerWindow: number;
@@ -50,8 +50,8 @@ export interface EnclaveLimits {
   sessionStaleMs: number;
 }
 
-export interface EnclaveSession {
-  state(): EnclaveSessionState;
+export interface ExclaveSession {
+  state(): ExclaveSessionState;
   /** `sessionId` from the last `welcome`; null before the first one. */
   sessionId(): string | null;
   isReady(): boolean;
@@ -60,7 +60,7 @@ export interface EnclaveSession {
   /** Methods advertised by `welcome.capabilities`; empty on pre-ops servers. */
   capabilities(): string[];
   /** Limits from the last `welcome`, or the server defaults before one arrives. */
-  limits(): EnclaveLimits;
+  limits(): ExclaveLimits;
   /** True when the server advertised the M2 ops protocol. */
   hasSecretsProtocol(): boolean;
   /** Sends a JSON payload as one binary frame; false when the socket is gone. */
@@ -68,14 +68,14 @@ export interface EnclaveSession {
   /** Calls `callback` for every parsed JSON message from the server. */
   onMessage(callback: (payload: Record<string, unknown>) => void): void;
   /** Calls `callback` on every state transition. */
-  onStateChange(callback: (change: EnclaveSessionStateChange) => void): void;
+  onStateChange(callback: (change: ExclaveSessionStateChange) => void): void;
   /** Stops retries and closes the current socket; final state "closed". */
   stop(): void;
 }
 
-export interface EnclaveSessionOptions {
+export interface ExclaveSessionOptions {
   baseUrl: string;
-  /** Enclave mTLS TCP port on the server host. */
+  /** Exclave mTLS TCP port on the server host. */
   tcpPort: number;
   /** Self-signed client certificate (PEM). */
   clientCert: string;
@@ -103,10 +103,10 @@ export interface EnclaveSessionOptions {
 }
 
 const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403]);
-const TERMINAL_MESSAGE = "enclave rejected: client certificate invalid or revoked";
+const TERMINAL_MESSAGE = "exclave rejected: client certificate invalid or revoked";
 const UNTRUSTED_SERVER_CODE = 4402;
 const UNTRUSTED_SERVER_MESSAGE =
-  "enclave rejected server: TLS certificate pin check failed (possible MITM)";
+  "exclave rejected server: TLS certificate pin check failed (possible MITM)";
 const DUPLICATE_CLOSE_CODE = 4409;
 const DUPLICATE_LIMIT = 3;
 const DUPLICATE_MESSAGE = "this binary appears to be a duplicate; another host holds the session";
@@ -115,19 +115,19 @@ const STALE_MS_IN_REASON = /(?:^|;)stale_ms=(\d+)(?:;|$)/;
 const MAX_CLOSE_REASON_STALE_MS = 86_400_000;
 /** Wire-frame cap: inner cap + TLS/frame overhead headroom. */
 const WIRE_FRAME_CAP = 524_288;
-const DEFAULT_LIMITS: EnclaveLimits = {
+const DEFAULT_LIMITS: ExclaveLimits = {
   maxOpFrameBytes: 131_072,
   maxConcurrentOps: 4,
   opsPerWindow: 20,
   windowMs: 10_000,
   sessionStaleMs: 60_000,
 };
-/** Default for the `welcomeTimeoutMs` watchdog (see `EnclaveSessionOptions`). */
+/** Default for the `welcomeTimeoutMs` watchdog (see `ExclaveSessionOptions`). */
 const DEFAULT_WELCOME_TIMEOUT_MS = 15_000;
 
 type TcpSocket = Bun.Socket<undefined>;
 
-/** Immutable per-session inputs, resolved once in `createEnclaveSession`. */
+/** Immutable per-session inputs, resolved once in `createExclaveSession`. */
 interface SessionRuntime {
   host: string;
   tcpPort: number;
@@ -145,11 +145,11 @@ interface SessionRuntime {
 
 /** Mutable session state; every handler below takes it explicitly. */
 interface SessionState {
-  state: EnclaveSessionState;
+  state: ExclaveSessionState;
   sessionId: string | null;
   protocolVersion: number | null;
   capabilities: string[];
-  limits: EnclaveLimits;
+  limits: ExclaveLimits;
   duplicateCount: number;
   staleFromCloseMs: number | undefined;
   stopped: boolean;
@@ -175,7 +175,7 @@ interface SessionState {
   pingTimer: ReturnType<typeof setInterval> | undefined;
   reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   messageCallbacks: Array<(payload: Record<string, unknown>) => void>;
-  stateCallbacks: Array<(change: EnclaveSessionStateChange) => void>;
+  stateCallbacks: Array<(change: ExclaveSessionStateChange) => void>;
 }
 
 /** 1 s, doubling, capped at 30 s. */
@@ -202,7 +202,7 @@ export function parseStaleFromCloseReason(reason: string): number | undefined {
     : undefined;
 }
 
-function setState(state: SessionState, next: EnclaveSessionState, closeCode?: number): void {
+function setState(state: SessionState, next: ExclaveSessionState, closeCode?: number): void {
   state.state = next;
   for (const callback of state.stateCallbacks) {
     try {
@@ -258,7 +258,7 @@ function startWelcomeTimer(state: SessionState, runtime: SessionRuntime, gen: nu
     }
 
     runtime.log(
-      `enclave channel stalled: no server response from ${runtime.host}:${runtime.tcpPort} ` +
+      `exclave channel stalled: no server response from ${runtime.host}:${runtime.tcpPort} ` +
         `within ${runtime.welcomeTimeoutMs}ms — the TLS handshake did not complete ` +
         `(wrong address, silent drop, or a server-side failure); retrying`,
     );
@@ -306,7 +306,7 @@ function scheduleReconnect(
   if (state.stopped) return;
   const delay = delayOverride ?? runtime.backoff();
   setState(state, "backoff", code);
-  runtime.log(`enclave channel closed (${code}); reconnecting in ${delay}ms`);
+  runtime.log(`exclave channel closed (${code}); reconnecting in ${delay}ms`);
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = undefined;
     void connect(state, runtime);
@@ -356,7 +356,7 @@ function handleWelcome(
   state.duplicateCount = 0;
   setState(state, "ready");
   startPingTimer(state, payload.heartbeatIntervalMs as number);
-  runtime.log(`enclave session ready (sessionId ${state.sessionId})`);
+  runtime.log(`exclave session ready (sessionId ${state.sessionId})`);
   return true;
 }
 
@@ -497,7 +497,7 @@ function onSocketClose(state: SessionState, runtime: SessionRuntime): void {
   // interceptor dropped it). Say so instead of a bare `1006`.
   if (silent && !pinMismatch) {
     runtime.log(
-      `enclave channel: ${runtime.host}:${runtime.tcpPort} closed the connection ` +
+      `exclave channel: ${runtime.host}:${runtime.tcpPort} closed the connection ` +
         `before sending any data — usually a failed TLS handshake; check the dial ` +
         `address and the server logs (server identity is the pinned certificate, ` +
         `not the hostname)`,
@@ -624,7 +624,7 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
       return;
     }
     runtime.log(
-      `enclave channel could not connect: ${error instanceof Error ? error.message : String(error)}`,
+      `exclave channel could not connect: ${error instanceof Error ? error.message : String(error)}`,
     );
     scheduleReconnect(state, runtime, 0);
     return;
@@ -644,7 +644,7 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
   state.socket = socket;
 }
 
-export function createEnclaveSession(options: EnclaveSessionOptions): EnclaveSession {
+export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession {
   const url = new URL(options.baseUrl);
   const runtime: SessionRuntime = {
     host: url.hostname,
@@ -744,7 +744,7 @@ function positiveNumber(value: unknown, fallback: number): number {
 }
 
 /** Each advertised limit is validated independently; a bad field falls back. */
-function parseLimits(raw: unknown): EnclaveLimits {
+function parseLimits(raw: unknown): ExclaveLimits {
   const source =
     typeof raw === "object" && raw !== null && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)

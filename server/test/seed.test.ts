@@ -8,20 +8,20 @@ describe("demo seed", () => {
 
     try {
       const first = await seedDemo(db);
-      expect(first).toEqual({ secrets: 6, enclaves: 4, sessions: 3 });
+      expect(first).toEqual({ secrets: 6, exclaves: 4, sessions: 3 });
 
       const counts = db
         .query(
           `SELECT
              (SELECT COUNT(*) FROM secrets) AS secrets,
-             (SELECT COUNT(*) FROM enclaves) AS enclaves,
+             (SELECT COUNT(*) FROM exclaves) AS exclaves,
              (SELECT COUNT(*) FROM sessions) AS sessions,
              (SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL) AS open`,
         )
-        .get() as { secrets: number; enclaves: number; sessions: number; open: number };
-      expect(counts).toEqual({ secrets: 6, enclaves: 4, sessions: 3, open: 1 });
+        .get() as { secrets: number; exclaves: number; sessions: number; open: number };
+      expect(counts).toEqual({ secrets: 6, exclaves: 4, sessions: 3, open: 1 });
 
-      const hashes = db.query("SELECT token_hash FROM enclaves").all() as Array<{
+      const hashes = db.query("SELECT token_hash FROM exclaves").all() as Array<{
         token_hash: string;
       }>;
       expect(hashes).toHaveLength(4);
@@ -32,17 +32,17 @@ describe("demo seed", () => {
       await expect(seedDemo(db)).rejects.toThrow("Database is not empty");
 
       const forced = await seedDemo(db, { force: true });
-      expect(forced).toEqual({ secrets: 6, enclaves: 4, sessions: 3 });
+      expect(forced).toEqual({ secrets: 6, exclaves: 4, sessions: 3 });
 
       const after = db
         .query(
           `SELECT
              (SELECT COUNT(*) FROM secrets) AS secrets,
-             (SELECT COUNT(*) FROM enclaves) AS enclaves,
+             (SELECT COUNT(*) FROM exclaves) AS exclaves,
              (SELECT COUNT(*) FROM sessions) AS sessions`,
         )
-        .get() as { secrets: number; enclaves: number; sessions: number };
-      expect(after).toEqual({ secrets: 6, enclaves: 4, sessions: 3 });
+        .get() as { secrets: number; exclaves: number; sessions: number };
+      expect(after).toEqual({ secrets: 6, exclaves: 4, sessions: 3 });
     } finally {
       db.close();
     }

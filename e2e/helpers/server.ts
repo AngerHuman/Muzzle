@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EnclaveRecord } from "../../server/src/features/enclaves";
+import type { ExclaveRecord } from "../../server/src/features/exclaves";
 import { drainStream, OutputTail } from "./io";
 
 const STARTUP_TIMEOUT_MS = 20_000;
@@ -10,8 +10,8 @@ const BUILD_TIMEOUT_MS = 30_000;
 
 type ServerChild = Bun.Subprocess<"ignore", "pipe", "pipe">;
 
-export interface BuiltEnclave {
-  enclaveId: string;
+export interface BuiltExclave {
+  exclaveId: string;
   name: string;
   binaryPath: string;
 }
@@ -30,7 +30,7 @@ function childEnv(
   dir: string,
   password: string,
   port?: number,
-  enclaveTcpPort?: number,
+  exclaveTcpPort?: number,
 ): Record<string, string> {
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
@@ -41,9 +41,9 @@ function childEnv(
     E2E_PASSWORD: password,
   };
   if (port !== undefined) env.E2E_PORT = String(port);
-  // Fixed enclave TCP port: the compiled binary has it baked in, so restarts
+  // Fixed exclave TCP port: the compiled binary has it baked in, so restarts
   // must rebind the same port.
-  if (enclaveTcpPort !== undefined) env.E2E_ENCLAVE_TCP_PORT = String(enclaveTcpPort);
+  if (exclaveTcpPort !== undefined) env.E2E_EXCLAVE_TCP_PORT = String(exclaveTcpPort);
   return env;
 }
 
@@ -79,7 +79,7 @@ export class E2eServer {
   private stdoutTail = new OutputTail();
   private stderrTail = new OutputTail();
   private port = 0;
-  private enclaveTcpPort = 0;
+  private exclaveTcpPort = 0;
 
   private constructor(
     readonly dir: string,
@@ -90,8 +90,8 @@ export class E2eServer {
     const dir = await mkdtemp(join(tmpdir(), "muzzle-e2e-"));
     const server = new E2eServer(dir, `e2e-${crypto.randomUUID()}`);
     try {
-      server.enclaveTcpPort = freePort();
-      await server.spawn(undefined, server.enclaveTcpPort);
+      server.exclaveTcpPort = freePort();
+      await server.spawn(undefined, server.exclaveTcpPort);
       await server.login();
       return server;
     } catch (error) {
@@ -118,14 +118,14 @@ export class E2eServer {
   }
 
   /** Spawns the launcher and waits for its explicit port line, then /api/health. */
-  private async spawn(port?: number, enclaveTcpPort?: number): Promise<void> {
+  private async spawn(port?: number, exclaveTcpPort?: number): Promise<void> {
     this.stdoutTail = new OutputTail();
     this.stderrTail = new OutputTail();
     this.port = 0;
 
     const launcher = join(import.meta.dir, "launch-server.ts");
     const proc = Bun.spawn([process.execPath, launcher], {
-      env: childEnv(this.dir, this.password, port, enclaveTcpPort),
+      env: childEnv(this.dir, this.password, port, exclaveTcpPort),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -202,10 +202,10 @@ export class E2eServer {
     }
   }
 
-  /** Real `POST /api/enclaves/build` + download of the token-baked binary. */
-  async buildEnclave(label: string): Promise<BuiltEnclave> {
+  /** Real `POST /api/exclaves/build` + download of the token-baked binary. */
+  async buildExclave(label: string): Promise<BuiltExclave> {
     const name = `e2e_${label}_${crypto.randomUUID().slice(0, 6)}`;
-    const response = await this.api("/api/enclaves/build", {
+    const response = await this.api("/api/exclaves/build", {
       method: "POST",
       body: JSON.stringify({
         name,
@@ -219,8 +219,8 @@ export class E2eServer {
       throw new Error(`build failed: ${response.status} ${await response.text()}`);
     }
 
-    const body = (await response.json()) as { enclave: EnclaveRecord };
-    const download = await this.api(`/api/enclaves/${body.enclave.id}/download`);
+    const body = (await response.json()) as { exclave: ExclaveRecord };
+    const download = await this.api(`/api/exclaves/${body.exclave.id}/download`);
     if (download.status !== 200) {
       throw new Error(`download failed: ${download.status} ${await download.text()}`);
     }
@@ -236,36 +236,36 @@ export class E2eServer {
     await writeFile(binaryPath, bytes);
     await chmod(binaryPath, 0o755);
 
-    return { enclaveId: body.enclave.id, name, binaryPath };
+    return { exclaveId: body.exclave.id, name, binaryPath };
   }
 
-  async enclave(enclaveId: string): Promise<EnclaveRecord> {
-    const response = await this.api(`/api/enclaves/${enclaveId}`);
+  async exclave(exclaveId: string): Promise<ExclaveRecord> {
+    const response = await this.api(`/api/exclaves/${exclaveId}`);
     if (response.status !== 200) {
-      throw new Error(`enclave ${enclaveId}: ${response.status} ${await response.text()}`);
+      throw new Error(`exclave ${exclaveId}: ${response.status} ${await response.text()}`);
     }
-    return (await response.json()) as EnclaveRecord;
+    return (await response.json()) as ExclaveRecord;
   }
 
-  async waitForConnected(enclaveId: string, timeoutMs = 10_000): Promise<void> {
+  async waitForConnected(exclaveId: string, timeoutMs = 10_000): Promise<void> {
     await waitFor(
-      async () => (await this.enclave(enclaveId)).connected,
+      async () => (await this.exclave(exclaveId)).connected,
       timeoutMs,
-      `enclave ${enclaveId} to connect`,
+      `exclave ${exclaveId} to connect`,
     );
   }
 
-  async revoke(enclaveId: string): Promise<void> {
+  async revoke(exclaveId: string): Promise<void> {
     // Soft revoke; DELETE is a hard delete (record gone -> 404, not 410/4403).
-    const response = await this.api(`/api/enclaves/${enclaveId}/revoke`, { method: "POST" });
+    const response = await this.api(`/api/exclaves/${exclaveId}/revoke`, { method: "POST" });
     if (response.status !== 200) {
       throw new Error(`revoke failed: ${response.status} ${await response.text()}`);
     }
   }
 
-  /** Hard-deletes the enclave: record, artifact and live session. */
-  async deleteEnclave(enclaveId: string): Promise<void> {
-    const response = await this.api(`/api/enclaves/${enclaveId}`, { method: "DELETE" });
+  /** Hard-deletes the exclave: record, artifact and live session. */
+  async deleteExclave(exclaveId: string): Promise<void> {
+    const response = await this.api(`/api/exclaves/${exclaveId}`, { method: "DELETE" });
     if (response.status !== 204) {
       throw new Error(`delete failed: ${response.status} ${await response.text()}`);
     }
@@ -302,15 +302,15 @@ export class E2eServer {
    */
   async restart(): Promise<void> {
     const port = this.port;
-    const enclaveTcpPort = this.enclaveTcpPort;
+    const exclaveTcpPort = this.exclaveTcpPort;
     await this.stopProcess();
 
     try {
-      await this.spawn(port, enclaveTcpPort);
+      await this.spawn(port, exclaveTcpPort);
     } catch {
       await this.stopProcess();
       await Bun.sleep(300);
-      await this.spawn(port, enclaveTcpPort);
+      await this.spawn(port, exclaveTcpPort);
     }
   }
 

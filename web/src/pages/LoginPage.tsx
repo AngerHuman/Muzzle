@@ -12,7 +12,7 @@ const capabilities = [
   {
     icon: "key" as const,
     title: "Scoped to every action",
-    text: "Pin domains and binaries per secret, per client, per mode.",
+    text: "Pin domains and binaries per secret, per exclave, per mode.",
   },
   {
     icon: "server" as const,
@@ -105,7 +105,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
           </h1>
           <p>
             A policy layer between autonomous AI agents and the credentials they need. Build
-            clients, grant narrow access, and pull the plug the moment something looks wrong.
+            exclaves, grant narrow access, and pull the plug the moment something looks wrong.
           </p>
 
           <div className="login__modes">

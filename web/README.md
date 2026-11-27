@@ -1,12 +1,12 @@
 # Muzzle Web Console
 
-React 19 SPA for Muzzle: clients (enclaves), secrets, and the pairing-only
+React 19 SPA for Muzzle: exclaves, secrets, and the pairing-only
 sign-in flow. It has no server of its own.
 
 ## How it runs
 
 The SPA is built into `web/dist` and served by the main Muzzle process from
-`MUZZLE_STATIC_DIR` (default: `web/dist`) with an SPA fallback, so `/clients`
+`MUZZLE_STATIC_DIR` (default: `web/dist`) with an SPA fallback, so `/exclaves`
 and `/secrets` deep links work without extra routing.
 
 ```bash
@@ -86,9 +86,9 @@ The pages call the real server API:
 | GET    | `/api/auth/session`          | Current session (`401` when signed out)   |
 | POST   | `/api/auth/pair/redeem`      | Pairing code → session cookie (login)     |
 | POST   | `/api/auth/logout`           | Revokes the session and clears the cookie |
-| GET    | `/api/enclaves`              | Enclaves                                  |
-| POST   | `/api/enclaves/build`        | Builds a client artifact                  |
-| GET    | `/api/enclaves/:id/download` | Downloads the artifact                    |
+| GET    | `/api/exclaves`              | Exclaves                                  |
+| POST   | `/api/exclaves/build`        | Builds an exclave artifact                |
+| GET    | `/api/exclaves/:id/download` | Downloads the artifact                    |
 | GET    | `/api/secrets`               | Secrets with `plain` / `inject` / `rest`  |
 
 `POST /api/auth/login` still exists for CLI and mobile clients, but this console

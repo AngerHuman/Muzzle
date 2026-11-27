@@ -10,11 +10,11 @@ import {
   FrameTooLarge,
   frameTypeForPayload,
 } from "../src/core/frame";
-import type { BuildEnclaveResponse, EnclaveRecord } from "../src/features/enclaves";
+import type { BuildExclaveResponse, ExclaveRecord } from "../src/features/exclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
 
-export interface MockEnclaveCredentials {
-  enclaveId: string;
+export interface MockExclaveCredentials {
+  exclaveId: string;
   clientCert: string;
   clientKey: string;
   serverCert: string;
@@ -25,7 +25,7 @@ export interface TestContext {
   instance: MuzzleServer;
   baseUrl: string;
   wsUrl: string;
-  /** Bound enclave mTLS TCP port. */
+  /** Bound exclave mTLS TCP port. */
   tcpPort: number;
   /** Server TLS certificate PEM (pin). */
   serverCert: string;
@@ -39,16 +39,16 @@ export interface TestContext {
   api(path: string, init?: RequestInit): Promise<Response>;
   login(password?: string): Promise<string>;
   loginAttempt(password: string): Promise<Response>;
-  buildMockEnclave(name?: string): Promise<{
-    enclave: EnclaveRecord;
-    credentials: MockEnclaveCredentials;
+  buildMockExclave(name?: string): Promise<{
+    exclave: ExclaveRecord;
+    credentials: MockExclaveCredentials;
     fileName: string;
   }>;
   cleanup(): Promise<void>;
 }
 
 const TEST_PASSWORD = "test-password";
-const credentialsByEnclaveId = new Map<string, MockEnclaveCredentials>();
+const credentialsByExclaveId = new Map<string, MockExclaveCredentials>();
 
 export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Promise<TestContext> {
   const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-test-"));
@@ -63,7 +63,7 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
 
   const instance = await startMuzzleServer({
     port: 0,
-    enclaveTcpPort: 0,
+    exclaveTcpPort: 0,
     password: TEST_PASSWORD,
     dbPath: join(dir, "muzzle.db"),
     artifactDir: join(dir, "artifacts"),
@@ -87,7 +87,7 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
     instance,
     baseUrl,
     wsUrl: `ws://127.0.0.1:${port}`,
-    tcpPort: instance.enclaveTcpPort,
+    tcpPort: instance.exclaveTcpPort,
     serverCert: instance.serverCertificate.certPem,
     dir,
     staticDir,
@@ -119,8 +119,8 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
         body: JSON.stringify({ password }),
       });
     },
-    async buildMockEnclave(name = `enclave-${crypto.randomUUID().slice(0, 8)}`) {
-      const response = await ctx.api("/api/enclaves/build", {
+    async buildMockExclave(name = `exclave-${crypto.randomUUID().slice(0, 8)}`) {
+      const response = await ctx.api("/api/exclaves/build", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -133,31 +133,31 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
         throw new Error(`Build failed: ${response.status} ${await response.text()}`);
       }
 
-      const body = (await response.json()) as BuildEnclaveResponse;
-      const artifactResponse = await ctx.api(`/api/enclaves/${body.enclave.id}/download`);
+      const body = (await response.json()) as BuildExclaveResponse;
+      const artifactResponse = await ctx.api(`/api/exclaves/${body.exclave.id}/download`);
       if (artifactResponse.status !== 200) {
         throw new Error(`Download failed: ${artifactResponse.status}`);
       }
 
       const artifact = (await artifactResponse.json()) as {
         runtime: {
-          enclaveTcpPort: number;
+          exclaveTcpPort: number;
           clientCert: string;
           clientKey: string;
           serverCert: string;
         };
       };
-      const credentials: MockEnclaveCredentials = {
-        enclaveId: body.enclave.id,
+      const credentials: MockExclaveCredentials = {
+        exclaveId: body.exclave.id,
         clientCert: artifact.runtime.clientCert,
         clientKey: artifact.runtime.clientKey,
         serverCert: artifact.runtime.serverCert,
-        tcpPort: artifact.runtime.enclaveTcpPort || ctx.tcpPort,
+        tcpPort: artifact.runtime.exclaveTcpPort || ctx.tcpPort,
       };
-      credentialsByEnclaveId.set(credentials.enclaveId, credentials);
+      credentialsByExclaveId.set(credentials.exclaveId, credentials);
 
       return {
-        enclave: body.enclave,
+        exclave: body.exclave,
         credentials,
         fileName: body.fileName,
       };
@@ -204,7 +204,7 @@ export function useTestServer(
   });
 }
 
-/** A live enclave TCP channel in tests; `send` writes one binary frame. */
+/** A live exclave TCP channel in tests; `send` writes one binary frame. */
 export interface TcpConnection {
   socket: Bun.Socket<undefined>;
   messages: unknown[];
@@ -238,7 +238,7 @@ export function isType(message: unknown, type: string): boolean {
   );
 }
 
-/** Sends one Ops v1 request frame over the enclave TCP channel. */
+/** Sends one Ops v1 request frame over the exclave TCP channel. */
 export function sendOp(
   connection: TcpConnection,
   opId: number,
@@ -262,11 +262,11 @@ export function opResponse<T>(
   );
 }
 
-function resolveCredentials(input: string | MockEnclaveCredentials): MockEnclaveCredentials {
+function resolveCredentials(input: string | MockExclaveCredentials): MockExclaveCredentials {
   if (typeof input !== "string") return input;
-  const found = credentialsByEnclaveId.get(input);
+  const found = credentialsByExclaveId.get(input);
   if (!found) {
-    throw new Error("Unknown enclave id: pass MockEnclaveCredentials or buildMockEnclave first");
+    throw new Error("Unknown exclave id: pass MockExclaveCredentials or buildMockExclave first");
   }
   return found;
 }
@@ -282,16 +282,16 @@ interface ConnectOpts {
 }
 
 /**
- * Opens an enclave mTLS TCP connection and resolves once `welcome` arrived.
+ * Opens an exclave mTLS TCP connection and resolves once `welcome` arrived.
  * Raw frames are parsed with the shared `muzzle-tcp-v1` framing.
  */
-export async function openEnclave(
+export async function openExclave(
   ctx: TestContext,
-  credentialsInput: string | MockEnclaveCredentials,
+  credentialsInput: string | MockExclaveCredentials,
   opts: ConnectOpts = {},
 ): Promise<{ connection: TcpConnection; welcome: Record<string, unknown> }> {
   const credentials = resolveCredentials(credentialsInput);
-  const connection = await connectEnclaveTcp(ctx, credentials, opts);
+  const connection = await connectExclaveTcp(ctx, credentials, opts);
   const welcome = await connection.waitFor<Record<string, unknown>>((message) =>
     isType(message, "welcome"),
   );
@@ -299,9 +299,9 @@ export async function openEnclave(
 }
 
 /** Low-level connect; resolves on TLS open, before any frame. */
-export function connectEnclaveTcp(
+export function connectExclaveTcp(
   ctx: TestContext,
-  credentialsInput: string | MockEnclaveCredentials,
+  credentialsInput: string | MockExclaveCredentials,
   opts: ConnectOpts = {},
 ): Promise<TcpConnection> {
   const credentials = resolveCredentials(credentialsInput);
@@ -375,7 +375,7 @@ export function connectEnclaveTcp(
         closedResolve(bye ?? selfBye ?? { code: 1006, reason: "closed" });
       },
       error(socket, error) {
-        openedReject(new Error(`enclave tcp error: ${error.message}`));
+        openedReject(new Error(`exclave tcp error: ${error.message}`));
         void socket;
       },
     },
@@ -420,31 +420,31 @@ export function connectEnclaveTcp(
 }
 
 /**
- * Runs an enclave TCP connect expecting the server to close it; resolves with
+ * Runs an exclave TCP connect expecting the server to close it; resolves with
  * the `bye` code/reason (or `1006` when the socket drops without one).
  */
-export async function closeCodeForEnclave(
+export async function closeCodeForExclave(
   ctx: TestContext,
-  credentialsInput: string | MockEnclaveCredentials,
+  credentialsInput: string | MockExclaveCredentials,
   opts: ConnectOpts = {},
 ): Promise<{ code: number; reason: string }> {
-  const connection = await connectEnclaveTcp(ctx, credentialsInput, opts);
+  const connection = await connectExclaveTcp(ctx, credentialsInput, opts);
   return connection.closed;
 }
 
-/** Builds a mock enclave through the admin API, then opens its mTLS TCP channel. */
-export async function connectEnclave(ctx: TestContext): Promise<{
+/** Builds a mock exclave through the admin API, then opens its mTLS TCP channel. */
+export async function connectExclave(ctx: TestContext): Promise<{
   connection: TcpConnection;
-  credentials: MockEnclaveCredentials;
-  enclaveId: string;
+  credentials: MockExclaveCredentials;
+  exclaveId: string;
   welcome: Record<string, unknown>;
 }> {
-  const built = await ctx.buildMockEnclave();
-  const { connection, welcome } = await openEnclave(ctx, built.credentials);
+  const built = await ctx.buildMockExclave();
+  const { connection, welcome } = await openExclave(ctx, built.credentials);
   return {
     connection,
     credentials: built.credentials,
-    enclaveId: built.enclave.id,
+    exclaveId: built.exclave.id,
     welcome,
   };
 }
@@ -561,7 +561,7 @@ export function adminWsUrl(ctx: TestContext): string {
   return `${ctx.wsUrl}/ws/admin`;
 }
 
-/** Bearer headers for enclave channels and admin WS connects: `Authorization: Bearer <token>`. */
+/** Bearer headers for exclave channels and admin WS connects: `Authorization: Bearer <token>`. */
 export function bearerHeaders(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}` };
 }

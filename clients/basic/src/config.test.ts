@@ -3,12 +3,12 @@ import { getConfig } from "./config";
 
 const ENV_KEYS = [
   "BASE_URL",
-  "ENCLAVE_TCP_PORT",
+  "EXCLAVE_TCP_PORT",
   "CLIENT_CERT",
   "CLIENT_KEY",
   "SERVER_CERT",
   "MUZZLE_EMBED_BASE_URL",
-  "MUZZLE_EMBED_ENCLAVE_TCP_PORT",
+  "MUZZLE_EMBED_EXCLAVE_TCP_PORT",
   "MUZZLE_EMBED_CLIENT_CERT",
   "MUZZLE_EMBED_CLIENT_KEY",
   "MUZZLE_EMBED_SERVER_CERT",
@@ -41,7 +41,7 @@ describe("getConfig", () => {
 
   test("prefers embedded MUZZLE_EMBED_* credentials when configured", () => {
     process.env.MUZZLE_EMBED_BASE_URL = "http://gateway.example.com:8081";
-    process.env.MUZZLE_EMBED_ENCLAVE_TCP_PORT = "8443";
+    process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT = "8443";
     process.env.MUZZLE_EMBED_CLIENT_CERT = CREDS.clientCert;
     process.env.MUZZLE_EMBED_CLIENT_KEY = CREDS.clientKey;
     process.env.MUZZLE_EMBED_SERVER_CERT = CREDS.serverCert;
