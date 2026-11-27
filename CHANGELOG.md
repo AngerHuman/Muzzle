@@ -14,7 +14,7 @@ BREAKING: `enclave` переименован в `exclave` во всём: таб�
 - Префиксы новых id/токенов: `ex_…` и `ex_live_…`. Legacy `cl_…`/`ag_live_…`
   остаются валидными (зашиты в CN сертификатов) и задокументированы в глоссарии.
 - Глоссарий терминов — в README («Terminology»); док-дрейф почищен
-  (`api/ws.ts` → `api/tcp.ts`, WebSocket → TCP в muzzle_mvp).
+  (`api/ws.ts` → `api/tcp.ts`); устаревший MVP-бриф `muzzle_mvp.md` удалён.
 
 ## Unreleased — agents QoL (`fixes/agents-qol`)
 
