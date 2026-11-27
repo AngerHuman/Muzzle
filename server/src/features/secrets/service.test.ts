@@ -509,6 +509,42 @@ describe("typed secrets", () => {
     }
   });
 
+  test("the page byte budget truncates honestly before the wire cap", () => {
+    const db = openDatabase(":memory:");
+    try {
+      // Six logins with fat verbatim URIs: each entry far exceeds the budget.
+      for (let index = 0; index < 6; index += 1) {
+        createSecret(
+          db,
+          validateSecretCreate({
+            key: `fat_${index}`,
+            type: "login",
+            data: {
+              password: "p",
+              uris: [{ uri: `https://host${index}.example.com/${"a".repeat(300)}`, match: "host" }],
+            },
+          }),
+        );
+      }
+
+      // A 1 KiB budget fits roughly one entry: the page is shorter than the
+      // row count and `truncated` says so - the agent keeps paging instead of
+      // misreading a short page as the end.
+      const listing = listSecretSummaries(db, { limit: 6 }, 1024);
+      expect(listing.secrets.length).toBeLessThan(6);
+      expect(listing.secrets.length).toBeGreaterThanOrEqual(1);
+      expect(listing.total).toBe(6);
+      expect(listing.truncated).toBe(true);
+
+      // A generous budget fits everything: no truncation.
+      const full = listSecretSummaries(db, { limit: 6 }, 128 * 1024);
+      expect(full.secrets).toHaveLength(6);
+      expect(full.truncated).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
   test("migrates a legacy database: old rows become text secrets with mirrored data", () => {
     const dir = mkdtempSync(join(tmpdir(), "muzzle-migration-"));
     try {
