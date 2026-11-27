@@ -163,6 +163,28 @@ function parseSummaryUris(raw: string): LoginUri[] {
   }
 }
 
+/**
+ * Agent-safe form of a login URI: `scheme://host[:port]/path`. Query strings,
+ * fragments and userinfo (`user:pass@`, `?api_key=…`) never leave the server —
+ * they stay in the vault for the operator (REST view) and for future matching,
+ * but the ops list is readable by every enclave holding a valid certificate.
+ * Works without the URL parser so odd, non-URL strings degrade predictably.
+ */
+function stripUriForAgents(raw: string): string {
+  const schemeEnd = raw.indexOf("://");
+  const scheme = schemeEnd === -1 ? "" : raw.slice(0, schemeEnd + 3);
+  const body = schemeEnd === -1 ? raw : raw.slice(schemeEnd + 3);
+
+  const pathStart = body.indexOf("/");
+  const authority = pathStart === -1 ? body : body.slice(0, pathStart);
+  const path = pathStart === -1 ? "" : body.slice(pathStart);
+  const host = authority.includes("@")
+    ? authority.slice(authority.lastIndexOf("@") + 1)
+    : authority;
+
+  return scheme + host + path.split(/[?#]/)[0];
+}
+
 /** `secrets.list` returns at most this many entries per op frame. */
 export const MAX_LIST_ENTRIES = 512;
 
@@ -277,7 +299,12 @@ function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
     }
   }
 
-  const uris = corrupt ? [] : parseSummaryUris(row.uris_json);
+  const uris = corrupt
+    ? []
+    : parseSummaryUris(row.uris_json).map((entry) => ({
+        ...entry,
+        uri: stripUriForAgents(entry.uri),
+      }));
 
   return {
     key: row.key,

@@ -423,7 +423,12 @@ describe("enclave ops", () => {
       data: {
         username: "list-user@example.com",
         password: "list-login-pw",
-        uris: [{ uri: "https://example.com/login", match: "host" }],
+        uris: [
+          {
+            uri: "https://ops-user:ops-pass@example.com/login?token=ops-secret",
+            match: "host",
+          },
+        ],
       },
       modes: { plain: true, inject: false, rest: false },
     });
@@ -453,7 +458,7 @@ describe("enclave ops", () => {
     expect(plain?.type).toBe("text");
     expect(plain?.fields).toEqual({ value: "<REDACTED>" });
 
-    // Login URIs are not secret and are listed verbatim with their match strategy.
+    // Login URIs reach agents stripped (no query/userinfo) with their match strategy.
     const login = result.secrets.find((entry) => entry.key === loginKey);
     expect(login?.type).toBe("login");
     expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
@@ -473,6 +478,9 @@ describe("enclave ops", () => {
       "list-inject-value",
       "list-login-pw",
       "list-user@example.com",
+      "ops-user",
+      "ops-pass",
+      "ops-secret",
     ]) {
       expect(payload).not.toContain(forbidden);
     }
