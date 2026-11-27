@@ -4,18 +4,33 @@ import { Tool } from ".";
  * Lists available secrets from the Muzzle server: key, type, enabled modes,
  * per-field presence markers (`fields` — `"<REDACTED>"` or `"EMPTY"`) and,
  * for login secrets, the URIs with their match strategy. The server never
- * sends values, sizes, ids or scopes.
+ * sends values, sizes, ids or scopes. Large vaults are paged: optional
+ * `limit` (1..512) and `offset` (sorted by key); `total`/`truncated` are
+ * always part of the response.
  */
 export class ListSecretsTool extends Tool {
   name = "list_secrets";
   description =
-    "List available secrets with type, modes, field presence markers and login URIs (never values or sizes)";
+    "List available secrets with type, modes, field presence markers and login URIs (never values or sizes). Optional limit (1-512) and offset for paging large vaults";
   inputSchema = {
     type: "object",
-    properties: {},
+    properties: {
+      limit: { type: "integer", minimum: 1, maximum: 512, description: "Page size" },
+      offset: { type: "integer", minimum: 0, description: "Rows to skip (sorted by key)" },
+    },
   };
 
-  async execute() {
-    return await this.api.list();
+  async execute(input?: unknown) {
+    const paging = (input ?? {}) as { limit?: number; offset?: number };
+    return await this.api.list({
+      limit:
+        typeof paging.limit === "number" && Number.isInteger(paging.limit)
+          ? paging.limit
+          : undefined,
+      offset:
+        typeof paging.offset === "number" && Number.isInteger(paging.offset)
+          ? paging.offset
+          : undefined,
+    });
   }
 }

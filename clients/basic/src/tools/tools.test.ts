@@ -30,7 +30,7 @@ class MockApi extends Api {
     return value;
   }
 
-  async list(): Promise<SecretSummary[]> {
+  async list(_paging?: { limit?: number; offset?: number }): Promise<SecretSummary[]> {
     return Object.entries(this.secrets).map(([key, fields]) => ({
       key,
       type: key === "site_login" ? "login" : "text",

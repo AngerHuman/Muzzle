@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { basename } from "node:path";
 import { HttpError } from "../../core/errors";
 import { isRecord } from "../../core/validation";
+import type { SecretSummaryRow } from "./repository";
 import {
   countSecrets,
   deleteSecretRow,
@@ -148,9 +149,6 @@ export function listSecrets(db: Database): SecretRecord[] {
   return listSecretRows(db).map(toSecretRecord);
 }
 
-/** `secrets.list` returns at most this many entries per op frame. */
-const MAX_LIST_ENTRIES = 512;
-
 /** Lenient parse of the projected `uris` array; malformed entries are dropped. */
 function parseSummaryUris(raw: string): LoginUri[] {
   try {
@@ -167,6 +165,9 @@ function parseSummaryUris(raw: string): LoginUri[] {
     return [];
   }
 }
+
+/** `secrets.list` returns at most this many entries per op frame. */
+export const MAX_LIST_ENTRIES = 512;
 
 /**
  * Wire markers for the `fields` map of a `secrets.list` entry. The server
@@ -195,63 +196,103 @@ export interface SecretSummaryList {
   truncated: boolean;
 }
 
+/** Paging params for `secrets.list`: `limit` 1..512 (default 512), `offset` ≥ 0. */
+export interface SecretListQuery {
+  limit?: number;
+  offset?: number;
+}
+
+/** Headroom for the op envelope around the list body (frame + params + opId). */
+const LIST_ENVELOPE_HEADROOM_BYTES = 1024;
+
 /**
- * Value-free listing for Ops v1. `truncated` is honest: it reflects the real
- * row count, not whether this query happened to fill the page.
+ * Value-free listing for Ops v1. `truncated` is honest and covers both
+ * directions: more rows beyond this page (count or byte budget), not just
+ * whether this query happened to fill the page.
  */
-export function listSecretSummaries(db: Database): SecretSummaryList {
-  const rows = listSecretSummaryRows(db, MAX_LIST_ENTRIES);
+export function listSecretSummaries(
+  db: Database,
+  query: SecretListQuery = {},
+  maxFrameBytes?: number,
+): SecretSummaryList {
+  const limit = Math.min(Math.max(query.limit ?? MAX_LIST_ENTRIES, 1), MAX_LIST_ENTRIES);
+  const offset = Math.max(query.offset ?? 0, 0);
+  const rows = listSecretSummaryRows(db, limit, offset);
   const total = countSecrets(db);
 
+  // Defence in depth for the frozen "ops never close the socket" invariant:
+  // a marker entry is tiny, but a hand-crafted vault (16 URIs x 2 KiB each)
+  // can still make a full page exceed the client's inbound frame cap, which
+  // would tear the session down. Stay inside the frame budget and say so.
+  const budget =
+    maxFrameBytes === undefined
+      ? Number.POSITIVE_INFINITY
+      : Math.max(maxFrameBytes - LIST_ENVELOPE_HEADROOM_BYTES, 256);
+  let bytes = 0;
+  let byteTruncated = false;
+  const secrets: SecretSummary[] = [];
+  for (const row of rows) {
+    const entry = buildSummaryEntry(row);
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+    if (secrets.length > 0 && bytes + entryBytes > budget) {
+      byteTruncated = true;
+      break;
+    }
+    bytes += entryBytes;
+    secrets.push(entry);
+  }
+
   return {
-    secrets: rows.map((row) => {
-      const type = (SECRET_TYPES as readonly string[]).includes(row.type)
-        ? (row.type as SecretType)
-        : "text";
-      const corrupt = row.data_corrupt === 1;
-      if (corrupt) {
-        console.warn(`[secrets] unreadable data blob for "${row.key}"; listing it as corrupt`);
-      }
-      // Every string field of the type is listed; `uris` is not a string
-      // field and is projected verbatim at the entry level instead.
-      const fields: Record<string, FieldMarker> = {};
-      for (const name of SECRET_FIELD_NAMES[type]) {
-        if (name === "uris") continue;
-        fields[name] = FIELD_EMPTY;
-      }
-      if (!corrupt) {
-        try {
-          const parsed: unknown = JSON.parse(row.fields_json);
-          if (isRecord(parsed)) {
-            // Only known fields may upgrade to present: a hand-edited blob can
-            // never smuggle an unknown key into the ops response.
-            for (const [name, present] of Object.entries(parsed)) {
-              if (present === 1 && name in fields) fields[name] = FIELD_PRESENT;
-            }
-          }
-        } catch {
-          // The projection already guarded against unreadable blobs; this is
-          // pure defence — degrade to all-EMPTY markers, never to a leak.
+    secrets,
+    total,
+    truncated: byteTruncated || offset + secrets.length < total,
+  };
+}
+
+function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
+  const type = (SECRET_TYPES as readonly string[]).includes(row.type)
+    ? (row.type as SecretType)
+    : "text";
+  const corrupt = row.data_corrupt === 1;
+  if (corrupt) {
+    console.warn(`[secrets] unreadable data blob for "${row.key}"; listing it as corrupt`);
+  }
+  // Every string field of the type is listed; `uris` is not a string
+  // field and is projected verbatim at the entry level instead.
+  const fields: Record<string, FieldMarker> = {};
+  for (const name of SECRET_FIELD_NAMES[type]) {
+    if (name === "uris") continue;
+    fields[name] = FIELD_EMPTY;
+  }
+  if (!corrupt) {
+    try {
+      const parsed: unknown = JSON.parse(row.fields_json);
+      if (isRecord(parsed)) {
+        // Only known fields may upgrade to present: a hand-edited blob can
+        // never smuggle an unknown key into the ops response.
+        for (const [name, present] of Object.entries(parsed)) {
+          if (present === 1 && name in fields) fields[name] = FIELD_PRESENT;
         }
       }
+    } catch {
+      // The projection already guarded against unreadable blobs; this is
+      // pure defence — degrade to all-EMPTY markers, never to a leak.
+    }
+  }
 
-      const uris = corrupt ? [] : parseSummaryUris(row.uris_json);
+  const uris = corrupt ? [] : parseSummaryUris(row.uris_json);
 
-      return {
-        key: row.key,
-        type,
-        modes: {
-          plain: row.plain === 1,
-          inject: row.inject === 1,
-          rest: row.rest === 1,
-        },
-        ...(corrupt ? { corrupt: true } : {}),
-        fields,
-        ...(uris.length > 0 ? { uris } : {}),
-      };
-    }),
-    total,
-    truncated: total > MAX_LIST_ENTRIES,
+  return {
+    key: row.key,
+    type,
+    modes: {
+      plain: row.plain === 1,
+      inject: row.inject === 1,
+      rest: row.rest === 1,
+    },
+    ...(corrupt ? { corrupt: true } : {}),
+    fields,
+    ...(uris.length > 0 ? { uris } : {}),
   };
 }
 

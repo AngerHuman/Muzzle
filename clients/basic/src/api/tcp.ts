@@ -1,6 +1,6 @@
 import type { Config } from "../config";
 import type { EnclaveSession } from "../enclave/session";
-import { Api, assertValidField, type SecretSummary } from ".";
+import { Api, assertValidField, type SecretListPaging, type SecretSummary } from ".";
 
 /**
  * Secrets ops over the live enclave TCP session (docs/protocol-v1.md "Ops v1").
@@ -56,8 +56,11 @@ export class TcpApi extends Api {
     return readValue(result, "secrets.get");
   }
 
-  async list(): Promise<SecretSummary[]> {
-    const result = await this.request("secrets.list", {});
+  async list(paging?: SecretListPaging): Promise<SecretSummary[]> {
+    const params: Record<string, unknown> = {};
+    if (paging?.limit !== undefined) params.limit = paging.limit;
+    if (paging?.offset !== undefined) params.offset = paging.offset;
+    const result = await this.request("secrets.list", params);
     const secrets = result.secrets;
     if (!Array.isArray(secrets)) {
       throw new Error("muzzle: secrets.list returned a malformed result");

@@ -160,6 +160,12 @@ describe("compiled binary against a separate server process", () => {
       await expect(primary.callTool("get_plain_secret", { key: "e2e_inject" })).rejects.toThrow(
         "mode_forbidden",
       );
+
+      // Paging works end-to-end through the compiled binary.
+      const paged = JSON.parse(
+        (await primary.callTool("list_secrets", { limit: 2 })) as string,
+      ) as Array<{ key: string }>;
+      expect(paged).toHaveLength(2);
     },
     TEST_TIMEOUT,
   );
