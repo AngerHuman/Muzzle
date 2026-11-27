@@ -7,6 +7,7 @@ import {
   OPS_ERROR_CODES,
   OPS_METHOD_NAMES,
 } from "../src/features/secrets/ops";
+import { SECRET_FIELD_NAMES, type SecretType } from "../src/features/secrets/types";
 import {
   closeTrackedConnections,
   connectEnclave,
@@ -189,14 +190,21 @@ function checkResponse(vector: ContractVector, response: unknown, path: string):
         `${path}.result must not carry a value key`,
       ).toBe(false);
 
-      // The list shape: fields carry presence markers only, uris entries
-      // carry exactly {uri, match} - a hand-edited blob can not smuggle keys.
+      // The list shape: fields carry presence markers only (and only known
+      // field names of the type), uris entries carry exactly {uri, match} -
+      // a hand-edited blob can not smuggle keys into the response.
       const markers = new Set(["<REDACTED>", "EMPTY"]);
       const listing = result as {
-        secrets?: Array<{ fields?: Record<string, unknown>; uris?: unknown[] }>;
+        secrets?: Array<{
+          type?: string;
+          fields?: Record<string, unknown>;
+          uris?: unknown[];
+        }>;
       };
       for (const [index, entry] of (listing.secrets ?? []).entries()) {
+        const known = SECRET_FIELD_NAMES[entry.type as SecretType] ?? [];
         for (const [name, marker] of Object.entries(entry.fields ?? {})) {
+          expect(known, `${path}[${index}].fields.${name} must be a known field`).toContain(name);
           expect(
             markers.has(marker as string),
             `${path}[${index}].fields.${name} must be a marker`,
