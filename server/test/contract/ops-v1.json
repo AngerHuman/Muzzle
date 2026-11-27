@@ -150,6 +150,62 @@
     }
   },
   {
+    "id": "list.paged.limit",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {
+        "limit": 1
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "noValue": true,
+      "result": {
+        "truncated": true,
+        "secrets": [{}]
+      }
+    }
+  },
+  {
+    "id": "list.paged.beyond_end",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {
+        "offset": 100000
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "noValue": true,
+      "result": {
+        "truncated": false,
+        "secrets": []
+      }
+    }
+  },
+  {
+    "id": "list.paged.invalid_limit",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.list",
+      "params": {
+        "limit": 513
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request"
+    }
+  },
+  {
     "id": "get.ok",
     "secrets": [
       {

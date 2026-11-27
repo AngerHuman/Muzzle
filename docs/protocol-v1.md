@@ -197,7 +197,7 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 | Метод            | params                              | result                                                | Гейт                        |
 | ---------------- | ----------------------------------- | ----------------------------------------------------- | --------------------------- |
-| `secrets.list`   | `{}`                                | `{secrets:[{key,type,modes,fields}],total,truncated}` | нет                         |
+| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields}],total,truncated}` | нет                         |
 | `secrets.get`    | `{key,field?}`                      | `{value}`                                             | `plain=1`                   |
 | `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                             | `inject=1` + `allowed_bins` |
 
@@ -213,7 +213,11 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
   `value`/`data` как текст: в SQLite считаются только флаги непустоты
   (`json_each`), так что plaintext не может утечь в ops-ответ по построению.
   Список ограничен 512 записями (`MAX_LIST_ENTRIES`, сортировка по `key`);
-  `total` — реальное число строк, `truncated = total > 512`. Строка с нечитаемым
+  `total` — реальное число строк, `truncated = total > 512`. Опциональные
+  `limit` (1..512, дефолт 512) и `offset` (≥ 0, сортировка по `key`) дают
+  пагинацию для больших хранилищ; `truncated` честен в обе стороны — и по
+  числу строк, и по байтовому бюджету страницы (сервер обрезает страницу до
+  `maxOpFrameBytes`, не доходя до клиентского wire-капа). Строка с нечитаемым
   или типо-несовместимым `data`-блобом не роняет список: она помечается
   `corrupt: true` (поля — все `EMPTY`), а `secrets.get`/`secrets.inject` на ней
   отвечают `server_error` c `{reason:"data_corrupt"}` — без фолбэков.

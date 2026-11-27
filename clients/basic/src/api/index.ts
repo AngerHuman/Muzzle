@@ -38,10 +38,17 @@ export function assertValidField(field: string): void {
   }
 }
 
+export interface SecretListPaging {
+  /** Page size, 1..512 (server default 512). */
+  limit?: number;
+  /** Rows to skip (sorted by key); 0 by default. */
+  offset?: number;
+}
+
 export abstract class Api {
   abstract get(key: string, field?: string): Promise<string>;
 
-  abstract list(): Promise<SecretSummary[]>;
+  abstract list(paging?: SecretListPaging): Promise<SecretSummary[]>;
 
   abstract getForInject(
     key: string,

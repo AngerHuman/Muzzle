@@ -2,7 +2,12 @@ import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import type { EnclaveOpsDescriptor, EnclaveOpsHandler, OpsPeer } from "../../core/ops";
 import { isRecord } from "../../core/validation";
-import { listSecretSummaries, revealSecret, type SecretRevealResult } from "./service";
+import {
+  listSecretSummaries,
+  MAX_LIST_ENTRIES,
+  revealSecret,
+  type SecretRevealResult,
+} from "./service";
 import { parseSecretKey } from "./validation";
 
 /**
@@ -188,8 +193,26 @@ function sendRevealed(
   sendOpOk(conn, opId, { value: revealed.value });
 }
 
-function opSecretsList(db: Database, ctx: OpContext): void {
-  sendOpOk(ctx.conn, ctx.opId, listSecretSummaries(db));
+function opSecretsList(db: Database, ctx: OpContext, config: ServerConfig): void {
+  const limit = parsePagingParam(ctx.params.limit, 1, MAX_LIST_ENTRIES);
+  const offset = parsePagingParam(ctx.params.offset, 0, MAX_OP_ID);
+  if (limit === null || offset === null) {
+    sendOpErr(ctx.conn, ctx.opId, "bad_request");
+    return;
+  }
+  sendOpOk(ctx.conn, ctx.opId, listSecretSummaries(db, { limit, offset }, config.opsFrameBytes));
+}
+
+/**
+ * Optional paging integers: absent = default, malformed or out of range =
+ * `bad_request`. `limit` runs 1..`MAX_LIST_ENTRIES` (the page cap), `offset`
+ * 0..`MAX_OP_ID`.
+ */
+function parsePagingParam(value: unknown, min: number, max: number): number | undefined | null {
+  if (value === undefined) return undefined;
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : null;
 }
 
 const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -253,7 +276,9 @@ function opSecretsInject(db: Database, ctx: OpContext): void {
  * cannot be advertised without a handler here, and vice versa. The record
  * type makes a catalog entry without a handler a compile error.
  */
-const OPS_METHODS: Record<OpsMethodName, (db: Database, ctx: OpContext) => void> = {
+type OpsHandler = (db: Database, ctx: OpContext, config: ServerConfig) => void;
+
+const OPS_METHODS: Record<OpsMethodName, OpsHandler> = {
   "secrets.list": opSecretsList,
   "secrets.get": opSecretsGet,
   "secrets.inject": opSecretsInject,
@@ -265,6 +290,7 @@ function dispatchOp(
   opId: number,
   method: string,
   params: Record<string, unknown>,
+  config: ServerConfig,
 ): void {
   // Own-property lookup: `toString`/`__proto__` must be unknown ops, not
   // Object.prototype members silently answering nothing.
@@ -278,7 +304,7 @@ function dispatchOp(
     return;
   }
 
-  handler(db, { conn, opId, params });
+  handler(db, { conn, opId, params }, config);
 }
 
 function handleOps(
@@ -307,7 +333,7 @@ function handleOps(
   }
 
   try {
-    dispatchOp(db, conn, opId, method, params);
+    dispatchOp(db, conn, opId, method, params, config);
   } catch {
     sendOpErr(conn, opId, "server_error");
   }

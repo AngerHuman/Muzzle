@@ -33,7 +33,7 @@ export interface SecretSummaryRow {
  * are flagged (`data_corrupt`) instead of failing the whole listing — the
  * predicate mirrors `parseStoredData` in types.ts.
  */
-export function listSecretSummaryRows(db: Database, limit: number): SecretSummaryRow[] {
+export function listSecretSummaryRows(db: Database, limit: number, offset = 0): SecretSummaryRow[] {
   return db
     .query(
       `SELECT key, type, plain, inject, rest,
@@ -56,9 +56,9 @@ export function listSecretSummaryRows(db: Database, limit: number): SecretSummar
               COALESCE((SELECT j.value FROM json_each(CASE WHEN json_valid(secrets.data)
                                                            THEN secrets.data ELSE '{}' END) j
                         WHERE j.key = 'uris' AND j.type = 'array'), '[]') AS uris_json
-       FROM secrets ORDER BY key LIMIT ?`,
+       FROM secrets ORDER BY key LIMIT ? OFFSET ?`,
     )
-    .all(limit) as SecretSummaryRow[];
+    .all(limit, offset) as SecretSummaryRow[];
 }
 
 export function getSecretRow(db: Database, id: string): SecretRow | undefined {

@@ -638,6 +638,82 @@ describe("enclave ops", () => {
     await connection.closed;
   });
 
+  test("secrets.list honors limit/offset with key ordering and honest truncation", async () => {
+    // Keys sort after every other row created by earlier tests in this file,
+    // so the full-list total gives us a stable anchor for the last page.
+    const pageKeys = ["z1_page", "z2_page", "z3_page", "z4_page", "z5_page"];
+    for (const key of pageKeys) {
+      await createSecret({
+        key,
+        value: `page-${key}`,
+        modes: { plain: true, inject: false, rest: false },
+      });
+    }
+    const { connection } = await connectEnclave(ctx);
+
+    const list = async (
+      opId: number,
+      params: Record<string, unknown>,
+    ): Promise<{ total: number; truncated: boolean; keys: string[] }> => {
+      sendOp(connection, opId, "secrets.list", params);
+      const frame = await opResponse<OkFrame | ErrFrame>(connection, opId);
+      const invalid =
+        (params.limit !== undefined &&
+          (!Number.isInteger(params.limit) ||
+            (params.limit as number) < 1 ||
+            (params.limit as number) > 512)) ||
+        (params.offset !== undefined &&
+          (!Number.isInteger(params.offset) || (params.offset as number) < 0));
+      expect(frame.type).toBe(invalid ? "err" : "ok");
+      if (frame.type === "err") {
+        expect(frame.code).toBe("bad_request");
+        return { total: -1, truncated: false, keys: [] };
+      }
+      const result = frame.result as {
+        total: number;
+        truncated: boolean;
+        secrets: Array<{ key: string }>;
+      };
+      return {
+        total: result.total,
+        truncated: result.truncated,
+        keys: result.secrets.map((s) => s.key),
+      };
+    };
+
+    const full = await list(40, {});
+    const total = full.total;
+    expect(total).toBeGreaterThanOrEqual(pageKeys.length);
+
+    // First page of 2: exactly two rows, sorted by key, with more beyond.
+    const page1 = await list(41, { limit: 2 });
+    expect(page1.keys).toHaveLength(2);
+    expect([...page1.keys]).toEqual([...page1.keys].sort());
+    expect(page1.truncated).toBe(true);
+
+    // Our z-keys sort last: slice the tail of the full ordering.
+    const page2 = await list(42, { limit: 2, offset: total - 3 });
+    expect(page2.keys).toEqual(["z3_page", "z4_page"]);
+    expect(page2.truncated).toBe(true);
+    const last = await list(43, { limit: 2, offset: total - 1 });
+    expect(last.keys).toEqual(["z5_page"]);
+    expect(last.truncated).toBe(false);
+
+    // Beyond the end: an honest empty page.
+    const beyond = await list(44, { offset: total });
+    expect(beyond.keys).toEqual([]);
+    expect(beyond.truncated).toBe(false);
+
+    // Out-of-range paging params are rejected, not clamped.
+    await list(45, { limit: 0 });
+    await list(46, { limit: 513 });
+    await list(47, { limit: 1.5 });
+    await list(48, { offset: -1 });
+
+    connection.close();
+    await connection.closed;
+  });
+
   test("secrets.inject denies a non-inject secret with mode_forbidden", async () => {
     const key = await createSecret({
       value: "plain-only-value",
