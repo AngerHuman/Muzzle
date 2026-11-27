@@ -1,7 +1,7 @@
 export interface SessionRecord {
   id: string;
-  enclaveId: string;
-  enclaveName: string;
+  exclaveId: string;
+  exclaveName: string;
   connectedAt: string;
   disconnectedAt: string | null;
   lastHeartbeatAt: string;
@@ -13,24 +13,24 @@ export interface SessionRecord {
 
 export interface SessionRow {
   id: string;
-  enclave_id: string;
+  exclave_id: string;
   connected_at: string;
   disconnected_at: string | null;
   last_heartbeat_at: string;
   remote_addr: string | null;
   user_agent: string | null;
   close_reason: string | null;
-  enclave_name: string;
+  exclave_name: string;
 }
 
 export interface NewSession {
-  enclaveId: string;
+  exclaveId: string;
   remoteAddr: string | null;
   userAgent: string | null;
 }
 
 export interface SessionFilter {
-  enclaveId?: string;
+  exclaveId?: string;
   active?: boolean;
   limit?: number;
 }

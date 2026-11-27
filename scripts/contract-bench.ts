@@ -101,7 +101,7 @@ function envFor(extra: Record<string, string> = {}): Record<string, string> {
     MUZZLE_STATIC_DIR: staticDir,
     MUZZLE_SESSION_HEARTBEAT_MS: "1000",
     MUZZLE_SESSION_TIMEOUT_MS: "5000",
-    MUZZLE_ENCLAVE_TCP_PORT: String(args.port + 1),
+    MUZZLE_EXCLAVE_TCP_PORT: String(args.port + 1),
     ...extra,
   } as Record<string, string>;
 }
@@ -176,17 +176,17 @@ function wsAdminUrl(): string {
   return `ws://127.0.0.1:${args.port}/ws/admin`;
 }
 
-interface EnclaveBenchCreds {
+interface ExclaveBenchCreds {
   clientCert: string;
   clientKey: string;
   serverCert: string;
   tcpPort: number;
 }
 
-const credsByEnclaveId = new Map<string, EnclaveBenchCreds>();
+const credsByExclaveId = new Map<string, ExclaveBenchCreds>();
 
 /**
- * Minimal WebSocket-shaped adapter over the enclave mTLS TCP channel, so the
+ * Minimal WebSocket-shaped adapter over the exclave mTLS TCP channel, so the
  * bench's waiters (open/message/close) keep working unchanged.
  */
 class TcpWsAdapter {
@@ -197,7 +197,7 @@ class TcpWsAdapter {
 
   private constructor() {}
 
-  static async connect(creds: EnclaveBenchCreds | undefined): Promise<TcpWsAdapter> {
+  static async connect(creds: ExclaveBenchCreds | undefined): Promise<TcpWsAdapter> {
     const adapter = new TcpWsAdapter();
     const socket = await Bun.connect({
       hostname: "127.0.0.1",
@@ -286,9 +286,9 @@ class TcpWsAdapter {
   }
 }
 
-/** Enclave transport: mTLS TCP (`muzzle-tcp-v1`); unknown ids connect without a client cert. */
-async function enclaveConnect(enclaveId: string): Promise<WebSocket> {
-  const creds = credsByEnclaveId.get(enclaveId);
+/** Exclave transport: mTLS TCP (`muzzle-tcp-v1`); unknown ids connect without a client cert. */
+async function exclaveConnect(exclaveId: string): Promise<WebSocket> {
+  const creds = credsByExclaveId.get(exclaveId);
   return (await TcpWsAdapter.connect(creds)) as unknown as WebSocket;
 }
 
@@ -392,14 +392,14 @@ async function opRequest(
   return response;
 }
 
-interface BuiltEnclave {
-  enclave: { id: string; name: string; token: string; sizeBytes: number; status: string };
+interface BuiltExclave {
+  exclave: { id: string; name: string; token: string; sizeBytes: number; status: string };
   fileName: string;
-  enclaveId: string;
+  exclaveId: string;
 }
 
-async function buildMockEnclave(name: string): Promise<BuiltEnclave> {
-  const response = await api("/api/enclaves/build", {
+async function buildMockExclave(name: string): Promise<BuiltExclave> {
+  const response = await api("/api/exclaves/build", {
     method: "POST",
     body: JSON.stringify({
       name,
@@ -410,14 +410,14 @@ async function buildMockEnclave(name: string): Promise<BuiltEnclave> {
   });
   const text = await response.text();
   assert(response.status === 201, `build -> ${response.status}: ${text}`);
-  const payload = JSON.parse(text) as { enclave: BuiltEnclave["enclave"]; fileName: string };
-  const download = await api(`/api/enclaves/${payload.enclave.id}/download`);
+  const payload = JSON.parse(text) as { exclave: BuiltExclave["exclave"]; fileName: string };
+  const download = await api(`/api/exclaves/${payload.exclave.id}/download`);
   assert(download.ok, `download -> ${download.status}`);
   const body = await download.text();
   try {
     const artifact = JSON.parse(body) as {
       runtime?: {
-        enclaveTcpPort?: number;
+        exclaveTcpPort?: number;
         clientCert?: string;
         clientKey?: string;
         serverCert?: string;
@@ -428,21 +428,21 @@ async function buildMockEnclave(name: string): Promise<BuiltEnclave> {
       artifact.runtime?.clientKey &&
       artifact.runtime?.serverCert
     ) {
-      credsByEnclaveId.set(payload.enclave.id, {
+      credsByExclaveId.set(payload.exclave.id, {
         clientCert: artifact.runtime.clientCert,
         clientKey: artifact.runtime.clientKey,
         serverCert: artifact.runtime.serverCert,
-        tcpPort: artifact.runtime.enclaveTcpPort || args.port + 1,
+        tcpPort: artifact.runtime.exclaveTcpPort || args.port + 1,
       });
     }
   } catch {
     // real binary, no embedded credentials available
   }
   assert(
-    credsByEnclaveId.has(payload.enclave.id),
+    credsByExclaveId.has(payload.exclave.id),
     "mock artifact did not contain mTLS credentials",
   );
-  return { ...payload, enclaveId: payload.enclave.id };
+  return { ...payload, exclaveId: payload.exclave.id };
 }
 
 async function measureLatency(): Promise<{ p50: number; p95: number; mean: number }> {
@@ -462,11 +462,11 @@ async function measureLatency(): Promise<{ p50: number; p95: number; mean: numbe
   };
 }
 
-/** Extracts `enclave.id` from a WS event payload without trusting its shape. */
-function messageEnclaveId(message: WsMessage): string | undefined {
-  const enclave = message.enclave;
-  if (typeof enclave !== "object" || enclave === null || !("id" in enclave)) return undefined;
-  return typeof enclave.id === "string" ? enclave.id : undefined;
+/** Extracts `exclave.id` from a WS event payload without trusting its shape. */
+function messageExclaveId(message: WsMessage): string | undefined {
+  const exclave = message.exclave;
+  if (typeof exclave !== "object" || exclave === null || !("id" in exclave)) return undefined;
+  return typeof exclave.id === "string" ? exclave.id : undefined;
 }
 
 function percentile(sortedSamples: number[], p: number): number {
@@ -496,8 +496,8 @@ async function main(): Promise<Metrics> {
     assert(body.ok === true, "missing ok:true");
   });
 
-  await check("unauthenticated enclaves -> 401", async () => {
-    const response = await fetch(`${base}/api/enclaves`);
+  await check("unauthenticated exclaves -> 401", async () => {
+    const response = await fetch(`${base}/api/exclaves`);
     assert(response.status === 401, `status ${response.status}`);
   });
 
@@ -651,8 +651,8 @@ async function main(): Promise<Metrics> {
     assert((response.headers.get("set-cookie") ?? "").includes("Max-Age=0"), "cookie not cleared");
   });
 
-  await check("enclaves is an array", async () => {
-    const body = await json<unknown>("/api/enclaves");
+  await check("exclaves is an array", async () => {
+    const body = await json<unknown>("/api/exclaves");
     assert(Array.isArray(body), "response is not an array");
   });
 
@@ -693,28 +693,28 @@ async function main(): Promise<Metrics> {
     assert(deleted.status === 204, `delete status ${deleted.status}`);
   });
 
-  let built: BuiltEnclave | null = null;
+  let built: BuiltExclave | null = null;
 
-  await check("build mock enclave + download", async () => {
-    built = await buildMockEnclave(`bench${Date.now().toString(36)}`);
-    assert(built.enclave.status === "active", "enclave not active");
-    assert(built.enclave.sizeBytes > 0, "sizeBytes is zero");
+  await check("build mock exclave + download", async () => {
+    built = await buildMockExclave(`bench${Date.now().toString(36)}`);
+    assert(built.exclave.status === "active", "exclave not active");
+    assert(built.exclave.sizeBytes > 0, "sizeBytes is zero");
     assert(built.fileName, "missing fileName");
-    assert(built.enclave.token.includes("•"), "token is not masked");
+    assert(built.exclave.token.includes("•"), "token is not masked");
   });
 
-  await check("enclave list contains built enclave", async () => {
-    assert(built, "no built enclave");
-    const list = await json<Array<{ id: string }>>("/api/enclaves");
+  await check("exclave list contains built exclave", async () => {
+    assert(built, "no built exclave");
+    const list = await json<Array<{ id: string }>>("/api/exclaves");
     assert(
-      list.some((item) => item.id === built?.enclave.id),
-      "built enclave missing",
+      list.some((item) => item.id === built?.exclave.id),
+      "built exclave missing",
     );
   });
 
-  await check("enclave WS welcome + ping/pong + session close", async () => {
-    assert(built, "no built enclave");
-    const ws = await enclaveConnect(built.enclaveId);
+  await check("exclave WS welcome + ping/pong + session close", async () => {
+    assert(built, "no built exclave");
+    const ws = await exclaveConnect(built.exclaveId);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     const welcome = await welcomePromise;
@@ -727,7 +727,7 @@ async function main(): Promise<Metrics> {
     await waitForClose(ws);
     await Bun.sleep(100);
     const sessions = await json<Array<{ disconnectedAt: string | null }>>(
-      `/api/enclaves/${built.enclave.id}/sessions`,
+      `/api/exclaves/${built.exclave.id}/sessions`,
     );
     assert(sessions.length > 0, "no session recorded");
     assert(
@@ -736,36 +736,36 @@ async function main(): Promise<Metrics> {
     );
   });
 
-  await check("invalid enclave token closes 4401", async () => {
-    const ws = await enclaveConnect("not-a-real-token");
+  await check("invalid exclave token closes 4401", async () => {
+    const ws = await exclaveConnect("not-a-real-token");
     const close = await waitForClose(ws, 5_000);
     assert(close.code === 4401, `close code ${close.code}`);
   });
 
   await check("second concurrent session rejected 4409 (single-session invariant)", async () => {
-    assert(built, "no built enclave");
-    const enclave = built.enclave;
+    assert(built, "no built exclave");
+    const exclave = built.exclave;
     const admin = adminConnect();
     const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
     const conflictPromise = waitForMessage(admin, (message) => message.type === "session.conflict");
     await waitForOpen(admin);
     await snapshotPromise;
 
-    const first = await enclaveConnect(built.enclaveId);
+    const first = await exclaveConnect(built.exclaveId);
     const welcomeFirst = waitForMessage(first, (message) => message.type === "welcome");
     await waitForOpen(first);
     await welcomeFirst;
 
-    const second = await enclaveConnect(built.enclaveId);
+    const second = await exclaveConnect(built.exclaveId);
     const secondClose = await waitForClose(second, 5_000);
     assert(secondClose.code === 4409, `second close code ${secondClose.code}`);
 
     const conflict = await conflictPromise;
-    assert(messageEnclaveId(conflict) === enclave.id, "conflict event enclave mismatch");
+    assert(messageExclaveId(conflict) === exclave.id, "conflict event exclave mismatch");
     assert(conflict.occurredAt, "conflict event missing occurredAt");
 
-    const list = await json<Array<{ id: string; conflictCount?: number }>>("/api/enclaves");
-    const row = list.find((item) => item.id === enclave.id);
+    const list = await json<Array<{ id: string; conflictCount?: number }>>("/api/exclaves");
+    const row = list.find((item) => item.id === exclave.id);
     assert((row?.conflictCount ?? 0) >= 1, "conflictCount not exposed or not incremented");
 
     const pongPromise = waitForMessage(first, (message) => message.type === "pong");
@@ -780,25 +780,25 @@ async function main(): Promise<Metrics> {
     await Bun.sleep(100);
   });
 
-  await check("admin WS snapshot + enclave.connected event", async () => {
-    assert(built, "no built enclave");
-    const enclave = built.enclave;
+  await check("admin WS snapshot + exclave.connected event", async () => {
+    assert(built, "no built exclave");
+    const exclave = built.exclave;
     const admin = adminConnect();
     const snapshotPromise = waitForMessage(admin, (message) => message.type === "snapshot");
     await waitForOpen(admin);
     const snapshot = await snapshotPromise;
-    assert(Array.isArray(snapshot.enclaves), "snapshot.enclaves is not an array");
+    assert(Array.isArray(snapshot.exclaves), "snapshot.exclaves is not an array");
     const connectedPromise = waitForMessage(
       admin,
-      (message) => message.type === "enclave.connected",
+      (message) => message.type === "exclave.connected",
     );
-    const client = await enclaveConnect(built.enclaveId);
+    const client = await exclaveConnect(built.exclaveId);
     await waitForOpen(client);
     const event = await connectedPromise;
-    assert(messageEnclaveId(event) === enclave.id, "event enclave mismatch");
+    assert(messageExclaveId(event) === exclave.id, "event exclave mismatch");
     const disconnectedPromise = waitForMessage(
       admin,
-      (message) => message.type === "enclave.disconnected",
+      (message) => message.type === "exclave.disconnected",
     );
     client.close(1000, "bench");
     await disconnectedPromise;
@@ -808,11 +808,11 @@ async function main(): Promise<Metrics> {
 
   await check("stats has expected shape", async () => {
     const body = await json<{
-      enclaves?: { total?: number };
+      exclaves?: { total?: number };
       secrets?: { total?: number };
       sessions?: { total?: number };
     }>("/api/stats");
-    assert(typeof body.enclaves?.total === "number", "missing enclaves.total");
+    assert(typeof body.exclaves?.total === "number", "missing exclaves.total");
     assert(typeof body.secrets?.total === "number", "missing secrets.total");
     assert(typeof body.sessions?.total === "number", "missing sessions.total");
   });
@@ -831,14 +831,14 @@ async function main(): Promise<Metrics> {
     assert(typeof body.error === "string", "error is not a string");
   });
 
-  await check("revoke enclave -> download 410", async () => {
-    assert(built, "no built enclave");
+  await check("revoke exclave -> download 410", async () => {
+    assert(built, "no built exclave");
     // Soft revoke specifically; DELETE is a hard delete (record gone, 404s).
-    const revoked = await api(`/api/enclaves/${built.enclave.id}/revoke`, {
+    const revoked = await api(`/api/exclaves/${built.exclave.id}/revoke`, {
       method: "POST",
     });
     assert([200, 204].includes(revoked.status), `revoke status ${revoked.status}`);
-    const download = await api(`/api/enclaves/${built.enclave.id}/download`);
+    const download = await api(`/api/exclaves/${built.exclave.id}/download`);
     assert(download.status === 410, `download status ${download.status}`);
   });
 
@@ -875,11 +875,11 @@ async function main(): Promise<Metrics> {
     await startServer();
     const response = await login();
     token = ((await response.json()) as { token: string }).token;
-    const client = await buildMockEnclave(`restart${Date.now().toString(36)}`);
+    const client = await buildMockExclave(`restart${Date.now().toString(36)}`);
     console.log(
-      `[restart] enclave=${client.enclave.id} tokenSuffix=${client.enclave.token.slice(-8)}`,
+      `[restart] exclave=${client.exclave.id} tokenSuffix=${client.exclave.token.slice(-8)}`,
     );
-    const ws = await enclaveConnect(client.enclaveId);
+    const ws = await exclaveConnect(client.exclaveId);
     await waitForOpen(ws);
     await waitForMessage(ws, (message) => message.type === "welcome");
     await stopServer(9);
@@ -887,7 +887,7 @@ async function main(): Promise<Metrics> {
     await startServer();
     const sessions = await json<
       Array<{ closeReason: string | null; disconnectedAt: string | null }>
-    >(`/api/enclaves/${client.enclave.id}/sessions`);
+    >(`/api/exclaves/${client.exclave.id}/sessions`);
     assert(sessions.length > 0, "no sessions after restart");
     assert(
       sessions.some(
@@ -921,8 +921,8 @@ async function main(): Promise<Metrics> {
     });
     assert(inject.status === 201, `inject create -> ${inject.status}`);
 
-    const enclave = await buildMockEnclave(`ops${stamp}`);
-    const ws = await enclaveConnect(enclave.enclaveId);
+    const exclave = await buildMockExclave(`ops${stamp}`);
+    const ws = await exclaveConnect(exclave.exclaveId);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     const welcome = await welcomePromise;
@@ -1012,8 +1012,8 @@ async function main(): Promise<Metrics> {
     });
     assert(created.status === 201, `create -> ${created.status}`);
 
-    const enclave = await buildMockEnclave(`gate${stamp}`);
-    const ws = await enclaveConnect(enclave.enclaveId);
+    const exclave = await buildMockExclave(`gate${stamp}`);
+    const ws = await exclaveConnect(exclave.exclaveId);
     const welcomePromise = waitForMessage(ws, (message) => message.type === "welcome");
     await waitForOpen(ws);
     await welcomePromise;
@@ -1041,14 +1041,14 @@ async function main(): Promise<Metrics> {
     const closePromise = waitForClose(ws);
     // Revoke specifically (DELETE is a hard delete: no reconnection at all,
     // the row is gone, so it cannot assert the 4403 reconnect path).
-    const revoked = await api(`/api/enclaves/${enclave.enclave.id}/revoke`, {
+    const revoked = await api(`/api/exclaves/${exclave.exclave.id}/revoke`, {
       method: "POST",
     });
     assert([200, 204].includes(revoked.status), `revoke -> ${revoked.status}`);
     const closed = await closePromise;
     assert(closed.code === 4403, `live session close code ${closed.code}`);
 
-    const reconnect = await waitForClose(await enclaveConnect(enclave.enclaveId));
+    const reconnect = await waitForClose(await exclaveConnect(exclave.exclaveId));
     assert(reconnect.code === 4403, `revoked reconnect close code ${reconnect.code}`);
   });
 

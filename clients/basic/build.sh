@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ENTRYPOINT="${SCRIPT_DIR}/src/index.ts"
-OUTFILE="${OUTFILE:-dist/muzzle-client}"
+OUTFILE="${OUTFILE:-dist/muzzle-exclave}"
 BUN_BIN="${BUN_BIN:-$(command -v bun 2>/dev/null || echo "${HOME}/.bun/bin/bun")}"
 
 if [ -n "${BASE_URL:-}" ] && [ -z "${MUZZLE_EMBED_BASE_URL:-}" ]; then

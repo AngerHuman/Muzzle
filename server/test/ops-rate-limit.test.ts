@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   closeTrackedConnections,
-  connectEnclave,
+  connectExclave,
   type ErrFrame,
   type OkFrame,
   opResponse,
@@ -13,7 +13,7 @@ import {
 
 /**
  * The sliding op-rate window: a rejected frame must neither extend the window
- * nor spend another enclave's budget.
+ * nor spend another exclave's budget.
  */
 
 const ctx = useTestServer({ opsLimit: 2, opsWindowMs: 300 });
@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 async function connect(): Promise<TcpConnection> {
-  const { connection } = await connectEnclave(ctx);
+  const { connection } = await connectExclave(ctx);
   return trackConnection(connection);
 }
 
@@ -59,7 +59,7 @@ describe("op rate window", () => {
     expect(afterWindow.type).toBe("ok");
   });
 
-  test("exhausting one enclave leaves another enclave unaffected", async () => {
+  test("exhausting one exclave leaves another exclave unaffected", async () => {
     const first = await connect();
     const second = await connect();
 
@@ -70,7 +70,7 @@ describe("op rate window", () => {
     sendOp(first, 3, "secrets.list");
     expect((await opResponse<ErrFrame>(first, 3)).code).toBe("rate_limited");
 
-    // The second enclave has its own budget keyed by enclave id.
+    // The second exclave has its own budget keyed by exclave id.
     sendOp(second, 1, "secrets.list");
     const frame = await opResponse<OkFrame>(second, 1);
     expect(frame.type).toBe("ok");

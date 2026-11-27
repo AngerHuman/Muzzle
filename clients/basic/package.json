@@ -1,5 +1,5 @@
 {
-  "name": "@muzzle/client",
+  "name": "@muzzle/exclave",
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit"

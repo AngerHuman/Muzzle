@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## Unreleased — exclave naming (`fixes/exclave-naming`)
+
+BREAKING: `enclave` переименован в `exclave` во всём: таблица `exclaves`,
+`sessions.exclave_id`, REST `/api/exclaves/*`, env `MUZZLE_EXCLAVE_TCP_PORT` /
+`MUZZLE_EMBED_EXCLAVE_TCP_PORT`, поле welcome `exclaveId`, события
+`exclave.*`, web-страница `/exclaves` («Exclaves» вместо «Clients"),
+артефакт `muzzle-exclave`. Старые собранные бинарники несовместимы с новым
+сервером по wire-имени `exclaveId` — пересоберите их.
+
+- Миграция в `openDatabase` переименовывает `enclaves` → `exclaves` и
+  `sessions.enclave_id` → `exclave_id` на месте (данные сохраняются).
+- Префиксы новых id/токенов: `ex_…` и `ex_live_…`. Legacy `cl_…`/`ag_live_…`
+  остаются валидными (зашиты в CN сертификатов) и задокументированы в глоссарии.
+- Глоссарий терминов — в README («Terminology»); док-дрейф почищен
+  (`api/ws.ts` → `api/tcp.ts`, WebSocket → TCP в muzzle_mvp).
+
 ## Unreleased — agents QoL (`fixes/agents-qol`)
 
 - У секрета появилось не-секретное поле `note` (plaintext, до 4 KiB): удобно

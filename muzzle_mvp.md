@@ -20,7 +20,7 @@
   1. `plain` — выдача значения секрета в контекст агента (запрещено по умолчанию, включается только явно).
   2. `inject` — выполнение шелл-команды с подстановкой секрета в `env` дочернего процесса и обязательным вырезанием (`[REDACTED]`) секрета из `stdout`/`stderr` перед возвратом ответа LLM.
   3. `rest` — выполнение HTTP-запроса **на стороне бэкенда** (секрет вообще не покидает сервер) с жёсткой привязкой к белому списку доменов (Domain Pinning).
-- **Стейтфул-сессии и Kill-Switch:** Постоянное WebSocket-соединение между MCP-бинарником и бэкендом. Нарушение политики — это отказ op'а (`err` `mode_forbidden`/`bin_not_allowed`/…), сокет при этом **остаётся открытым**: закрытия идут только по замороженной таблице close-кодов (revoke `4403`, heartbeat timeout `4408`, duplicate `4409`, supersede `4410`).
+- **Стейтфул-сессии и Kill-Switch:** Постоянное mTLS TCP-соединение (`muzzle-tcp-v1`, порт 8443) между MCP-бинарником и бэкендом (раньше — WebSocket, см. ADR в CHANGELOG). Нарушение политики — это отказ op'а (`err` `mode_forbidden`/`bin_not_allowed`/…), сокет при этом **остаётся открытым**: закрытия идут только по замороженной таблице close-кодов (revoke `4403`, heartbeat timeout `4408`, duplicate `4409`, supersede `4410`).
 - **Обертка над существующими хранилищами:** Бэкенд не заставляет мигрировать пароли — он выступает слоем политик и аудита поверх `secrets.json` (в MVP) и Bitwarden / Vaultwarden (в релизе).
 
 ---
@@ -31,9 +31,9 @@
 - **Бэкенд (`server/`):** TypeScript + Bun (`Bun.serve`, `bun:sqlite`, Web Crypto),
   ноль runtime-зависимостей. Организация — вертикальные срезы `features/*`
   поверх общего `core/`; роутинг, cookie, CORS и валидация написаны руками.
-- **MCP-клиент (`clients/basic`):** TypeScript/Bun, JSON-RPC 2.0 через
-  stdin/stdout, собирается в один бинарник через `bun build --compile`.
-- **WebUI (`web/`):** React 19 + Bun, SPA для управления энклавами и секретами.
+- **MCP-эксклав (`clients/basic`):** TypeScript/Bun, JSON-RPC 2.0 через
+  stdin/stdout, собирается в один бинарник-артефакт через `bun build --compile`.
+- **WebUI (`web/`):** React 19 + Bun, SPA для управления эксклавами и секретами.
   Своего сервера нет: `bun run build:web` собирает `web/dist`, который раздаёт
   основной процесс из `MUZZLE_STATIC_DIR`. Вход — только 6-значный pairing-код
   из баннера сервера (ротация каждые 5 мин) или `bun run pair`; cookie ставит
@@ -44,7 +44,7 @@
 Этот файл — короткая сводка о состоянии проекта. **Единый источник правды о
 контракте** разделён: WS-протокол (пути, auth, welcome, ops, close-коды) —
 `docs/protocol-v1.md`; серверные детали (архитектура, REST API, SQLite,
-конфигурация, сборка энклав, тесты и бенч) — `server/README.md`.
+конфигурация, сборка эксклав, тесты и бенч) — `server/README.md`.
 
 ## 3. Формат `secrets.json` (живой)
 
@@ -67,19 +67,19 @@ rest:true}` и пустыми скоупами — он сразу инжект�
 
 ## 4. Статус
 
-| Сделано                                                                                                                                                                                                                                                                              | Не сделано                                     |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------- |
-| Клиент энклава: сессия по `muzzle-tcp-v1` (`clients/basic`, `src/enclave/session.ts`) — mTLS TCP connect с вшитым client cert + pin server cert, welcome, app-ping; op-фреймы с 10 s дедлайном; `4401`/`4402`/`4403` → terminal, `4409` — stale-window pacing и 3× подряд → terminal | —                                              |
-| Ops v1: `secrets.list` / `secrets.get` / `secrets.inject` поверх TCP-канала, серверный enforcement режимов и `allowed_bins`                                                                                                                                                          | Серверный `rest`-прокси (M3, спека заморожена) |
-| SQLite-схема + история сессий                                                                                                                                                                                                                                                        | —                                              |
-| Хаб: welcome, heartbeat, admin-WS события (enclave — на TCP+TLS порту)                                                                                                                                                                                                               | Адаптер Vaultwarden/Bitwarden                  |
-| Инвариант «одна активная сессия»: `4409`/`4410` + счётчики                                                                                                                                                                                                                           |                                                |
-| Build/download/revoke энклав (mock и реальный скрипт)                                                                                                                                                                                                                                | Шифрование секретов at rest                    |
-| Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                                                                                                                                  | Audit log                                      |
-| Auth + транспорт заморожены (протокол v1): TCP+TLS mTLS порт энклава + `/ws/admin`, cookie/Bearer/Basic для admin, rate limit 8/60 с на IP                                                                                                                                           | Мульти-пользовательские роли                   |
-| WebUI: pairing-only вход кодом, cookie ставит `/api/auth/pair/redeem`, `/api` и `/ws/admin` — напрямую в одном процессе                                                                                                                                                              |                                                |
-| Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                                                                                                                        |                                                |
-| Testing gates: coverage-manifest (presence файлов, без % threshold), исполняемая ops-v1 матрица, e2e A (скомпилированный бинарь + отдельный сервер, 30 s), CI unit/e2e                                                                                                               | —                                              |
+| Сделано                                                                                                                                                                                                                                                                               | Не сделано                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Клиент эксклава: сессия по `muzzle-tcp-v1` (`clients/basic`, `src/exclave/session.ts`) — mTLS TCP connect с вшитым client cert + pin server cert, welcome, app-ping; op-фреймы с 10 s дедлайном; `4401`/`4402`/`4403` → terminal, `4409` — stale-window pacing и 3× подряд → terminal | —                                              |
+| Ops v1: `secrets.list` / `secrets.get` / `secrets.inject` поверх TCP-канала, серверный enforcement режимов и `allowed_bins`                                                                                                                                                           | Серверный `rest`-прокси (M3, спека заморожена) |
+| SQLite-схема + история сессий                                                                                                                                                                                                                                                         | —                                              |
+| Хаб: welcome, heartbeat, admin-WS события (exclave — на TCP+TLS порту)                                                                                                                                                                                                                | Адаптер Vaultwarden/Bitwarden                  |
+| Инвариант «одна активная сессия»: `4409`/`4410` + счётчики                                                                                                                                                                                                                            |                                                |
+| Build/download/revoke эксклав (mock и реальный скрипт)                                                                                                                                                                                                                                | Шифрование секретов at rest                    |
+| Seed: демо + `VAULT_SEED_FILE_PATH`                                                                                                                                                                                                                                                   | Audit log                                      |
+| Auth + транспорт заморожены (протокол v1): TCP+TLS mTLS порт эксклава + `/ws/admin`, cookie/Bearer/Basic для admin, rate limit 8/60 с на IP                                                                                                                                           | Мульти-пользовательские роли                   |
+| WebUI: pairing-only вход кодом, cookie ставит `/api/auth/pair/redeem`, `/api` и `/ws/admin` — напрямую в одном процессе                                                                                                                                                               |                                                |
+| Request-scoped контекст (ALS, `x-request-id`)                                                                                                                                                                                                                                         |                                                |
+| Testing gates: coverage-manifest (presence файлов, без % threshold), исполняемая ops-v1 матрица, e2e A (скомпилированный бинарь + отдельный сервер, 30 s), CI unit/e2e                                                                                                                | —                                              |
 
-Слой сессии и ops v1 (`list`/`get`/`inject`) у энклава есть. Следующий шаг
+Слой сессии и ops v1 (`list`/`get`/`inject`) у эксклава есть. Следующий шаг
 протокола — серверный `secrets.rest` в M3.

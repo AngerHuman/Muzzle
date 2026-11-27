@@ -9,13 +9,13 @@
 
 /** The slice of a live connection an ops handler is allowed to touch. */
 export interface OpsPeer {
-  readonly identity: { readonly enclaveId: string };
+  readonly identity: { readonly exclaveId: string };
   /** Sends a JSON payload; false ⇒ the channel is dead or full. Never throws. */
   send(payload: unknown): boolean;
 }
 
 /** Limits the server advertises in `welcome.limits` (client mirrors them). */
-export interface EnclaveOpsLimits {
+export interface ExclaveOpsLimits {
   maxOpFrameBytes: number;
   maxConcurrentOps: number;
   opsPerWindow: number;
@@ -24,15 +24,15 @@ export interface EnclaveOpsLimits {
 }
 
 /** What the ops handler tells the hub to put in `welcome`. */
-export interface EnclaveOpsDescriptor {
+export interface ExclaveOpsDescriptor {
   protocolVersion: number;
   capabilities: readonly string[];
-  limits: EnclaveOpsLimits;
+  limits: ExclaveOpsLimits;
 }
 
 /** The hub routes op messages to this handler; it never closes sockets. */
-export interface EnclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
-  describe(): EnclaveOpsDescriptor;
+export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
+  describe(): ExclaveOpsDescriptor;
   handle(conn: Peer, payload: Record<string, unknown>): void;
   /** An oversized frame; the handler owns the error code/message. */
   oversize(conn: Peer, bytes: number): void;

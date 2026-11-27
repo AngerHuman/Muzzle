@@ -10,15 +10,15 @@ import {
 import { normalizeFingerprint } from "../../core/tls";
 import { parseWsPayload } from "../../core/ws";
 import type { Auth } from "../auth";
-import { getEnclaveRowByCertFingerprint } from "../enclaves";
-import type { EnclaveConnection, EnclaveIdentity, EnclaveTransportEvents } from "./ports";
+import { getExclaveRowByCertFingerprint } from "../exclaves";
+import type { ExclaveConnection, ExclaveIdentity, ExclaveTransportEvents } from "./ports";
 import type { CloseReason } from "./types";
 
 /**
- * Enclave transport (`muzzle-tcp-v1`): a dedicated TCP listener with mutual
- * TLS. The server certificate is pinned inside every enclave binary; the
- * client certificate is a per-enclave self-signed Ed25519 cert whose sha256
- * fingerprint is stored in `enclaves.cert_fingerprint`.
+ * Exclave transport (`muzzle-tcp-v1`): a dedicated TCP listener with mutual
+ * TLS. The server certificate is pinned inside every exclave binary; the
+ * client certificate is a per-exclave self-signed Ed25519 cert whose sha256
+ * fingerprint is stored in `exclaves.cert_fingerprint`.
  *
  * Authentication happens entirely in the TLS handshake + a fingerprint
  * lookup in `open` — BEFORE `events.admit()` runs, so unknown or revoked
@@ -28,7 +28,7 @@ import type { CloseReason } from "./types";
  */
 
 export const CLOSE_CODES: Record<CloseReason, { code: number; reason: string }> = {
-  enclave_closed: { code: 1000, reason: "enclave_closed" },
+  exclave_closed: { code: 1000, reason: "exclave_closed" },
   error: { code: 1011, reason: "session_failed" },
   heartbeat_timeout: { code: 4408, reason: "heartbeat_timeout" },
   revoked: { code: 4403, reason: "revoked" },
@@ -43,9 +43,9 @@ const MIN_WIRE_FRAME_CAP = 524_288;
 
 interface TcpSocketState {
   ctx?: AppContext;
-  enclaveId?: string;
+  exclaveId?: string;
   parser?: FrameParser;
-  conn?: TcpEnclaveConnection;
+  conn?: TcpExclaveConnection;
 }
 
 type TcpSocket = Bun.Socket<TcpSocketState>;
@@ -63,15 +63,15 @@ function sendBye(socket: TcpSocket, code: number, reason: string): void {
   tryWrite(socket, encodeFrame(FRAME_BYE, { code, reason }));
 }
 
-/** The Bun side of an enclave connection; the domain sees only the port. */
-class TcpEnclaveConnection implements EnclaveConnection {
+/** The Bun side of an exclave connection; the domain sees only the port. */
+class TcpExclaveConnection implements ExclaveConnection {
   sessionId = "";
   lastActivity = 0;
   closeReason: CloseReason | undefined;
 
   constructor(
     private readonly socket: TcpSocket,
-    readonly identity: EnclaveIdentity,
+    readonly identity: ExclaveIdentity,
   ) {}
 
   send(payload: unknown): boolean {
@@ -93,10 +93,10 @@ class TcpEnclaveConnection implements EnclaveConnection {
   }
 }
 
-export interface EnclaveTcpTransportDeps {
+export interface ExclaveTcpTransportDeps {
   auth: Auth;
   db: Database;
-  events: EnclaveTransportEvents;
+  events: ExclaveTransportEvents;
   /** Server TLS certificate (PEM) and private key (PEM) for the listener. */
   serverCertPem: string;
   serverKeyPem: string;
@@ -112,11 +112,11 @@ export interface EnclaveTcpTransportDeps {
   sessionStaleMs: number;
 }
 
-export class EnclaveTcpTransport {
-  private readonly connections = new Map<TcpSocket, TcpEnclaveConnection>();
+export class ExclaveTcpTransport {
+  private readonly connections = new Map<TcpSocket, TcpExclaveConnection>();
   private listener: Bun.TCPSocketListener<TcpSocketState> | undefined;
 
-  constructor(private readonly deps: EnclaveTcpTransportDeps) {}
+  constructor(private readonly deps: ExclaveTcpTransportDeps) {}
 
   /** Starts the listener; returns the bound port. */
   start(): number {
@@ -129,7 +129,7 @@ export class EnclaveTcpTransport {
         cert: this.deps.serverCertPem,
         key: this.deps.serverKeyPem,
         requestCert: true,
-        // Client certs are self-signed per enclave, so chain verification is
+        // Client certs are self-signed per exclave, so chain verification is
         // off; identity is enforced by the fingerprint lookup below instead.
         rejectUnauthorized: false,
       },
@@ -138,7 +138,7 @@ export class EnclaveTcpTransport {
         data: (socket, chunk) => this.onData(socket, chunk),
         close: (socket) => this.onClose(socket),
         error: (_socket, error) => {
-          console.warn(`[muzzle-server] enclave tcp socket error: ${error.message}`);
+          console.warn(`[muzzle-server] exclave tcp socket error: ${error.message}`);
         },
       },
     });
@@ -173,16 +173,16 @@ export class EnclaveTcpTransport {
       fingerprint = undefined;
     }
 
-    const enclave = fingerprint
-      ? getEnclaveRowByCertFingerprint(this.deps.db, fingerprint)
+    const exclave = fingerprint
+      ? getExclaveRowByCertFingerprint(this.deps.db, fingerprint)
       : undefined;
-    if (!enclave || !fingerprint) {
+    if (!exclave || !fingerprint) {
       this.deps.auth.recordFailure(ip);
       sendBye(socket, 4401, "invalid_certificate");
       socket.end();
       return;
     }
-    if (enclave.revoked_at) {
+    if (exclave.revoked_at) {
       this.deps.auth.recordFailure(ip);
       sendBye(socket, 4403, "revoked");
       socket.end();
@@ -192,20 +192,20 @@ export class EnclaveTcpTransport {
     const ctx: AppContext = {
       kind: "ws",
       requestId: newRequestId(),
-      enclaveId: enclave.id,
+      exclaveId: exclave.id,
       sessionId: crypto.randomUUID(),
     };
     // Per-socket state: the `data` initializer in Bun.listen is shared, so it
     // must be replaced here, not mutated.
-    const connection = new TcpEnclaveConnection(socket, {
-      enclaveId: enclave.id,
+    const connection = new TcpExclaveConnection(socket, {
+      exclaveId: exclave.id,
       remoteAddr: ip,
       userAgent: null,
       ctx,
     });
     socket.data = {
       ctx,
-      enclaveId: enclave.id,
+      exclaveId: exclave.id,
       parser: new FrameParser(wireCap),
       conn: connection,
     };
@@ -264,7 +264,7 @@ export class EnclaveTcpTransport {
     if (!connection) return;
     this.connections.delete(socket);
     const ctx = socket.data.ctx;
-    const reason = connection.closeReason ?? "enclave_closed";
+    const reason = connection.closeReason ?? "exclave_closed";
     if (ctx) appContext.run(ctx, () => this.deps.events.closed(connection, reason));
     else this.deps.events.closed(connection, reason);
   }

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { McpProcess } from "./helpers/mcp";
-import { type BuiltEnclave, E2eServer } from "./helpers/server";
+import { type BuiltExclave, E2eServer } from "./helpers/server";
 
 /**
  * E2E variant A: the compiled client binary (a separate process, token baked
@@ -26,7 +26,7 @@ const values = {
 const children = new Set<McpProcess>();
 let server: E2eServer;
 let primary: McpProcess;
-let primaryEnclave: BuiltEnclave;
+let primaryExclave: BuiltExclave;
 
 function spawn(binaryPath: string): McpProcess {
   const child = new McpProcess(binaryPath);
@@ -75,10 +75,10 @@ beforeAll(async () => {
     allowedBins: ["sh"],
   });
 
-  primaryEnclave = await server.buildEnclave("primary");
-  primary = spawn(primaryEnclave.binaryPath);
+  primaryExclave = await server.buildExclave("primary");
+  primary = spawn(primaryExclave.binaryPath);
   await primary.initialize();
-  await server.waitForConnected(primaryEnclave.enclaveId);
+  await server.waitForConnected(primaryExclave.exclaveId);
 }, SETUP_TIMEOUT);
 
 afterAll(async () => {
@@ -282,34 +282,34 @@ describe("compiled binary against a separate server process", () => {
   test(
     "5. revoke: live session ends, a revoked copy is terminal without retries",
     async () => {
-      await server.revoke(primaryEnclave.enclaveId);
-      await primary.waitForStderr("enclave rejected: client certificate invalid or revoked");
+      await server.revoke(primaryExclave.exclaveId);
+      await primary.waitForStderr("exclave rejected: client certificate invalid or revoked");
 
       // The session is terminal: the next call fails immediately instead of
       // waiting for the 10 s op deadline.
       const started = Date.now();
-      await expect(primary.callTool("list_secrets")).rejects.toThrow(/enclave session down/);
+      await expect(primary.callTool("list_secrets")).rejects.toThrow(/exclave session down/);
       expect(Date.now() - started).toBeLessThan(2_000);
       expect(primary.alive()).toBe(true);
 
-      const record = await server.enclave(primaryEnclave.enclaveId);
+      const record = await server.exclave(primaryExclave.exclaveId);
       expect(record.status).toBe("revoked");
       const sessionsResponse = await server.api(
-        `/api/enclaves/${primaryEnclave.enclaveId}/sessions`,
+        `/api/exclaves/${primaryExclave.exclaveId}/sessions`,
       );
       const sessions = (await sessionsResponse.json()) as Array<{ closeReason: string | null }>;
       expect(sessions.some((session) => session.closeReason === "revoked")).toBe(true);
 
       // A fresh process with the revoked token: one terminal line, no retries,
       // and the process stays alive (stdio is independent of the WS session).
-      const revoked = spawn(primaryEnclave.binaryPath);
+      const revoked = spawn(primaryExclave.binaryPath);
       await revoked.initialize();
-      await revoked.waitForStderr("enclave rejected: client certificate invalid or revoked");
-      await expect(revoked.callTool("list_secrets")).rejects.toThrow(/enclave session down/);
+      await revoked.waitForStderr("exclave rejected: client certificate invalid or revoked");
+      await expect(revoked.callTool("list_secrets")).rejects.toThrow(/exclave session down/);
 
       await Bun.sleep(700);
       expect(
-        revoked.stderrLineCount("enclave rejected: client certificate invalid or revoked"),
+        revoked.stderrLineCount("exclave rejected: client certificate invalid or revoked"),
       ).toBe(1);
       expect(revoked.alive()).toBe(true);
       await revoked.stop();
@@ -320,12 +320,12 @@ describe("compiled binary against a separate server process", () => {
   test(
     "6. duplicate copy gets 4409 and paces from the close-reason stale window",
     async () => {
-      const enclave = await server.buildEnclave("duplicate");
-      const first = spawn(enclave.binaryPath);
+      const exclave = await server.buildExclave("duplicate");
+      const first = spawn(exclave.binaryPath);
       await first.initialize();
-      await server.waitForConnected(enclave.enclaveId);
+      await server.waitForConnected(exclave.exclaveId);
 
-      const second = spawn(enclave.binaryPath);
+      const second = spawn(exclave.binaryPath);
       await second.initialize();
       await second.waitForStderr("(4409)");
 
@@ -341,7 +341,7 @@ describe("compiled binary against a separate server process", () => {
       expect(delayMs).toBeGreaterThanOrEqual(60_500);
       expect(delayMs).toBeLessThanOrEqual(60_750);
 
-      const record = await server.enclave(enclave.enclaveId);
+      const record = await server.exclave(exclave.exclaveId);
       expect(record.conflictCount).toBe(1);
       expect(record.connected).toBe(true);
 
@@ -359,10 +359,10 @@ describe("compiled binary against a separate server process", () => {
   test(
     "7. SIGTERM: client reconnects with backoff after a same-port restart",
     async () => {
-      const enclave = await server.buildEnclave("restart");
-      const client = spawn(enclave.binaryPath);
+      const exclave = await server.buildExclave("restart");
+      const client = spawn(exclave.binaryPath);
       await client.initialize();
-      await server.waitForConnected(enclave.enclaveId);
+      await server.waitForConnected(exclave.exclaveId);
 
       expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Object);
 
@@ -370,7 +370,7 @@ describe("compiled binary against a separate server process", () => {
       await client.waitForStderr("closed (1001)");
 
       await server.restart();
-      await server.waitForConnected(enclave.enclaveId, 10_000);
+      await server.waitForConnected(exclave.exclaveId, 10_000);
 
       expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Object);
       await client.stop();

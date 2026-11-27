@@ -10,7 +10,7 @@ export interface AdminSocketData {
 export type SocketData = AdminSocketData;
 
 export type CloseReason =
-  | "enclave_closed"
+  | "exclave_closed"
   | "error"
   | "heartbeat_timeout"
   | "revoked"

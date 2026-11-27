@@ -2,15 +2,15 @@ import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import { currentContext } from "../../core/context";
 import {
-  type EnclavePresence,
-  getEnclaveRecord,
-  listEnclaves,
+  type ExclavePresence,
+  getExclaveRecord,
+  listExclaves,
   type PresenceSource,
   recordConflict,
-} from "../enclaves";
+} from "../exclaves";
 import {
   closeAllOpenSessions,
-  closeOpenEnclaveSessions,
+  closeOpenExclaveSessions,
   closeSession,
   createSession,
   getSessionRow,
@@ -23,37 +23,37 @@ import type {
   AdminChannel,
   AdminNotifications,
   AdmitDecision,
-  EnclaveConnection,
-  EnclaveOpsHandler,
-  EnclaveTransportEvents,
+  ExclaveConnection,
+  ExclaveOpsHandler,
+  ExclaveTransportEvents,
 } from "./ports";
 import type { CloseReason } from "./types";
 
 /**
- * The hub domain: slot arbitration (one live connection per enclave), session
+ * The hub domain: slot arbitration (one live connection per exclave), session
  * rows, presence and admin events. Transport mechanics — sockets, auth, WS
  * close codes — live in the adapters that drive it; this class only sees the
  * port interfaces from `ports.ts`.
  */
-export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotifications {
+export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotifications {
   /**
-   * One live connection per enclave: the map is keyed by enclave id, so a
-   * second connection for the same enclave is structurally impossible —
+   * One live connection per exclave: the map is keyed by exclave id, so a
+   * second connection for the same exclave is structurally impossible —
    * `admit()` either rejects the newcomer or displaces the existing entry
    * first.
    */
-  private readonly enclaveConnections = new Map<string, EnclaveConnection>();
+  private readonly exclaveConnections = new Map<string, ExclaveConnection>();
   /** Admin channels keyed by identity; the value is the last sign of life. */
   private readonly adminChannels = new Map<AdminChannel, number>();
   /** Last session-row write per connection; message frames are throttled to 1/s. */
-  private readonly lastTouch = new Map<EnclaveConnection, number>();
+  private readonly lastTouch = new Map<ExclaveConnection, number>();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
   constructor(
     private readonly db: Database,
     private readonly config: ServerConfig,
-    private readonly ops?: EnclaveOpsHandler,
+    private readonly ops?: ExclaveOpsHandler,
   ) {
     this.heartbeatTimer = setInterval(() => this.sendPings(), config.heartbeatIntervalMs);
     const sweepMs = Math.max(20, Math.min(15_000, Math.floor(config.sessionTimeoutMs / 3)));
@@ -61,8 +61,8 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   }
 
   /** Presence is derived from the connection map: the slot is either held or free. */
-  getPresence(enclaveId: string): EnclavePresence {
-    const connection = this.enclaveConnections.get(enclaveId);
+  getPresence(exclaveId: string): ExclavePresence {
+    const connection = this.exclaveConnections.get(exclaveId);
     if (!connection) {
       return { connected: false, activeSessions: 0, lastSeenAt: null };
     }
@@ -74,15 +74,15 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     };
   }
 
-  connectedEnclaveCount(): number {
-    return this.enclaveConnections.size;
+  connectedExclaveCount(): number {
+    return this.exclaveConnections.size;
   }
 
-  revokeEnclave(enclaveId: string): void {
-    const record = getEnclaveRecord(this.db, enclaveId, this);
-    if (record) this.broadcast({ type: "enclave.revoked", enclave: record });
+  revokeExclave(exclaveId: string): void {
+    const record = getExclaveRecord(this.db, exclaveId, this);
+    if (record) this.broadcast({ type: "exclave.revoked", exclave: record });
 
-    const connection = this.enclaveConnections.get(enclaveId);
+    const connection = this.exclaveConnections.get(exclaveId);
     if (connection) {
       connection.closeReason = "revoked";
       connection.close("revoked");
@@ -100,22 +100,22 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     clearInterval(this.sweepTimer);
     closeAllOpenSessions(this.db, "server_shutdown");
 
-    const enclaves = Array.from(this.enclaveConnections.values());
+    const exclaves = Array.from(this.exclaveConnections.values());
     const admins = Array.from(this.adminChannels.keys());
-    this.enclaveConnections.clear();
+    this.exclaveConnections.clear();
     this.adminChannels.clear();
     this.lastTouch.clear();
 
-    for (const connection of enclaves) {
+    for (const connection of exclaves) {
       connection.close("server_shutdown");
     }
     for (const channel of admins) channel.close(1001, "server_shutdown");
   }
 
-  admit(conn: EnclaveConnection): AdmitDecision {
-    const { enclaveId, remoteAddr, userAgent } = conn.identity;
+  admit(conn: ExclaveConnection): AdmitDecision {
+    const { exclaveId, remoteAddr, userAgent } = conn.identity;
     const now = Date.now();
-    const live = this.enclaveConnections.get(enclaveId);
+    const live = this.exclaveConnections.get(exclaveId);
 
     if (live && now - live.lastActivity < this.config.sessionStaleMs) {
       this.rejectConflictingConnection(conn, now);
@@ -128,19 +128,19 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     try {
       // Guard: an open session row with no live connection (a leftover the
       // startup reconcile should have closed) must not linger behind the newcomer.
-      closeOpenEnclaveSessions(this.db, enclaveId, "server_restart");
+      closeOpenExclaveSessions(this.db, exclaveId, "server_restart");
 
-      const session = createSession(this.db, { enclaveId, remoteAddr, userAgent });
+      const session = createSession(this.db, { exclaveId, remoteAddr, userAgent });
       sessionId = session.id;
       conn.sessionId = session.id;
       conn.lastActivity = now;
-      this.enclaveConnections.set(enclaveId, conn);
+      this.exclaveConnections.set(exclaveId, conn);
 
       const descriptor = this.ops?.describe();
       conn.send({
         type: "welcome",
         sessionId: session.id,
-        enclaveId,
+        exclaveId,
         serverTime: new Date(now).toISOString(),
         heartbeatIntervalMs: this.config.heartbeatIntervalMs,
         ...(descriptor
@@ -152,11 +152,11 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
           : {}),
       });
 
-      const enclaveRecord = getEnclaveRecord(this.db, enclaveId, this);
-      if (enclaveRecord) {
+      const exclaveRecord = getExclaveRecord(this.db, exclaveId, this);
+      if (exclaveRecord) {
         this.broadcast({
-          type: "enclave.connected",
-          enclave: enclaveRecord,
+          type: "exclave.connected",
+          exclave: exclaveRecord,
           session: toSessionRecord(session),
         });
       }
@@ -168,7 +168,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     return { type: "accept" };
   }
 
-  message(conn: EnclaveConnection, payload: Record<string, unknown>): void {
+  message(conn: ExclaveConnection, payload: Record<string, unknown>): void {
     const connection = this.slotHolder(conn);
     if (!connection) return;
 
@@ -194,14 +194,14 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   }
 
   /** Frame-size errors are protocol frames, so the ops handler builds them. */
-  oversize(conn: EnclaveConnection, bytes: number): void {
+  oversize(conn: ExclaveConnection, bytes: number): void {
     const connection = this.slotHolder(conn);
     if (!connection) return;
     this.ops?.oversize(connection, bytes);
   }
 
   /** Any sign of life keeps the slot (and its session row) fresh. */
-  heartbeat(peer: EnclaveConnection | AdminChannel): void {
+  heartbeat(peer: ExclaveConnection | AdminChannel): void {
     const now = Date.now();
 
     if (!("identity" in peer)) {
@@ -215,13 +215,13 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     this.touch(connection, now);
   }
 
-  closed(conn: EnclaveConnection, reason: CloseReason): void {
+  closed(conn: ExclaveConnection, reason: CloseReason): void {
     const connection = this.slotHolder(conn);
     if (!connection) return;
 
-    this.enclaveConnections.delete(connection.identity.enclaveId);
+    this.exclaveConnections.delete(connection.identity.exclaveId);
     this.lastTouch.delete(connection);
-    this.finishDisconnection(connection.identity.enclaveId, connection.sessionId, reason);
+    this.finishDisconnection(connection.identity.exclaveId, connection.sessionId, reason);
   }
 
   subscribe(channel: AdminChannel): void {
@@ -234,32 +234,32 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   }
 
   /**
-   * Test seam: backdates the liveness of live enclave connections so the
+   * Test seam: backdates the liveness of live exclave connections so the
    * stale-aware takeover path can be exercised without waiting out the
    * staleness window.
    */
   ageConnectionsForTest(ms: number): void {
     const lastActivity = Date.now() - ms;
-    for (const connection of this.enclaveConnections.values()) {
+    for (const connection of this.exclaveConnections.values()) {
       connection.lastActivity = lastActivity;
     }
   }
 
   /**
-   * Domain invariant "one active session per enclave": a second connection
+   * Domain invariant "one active session per exclave": a second connection
    * while a fresh one is live is an incident. Count it, tell the admins and
    * reject the newcomer; the live session keeps working untouched. The
    * adapter translates the decision into close `4409`.
    */
-  private rejectConflictingConnection(conn: EnclaveConnection, now: number): void {
+  private rejectConflictingConnection(conn: ExclaveConnection, now: number): void {
     const occurredAt = new Date(now).toISOString();
-    recordConflict(this.db, conn.identity.enclaveId, occurredAt);
+    recordConflict(this.db, conn.identity.exclaveId, occurredAt);
 
-    const record = getEnclaveRecord(this.db, conn.identity.enclaveId, this);
+    const record = getExclaveRecord(this.db, conn.identity.exclaveId, this);
     if (record) {
       this.broadcast({
         type: "session.conflict",
-        enclave: record,
+        exclave: record,
         remoteAddr: conn.identity.remoteAddr,
         occurredAt,
       });
@@ -268,22 +268,22 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     const requestId = currentContext()?.requestId;
     console.warn(
       `[muzzle-server] session conflict${requestId ? ` req=${requestId}` : ""}:` +
-        ` enclave ${conn.identity.enclaveId} rejected a connection` +
+        ` exclave ${conn.identity.exclaveId} rejected a connection` +
         ` from ${conn.identity.remoteAddr ?? "unknown"} while its session is active`,
     );
   }
 
   /** Stale-aware takeover: displace the silent connection so the newcomer connects. */
-  private supersede(connection: EnclaveConnection): void {
+  private supersede(connection: ExclaveConnection): void {
     connection.closeReason = "superseded";
-    this.enclaveConnections.delete(connection.identity.enclaveId);
+    this.exclaveConnections.delete(connection.identity.exclaveId);
     this.lastTouch.delete(connection);
     connection.close("superseded");
-    this.finishDisconnection(connection.identity.enclaveId, connection.sessionId, "superseded");
+    this.finishDisconnection(connection.identity.exclaveId, connection.sessionId, "superseded");
   }
 
   /** Session-row writes are throttled to ≤1/s; `lastActivity` stays exact. */
-  private touch(connection: EnclaveConnection, now: number): void {
+  private touch(connection: ExclaveConnection, now: number): void {
     const last = this.lastTouch.get(connection) ?? 0;
     if (now - last < 1_000) return;
 
@@ -291,29 +291,29 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     touchSession(this.db, connection.sessionId, new Date(now).toISOString());
   }
 
-  /** The live connection, if this exact object still holds the enclave's slot. */
-  private slotHolder(conn: EnclaveConnection): EnclaveConnection | undefined {
-    const connection = this.enclaveConnections.get(conn.identity.enclaveId);
+  /** The live connection, if this exact object still holds the exclave's slot. */
+  private slotHolder(conn: ExclaveConnection): ExclaveConnection | undefined {
+    const connection = this.exclaveConnections.get(conn.identity.exclaveId);
     return connection === conn ? connection : undefined;
   }
 
   /** Closes the session row and shows the displacement to admin channels. */
-  private finishDisconnection(enclaveId: string, sessionId: string, reason: CloseReason): void {
+  private finishDisconnection(exclaveId: string, sessionId: string, reason: CloseReason): void {
     closeSession(this.db, sessionId, reason);
 
-    const enclave = getEnclaveRecord(this.db, enclaveId, this);
+    const exclave = getExclaveRecord(this.db, exclaveId, this);
     const session = getSessionRow(this.db, sessionId);
-    if (!enclave || !session) return;
+    if (!exclave || !session) return;
 
     this.broadcast({
-      type: "enclave.disconnected",
-      enclave,
+      type: "exclave.disconnected",
+      exclave,
       session: toSessionRecord(session),
     });
   }
 
   private sendPings(): void {
-    for (const connection of Array.from(this.enclaveConnections.values())) {
+    for (const connection of Array.from(this.exclaveConnections.values())) {
       connection.ping();
     }
     for (const [channel] of Array.from(this.adminChannels)) {
@@ -325,7 +325,7 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
     const now = Date.now();
     const timeout = this.config.sessionTimeoutMs;
 
-    for (const connection of Array.from(this.enclaveConnections.values())) {
+    for (const connection of Array.from(this.exclaveConnections.values())) {
       if (now - connection.lastActivity <= timeout) continue;
       connection.closeReason = "heartbeat_timeout";
       connection.close("heartbeat_timeout");
@@ -341,8 +341,8 @@ export class Hub implements PresenceSource, EnclaveTransportEvents, AdminNotific
   private sendSnapshot(channel: AdminChannel): void {
     channel.send({
       type: "snapshot",
-      stats: getStats(this.db, this.connectedEnclaveCount()),
-      enclaves: listEnclaves(this.db, this),
+      stats: getStats(this.db, this.connectedExclaveCount()),
+      exclaves: listExclaves(this.db, this),
       sessions: listSessions(this.db, { limit: 100 }),
     });
   }

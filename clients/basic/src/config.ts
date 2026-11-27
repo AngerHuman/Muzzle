@@ -1,11 +1,11 @@
 /**
- * Enclave binary configuration. In production every value is embedded at
+ * Exclave binary configuration. In production every value is embedded at
  * build time via `MUZZLE_EMBED_*` (see clients/basic/build.sh); the plain
  * env names remain as a fallback for local development and tests.
  */
 export interface Config {
   baseUrl: string;
-  /** Enclave mTLS TCP port (muzzle-tcp-v1). */
+  /** Exclave mTLS TCP port (muzzle-tcp-v1). */
   tcpPort: number;
   /** Self-signed client certificate (PEM), embedded at build time. */
   clientCert: string;
@@ -29,7 +29,7 @@ export function getConfig(input: ConfigInput = {}): Config {
 
   const tcpPortRaw =
     input.tcpPort ??
-    Number(process.env.MUZZLE_EMBED_ENCLAVE_TCP_PORT ?? process.env.ENCLAVE_TCP_PORT ?? "8443");
+    Number(process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ?? process.env.EXCLAVE_TCP_PORT ?? "8443");
   const tcpPort = Number.isInteger(tcpPortRaw) && tcpPortRaw > 0 ? tcpPortRaw : 8443;
 
   const clientCert =

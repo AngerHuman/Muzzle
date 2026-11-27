@@ -1,27 +1,27 @@
-export type ClientStatus = "active" | "revoked";
+export type ExclaveStatus = "active" | "revoked";
 
-export interface ClientRecord {
+export interface ExclaveRecord {
   id: string;
   name: string;
   token: string;
   baseUrl: string;
   target: BuildTarget;
   createdAt: string;
-  status: ClientStatus;
+  status: ExclaveStatus;
   sizeBytes: number;
   downloads: number;
   revokedAt?: string;
 }
 
-export interface BuildClientInput {
+export interface BuildExclaveInput {
   name: string;
   baseUrl: string;
   port: number;
   target: BuildTarget;
 }
 
-export interface BuildClientResponse {
-  client: ClientRecord;
+export interface BuildExclaveResponse {
+  exclave: ExclaveRecord;
   fileName: string;
 }
 
