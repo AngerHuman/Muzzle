@@ -125,7 +125,9 @@ function readUris(value: unknown): { uri: string; match: UriMatch }[] {
     ) {
       invalid(`Each "uris" entry must have a "uri" of at most ${MAX_URI_BYTES} bytes.`);
     }
-    const match = entry.match ?? "default";
+    // Only an absent `match` defaults; an explicit `null` is rejected, not
+    // silently read as "default".
+    const match = entry.match === undefined ? "default" : entry.match;
     if (typeof match !== "string" || !(URI_MATCHES as readonly string[]).includes(match)) {
       invalid(`"uris" match must be one of: ${URI_MATCHES.join(", ")}.`);
     }
@@ -289,6 +291,11 @@ export function validateSecretPatch(
   const patch: ValidatedSecretPatch = {};
 
   if ("key" in body) patch.key = validateSecretKey(body.key);
+  // Same rule as create: the shorthand and a `data` payload are mutually
+  // exclusive, so the merge has a single unambiguous source per field.
+  if ("value" in body && "data" in body) {
+    invalid('Provide either "value" or "data", not both.');
+  }
   if ("value" in body) {
     if (currentType === "login" || currentType === "card") {
       invalid('The "value" shorthand only applies to text/note secrets; use "data".');

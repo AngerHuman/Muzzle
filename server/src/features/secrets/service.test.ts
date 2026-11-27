@@ -230,6 +230,54 @@ describe("corrupt data blobs", () => {
       db.close();
     }
   });
+
+  test("login URIs with query/fragment before any path are stripped too", () => {
+    const db = openDatabase(":memory:");
+    try {
+      // A `?`/`#` may precede the first `/` (or there may be no path at all);
+      // tokens in either must never reach the ops listing.
+      const hostile = [
+        "https://example.com?api_key=SUPERSECRET",
+        "https://example.com#SUPERSECRET",
+        "https://example.com:8443?token=SECRET",
+        "https://user:hunter2@example.com?token=SUPERSECRET",
+        "https://example.com?next=/a",
+        "https://example.com?redirect=/login",
+        "https://example.com?x=/y&token=SECRET",
+        "https://example.com#x/y",
+      ];
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "hostile_login",
+          type: "login",
+          data: {
+            password: "pw",
+            uris: hostile.map((uri) => ({ uri, match: "default" as const })),
+          },
+        }),
+      );
+
+      const entry = listSecretSummaries(db).secrets[0];
+      expect(entry?.uris?.map((item) => item.uri)).toEqual([
+        "https://example.com",
+        "https://example.com",
+        "https://example.com:8443",
+        "https://example.com",
+        "https://example.com",
+        "https://example.com",
+        "https://example.com",
+        "https://example.com",
+      ]);
+      for (const item of entry?.uris ?? []) {
+        expect(item.uri).not.toMatch(/[?#]/);
+        expect(item.uri).not.toContain("SECRET");
+        expect(item.uri).not.toContain("hunter2");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("typed secrets", () => {
@@ -370,6 +418,16 @@ describe("typed secrets", () => {
     ).toThrow();
     // Changing type without a matching data payload is a 422.
     expect(() => validateSecretPatch({ type: "card" }, "login")).toThrow();
+    // `value` and `data` are mutually exclusive on patch, as on create.
+    expect(() => validateSecretPatch({ value: "v", data: { value: "v" } }, "text")).toThrow();
+    // An explicit `match: null` is rejected, not silently read as "default".
+    expect(() =>
+      validateSecretCreate({
+        key: "k",
+        type: "login",
+        data: { password: "p", uris: [{ uri: "u", match: null as unknown as "default" }] },
+      }),
+    ).toThrow();
     // `null` in a create payload is invalid: there is no stored value to delete.
     expect(() => validateSecretDataPatch({ username: null, password: "pw" })).not.toThrow();
     expect(() =>
@@ -541,6 +599,36 @@ describe("typed secrets", () => {
     }
   });
 
+  test("a non-string sensitive field in a hand-edited blob is masked, not shown verbatim", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "num_pw",
+          type: "login",
+          data: { password: "p" },
+          modes: { plain: true, inject: true, rest: true },
+        }),
+      );
+      db.query("UPDATE secrets SET data = ? WHERE key = 'num_pw'").run(
+        JSON.stringify({ type: "login", password: 123 }),
+      );
+      const record = toSecretRecord(getSecretRowByKey(db, "num_pw") as SecretRow);
+      // Not corrupt (the `type` discriminator matches), but the REST view must
+      // still never surface a sensitive field verbatim, whatever its shape.
+      expect(record.corrupt).toBeUndefined();
+      expect(record.maskedFields.password).toBe("••••••••");
+      // Reveal stays fail-closed on the non-string field.
+      expect(revealSecret(db, "num_pw", "plain", undefined, "password")).toEqual({
+        error: "field_not_found",
+        field: "password",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   test("the page byte budget truncates honestly before the wire cap", () => {
     const db = openDatabase(":memory:");
     try {
@@ -601,6 +689,13 @@ describe("typed secrets", () => {
           "INSERT INTO secrets (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at) VALUES ('sec_a', 'old_key', 'old-secret-value', 0, 1, 1, '[]', '[]', '2026-01-01', '2026-01-01')",
         )
         .run();
+      // An empty legacy value must backfill as a valid empty text blob, not
+      // degrade to a corrupt row after the `value` column is dropped.
+      legacy
+        .query(
+          "INSERT INTO secrets (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at) VALUES ('sec_b', 'empty_key', '', 0, 1, 1, '[]', '[]', '2026-01-01', '2026-01-01')",
+        )
+        .run();
       legacy.close();
 
       const db = openDatabase(path);
@@ -612,6 +707,9 @@ describe("typed secrets", () => {
         expect(toSecretRecord(row as SecretRow).type).toBe("text");
         // The legacy flat column is gone: `data` is the single source of truth.
         expect("value" in (row as object)).toBe(false);
+        const emptyRow = getSecretRowByKey(db, "empty_key");
+        expect(JSON.parse(emptyRow?.data ?? "{}")).toEqual({ type: "text", value: "" });
+        expect(toSecretRecord(emptyRow as SecretRow).corrupt).toBeUndefined();
       } finally {
         db.close();
       }

@@ -6,6 +6,19 @@
 с структурным payload'ом `data`, login-URI со стратегиями матча (в т.ч. `host`)
 и опциональным `field` в `secrets.get`/`secrets.inject`.
 
+### Исправления после ревью
+
+- `stripUriForAgents` обрезает query/fragment **до** разбора authority/path:
+  раньше `?`/`#` до первого `/` (или без path вовсе) уходили в `secrets.list`
+  агентам вместе с токенами. Теперь агент видит ровно `scheme://host[:port]/path`.
+- REST `maskedFields` маскирует sensitive-поле любого типа значения
+  (hand-edited блоб с нестроковым `password` не показывается verbatim).
+- PATCH: `value` и `data` взаимоисключаемы (как на create); `uris[].match: null`
+  отклоняется вместо молчаливого `default`.
+- Миграция бэкфиллит и пустые legacy-`value` (`{"type":"text","value":""}`),
+  такие строки не деградируют в corrupt после `DROP COLUMN value`.
+- Байтовый бюджет страницы помечает `truncated` и для одиночной oversized-записи.
+
 ### Принятые решения (ADR)
 
 **ADR-7. `secrets.list` раскрывает присутствие полей маркерами, а не размерами.**

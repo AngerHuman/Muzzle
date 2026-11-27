@@ -81,9 +81,11 @@ function migrateSecretsTable(db: Database): void {
   if (!names.has("value")) return;
 
   // Legacy flat rows (pre-typed databases and direct inserts): the flat value
-  // becomes a text blob before the column goes away.
+  // becomes a text blob before the column goes away. Empty values are
+  // backfilled too — a row left as '{}' would read as corrupt after the drop,
+  // while the seed importer stores "" as a valid empty text blob.
   const legacy = db
-    .query("SELECT id, value FROM secrets WHERE type = 'text' AND data = '{}' AND value <> ''")
+    .query("SELECT id, value FROM secrets WHERE type = 'text' AND data = '{}'")
     .all() as { id: string; value: string }[];
   const update = db.prepare("UPDATE secrets SET data = ? WHERE id = ?");
   db.transaction(() => {
