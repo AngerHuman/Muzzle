@@ -4,8 +4,7 @@ Self-hosted secrets gateway for AI agents. The agent gets a **compiled MCP binar
 with no `.env` next to it; the server enforces per-secret modes (`plain`, `inject`,
 `rest`) and one active session per exclave.
 
-- Product brief and status: [`muzzle_mvp.md`](muzzle_mvp.md)
-- Frozen WebSocket contract v1: [`docs/protocol-v1.md`](docs/protocol-v1.md)
+- Frozen protocol contract v1 (admin WS + exclave TCP): [`docs/protocol-v1.md`](docs/protocol-v1.md)
 - Server internals (architecture, REST, SQLite, build): [`server/README.md`](server/README.md)
 
 ## Quick start
