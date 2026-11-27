@@ -111,11 +111,13 @@ const UNSAFE_FIELD_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
 function maskSecretFields(data: SecretData): Record<string, unknown> {
   const sensitive = new Set(SENSITIVE_FIELDS[data.type]);
-  const masked: Record<string, unknown> = {};
+  const known = new Set(SECRET_FIELD_NAMES[data.type]);
+  const masked: Record<string, unknown> = Object.create(null);
   for (const [field, value] of Object.entries(data)) {
-    // A hand-edited blob may carry `__proto__`/`constructor` as own JSON
-    // properties; assigning them would pollute the object, so they are dropped.
-    if (field === "type" || UNSAFE_FIELD_NAMES.has(field)) continue;
+    // Whitelist: only known fields of the type surface in the record —
+    // hand-edited extras (toString, hint) and prototype-dangerous names do
+    // not; assigning the latter would pollute the object.
+    if (field === "type" || UNSAFE_FIELD_NAMES.has(field) || !known.has(field)) continue;
     masked[field] =
       typeof value === "string" && sensitive.has(field) ? maskSecretValue(value) : value;
   }
@@ -291,8 +293,10 @@ function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
     console.warn(`[secrets] unreadable data blob for "${row.key}"; listing it as corrupt`);
   }
   // Every string field of the type is listed; `uris` is not a string
-  // field and is projected verbatim at the entry level instead.
-  const fields: Record<string, FieldMarker> = {};
+  // field and is projected verbatim at the entry level instead. A null
+  // prototype + own-only checks: inherited names (toString, constructor,
+  // __proto__) can never become field markers.
+  const fields: Record<string, FieldMarker> = Object.create(null);
   for (const name of SECRET_FIELD_NAMES[type]) {
     if (name === "uris") continue;
     fields[name] = FIELD_EMPTY;
@@ -304,7 +308,7 @@ function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
         // Only known fields may upgrade to present: a hand-edited blob can
         // never smuggle an unknown key into the ops response.
         for (const [name, present] of Object.entries(parsed)) {
-          if (present === 1 && name in fields) fields[name] = FIELD_PRESENT;
+          if (present === 1 && Object.hasOwn(fields, name)) fields[name] = FIELD_PRESENT;
         }
       }
     } catch {

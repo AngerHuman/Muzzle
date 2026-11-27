@@ -414,9 +414,20 @@ describe("typed secrets", () => {
       });
 
       // A type-change patch replaces the payload wholesale: nulls make no
-      // sense there and are rejected by the full validation.
+      // sense there and are rejected by the full validation — null-deletion
+      // is scoped to same-type merges only.
       expect(() =>
         validateSecretData("login", { type: "login", password: "pw", totp: null }),
+      ).toThrow();
+      expect(() =>
+        updateSecret(
+          db,
+          rowAfterClear,
+          validateSecretPatch(
+            { type: "card", data: { type: "card", number: "4111111111111111", code: null } },
+            rowAfterClear.type as SecretType,
+          ),
+        ),
       ).toThrow();
     } finally {
       db.close();
@@ -465,7 +476,7 @@ describe("typed secrets", () => {
     }
   });
 
-  test("hand-edited blob hygiene: extra uris keys and __proto__ never surface", () => {
+  test("hand-edited blob hygiene: prototype names and extra keys never surface", () => {
     const db = openDatabase(":memory:");
     try {
       createSecret(
@@ -477,16 +488,28 @@ describe("typed secrets", () => {
         }),
       );
 
-      // __proto__ / extra keys in the payload: the admin view drops the
-      // prototype-dangerous ones, shows the harmless ones verbatim (the
-      // operator hand-edited them — transparency), and the object prototype
+      // Prototype-chain names and extras in the payload: the admin view is
+      // whitelisted to the type's known fields, and the object prototype
       // stays clean.
       db.query("UPDATE secrets SET data = ? WHERE key = 'dirty'").run(
-        JSON.stringify({ type: "text", value: "v", __proto__: "pwned", hint: "extra" }),
+        JSON.stringify({
+          type: "text",
+          value: "v",
+          __proto__: "pwned",
+          constructor: "x",
+          toString: "x",
+          hasOwnProperty: "x",
+          hint: "extra",
+        }),
       );
       const record = toSecretRecord(getSecretRowByKey(db, "dirty") as SecretRow);
-      expect(Object.keys(record.maskedFields).sort()).toEqual(["hint", "value"]);
+      expect(Object.keys(record.maskedFields)).toEqual(["value"]);
       expect(({} as Record<string, unknown>).pwned).toBeUndefined();
+
+      // The ops projection: same whitelist — inherited names can not become
+      // markers even though `in` would find them on a prototype chain.
+      const listing = listSecretSummaries(db);
+      expect(Object.keys(listing.secrets[0]?.fields ?? {}).sort()).toEqual(["value"]);
 
       // uris entries with extra keys are projected to exactly {uri, match}.
       const login = createSecret(
@@ -501,9 +524,14 @@ describe("typed secrets", () => {
           uris: [{ uri: "https://example.com", match: "host", smuggled: "x" }],
         }),
       );
-      const listing = listSecretSummaries(db);
-      const dirtyEntry = listing.secrets.find((item) => item.key === "dirty_login");
+      const loginListing = listSecretSummaries(db);
+      const dirtyEntry = loginListing.secrets.find((item) => item.key === "dirty_login");
       expect(dirtyEntry?.uris).toEqual([{ uri: "https://example.com", match: "host" }]);
+      expect(Object.keys(dirtyEntry?.fields ?? {}).sort()).toEqual([
+        "password",
+        "totp",
+        "username",
+      ]);
     } finally {
       db.close();
     }
