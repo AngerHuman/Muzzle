@@ -1,5 +1,11 @@
 import { X509Certificate } from "node:crypto";
-import { encodeFrame, FRAME_BYE, FrameParser, FrameTooLarge, frameTypeForPayload } from "./frame";
+import {
+  encodeFrame,
+  FRAME_BYE,
+  FrameParser,
+  FrameTooLarge,
+  frameTypeForPayload,
+} from "@muzzle/protocol/frame";
 
 /** `AA:BB:…` → `aabb…` so fingerprints compare as plain strings. */
 function normalizeFingerprint(fingerprint: string): string {

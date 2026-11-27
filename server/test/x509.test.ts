@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
+import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
 import { certFingerprint, generateSelfSignedCert } from "../src/core/tls";
-import { createSelfSignedEd25519Cert } from "../src/core/x509";
 
 describe("in-process self-signed Ed25519 X.509 generation (no openssl)", () => {
   test("produces a parseable v3 certificate with CN, SAN and a valid self-signature", () => {

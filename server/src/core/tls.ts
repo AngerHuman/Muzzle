@@ -2,7 +2,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createSelfSignedEd25519Cert } from "./x509";
+import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
 
 /**
  * X.509 helpers for the exclave TCP channel (`muzzle-tcp-v1`).
