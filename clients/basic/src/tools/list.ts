@@ -11,7 +11,9 @@ import { Tool } from ".";
 export class ListSecretsTool extends Tool {
   name = "list_secrets";
   description =
-    "List available secrets with type, modes, field presence markers and login URIs (never values or sizes). Optional limit (1-512) and offset for paging large vaults";
+    "List available secrets with type, modes, field presence markers and login URIs (never values or sizes). " +
+    "Returns {secrets, total, truncated}: page with limit (1-512) / offset for large vaults, " +
+    "truncated=true means more rows exist beyond this page - keep paging with offset";
   inputSchema = {
     type: "object",
     properties: {

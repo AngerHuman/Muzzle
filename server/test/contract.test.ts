@@ -188,6 +188,27 @@ function checkResponse(vector: ContractVector, response: unknown, path: string):
         typeof result === "object" && result !== null && Object.hasOwn(result, "value"),
         `${path}.result must not carry a value key`,
       ).toBe(false);
+
+      // The list shape: fields carry presence markers only, uris entries
+      // carry exactly {uri, match} - a hand-edited blob can not smuggle keys.
+      const markers = new Set(["<REDACTED>", "EMPTY"]);
+      const listing = result as {
+        secrets?: Array<{ fields?: Record<string, unknown>; uris?: unknown[] }>;
+      };
+      for (const [index, entry] of (listing.secrets ?? []).entries()) {
+        for (const [name, marker] of Object.entries(entry.fields ?? {})) {
+          expect(
+            markers.has(marker as string),
+            `${path}[${index}].fields.${name} must be a marker`,
+          ).toBe(true);
+        }
+        for (const [uriIndex, uri] of (entry.uris ?? []).entries()) {
+          expect(Object.keys(uri as object).sort(), `${path}[${index}].uris[${uriIndex}]`).toEqual([
+            "match",
+            "uri",
+          ]);
+        }
+      }
     }
   }
 }

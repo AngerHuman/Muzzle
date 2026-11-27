@@ -1,6 +1,12 @@
 import type { Config } from "../config";
 import type { EnclaveSession } from "../enclave/session";
-import { Api, assertValidField, type SecretListPaging, type SecretSummary } from ".";
+import {
+  Api,
+  assertValidField,
+  type SecretListPaging,
+  type SecretSummary,
+  type SecretSummaryList,
+} from ".";
 
 /**
  * Secrets ops over the live enclave TCP session (docs/protocol-v1.md "Ops v1").
@@ -48,15 +54,15 @@ export class TcpApi extends Api {
 
   async get(key: string, field?: string): Promise<string> {
     if (field !== undefined) assertValidField(field);
-    // An old server ignores the unknown `field` param and answers with the
-    // primary field; only new servers honour it.
+    // An old server ignores the unknown `field` param and answers as if the
+    // secret were a text secret; only new servers honour it on typed secrets.
     const params: Record<string, unknown> = { key };
     if (field !== undefined) params.field = field;
     const result = await this.request("secrets.get", params);
     return readValue(result, "secrets.get");
   }
 
-  async list(paging?: SecretListPaging): Promise<SecretSummary[]> {
+  async list(paging?: SecretListPaging): Promise<SecretSummaryList> {
     const params: Record<string, unknown> = {};
     if (paging?.limit !== undefined) params.limit = paging.limit;
     if (paging?.offset !== undefined) params.offset = paging.offset;
@@ -65,7 +71,12 @@ export class TcpApi extends Api {
     if (!Array.isArray(secrets)) {
       throw new Error("muzzle: secrets.list returned a malformed result");
     }
-    return secrets.filter(isSecretSummary);
+    // `truncated` false-y on a pre-paging server means exactly one page — the
+    // whole vault — so the default is derived from the count instead.
+    const total = typeof result.total === "number" ? result.total : secrets.length;
+    const truncated =
+      typeof result.truncated === "boolean" ? result.truncated : total > secrets.length;
+    return { secrets: secrets.filter(isSecretSummary), total, truncated };
   }
 
   async getForInject(

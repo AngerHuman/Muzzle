@@ -153,7 +153,8 @@ describe("enclave mTLS TCP channel (muzzle-tcp-v1)", () => {
 
     await waitFor(() => session.isReady());
     const listed = await api.list();
-    expect(Array.isArray(listed)).toBe(true);
+    expect(Array.isArray(listed.secrets)).toBe(true);
+    expect(listed.total).toBeGreaterThanOrEqual(listed.secrets.length);
     session.stop();
 
     // Rogue server certificate → pin mismatch → terminal 4402, no retry.

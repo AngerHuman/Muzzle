@@ -930,7 +930,7 @@ describe("admin WebSocket", () => {
     expect(createdSecret.status).toBe(201);
     const secret = await admin.waitFor<{
       type: string;
-      secret: { key: string; maskedValue: string };
+      secret: { key: string; maskedFields: Record<string, unknown> };
     }>((message) => isType(message, "secret.created"));
     expect(secret.secret.key).toBe(key);
     expect(JSON.stringify(secret)).not.toContain("event-value");

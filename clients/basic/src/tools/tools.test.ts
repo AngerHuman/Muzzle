@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Api, type SecretSummary } from "../api";
+import { Api, type SecretSummaryList } from "../api";
 import { InjectSecretTool } from "./inject";
 import { ListSecretsTool } from "./list";
 import { GetPlainSecretTool } from "./plain";
@@ -34,21 +34,25 @@ class MockApi extends Api {
     return value;
   }
 
-  async list(_paging?: { limit?: number; offset?: number }): Promise<SecretSummary[]> {
-    return Object.entries(this.secrets).map(([key, fields]) => ({
-      key,
-      type: key === "site_login" ? "login" : "text",
-      modes: { plain: true, inject: true, rest: false },
-      fields: Object.fromEntries(
-        Object.entries(fields).map(([name, value]) => [
-          name,
-          value === "" ? "EMPTY" : "<REDACTED>",
-        ]),
-      ),
-      ...(key === "site_login"
-        ? { uris: [{ uri: "https://example.com/login", match: "host" }] }
-        : {}),
-    }));
+  async list(_paging?: { limit?: number; offset?: number }): Promise<SecretSummaryList> {
+    return {
+      secrets: Object.entries(this.secrets).map(([key, fields]) => ({
+        key,
+        type: key === "site_login" ? "login" : "text",
+        modes: { plain: true, inject: true, rest: false },
+        fields: Object.fromEntries(
+          Object.entries(fields).map(([name, value]) => [
+            name,
+            value === "" ? "EMPTY" : "<REDACTED>",
+          ]),
+        ),
+        ...(key === "site_login"
+          ? { uris: [{ uri: "https://example.com/login", match: "host" }] }
+          : {}),
+      })),
+      total: Object.keys(this.secrets).length,
+      truncated: false,
+    };
   }
 
   async getForInject(
@@ -66,16 +70,32 @@ class MockApi extends Api {
 describe("client tools", () => {
   const api = new MockApi();
 
-  test("list_secrets returns keys with modes and type metadata", async () => {
+  test("list_secrets returns the paging envelope with keys, modes and type metadata", async () => {
     const tool = new ListSecretsTool(api);
-    const result = (await tool.execute()) as SecretSummary[];
-    expect(result).toHaveLength(2);
-    const login = result.find((entry) => entry.key === "site_login");
+    const result = (await tool.execute()) as SecretSummaryList;
+    expect(result.total).toBe(2);
+    expect(result.truncated).toBe(false);
+    const login = result.secrets.find((entry) => entry.key === "site_login");
     expect(login?.type).toBe("login");
     // Presence markers, never sizes or values.
     expect(login?.fields).toEqual({ username: "<REDACTED>", password: "<REDACTED>" });
     expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
     expect(login?.modes).toEqual({ plain: true, inject: true, rest: false });
+  });
+
+  test("list_secrets surfaces total/truncated so the agent can page honestly", async () => {
+    const pagingApi = new MockApi();
+    // Simulate a paged server answer: fewer rows than the vault holds.
+    pagingApi.list = async () => ({
+      secrets: (await MockApi.prototype.list.call(pagingApi)).secrets.slice(0, 1),
+      total: 2,
+      truncated: true,
+    });
+    const tool = new ListSecretsTool(pagingApi);
+    const result = (await tool.execute()) as SecretSummaryList;
+    expect(result.secrets).toHaveLength(1);
+    expect(result.total).toBe(2);
+    expect(result.truncated).toBe(true);
   });
 
   test("get_plain_secret returns value", async () => {

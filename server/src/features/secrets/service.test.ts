@@ -18,7 +18,12 @@ import {
   updateSecret,
 } from "./service";
 import type { SecretRow, SecretType } from "./types";
-import { validateSecretCreate, validateSecretDataPatch, validateSecretPatch } from "./validation";
+import {
+  validateSecretCreate,
+  validateSecretData,
+  validateSecretDataPatch,
+  validateSecretPatch,
+} from "./validation";
 
 describe("secret masking", () => {
   test("keeps known prefixes and masks the rest", () => {
@@ -407,6 +412,98 @@ describe("typed secrets", () => {
       expect(revealSecret(db, "site_login", "plain", undefined, "password")).toEqual({
         value: "pw",
       });
+
+      // A type-change patch replaces the payload wholesale: nulls make no
+      // sense there and are rejected by the full validation.
+      expect(() =>
+        validateSecretData("login", { type: "login", password: "pw", totp: null }),
+      ).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("field is whitelisted to the type's known fields", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "login_wl",
+          type: "login",
+          data: { username: "u", password: "p" },
+          modes: { plain: true, inject: true, rest: true },
+        }),
+      );
+
+      // "type" is payload metadata, not a revealable field.
+      expect(revealSecret(db, "login_wl", "plain", undefined, "type")).toEqual({
+        error: "field_not_found",
+        field: "type",
+      });
+      // "uris" belongs to the type but is an array, not a string value.
+      expect(revealSecret(db, "login_wl", "plain", undefined, "uris")).toEqual({
+        error: "field_not_found",
+        field: "uris",
+      });
+
+      // Extra keys of a hand-edited blob are not revealable either.
+      db.query("UPDATE secrets SET data = ? WHERE key = 'login_wl'").run(
+        JSON.stringify({ type: "login", password: "p", hint: "LEAK" }),
+      );
+      expect(revealSecret(db, "login_wl", "plain", undefined, "hint")).toEqual({
+        error: "field_not_found",
+        field: "hint",
+      });
+      // Prototype keys never resolve to a value.
+      expect(revealSecret(db, "login_wl", "plain", undefined, "__proto__")).toEqual({
+        error: "field_not_found",
+        field: "__proto__",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("hand-edited blob hygiene: extra uris keys and __proto__ never surface", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "dirty",
+          value: "v",
+          modes: { plain: true, inject: true, rest: true },
+        }),
+      );
+
+      // __proto__ / extra keys in the payload: the admin view drops the
+      // prototype-dangerous ones, shows the harmless ones verbatim (the
+      // operator hand-edited them — transparency), and the object prototype
+      // stays clean.
+      db.query("UPDATE secrets SET data = ? WHERE key = 'dirty'").run(
+        JSON.stringify({ type: "text", value: "v", __proto__: "pwned", hint: "extra" }),
+      );
+      const record = toSecretRecord(getSecretRowByKey(db, "dirty") as SecretRow);
+      expect(Object.keys(record.maskedFields).sort()).toEqual(["hint", "value"]);
+      expect(({} as Record<string, unknown>).pwned).toBeUndefined();
+
+      // uris entries with extra keys are projected to exactly {uri, match}.
+      const login = createSecret(
+        db,
+        validateSecretCreate({ key: "dirty_login", type: "login", data: { password: "p" } }),
+      );
+      void login;
+      db.query("UPDATE secrets SET data = ? WHERE key = 'dirty_login'").run(
+        JSON.stringify({
+          type: "login",
+          password: "p",
+          uris: [{ uri: "https://example.com", match: "host", smuggled: "x" }],
+        }),
+      );
+      const listing = listSecretSummaries(db);
+      const dirtyEntry = listing.secrets.find((item) => item.key === "dirty_login");
+      expect(dirtyEntry?.uris).toEqual([{ uri: "https://example.com", match: "host" }]);
     } finally {
       db.close();
     }
