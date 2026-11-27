@@ -146,7 +146,8 @@ ping'ами.
 
 Клиент поставляет **статический** каталог инструментов (`get_plain_secret` и
 `inject_secret` принимают опциональный `field` для типизированных секреток,
-`list_secrets` показывает type/fields/valueBytes) и проверяет `capabilities` на каждом вызове.
+`list_secrets` показывает type и fields-маркеры присутствия) и проверяет
+`capabilities` на каждом вызове.
 `tools/list` от `capabilities` не перестраивается: MCP-клиенты кешируют список, а
 на старте сессия может быть ещё не готова — пустой список сломал бы запуск.
 Отсутствие `protocolVersion` = сервер до-ops-v1 (инструменты отвечают «server has
@@ -194,21 +195,23 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 ### Каталог методов M2
 
-| Метод            | params                              | result                                                           | Гейт                        |
-| ---------------- | ----------------------------------- | ---------------------------------------------------------------- | --------------------------- |
-| `secrets.list`   | `{}`                                | `{secrets:[{key,type,modes,valueBytes,fields}],total,truncated}` | нет                         |
-| `secrets.get`    | `{key,field?}`                      | `{value}`                                                        | `plain=1`                   |
-| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                        | `inject=1` + `allowed_bins` |
+| Метод            | params                              | result                                                | Гейт                        |
+| ---------------- | ----------------------------------- | ----------------------------------------------------- | --------------------------- |
+| `secrets.list`   | `{}`                                | `{secrets:[{key,type,modes,fields}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key,field?}`                      | `{value}`                                             | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                             | `inject=1` + `allowed_bins` |
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
-  `allowedBins`, `updatedAt`. Запись — `{key, type, modes, valueBytes, fields}`
-  плюс опциональный `uris: [{uri, match}]` у login-записей (URI не секретны,
-  match — стратегия из набора `default|host|startsWith|exact|regex|never`,
-  как UriMatchType в Bitwarden). `valueBytes` — длина primary-поля в байтах,
-  `fields` — все поля типа с длиной значения в байтах (массивы, напр. `uris`, —
-  числом элементов; `0` = поле пустое). SQL-проекция не выбирает `value`/`data`
-  как текст: длины считаются в самом запросе (`length(CAST(... AS BLOB))`,
-  `json_each`), так что plaintext не может утечь в ops-ответ по построению.
+  `allowedBins`, `updatedAt` и никогда не раскрывает ни содержимого, ни
+  размеров. Запись — `{key, type, modes, fields}` плюс опциональный
+  `uris: [{uri, match}]` у login-записей (URI не секретны, match — стратегия
+  из набора `default|host|startsWith|exact|regex|never`, как UriMatchType в
+  Bitwarden). `fields` — карта присутствия строковых полей типа: непустое
+  поле — `"<REDACTED>"`, отсутствующее или пустое — `"EMPTY"`; длины и
+  содержимое не раскрываются никогда (`uris` — не строковое поле, оно видно
+  verbatim рядом, поэтому в `fields` не входит). SQL-проекция не выбирает
+  `value`/`data` как текст: в SQLite считаются только флаги непустоты
+  (`json_each`), так что plaintext не может утечь в ops-ответ по построению.
   Список ограничен 512 записями (`MAX_LIST_ENTRIES`, сортировка по `key`);
   `total` — реальное число строк, `truncated = total > 512`.
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и

@@ -949,7 +949,7 @@ async function main(): Promise<Metrics> {
     const list = await opRequest(ws, 1, "secrets.list");
     assert(list.type === "ok", `list -> ${JSON.stringify(list)}`);
     const listed = list.result as {
-      secrets?: Array<{ key?: string; modes?: unknown }>;
+      secrets?: Array<{ key?: string; modes?: unknown; fields?: Record<string, unknown> }>;
       total?: number;
     };
     assert(Array.isArray(listed.secrets), "list.secrets is not an array");
@@ -959,8 +959,23 @@ async function main(): Promise<Metrics> {
     for (const entry of listed.secrets) {
       assert(entry.modes && typeof entry.modes === "object", "secret entry missing modes");
     }
+    // Marker whitelist: a list entry only ever carries presence markers, so
+    // neither a value nor its size can slip through the shape.
+    const markers = new Set(["<REDACTED>", "EMPTY"]);
+    for (const entry of listed.secrets) {
+      for (const [name, marker] of Object.entries(entry.fields ?? {})) {
+        assert(
+          typeof marker === "string" && markers.has(marker),
+          `list field "${name}" carried a non-marker: ${JSON.stringify(marker)}`,
+        );
+      }
+    }
+    const plainEntry = listed.secrets.find((entry) => entry.key === plainKey);
+    assert(
+      JSON.stringify(plainEntry?.fields) === JSON.stringify({ value: "<REDACTED>" }),
+      `plain secret fields are not a present marker: ${JSON.stringify(plainEntry?.fields)}`,
+    );
     const listPayload = JSON.stringify(list);
-    assert(!listPayload.includes('"value"'), "list leaked a value field");
     assert(!listPayload.includes("maskedValue"), "list leaked maskedValue");
     assert(!listPayload.includes("plain-bench-value"), "list leaked the plain value");
 

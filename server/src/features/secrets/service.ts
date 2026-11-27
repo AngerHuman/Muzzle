@@ -162,14 +162,21 @@ function parseSummaryUris(raw: string): LoginUri[] {
   }
 }
 
+/**
+ * Wire markers for the `fields` map of a `secrets.list` entry. The server
+ * never discloses sizes or contents: a non-empty string field is
+ * `<REDACTED>`, an absent or empty one is `EMPTY` (docs/protocol-v1.md).
+ */
+export const FIELD_PRESENT = "<REDACTED>";
+export const FIELD_EMPTY = "EMPTY";
+export type FieldMarker = typeof FIELD_PRESENT | typeof FIELD_EMPTY;
+
 export interface SecretSummary {
   key: string;
   type: SecretType;
   modes: SecretModes;
-  /** UTF-8 byte length of the primary field (what `secrets.get` reveals by default). */
-  valueBytes: number;
-  /** Every field of the type → UTF-8 byte length (arrays: element count); 0 means empty. */
-  fields: Record<string, number>;
+  /** Presence marker per string field of the type — never a size or a value. */
+  fields: Record<string, FieldMarker>;
   /** Login URIs verbatim (not secret) so agents know where the login applies. */
   uris?: LoginUri[];
 }
@@ -193,23 +200,32 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
       const type = (SECRET_TYPES as readonly string[]).includes(row.type)
         ? (row.type as SecretType)
         : "text";
-      // Zero-fill every field of the type so agents can see which ones are
-      // empty, then overlay the measured lengths from the SQL projection.
-      const fields: Record<string, number> = {};
-      for (const name of SECRET_FIELD_NAMES[type]) fields[name] = 0;
+      // Every string field of the type is listed; `uris` is not a string
+      // field and is projected verbatim at the entry level instead.
+      const fields: Record<string, FieldMarker> = {};
+      for (const name of SECRET_FIELD_NAMES[type]) {
+        if (name === "uris") continue;
+        fields[name] = FIELD_EMPTY;
+      }
       try {
         const parsed: unknown = JSON.parse(row.fields_json);
         if (isRecord(parsed)) {
-          for (const [name, value] of Object.entries(parsed)) {
-            if (typeof value === "number") fields[name] = value;
+          // Only known fields may upgrade to present: a hand-edited blob can
+          // never smuggle an unknown key into the ops response.
+          for (const [name, present] of Object.entries(parsed)) {
+            if (present === 1 && name in fields) fields[name] = FIELD_PRESENT;
           }
         }
       } catch {
-        // A corrupt blob degrades to all-zero field lengths, never to a leak.
+        // A corrupt blob degrades to all-EMPTY markers, never to a leak.
       }
-      // The `value` column always mirrors the primary field, so its length is
-      // authoritative even when `data` is missing (legacy/direct inserts).
-      fields[primaryFieldFor(type)] = row.value_bytes;
+      // The `value` column mirrors the primary field for every writer; only
+      // legacy/direct-insert rows rely on it here. Upgrade-only, so a
+      // tampered blob can not downgrade a marker the column disproves.
+      const primary = primaryFieldFor(type);
+      if (row.value_bytes > 0 && fields[primary] === FIELD_EMPTY) {
+        fields[primary] = FIELD_PRESENT;
+      }
 
       const uris = parseSummaryUris(row.uris_json);
 
@@ -221,7 +237,6 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
           inject: row.inject === 1,
           rest: row.rest === 1,
         },
-        valueBytes: row.value_bytes,
         fields,
         ...(uris.length > 0 ? { uris } : {}),
       };

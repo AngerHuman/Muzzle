@@ -13,16 +13,17 @@ export interface SecretUri {
 }
 
 /**
- * What `secrets.list` exposes: never a value, id or scope — only the key,
- * modes, type, per-field byte lengths and (for logins) the URIs. The extra
- * keys are optional because a pre-typed server does not send them.
+ * What `secrets.list` exposes: never a value, size, id or scope — only the
+ * key, modes, type, per-field presence markers and (for logins) the URIs.
+ * `"<REDACTED>"` = the string field is non-empty, `"EMPTY"` = absent or
+ * empty. The extra keys are optional because a pre-typed server does not
+ * send them.
  */
 export interface SecretSummary {
   key: string;
   modes: SecretModes;
   type?: string;
-  valueBytes?: number;
-  fields?: Record<string, number>;
+  fields?: Record<string, string>;
   uris?: SecretUri[];
 }
 
