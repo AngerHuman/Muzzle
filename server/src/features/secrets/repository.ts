@@ -27,11 +27,12 @@ export interface SecretSummaryRow {
 /**
  * Projection used by `secrets.list`: deliberately never selects `data` as
  * text — string fields collapse to a presence flag (1 = non-empty, 0 =
- * empty/absent) computed inside SQLite, and the `uris` array (not secret) is
- * the only payload projected verbatim, so plaintext cannot leak into the ops
- * response by construction. Rows whose blob is unreadable or type-mismatched
- * are flagged (`data_corrupt`) instead of failing the whole listing — the
- * predicate mirrors `parseStoredData` in types.ts.
+ * empty/absent) computed inside SQLite, and the `uris` array (not secret;
+ * Bitwarden shows URIs on the item too) is the only payload projected
+ * verbatim, so plaintext cannot leak into the ops response by construction.
+ * Rows whose blob is unreadable or type-mismatched are flagged
+ * (`data_corrupt`) instead of failing the whole listing — the predicate
+ * mirrors `parseStoredData` in types.ts.
  */
 export function listSecretSummaryRows(db: Database, limit: number, offset = 0): SecretSummaryRow[] {
   return db
@@ -50,8 +51,7 @@ export function listSecretSummaryRows(db: Database, limit: number, offset = 0): 
                         END)
                         FROM json_each(CASE WHEN json_valid(secrets.data)
                                             THEN secrets.data ELSE '{}' END) j
-                        WHERE j.key <> 'type'), '{}') AS fields_json,              -- URIs are not secret (Bitwarden shows them on the item), so the
-              -- raw [{uri, match}] array is projected verbatim for agents.
+                        WHERE j.key <> 'type'), '{}') AS fields_json,
               COALESCE((SELECT j.value FROM json_each(CASE WHEN json_valid(secrets.data)
                                                            THEN secrets.data ELSE '{}' END) j
                         WHERE j.key = 'uris' AND j.type = 'array'), '[]') AS uris_json
@@ -119,12 +119,18 @@ export function updateSecretRow(
   values.push(patch.type, JSON.stringify(patch.data));
 
   if (patch.modes !== undefined) {
+    // An omitted flag keeps the stored value; an explicit one replaces it.
+    // Spreading over the stored flags is exactly that fallback (readModesPatch
+    // never emits explicit undefineds) — no ??/=== precedence questions for
+    // the reader or the formatter to trip over.
+    const modes = {
+      plain: row.plain === 1,
+      inject: row.inject === 1,
+      rest: row.rest === 1,
+      ...patch.modes,
+    };
     columns.push("plain = ?", "inject = ?", "rest = ?");
-    values.push(
-      (patch.modes.plain ?? row.plain === 1) ? 1 : 0,
-      (patch.modes.inject ?? row.inject === 1) ? 1 : 0,
-      (patch.modes.rest ?? row.rest === 1) ? 1 : 0,
-    );
+    values.push(Number(modes.plain), Number(modes.inject), Number(modes.rest));
   }
   if (patch.allowedDomains !== undefined) {
     columns.push("allowed_domains = ?");
