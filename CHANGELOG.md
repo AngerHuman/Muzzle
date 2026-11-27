@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## Unreleased — agents QoL (`fixes/agents-qol`)
+
+- У секрета появилось не-секретное поле `note` (plaintext, до 4 KiB): удобно
+  держать там адрес хоста — `http://100.64.0.22:8096`. Работает на create/PATCH
+  REST (`null` в PATCH чистит), видно в REST-записи, в `secrets.list` агентам и
+  в web-диалоге. Миграция добавляет колонку `note` к существующим БД.
+- Описание `get_plain_secret`/`inject_secret` и `docs/protocol-v1.md` теперь
+  содержат рецепт curl для inject-режима: args идут процессу напрямую без
+  shell, поэтому `$VAR` не раскрывается — используйте
+  `curl --variable %EMBY_TOKEN --expand-header "X-Emby-Token: {{EMBY_TOKEN}}"`.
+
 ## Unreleased — typed secrets (`secret-types`)
 
 Типизированные секреты как в Vaultwarden: `text`/`login`/`card`/`note`

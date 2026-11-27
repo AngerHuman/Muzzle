@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS secrets (
   rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
   allowed_domains TEXT NOT NULL DEFAULT '[]',
   allowed_bins TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -58,9 +59,10 @@ CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_a
 `;
 
 /**
- * Brings pre-typed databases up to the current shape: adds the typed columns,
- * backfills legacy flat rows as `text` blobs and drops the legacy `value`
- * column — `data` is the single source of truth. Fresh databases already have
+ * Brings pre-typed databases up to the current shape: adds the typed columns
+ * and the non-secret `note` annotation, backfills legacy flat rows as `text`
+ * blobs and drops the legacy `value` column — `data` is the single source of
+ * truth. Fresh databases already have
  * this shape, so every step is a no-op for them. Downgrading the server below
  * this migration against a migrated database is not supported: the old binary
  * selects `value`, which no longer exists.
@@ -76,6 +78,10 @@ function migrateSecretsTable(db: Database): void {
   }
   if (!names.has("data")) {
     db.exec("ALTER TABLE secrets ADD COLUMN data TEXT NOT NULL DEFAULT '{}'");
+  }
+  // Non-secret annotation (e.g. the host a key belongs to); empty by default.
+  if (!names.has("note")) {
+    db.exec("ALTER TABLE secrets ADD COLUMN note TEXT NOT NULL DEFAULT ''");
   }
 
   if (!names.has("value")) return;

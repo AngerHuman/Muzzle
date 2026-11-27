@@ -4,6 +4,7 @@ import { ApiError } from "../api";
 import { Icon } from "../icons";
 import {
   MAX_FIELD_BYTES,
+  MAX_NOTE_BYTES,
   MAX_SCOPE_ITEM_LENGTH,
   MAX_URI_BYTES,
   MAX_URIS,
@@ -104,6 +105,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: true });
   const [domains, setDomains] = useState("");
   const [bins, setBins] = useState("");
+  const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const keyRef = useRef<HTMLInputElement>(null);
@@ -126,6 +128,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     setModes(secret?.modes ?? { plain: false, inject: true, rest: true });
     setDomains(scopeText(secret?.allowedDomains ?? []));
     setBins(scopeText(secret?.allowedBins ?? []));
+    setNote(secret?.note ?? "");
     setError(null);
     setSaving(false);
 
@@ -222,6 +225,11 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       return;
     }
 
+    if (byteLength(note) > MAX_NOTE_BYTES) {
+      setError(`Note must be at most ${Math.floor(MAX_NOTE_BYTES / 1024)} KiB.`);
+      return;
+    }
+
     setError(null);
     setSaving(true);
 
@@ -236,6 +244,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
         modes,
         allowedDomains: parsedDomains,
         allowedBins: parsedBins,
+        note: note.trim(),
       });
     } catch (saveError) {
       setError(
@@ -363,6 +372,28 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
                 />
               </div>
             ))}
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="secret-note">
+              Note
+            </label>
+            <textarea
+              id="secret-note"
+              className="input input--area"
+              value={note}
+              onChange={(event) => {
+                setNote(event.target.value);
+                if (error) setError(null);
+              }}
+              placeholder="http://100.64.0.22:8096 — Emby on minik"
+              autoComplete="off"
+              spellCheck={false}
+              rows={2}
+            />
+            <span className="field__hint">
+              Not secret: stored in plaintext and shown to agents in list_secrets.
+            </span>
           </div>
 
           {type === "login" ? (

@@ -195,15 +195,17 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 ### Каталог методов M2
 
-| Метод            | params                              | result                                                | Гейт                        |
-| ---------------- | ----------------------------------- | ----------------------------------------------------- | --------------------------- |
-| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields}],total,truncated}` | нет                         |
-| `secrets.get`    | `{key,field?}`                      | `{value}`                                             | `plain=1`                   |
-| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                             | `inject=1` + `allowed_bins` |
+| Метод            | params                              | result                                                            | Гейт                        |
+| ---------------- | ----------------------------------- | ----------------------------------------------------------------- | --------------------------- |
+| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields,note?,uris?}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key,field?}`                      | `{value}`                                                         | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                         | `inject=1` + `allowed_bins` |
 
 - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
   `allowedBins`, `updatedAt` и никогда не раскрывает ни содержимого, ни
   размеров. Запись — `{key, type, modes, fields}` плюс опциональный
+  `note` (не-секретная аннотация вроде адреса хоста: хранится вне `data`,
+  уходит агенту verbatim и виден в REST-записи) и опциональный
   `uris: [{uri, match}]` у login-записей. URI — не секрет, но агентам уходит
   **урезанная форма** `scheme://host[:port]/path`: query, fragment и userinfo
   (`user:pass@`, `?api_key=…`) не покидают сервер — полный URI хранится в
@@ -228,6 +230,13 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.
+- `secrets.inject` передаёт `args` процессу **напрямую, без shell**: `$VAR`
+  в аргументах не раскрывается и уйдёт в программу литеральной строкой.
+  Для curl 8.x есть штатная замена — `--variable %EMBY_TOKEN
+  --expand-header "X-Emby-Token: {{EMBY_TOKEN}}"`: `--variable` читает
+  переменную окружения, `--expand-header` подставляет её внутри curl. Адрес
+  хоста для таких вызовов удобно держать в `note` записи (видно в
+  `secrets.list`), а не искать сканом сети.
 - У типизированных секреток (REST-поля `type`/`data`: `login`, `card`,
   `note`, `text`) `secrets.get` и `secrets.inject` принимают опциональный
   `field` (`/^[A-Za-z0-9_.-]{1,64}$/`). Понятия «главного» поля нет:

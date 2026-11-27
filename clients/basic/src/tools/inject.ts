@@ -32,7 +32,9 @@ interface CappedOutput {
 export class InjectSecretTool extends Tool {
   name = "inject_secret";
   description =
-    "Execute a command with a secret injected into an environment variable; redacts the secret from stdout/stderr";
+    "Execute a command with a secret injected into an environment variable; redacts the secret from stdout/stderr. " +
+    "Args are passed to the process directly — no shell, so $VAR does not expand; " +
+    'use the binary\'s own env expansion instead, e.g. curl --variable %TOKEN --expand-header "X-Api-Key: {{TOKEN}}"';
   inputSchema = {
     type: "object",
     properties: {

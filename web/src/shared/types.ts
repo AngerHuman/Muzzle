@@ -86,6 +86,8 @@ export interface SecretRecord {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  /** Non-secret annotation (e.g. the host an API key belongs to), plaintext. */
+  note: string;
   updatedAt: string;
 }
 
@@ -103,6 +105,8 @@ export interface SecretDraft {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  /** Non-secret annotation; always sent, an empty one clears it. */
+  note: string;
 }
 
 export interface SecretCreateBody {
@@ -112,6 +116,7 @@ export interface SecretCreateBody {
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
+  note: string;
 }
 
 export interface SecretPatchBody {
@@ -121,13 +126,15 @@ export interface SecretPatchBody {
   modes?: SecretModes;
   allowedDomains?: string[];
   allowedBins?: string[];
+  note?: string;
 }
 
-/** Mirror of the server caps for `uris` (features/secrets/validation.ts). */
+/** Mirror of the server caps for `uris`/`note` (features/secrets/validation.ts). */
 export const MAX_URIS = 16;
 export const MAX_URI_BYTES = 2048;
 export const MAX_FIELD_BYTES = 64 * 1024;
 export const MAX_SCOPE_ITEM_LENGTH = 255;
+export const MAX_NOTE_BYTES = 4 * 1024;
 
 /**
  * One URI per line (a URI may legitimately contain a comma); a URI that is
@@ -168,6 +175,7 @@ export function draftToCreateBody(draft: SecretDraft): SecretCreateBody {
     modes: draft.modes,
     allowedDomains: draft.allowedDomains,
     allowedBins: draft.allowedBins,
+    note: draft.note,
   };
 }
 
@@ -186,6 +194,7 @@ export function draftToPatchBody(draft: SecretDraft): SecretPatchBody {
     modes: draft.modes,
     allowedDomains: draft.allowedDomains,
     allowedBins: draft.allowedBins,
+    note: draft.note,
   };
 }
 

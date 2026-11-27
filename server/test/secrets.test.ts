@@ -193,6 +193,59 @@ describe("secrets API", () => {
     await ctx.api(`/api/secrets/${record.id}`, { method: "DELETE" });
   });
 
+  test("note annotation: create, patch, clear and validation", async () => {
+    const key = `note_${crypto.randomUUID().slice(0, 8)}`;
+    const created = await createSecret({
+      key,
+      value: "note-value",
+      note: "http://100.64.0.22:8096",
+    });
+    expect(created.response.status).toBe(201);
+    const record = created.record;
+    if (!record) return;
+    expect(record.note).toBe("http://100.64.0.22:8096");
+
+    // Absent note defaults to "".
+    const plain = await createSecret({ key: `${key}_plain`, value: "v" });
+    expect(plain.record?.note).toBe("");
+
+    // `note: null` is rejected on create (clearing is a PATCH-only marker).
+    const nullOnCreate = await createSecret({ key: `${key}_null`, value: "v", note: null });
+    expect(nullOnCreate.response.status).toBe(422);
+
+    const patched = await ctx.api(`/api/secrets/${record.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ note: "https://emby.example.com" }),
+    });
+    expect(patched.status).toBe(200);
+    expect(((await patched.json()) as SecretRecord).note).toBe("https://emby.example.com");
+
+    // `null` in a PATCH clears the note.
+    const cleared = await ctx.api(`/api/secrets/${record.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ note: null }),
+    });
+    expect(cleared.status).toBe(200);
+    expect(((await cleared.json()) as SecretRecord).note).toBe("");
+
+    const tooLong = await ctx.api(`/api/secrets/${record.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ note: "x".repeat(4097) }),
+    });
+    expect(tooLong.status).toBe(422);
+
+    const wrongType = await ctx.api(`/api/secrets/${record.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ note: 42 }),
+    });
+    expect(wrongType.status).toBe(422);
+
+    await ctx.api(`/api/secrets/${record.id}`, { method: "DELETE" });
+    if (plain.record) {
+      await ctx.api(`/api/secrets/${plain.record.id}`, { method: "DELETE" });
+    }
+  });
+
   test("DELETE /api/secrets is 405 with Allow: GET, POST", async () => {
     const response = await ctx.api("/api/secrets", { method: "DELETE" });
     expect(response.status).toBe(405);

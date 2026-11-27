@@ -177,4 +177,22 @@ describe("ops admission hardening", () => {
     expect(frame.type).toBe("ok");
     expect(frame.result.value).toBe("trim-parity-value");
   });
+
+  test("secrets.list exposes the non-secret note but never the payload value", async () => {
+    const key = await createSecret({
+      value: "noted-secret-value",
+      note: "http://100.64.0.22:8096",
+      modes: { plain: false, inject: true, rest: false },
+    });
+    const connection = await connectEnclave();
+
+    sendOp(connection, 1, "secrets.list", {});
+    const frame = await opResponse<OkFrame>(connection, 1);
+    expect(frame.type).toBe("ok");
+
+    const listing = frame.result as { secrets?: Array<Record<string, unknown>> };
+    const entry = (listing.secrets ?? []).find((item) => item.key === key);
+    expect(entry?.note).toBe("http://100.64.0.22:8096");
+    expect(JSON.stringify(frame)).not.toContain("noted-secret-value");
+  });
 });
