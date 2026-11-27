@@ -158,6 +158,10 @@ function sendRevealError(
       console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
       sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
       return;
+    case "data_corrupt":
+      console.warn("[secrets] unreadable data blob; refusing to reveal");
+      sendOpErr(conn, opId, "server_error", { reason: "data_corrupt" });
+      return;
     default: {
       const never: never = revealed;
       void never;

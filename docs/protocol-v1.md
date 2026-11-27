@@ -213,7 +213,10 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
   `value`/`data` как текст: в SQLite считаются только флаги непустоты
   (`json_each`), так что plaintext не может утечь в ops-ответ по построению.
   Список ограничен 512 записями (`MAX_LIST_ENTRIES`, сортировка по `key`);
-  `total` — реальное число строк, `truncated = total > 512`.
+  `total` — реальное число строк, `truncated = total > 512`. Строка с нечитаемым
+  или типо-несовместимым `data`-блобом не роняет список: она помечается
+  `corrupt: true` (поля — все `EMPTY`), а `secrets.get`/`secrets.inject` на ней
+  отвечают `server_error` c `{reason:"data_corrupt"}` — без фолбэков.
 - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
   `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
   `revealSecret`; `secrets.list` значение не отдаёт.
@@ -250,6 +253,7 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 | `rate_limited`    | окно исчерпано                                       | `{retryAfterMs}`                         |
 | `server_error`    | внутренняя ошибка                                    | —                                        |
 | `server_error`    | `allowed_bins` нечитаем (fail-closed)                | `{reason:"scope_corrupt",scope:"bins"}`  |
+| `server_error`    | `data` нечитаем или не совпадает с `type` строки     | `{reason:"data_corrupt"}`                |
 
 Тонкие причины M3 (`MODE_PLAIN_OFF`, `DOMAIN_NOT_ALLOWED`, `UPSTREAM_TIMEOUT`)
 добавляются новыми кодами, не дробя `mode_forbidden`.

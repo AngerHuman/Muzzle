@@ -113,27 +113,39 @@ export function primaryFieldValue(data: SecretData): string {
 }
 
 /**
- * Lenient parser for the stored `data` JSON: internal reads never throw on a
- * malformed blob, they degrade to an empty text placeholder so a corrupt row
- * can not take down listing; the reveal path reports corruption explicitly.
+ * Lenient read of the stored `data` blob. `corrupt` marks a blob that is
+ * unreadable or does not match the row's declared type — callers fail closed
+ * on it (reveal answers `data_corrupt`, listing flags the row) instead of
+ * guessing what the payload might have been. The placeholder data is an
+ * empty text secret, only good for display defaults.
  */
-export function parseSecretData(type: string, raw: string): SecretData {
+export function parseStoredData(row: Pick<SecretRow, "type" | "data">): {
+  data: SecretData;
+  corrupt: boolean;
+} {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
-      if (record.type === type) return parsed as SecretData;
+    const parsed: unknown = JSON.parse(row.data);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).type === row.type &&
+      (SECRET_TYPES as readonly string[]).includes(row.type)
+    ) {
+      return { data: parsed as SecretData, corrupt: false };
     }
   } catch {
-    // fall through to the placeholder
+    // fall through to the corrupt branch
   }
-  return { type: "text", value: "" };
+  return { data: { type: "text", value: "" }, corrupt: true };
 }
 
 export interface SecretRecord {
   id: string;
   key: string;
   type: SecretType;
+  /** Set only when the stored `data` blob is unreadable or type-mismatched. */
+  corrupt?: boolean;
   maskedValue: string;
   /** Per-field view of `data`: sensitive fields masked, the rest verbatim. */
   maskedFields: Record<string, unknown>;

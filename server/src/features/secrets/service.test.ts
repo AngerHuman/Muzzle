@@ -9,6 +9,7 @@ import {
   createSecret,
   deleteSecret,
   getSecretRow,
+  listSecretSummaries,
   listSecrets,
   maskSecretValue,
   revealSecret,
@@ -98,6 +99,83 @@ describe("secret service", () => {
       }
 
       expect(() => deleteSecret(db, "sec_missing")).toThrow("Secret not found.");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("corrupt data blobs", () => {
+  test("a corrupt blob is flagged in the record and never revealed", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const created = createSecret(db, validateSecretCreate({ key: "broken", value: "top" }));
+      db.query("UPDATE secrets SET data = 'not-json' WHERE id = ?").run(created.id);
+      db.query("UPDATE secrets SET plain = 1 WHERE id = ?").run(created.id);
+
+      const record = toSecretRecord(getSecretRow(db, created.id) as SecretRow);
+      expect(record.corrupt).toBe(true);
+      expect(record.maskedFields).toEqual({});
+
+      // plain=1: the mode gate passes, but the unreadable payload releases nothing.
+      expect(revealSecret(db, "broken", "plain")).toEqual({ error: "data_corrupt" });
+      expect(revealSecret(db, "broken", "plain", undefined, "value")).toEqual({
+        error: "data_corrupt",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a type-mismatched or empty blob is corrupt, including the schema default", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const login = createSecret(
+        db,
+        validateSecretCreate({ key: "login_row", type: "login", data: { password: "pw" } }),
+      );
+      const blanked = createSecret(
+        db,
+        validateSecretCreate({ key: "blanked", type: "login", data: { password: "pw" } }),
+      );
+      // Direct writes: a hand-edited blob and the bare schema default.
+      db.query("UPDATE secrets SET data = '{}' WHERE id IN (?, ?)").run(login.id, blanked.id);
+      db.query("UPDATE secrets SET plain = 1, inject = 1 WHERE id IN (?, ?)").run(
+        login.id,
+        blanked.id,
+      );
+
+      expect(revealSecret(db, "login_row", "plain")).toEqual({ error: "data_corrupt" });
+      expect(revealSecret(db, "blanked", "inject", "sh")).toEqual({ error: "data_corrupt" });
+
+      const listing = listSecretSummaries(db);
+      expect(listing.secrets.map((entry) => entry.corrupt)).toEqual([true, true]);
+      expect(listing.secrets[0]?.fields).toEqual({
+        username: "EMPTY",
+        password: "EMPTY",
+        totp: "EMPTY",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("one corrupt row does not take down the listing of healthy rows", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(db, validateSecretCreate({ key: "healthy", value: "fine" }));
+      const broken = createSecret(db, validateSecretCreate({ key: "broken", value: "x" }));
+      db.query("UPDATE secrets SET data = 'not-json' WHERE id = ?").run(broken.id);
+
+      const listing = listSecretSummaries(db);
+      expect(listing.total).toBe(2);
+      expect(listing.secrets).toHaveLength(2);
+      const healthy = listing.secrets.find((entry) => entry.key === "healthy");
+      const brokenEntry = listing.secrets.find((entry) => entry.key === "broken");
+      expect(healthy?.corrupt).toBeUndefined();
+      expect(healthy?.fields).toEqual({ value: "<REDACTED>" });
+      expect(brokenEntry?.corrupt).toBe(true);
+      expect(JSON.stringify(listing)).not.toContain("fine");
     } finally {
       db.close();
     }

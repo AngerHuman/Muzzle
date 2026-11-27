@@ -508,6 +508,49 @@ describe("enclave ops", () => {
     await connection.closed;
   });
 
+  test("a corrupt data row never releases and does not kill the listing", async () => {
+    const healthyKey = await createSecret({
+      value: "corrupt-healthy-value",
+      modes: { plain: true, inject: false, rest: false },
+    });
+    const corruptKey = await createSecret({
+      value: "corrupt-broken-value",
+      modes: { plain: true, inject: true, rest: false },
+    });
+    // Simulate a hand-edited / crashed-write blob and the bare schema default.
+    ctx.instance.db.query("UPDATE secrets SET data = 'not-json' WHERE key = ?").run(corruptKey);
+    const { connection } = await connectEnclave(ctx);
+
+    // The listing survives and flags the row instead of dying with server_error.
+    sendOp(connection, 30, "secrets.list");
+    const list = await opResponse<OkFrame>(connection, 30);
+    expect(list.type).toBe("ok");
+    const entry = (
+      list.result as {
+        secrets: Array<{ key: string; corrupt?: boolean; fields: Record<string, string> }>;
+      }
+    ).secrets.find((item) => item.key === corruptKey);
+    expect(entry?.corrupt).toBe(true);
+    expect(JSON.stringify(list.result)).not.toContain("corrupt-broken-value");
+
+    // Both reveal paths refuse on the unreadable payload - even with plain=1.
+    sendOp(connection, 31, "secrets.get", { key: corruptKey });
+    const denied = await opResponse<ErrFrame>(connection, 31);
+    expect(denied.type).toBe("err");
+    expect(denied.code).toBe("server_error");
+    expect(denied.details?.reason).toBe("data_corrupt");
+    expect(JSON.stringify(denied)).not.toContain("corrupt-broken-value");
+
+    // The healthy neighbour still reveals; the socket stays alive throughout.
+    sendOp(connection, 32, "secrets.get", { key: healthyKey });
+    const ok = await opResponse<OkFrame>(connection, 32);
+    expect(ok.type).toBe("ok");
+    expect(ok.result.value).toBe("corrupt-healthy-value");
+
+    connection.close();
+    await connection.closed;
+  });
+
   test("secrets.get denies a non-plain secret with mode_forbidden", async () => {
     const key = await createSecret({
       value: "hidden-inject-only",

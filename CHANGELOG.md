@@ -40,6 +40,20 @@
   поддерживается (проект до релиза — принятo); «каждый писатель пишет валидный
   `data`» (включая `seedDemo`); corrupt-`data` обрабатывается явно (ADR-9).
 
+**ADR-9. Corrupt-`data` — явный fail-closed, без фолбэков на `value`.**
+
+- _Дано:_ `json_each` по нечитаемому блобу ронял весь `secrets.list` в
+  `server_error` (SQL кидал раньше JS-leniency), а reveal для corrupt/`{}`
+  блоба login/card отвечал `field_not_found` вместо обещанного фолбэка на
+  `value`-колонку.
+- _Решение:_ фолбэков нет. SQL-проекция guarded через `json_valid()` +
+  `json_extract(data,'$.type') = type` — corrupt-строка помечается
+  `corrupt: true` (поля — все `EMPTY`) и не роняет список; reveal на corrupt-
+  строке отвечает новым вариантом `data_corrupt`, отображаемым в ops как
+  `server_error {reason:"data_corrupt"}` (по образцу `scope_corrupt`).
+- _Следствие:_ одна испорченная строка больше не выключает `secrets.list`
+  целиком; контрактная матрица расширяет коррупцию на колонку `data`.
+
 ## Unreleased — pairing link replaced by a six-digit pairing code
 
 Вход в веб-консоль больше не по одноразовой ссылке `/auth/connect/:code`, а по

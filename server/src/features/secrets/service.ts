@@ -11,11 +11,11 @@ import {
   insertSeedSecretRows,
   listSecretRows,
   listSecretSummaryRows,
-  rowSecretData,
   updateSecretRow,
 } from "./repository";
 import {
   type LoginUri,
+  parseStoredData,
   primaryFieldFor,
   primaryFieldValue,
   SECRET_FIELD_NAMES,
@@ -123,14 +123,20 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
     inject: row.inject === 1,
     rest: row.rest === 1,
   };
-  const data = rowSecretData(row);
+  const { data, corrupt } = parseStoredData(row);
+  // The declared column type is kept (when known) even for corrupt rows: the
+  // operator should see what the row claims to be, next to the corrupt flag.
+  const type = (SECRET_TYPES as readonly string[]).includes(row.type)
+    ? (row.type as SecretType)
+    : "text";
 
   return {
     id: row.id,
     key: row.key,
-    type: data.type,
+    type,
+    ...(corrupt ? { corrupt: true } : {}),
     maskedValue: maskSecretValue(primaryFieldValue(data)),
-    maskedFields: maskSecretFields(data),
+    maskedFields: corrupt ? {} : maskSecretFields(data),
     modes,
     allowedDomains: parseList(row.allowed_domains),
     allowedBins: parseList(row.allowed_bins),
@@ -175,6 +181,8 @@ export interface SecretSummary {
   key: string;
   type: SecretType;
   modes: SecretModes;
+  /** Set only when the stored `data` blob is unreadable or type-mismatched. */
+  corrupt?: boolean;
   /** Presence marker per string field of the type — never a size or a value. */
   fields: Record<string, FieldMarker>;
   /** Login URIs verbatim (not secret) so agents know where the login applies. */
@@ -200,6 +208,10 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
       const type = (SECRET_TYPES as readonly string[]).includes(row.type)
         ? (row.type as SecretType)
         : "text";
+      const corrupt = row.data_corrupt === 1;
+      if (corrupt) {
+        console.warn(`[secrets] unreadable data blob for "${row.key}"; listing it as corrupt`);
+      }
       // Every string field of the type is listed; `uris` is not a string
       // field and is projected verbatim at the entry level instead.
       const fields: Record<string, FieldMarker> = {};
@@ -207,20 +219,23 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
         if (name === "uris") continue;
         fields[name] = FIELD_EMPTY;
       }
-      try {
-        const parsed: unknown = JSON.parse(row.fields_json);
-        if (isRecord(parsed)) {
-          // Only known fields may upgrade to present: a hand-edited blob can
-          // never smuggle an unknown key into the ops response.
-          for (const [name, present] of Object.entries(parsed)) {
-            if (present === 1 && name in fields) fields[name] = FIELD_PRESENT;
+      if (!corrupt) {
+        try {
+          const parsed: unknown = JSON.parse(row.fields_json);
+          if (isRecord(parsed)) {
+            // Only known fields may upgrade to present: a hand-edited blob can
+            // never smuggle an unknown key into the ops response.
+            for (const [name, present] of Object.entries(parsed)) {
+              if (present === 1 && name in fields) fields[name] = FIELD_PRESENT;
+            }
           }
+        } catch {
+          // The projection already guarded against unreadable blobs; this is
+          // pure defence — degrade to all-EMPTY markers, never to a leak.
         }
-      } catch {
-        // A corrupt blob degrades to all-EMPTY markers, never to a leak.
       }
 
-      const uris = parseSummaryUris(row.uris_json);
+      const uris = corrupt ? [] : parseSummaryUris(row.uris_json);
 
       return {
         key: row.key,
@@ -230,6 +245,7 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
           inject: row.inject === 1,
           rest: row.rest === 1,
         },
+        ...(corrupt ? { corrupt: true } : {}),
         fields,
         ...(uris.length > 0 ? { uris } : {}),
       };
@@ -268,7 +284,7 @@ function resolvePatch(row: SecretRow, patch: ValidatedSecretPatch): ResolvedSecr
   if (patch.type !== undefined && patch.type !== row.type) {
     data = validateSecretData(type, patch.data ?? {});
   } else {
-    const merged: Record<string, unknown> = { ...rowSecretData(row), ...(patch.data ?? {}) };
+    const merged: Record<string, unknown> = { ...parseStoredData(row).data, ...(patch.data ?? {}) };
     if (patch.value !== undefined) merged[primaryFieldFor(type)] = patch.value;
     data = validateSecretData(type, merged);
   }
@@ -313,6 +329,7 @@ export type SecretRevealResult =
   | { error: "mode_forbidden"; mode: "plain" | "inject" }
   | { error: "bin_not_allowed"; command: string }
   | { error: "field_not_found"; field: string }
+  | { error: "data_corrupt" }
   | { error: "scope_corrupt" };
 
 /**
@@ -335,14 +352,20 @@ export function revealSecret(
   if (!row) return { error: "not_found" };
 
   if (mode === "plain" && row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
+  if (mode === "inject" && row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
+
+  // A row whose payload is unreadable (or does not match its declared type)
+  // releases nothing, regardless of modes or scopes: fail closed with an
+  // explicit corruption error instead of guessing a fallback.
+  const { data, corrupt } = parseStoredData(row);
+  if (corrupt) return { error: "data_corrupt" };
+
   if (mode === "plain") {
     const target = field ?? primaryFieldFor(row.type as SecretType);
-    const value = (rowSecretData(row) as Record<string, unknown>)[target];
+    const value = (data as Record<string, unknown>)[target];
     if (typeof value !== "string") return { error: "field_not_found", field: target };
     return { value };
   }
-
-  if (row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
 
   const allowed = parseAllowedBins(row.allowed_bins);
   if (allowed.kind === "invalid") return { error: "scope_corrupt" };
@@ -350,9 +373,8 @@ export function revealSecret(
   // An empty `allowed_bins` is allow-all (the seed-import contract); a list
   // rejects any path outright and otherwise matches on the basename only.
   const commandText = command ?? "";
-  const data = rowSecretData(row) as Record<string, unknown>;
   const target = field ?? primaryFieldFor(row.type as SecretType);
-  const value = data[target];
+  const value = (data as Record<string, unknown>)[target];
   const resolve = (): SecretRevealResult =>
     typeof value === "string" ? { value } : { error: "field_not_found", field: target };
 
