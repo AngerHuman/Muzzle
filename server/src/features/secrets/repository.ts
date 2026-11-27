@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
 import type { SecretRow } from "./types";
-import { parseSecretData, type SecretData } from "./types";
 import type { ResolvedSecretPatch, ValidatedSecretCreate } from "./validation";
 
 const SECRET_SELECT = `
@@ -20,6 +19,7 @@ export interface SecretSummaryRow {
   plain: number;
   inject: number;
   rest: number;
+  data_corrupt: number;
   fields_json: string;
   uris_json: string;
 }
@@ -29,21 +29,32 @@ export interface SecretSummaryRow {
  * text — string fields collapse to a presence flag (1 = non-empty, 0 =
  * empty/absent) computed inside SQLite, and the `uris` array (not secret) is
  * the only payload projected verbatim, so plaintext cannot leak into the ops
- * response by construction.
+ * response by construction. Rows whose blob is unreadable or type-mismatched
+ * are flagged (`data_corrupt`) instead of failing the whole listing — the
+ * predicate mirrors `parseStoredData` in types.ts.
  */
 export function listSecretSummaryRows(db: Database, limit: number): SecretSummaryRow[] {
   return db
     .query(
       `SELECT key, type, plain, inject, rest,
+              CASE
+                WHEN json_valid(secrets.data)
+                     AND json_extract(secrets.data, '$.type') = secrets.type
+                     AND secrets.type IN ('text', 'login', 'card', 'identity', 'note')
+                THEN 0 ELSE 1
+              END AS data_corrupt,
               COALESCE((SELECT json_group_object(j.key,
                         CASE
                           WHEN j.type = 'text' AND j.value <> '' THEN 1
                           ELSE 0
                         END)
-                        FROM json_each(secrets.data) j WHERE j.key <> 'type'), '{}') AS fields_json,
+                        FROM json_each(CASE WHEN json_valid(secrets.data)
+                                            THEN secrets.data ELSE '{}' END) j
+                        WHERE j.key <> 'type'), '{}') AS fields_json,
               -- URIs are not secret (Bitwarden shows them on the item), so the
               -- raw [{uri, match}] array is projected verbatim for agents.
-              COALESCE((SELECT j.value FROM json_each(secrets.data) j
+              COALESCE((SELECT j.value FROM json_each(CASE WHEN json_valid(secrets.data)
+                                                           THEN secrets.data ELSE '{}' END) j
                         WHERE j.key = 'uris' AND j.type = 'array'), '[]') AS uris_json
        FROM secrets ORDER BY key LIMIT ?`,
     )
@@ -61,11 +72,6 @@ export function getSecretRowByKey(db: Database, key: string): SecretRow | undefi
 export function countSecrets(db: Database): number {
   const row = db.query("SELECT COUNT(*) AS count FROM secrets").get() as { count: number } | null;
   return row?.count ?? 0;
-}
-
-/** Row `data` parsed against the row's stored type, degrading to empty text. */
-export function rowSecretData(row: SecretRow): SecretData {
-  return parseSecretData(row.type, row.data);
 }
 
 export function insertSecretRow(db: Database, input: ValidatedSecretCreate): SecretRow {

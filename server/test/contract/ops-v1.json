@@ -921,5 +921,41 @@
       "opId": 3,
       "code": "rate_limited"
     }
+  },
+  {
+    "id": "get.corrupt_data",
+    "secrets": [
+      {
+        "key": "m_corrupt_get",
+        "value": "v-corrupt-get",
+        "modes": {
+          "plain": true,
+          "inject": true,
+          "rest": false
+        }
+      }
+    ],
+    "corrupt": [
+      {
+        "key": "m_corrupt_get",
+        "column": "data",
+        "value": "not-json"
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.get",
+      "params": {
+        "key": "m_corrupt_get"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "server_error",
+      "details": {
+        "reason": "data_corrupt"
+      }
+    }
   }
 ]

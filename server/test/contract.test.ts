@@ -48,10 +48,10 @@ function fixturePlaintexts(secret: ContractSecret): string[] {
 
 interface ContractCorruption {
   key: string;
-  column: "allowed_bins";
+  /** Column names are whitelisted: they are interpolated into the UPDATE. */
+  column: "allowed_bins" | "data";
   value: string;
 }
-
 interface ContractSend {
   opId?: number;
   method?: string;
@@ -202,12 +202,11 @@ async function runVector(vector: ContractVector): Promise<void> {
   }
 
   for (const corruption of vector.corrupt ?? []) {
-    expect(corruption.column).toBe("allowed_bins");
+    expect(["allowed_bins", "data"], `${vector.id} corrupt column`).toContain(corruption.column);
     ctx.instance.db
-      .query("UPDATE secrets SET allowed_bins = ? WHERE key = ?")
+      .query(`UPDATE secrets SET ${corruption.column} = ? WHERE key = ?`)
       .run(corruption.value, corruption.key);
   }
-
   const { connection } = await connectEnclave(ctx);
   trackConnection(connection);
 
