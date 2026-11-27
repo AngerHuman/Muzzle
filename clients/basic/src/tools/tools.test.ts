@@ -35,9 +35,11 @@ class MockApi extends Api {
       key,
       type: key === "site_login" ? "login" : "text",
       modes: { plain: true, inject: true, rest: false },
-      valueBytes: Buffer.byteLength(fields.value ?? fields.password ?? "", "utf8"),
       fields: Object.fromEntries(
-        Object.entries(fields).map(([name, value]) => [name, Buffer.byteLength(value, "utf8")]),
+        Object.entries(fields).map(([name, value]) => [
+          name,
+          value === "" ? "EMPTY" : "<REDACTED>",
+        ]),
       ),
       ...(key === "site_login"
         ? { uris: [{ uri: "https://example.com/login", match: "host" }] }
@@ -66,10 +68,8 @@ describe("client tools", () => {
     expect(result).toHaveLength(2);
     const login = result.find((entry) => entry.key === "site_login");
     expect(login?.type).toBe("login");
-    expect(login?.fields).toEqual({
-      username: Buffer.byteLength("alice@example.com", "utf8"),
-      password: Buffer.byteLength("login-pw-value", "utf8"),
-    });
+    // Presence markers, never sizes or values.
+    expect(login?.fields).toEqual({ username: "<REDACTED>", password: "<REDACTED>" });
     expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
     expect(login?.modes).toEqual({ plain: true, inject: true, rest: false });
   });

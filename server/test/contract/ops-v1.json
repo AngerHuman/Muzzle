@@ -42,12 +42,10 @@
           {
             "key": "m_login_list",
             "type": "login",
-            "valueBytes": 13,
             "fields": {
-              "username": 21,
-              "password": 13,
-              "totp": 0,
-              "uris": 2
+              "username": "<REDACTED>",
+              "password": "<REDACTED>",
+              "totp": "EMPTY"
             },
             "uris": [
               {
@@ -107,9 +105,8 @@
               "inject": true,
               "rest": false
             },
-            "valueBytes": 13,
             "fields": {
-              "value": 13
+              "value": "<REDACTED>"
             }
           },
           {
@@ -120,12 +117,10 @@
               "inject": true,
               "rest": false
             },
-            "valueBytes": 13,
             "fields": {
-              "username": 21,
-              "password": 13,
-              "totp": 0,
-              "uris": 2
+              "username": "<REDACTED>",
+              "password": "<REDACTED>",
+              "totp": "EMPTY"
             },
             "uris": [
               {
@@ -146,9 +141,8 @@
               "inject": false,
               "rest": false
             },
-            "valueBytes": 7,
             "fields": {
-              "value": 7
+              "value": "<REDACTED>"
             }
           }
         ]

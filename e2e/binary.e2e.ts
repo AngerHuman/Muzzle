@@ -114,15 +114,14 @@ describe("compiled binary against a separate server process", () => {
   );
 
   test(
-    "2. list_secrets exposes only key+modes; get_plain_secret enforces plain",
+    "2. list_secrets exposes key, type and field presence markers; get enforces plain",
     async () => {
       const text = await primary.callTool("list_secrets");
       const entries = JSON.parse(text) as Array<{
         key: string;
         type: string;
         modes: unknown;
-        valueBytes: number;
-        fields: Record<string, number>;
+        fields: Record<string, string>;
         uris?: { uri: string; match: string }[];
       }>;
 
@@ -135,22 +134,23 @@ describe("compiled binary against a separate server process", () => {
           "e2e_login",
         ]),
       );
-      const allowedKeys = ["fields", "key", "modes", "type", "uris", "valueBytes"];
+      const allowedKeys = ["fields", "key", "modes", "type", "uris"];
+      const markers = new Set(["<REDACTED>", "EMPTY"]);
       for (const entry of entries) {
-        const keys = Object.keys(entry).sort();
-        for (const key of keys) expect(allowedKeys).toContain(key);
-        expect(keys).toEqual(
-          expect.arrayContaining(["fields", "key", "modes", "type", "valueBytes"]),
+        for (const key of Object.keys(entry)) expect(allowedKeys).toContain(key);
+        expect(Object.keys(entry)).toEqual(
+          expect.arrayContaining(["fields", "key", "modes", "type"]),
         );
+        for (const marker of Object.values(entry.fields)) {
+          expect(markers.has(marker), `non-marker field value: ${marker}`).toBe(true);
+        }
       }
       const login = entries.find((entry) => entry.key === "e2e_login");
       expect(login?.type).toBe("login");
-      expect(login?.valueBytes).toBe(Buffer.byteLength(values.loginPassword, "utf8"));
       expect(login?.fields).toEqual({
-        username: Buffer.byteLength(values.loginUser, "utf8"),
-        password: Buffer.byteLength(values.loginPassword, "utf8"),
-        totp: 0,
-        uris: 1,
+        username: "<REDACTED>",
+        password: "<REDACTED>",
+        totp: "EMPTY",
       });
       expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "startsWith" }]);
       expect(text).not.toContain("maskedValue");

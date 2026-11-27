@@ -27,9 +27,10 @@ export interface SecretSummaryRow {
 
 /**
  * Projection used by `secrets.list`: deliberately never selects `value` or
- * `data` as text — lengths are computed inside SQLite (`length(CAST(... AS
- * BLOB))` for bytes, `json_array_length` for arrays), so plaintext cannot
- * leak into the ops response by construction.
+ * `data` as text — string fields collapse to a presence flag (1 = non-empty,
+ * 0 = empty/absent) computed inside SQLite, and the `uris` array (not secret)
+ * is the only payload projected verbatim, so plaintext cannot leak into the
+ * ops response by construction.
  */
 export function listSecretSummaryRows(db: Database, limit: number): SecretSummaryRow[] {
   return db
@@ -38,8 +39,7 @@ export function listSecretSummaryRows(db: Database, limit: number): SecretSummar
               length(CAST(value AS BLOB)) AS value_bytes,
               COALESCE((SELECT json_group_object(j.key,
                         CASE
-                          WHEN j.type = 'array' THEN json_array_length(j.value)
-                          WHEN j.type = 'text' THEN length(CAST(j.value AS BLOB))
+                          WHEN j.type = 'text' AND j.value <> '' THEN 1
                           ELSE 0
                         END)
                         FROM json_each(secrets.data) j WHERE j.key <> 'type'), '{}') AS fields_json,

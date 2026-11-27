@@ -437,8 +437,7 @@ describe("enclave ops", () => {
         key: string;
         type: string;
         modes: Record<string, boolean>;
-        valueBytes: number;
-        fields: Record<string, number>;
+        fields: Record<string, string>;
         uris?: { uri: string; match: string }[];
       }>;
       total: number;
@@ -450,20 +449,18 @@ describe("enclave ops", () => {
 
     const plain = result.secrets.find((entry) => entry.key === plainKey);
     expect(plain?.modes).toEqual({ plain: true, inject: false, rest: false });
-    // The un-frozen list shape also carries type and per-field byte lengths.
+    // The list shape carries type and per-field presence markers, never sizes.
     expect(plain?.type).toBe("text");
-    expect(plain?.valueBytes).toBe(Buffer.byteLength("list-plain-value", "utf8"));
-    expect(plain?.fields).toEqual({ value: Buffer.byteLength("list-plain-value", "utf8") });
+    expect(plain?.fields).toEqual({ value: "<REDACTED>" });
 
     // Login URIs are not secret and are listed verbatim with their match strategy.
     const login = result.secrets.find((entry) => entry.key === loginKey);
     expect(login?.type).toBe("login");
     expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
     expect(login?.fields).toEqual({
-      username: Buffer.byteLength("list-user@example.com", "utf8"),
-      password: Buffer.byteLength("list-login-pw", "utf8"),
-      totp: 0,
-      uris: 1,
+      username: "<REDACTED>",
+      password: "<REDACTED>",
+      totp: "EMPTY",
     });
 
     const payload = JSON.stringify(frame);
@@ -474,17 +471,21 @@ describe("enclave ops", () => {
       "updatedAt",
       "list-plain-value",
       "list-inject-value",
+      "list-login-pw",
+      "list-user@example.com",
     ]) {
       expect(payload).not.toContain(forbidden);
     }
-    const allowedKeys = ["fields", "key", "modes", "type", "uris", "valueBytes"];
+    const allowedKeys = ["fields", "key", "modes", "type", "uris"];
+    const markers = new Set(["<REDACTED>", "EMPTY"]);
     for (const entry of result.secrets) {
-      const keys = Object.keys(entry).sort();
-      expect(keys).toEqual([...keys].sort());
-      for (const key of keys) expect(allowedKeys).toContain(key);
-      expect(keys).toEqual(
-        expect.arrayContaining(["fields", "key", "modes", "type", "valueBytes"]),
+      for (const key of Object.keys(entry)) expect(allowedKeys).toContain(key);
+      expect(Object.keys(entry)).toEqual(
+        expect.arrayContaining(["fields", "key", "modes", "type"]),
       );
+      for (const marker of Object.values(entry.fields)) {
+        expect(markers.has(marker), `non-marker field value: ${marker}`).toBe(true);
+      }
     }
 
     connection.close();
