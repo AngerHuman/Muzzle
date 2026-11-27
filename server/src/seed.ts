@@ -25,7 +25,7 @@ interface DemoExclave {
   revokedAt: string | null;
 }
 
-import demoData from "./fixtures/demo.json";
+import demoData from "../fixtures/demo.json";
 
 const DEMO_SECRETS = demoData.secrets as DemoSecret[];
 const DEMO_EXCLAVES = demoData.exclaves as DemoExclave[];

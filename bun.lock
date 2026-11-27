@@ -12,15 +12,28 @@
     },
     "clients/basic": {
       "name": "@muzzle/exclave",
+      "dependencies": {
+        "@muzzle/protocol": "workspace:*",
+      },
     },
     "e2e": {
       "name": "@muzzle/e2e",
     },
+    "packages/protocol": {
+      "name": "@muzzle/protocol",
+      "version": "0.0.0",
+    },
     "scripts": {
       "name": "@muzzle/scripts",
+      "dependencies": {
+        "@muzzle/protocol": "workspace:*",
+      },
     },
     "server": {
       "name": "@muzzle/server",
+      "dependencies": {
+        "@muzzle/protocol": "workspace:*",
+      },
     },
     "web": {
       "name": "@muzzle/web",
@@ -73,6 +86,8 @@
     "@muzzle/e2e": ["@muzzle/e2e@workspace:e2e"],
 
     "@muzzle/exclave": ["@muzzle/exclave@workspace:clients/basic"],
+
+    "@muzzle/protocol": ["@muzzle/protocol@workspace:packages/protocol"],
 
     "@muzzle/scripts": ["@muzzle/scripts@workspace:scripts"],
 

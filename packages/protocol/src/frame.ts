@@ -1,9 +1,12 @@
 /**
- * Binary framing for the exclave TCP channel (`muzzle-tcp-v1`), client side.
- * Mirrors server/src/core/frame.ts — keep both in sync.
+ * Binary framing for the exclave TCP channel (`muzzle-tcp-v1`).
  *
- * Wire format: `uint32BE bodyLen | uint8 type | body` (body = UTF-8 JSON,
- * `bodyLen = 1 + jsonBytes`).
+ * Every message on the wire is:
+ *   `uint32BE bodyLen | uint8 type | body`   where body = UTF-8 JSON,
+ *   `bodyLen = 1 + jsonBytes`.
+ *
+ * The type byte mirrors the JSON `type` field so a relay/debugger can route
+ * without parsing the payload; the JSON payload stays the domain contract.
  */
 
 export const FRAME_HEADER_BYTES = 5;
@@ -44,20 +47,30 @@ export function encodeFrame(type: number, payload: unknown): Buffer {
 
 export interface ParsedFrame {
   type: number;
+  /** Total wire bytes of the frame, including the header. */
+  wireBytes: number;
   payloadText: string;
 }
 
+/**
+ * Incremental frame parser with a hard cap on the declared frame size.
+ * `push` returns all complete frames; a frame declaring more than `maxFrameBytes`
+ * throws `FrameTooLarge` so the caller can close the connection.
+ */
 export class FrameTooLarge extends Error {
   constructor(
     readonly declaredBytes: number,
-    readonly maxFrameBytes: number,
+    readonly maxFrameBytes?: number,
   ) {
-    super(`Frame declares ${declaredBytes} bytes, cap is ${maxFrameBytes}`);
+    super(
+      maxFrameBytes === undefined
+        ? `Frame declares ${declaredBytes} bytes, cap is exceeded`
+        : `Frame declares ${declaredBytes} bytes, cap is ${maxFrameBytes}`,
+    );
     this.name = "FrameTooLarge";
   }
 }
 
-/** Incremental frame parser with a hard cap on the declared frame size. */
 export class FrameParser {
   private buffer: Buffer = Buffer.alloc(0);
 
@@ -72,13 +85,13 @@ export class FrameParser {
       const bodyLen = this.buffer.readUInt32BE(0);
       const wireBytes = FRAME_HEADER_BYTES + bodyLen - 1;
       if (bodyLen < 1 || wireBytes > this.maxFrameBytes) {
-        throw new FrameTooLarge(wireBytes, this.maxFrameBytes);
+        throw new FrameTooLarge(wireBytes);
       }
       if (this.buffer.length < wireBytes) break;
 
       const type = this.buffer.readUInt8(FRAME_HEADER_BYTES - 1);
       const payloadText = this.buffer.toString("utf8", FRAME_HEADER_BYTES, wireBytes);
-      frames.push({ type, payloadText });
+      frames.push({ type, wireBytes, payloadText });
       this.buffer = this.buffer.subarray(wireBytes);
     }
     return frames;

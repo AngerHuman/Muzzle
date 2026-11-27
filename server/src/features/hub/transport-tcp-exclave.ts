@@ -1,12 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { type AppContext, appContext, newRequestId } from "../../core/context";
 import {
   encodeFrame,
   FRAME_BYE,
   FrameParser,
   FrameTooLarge,
   frameTypeForPayload,
-} from "../../core/frame";
+} from "@muzzle/protocol/frame";
+import { type AppContext, appContext, newRequestId } from "../../core/context";
 import { normalizeFingerprint } from "../../core/tls";
 import { parseWsPayload } from "../../core/ws";
 import type { Auth } from "../auth";
