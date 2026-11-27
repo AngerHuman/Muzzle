@@ -33,7 +33,6 @@ describe("secret masking", () => {
     const row: SecretRow = {
       id: "sec_test",
       key: "demo_key",
-      value: "sk-proj-super-secret",
       type: "text",
       data: JSON.stringify({ type: "text", value: "sk-proj-super-secret" }),
       plain: 0,
@@ -134,8 +133,14 @@ describe("typed secrets", () => {
       });
 
       const row = getSecretRow(db, created.id);
-      expect(row?.value).toBe("sk-proj-hunter2hunter2");
       expect(row?.type).toBe("login");
+      expect(JSON.parse(row?.data ?? "{}")).toEqual({
+        type: "login",
+        username: "alice@example.com",
+        password: "sk-proj-hunter2hunter2",
+        totp: "JBSWY3DPEHPK3PXP",
+        uris: [{ uri: "https://example.com/login", match: "startsWith" }],
+      });
 
       // Default reveal is the primary field (password); `field` selects others.
       expect(revealSecret(db, "site_login", "plain")).toEqual({ value: "sk-proj-hunter2hunter2" });
@@ -185,7 +190,7 @@ describe("typed secrets", () => {
         value: "123",
       });
 
-      // `value` sugar on patch rewrites the primary field and the value column.
+      // `value` sugar on patch rewrites the primary field inside `data`.
       const repacked = updateSecret(
         db,
         getSecretRow(db, created.id) as SecretRow,
@@ -280,6 +285,8 @@ describe("typed secrets", () => {
         expect(JSON.parse(row?.data ?? "{}")).toEqual({ type: "text", value: "old-secret-value" });
         expect(revealSecret(db, "old_key", "inject", "sh")).toEqual({ value: "old-secret-value" });
         expect(toSecretRecord(row as SecretRow).type).toBe("text");
+        // The legacy flat column is gone: `data` is the single source of truth.
+        expect("value" in (row as object)).toBe(false);
       } finally {
         db.close();
       }

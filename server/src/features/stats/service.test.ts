@@ -20,9 +20,9 @@ describe("stats read model", () => {
 
       db.query(
         `INSERT INTO secrets
-          (id, key, value, plain, inject, rest, allowed_domains, allowed_bins,
+          (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins,
            created_at, updated_at)
-         VALUES ('sec_a', 'key', 'value', 0, 1, 1, '[]', '[]',
+         VALUES ('sec_a', 'key', 'text', '{"type":"text","value":"value"}', 0, 1, 1, '[]', '[]',
                  '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
       ).run();
 

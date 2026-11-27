@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
 import type { SecretRow } from "./types";
-import { parseSecretData, primaryFieldValue, type SecretData } from "./types";
+import { parseSecretData, type SecretData } from "./types";
 import type { ResolvedSecretPatch, ValidatedSecretCreate } from "./validation";
 
 const SECRET_SELECT = `
-  SELECT id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins,
+  SELECT id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins,
          created_at, updated_at
   FROM secrets
 `;
@@ -20,23 +20,21 @@ export interface SecretSummaryRow {
   plain: number;
   inject: number;
   rest: number;
-  value_bytes: number;
   fields_json: string;
   uris_json: string;
 }
 
 /**
- * Projection used by `secrets.list`: deliberately never selects `value` or
- * `data` as text — string fields collapse to a presence flag (1 = non-empty,
- * 0 = empty/absent) computed inside SQLite, and the `uris` array (not secret)
- * is the only payload projected verbatim, so plaintext cannot leak into the
- * ops response by construction.
+ * Projection used by `secrets.list`: deliberately never selects `data` as
+ * text — string fields collapse to a presence flag (1 = non-empty, 0 =
+ * empty/absent) computed inside SQLite, and the `uris` array (not secret) is
+ * the only payload projected verbatim, so plaintext cannot leak into the ops
+ * response by construction.
  */
 export function listSecretSummaryRows(db: Database, limit: number): SecretSummaryRow[] {
   return db
     .query(
       `SELECT key, type, plain, inject, rest,
-              length(CAST(value AS BLOB)) AS value_bytes,
               COALESCE((SELECT json_group_object(j.key,
                         CASE
                           WHEN j.type = 'text' AND j.value <> '' THEN 1
@@ -65,9 +63,9 @@ export function countSecrets(db: Database): number {
   return row?.count ?? 0;
 }
 
-/** Row `data` parsed against the row's stored type, degrading to legacy text. */
+/** Row `data` parsed against the row's stored type, degrading to empty text. */
 export function rowSecretData(row: SecretRow): SecretData {
-  return parseSecretData(row.type, row.data, row.value);
+  return parseSecretData(row.type, row.data);
 }
 
 export function insertSecretRow(db: Database, input: ValidatedSecretCreate): SecretRow {
@@ -76,12 +74,11 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
 
   db.query(
     `INSERT INTO secrets
-      (id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.key,
-    primaryFieldValue(input.data),
     input.type,
     JSON.stringify(input.data),
     input.modes.plain ? 1 : 0,
@@ -111,10 +108,10 @@ export function updateSecretRow(
     values.push(patch.key);
   }
 
-  // `type`/`data` arrive fully resolved (merged + validated by the service), so
-  // the `value` column always mirrors the primary field of the final payload.
-  columns.push("value = ?", "type = ?", "data = ?");
-  values.push(primaryFieldValue(patch.data), patch.type, JSON.stringify(patch.data));
+  // `type`/`data` arrive fully resolved (merged + validated by the service):
+  // `data` is the single source of truth for the payload.
+  columns.push("type = ?", "data = ?");
+  values.push(patch.type, JSON.stringify(patch.data));
 
   if (patch.modes !== undefined) {
     columns.push("plain = ?", "inject = ?", "rest = ?");
@@ -132,8 +129,6 @@ export function updateSecretRow(
     columns.push("allowed_bins = ?");
     values.push(JSON.stringify(patch.allowedBins));
   }
-
-  if (columns.length === 0) return row;
 
   columns.push("updated_at = ?");
   values.push(new Date().toISOString());
@@ -157,20 +152,13 @@ export function insertSeedSecretRows(
 ): void {
   const insert = db.prepare(
     `INSERT INTO secrets
-      (id, key, value, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, ?, 'text', ?, 0, 1, 1, '[]', '[]', ?, ?)`,
+      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, 'text', ?, 0, 1, 1, '[]', '[]', ?, ?)`,
   );
 
   db.transaction(() => {
     for (const [key, value] of entries) {
-      insert.run(
-        `sec_${randomHex(4)}`,
-        key,
-        value,
-        JSON.stringify({ type: "text", value }),
-        now,
-        now,
-      );
+      insert.run(`sec_${randomHex(4)}`, key, JSON.stringify({ type: "text", value }), now, now);
     }
   })();
 }
