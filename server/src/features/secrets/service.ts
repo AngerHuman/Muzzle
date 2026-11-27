@@ -310,10 +310,11 @@ export function createSecret(db: Database, input: ValidatedSecretCreate): Secret
 
 /**
  * Merges a wire-level patch with the stored payload: `data` fields are applied
- * on top of the existing ones (absent means "unchanged"), `value` rewrites the
- * primary field, and a type change replaces the payload wholesale (the wire
- * validator requires a full `data` in that case). The merged payload is then
- * validated as a whole, so a patch can never leave the record invalid.
+ * on top of the existing ones (absent means "unchanged", `null` means "delete
+ * this field"), `value` rewrites the `value` field, and a type change replaces
+ * the payload wholesale (the wire validator requires a full `data` in that
+ * case). The merged payload is then validated as a whole, so a patch can never
+ * leave the record invalid.
  */
 function resolvePatch(row: SecretRow, patch: ValidatedSecretPatch): ResolvedSecretPatch {
   const type = patch.type ?? (row.type as SecretType);
@@ -323,6 +324,11 @@ function resolvePatch(row: SecretRow, patch: ValidatedSecretPatch): ResolvedSecr
     data = validateSecretData(type, patch.data ?? {});
   } else {
     const merged: Record<string, unknown> = { ...parseStoredData(row).data, ...(patch.data ?? {}) };
+    for (const [name, value] of Object.entries(merged)) {
+      // An explicit `null` deletes the field; deleting a required one then
+      // fails whole-payload validation with the missing-field message.
+      if (value === null) delete merged[name];
+    }
     if (patch.value !== undefined) merged.value = patch.value;
     data = validateSecretData(type, merged);
   }

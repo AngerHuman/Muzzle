@@ -183,19 +183,21 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
 
 /**
  * Lenient per-field check for PATCH payloads: every present field must be a
- * valid value, but required fields may be absent — they are inherited from the
- * stored payload during the merge and the merged result is fully validated.
+ * valid value — or `null`, the explicit "delete this field" marker (the merge
+ * drops it and whole-payload validation guards the required fields) — but
+ * required fields may be absent: they are inherited from the stored payload.
  */
 export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
   if (!isRecord(raw)) invalid("Secret data must be an object.");
 
   for (const [name, value] of Object.entries(raw)) {
+    if (value === null) continue;
     if (name === "uris") {
       readUris(value);
       continue;
     }
     if (typeof value !== "string" || value.length === 0) {
-      invalid(`Field "${name}" must be a non-empty string.`);
+      invalid(`Field "${name}" must be a non-empty string or null.`);
     }
     if (Buffer.byteLength(value, "utf8") > MAX_FIELD_BYTES) {
       invalid(`Field "${name}" must be at most 64 KiB.`);
