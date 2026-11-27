@@ -11,7 +11,7 @@ WebSocket-протокол написаны руками, а код разлож
 `features/*` поверх общего `core/`.
 
 > Старый MCP-контракт (`POST /build`, `GET /_temp/secret*`) удалён. Действующий
-> контракт эксклава — Ops v1 поверх WS; он заморожен в `docs/protocol-v1.md`.
+> контракт эксклава — Ops v1 поверх mTLS TCP (`muzzle-tcp-v1`); он заморожен в `docs/protocol-v1.md`.
 > Хаб учитывает подключения, heartbeat и историю сессий, а также маршрутизирует
 > `op`-фреймы в `features/secrets/ops.ts`.
 
@@ -81,7 +81,7 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 ### Поток HTTP-запроса
 
 1. `app.ts` разбирает `URL` и метод, обрабатывает `OPTIONS`,
-   `/ws/exclave`/`/ws/admin`, `/api/*` и статику.
+   `/ws/admin`, `/api/*` и статику (`/ws/exclave` — заглушка 400, см. ниже).
 2. Роутер (`core/http/router.ts`) выбирает маршрут из таблиц, которые
    зарегистрировали фичи. Статический сегмент приоритетнее параметра; если путь
    совпал, а метод нет — `405` с `Allow`.
@@ -138,8 +138,6 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
   в `open` тоже не помогает — каждое WS-событие отдельная задача). Поэтому
   `ws-handler.ts` (единственный `Bun.WebSocketHandler` хаба) ре-энтерит
   каждое событие через `withSocketContext(ws, ...)`.
-  Поля `exclaveId`/`sessionId` в `AppContext` зарезервированы под будущий
-  клиентский протокол поверх WS; per-message `eventId` появится вместе с ним.
 - **Чего в контексте нет:** долгоживущие зависимости (`db`, `hub`,
   `buildQueue`) передаются явно через composition root; ссылки на `Request`
   или сокеты в контекст не кладутся — только строки, чтобы не держать
@@ -358,7 +356,7 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 | `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                                                                                                                           |
 | `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                                                                                                                           |
 | `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                                                                                                                         |
-| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                                                                                                                                    |
+| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал ping-фреймов (TCP-канал эксклава и admin WS).                                                                                                                                               |
 | `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                                                                                                             |
 | `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`, но не меньше `heartbeat + 1`.                                                 |
 | `MUZZLE_OPS_LIMIT` (`20`)                                            | Ops-сообщений на эксклав в скользящем окне.                                                                                                                                                          |
@@ -766,7 +764,6 @@ MUZZLE_WEB_PASSWORD=change-me \
 bun server/src/index.ts
 ```
 
-UI живёт в параллельном worktree (`web/`) и в этот сервер не входит. Собранный
 бандл нужно положить в `MUZZLE_STATIC_DIR` — сервер раздаст его с того же
 origin (SPA fallback). `MUZZLE_STATIC_DIR=/app/web/dist` в Dockerfile —
 заглушка до решения по стратегии сборки UI.
@@ -848,7 +845,7 @@ bun run verify          # check + typecheck + coverage gate + bench + e2e
   потерянный код реестра валят прогон. Явные DEDICATED-исключения: `busy`
   (M3 async rest) и `server_error` (dedicated fault tests).
 - **E2E A** (`e2e/binary.e2e.ts`, `bun run test:e2e`): настоящий скомпилированный
-  клиент (через `POST /api/exclaves/build`) в отдельном процессе против
+  эксклав (артефакт через `POST /api/exclaves/build`) в отдельном процессе против
   отдельного серверного процесса с реальными SQLite/WS/build. Покрывает вшитый
   токен и handshake, `list`/`get`/`inject`, policy-отказы и oversize, revoke,
   duplicate `4409` и reconnect после SIGTERM. Бюджет: 30 s wall, 15 s на тест;
@@ -875,7 +872,7 @@ bun run verify          # check + typecheck + coverage gate + bench + e2e
 
 - Нет шифрования секретов at rest: значения лежат в SQLite открытым текстом.
 - Протокол эксклава (ops v1) реализован: `secrets.list` / `secrets.get` /
-  `secrets.inject` поверх WS, серверный enforcement режимов и `allowed_bins`.
+  `secrets.inject` поверх TCP-канала эксклава, серверный enforcement режимов и `allowed_bins`.
   Хаб маршрутизирует op-фреймы в `ExclaveOpsHandler` и сам сокет не закрывает.
   `secrets.rest` — M3 (спека заморожена в `docs/protocol-v1.md`).
 - Credential rate limit (8/60 с на IP) покрывает login, HTTP Basic на

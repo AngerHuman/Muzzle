@@ -66,7 +66,7 @@ What happens on the login page:
    On success the server creates the session and sets an `HttpOnly`,
    `SameSite=Lax`, port-scoped cookie (`muzzle_session_<port>`) holding the
    domain session token; the SPA takes the identity from the redeem response
-   itself and lands on `/clients` (no second `/api/auth/session` round-trip).
+   itself and lands on `/exclaves` (no second `/api/auth/session` round-trip).
 3. A code is single-use and valid for five minutes; a wrong or expired code is
    `401`, and five bad guesses from one IP within a minute are `429` (a global
    burst of 25 failures blocks redeeming for a minute). A cross-origin POST is
@@ -107,7 +107,7 @@ src/
 ├── index.css             # design system and responsive layout
 ├── shared/types.ts       # API types shared by client and server
 ├── components/           # shell, dialog, toasts, table primitives
-├── pages/                # Login (pairing guidance), Clients, Secrets
+├── pages/                # Login (pairing guidance), Exclaves, Secrets
 ├── fonts/                # self-hosted Inter and JetBrains Mono subsets
 └── logo.svg
 ```

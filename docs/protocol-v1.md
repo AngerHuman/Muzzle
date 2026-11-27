@@ -95,8 +95,8 @@ E2EE поверх WS не нужно (сервер сам хранит секр�
 
 Клиентская сторона контракта реализована в `clients/basic`: `src/exclave/session.ts`
 (TLS connect с вшитым client cert + pin server cert по fingerprint, welcome → ready,
-app-ping, bye/close-код политика) и `src/api/ws.ts`
-(`WsApi`: один op-фрейм → один ответ по `opId`, дедлайн 10 s, без кэша значений).
+app-ping, bye/close-код политика) и `src/api/tcp.ts`
+(`TcpApi`: один op-фрейм → один ответ по `opId`, дедлайн 10 s, без кэша значений).
 
 Close-код политика клиента: `4401`/`4402`/`4403` — терминально (сертификат
 невалиден/отозван, сервер не прошёл pin); `4409` — слот занят другим хостом:
