@@ -100,6 +100,8 @@ export interface SecretRecord {
   id: string;
   key: string;
   type: SecretType;
+  /** Set only when the stored payload is unreadable or type-mismatched. */
+  corrupt?: boolean;
   maskedValue: string;
   /** Per-field view of the payload: sensitive fields masked, the rest verbatim. */
   maskedFields: Record<string, unknown>;
@@ -114,8 +116,10 @@ export interface SecretDraft {
   type: SecretType;
   /** Field name → raw value; on edit an empty string means "keep the stored one". */
   fields: Record<string, string>;
-  /** Newline- or comma-separated URIs (login secrets only). */
+  /** Newline-separated URIs (login secrets only). */
   uris: string;
+  /** Stored match strategy per URI; unchanged URIs keep theirs on save. */
+  uriMatches: Record<string, string>;
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
@@ -139,24 +143,36 @@ export interface SecretPatchBody {
   allowedBins?: string[];
 }
 
-function parseUris(raw: string): { uri: string; match: "default" }[] {
+/** Mirror of the server caps for `uris` (features/secrets/validation.ts). */
+export const MAX_URIS = 16;
+export const MAX_URI_BYTES = 2048;
+export const MAX_FIELD_BYTES = 64 * 1024;
+export const MAX_SCOPE_ITEM_LENGTH = 255;
+
+/**
+ * One URI per line (a URI may legitimately contain a comma); a URI that is
+ * unchanged from the stored record keeps its stored match strategy.
+ */
+function parseUris(raw: string, matches: Record<string, string>): { uri: string; match: string }[] {
   return raw
-    .split(/[,\n]/)
+    .split("\n")
     .map((item) => item.trim())
     .filter((item) => item.length > 0)
-    .map((uri) => ({ uri, match: "default" as const }));
+    .map((uri) => ({ uri, match: matches[uri] ?? "default" }));
 }
 
 /** Collects the non-empty draft fields into a `data` payload. */
-function draftFields(draft: SecretDraft): Record<string, unknown> {
+function draftFields(draft: SecretDraft, includeEmptyUris = false): Record<string, unknown> {
   const data: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(draft.fields)) {
     const trimmed = value.trim();
     if (trimmed !== "") data[name] = trimmed;
   }
   if (draft.type === "login") {
-    const uris = parseUris(draft.uris);
-    if (uris.length > 0) data.uris = uris;
+    const uris = parseUris(draft.uris, draft.uriMatches);
+    // An empty array is an explicit clear (the server removes stored URIs);
+    // sending it on every login edit is what makes deleting URIs work.
+    if (uris.length > 0 || includeEmptyUris) data.uris = uris;
   }
   return data;
 }
@@ -174,11 +190,12 @@ export function draftToCreateBody(draft: SecretDraft): SecretCreateBody {
 
 /**
  * Edit payload: only filled-in fields are sent, so untouched fields keep their
- * stored values (the server merges `data`); an entirely empty payload leaves
- * the secret's data as is.
+ * stored values (the server merges `data`); URIs are always sent for logins —
+ * an emptied textarea is an explicit clear, and unchanged URIs keep their
+ * stored match strategy via `uriMatches`.
  */
 export function draftToPatchBody(draft: SecretDraft): SecretPatchBody {
-  const data = draftFields(draft);
+  const data = draftFields(draft, true);
   return {
     key: draft.key,
     type: draft.type,

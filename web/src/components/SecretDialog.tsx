@@ -3,6 +3,10 @@ import { createPortal } from "react-dom";
 import { ApiError } from "../api";
 import { Icon } from "../icons";
 import {
+  MAX_FIELD_BYTES,
+  MAX_SCOPE_ITEM_LENGTH,
+  MAX_URI_BYTES,
+  MAX_URIS,
   primaryFieldFor,
   SECRET_FIELDS,
   SECRET_TYPE_LABELS,
@@ -22,6 +26,11 @@ const MODE_OPTIONS: { key: keyof SecretModes; label: string; description: string
 const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const SCOPE_SEPARATOR = /[,\n]/;
 const MAX_SCOPE_ITEMS = 32;
+const textEncoder = new TextEncoder();
+
+function byteLength(value: string): number {
+  return textEncoder.encode(value).length;
+}
 
 /** Comma- or newline-separated list, trimmed and de-duplicated in place. */
 function parseScope(raw: string): string[] {
@@ -62,6 +71,20 @@ function urisTextOf(secret: SecretRecord | null): string {
     .join("\n");
 }
 
+/** Stored match strategy per URI, so an unchanged URI keeps its strategy. */
+function uriMatchesOf(secret: SecretRecord | null): Record<string, string> {
+  if (!secret) return {};
+  const uris = secret.maskedFields.uris;
+  if (!Array.isArray(uris)) return {};
+  const matches: Record<string, string> = {};
+  for (const entry of uris) {
+    if (typeof entry === "object" && entry !== null && "uri" in entry && "match" in entry) {
+      matches[String(entry.uri)] = String(entry.match);
+    }
+  }
+  return matches;
+}
+
 interface Props {
   open: boolean;
   /** `null` creates a new secret; a record edits it. */
@@ -76,6 +99,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const [type, setType] = useState<SecretType>("text");
   const [fields, setFields] = useState<Record<string, string>>({});
   const [uris, setUris] = useState("");
+  const [uriMatches, setUriMatches] = useState<Record<string, string>>({});
   const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: true });
   const [domains, setDomains] = useState("");
   const [bins, setBins] = useState("");
@@ -93,6 +117,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     // blank and an empty input means "keep the stored value".
     setFields(editing ? visibleFieldsOf(secret ?? null) : {});
     setUris(editing ? urisTextOf(secret ?? null) : "");
+    setUriMatches(editing ? uriMatchesOf(secret ?? null) : {});
     setModes(secret?.modes ?? { plain: false, inject: true, rest: true });
     setDomains(scopeText(secret?.allowedDomains ?? []));
     setBins(scopeText(secret?.allowedBins ?? []));
@@ -153,10 +178,40 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       return;
     }
 
+    for (const [name, value] of Object.entries(fields)) {
+      if (byteLength(value) > MAX_FIELD_BYTES) {
+        setError(`Field "${name}" must be at most ${Math.floor(MAX_FIELD_BYTES / 1024)} KiB.`);
+        return;
+      }
+    }
+
+    if (type === "login") {
+      const uriLines = uris
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      if (uriLines.length > MAX_URIS) {
+        setError(`A login holds at most ${MAX_URIS} URIs.`);
+        return;
+      }
+      const tooLong = uriLines.find((line) => byteLength(line) > MAX_URI_BYTES);
+      if (tooLong !== undefined) {
+        setError(`Each URI must be at most ${MAX_URI_BYTES} bytes.`);
+        return;
+      }
+    }
+
     const parsedDomains = parseScope(domains);
     const parsedBins = parseScope(bins);
     if (parsedDomains.length > MAX_SCOPE_ITEMS || parsedBins.length > MAX_SCOPE_ITEMS) {
       setError(`Each scope list holds at most ${MAX_SCOPE_ITEMS} entries.`);
+      return;
+    }
+    const tooLongScope = [...parsedDomains, ...parsedBins].find(
+      (item) => item.length > MAX_SCOPE_ITEM_LENGTH,
+    );
+    if (tooLongScope !== undefined) {
+      setError(`Scope items must be at most ${MAX_SCOPE_ITEM_LENGTH} characters.`);
       return;
     }
 
@@ -169,6 +224,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
         type,
         fields,
         uris,
+        uriMatches,
         modes,
         allowedDomains: parsedDomains,
         allowedBins: parsedBins,
@@ -252,6 +308,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
                   setType(event.target.value as SecretType);
                   setFields({});
                   setUris("");
+                  setUriMatches({});
                   if (error) setError(null);
                 }}
               >
@@ -315,7 +372,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
                 spellCheck={false}
                 rows={3}
               />
-              <span className="field__hint">One per line; used for autofill matching.</span>
+              <span className="field__hint">One per line; used for autofill matching.</span>{" "}
             </div>
           ) : null}
 
