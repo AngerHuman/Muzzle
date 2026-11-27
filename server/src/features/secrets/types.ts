@@ -6,9 +6,10 @@ export interface SecretModes {
 
 /**
  * Vaultwarden-style typed payloads (Bitwarden cipher types). Every secret
- * carries exactly one `type` and one `data` object shaped by that type; the
- * legacy flat `value` column stays in sync with the type's primary field so
- * mode-gated reveal (`revealSecret`) and masking keep working unchanged.
+ * carries exactly one `type` and one `data` object shaped by that type — the
+ * single source of truth for the payload; the legacy flat `value` column was
+ * dropped (the REST `value` parameter is only a shorthand for the primary
+ * field).
  */
 export const SECRET_TYPES = ["text", "login", "card", "identity", "note"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
@@ -91,7 +92,7 @@ export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = {
   ],
 };
 
-/** The field revealed by default (and mirrored into the `value` column). */
+/** The field revealed by default (and targeted by the REST `value` shorthand). */
 export function primaryFieldFor(type: SecretType): string {
   switch (type) {
     case "login":
@@ -111,17 +112,12 @@ export function primaryFieldValue(data: SecretData): string {
   return typeof value === "string" ? value : "";
 }
 
-/** Returns a copy of `data` with the type's primary field set to `value`. */
-export function withPrimaryField(data: SecretData, value: string): SecretData {
-  return { ...data, [primaryFieldFor(data.type)]: value } as SecretData;
-}
-
 /**
  * Lenient parser for the stored `data` JSON: internal reads never throw on a
- * malformed blob, they degrade to a legacy text secret so a corrupt row can
- * not take down reveal or listing.
+ * malformed blob, they degrade to an empty text placeholder so a corrupt row
+ * can not take down listing; the reveal path reports corruption explicitly.
  */
-export function parseSecretData(type: string, raw: string, fallbackValue: string): SecretData {
+export function parseSecretData(type: string, raw: string): SecretData {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
@@ -129,9 +125,9 @@ export function parseSecretData(type: string, raw: string, fallbackValue: string
       if (record.type === type) return parsed as SecretData;
     }
   } catch {
-    // fall through to the legacy shape
+    // fall through to the placeholder
   }
-  return { type: "text", value: fallbackValue };
+  return { type: "text", value: "" };
 }
 
 export interface SecretRecord {
@@ -150,7 +146,6 @@ export interface SecretRecord {
 export interface SecretRow {
   id: string;
   key: string;
-  value: string;
   type: string;
   data: string;
   plain: number;

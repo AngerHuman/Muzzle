@@ -6,7 +6,6 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS secrets (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
-  value TEXT NOT NULL,
   type TEXT NOT NULL DEFAULT 'text',
   data TEXT NOT NULL DEFAULT '{}',
   plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
@@ -59,14 +58,19 @@ CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_a
 `;
 
 /**
- * Adds the typed-secret columns (`type`, `data`) to databases created before
- * they existed and backfills legacy rows as `text` secrets whose `data` mirrors
- * the old flat `value`. Fresh databases get the columns from SCHEMA, so this
- * is a no-op for them.
+ * Brings pre-typed databases up to the current shape: adds the typed columns,
+ * backfills legacy flat rows as `text` blobs and drops the legacy `value`
+ * column — `data` is the single source of truth. Fresh databases already have
+ * this shape, so every step is a no-op for them. Downgrading the server below
+ * this migration against a migrated database is not supported: the old binary
+ * selects `value`, which no longer exists.
  */
 function migrateSecretsTable(db: Database): void {
-  const columns = db.query("PRAGMA table_info(secrets)").all() as { name: string }[];
-  const names = new Set(columns.map((column) => column.name));
+  const names = new Set(
+    (db.query("PRAGMA table_info(secrets)").all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
   if (!names.has("type")) {
     db.exec("ALTER TABLE secrets ADD COLUMN type TEXT NOT NULL DEFAULT 'text'");
   }
@@ -74,17 +78,20 @@ function migrateSecretsTable(db: Database): void {
     db.exec("ALTER TABLE secrets ADD COLUMN data TEXT NOT NULL DEFAULT '{}'");
   }
 
-  const legacy = db
-    .query("SELECT id, value FROM secrets WHERE type = 'text' AND data = '{}'")
-    .all() as { id: string; value: string }[];
-  if (legacy.length === 0) return;
+  if (!names.has("value")) return;
 
+  // Legacy flat rows (pre-typed databases and direct inserts): the flat value
+  // becomes a text blob before the column goes away.
+  const legacy = db
+    .query("SELECT id, value FROM secrets WHERE type = 'text' AND data = '{}' AND value <> ''")
+    .all() as { id: string; value: string }[];
   const update = db.prepare("UPDATE secrets SET data = ? WHERE id = ?");
   db.transaction(() => {
     for (const row of legacy) {
       update.run(JSON.stringify({ type: "text", value: row.value }), row.id);
     }
   })();
+  db.exec("ALTER TABLE secrets DROP COLUMN value");
 }
 
 export function openDatabase(path: string): Database {

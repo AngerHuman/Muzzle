@@ -219,13 +219,6 @@ export function listSecretSummaries(db: Database): SecretSummaryList {
       } catch {
         // A corrupt blob degrades to all-EMPTY markers, never to a leak.
       }
-      // The `value` column mirrors the primary field for every writer; only
-      // legacy/direct-insert rows rely on it here. Upgrade-only, so a
-      // tampered blob can not downgrade a marker the column disproves.
-      const primary = primaryFieldFor(type);
-      if (row.value_bytes > 0 && fields[primary] === FIELD_EMPTY) {
-        fields[primary] = FIELD_PRESENT;
-      }
 
       const uris = parseSummaryUris(row.uris_json);
 

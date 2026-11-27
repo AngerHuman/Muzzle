@@ -169,8 +169,8 @@ export async function seedDemo(
 
   const insertSecret = db.prepare(
     `INSERT INTO secrets
-      (id, key, value, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertEnclave = db.prepare(
     `INSERT INTO enclaves
@@ -193,7 +193,7 @@ export async function seedDemo(
       insertSecret.run(
         secret.id,
         secret.key,
-        secret.value,
+        JSON.stringify({ type: "text", value: secret.value }),
         secret.modes[0],
         secret.modes[1],
         secret.modes[2],

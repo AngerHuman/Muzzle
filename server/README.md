@@ -514,7 +514,9 @@ PRAGMA busy_timeout = 5000;
 
 Схема создаётся идемпотентно (`CREATE TABLE IF NOT EXISTS`):
 
-- `secrets` — `id`, `key` (UNIQUE), `value`, `plain`, `inject`, `rest`,
+- `secrets` — `id`, `key` (UNIQUE), `type` (`text|login|card|identity|note`),
+  `data` (JSON-блоб типизированного payload'а — единственный источник истины;
+  legacy-колонка `value` дропнута миграцией), `plain`, `inject`, `rest`,
   `allowed_domains` (JSON-массив), `allowed_bins` (JSON-массив), timestamps.
 - `enclaves` — `id`, `name` (UNIQUE COLLATE NOCASE), `token_hash` (UNIQUE),
   `token_prefix`, `base_url`, `target`, `artifact_path`, `artifact_size`,
@@ -527,10 +529,12 @@ PRAGMA busy_timeout = 5000;
 Индексы: `idx_sessions_enclave`, частичный `idx_sessions_open`,
 `idx_admin_sessions_expiry`.
 
-> **Старые dev-БД.** До релиза миграции не пишутся: таблица `clients`
-> переименована в `enclaves`, `sessions.client_id` — в `sessions.enclave_id`,
-> добавлены колонки `enclaves.conflict_count`/`enclaves.last_conflict_at`.
-> Файл `data/muzzle.db` от прошлых запусков нужно просто удалить (`data/` в
+> **Старые dev-БД.** Миграция типизированных секретов добавляет колонки
+> `secrets.type`/`secrets.data`, заливает legacy-строки из `value` в `data` и
+> **дропает колонку `value`** — даунгрейд сервера ниже этой миграции на
+> мигрированной БД не поддерживается (старый бинарник выбирает `value`).
+> Более ранние переименования (`clients` → `enclaves` и т.п.) миграцией не
+> покрыты: такой файл `data/muzzle.db` нужно просто удалить (`data/` в
 > `.gitignore`) — сервер создаст новую схему сам.
 
 ### Согласование после рестарта
