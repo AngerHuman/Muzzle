@@ -98,6 +98,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const [key, setKey] = useState("");
   const [type, setType] = useState<SecretType>("text");
   const [fields, setFields] = useState<Record<string, string>>({});
+  const [initialFields, setInitialFields] = useState<Record<string, string>>({});
   const [uris, setUris] = useState("");
   const [uriMatches, setUriMatches] = useState<Record<string, string>>({});
   const [modes, setModes] = useState<SecretModes>({ plain: false, inject: true, rest: true });
@@ -115,7 +116,11 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     setType(storedType);
     // On edit only the visible fields can be prefilled; sensitive fields stay
     // blank and an empty input means "keep the stored value".
-    setFields(editing ? visibleFieldsOf(secret ?? null) : {});
+    const prefilled = editing ? visibleFieldsOf(secret ?? null) : {};
+    setFields(prefilled);
+    // Snapshot of the prefilled fields: erasing one of them later is an
+    // explicit delete (the draft sends null for it).
+    setInitialFields(prefilled);
     setUris(editing ? urisTextOf(secret ?? null) : "");
     setUriMatches(editing ? uriMatchesOf(secret ?? null) : {});
     setModes(secret?.modes ?? { plain: false, inject: true, rest: true });
@@ -225,6 +230,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
         key: cleanKey,
         type,
         fields,
+        initialFields,
         uris,
         uriMatches,
         modes,
@@ -309,6 +315,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
                 onChange={(event) => {
                   setType(event.target.value as SecretType);
                   setFields({});
+                  setInitialFields({});
                   setUris("");
                   setUriMatches({});
                   if (error) setError(null);
@@ -346,7 +353,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
                     editing
                       ? field.secret
                         ? "unchanged"
-                        : (fields[field.name] ?? field.placeholder ?? "")
+                        : field.name in initialFields
+                          ? "erase to delete"
+                          : (field.placeholder ?? "")
                       : (field.placeholder ?? "")
                   }
                   autoComplete="off"

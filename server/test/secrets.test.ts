@@ -178,6 +178,18 @@ describe("secrets API", () => {
     });
     expect(badCard.response.status).toBe(422);
 
+    // `null` in a patch deletes the field (the null-deletion convention).
+    const nulled = await ctx.api(`/api/secrets/${record.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ data: { username: null } }),
+    });
+    expect(nulled.status).toBe(200);
+    const nulledRecord = (await nulled.json()) as SecretRecord;
+    expect(nulledRecord.maskedFields).toEqual({
+      password: "ghp_••••••••",
+      uris: [{ uri: "https://example.com", match: "exact" }],
+    });
+
     await ctx.api(`/api/secrets/${record.id}`, { method: "DELETE" });
   });
 

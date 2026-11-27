@@ -94,6 +94,8 @@ export interface SecretDraft {
   type: SecretType;
   /** Field name → raw value; on edit an empty string means "keep the stored one". */
   fields: Record<string, string>;
+  /** Snapshot of the prefilled visible fields; a cleared one is sent as null (delete). */
+  initialFields: Record<string, string>;
   /** Newline-separated URIs (login secrets only). */
   uris: string;
   /** Stored match strategy per URI; unchanged URIs keep theirs on save. */
@@ -145,6 +147,7 @@ function draftFields(draft: SecretDraft, includeEmptyUris = false): Record<strin
   for (const [name, value] of Object.entries(draft.fields)) {
     const trimmed = value.trim();
     if (trimmed !== "") data[name] = trimmed;
+    else if (name in draft.initialFields) data[name] = null; // visible field erased → delete
   }
   if (draft.type === "login") {
     const uris = parseUris(draft.uris, draft.uriMatches);

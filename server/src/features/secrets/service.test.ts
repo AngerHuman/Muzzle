@@ -9,6 +9,7 @@ import {
   createSecret,
   deleteSecret,
   getSecretRow,
+  getSecretRowByKey,
   listSecretSummaries,
   listSecrets,
   maskSecretValue,
@@ -17,7 +18,7 @@ import {
   updateSecret,
 } from "./service";
 import type { SecretRow, SecretType } from "./types";
-import { validateSecretCreate, validateSecretPatch } from "./validation";
+import { validateSecretCreate, validateSecretDataPatch, validateSecretPatch } from "./validation";
 
 describe("secret masking", () => {
   test("keeps known prefixes and masks the rest", () => {
@@ -319,6 +320,55 @@ describe("typed secrets", () => {
     ).toThrow();
     // Changing type without a matching data payload is a 422.
     expect(() => validateSecretPatch({ type: "card" }, "login")).toThrow();
+    // `null` in a create payload is invalid: there is no stored value to delete.
+    expect(() => validateSecretDataPatch({ username: null, password: "pw" })).not.toThrow();
+    expect(() =>
+      validateSecretCreate({ key: "k", type: "login", data: { password: "pw", totp: null } }),
+    ).toThrow();
+  });
+
+  test("patch data null deletes the field; required fields stay guarded", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "site_login",
+          type: "login",
+          data: { username: "alice@example.com", password: "pw", totp: "JBSW" },
+          modes: { plain: true, inject: true, rest: true },
+        }),
+      );
+
+      // A visible field the operator erased: explicit delete via null.
+      const row = getSecretRowByKey(db, "site_login") as SecretRow;
+      const cleared = updateSecret(
+        db,
+        row,
+        validateSecretPatch({ data: { username: null, totp: null } }, row.type as SecretType),
+      );
+      expect(cleared.maskedFields).toEqual({ password: "••••••••" });
+      expect(revealSecret(db, "site_login", "plain", undefined, "username")).toEqual({
+        error: "field_not_found",
+        field: "username",
+      });
+
+      // Deleting a required field fails whole-payload validation at merge time.
+      const rowAfterClear = getSecretRowByKey(db, "site_login") as SecretRow;
+      expect(() =>
+        updateSecret(
+          db,
+          rowAfterClear,
+          validateSecretPatch({ data: { password: null } }, rowAfterClear.type as SecretType),
+        ),
+      ).toThrow();
+      // And the stored payload survived the failed patch untouched.
+      expect(revealSecret(db, "site_login", "plain", undefined, "password")).toEqual({
+        value: "pw",
+      });
+    } finally {
+      db.close();
+    }
   });
 
   test("migrates a legacy database: old rows become text secrets with mirrored data", () => {
