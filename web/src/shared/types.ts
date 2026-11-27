@@ -141,13 +141,15 @@ function parseUris(raw: string, matches: Record<string, string>): { uri: string;
     .map((uri) => ({ uri, match: matches[uri] ?? "default" }));
 }
 
-/** Collects the non-empty draft fields into a `data` payload. */
+/** Collects the draft fields into a `data` payload. */
 function draftFields(draft: SecretDraft, includeEmptyUris = false): Record<string, unknown> {
   const data: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(draft.fields)) {
-    const trimmed = value.trim();
-    if (trimmed !== "") data[name] = trimmed;
-    else if (name in draft.initialFields) data[name] = null; // visible field erased → delete
+    // No trimming: the server stores field values verbatim, so a password
+    // with leading/trailing spaces must survive the round-trip. Key, scopes
+    // and URI lines are trimmed separately.
+    if (value !== "") data[name] = value;
+    else if (Object.hasOwn(draft.initialFields, name)) data[name] = null; // visible field erased → delete
   }
   if (draft.type === "login") {
     const uris = parseUris(draft.uris, draft.uriMatches);
