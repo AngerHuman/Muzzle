@@ -117,13 +117,18 @@ describe("compiled binary against a separate server process", () => {
     "2. list_secrets exposes key, type and field presence markers; get enforces plain",
     async () => {
       const text = await primary.callTool("list_secrets");
-      const entries = JSON.parse(text) as Array<{
-        key: string;
-        type: string;
-        modes: unknown;
-        fields: Record<string, string>;
-        uris?: { uri: string; match: string }[];
-      }>;
+      const envelope = JSON.parse(text) as {
+        secrets: Array<{
+          key: string;
+          type: string;
+          modes: unknown;
+          fields: Record<string, string>;
+          uris?: { uri: string; match: string }[];
+        }>;
+        total: number;
+        truncated: boolean;
+      };
+      const entries = envelope.secrets;
 
       expect(entries.map((entry) => entry.key)).toEqual(
         expect.arrayContaining([
@@ -161,11 +166,15 @@ describe("compiled binary against a separate server process", () => {
         "mode_forbidden",
       );
 
-      // Paging works end-to-end through the compiled binary.
+      // Paging works end-to-end through the compiled binary, and the envelope
+      // carries the paging state the agent needs to keep going.
+      expect(envelope.total).toBeGreaterThanOrEqual(entries.length);
+      expect(envelope.truncated).toBe(false);
       const paged = JSON.parse(
         (await primary.callTool("list_secrets", { limit: 2 })) as string,
-      ) as Array<{ key: string }>;
-      expect(paged).toHaveLength(2);
+      ) as { secrets: unknown[]; truncated: boolean };
+      expect(paged.secrets).toHaveLength(2);
+      expect(paged.truncated).toBe(true);
     },
     TEST_TIMEOUT,
   );
@@ -337,7 +346,7 @@ describe("compiled binary against a separate server process", () => {
       expect(record.connected).toBe(true);
 
       // The first copy still answers; the second is alive but parked in backoff.
-      expect(JSON.parse(await first.callTool("list_secrets"))).toBeInstanceOf(Array);
+      expect(JSON.parse(await first.callTool("list_secrets"))).toBeInstanceOf(Object);
       expect(second.alive()).toBe(true);
       expect(second.stderrLineCount("(4409)")).toBe(1);
 
@@ -355,7 +364,7 @@ describe("compiled binary against a separate server process", () => {
       await client.initialize();
       await server.waitForConnected(enclave.enclaveId);
 
-      expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Array);
+      expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Object);
 
       await server.stopProcess();
       await client.waitForStderr("closed (1001)");
@@ -363,7 +372,7 @@ describe("compiled binary against a separate server process", () => {
       await server.restart();
       await server.waitForConnected(enclave.enclaveId, 10_000);
 
-      expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Array);
+      expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Object);
       await client.stop();
     },
     TEST_TIMEOUT,

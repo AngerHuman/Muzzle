@@ -27,6 +27,15 @@ export interface SecretSummary {
   uris?: SecretUri[];
 }
 
+/** The full `secrets.list` envelope: paging state travels with the page. */
+export interface SecretSummaryList {
+  secrets: SecretSummary[];
+  /** Real row count in the vault, independent of the page. */
+  total: number;
+  /** More rows exist beyond this page (count or byte budget) — keep paging. */
+  truncated: boolean;
+}
+
 /** Same wire rule as the server: `/^[A-Za-z0-9_.-]{1,64}$/`. */
 export const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -48,7 +57,7 @@ export interface SecretListPaging {
 export abstract class Api {
   abstract get(key: string, field?: string): Promise<string>;
 
-  abstract list(paging?: SecretListPaging): Promise<SecretSummary[]>;
+  abstract list(paging?: SecretListPaging): Promise<SecretSummaryList>;
 
   abstract getForInject(
     key: string,

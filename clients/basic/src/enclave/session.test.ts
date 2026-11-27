@@ -686,20 +686,24 @@ describe("TcpApi over the enclave session", () => {
     expect(await api.get("my_token")).toBe("fake-secret-value");
   });
 
-  test("list returns key/modes summaries with type metadata", async () => {
+  test("list returns the paging envelope with key/modes summaries", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
-    expect(await api.list()).toEqual([
-      {
-        key: "my_token",
-        type: "login",
-        modes: { plain: true, inject: false, rest: false },
-        fields: { username: "<REDACTED>", password: "<REDACTED>", totp: "EMPTY" },
-        uris: [{ uri: "https://example.com/login", match: "host" }],
-      },
-    ]);
+    expect(await api.list()).toEqual({
+      secrets: [
+        {
+          key: "my_token",
+          type: "login",
+          modes: { plain: true, inject: false, rest: false },
+          fields: { username: "<REDACTED>", password: "<REDACTED>", totp: "EMPTY" },
+          uris: [{ uri: "https://example.com/login", match: "host" }],
+        },
+      ],
+      total: 1,
+      truncated: false,
+    });
   });
 
   test("get with field sends params.field and returns the field value", async () => {

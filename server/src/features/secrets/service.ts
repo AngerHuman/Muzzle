@@ -26,6 +26,7 @@ import {
   type SecretRow,
   type SecretType,
   URI_MATCHES,
+  type UriMatch,
 } from "./types";
 import {
   type ResolvedSecretPatch,
@@ -105,11 +106,16 @@ const SENSITIVE_FIELDS: Record<SecretType, readonly string[]> = {
   card: ["number", "code"],
 };
 
+/** Assignment via these names would mutate the prototype, never the payload. */
+const UNSAFE_FIELD_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+
 function maskSecretFields(data: SecretData): Record<string, unknown> {
   const sensitive = new Set(SENSITIVE_FIELDS[data.type]);
   const masked: Record<string, unknown> = {};
   for (const [field, value] of Object.entries(data)) {
-    if (field === "type") continue;
+    // A hand-edited blob may carry `__proto__`/`constructor` as own JSON
+    // properties; assigning them would pollute the object, so they are dropped.
+    if (field === "type" || UNSAFE_FIELD_NAMES.has(field)) continue;
     masked[field] =
       typeof value === "string" && sensitive.has(field) ? maskSecretValue(value) : value;
   }
@@ -146,18 +152,26 @@ export function listSecrets(db: Database): SecretRecord[] {
   return listSecretRows(db).map(toSecretRecord);
 }
 
-/** Lenient parse of the projected `uris` array; malformed entries are dropped. */
+/**
+ * Lenient parse of the projected `uris` array; malformed entries are dropped
+ * and valid ones are projected to the wire shape — extra keys of a
+ * hand-edited blob never reach the ops response.
+ */
 function parseSummaryUris(raw: string): LoginUri[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (entry): entry is LoginUri =>
-        isRecord(entry) &&
-        typeof entry.uri === "string" &&
-        typeof entry.match === "string" &&
-        (URI_MATCHES as readonly string[]).includes(entry.match),
-    );
+    return parsed.flatMap((entry): LoginUri[] => {
+      if (
+        !isRecord(entry) ||
+        typeof entry.uri !== "string" ||
+        typeof entry.match !== "string" ||
+        !(URI_MATCHES as readonly string[]).includes(entry.match)
+      ) {
+        return [];
+      }
+      return [{ uri: entry.uri, match: entry.match as UriMatch }];
+    });
   } catch {
     return [];
   }
@@ -439,6 +453,11 @@ export function revealSecret(
   const type = row.type as SecretType;
   const target = field ?? defaultFieldFor(type);
   if (target === undefined) return { error: "field_required", type };
+  // The field must belong to the type: "type" itself, prototype keys and
+  // extra keys of a hand-edited blob are not revealable fields.
+  if (!(SECRET_FIELD_NAMES[type] as readonly string[]).includes(target)) {
+    return { error: "field_not_found", field: target };
+  }
 
   const value = (data as Record<string, unknown>)[target];
 
