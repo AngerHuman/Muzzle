@@ -118,8 +118,14 @@ function maskSecretFields(data: SecretData): Record<string, unknown> {
     // hand-edited extras (toString, hint) and prototype-dangerous names do
     // not; assigning the latter would pollute the object.
     if (field === "type" || UNSAFE_FIELD_NAMES.has(field) || !known.has(field)) continue;
-    masked[field] =
-      typeof value === "string" && sensitive.has(field) ? maskSecretValue(value) : value;
+    // A sensitive field is masked whatever its stored shape: a hand-edited
+    // blob with a non-string password must not surface verbatim in the REST
+    // view just because `parseStoredData` only checks the `type` discriminator.
+    masked[field] = sensitive.has(field)
+      ? typeof value === "string"
+        ? maskSecretValue(value)
+        : "••••••••"
+      : value;
   }
   return masked;
 }
@@ -187,9 +193,13 @@ function parseSummaryUris(raw: string): LoginUri[] {
  * Works without the URL parser so odd, non-URL strings degrade predictably.
  */
 function stripUriForAgents(raw: string): string {
-  const schemeEnd = raw.indexOf("://");
-  const scheme = schemeEnd === -1 ? "" : raw.slice(0, schemeEnd + 3);
-  const body = schemeEnd === -1 ? raw : raw.slice(schemeEnd + 3);
+  // Query and fragment are cut from the whole string first: a `?`/`#` may
+  // precede the first `/` (or the URI may have no path at all), and leaving
+  // either in would leak tokens to every enclave through `secrets.list`.
+  const withoutSuffix = raw.split(/[?#]/)[0] ?? raw;
+  const schemeEnd = withoutSuffix.indexOf("://");
+  const scheme = schemeEnd === -1 ? "" : withoutSuffix.slice(0, schemeEnd + 3);
+  const body = schemeEnd === -1 ? withoutSuffix : withoutSuffix.slice(schemeEnd + 3);
 
   const pathStart = body.indexOf("/");
   const authority = pathStart === -1 ? body : body.slice(0, pathStart);
@@ -198,7 +208,7 @@ function stripUriForAgents(raw: string): string {
     ? authority.slice(authority.lastIndexOf("@") + 1)
     : authority;
 
-  return scheme + host + path.split(/[?#]/)[0];
+  return scheme + host + path;
 }
 
 /** `secrets.list` returns at most this many entries per op frame. */
@@ -221,7 +231,10 @@ export interface SecretSummary {
   corrupt?: boolean;
   /** Presence marker per string field of the type — never a size or a value. */
   fields: Record<string, FieldMarker>;
-  /** Login URIs verbatim (not secret) so agents know where the login applies. */
+  /**
+   * Login URIs in agent-safe form `scheme://host[:port]/path` — query,
+   * fragment and userinfo are stripped; the full URI stays in the vault.
+   */
   uris?: LoginUri[];
 }
 
@@ -273,6 +286,9 @@ export function listSecretSummaries(
       byteTruncated = true;
       break;
     }
+    // An oversized first entry is still included (an empty page would stall
+    // paging), but it is reported as truncated so the flag stays honest.
+    if (secrets.length === 0 && entryBytes > budget) byteTruncated = true;
     bytes += entryBytes;
     secrets.push(entry);
   }
