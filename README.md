@@ -48,8 +48,8 @@ Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 | `bun run dev:server`                               | server with `--watch`                            |
 | `bun run dev:web`                                  | Vite dev server for the console (with HMR)       |
 | `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions      |
-| `bun test`                                         | unit + integration suite (295 tests)             |
-| `bun run test:e2e`                                 | 7 scenarios: compiled binary ↔ real server, ~3 s |
+| `bun test`                                         | unit + integration suite (300 tests)             |
+| `bun run test:e2e`                                 | 8 scenarios: compiled binary ↔ real server, ~3 s |
 | `bun run typecheck`                                | all five workspaces                              |
 | `bun run check`                                    | Biome                                            |
 | `bun run bench:server`                             | 22-check black-box contract bench                |
