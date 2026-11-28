@@ -1,0 +1,117 @@
+import { describe, expect, test } from "bun:test";
+import type { SecretDraft } from "./types";
+import { draftToCreateBody, draftToPatchBody, requiredFieldsFor } from "./types";
+
+function draft(overrides: Partial<SecretDraft> = {}): SecretDraft {
+  return {
+    key: "media_key",
+    type: "text",
+    fields: { value: "sk-proj-abc" },
+    initialFields: {},
+    uris: "",
+    uriMatches: {},
+    modes: { plain: false, inject: true, rest: true },
+    allowedDomains: [],
+    allowedBins: ["curl"],
+    note: "http://192.0.2.10:8096",
+    ...overrides,
+  };
+}
+
+describe("draftToCreateBody", () => {
+  test("maps fields to data and carries note/scopes", () => {
+    const body = draftToCreateBody(draft());
+    expect(body).toEqual({
+      key: "media_key",
+      type: "text",
+      data: { value: "sk-proj-abc" },
+      modes: { plain: false, inject: true, rest: true },
+      allowedDomains: [],
+      allowedBins: ["curl"],
+      note: "http://192.0.2.10:8096",
+    });
+  });
+
+  test("login draft parses URIs one per line and keeps stored match", () => {
+    const body = draftToCreateBody(
+      draft({
+        type: "login",
+        fields: { username: "alice", password: "pw" },
+        uris: "https://a.example.com\n https://b.example.com ",
+        uriMatches: { "https://a.example.com": "exact" },
+      }),
+    );
+    expect(body.data.uris).toEqual([
+      { uri: "https://a.example.com", match: "exact" },
+      { uri: "https://b.example.com", match: "default" },
+    ]);
+  });
+});
+
+describe("draftToPatchBody", () => {
+  test("empty field with a stored initial value is sent as null (delete)", () => {
+    const body = draftToPatchBody(
+      draft({ fields: { value: "" }, initialFields: { value: "sk-proj-abc" } }),
+    );
+    expect(body.data).toEqual({ value: null });
+  });
+
+  test("untouched fields are not sent at all", () => {
+    const body = draftToPatchBody(draft({ fields: { value: "" }, initialFields: {} }));
+    expect(body.data).toBeUndefined();
+    expect("data" in body).toBe(false);
+  });
+
+  test("login patch always sends uris (empty array clears them)", () => {
+    const body = draftToPatchBody(
+      draft({ type: "login", fields: {}, initialFields: {}, uris: "" }),
+    );
+    expect(body.data).toEqual({ uris: [] });
+  });
+});
+
+describe("requiredFieldsFor", () => {
+  test("text requires value, login requires password", () => {
+    expect(requiredFieldsFor("text")).toEqual(["value"]);
+    expect(requiredFieldsFor("login")).toEqual(["password"]);
+  });
+});
+
+describe("more draft mappings", () => {
+  test("note-type secret create carries its value", () => {
+    const body = draftToCreateBody(draft({ type: "note", fields: { value: "remember this" } }));
+    expect(body.data).toEqual({ value: "remember this" });
+    expect(body.type).toBe("note");
+  });
+
+  test("card create maps all card fields", () => {
+    const body = draftToCreateBody(
+      draft({ type: "card", fields: { number: "4242", brand: "visa", code: "123" } }),
+    );
+    expect(body.data).toEqual({ number: "4242", brand: "visa", code: "123" });
+  });
+
+  test("empty optional field is omitted on create (not sent as null)", () => {
+    const body = draftToCreateBody(
+      draft({ type: "login", fields: { password: "pw", username: "" }, initialFields: {} }),
+    );
+    expect(body.data).toEqual({ password: "pw" });
+  });
+
+  test("URI containing a comma survives (only newlines split)", () => {
+    const body = draftToCreateBody(
+      draft({ type: "login", fields: { password: "pw" }, uris: "https://a.example.com/x,y" }),
+    );
+    expect(body.data.uris).toEqual([{ uri: "https://a.example.com/x,y", match: "default" }]);
+  });
+});
+
+describe("build target helpers", () => {
+  test("getTargetLabel / isBuildTarget", async () => {
+    const { getTargetLabel, isBuildTarget } = await import("./types");
+    expect(getTargetLabel("bun-linux-x64")).toBe("Linux x64");
+    expect(getTargetLabel("nope")).toBe("nope");
+    expect(isBuildTarget("bun-darwin-arm64")).toBe(true);
+    expect(isBuildTarget("nope")).toBe(false);
+  });
+});

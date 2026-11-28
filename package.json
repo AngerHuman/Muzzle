@@ -10,7 +10,8 @@
     "clients/basic",
     "scripts",
     "e2e",
-    "web"
+    "web",
+    "packages/protocol"
   ],
   "scripts": {
     "dev:server": "bun --watch server/src/index.ts",

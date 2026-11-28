@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { type FormEvent, type ReactNode, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { Icon, type IconName } from "../icons";
 
 export function PageHeader({
@@ -117,5 +118,146 @@ export function TableLoading({ columns, rows = 4 }: { columns: number; rows?: nu
         </tr>
       ))}
     </>
+  );
+}
+
+export interface DialogShellProps {
+  open: boolean;
+  eyebrow: string;
+  title: ReactNode;
+  titleId: string;
+  onClose: () => void;
+  /** Blocks Escape, the backdrop and the close button (e.g. while saving/building). */
+  blocked?: boolean;
+  error?: string | null;
+  /** Body content; wrapped in a <form> when `onSubmit` is set. */
+  children: ReactNode;
+  onSubmit?: (event: FormEvent<HTMLFormElement>) => void;
+  submitLabel?: ReactNode;
+  /** Shows a spinner on the submit button and keeps it disabled. */
+  saving?: boolean;
+  submitIcon?: IconName;
+  cancelLabel?: string;
+  /** Custom footer; overrides the default Cancel/Submit pair. */
+  actions?: ReactNode;
+  compact?: boolean;
+  role?: "dialog" | "alertdialog";
+}
+
+/**
+ * Shared dialog scaffolding: portal, backdrop, head (eyebrow/title/close),
+ * body, error callout and actions. Escape and body-scroll locking live here;
+ * `blocked` disables all of them. CSS classes are unchanged.
+ */
+export function DialogShell({
+  open,
+  eyebrow,
+  title,
+  titleId,
+  onClose,
+  blocked = false,
+  error = null,
+  children,
+  onSubmit,
+  submitLabel,
+  saving = false,
+  submitIcon,
+  cancelLabel = "Cancel",
+  actions,
+  compact = false,
+  role = "dialog",
+}: DialogShellProps) {
+  useEffect(() => {
+    if (!open) return;
+
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !blocked) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = originalOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, blocked, onClose]);
+
+  if (!open) return null;
+
+  const errorNode = error ? (
+    <div className="form-error" role="alert">
+      <Icon name="alert" size={16} />
+      <span>{error}</span>
+    </div>
+  ) : null;
+
+  const actionsNode =
+    actions ??
+    (onSubmit ? (
+      <div className="dialog__actions">
+        <button className="button button--ghost" type="button" onClick={onClose} disabled={blocked}>
+          {cancelLabel}
+        </button>
+        <button className="button button--primary" type="submit" disabled={blocked || saving}>
+          {saving ? (
+            <span className="spinner" />
+          ) : submitIcon ? (
+            <Icon name={submitIcon} size={16} />
+          ) : null}
+          {submitLabel}
+        </button>
+      </div>
+    ) : null);
+
+  const body = onSubmit ? (
+    <form className="dialog__body" onSubmit={onSubmit} noValidate>
+      {children}
+      {errorNode}
+      {actionsNode}
+    </form>
+  ) : (
+    <div className="dialog__body">
+      {children}
+      {errorNode}
+      {actionsNode}
+    </div>
+  );
+
+  return createPortal(
+    <div className="dialog-backdrop">
+      <button
+        className="dialog-backdrop__dismiss"
+        type="button"
+        onClick={onClose}
+        disabled={blocked}
+        tabIndex={-1}
+        aria-label="Close dialog"
+      />
+      {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: role is "dialog" | "alertdialog", both support aria-modal */}
+      <div
+        className={compact ? "dialog dialog--compact" : "dialog"}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={titleId}
+      >
+        <div className="dialog__head">
+          <div>
+            <span className="dialog__eyebrow">{eyebrow}</span>
+            <h2 id={titleId}>{title}</h2>
+          </div>
+          <button
+            className="icon-button"
+            type="button"
+            onClick={onClose}
+            aria-label="Close dialog"
+            disabled={blocked}
+          >
+            <Icon name="x" size={17} />
+          </button>
+        </div>
+        {body}
+      </div>
+    </div>,
+    document.body,
   );
 }

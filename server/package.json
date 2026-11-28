@@ -6,5 +6,7 @@
     "seed": "bun src/seed.ts",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {}
+  "dependencies": {
+    "@muzzle/protocol": "workspace:*"
+  }
 }

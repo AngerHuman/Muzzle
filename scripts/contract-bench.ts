@@ -15,7 +15,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "../server/src/core/frame";
+import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "@muzzle/protocol/frame";
 
 type Check = { name: string; ok: boolean; detail?: string };
 type Metrics = {

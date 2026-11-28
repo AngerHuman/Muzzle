@@ -9,6 +9,7 @@ COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY scripts/package.json ./scripts/
+COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY e2e/package.json ./e2e/
 COPY web/package.json web/tsconfig.json ./web/
 
@@ -27,12 +28,16 @@ COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY scripts/package.json ./scripts/
+COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY e2e/package.json ./e2e/
 
 RUN bun install --frozen-lockfile --production
 
 COPY server/src ./server/src
+COPY server/fixtures ./server/fixtures
 COPY clients/basic ./clients/basic
+# The server and the exclave build both import @muzzle/protocol at runtime.
+COPY packages/protocol ./packages/protocol
 COPY --from=web /app/web/dist ./web/dist
 
 ENV NODE_ENV=production

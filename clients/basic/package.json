@@ -4,5 +4,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {}
+  "dependencies": {
+    "@muzzle/protocol": "workspace:*"
+  }
 }

@@ -1,0 +1,43 @@
+name: Docker smoke
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # `docker build` alone is not enough: the runtime stage can be missing
+      # source files (protocol package, seed fixtures) and still build green.
+      - name: Build runtime image
+        run: docker build -t muzzle-smoke .
+
+      - name: Boot and probe /api/health
+        run: |
+          set -euo pipefail
+          docker run -d --name muzzle-smoke \
+            -e MUZZLE_WEB_PASSWORD=smoke-test \
+            -e MUZZLE_DB_PATH=/tmp/smoke.db \
+            -e API_PORT=18081 \
+            -e MUZZLE_EXCLAVE_TCP_PORT=18443 \
+            -p 18081:18081 \
+            muzzle-smoke
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/api/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not become healthy"
+          docker logs muzzle-smoke
+          exit 1
+
+      - name: Build an exclave artifact inside the image
+        run: docker run --rm muzzle-smoke sh clients/basic/build.sh
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs muzzle-smoke || true
