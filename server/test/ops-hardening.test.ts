@@ -181,7 +181,7 @@ describe("ops admission hardening", () => {
   test("secrets.list exposes the non-secret note but never the payload value", async () => {
     const key = await createSecret({
       value: "noted-secret-value",
-      note: "http://100.64.0.22:8096",
+      note: "http://192.0.2.10:8096",
       modes: { plain: false, inject: true, rest: false },
     });
     const connection = await connectExclave();
@@ -192,7 +192,7 @@ describe("ops admission hardening", () => {
 
     const listing = frame.result as { secrets?: Array<Record<string, unknown>> };
     const entry = (listing.secrets ?? []).find((item) => item.key === key);
-    expect(entry?.note).toBe("http://100.64.0.22:8096");
+    expect(entry?.note).toBe("http://192.0.2.10:8096");
     expect(JSON.stringify(frame)).not.toContain("noted-secret-value");
   });
 });

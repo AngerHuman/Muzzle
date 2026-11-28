@@ -354,7 +354,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
             setNote(event.target.value);
             if (error) setError(null);
           }}
-          placeholder="http://100.64.0.22:8096 — Emby on minik"
+          placeholder="http://192.0.2.10:8096 — Emby on the media host"
           autoComplete="off"
           spellCheck={false}
           rows={2}

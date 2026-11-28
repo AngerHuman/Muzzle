@@ -198,12 +198,12 @@ describe("secrets API", () => {
     const created = await createSecret({
       key,
       value: "note-value",
-      note: "http://100.64.0.22:8096",
+      note: "http://192.0.2.10:8096",
     });
     expect(created.response.status).toBe(201);
     const record = created.record;
     if (!record) return;
-    expect(record.note).toBe("http://100.64.0.22:8096");
+    expect(record.note).toBe("http://192.0.2.10:8096");
 
     // Absent note defaults to "".
     const plain = await createSecret({ key: `${key}_plain`, value: "v" });

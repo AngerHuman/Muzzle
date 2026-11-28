@@ -101,7 +101,7 @@ export interface SecretRecord {
   allowedBins: string[];
   /**
    * Non-secret annotation stored in plaintext (e.g. the host an API key
-   * belongs to, `http://100.64.0.22:8096`). Never masked, shown in REST
+   * belongs to, `http://192.0.2.10:8096`). Never masked, shown in REST
    * records and in `secrets.list` summaries when non-empty.
    */
   note: string;

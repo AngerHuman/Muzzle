@@ -48,8 +48,8 @@ Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 | `bun run dev:server`                               | server with `--watch`                            |
 | `bun run dev:web`                                  | Vite dev server for the console (with HMR)       |
 | `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions      |
-| `bun test`                                         | unit + integration suite (295 tests)             |
-| `bun run test:e2e`                                 | 7 scenarios: compiled binary ↔ real server, ~3 s |
+| `bun test`                                         | unit + integration suite (300 tests)             |
+| `bun run test:e2e`                                 | 8 scenarios: compiled binary ↔ real server, ~3 s |
 | `bun run typecheck`                                | all five workspaces                              |
 | `bun run check`                                    | Biome                                            |
 | `bun run bench:server`                             | 22-check black-box contract bench                |
@@ -70,8 +70,11 @@ One name per entity, across code, API, UI and docs:
 | **secrets store**    | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                             |
 | **frame**            | the binary length-prefixed protocol unit (not "binary file")                                                                                                                   |
 
-Legacy (still valid, do not use in new code/docs): id prefix `cl_`, token prefix
-`ag_live_`, table `enclaves` (renamed by migration), REST `/api/enclaves`.
+Legacy id/token prefixes `cl_` and `ag_live_` remain valid (they are baked into
+existing certificates) but must not be used in new code/docs. Historical names
+from before the rename — the `enclaves` table and REST `/api/enclaves` — are
+**not** aliases: the table is renamed in place by the migration, and the REST
+prefix no longer exists.
 
 ## How it fits together
 
