@@ -233,6 +233,7 @@ export function DialogShell({
         tabIndex={-1}
         aria-label="Close dialog"
       />
+      {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: role is "dialog" | "alertdialog", both support aria-modal */}
       <div
         className={compact ? "dialog dialog--compact" : "dialog"}
         role={role}
