@@ -76,3 +76,42 @@ describe("requiredFieldsFor", () => {
     expect(requiredFieldsFor("login")).toEqual(["password"]);
   });
 });
+
+describe("more draft mappings", () => {
+  test("note-type secret create carries its value", () => {
+    const body = draftToCreateBody(draft({ type: "note", fields: { value: "remember this" } }));
+    expect(body.data).toEqual({ value: "remember this" });
+    expect(body.type).toBe("note");
+  });
+
+  test("card create maps all card fields", () => {
+    const body = draftToCreateBody(
+      draft({ type: "card", fields: { number: "4242", brand: "visa", code: "123" } }),
+    );
+    expect(body.data).toEqual({ number: "4242", brand: "visa", code: "123" });
+  });
+
+  test("empty optional field is omitted on create (not sent as null)", () => {
+    const body = draftToCreateBody(
+      draft({ type: "login", fields: { password: "pw", username: "" }, initialFields: {} }),
+    );
+    expect(body.data).toEqual({ password: "pw" });
+  });
+
+  test("URI containing a comma survives (only newlines split)", () => {
+    const body = draftToCreateBody(
+      draft({ type: "login", fields: { password: "pw" }, uris: "https://a.example.com/x,y" }),
+    );
+    expect(body.data.uris).toEqual([{ uri: "https://a.example.com/x,y", match: "default" }]);
+  });
+});
+
+describe("build target helpers", () => {
+  test("getTargetLabel / isBuildTarget", async () => {
+    const { getTargetLabel, isBuildTarget } = await import("./types");
+    expect(getTargetLabel("bun-linux-x64")).toBe("Linux x64");
+    expect(getTargetLabel("nope")).toBe("nope");
+    expect(isBuildTarget("bun-darwin-arm64")).toBe(true);
+    expect(isBuildTarget("nope")).toBe(false);
+  });
+});
