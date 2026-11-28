@@ -1,0 +1,78 @@
+import { describe, expect, test } from "bun:test";
+import type { SecretDraft } from "./types";
+import { draftToCreateBody, draftToPatchBody, requiredFieldsFor } from "./types";
+
+function draft(overrides: Partial<SecretDraft> = {}): SecretDraft {
+  return {
+    key: "emby_key",
+    type: "text",
+    fields: { value: "sk-proj-abc" },
+    initialFields: {},
+    uris: "",
+    uriMatches: {},
+    modes: { plain: false, inject: true, rest: true },
+    allowedDomains: [],
+    allowedBins: ["curl"],
+    note: "http://100.64.0.22:8096",
+    ...overrides,
+  };
+}
+
+describe("draftToCreateBody", () => {
+  test("maps fields to data and carries note/scopes", () => {
+    const body = draftToCreateBody(draft());
+    expect(body).toEqual({
+      key: "emby_key",
+      type: "text",
+      data: { value: "sk-proj-abc" },
+      modes: { plain: false, inject: true, rest: true },
+      allowedDomains: [],
+      allowedBins: ["curl"],
+      note: "http://100.64.0.22:8096",
+    });
+  });
+
+  test("login draft parses URIs one per line and keeps stored match", () => {
+    const body = draftToCreateBody(
+      draft({
+        type: "login",
+        fields: { username: "alice", password: "pw" },
+        uris: "https://a.example.com\n https://b.example.com ",
+        uriMatches: { "https://a.example.com": "exact" },
+      }),
+    );
+    expect(body.data.uris).toEqual([
+      { uri: "https://a.example.com", match: "exact" },
+      { uri: "https://b.example.com", match: "default" },
+    ]);
+  });
+});
+
+describe("draftToPatchBody", () => {
+  test("empty field with a stored initial value is sent as null (delete)", () => {
+    const body = draftToPatchBody(
+      draft({ fields: { value: "" }, initialFields: { value: "sk-proj-abc" } }),
+    );
+    expect(body.data).toEqual({ value: null });
+  });
+
+  test("untouched fields are not sent at all", () => {
+    const body = draftToPatchBody(draft({ fields: { value: "" }, initialFields: {} }));
+    expect(body.data).toBeUndefined();
+    expect("data" in body).toBe(false);
+  });
+
+  test("login patch always sends uris (empty array clears them)", () => {
+    const body = draftToPatchBody(
+      draft({ type: "login", fields: {}, initialFields: {}, uris: "" }),
+    );
+    expect(body.data).toEqual({ uris: [] });
+  });
+});
+
+describe("requiredFieldsFor", () => {
+  test("text requires value, login requires password", () => {
+    expect(requiredFieldsFor("text")).toEqual(["value"]);
+    expect(requiredFieldsFor("login")).toEqual(["password"]);
+  });
+});
