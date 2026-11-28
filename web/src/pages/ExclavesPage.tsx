@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ApiError,
   buildExclave,
@@ -8,11 +8,13 @@ import {
 } from "../api";
 import { BuildExclaveDialog } from "../components/BuildExclaveDialog";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ExclaveDetailDialog } from "../components/ExclaveDetailDialog";
 import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../components/Ui";
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
 import { Icon } from "../icons";
-import { type ExclaveRecord, getTargetLabel } from "../shared/types";
+import { openAdminEvents } from "../shared/admin-events";
+import { deriveExclavePresence, type ExclaveRecord, getTargetLabel } from "../shared/types";
 
 export function ExclavesPage({ notify }: { notify: Notify }) {
   const [exclaves, setExclaves] = useState<ExclaveRecord[] | null>(null);
@@ -21,6 +23,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   const [buildOpen, setBuildOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ExclaveRecord | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -42,6 +45,36 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Live presence: the admin hub pushes every connect, disconnect, conflict
+  // and revoke with a fresh record. A dead socket degrades to the last REST
+  // snapshot — the list goes quiet, never wrong.
+  useEffect(() => {
+    const mergeRecord = (record: ExclaveRecord) => {
+      setExclaves((current) =>
+        current
+          ? current.map((item) => (item.id === record.id ? { ...item, ...record } : item))
+          : current,
+      );
+    };
+
+    return openAdminEvents({
+      onEvent(event) {
+        if (event.type === "snapshot" && Array.isArray(event.exclaves)) {
+          setExclaves(event.exclaves);
+          return;
+        }
+        if (
+          event.type === "exclave.connected" ||
+          event.type === "exclave.disconnected" ||
+          event.type === "exclave.revoked" ||
+          event.type === "session.conflict"
+        ) {
+          mergeRecord(event.exclave);
+        }
+      },
+    });
+  }, []);
 
   async function downloadRow(exclave: ExclaveRecord) {
     if (downloadingId) return;
@@ -69,7 +102,13 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   }
 
   const active = exclaves?.filter((exclave) => exclave.status === "active").length ?? 0;
+  const online =
+    exclaves?.filter((exclave) => deriveExclavePresence(exclave) === "connected").length ?? 0;
   const revoked = exclaves?.filter((exclave) => exclave.status === "revoked").length ?? 0;
+  const selected = useMemo(
+    () => exclaves?.find((exclave) => exclave.id === detailId) ?? null,
+    [exclaves, detailId],
+  );
 
   async function confirmDelete() {
     if (!pendingDelete) return;
@@ -82,6 +121,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
       setExclaves((current) =>
         current ? current.filter((exclave) => exclave.id !== pendingDelete.id) : current,
       );
+      if (detailId === pendingDelete.id) setDetailId(null);
       notify("Exclave deleted", pendingDelete.name, "success");
       setPendingDelete(null);
     } catch (failure) {
@@ -123,9 +163,9 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
       <div className="stats-grid stats-grid--three">
         <StatCard
           icon="shield"
-          label="Active exclaves"
-          value={exclaves ? active : "—"}
-          detail={exclaves ? `of ${exclaves.length} issued` : "loading"}
+          label="Online now"
+          value={exclaves ? online : "—"}
+          detail={exclaves ? `of ${active} issued` : "loading"}
           tone="accent"
         />
         <StatCard
@@ -184,99 +224,142 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
                 {loading && !exclaves ? (
                   <TableLoading columns={7} rows={4} />
                 ) : exclaves && exclaves.length > 0 ? (
-                  exclaves.map((exclave) => (
-                    <tr
-                      key={exclave.id}
-                      className={exclave.status === "revoked" ? "is-revoked" : ""}
-                    >
-                      <td>
-                        <div className="exclave-cell">
-                          <span className="exclave-cell__icon">
-                            <Icon name="terminal" size={17} />
+                  exclaves.map((exclave) => {
+                    const presence = deriveExclavePresence(exclave);
+                    return (
+                      <tr
+                        key={exclave.id}
+                        className={`exclave-row${exclave.status === "revoked" ? " is-revoked" : ""}`}
+                        onClick={() => setDetailId(exclave.id)}
+                        tabIndex={0}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Enter" && event.key !== " ") return;
+                          if (
+                            (event.target as HTMLElement).closest(
+                              "button, a, input, select, textarea",
+                            )
+                          ) {
+                            return;
+                          }
+                          event.preventDefault();
+                          setDetailId(exclave.id);
+                        }}
+                      >
+                        <td>
+                          <div className="exclave-cell">
+                            <span className="exclave-cell__icon">
+                              <Icon name="terminal" size={17} />
+                            </span>
+                            <span className="exclave-cell__copy">
+                              <span className="exclave-cell__name">{exclave.name}</span>
+                              <span className="exclave-cell__id">{exclave.id}</span>
+                            </span>
+                          </div>
+                        </td>
+                        <td className="col-target">
+                          <span className="target-cell">
+                            <span>{getTargetLabel(exclave.target)}</span>
+                            <span className="target-cell__code">{exclave.target}</span>
                           </span>
-                          <span className="exclave-cell__copy">
-                            <span className="exclave-cell__name">{exclave.name}</span>
-                            <span className="exclave-cell__id">{exclave.id}</span>
+                        </td>
+                        <td className="col-server">
+                          <span className="mono-muted">
+                            {exclave.baseUrl.replace(/^https?:\/\//, "")}
                           </span>
-                        </div>
-                      </td>
-                      <td className="col-target">
-                        <span className="target-cell">
-                          <span>{getTargetLabel(exclave.target)}</span>
-                          <span className="target-cell__code">{exclave.target}</span>
-                        </span>
-                      </td>
-                      <td className="col-server">
-                        <span className="mono-muted">
-                          {exclave.baseUrl.replace(/^https?:\/\//, "")}
-                        </span>
-                      </td>
-                      <td className="col-token">
-                        <span className="token-badge">
-                          <Icon name="lock" size={12} />
-                          {tokenSuffix(exclave.token)}
-                        </span>
-                      </td>
-                      <td className="col-created">
-                        <span
-                          className="date-cell"
-                          title={new Date(exclave.createdAt).toISOString()}
-                        >
-                          {formatDate(exclave.createdAt)}
-                          <span>{formatRelative(exclave.createdAt)}</span>
-                        </span>
-                      </td>
-                      <td>
-                        <span className={`status-pill status-pill--${exclave.status}`}>
-                          <span className="status-dot" />
-                          {exclave.status === "active" ? "Active" : "Revoked"}
-                        </span>
-                      </td>
-                      <td className="td-actions">
-                        <span className="row-actions">
-                          {exclave.downloads > 0 ? (
+                        </td>
+                        <td className="col-token">
+                          <span className="token-badge">
+                            <Icon name="lock" size={12} />
+                            {tokenSuffix(exclave.token)}
+                          </span>
+                        </td>
+                        <td className="col-created">
+                          <span
+                            className="date-cell"
+                            title={new Date(exclave.createdAt).toISOString()}
+                          >
+                            {formatDate(exclave.createdAt)}
+                            <span>{formatRelative(exclave.createdAt)}</span>
+                          </span>
+                        </td>
+                        <td>
+                          <span className={`status-pill status-pill--${presence}`}>
                             <span
-                              className="download-tally"
-                              title={`${exclave.downloads} downloads`}
+                              className={`status-dot${presence === "connected" ? " status-dot--pulse" : ""}`}
+                            />
+                            {presence === "connected"
+                              ? "Connected"
+                              : presence === "offline"
+                                ? "Offline"
+                                : "Revoked"}
+                          </span>
+                          <span className="status-sub">
+                            {exclave.lastSeenAt
+                              ? `Last seen ${formatRelative(exclave.lastSeenAt)}`
+                              : "Never connected"}
+                          </span>
+                          {(exclave.conflictCount ?? 0) > 0 ? (
+                            <span
+                              className="conflict-badge"
+                              title="A second connection tried to take this exclave's slot and was rejected"
                             >
-                              <Icon name="download" size={12} />
-                              {exclave.downloads}
+                              <Icon name="alert" size={11} />
+                              {exclave.conflictCount}
                             </span>
                           ) : null}
-                          <button
-                            className="icon-button icon-button--bordered"
-                            type="button"
-                            onClick={() => void downloadRow(exclave)}
-                            disabled={exclave.status === "revoked" || downloadingId === exclave.id}
-                            title={
-                              exclave.status === "revoked"
-                                ? "Revoked exclaves cannot be downloaded"
-                                : `Download artifact · ${formatBytes(exclave.sizeBytes)}`
-                            }
-                            aria-label={`Download ${exclave.name} artifact`}
-                          >
-                            {downloadingId === exclave.id ? (
-                              <span className="spinner spinner--tiny" />
-                            ) : (
-                              <Icon name="download" size={16} />
-                            )}
-                          </button>
-                          <button
-                            className="icon-button icon-button--bordered icon-button--danger"
-                            type="button"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setPendingDelete(exclave);
-                            }}
-                            title={`Delete ${exclave.name}`}
-                            aria-label={`Delete ${exclave.name}`}
-                          >
-                            <Icon name="trash" size={15} />
-                          </button>
-                        </span>
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                        <td className="td-actions">
+                          <span className="row-actions">
+                            {exclave.downloads > 0 ? (
+                              <span
+                                className="download-tally"
+                                title={`${exclave.downloads} downloads`}
+                              >
+                                <Icon name="download" size={12} />
+                                {exclave.downloads}
+                              </span>
+                            ) : null}
+                            <button
+                              className="icon-button icon-button--bordered"
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void downloadRow(exclave);
+                              }}
+                              disabled={
+                                exclave.status === "revoked" || downloadingId === exclave.id
+                              }
+                              title={
+                                exclave.status === "revoked"
+                                  ? "Revoked exclaves cannot be downloaded"
+                                  : `Download artifact · ${formatBytes(exclave.sizeBytes)}`
+                              }
+                              aria-label={`Download ${exclave.name} artifact`}
+                            >
+                              {downloadingId === exclave.id ? (
+                                <span className="spinner spinner--tiny" />
+                              ) : (
+                                <Icon name="download" size={16} />
+                              )}
+                            </button>
+                            <button
+                              className="icon-button icon-button--bordered icon-button--danger"
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setDeleteError(null);
+                                setPendingDelete(exclave);
+                              }}
+                              title={`Delete ${exclave.name}`}
+                              aria-label={`Delete ${exclave.name}`}
+                            >
+                              <Icon name="trash" size={15} />
+                            </button>
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
                 ) : (
                   <tr>
                     <td colSpan={7}>
@@ -303,6 +386,17 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           </div>
         )}
       </section>
+
+      <ExclaveDetailDialog
+        exclave={selected}
+        onClose={() => setDetailId(null)}
+        onDownload={(exclave) => void downloadRow(exclave)}
+        downloading={downloadingId !== null}
+        onDelete={(exclave) => {
+          setDeleteError(null);
+          setPendingDelete(exclave);
+        }}
+      />
 
       <ConfirmDialog
         open={pendingDelete !== null}

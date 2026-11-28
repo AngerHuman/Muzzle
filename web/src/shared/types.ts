@@ -11,7 +11,53 @@ export interface ExclaveRecord {
   sizeBytes: number;
   downloads: number;
   revokedAt?: string;
+  /** Live presence reported by the hub; absent only in older API responses. */
+  connected?: boolean;
+  activeSessions?: number;
+  lastSeenAt?: string | null;
+  conflictCount?: number;
+  lastConflictAt?: string | null;
 }
+
+/** One session of an exclave (`GET /api/exclaves/:id/sessions`). */
+export interface ExclaveSession {
+  id: string;
+  exclaveId: string;
+  exclaveName: string;
+  connectedAt: string;
+  disconnectedAt: string | null;
+  lastHeartbeatAt: string;
+  remoteAddr: string | null;
+  userAgent: string | null;
+  closeReason: string | null;
+  durationSeconds: number | null;
+}
+
+/** The presence vocabulary the UI derives from a record's live fields. */
+export type ExclavePresenceState = "connected" | "offline" | "revoked";
+
+/**
+ * Derives the real exclave state shown in the UI: `revoked` wins over
+ * everything, then the hub's live `connected` flag, then "offline".
+ */
+export function deriveExclavePresence(exclave: ExclaveRecord): ExclavePresenceState {
+  if (exclave.status === "revoked") return "revoked";
+  return exclave.connected ? "connected" : "offline";
+}
+
+/** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
+export type AdminEvent =
+  | { type: "snapshot"; stats: unknown; exclaves: ExclaveRecord[]; sessions: unknown[] }
+  | { type: "exclave.connected"; exclave: ExclaveRecord; session: ExclaveSession }
+  | { type: "exclave.disconnected"; exclave: ExclaveRecord; session: ExclaveSession }
+  | {
+      type: "session.conflict";
+      exclave: ExclaveRecord;
+      remoteAddr: string | null;
+      occurredAt: string;
+    }
+  | { type: "exclave.revoked"; exclave: ExclaveRecord }
+  | { type: "pong"; ts: number | null; serverTime: string };
 
 export interface BuildExclaveInput {
   name: string;

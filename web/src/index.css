@@ -3150,3 +3150,135 @@ code {
   height: 32px;
   font-size: 11px;
 }
+
+/* Live exclave presence (the list pill reflects hub state, not the record flag) */
+
+.status-pill--connected {
+  border-color: rgba(94, 230, 168, 0.17);
+  background: var(--green-soft);
+  color: #82e8ba;
+}
+
+.status-pill--connected .status-dot {
+  background: var(--green);
+}
+
+.status-pill--offline {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+
+.status-pill--offline .status-dot {
+  background: var(--muted);
+  box-shadow: none;
+}
+
+.status-sub {
+  display: block;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 5px;
+  padding: 1px 7px;
+  border: 1px solid rgba(255, 189, 79, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 189, 79, 0.08);
+  color: #ffd08a;
+  font-size: 10px;
+  font-weight: 550;
+}
+
+.exclave-row {
+  cursor: pointer;
+}
+
+.exclave-row:hover td {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.exclave-row:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* Exclave detail dialog */
+
+.detail-dialog__id {
+  font-size: 11px;
+}
+
+.detail-presence {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.detail-presence__seen {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.detail-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin-bottom: 14px;
+}
+
+.detail-meta__item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.detail-meta__label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.detail-meta__value {
+  font-size: 13px;
+}
+
+.detail-conflict {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 189, 79, 0.22);
+  border-radius: 8px;
+  background: rgba(255, 189, 79, 0.07);
+  color: #ffd08a;
+  font-size: 12px;
+}
+
+.detail-sessions__head {
+  margin-bottom: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.detail-sessions__empty {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.detail-sessions__table td {
+  padding: 6px 10px;
+  font-size: 12px;
+}
