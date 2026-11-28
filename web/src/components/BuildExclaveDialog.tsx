@@ -222,10 +222,10 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
             <span className="build-progress__core">
               <Icon name="terminal" size={22} />
             </span>
-            <div className="build-progress__copy">
-              <strong>Building {name.trim()}</strong>
-              <span>Compiling a self-contained exclave with its own access token.</span>
-            </div>
+          </div>
+          <div className="build-progress__copy">
+            <strong>Building {name.trim()}</strong>
+            <span>Compiling a self-contained exclave with its own access token.</span>
           </div>
 
           <ol className="build-steps">

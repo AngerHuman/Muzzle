@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cleanup, render, submitForm, type } from "../../test/render";
+import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
 import type { SecretDraft, SecretRecord } from "../shared/types";
 import { SecretDialog } from "./SecretDialog";
 
@@ -41,12 +41,12 @@ describe("SecretDialog validation", () => {
     expect(document.querySelector(".form-error")?.textContent).toContain("needs a value");
   });
 
-  test("valid create submits a trimmed draft with note", () => {
+  test("valid create submits a trimmed draft with note", async () => {
     const { submitted } = renderDialog();
     type("#secret-key", "  media_key  ");
     type("#secret-field-value", "sk-proj-abc123");
     type("#secret-note", "  http://media.example.com:8096 ");
-    submitForm(document.body as unknown as HTMLElement);
+    await submitFormAsync(document.body as unknown as HTMLElement);
     expect(submitted.length).toBe(1);
     expect(submitted[0]?.key).toBe("media_key");
     expect(submitted[0]?.note).toBe("http://media.example.com:8096");

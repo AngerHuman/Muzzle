@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cleanup, render, submitForm, type } from "../../test/render";
+import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
 import type { BuildExclaveInput, BuildExclaveResponse } from "../shared/types";
 import { BuildExclaveDialog } from "./BuildExclaveDialog";
 
@@ -44,13 +44,14 @@ describe("BuildExclaveDialog", () => {
     expect(document.querySelector(".form-error")?.textContent).toBeTruthy();
   });
 
-  test("valid form calls onBuild with parsed input", () => {
+  test("valid form calls onBuild with parsed input", async () => {
     const { built } = renderDialog();
     type("#exclave-name", "demo-media");
     type("#server-port", "8443");
-    submitForm(document.body as unknown as HTMLElement);
+    await submitFormAsync(document.body as unknown as HTMLElement);
     expect(built.length).toBe(1);
     expect(built[0]).toMatchObject({ name: "demo-media", port: 8443, target: "bun-linux-x64" });
+    expect(document.querySelector(".download-note")?.textContent).toContain("Downloaded");
   });
 
   test("non-integer port is rejected", () => {
