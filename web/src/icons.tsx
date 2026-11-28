@@ -27,8 +27,18 @@ export type IconName =
   | "trash"
   | "x";
 
-/** Data-driven icon set: circles as [cx, cy, r], the rest as path `d` strings. */
-const ICONS: Record<IconName, { circles: [number, number, number][]; paths: string[] }> = {
+/**
+ * Data-driven icon set: circles as [cx, cy, r], rounded rects as
+ * [x, y, width, height, rx], the rest as path `d` strings.
+ */
+const ICONS: Record<
+  IconName,
+  {
+    circles: [number, number, number][];
+    rects?: [number, number, number, number, number?][];
+    paths: string[];
+  }
+> = {
   alert: { circles: [[12, 12, 9]], paths: ["M12 8v4.5", "M12 16h.01"] },
   "arrow-right": { circles: [], paths: ["M4 12h16", "m14 6 6 6-6 6"] },
   check: { circles: [], paths: ["m5 12.5 4.5 4.5L19 7"] },
@@ -60,7 +70,11 @@ const ICONS: Record<IconName, { circles: [number, number, number][]; paths: stri
   },
   info: { circles: [[12, 12, 9]], paths: ["M12 11v5", "M12 8h.01"] },
   key: { circles: [[8, 15, 4]], paths: ["m11 12 9-9", "m16.5 6.5 2 2", "m14 9 2 2"] },
-  lock: { circles: [], paths: ["M8 10V7.5a4 4 0 0 1 8 0V10", "M12 14v2"] },
+  lock: {
+    circles: [],
+    rects: [[4.5, 10, 15, 10, 2.5]],
+    paths: ["M8 10V7.5a4 4 0 0 1 8 0V10", "M12 14v2"],
+  },
   logout: {
     circles: [],
     paths: ["M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4", "M14 8l4 4-4 4", "M18 12H9"],
@@ -77,7 +91,14 @@ const ICONS: Record<IconName, { circles: [number, number, number][]; paths: stri
     ],
   },
   search: { circles: [[10.5, 10.5, 6.5]], paths: ["m15.5 15.5 4.5 4.5"] },
-  server: { circles: [], paths: ["M7 7.5h.01", "M7 16.5h.01", "M11 7.5h6", "M11 16.5h6"] },
+  server: {
+    circles: [],
+    rects: [
+      [3.5, 4, 17, 7, 2],
+      [3.5, 13, 17, 7, 2],
+    ],
+    paths: ["M7 7.5h.01", "M7 16.5h.01", "M11 7.5h6", "M11 16.5h6"],
+  },
   shield: {
     circles: [],
     paths: [
@@ -85,7 +106,11 @@ const ICONS: Record<IconName, { circles: [number, number, number][]; paths: stri
       "m8.8 11.8 2.2 2.2 4.3-4.5",
     ],
   },
-  terminal: { circles: [], paths: ["m7.5 9 3 3-3 3", "M13 15h3.5"] },
+  terminal: {
+    circles: [],
+    rects: [[3, 4.5, 18, 15, 2.5]],
+    paths: ["m7.5 9 3 3-3 3", "M13 15h3.5"],
+  },
   trash: {
     circles: [],
     paths: [
@@ -100,11 +125,21 @@ const ICONS: Record<IconName, { circles: [number, number, number][]; paths: stri
 };
 
 function iconBody(name: IconName): ReactNode {
-  const { circles, paths } = ICONS[name];
+  const { circles, rects = [], paths } = ICONS[name];
   return (
     <>
       {circles.map(([cx, cy, r]) => (
         <circle key={`c${cx}-${cy}-${r}`} cx={cx} cy={cy} r={r} />
+      ))}
+      {rects.map(([x, y, width, height, rx]) => (
+        <rect
+          key={`r${x}-${y}-${width}-${height}`}
+          x={x}
+          y={y}
+          width={width}
+          height={height}
+          rx={rx}
+        />
       ))}
       {paths.map((d) => (
         <path key={d} d={d} />

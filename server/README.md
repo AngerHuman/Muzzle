@@ -66,7 +66,7 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 │    ├─ /ws/admin ───────────► features/hub ──► server.upgrade  │
 │    └─ всё остальное ────────► features/static / SPA fallback   │
 │                                                               │
-│  core/ (config, db, http, ws, frame, tls, crypto, errors)     │
+│  core/ (config, db, http, ws, tls, crypto, errors)            │
 │  bun:sqlite (WAL, foreign_keys, busy_timeout)                 │
 │    secrets, exclaves, sessions, admin_sessions               │
 └──────────────────────────────────────────────────────────────┘
@@ -104,7 +104,8 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
    `8443`) — `transport-tcp-exclave.ts`. В `open` после TLS handshake: per-IP
    лимит, затем fingerprint peer-сертификата (`getPeerX509Certificate().fingerprint256`)
    ищется в `exclaves.cert_fingerprint`; нет/отозван → bye `4401`/`4403`.
-   Далее бинарные фреймы `uint32BE len | uint8 type | JSON` (`core/frame.ts`).
+   Далее бинарные фреймы `uint32BE len | uint8 type | JSON`
+   (`packages/protocol/src/frame.ts`).
 3. Для `/ws/admin` проверяется тот же per-IP лимит, затем cookie `muzzle_session`
    (браузерный путь из pairing-кода), `Authorization: Bearer <session token>`
    или HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.

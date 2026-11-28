@@ -36,6 +36,8 @@ RUN bun install --frozen-lockfile --production
 COPY server/src ./server/src
 COPY server/fixtures ./server/fixtures
 COPY clients/basic ./clients/basic
+# The server and the exclave build both import @muzzle/protocol at runtime.
+COPY packages/protocol ./packages/protocol
 COPY --from=web /app/web/dist ./web/dist
 
 ENV NODE_ENV=production

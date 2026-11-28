@@ -42,6 +42,21 @@ export function submitForm(container: HTMLElement): void {
   });
 }
 
+/**
+ * Fires submit and waits for the async submit handler (build → download) to
+ * settle. Use this whenever the handler awaits; the sync helper leaves React
+ * updates outside act() and triggers warnings.
+ */
+export async function submitFormAsync(container: HTMLElement): Promise<void> {
+  const form = container.querySelector("form") ?? document.querySelector("form");
+  if (!form) throw new Error("no form found");
+  await act(async () => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    // Let the handler's promise chain and the resulting state updates flush.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 /** Fires a click on the first element matching the selector. */
 export function click(selector: string, scope: ParentNode = document): void {
   const el = scope.querySelector(selector);
