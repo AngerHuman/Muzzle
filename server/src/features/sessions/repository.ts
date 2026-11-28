@@ -2,10 +2,10 @@ import type { Database } from "bun:sqlite";
 import type { NewSession, SessionFilter, SessionRow } from "./types";
 
 const SESSION_SELECT = `
-  SELECT s.id, s.enclave_id, s.connected_at, s.disconnected_at, s.last_heartbeat_at,
-         s.remote_addr, s.user_agent, s.close_reason, c.name AS enclave_name
+  SELECT s.id, s.exclave_id, s.connected_at, s.disconnected_at, s.last_heartbeat_at,
+         s.remote_addr, s.user_agent, s.close_reason, c.name AS exclave_name
   FROM sessions s
-  JOIN enclaves c ON c.id = s.enclave_id
+  JOIN exclaves c ON c.id = s.exclave_id
 `;
 
 export function insertSessionRow(
@@ -16,10 +16,10 @@ export function insertSessionRow(
 ): SessionRow {
   db.query(
     `INSERT INTO sessions
-      (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
+      (id, exclave_id, connected_at, disconnected_at, last_heartbeat_at, remote_addr,
        user_agent, close_reason)
      VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)`,
-  ).run(id, session.enclaveId, now, now, session.remoteAddr, session.userAgent);
+  ).run(id, session.exclaveId, now, now, session.remoteAddr, session.userAgent);
 
   const row = findSessionRow(db, id);
   if (!row) throw new Error("Session row disappeared after insert");
@@ -34,9 +34,9 @@ export function listSessionRows(db: Database, filter: SessionFilter): SessionRow
   const where: string[] = [];
   const values: Array<string | number> = [];
 
-  if (filter.enclaveId !== undefined) {
-    where.push("s.enclave_id = ?");
-    values.push(filter.enclaveId);
+  if (filter.exclaveId !== undefined) {
+    where.push("s.exclave_id = ?");
+    values.push(filter.exclaveId);
   }
   if (filter.active !== undefined) {
     where.push(filter.active ? "s.disconnected_at IS NULL" : "s.disconnected_at IS NOT NULL");
@@ -78,21 +78,21 @@ export function closeAllOpenSessionRows(db: Database, reason: string, now: strin
 }
 
 /**
- * Closes open session rows of one enclave that have no live socket behind
+ * Closes open session rows of one exclave that have no live socket behind
  * them (a startup-reconcile leftover); the reconnect proceeds afterwards.
  */
-export function closeOpenEnclaveSessionRows(
+export function closeOpenExclaveSessionRows(
   db: Database,
-  enclaveId: string,
+  exclaveId: string,
   reason: string,
   now: string,
 ): number {
   const result = db
     .query(
       `UPDATE sessions SET disconnected_at = ?, close_reason = ?
-       WHERE enclave_id = ? AND disconnected_at IS NULL`,
+       WHERE exclave_id = ? AND disconnected_at IS NULL`,
     )
-    .run(now, reason, enclaveId);
+    .run(now, reason, exclaveId);
   return result.changes;
 }
 

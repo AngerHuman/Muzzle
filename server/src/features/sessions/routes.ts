@@ -19,13 +19,16 @@ export function registerSessionRoutes(router: Router, deps: SessionRouteDeps): v
 }
 
 function sessionsFromQuery(db: Database, url: URL) {
-  const enclaveId = url.searchParams.get("enclaveId") ?? undefined;
+  // `enclaveId` is the pre-rename spelling; keep it working for one release
+  // instead of silently returning the unfiltered list.
+  const exclaveId =
+    url.searchParams.get("exclaveId") ?? url.searchParams.get("enclaveId") ?? undefined;
   const activeRaw = url.searchParams.get("active");
   const limitRaw = Number(url.searchParams.get("limit") ?? "100");
   const limit = Number.isInteger(limitRaw) ? limitRaw : 100;
 
   return listSessions(db, {
-    enclaveId: enclaveId || undefined,
+    exclaveId: exclaveId || undefined,
     active: activeRaw === "true" ? true : activeRaw === "false" ? false : undefined,
     limit,
   });

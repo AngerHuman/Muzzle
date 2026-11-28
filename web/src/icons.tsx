@@ -7,7 +7,7 @@ export type IconName =
   | "check-circle"
   | "chevron-down"
   | "clock"
-  | "clients"
+  | "exclaves"
   | "download"
   | "edit"
   | "eye"
@@ -55,7 +55,7 @@ const paths: Record<IconName, ReactNode> = {
       <path d="M12 7.5V12l3 2" />
     </>
   ),
-  clients: (
+  exclaves: (
     <>
       <path d="M21 8.5 12 3 3 8.5v7L12 21l9-5.5v-7Z" />
       <path d="m3.3 8.6 8.7 5.2 8.7-5.2" />

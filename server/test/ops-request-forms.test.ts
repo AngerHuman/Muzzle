@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   closeTrackedConnections,
-  connectEnclave,
+  connectExclave,
   type ErrFrame,
   type OkFrame,
   opResponse,
@@ -24,7 +24,7 @@ afterEach(async () => {
 });
 
 async function connect(): Promise<TcpConnection> {
-  const { connection } = await connectEnclave(ctx);
+  const { connection } = await connectExclave(ctx);
   return trackConnection(connection);
 }
 

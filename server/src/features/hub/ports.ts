@@ -1,11 +1,11 @@
 import type { AppContext } from "../../core/context";
-import type { EnclaveOpsHandler as CoreEnclaveOpsHandler, OpsPeer } from "../../core/ops";
+import type { ExclaveOpsHandler as CoreExclaveOpsHandler, OpsPeer } from "../../core/ops";
 import type { CloseReason } from "./types";
 
-export type { EnclaveOpsDescriptor, EnclaveOpsLimits } from "../../core/ops";
+export type { ExclaveOpsDescriptor, ExclaveOpsLimits } from "../../core/ops";
 
-export interface EnclaveIdentity {
-  enclaveId: string;
+export interface ExclaveIdentity {
+  exclaveId: string;
   remoteAddr: string | null;
   userAgent: string | null;
   /** Ambient per-socket context, re-entered in every WS event handler. */
@@ -16,8 +16,8 @@ export interface EnclaveIdentity {
  * Live connection as the domain sees it. No Bun types, no `.ws`: the WS
  * mechanics live in the adapter that created this object.
  */
-export interface EnclaveConnection extends OpsPeer {
-  readonly identity: EnclaveIdentity;
+export interface ExclaveConnection extends OpsPeer {
+  readonly identity: ExclaveIdentity;
   /** Set by the hub once the session row exists (`admit`). */
   sessionId: string;
   lastActivity: number;
@@ -37,18 +37,18 @@ export interface EnclaveConnection extends OpsPeer {
 export type AdmitDecision = { type: "accept" } | { type: "conflict" };
 
 /** The hub routes op messages to this handler; it never closes sockets. */
-export type EnclaveOpsHandler = CoreEnclaveOpsHandler<EnclaveConnection>;
+export type ExclaveOpsHandler = CoreExclaveOpsHandler<ExclaveConnection>;
 
-export interface EnclaveTransportEvents {
-  /** Slot arbitration happens here: one live connection per enclave. */
-  admit(conn: EnclaveConnection): AdmitDecision;
-  message(conn: EnclaveConnection, payload: Record<string, unknown>): void;
+export interface ExclaveTransportEvents {
+  /** Slot arbitration happens here: one live connection per exclave. */
+  admit(conn: ExclaveConnection): AdmitDecision;
+  message(conn: ExclaveConnection, payload: Record<string, unknown>): void;
   /** A pre-parse frame over the cap; the ops handler owns the error frame. */
-  oversize(conn: EnclaveConnection, bytes: number): void;
+  oversize(conn: ExclaveConnection, bytes: number): void;
   /** A liveness signal that is not a domain message (WS pong frames today). */
-  heartbeat(conn: EnclaveConnection): void;
+  heartbeat(conn: ExclaveConnection): void;
   /** The adapter already mapped the observed close code to a reason. */
-  closed(conn: EnclaveConnection, reason: CloseReason): void;
+  closed(conn: ExclaveConnection, reason: CloseReason): void;
 }
 
 export interface AdminChannel {

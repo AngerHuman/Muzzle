@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
-import type { EnclaveOpsDescriptor, EnclaveOpsHandler, OpsPeer } from "../../core/ops";
+import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpsPeer } from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import {
   listSecretSummaries,
@@ -11,18 +11,18 @@ import {
 import { parseSecretKey } from "./validation";
 
 /**
- * The M2 op envelope over an enclave WS session (docs/protocol-v1.md "Ops v1"):
+ * The M2 op envelope over an exclave WS session (docs/protocol-v1.md "Ops v1"):
  *
- *   enclave → server  {"type":"op","opId":1,"method":"secrets.get","params":{...}}
- *   server → enclave  {"type":"ok","opId":1,"result":{...}}
- *   server → enclave  {"type":"err","opId":1,"code":"…","message":"…","details":{…}}
+ *   exclave → server  {"type":"op","opId":1,"method":"secrets.get","params":{...}}
+ *   server → exclave  {"type":"ok","opId":1,"result":{...}}
+ *   server → exclave  {"type":"err","opId":1,"code":"…","message":"…","details":{…}}
  *
  * Exactly one response per op. Unknown methods, bad schemas and rate-limit
  * rejections answer with `err`; the connection is never closed from this path —
  * only the hub's frozen CloseReason table closes sockets.
  */
 
-const ENCLAVE_PROTOCOL_VERSION = 1;
+const EXCLAVE_PROTOCOL_VERSION = 1;
 const MAX_OP_ID = 2 ** 31 - 1;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 // The 128 KiB frame cap dominates in practice: 1024-char commands and 128 args
@@ -73,7 +73,7 @@ interface OpContext {
   params: Record<string, unknown>;
 }
 
-/** Sliding rate window per enclave id (same shape as `Auth.failedAttempts`). */
+/** Sliding rate window per exclave id (same shape as `Auth.failedAttempts`). */
 type OpWindows = Map<string, number[]>;
 
 function parseOpId(raw: unknown): number | null {
@@ -85,14 +85,14 @@ function parseOpId(raw: unknown): number | null {
 function recentOps(
   opWindows: OpWindows,
   windowMs: number,
-  enclaveId: string,
+  exclaveId: string,
   now: number,
 ): number[] {
-  const timestamps = opWindows.get(enclaveId) ?? [];
+  const timestamps = opWindows.get(exclaveId) ?? [];
   const recent = timestamps.filter((timestamp) => now - timestamp < windowMs);
 
-  if (recent.length === 0) opWindows.delete(enclaveId);
-  else opWindows.set(enclaveId, recent);
+  if (recent.length === 0) opWindows.delete(exclaveId);
+  else opWindows.set(exclaveId, recent);
 
   return recent;
 }
@@ -104,11 +104,11 @@ function rateGate(
   conn: OpsPeer,
   now: number,
 ): number | null {
-  const enclaveId = conn.identity.enclaveId;
-  const recent = recentOps(opWindows, config.opsWindowMs, enclaveId, now);
+  const exclaveId = conn.identity.exclaveId;
+  const recent = recentOps(opWindows, config.opsWindowMs, exclaveId, now);
 
   if (recent.length < config.opsLimit) {
-    opWindows.set(enclaveId, [...recent, now]);
+    opWindows.set(exclaveId, [...recent, now]);
     return null;
   }
 
@@ -342,9 +342,9 @@ function handleOps(
   }
 }
 
-function describeOps(config: ServerConfig): EnclaveOpsDescriptor {
+function describeOps(config: ServerConfig): ExclaveOpsDescriptor {
   return {
-    protocolVersion: ENCLAVE_PROTOCOL_VERSION,
+    protocolVersion: EXCLAVE_PROTOCOL_VERSION,
     capabilities: [...OPS_METHOD_NAMES],
     limits: {
       maxOpFrameBytes: config.opsFrameBytes,
@@ -356,7 +356,7 @@ function describeOps(config: ServerConfig): EnclaveOpsDescriptor {
   };
 }
 
-export function createSecretsOpsHandler(db: Database, config: ServerConfig): EnclaveOpsHandler {
+export function createSecretsOpsHandler(db: Database, config: ServerConfig): ExclaveOpsHandler {
   const opWindows: OpWindows = new Map();
 
   return {

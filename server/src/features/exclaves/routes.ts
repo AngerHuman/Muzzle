@@ -10,111 +10,111 @@ import { type Auth, requireAdmin } from "../auth";
 import { listSessions } from "../sessions";
 import { BuildQueue, buildArtifact, removeIfPresent } from "./build";
 import {
-  createEnclaveCredentials,
-  deleteEnclaveRow,
-  getEnclaveRecord,
-  getEnclaveRow,
-  getEnclaveRowByName,
+  createExclaveCredentials,
+  deleteExclaveRow,
+  getExclaveRecord,
+  getExclaveRow,
+  getExclaveRowByName,
   incrementDownloads,
-  insertEnclave,
-  listEnclaves,
-  revokeEnclave as revokeEnclaveRow,
-  toEnclaveRecord,
+  insertExclave,
+  listExclaves,
+  revokeExclave as revokeExclaveRow,
+  toExclaveRecord,
 } from "./service";
-import type { BuildEnclaveResponse, EnclaveRecord, PresenceSource } from "./types";
+import type { BuildExclaveResponse, ExclaveRecord, PresenceSource } from "./types";
 import { validateBuildInput } from "./validation";
 
-/** The parts of the WS hub the enclaves feature is allowed to use. */
-export interface EnclaveRuntime extends PresenceSource {
-  revokeEnclave(enclaveId: string): void;
+/** The parts of the WS hub the exclaves feature is allowed to use. */
+export interface ExclaveRuntime extends PresenceSource {
+  revokeExclave(exclaveId: string): void;
 }
 
-export interface EnclaveRouteDeps {
+export interface ExclaveRouteDeps {
   config: ServerConfig;
   db: Database;
   auth: Auth;
   buildQueue: BuildQueue;
-  runtime: EnclaveRuntime;
-  /** Server TLS certificate; its PEM is pinned into every built enclave binary. */
+  runtime: ExclaveRuntime;
+  /** Server TLS certificate; its PEM is pinned into every built exclave binary. */
   serverCertificate: ServerCertificate;
-  /** Bound enclave mTLS TCP port; embedded into every built enclave binary. */
-  enclaveTcpPort: number;
+  /** Bound exclave mTLS TCP port; embedded into every built exclave binary. */
+  exclaveTcpPort: number;
 }
 
-export function registerEnclaveRoutes(router: Router, deps: EnclaveRouteDeps): void {
-  router.add("/api/enclaves", {
+export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): void {
+  router.add("/api/exclaves", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return json(listEnclaves(deps.db, deps.runtime));
+      return json(listExclaves(deps.db, deps.runtime));
     },
   });
 
-  router.add("/api/enclaves/build", {
+  router.add("/api/exclaves/build", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return buildEnclave(req, deps);
+      return buildExclave(req, deps);
     },
   });
 
-  router.add("/api/enclaves/:id/download", {
+  router.add("/api/exclaves/:id/download", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return downloadEnclave(decodeParam(ctx.params.id), deps);
+      return downloadExclave(decodeParam(ctx.params.id), deps);
     },
   });
 
-  router.add("/api/enclaves/:id/revoke", {
+  router.add("/api/exclaves/:id/revoke", {
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      const record = await revokeEnclave(decodeParam(ctx.params.id), deps);
+      const record = await revokeExclave(decodeParam(ctx.params.id), deps);
       return json(record);
     },
   });
 
-  router.add("/api/enclaves/:id/sessions", {
+  router.add("/api/exclaves/:id/sessions", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const id = decodeParam(ctx.params.id);
-      const enclave = getEnclaveRow(deps.db, id);
-      if (!enclave) return errorJson("Enclave not found.", 404);
-      return json(listSessions(deps.db, { enclaveId: id, limit: 100 }));
+      const exclave = getExclaveRow(deps.db, id);
+      if (!exclave) return errorJson("Exclave not found.", 404);
+      return json(listSessions(deps.db, { exclaveId: id, limit: 100 }));
     },
   });
 
-  router.add("/api/enclaves/:id", {
+  router.add("/api/exclaves/:id", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      const record = getEnclaveRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
-      if (!record) return errorJson("Enclave not found.", 404);
+      const record = getExclaveRecord(deps.db, decodeParam(ctx.params.id), deps.runtime);
+      if (!record) return errorJson("Exclave not found.", 404);
       return json(record);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      await deleteEnclave(decodeParam(ctx.params.id), deps);
+      await deleteExclave(decodeParam(ctx.params.id), deps);
       return empty(204);
     },
   });
 }
 
-async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Response> {
+async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Response> {
   const input = validateBuildInput(await readJsonObject(req));
 
-  if (getEnclaveRowByName(deps.db, input.name)) {
-    return errorJson(`An enclave named "${input.name}" already exists.`, 409);
+  if (getExclaveRowByName(deps.db, input.name)) {
+    return errorJson(`An exclave named "${input.name}" already exists.`, 409);
   }
 
-  const credentials = await createEnclaveCredentials(input.name, input.target);
+  const credentials = await createExclaveCredentials(input.name, input.target);
   const createdAt = new Date().toISOString();
   const artifactPath = join(deps.config.artifactDir, credentials.fileName);
 
   const size = await deps.buildQueue.run(() =>
     buildArtifact({
       config: deps.config,
-      enclaveId: credentials.id,
+      exclaveId: credentials.id,
       name: input.name,
       target: input.target,
       baseUrl: input.baseUrl,
-      enclaveTcpPort: deps.enclaveTcpPort,
+      exclaveTcpPort: deps.exclaveTcpPort,
       clientCert: credentials.clientCert,
       clientKey: credentials.clientKey,
       serverCertPem: deps.serverCertificate.certPem,
@@ -124,7 +124,7 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
   );
 
   try {
-    const row = insertEnclave(deps.db, {
+    const row = insertExclave(deps.db, {
       id: credentials.id,
       name: input.name,
       tokenHash: credentials.tokenHash,
@@ -137,9 +137,9 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
       createdAt,
     });
 
-    const body: BuildEnclaveResponse = {
+    const body: BuildExclaveResponse = {
       // The row was inserted by this very request, so its presence is empty.
-      enclave: toEnclaveRecord(row, deps.runtime.getPresence(row.id)),
+      exclave: toExclaveRecord(row, deps.runtime.getPresence(row.id)),
       fileName: credentials.fileName,
     };
 
@@ -147,17 +147,17 @@ async function buildEnclave(req: Request, deps: EnclaveRouteDeps): Promise<Respo
   } catch (error) {
     removeIfPresent(artifactPath);
     if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
-      return errorJson(`An enclave named "${input.name}" already exists.`, 409);
+      return errorJson(`An exclave named "${input.name}" already exists.`, 409);
     }
     throw error;
   }
 }
 
-async function downloadEnclave(id: string, deps: EnclaveRouteDeps): Promise<Response> {
-  const row = getEnclaveRow(deps.db, id);
-  if (!row) return errorJson("Enclave not found.", 404);
+async function downloadExclave(id: string, deps: ExclaveRouteDeps): Promise<Response> {
+  const row = getExclaveRow(deps.db, id);
+  if (!row) return errorJson("Exclave not found.", 404);
   if (row.revoked_at) {
-    return errorJson("This enclave has been revoked and cannot be downloaded.", 410);
+    return errorJson("This exclave has been revoked and cannot be downloaded.", 410);
   }
   if (!row.artifact_path) return errorJson("Artifact not found.", 404);
 
@@ -176,30 +176,30 @@ async function downloadEnclave(id: string, deps: EnclaveRouteDeps): Promise<Resp
   });
 }
 
-async function revokeEnclave(id: string, deps: EnclaveRouteDeps): Promise<EnclaveRecord> {
-  const row = getEnclaveRow(deps.db, id);
-  if (!row) throw new HttpError(404, "Enclave not found.");
+async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<ExclaveRecord> {
+  const row = getExclaveRow(deps.db, id);
+  if (!row) throw new HttpError(404, "Exclave not found.");
 
-  if (revokeEnclaveRow(deps.db, id)) {
-    deps.runtime.revokeEnclave(id);
+  if (revokeExclaveRow(deps.db, id)) {
+    deps.runtime.revokeExclave(id);
   }
 
-  const record = getEnclaveRecord(deps.db, id, deps.runtime);
-  if (!record) throw new HttpError(404, "Enclave not found.");
+  const record = getExclaveRecord(deps.db, id, deps.runtime);
+  if (!record) throw new HttpError(404, "Exclave not found.");
   return record;
 }
 
 /**
  * Hard delete: the row (sessions cascade), the stored artifact and any live
- * session all go away. Unlike revoke, a rebuilt enclave may reuse the name.
+ * session all go away. Unlike revoke, a rebuilt exclave may reuse the name.
  */
-async function deleteEnclave(id: string, deps: EnclaveRouteDeps): Promise<void> {
-  const row = getEnclaveRow(deps.db, id);
-  if (!row) throw new HttpError(404, "Enclave not found.");
+async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> {
+  const row = getExclaveRow(deps.db, id);
+  if (!row) throw new HttpError(404, "Exclave not found.");
 
   // Kick the live socket first (no-op without one), then remove the row so
   // the connection cannot re-admit itself during the delete.
-  deps.runtime.revokeEnclave(id);
-  if (!deleteEnclaveRow(deps.db, id)) throw new HttpError(404, "Enclave not found.");
+  deps.runtime.revokeExclave(id);
+  if (!deleteExclaveRow(deps.db, id)) throw new HttpError(404, "Exclave not found.");
   if (row.artifact_path) removeIfPresent(row.artifact_path);
 }

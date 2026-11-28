@@ -1,4 +1,4 @@
-export type EnclaveStatus = "active" | "revoked";
+export type ExclaveStatus = "active" | "revoked";
 
 export const BUILD_TARGETS = [
   "bun-linux-x64",
@@ -14,14 +14,14 @@ export function isBuildTarget(value: unknown): value is BuildTarget {
   return typeof value === "string" && (BUILD_TARGETS as readonly string[]).includes(value);
 }
 
-export interface EnclaveRecord {
+export interface ExclaveRecord {
   id: string;
   name: string;
   token: string;
   baseUrl: string;
   target: BuildTarget;
   createdAt: string;
-  status: EnclaveStatus;
+  status: ExclaveStatus;
   sizeBytes: number;
   downloads: number;
   revokedAt?: string;
@@ -32,18 +32,18 @@ export interface EnclaveRecord {
   lastConflictAt: string | null;
 }
 
-export interface BuildEnclaveResponse {
-  enclave: EnclaveRecord;
+export interface BuildExclaveResponse {
+  exclave: ExclaveRecord;
   fileName: string;
 }
 
-export interface EnclavePresence {
+export interface ExclavePresence {
   connected: boolean;
   activeSessions: number;
   lastSeenAt: string | null;
 }
 
-export interface EnclaveRow {
+export interface ExclaveRow {
   id: string;
   name: string;
   token_hash: string;
@@ -61,10 +61,10 @@ export interface EnclaveRow {
 }
 
 export interface PresenceSource {
-  getPresence(enclaveId: string): EnclavePresence;
+  getPresence(exclaveId: string): ExclavePresence;
 }
 
-export interface NewEnclaveRow {
+export interface NewExclaveRow {
   id: string;
   name: string;
   tokenHash: string;
@@ -77,12 +77,12 @@ export interface NewEnclaveRow {
   createdAt: string;
 }
 
-export interface EnclaveCredentials {
+export interface ExclaveCredentials {
   id: string;
   token: string;
   tokenHash: string;
   tokenPrefix: string;
-  /** Self-signed Ed25519 client certificate (PEM) for the enclave TCP channel. */
+  /** Self-signed Ed25519 client certificate (PEM) for the exclave TCP channel. */
   clientCert: string;
   /** PKCS#8 PEM private key matching `clientCert`; embedded in the binary at build time. */
   clientKey: string;

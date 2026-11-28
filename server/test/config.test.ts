@@ -53,7 +53,7 @@ describe("configuration", () => {
     const config = loadConfig(
       {
         port: 0,
-        enclaveTcpPort: 0,
+        exclaveTcpPort: 0,
         password: "override",
         dbPath: ":memory:",
         staticDir: "/tmp/static",
@@ -145,5 +145,35 @@ describe("configuration", () => {
 
     const override = loadConfig({ opsLimit: 3 }, { MUZZLE_OPS_LIMIT: "99" });
     expect(override.opsLimit).toBe(3);
+  });
+
+  test("legacy enclave TCP env names still work and warn", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const legacy = loadConfig(
+        {},
+        { MUZZLE_ENCLAVE_TCP_PORT: "9443", MUZZLE_ENCLAVE_TCP_HOST: "127.0.0.1" },
+      );
+      expect(legacy.exclaveTcpPort).toBe(9443);
+      expect(legacy.exclaveTcpHost).toBe("127.0.0.1");
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings.some((line) => line.includes("MUZZLE_ENCLAVE_TCP_PORT"))).toBe(true);
+    expect(warnings.some((line) => line.includes("MUZZLE_ENCLAVE_TCP_HOST"))).toBe(true);
+
+    const current = loadConfig(
+      {},
+      {
+        MUZZLE_EXCLAVE_TCP_PORT: "9444",
+        MUZZLE_ENCLAVE_TCP_PORT: "9443",
+        MUZZLE_EXCLAVE_TCP_HOST: "10.0.0.1",
+        MUZZLE_ENCLAVE_TCP_HOST: "127.0.0.1",
+      },
+    );
+    expect(current.exclaveTcpPort).toBe(9444);
+    expect(current.exclaveTcpHost).toBe("10.0.0.1");
   });
 });

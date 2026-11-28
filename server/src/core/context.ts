@@ -3,8 +3,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export interface AppContext {
   kind: "http" | "ws";
   requestId: string;
-  /** WS only: the enclave/session this socket belongs to. */
-  enclaveId?: string;
+  /** WS only: the exclave/session this socket belongs to. */
+  exclaveId?: string;
   sessionId?: string;
 }
 

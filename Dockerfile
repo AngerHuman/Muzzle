@@ -37,12 +37,12 @@ COPY --from=web /app/web/dist ./web/dist
 
 ENV NODE_ENV=production
 ENV API_PORT=8081
-ENV MUZZLE_ENCLAVE_TCP_PORT=8443
+ENV MUZZLE_EXCLAVE_TCP_PORT=8443
 ENV MUZZLE_DB_PATH=/app/data/muzzle.db
 ENV MUZZLE_ARTIFACT_DIR=/app/data/artifacts
 ENV MUZZLE_STATIC_DIR=/app/web/dist
 
-# 8081 = HTTP/REST + /ws/admin; 8443 = enclave mTLS TCP channel (muzzle-tcp-v1).
+# 8081 = HTTP/REST + /ws/admin; 8443 = exclave mTLS TCP channel (muzzle-tcp-v1).
 # No openssl needed: self-signed Ed25519 certs are generated in-process.
 EXPOSE 8081 8443
 

@@ -6,7 +6,7 @@ services:
       - "8443:8443"
     environment:
       API_PORT: "8081"
-      MUZZLE_ENCLAVE_TCP_PORT: "8443"
+      MUZZLE_EXCLAVE_TCP_PORT: "8443"
       MUZZLE_DB_PATH: "/app/data/muzzle.db"
       MUZZLE_ARTIFACT_DIR: "/app/data/artifacts"
       MUZZLE_STATIC_DIR: "/app/web/dist"

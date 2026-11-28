@@ -1,5 +1,5 @@
 import type { Config } from "../config";
-import type { EnclaveSession } from "../enclave/session";
+import type { ExclaveSession } from "../exclave/session";
 import {
   Api,
   assertValidField,
@@ -9,7 +9,7 @@ import {
 } from ".";
 
 /**
- * Secrets ops over the live enclave TCP session (docs/protocol-v1.md "Ops v1").
+ * Secrets ops over the live exclave TCP session (docs/protocol-v1.md "Ops v1").
  *
  * One `op` frame per call, exactly one `ok`/`err` back, matched by `opId`.
  * No caching: every tool call pays a fresh round-trip, and every failure mode
@@ -37,7 +37,7 @@ export class TcpApi extends Api {
 
   constructor(
     config: Config,
-    private readonly session: EnclaveSession,
+    private readonly session: ExclaveSession,
     options: TcpApiOptions = {},
   ) {
     super(config);
@@ -48,7 +48,7 @@ export class TcpApi extends Api {
       if (change.state === "ready") return;
       const reason =
         change.closeCode !== undefined ? `close ${change.closeCode}` : `state=${change.state}`;
-      this.rejectAll(`muzzle: enclave session lost (${reason})`);
+      this.rejectAll(`muzzle: exclave session lost (${reason})`);
     });
   }
 
@@ -100,7 +100,7 @@ export class TcpApi extends Api {
   ): Promise<Record<string, unknown>> {
     const state = this.session.state();
     if (state !== "ready") {
-      return Promise.reject(new Error(`muzzle: enclave session down (state=${state})`));
+      return Promise.reject(new Error(`muzzle: exclave session down (state=${state})`));
     }
     if (!this.session.hasSecretsProtocol()) {
       return Promise.reject(new Error("muzzle: server has no secrets protocol"));
@@ -142,7 +142,7 @@ export class TcpApi extends Api {
       if (!this.session.send(frame)) {
         clearTimeout(timer);
         this.pending.delete(opId);
-        reject(new Error("muzzle: enclave session lost (send failed)"));
+        reject(new Error("muzzle: exclave session lost (send failed)"));
       }
     });
   }

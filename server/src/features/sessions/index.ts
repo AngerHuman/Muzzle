@@ -1,7 +1,7 @@
 export { registerSessionRoutes } from "./routes";
 export {
   closeAllOpenSessions,
-  closeOpenEnclaveSessions,
+  closeOpenExclaveSessions,
   closeSession,
   countSessions,
   createSession,

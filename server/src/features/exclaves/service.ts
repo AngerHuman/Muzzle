@@ -2,22 +2,22 @@ import type { Database } from "bun:sqlite";
 import { randomHex, sha256Hex } from "../../core/crypto";
 import { generateSelfSignedCert } from "../../core/tls";
 import {
-  getEnclaveRow,
+  getExclaveRow,
   latestHeartbeatFor,
   latestHeartbeatMap,
-  listEnclaveRows,
+  listExclaveRows,
 } from "./repository";
 import {
   type BuildTarget,
-  type EnclaveCredentials,
-  type EnclavePresence,
-  type EnclaveRecord,
-  type EnclaveRow,
-  type EnclaveStatus,
+  type ExclaveCredentials,
+  type ExclavePresence,
+  type ExclaveRecord,
+  type ExclaveRow,
+  type ExclaveStatus,
   type PresenceSource,
 } from "./types";
 
-const EMPTY_PRESENCE: EnclavePresence = {
+const EMPTY_PRESENCE: ExclavePresence = {
   connected: false,
   activeSessions: 0,
   lastSeenAt: null,
@@ -27,14 +27,14 @@ export function artifactFileName(name: string, tokenPrefix: string, target: Buil
   return `muzzle-${name}-${tokenPrefix}${target === "bun-windows-x64" ? ".exe" : ""}`;
 }
 
-export async function createEnclaveCredentials(
+export async function createExclaveCredentials(
   name: string,
   target: BuildTarget,
-): Promise<EnclaveCredentials> {
-  const token = `ag_live_${randomHex(24)}`;
+): Promise<ExclaveCredentials> {
+  const token = `ex_live_${randomHex(24)}`;
   const tokenPrefix = token.slice(-8);
-  const id = `cl_${randomHex(4)}`;
-  // mTLS identity: a self-signed Ed25519 client certificate per enclave. Only
+  const id = `ex_${randomHex(4)}`;
+  // mTLS identity: a self-signed Ed25519 client certificate per exclave. Only
   // its fingerprint is stored server-side; the private key is embedded in the
   // built binary and never leaves this process otherwise.
   const client = generateSelfSignedCert({ cn: id, days: 3650 });
@@ -51,12 +51,12 @@ export async function createEnclaveCredentials(
   };
 }
 
-export function toEnclaveRecord(
-  row: EnclaveRow,
-  presence: EnclavePresence = EMPTY_PRESENCE,
+export function toExclaveRecord(
+  row: ExclaveRow,
+  presence: ExclavePresence = EMPTY_PRESENCE,
   fallbackLastSeen: string | null = null,
-): EnclaveRecord {
-  const status: EnclaveStatus = row.revoked_at ? "revoked" : "active";
+): ExclaveRecord {
+  const status: ExclaveStatus = row.revoked_at ? "revoked" : "active";
 
   return {
     id: row.id,
@@ -77,10 +77,10 @@ export function toEnclaveRecord(
   };
 }
 
-export function listEnclaves(db: Database, presence?: PresenceSource): EnclaveRecord[] {
+export function listExclaves(db: Database, presence?: PresenceSource): ExclaveRecord[] {
   const lastSeen = latestHeartbeatMap(db);
-  return listEnclaveRows(db).map((row) =>
-    toEnclaveRecord(
+  return listExclaveRows(db).map((row) =>
+    toExclaveRecord(
       row,
       presence?.getPresence(row.id) ?? EMPTY_PRESENCE,
       lastSeen.get(row.id) ?? null,
@@ -88,15 +88,15 @@ export function listEnclaves(db: Database, presence?: PresenceSource): EnclaveRe
   );
 }
 
-export function getEnclaveRecord(
+export function getExclaveRecord(
   db: Database,
   id: string,
   presence?: PresenceSource,
-): EnclaveRecord | undefined {
-  const row = getEnclaveRow(db, id);
+): ExclaveRecord | undefined {
+  const row = getExclaveRow(db, id);
   if (!row) return undefined;
 
-  return toEnclaveRecord(
+  return toExclaveRecord(
     row,
     presence?.getPresence(id) ?? EMPTY_PRESENCE,
     latestHeartbeatFor(db, id),
@@ -104,14 +104,14 @@ export function getEnclaveRecord(
 }
 
 export {
-  countEnclaves,
-  deleteEnclaveRow,
-  getEnclaveRow,
-  getEnclaveRowByCertFingerprint,
-  getEnclaveRowByName,
-  getEnclaveRowByTokenHash,
+  countExclaves,
+  deleteExclaveRow,
+  getExclaveRow,
+  getExclaveRowByCertFingerprint,
+  getExclaveRowByName,
+  getExclaveRowByTokenHash,
   incrementDownloads,
-  insertEnclave,
+  insertExclave,
   recordConflict,
-  revokeEnclave,
+  revokeExclave,
 } from "./repository";

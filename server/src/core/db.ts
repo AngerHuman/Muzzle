@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS secrets (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS enclaves (
+CREATE TABLE IF NOT EXISTS exclaves (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
   token_hash TEXT NOT NULL UNIQUE,
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS enclaves (
 
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
-  enclave_id TEXT NOT NULL REFERENCES enclaves(id) ON DELETE CASCADE,
+  exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
   connected_at TEXT NOT NULL,
   disconnected_at TEXT,
   last_heartbeat_at TEXT NOT NULL,
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_agent TEXT,
   close_reason TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_enclave ON sessions(enclave_id, connected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_exclave ON sessions(exclave_id, connected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(disconnected_at) WHERE disconnected_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS admin_sessions (
@@ -102,6 +102,60 @@ function migrateSecretsTable(db: Database): void {
   db.exec("ALTER TABLE secrets DROP COLUMN value");
 }
 
+function tableNames(db: Database): Set<string> {
+  return new Set(
+    (
+      db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+    ).map((row) => row.name),
+  );
+}
+
+function columnNames(db: Database, table: string): Set<string> {
+  return new Set(
+    (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+}
+
+/**
+ * Renames the pre-exclave schema (`enclaves` table, `sessions.enclave_id`)
+ * in place — SQLite rewrites the foreign-key and index references on RENAME.
+ * Runs BEFORE `SCHEMA` so an old database never ends up with an empty `exclaves`
+ * table next to the legacy `enclaves` one. Fresh databases skip it entirely.
+ *
+ * Every step is checked independently and the whole rename is one transaction:
+ * SQLite DDL is transactional, so a crash mid-migration rolls back cleanly
+ * instead of leaving a half-renamed database that cannot boot. A database that
+ * was migrated and then opened by a pre-exclave binary gets both tables (the
+ * old binary recreates an empty `enclaves`); that state is ambiguous, so it
+ * fails with recovery instructions rather than guessing.
+ */
+function migrateExclavesTable(db: Database): void {
+  const tables = tableNames(db);
+  if (tables.has("enclaves") && tables.has("exclaves")) {
+    throw new Error(
+      "Database has both `enclaves` and `exclaves` tables. This usually means it was " +
+        "migrated to the exclave naming and then opened by a pre-exclave binary. Back up " +
+        "the database, merge or drop the stale `enclaves` table manually, then start again.",
+    );
+  }
+  const hasLegacyTable = tables.has("enclaves");
+  const hasLegacyColumn = columnNames(db, "sessions").has("enclave_id");
+  if (!hasLegacyTable && !hasLegacyColumn) return;
+
+  db.transaction(() => {
+    if (hasLegacyTable) {
+      db.exec("ALTER TABLE enclaves RENAME TO exclaves");
+    }
+    if (columnNames(db, "sessions").has("enclave_id")) {
+      db.exec("ALTER TABLE sessions RENAME COLUMN enclave_id TO exclave_id");
+    }
+    // The old index name is dropped; SCHEMA recreates it as idx_sessions_exclave.
+    db.exec("DROP INDEX IF EXISTS idx_sessions_enclave");
+  })();
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -111,12 +165,13 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
+  migrateExclavesTable(db);
   db.exec(SCHEMA);
   migrateSecretsTable(db);
   return db;
 }
 
-function countRows(db: Database, table: "secrets" | "enclaves" | "sessions"): number {
+function countRows(db: Database, table: "secrets" | "exclaves" | "sessions"): number {
   const row = db.query(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number } | null;
   return row?.count ?? 0;
 }
@@ -124,7 +179,7 @@ function countRows(db: Database, table: "secrets" | "enclaves" | "sessions"): nu
 export function isDatabaseEmpty(db: Database): boolean {
   return (
     countRows(db, "secrets") === 0 &&
-    countRows(db, "enclaves") === 0 &&
+    countRows(db, "exclaves") === 0 &&
     countRows(db, "sessions") === 0
   );
 }
