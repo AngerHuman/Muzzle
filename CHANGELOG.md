@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## Unreleased — codebase diet (`fixes/codebase-diet`)
+
+- Общий workspace `@muzzle/protocol` (`frame`, `x509`): сервер, exclave-клиент,
+  e2e и bench больше не держат копии.
+- Демо-данные seed вынесены в `server/fixtures/demo.json`.
+- Web-консоль: общий `DialogShell`, data-driven иконки, первые unit-тесты
+  (happy-dom + `bun test`).
+- `clients/basic`: политика close-кодов одной таблицей.
+- Docker: runtime-стадия копирует `packages/protocol` и `server/fixtures`
+  (иначе образ собирался, но не стартовал); добавлен smoke-workflow, который
+  поднимает контейнер и проверяет `/api/health` и сборку артефакта.
+
 ## Unreleased — exclave naming (`fixes/exclave-naming`)
 
 BREAKING: `enclave` переименован в `exclave` во всём: таблица `exclaves`,

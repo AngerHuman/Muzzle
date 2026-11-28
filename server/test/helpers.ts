@@ -2,14 +2,14 @@ import { afterAll, beforeAll, beforeEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServerConfig } from "../src/core/config";
 import {
   encodeFrame,
   FRAME_BYE,
   FrameParser,
   FrameTooLarge,
   frameTypeForPayload,
-} from "../src/core/frame";
+} from "@muzzle/protocol/frame";
+import type { ServerConfig } from "../src/core/config";
 import type { BuildExclaveResponse, ExclaveRecord } from "../src/features/exclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
 

@@ -2,6 +2,9 @@
   "name": "@muzzle/scripts",
   "private": true,
   "type": "module",
+  "dependencies": {
+    "@muzzle/protocol": "workspace:*"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
   }

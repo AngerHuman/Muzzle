@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "@muzzle/protocol/frame";
+import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
 import { TcpApi } from "../api/tcp";
-import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "./frame";
 import {
   createDefaultBackoff,
   createExclaveSession,
@@ -8,7 +9,6 @@ import {
   type ExclaveSession,
   parseStaleFromCloseReason,
 } from "./session";
-import { createSelfSignedEd25519Cert } from "./x509";
 
 /** Self-signed Ed25519 cert, generated in-process (same code as the server). */
 function makeCert(cn: string, sans?: string[]): { certPem: string; keyPem: string } {
