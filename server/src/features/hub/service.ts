@@ -8,6 +8,7 @@ import {
   type PresenceSource,
   recordConflict,
 } from "../exclaves";
+import { runOpLogged } from "../logs";
 import {
   closeAllOpenSessions,
   closeOpenExclaveSessions,
@@ -186,7 +187,9 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     }
 
     if (payload.type === "op" && this.ops) {
-      this.ops.handle(connection, payload);
+      const ops = this.ops;
+      // Every op frame is recorded in ops_log (request side only) before dispatch.
+      runOpLogged(this.db, connection, payload, (peer) => ops.handle(peer, payload));
       return;
     }
     // Unknown payload types are ignored (deny-by-default), and the ops path
