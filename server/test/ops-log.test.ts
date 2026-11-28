@@ -49,9 +49,9 @@ describe("ops log", () => {
       status: "ok",
       errorCode: null,
     });
-    expect(list?.params).toEqual({});
+    expect(list?.params).toBe("{}");
     expect(get).toMatchObject({ exclaveId, status: "err", errorCode: "not_found" });
-    expect(get?.params).toEqual({ key: "missing_key" });
+    expect(get?.params).toBe('{"key":"missing_key"}'); // stored text, as the agent sent it
     expect(typeof get?.durationMs).toBe("number");
     expect(typeof get?.sessionId).toBe("string");
     expect(get?.opId).toBe(2);
@@ -146,7 +146,7 @@ describe("ops log", () => {
 
     const inject = logs.find((entry) => entry.method === "secrets.inject");
     expect(inject?.paramsTruncated).toBe(true);
-    expect(JSON.stringify(inject?.params ?? {}).length).toBeLessThanOrEqual(4096);
+    expect(Buffer.byteLength(inject?.params ?? "", "utf8")).toBeLessThanOrEqual(4_096);
   });
 
   test("oversized op frames are answered outside the window", async () => {
