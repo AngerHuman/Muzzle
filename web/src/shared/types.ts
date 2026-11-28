@@ -40,8 +40,9 @@ export interface OpLogEntry {
   /** `opId` exactly as the exclave sent it (`null` when absent). */
   opId: number | null;
   method: string | null;
-  params: Record<string, unknown> | null;
-  /** `true` when `params` exceeded the 4 KiB stored cap; only its head is kept. */
+  /** `params` exactly as the exclave sent them, as stored text (may be clipped). */
+  params: string | null;
+  /** `true` when the gateway cut `params` to 4 KiB bytes; only its head is kept. */
   paramsTruncated: boolean;
   status: OpLogStatus;
   errorCode: string | null;
