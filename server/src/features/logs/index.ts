@@ -1,4 +1,11 @@
+export { NO_RESPONSE_CODE, runOpLogged } from "./ops";
+export {
+  capParams,
+  insertOpLog,
+  listOpLogs,
+  OPS_LOG_LIMIT,
+  OPS_PARAMS_BYTES,
+  PARAMS_TRUNCATION_KEY,
+} from "./repository";
 export { registerLogRoutes } from "./routes";
-export { listOpLogs, insertOpLog, OPS_LOG_LIMIT } from "./repository";
-export { runOpLogged } from "./ops";
 export type { NewOpLog, OpLogFilter, OpLogRecord, OpLogRow, OpLogStatus } from "./types";

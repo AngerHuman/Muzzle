@@ -13,10 +13,8 @@ data/
 coverage
 *.lcov
 
-# logs
-logs
-# ...but not the server's logs feature (ops audit trail)
-!server/src/features/logs/
+# logs (runtime output at the repo root only — the server's logs feature is code)
+/logs
 _.log
 report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 

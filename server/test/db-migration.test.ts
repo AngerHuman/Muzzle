@@ -130,3 +130,95 @@ describe("exclave naming migration", () => {
     expect(() => openDatabase(path)).toThrow(/both `enclaves` and `exclaves` tables/);
   });
 });
+
+describe("ops window schema migration", () => {
+  /** Rewrites `ops_log` to the first shape this feature shipped. */
+  function downgradeOpsLog(path: string): void {
+    const raw = new Database(path);
+    raw.exec("PRAGMA foreign_keys = ON;");
+    raw.exec("DROP TABLE ops_log;");
+    raw.exec(`
+      CREATE TABLE ops_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
+        session_id TEXT,
+        method TEXT,
+        params TEXT,
+        status TEXT NOT NULL CHECK (status IN ('ok','err')),
+        error_code TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX idx_ops_log_id ON ops_log(id DESC);
+      INSERT INTO ops_log (ts, exclave_id, session_id, method, params, status, duration_ms)
+      VALUES ('2026-01-01', 'cl_abc', 's1', 'secrets.get', '{"key":"k"}', 'ok', 3);
+    `);
+    raw.close();
+  }
+
+  test("adds the missing columns, drops the FK and keeps the rows", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    downgradeOpsLog(path);
+
+    const db = openDatabase(path);
+    expect(columns(db, "ops_log")).toEqual([
+      "id",
+      "ts",
+      "exclave_id",
+      "session_id",
+      "op_id",
+      "method",
+      "params",
+      "params_truncated",
+      "status",
+      "error_code",
+      "delivered",
+      "duration_ms",
+    ]);
+
+    const ddl = db
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'")
+      .get() as {
+      sql: string;
+    };
+    expect(ddl.sql).not.toContain("REFERENCES");
+    expect(
+      (
+        db
+          .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ops_log'")
+          .all() as {
+          name: string;
+        }[]
+      ).map((row) => row.name),
+    ).toEqual([]);
+
+    const row = db.query("SELECT id, exclave_id, method, status FROM ops_log").get() as {
+      id: number;
+      exclave_id: string;
+      method: string;
+      status: string;
+    };
+    expect(row).toMatchObject({ exclave_id: "cl_abc", method: "secrets.get", status: "ok" });
+    db.close();
+  });
+
+  test("op rows outlive the exclave after the migration", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    downgradeOpsLog(path);
+
+    const db = openDatabase(path);
+    const migrated = db.query("SELECT id FROM ops_log").get() as { id: number };
+
+    db.exec("DELETE FROM exclaves WHERE id = 'cl_abc'");
+    const kept = db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number };
+    expect(kept.count).toBe(1);
+
+    // Ids keep increasing across the rebuild instead of restarting at 1.
+    db.exec("INSERT INTO ops_log (ts, exclave_id, status) VALUES ('2026-01-02','cl_new','ok')");
+    const last = db.query("SELECT MAX(id) AS id FROM ops_log").get() as { id: number };
+    expect(last.id).toBeGreaterThan(migrated.id);
+    db.close();
+  });
+});

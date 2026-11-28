@@ -38,6 +38,17 @@ function readRoute(): Route {
   return "/exclaves";
 }
 
+/**
+ * Maps a navigation click onto the known routes. The known set is derived from
+ * `routeTitles`, so a nav item without a title cannot navigate the shell to a
+ * route with no page.
+ */
+const knownRoutes: readonly string[] = Object.keys(routeTitles);
+
+function toAppRoute(path: string): Route {
+  return knownRoutes.includes(path) ? (path as Route) : "/exclaves";
+}
+
 export function App() {
   const [auth, setAuth] = useState<AuthState>({ status: "checking" });
   const [route, setRoute] = useState<Route>(readRoute);
@@ -201,7 +212,7 @@ export function App() {
         user={auth.user}
         mockApi={mockApi}
         menuOpen={menuOpen}
-        onNavigate={(path) => navigate(path as Route)}
+        onNavigate={(path) => navigate(toAppRoute(path))}
         onLogout={() => void handleLogout()}
         onCloseMenu={() => setMenuOpen(false)}
       />
