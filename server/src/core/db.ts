@@ -102,31 +102,58 @@ function migrateSecretsTable(db: Database): void {
   db.exec("ALTER TABLE secrets DROP COLUMN value");
 }
 
+function tableNames(db: Database): Set<string> {
+  return new Set(
+    (
+      db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+    ).map((row) => row.name),
+  );
+}
+
+function columnNames(db: Database, table: string): Set<string> {
+  return new Set(
+    (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
+      (column) => column.name,
+    ),
+  );
+}
+
 /**
  * Renames the pre-exclave schema (`enclaves` table, `sessions.enclave_id`)
  * in place — SQLite rewrites the foreign-key and index references on RENAME.
  * Runs BEFORE `SCHEMA` so an old database never ends up with an empty `exclaves`
  * table next to the legacy `enclaves` one. Fresh databases skip it entirely.
+ *
+ * Every step is checked independently and the whole rename is one transaction:
+ * SQLite DDL is transactional, so a crash mid-migration rolls back cleanly
+ * instead of leaving a half-renamed database that cannot boot. A database that
+ * was migrated and then opened by a pre-exclave binary gets both tables (the
+ * old binary recreates an empty `enclaves`); that state is ambiguous, so it
+ * fails with recovery instructions rather than guessing.
  */
 function migrateExclavesTable(db: Database): void {
-  const tables = new Set(
-    (
-      db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
-    ).map((row) => row.name),
-  );
-  if (!tables.has("enclaves")) return;
-
-  db.exec("ALTER TABLE enclaves RENAME TO exclaves");
-  const columns = new Set(
-    (db.query("PRAGMA table_info(sessions)").all() as { name: string }[]).map(
-      (column) => column.name,
-    ),
-  );
-  if (columns.has("enclave_id")) {
-    db.exec("ALTER TABLE sessions RENAME COLUMN enclave_id TO exclave_id");
+  const tables = tableNames(db);
+  if (tables.has("enclaves") && tables.has("exclaves")) {
+    throw new Error(
+      "Database has both `enclaves` and `exclaves` tables. This usually means it was " +
+        "migrated to the exclave naming and then opened by a pre-exclave binary. Back up " +
+        "the database, merge or drop the stale `enclaves` table manually, then start again.",
+    );
   }
-  // The old index name is dropped; SCHEMA recreates it as idx_sessions_exclave.
-  db.exec("DROP INDEX IF EXISTS idx_sessions_enclave");
+  const hasLegacyTable = tables.has("enclaves");
+  const hasLegacyColumn = columnNames(db, "sessions").has("enclave_id");
+  if (!hasLegacyTable && !hasLegacyColumn) return;
+
+  db.transaction(() => {
+    if (hasLegacyTable) {
+      db.exec("ALTER TABLE enclaves RENAME TO exclaves");
+    }
+    if (columnNames(db, "sessions").has("enclave_id")) {
+      db.exec("ALTER TABLE sessions RENAME COLUMN enclave_id TO exclave_id");
+    }
+    // The old index name is dropped; SCHEMA recreates it as idx_sessions_exclave.
+    db.exec("DROP INDEX IF EXISTS idx_sessions_enclave");
+  })();
 }
 
 export function openDatabase(path: string): Database {

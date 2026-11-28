@@ -818,7 +818,7 @@ async function main(): Promise<Metrics> {
   });
 
   await check("SPA fallback serves index.html", async () => {
-    const response = await fetch(`${base}/clients`);
+    const response = await fetch(`${base}/exclaves`);
     assert(response.ok, `status ${response.status}`);
     const body = await response.text();
     assert(body.includes("spa-ok"), "SPA fallback did not serve index.html");
