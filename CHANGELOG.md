@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## Unreleased — ui logs (`feat/ui-logs`)
+
+- Server: новый feature `logs` — таблица `ops_log` (ring buffer, последние 1000
+  записей). Каждый `op`-фрейм на TCP-канале пишется в hub через `runOpLogged`:
+  только запросная сторона (`exclave_id`, `session_id`, `method`, `params`,
+  `status`, `error_code`, `duration_ms`) — значения секретов не логируются.
+  REST `GET /api/logs?exclaveId=&method=&status=&limit=` (admin, новые сверху).
+- Web: новая вкладка Logs (`/logs`) — таблица ops-запросов (время, эксклав,
+  метод, params в раскрывающейся ячейке, результат, длительность), фильтры по
+  эксклаву/методу/статусу, авто-опрос каждые 5 с.
+- Тесты: `server/src/features/logs/logs.test.ts` (repository + capture),
+  `server/test/ops-log.test.ts` (end-to-end: реальный mTLS TCP op → запись →
+  `GET /api/logs`), `web/src/pages/LogsPage.test.tsx`.
+
 ## Unreleased — codebase diet (`fixes/codebase-diet`)
 
 - Общий workspace `@muzzle/protocol` (`frame`, `x509`): сервер, exclave-клиент,

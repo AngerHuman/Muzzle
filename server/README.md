@@ -208,6 +208,13 @@ server/
 │       │   ├── transport-ws-admin.ts    # /ws/admin: cookie/Bearer/Basic + WS-механика
 │       │   ├── types.ts
 │       │   └── ws-handler.ts # единственный Bun.WebSocketHandler (role fan-out)
+│       ├── logs/             # ops_log: запись каждого op (только запрос), GET /api/logs
+│       │   ├── index.ts
+│       │   ├── routes.ts
+│       │   ├── service.ts
+│       │   ├── repository.ts # SQL ops_log + prune ring buffer
+│       │   ├── ops.ts        # runOpLogged: перехват ok/err-кадра
+│       │   └── types.ts
 │       ├── health/           # GET /api/health
 │       │   ├── index.ts
 │       │   └── routes.ts
@@ -527,9 +534,13 @@ PRAGMA busy_timeout = 5000;
   CASCADE), `connected_at`, `disconnected_at`, `last_heartbeat_at`,
   `remote_addr`, `user_agent`, `close_reason`.
 - `admin_sessions` — только `token_hash`, имя, роль, `created_at`, `expires_at`.
+- `ops_log` — аудит ops-канала (только запросная сторона, без значений секретов):
+  `id` (AUTOINCREMENT), `ts`, `exclave_id` (FK → exclaves, ON DELETE CASCADE),
+  `session_id`, `method`, `params` (JSON), `status` (`ok|err`), `error_code`,
+  `duration_ms`. Ring buffer: хранятся последние 1000 записей.
 
 Индексы: `idx_sessions_exclave`, частичный `idx_sessions_open`,
-`idx_admin_sessions_expiry`.
+`idx_admin_sessions_expiry`, `idx_ops_log_id`.
 
 > **Перед апгрейдом** остановите сервер и скопируйте `data/muzzle.db` вместе
 > с `-wal`/`-shm` (или `sqlite3 data/muzzle.db ".backup backup.db"`). Миграция
@@ -593,29 +604,30 @@ bun run seed -- --force  # очистить secrets/exclaves/sessions и зас�
 Все ответы — JSON, кроме скачивания файла и статики. Ошибки всегда
 `{ "error": "<string>" }`. API-ответы имеют `cache-control: no-store`.
 
-| Метод  | Путь                                          | Auth         | Ответ / поведение                          |
-| ------ | --------------------------------------------- | ------------ | ------------------------------------------ |
-| GET    | `/api/health`                                 | public       | `{ "ok": true, "mock": false }`            |
-| POST   | `/api/auth/login`                             | public       | `{ token, user, expiresAt }`               |
-| POST   | `/api/auth/pair`                              | Bearer/Basic | `{ code, expires_in }` — 6-значный код     |
-| POST   | `/api/auth/pair/redeem`                       | public       | cookie + `{ ok, user, expiresAt }` по коду |
-| POST   | `/api/auth/pair/consume`                      | public       | `{ token, user, expiresAt }` по коду       |
-| GET    | `/api/auth/session`                           | Bearer/Basic | `{ authenticated, user, expiresAt }`       |
-| POST   | `/api/auth/logout`                            | Bearer/Basic | `{ "ok": true }`, сессия отозвана          |
-| GET    | `/api/exclaves`                               | admin        | `ExclaveRecord[]`                          |
-| GET    | `/api/exclaves/:id`                           | admin        | `ExclaveRecord`, отсутствует → `404`       |
-| POST   | `/api/exclaves/build`                         | admin        | `201 { exclave, fileName }`                |
-| GET    | `/api/exclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`    |
-| DELETE | `/api/exclaves/:id`                           | admin        | `204`, эксклав отозван                     |
-| POST   | `/api/exclaves/:id/revoke`                    | admin        | `200 ExclaveRecord`                        |
-| GET    | `/api/exclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху            |
-| GET    | `/api/sessions?exclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100        |
-| GET    | `/api/secrets`                                | admin        | `SecretRecord[]`                           |
-| POST   | `/api/secrets`                                | admin        | `201 SecretRecord`, дубликат → `409`       |
-| PATCH  | `/api/secrets/:id`                            | admin        | частичное обновление, `200 SecretRecord`   |
-| DELETE | `/api/secrets/:id`                            | admin        | `204`                                      |
-| GET    | `/api/stats`                                  | admin        | агрегаты                                   |
-| GET    | `/`, статика                                  | public       | `MUZZLE_STATIC_DIR` + SPA fallback         |
+| Метод  | Путь                                          | Auth         | Ответ / поведение                                      |
+| ------ | --------------------------------------------- | ------------ | ------------------------------------------------------ |
+| GET    | `/api/health`                                 | public       | `{ "ok": true, "mock": false }`                        |
+| POST   | `/api/auth/login`                             | public       | `{ token, user, expiresAt }`                           |
+| POST   | `/api/auth/pair`                              | Bearer/Basic | `{ code, expires_in }` — 6-значный код                 |
+| POST   | `/api/auth/pair/redeem`                       | public       | cookie + `{ ok, user, expiresAt }` по коду             |
+| POST   | `/api/auth/pair/consume`                      | public       | `{ token, user, expiresAt }` по коду                   |
+| GET    | `/api/auth/session`                           | Bearer/Basic | `{ authenticated, user, expiresAt }`                   |
+| POST   | `/api/auth/logout`                            | Bearer/Basic | `{ "ok": true }`, сессия отозвана                      |
+| GET    | `/api/exclaves`                               | admin        | `ExclaveRecord[]`                                      |
+| GET    | `/api/exclaves/:id`                           | admin        | `ExclaveRecord`, отсутствует → `404`                   |
+| POST   | `/api/exclaves/build`                         | admin        | `201 { exclave, fileName }`                            |
+| GET    | `/api/exclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`                |
+| DELETE | `/api/exclaves/:id`                           | admin        | `204`, эксклав отозван                                 |
+| POST   | `/api/exclaves/:id/revoke`                    | admin        | `200 ExclaveRecord`                                    |
+| GET    | `/api/exclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху                        |
+| GET    | `/api/sessions?exclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100                    |
+| GET    | `/api/secrets`                                | admin        | `SecretRecord[]`                                       |
+| POST   | `/api/secrets`                                | admin        | `201 SecretRecord`, дубликат → `409`                   |
+| PATCH  | `/api/secrets/:id`                            | admin        | частичное обновление, `200 SecretRecord`               |
+| DELETE | `/api/secrets/:id`                            | admin        | `204`                                                  |
+| GET    | `/api/stats`                                  | admin        | агрегаты                                               |
+| GET    | `/api/logs?exclaveId=&method=&status=&limit=` | admin        | `OpLogRecord[]`, новые сверху (limit по умолчанию 200) |
+| GET    | `/`, статика                                  | public       | `MUZZLE_STATIC_DIR` + SPA fallback                     |
 
 `ExclaveRecord` содержит дополнительные поля `connected`, `activeSessions`
 (всегда `0` или `1` — одна активная сессия на эксклаву), `lastSeenAt`,

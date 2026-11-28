@@ -127,6 +127,13 @@ Close-код политика клиента: `4401`/`4402`/`4403` — терм�
 `protocolVersion` (int, сравнение `>=`), `limits` и `capabilities`; строка
 `heartbeatIntervalMs` и остальные поля не изменились.
 
+**Server-side audit.** Каждый `op`-фрейм (валидный или нет) сервер дописывает в
+таблицу `ops_log` — только запросную сторону: `exclave_id`, `session_id`,
+`method`, `params`, исход (`ok`/`err` + `error_code`) и `duration_ms`; result со
+значением секрета никогда не логируется. Таблица — ring buffer на 1000
+записей. Админ читает её через `GET /api/logs?exclaveId=&method=&status=&limit=`
+(новые сверху, limit по умолчанию 200, max 1000) — см. вкладку Logs в веб-UI.
+
 ```json
 {
   "type": "welcome",

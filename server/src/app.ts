@@ -24,6 +24,7 @@ import {
   Hub,
   type SocketData,
 } from "./features/hub";
+import { registerLogRoutes } from "./features/logs";
 import {
   countSecrets,
   createSecretsOpsHandler,
@@ -292,6 +293,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   registerAuthRoutes(router, { auth, pairing, corsOrigins: config.corsOrigins });
   registerSecretRoutes(router, { db, auth, events: hub });
   registerSessionRoutes(router, { db, auth });
+  registerLogRoutes(router, { db, auth });
   registerStatsRoutes(router, {
     db,
     auth,

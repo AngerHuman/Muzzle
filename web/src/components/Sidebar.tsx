@@ -11,6 +11,7 @@ interface NavItem {
 const navigation: NavItem[] = [
   { path: "/exclaves", label: "Exclaves", icon: "exclaves", hint: "Build & download agents" },
   { path: "/secrets", label: "Secrets", icon: "key", hint: "Access modes & scope" },
+  { path: "/logs", label: "Logs", icon: "clock", hint: "Exclave ops activity" },
 ];
 
 export function Sidebar({

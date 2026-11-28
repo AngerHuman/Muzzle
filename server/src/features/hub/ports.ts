@@ -36,8 +36,8 @@ export interface ExclaveConnection extends OpsPeer {
  */
 export type AdmitDecision = { type: "accept" } | { type: "conflict" };
 
-/** The hub routes op messages to this handler; it never closes sockets. */
-export type ExclaveOpsHandler = CoreExclaveOpsHandler<ExclaveConnection>;
+/** The hub routes op messages to this handler; it never closes sockets. The handler only sees the OpsPeer slice (identity + send). */
+export type ExclaveOpsHandler = CoreExclaveOpsHandler<OpsPeer>;
 
 export interface ExclaveTransportEvents {
   /** Slot arbitration happens here: one live connection per exclave. */
