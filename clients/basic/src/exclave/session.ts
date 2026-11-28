@@ -108,14 +108,67 @@ export interface ExclaveSessionOptions {
   log?: (message: string) => void;
 }
 
-const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403]);
 const TERMINAL_MESSAGE = "exclave rejected: client certificate invalid or revoked";
 const UNTRUSTED_SERVER_CODE = 4402;
 const UNTRUSTED_SERVER_MESSAGE =
   "exclave rejected server: TLS certificate pin check failed (possible MITM)";
-const DUPLICATE_CLOSE_CODE = 4409;
 const DUPLICATE_LIMIT = 3;
 const DUPLICATE_MESSAGE = "this binary appears to be a duplicate; another host holds the session";
+
+type CloseAction = "terminal" | "duplicate" | "transient";
+
+/**
+ * The whole close-code policy in one table. 4401/4402/4403 are terminal,
+ * 4409 means another host holds the session, everything else is transient.
+ * (4402 via a real pin mismatch is handled by `classifyClose`, not the table.)
+ */
+const CLOSE_POLICY: Record<number, { action: CloseAction; message?: string }> = {
+  4401: { action: "terminal", message: TERMINAL_MESSAGE },
+  4402: { action: "terminal", message: UNTRUSTED_SERVER_MESSAGE },
+  4403: { action: "terminal", message: TERMINAL_MESSAGE },
+  4409: { action: "duplicate" },
+};
+
+interface CloseVerdict {
+  action: CloseAction;
+  terminalCode?: number;
+  message?: string;
+}
+
+/**
+ * Single entry point for close classification: a pinned-cert mismatch is
+ * always terminal 4402, otherwise the table decides, and a silent 1006 whose
+ * error text looks like a certificate failure is treated as 4402 as well.
+ */
+function classifyClose(
+  code: number,
+  lastError: string | undefined,
+  pinMismatch: boolean,
+): CloseVerdict {
+  if (pinMismatch) {
+    return {
+      action: "terminal",
+      terminalCode: UNTRUSTED_SERVER_CODE,
+      message: UNTRUSTED_SERVER_MESSAGE,
+    };
+  }
+  const entry = Object.hasOwn(CLOSE_POLICY, code) ? CLOSE_POLICY[code] : undefined;
+  if (entry) {
+    return {
+      action: entry.action,
+      terminalCode: entry.action === "terminal" ? code : undefined,
+      message: entry.message,
+    };
+  }
+  if (code === 1006 && lastError !== undefined && isUntrustedServerError(lastError)) {
+    return {
+      action: "terminal",
+      terminalCode: UNTRUSTED_SERVER_CODE,
+      message: UNTRUSTED_SERVER_MESSAGE,
+    };
+  }
+  return { action: "transient" };
+}
 const STALE_MS_IN_REASON = /(?:^|;)stale_ms=(\d+)(?:;|$)/;
 /** Upper bound for a close-reason stale window; anything larger falls back. */
 const MAX_CLOSE_REASON_STALE_MS = 86_400_000;
@@ -481,19 +534,14 @@ function onSocketClose(state: SessionState, runtime: SessionRuntime): void {
 
   // A pinned-server-cert mismatch is terminal 4402 regardless of whether a
   // (possibly forged) bye frame arrived before the terminate took effect.
-  if (pinMismatch || (!hadBye && code === 1006 && lastError && isUntrustedServerError(lastError))) {
-    setState(state, "terminal", UNTRUSTED_SERVER_CODE);
-    runtime.log(UNTRUSTED_SERVER_MESSAGE);
+  const verdict = classifyClose(code, hadBye ? undefined : lastError, pinMismatch);
+  if (verdict.action === "terminal") {
+    setState(state, "terminal", verdict.terminalCode);
+    runtime.log(verdict.message ?? TERMINAL_MESSAGE);
     return;
   }
 
-  if (TERMINAL_CLOSE_CODES.has(code)) {
-    setState(state, "terminal", code);
-    runtime.log(code === UNTRUSTED_SERVER_CODE ? UNTRUSTED_SERVER_MESSAGE : TERMINAL_MESSAGE);
-    return;
-  }
-
-  if (code === DUPLICATE_CLOSE_CODE) {
+  if (verdict.action === "duplicate") {
     handleDuplicateClose(state, runtime, code, reason);
     return;
   }
