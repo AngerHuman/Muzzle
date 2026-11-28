@@ -50,10 +50,25 @@ interface TcpSocketState {
 
 type TcpSocket = Bun.Socket<TcpSocketState>;
 
-function tryWrite(socket: TcpSocket, data: Buffer): boolean {
+/** The write side of a socket, so the accounting below is testable without a listener. */
+export interface FrameSink {
+  write(data: Buffer): number | boolean;
+}
+
+/**
+ * Writes one frame and reports whether the WHOLE frame was accepted.
+ *
+ * Bun reports the number of bytes it took — a short count means the peer's window is
+ * full, a negative count means the socket is gone — and it does not throw for either.
+ * A short write leaves the frame truncated on the wire, so the peer sees a broken
+ * stream rather than a message: that is a failed send, not a delivered one. Treating
+ * any non-throwing write as success is what made `ops_log.delivered` a constant.
+ */
+export function tryWrite(socket: FrameSink, data: Buffer): boolean {
   try {
-    socket.write(data);
-    return true;
+    const accepted = socket.write(data);
+    if (typeof accepted === "number") return accepted === data.length;
+    return accepted === true;
   } catch {
     return false;
   }

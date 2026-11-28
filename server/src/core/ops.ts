@@ -10,7 +10,11 @@
 /** The slice of a live connection an ops handler is allowed to touch. */
 export interface OpsPeer {
   readonly identity: { readonly exclaveId: string };
-  /** Sends a JSON payload; false ⇒ the channel is dead or full. Never throws. */
+  /**
+   * Sends a JSON payload; false ⇒ the frame did not leave whole (the socket is gone
+   * or its send window is full). Never throws. Not an ack: true means the transport
+   * accepted the bytes, not that the exclave received them.
+   */
   send(payload: unknown): boolean;
 }
 

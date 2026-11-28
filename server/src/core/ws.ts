@@ -1,10 +1,17 @@
 type MuzzleSocket<T> = Bun.ServerWebSocket<T>;
 
-/** Sends a pre-serialized text frame; returns false when the socket is gone. */
+/**
+ * Sends a pre-serialized text frame; false means the frame did not go out whole.
+ *
+ * Bun reports the byte count it accepted (or `false` when the socket cannot take it)
+ * and does not throw for either, so discarding the return value reports a dropped or
+ * truncated frame as delivered.
+ */
 export function trySendText<T>(ws: MuzzleSocket<T>, text: string): boolean {
   try {
-    ws.send(text);
-    return true;
+    const accepted = ws.send(text);
+    if (typeof accepted === "number") return accepted === Buffer.byteLength(text, "utf8");
+    return accepted === true;
   } catch {
     return false;
   }
