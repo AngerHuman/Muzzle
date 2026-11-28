@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## Unreleased — ui logs (`feat/ui-logs`)
+
+- Server: новый feature `logs` — таблица `ops_log` (история за 30 дней, до 250 000
+  строк / ~1 ГБ на эксклав). `ExclaveOpsHandler.handle()` возвращает `OpOutcome`
+  (`status`, `errorCode`), и hub после диспетча записывает в `ops_log` только
+  запросную сторону (`exclave_id`, `session_id`, `op_id`, `method`, `params`,
+  `status`, `error_code`, `duration_ms`) — `result` со значением секрета не
+  сохраняется. `params` пишутся текстом в том виде, как их прислал агент (любая
+  JSON-форма, скаляр и массив тоже), с обрезкой до 4 КиБ именно байт и колонкой
+  `params_truncated` вместо маркера внутри тела; `method` обрезается до 64 символов.
+  Запись аудита не может уронить op: вставка best-effort, сбой только логируется.
+  Foreign key на `exclaves` отсутствует намеренно — запись переживает удаление
+  эксклава; `seed --force` чистит таблицу явно. Чистка (`pruneOpLogs`) запускается
+  на старте и по таймеру раз в 5 минут (удаление старше 30 дней + обрезка по
+  rowid для эксклавов сверх 250 000 строк), без работы на горячем пути вставки.
+  Таблица нерелизная, поэтому база со старой формой пересоздаётся (`migrateOpsLogTable`).
+  REST `GET /api/logs?exclaveId=&method=&status=&limit=` (admin, новые сверху,
+  limit по умолчанию 200 / max 1000, неизвестный `status` и не-десятичный `limit` → `400`).
+- Транспорт: `trySendText` (admin WS) проверяет принятые байты, а не не-бросивший
+  вызов, чтобы хаб корректно выкидывал мёртвые admin-каналы.
+- Web: новая вкладка Logs (`/logs`) — таблица ops-запросов (время, эксклав, метод с
+  `op_id`, params текстом в раскрывающейся ячейке с пометкой обрезки, результат),
+  фильтры по эксклаву и статусу, авто-опрос каждые 5 с только на видимой вкладке,
+  последний ответ не перетирается более ранним, при ошибке опроса остаются показанные
+  строки, список эксклавов грузится отдельно.
+- Тесты: `server/src/features/logs/logs.test.ts` (repository + cap + 30d/row-cap
+  prune), `server/test/ops-log.test.ts` (end-to-end: реальный mTLS TCP op → запись →
+  `GET /api/logs`, валидация query, oversize-кадр мимо лога),
+  `web/src/pages/LogsPage.test.tsx`.
+
 ## Unreleased — codebase diet (`fixes/codebase-diet`)
 
 - Общий workspace `@muzzle/protocol` (`frame`, `x509`): сервер, exclave-клиент,
