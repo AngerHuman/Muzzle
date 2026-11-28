@@ -188,7 +188,8 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
     if (payload.type === "op" && this.ops) {
       const ops = this.ops;
-      // Every op frame is recorded in ops_log (request side only) before dispatch.
+      // Recorded in ops_log after dispatch (request side only); a failed audit write
+      // is logged and never reaches the transport. Oversized frames never get here.
       runOpLogged(this.db, connection, payload, (peer) => ops.handle(peer, payload));
       return;
     }

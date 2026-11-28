@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, listExclaves, listLogs } from "../api";
 import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
 import { formatDate, formatRelative } from "../format";
@@ -9,38 +9,48 @@ const POLL_MS = 5_000;
 const LIMIT = 200;
 
 /**
- * Ops log tab: every ops request an exclave sends over the TCP channel —
- * which exclave, which method, with what params, and the outcome. The
- * server logs the request side only, so secret values never appear here.
- * The list polls while the tab is open.
+ * Recent-ops tab: the last `LIMIT` ops an exclave made against the gateway —
+ * which exclave, which method, with what params, and the outcome.
+ *
+ * It is a rolling window of 1000 server-side rows, not an archive: under load the
+ * oldest entries are minutes old. Secret values are never stored (only `params`, as
+ * the exclave sent them, capped to 4 KiB); `params` for `secrets.inject` therefore
+ * shows `command`/`args`, which the agent controls.
  */
 export function LogsPage() {
   const [logs, setLogs] = useState<OpLogEntry[] | null>(null);
-  const [exclaves, setExclaves] = useState<ExclaveRecord[] | null>(null);
+  const [exclaves, setExclaves] = useState<ExclaveRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exclaveFilter, setExclaveFilter] = useState("");
   const [methodFilter, setMethodFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | OpLogStatus>("");
+  // The newest request wins: a slow earlier poll must not overwrite a newer one.
+  const requestId = useRef(0);
+  // Methods seen in an unfiltered read, so filtering by one keeps the others selectable.
+  const [knownMethods, setKnownMethods] = useState<string[]>([]);
 
   const load = useCallback(async () => {
+    const id = ++requestId.current;
     try {
-      const [entries, exclaveList] = await Promise.all([
-        listLogs({
-          exclaveId: exclaveFilter || undefined,
-          method: methodFilter || undefined,
-          status: statusFilter || undefined,
-          limit: LIMIT,
-        }),
-        listExclaves(),
-      ]);
+      const entries = await listLogs({
+        exclaveId: exclaveFilter || undefined,
+        method: methodFilter || undefined,
+        status: statusFilter || undefined,
+        limit: LIMIT,
+      });
+      if (id !== requestId.current) return;
       setLogs(entries);
-      setExclaves(exclaveList);
+      if (!methodFilter) {
+        const seen = entries.map((entry) => entry.method).filter((name): name is string => !!name);
+        setKnownMethods((previous) => [...new Set([...previous, ...seen])].sort());
+      }
       setError(null);
     } catch (loadError) {
+      if (id !== requestId.current) return;
       setError(loadError instanceof ApiError ? loadError.message : "The ops log is unavailable.");
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, [exclaveFilter, methodFilter, statusFilter]);
 
@@ -49,31 +59,51 @@ export function LogsPage() {
     void load();
   }, [load]);
 
+  // Poll while the tab is visible; a hidden tab shows stale rows and no spinner.
   useEffect(() => {
-    const timer = window.setInterval(() => void load(), POLL_MS);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void load();
+    }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [load]);
 
-  const methods = useMemo(() => {
-    const seen = new Set<string>();
-    for (const entry of logs ?? []) {
-      if (entry.method) seen.add(entry.method);
-    }
-    if (methodFilter) seen.add(methodFilter);
-    return [...seen].sort();
-  }, [logs, methodFilter]);
+  // Exclaves only populate the filter dropdown, so their failure must not hide the log.
+  useEffect(() => {
+    let cancelled = false;
+    listExclaves()
+      .then((list) => {
+        if (!cancelled) setExclaves(list);
+      })
+      .catch(() => {
+        if (!cancelled) setExclaves([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const methods = useMemo(
+    () => (methodFilter ? [...new Set([...knownMethods, methodFilter])].sort() : knownMethods),
+    [knownMethods, methodFilter],
+  );
+
+  const shown = logs ?? [];
 
   return (
     <>
       <PageHeader
         eyebrow="Activity"
         title="Logs"
-        description="Every ops request an exclave sends to the gateway — method, params and outcome. Secret values are never logged."
+        description="Recent ops requests from exclaves — method, params and outcome. A rolling window of the last 1000 requests, not an archive. Secret values are never stored; params are kept as sent, up to 4 KiB."
         actions={
           <button
             className="button button--quiet button--small"
             type="button"
-            onClick={() => void load()}
+            onClick={() => {
+              setLoading(true);
+              void load();
+            }}
             disabled={loading}
           >
             <Icon name="refresh" size={14} />
@@ -93,7 +123,7 @@ export function LogsPage() {
                 onChange={(event) => setExclaveFilter(event.target.value)}
               >
                 <option value="">All exclaves</option>
-                {(exclaves ?? []).map((exclave) => (
+                {exclaves.map((exclave) => (
                   <option key={exclave.id} value={exclave.id}>
                     {exclave.name}
                   </option>
@@ -132,99 +162,118 @@ export function LogsPage() {
             </div>
           </div>
           <div className="panel__title">
-            Ops log
-            <span className="count-pill">{logs?.length ?? "—"}</span>
+            Recent ops
+            <span className="count-pill">
+              {logs ? `${shown.length}${shown.length >= LIMIT ? "+" : ""}` : "—"}
+            </span>
           </div>
         </div>
 
         {error ? (
           <div className="panel__padded">
-            <InlineError message={error} onRetry={() => void load()} />
+            <InlineError
+              message={shown.length > 0 ? `${error} Showing the last successful read.` : error}
+              onRetry={() => {
+                setLoading(true);
+                void load();
+              }}
+            />
           </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table logs-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Exclave</th>
-                  <th>Method</th>
-                  <th>Params</th>
-                  <th>Result</th>
-                  <th className="col-ms">Ms</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading && !logs ? (
-                  <TableLoading columns={6} rows={5} />
-                ) : logs && logs.length > 0 ? (
-                  logs.map((entry) => (
-                    <tr key={entry.id}>
-                      <td>
-                        <span className="date-cell" title={new Date(entry.ts).toISOString()}>
-                          {formatDate(entry.ts)}
-                          <span>{formatRelative(entry.ts)}</span>
+        ) : null}
+
+        <div className="table-wrap">
+          <table className="data-table logs-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Exclave</th>
+                <th>Method</th>
+                <th>Params</th>
+                <th>Result</th>
+                <th className="col-ms">Ms</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading && !logs ? (
+                <TableLoading columns={6} rows={5} />
+              ) : shown.length > 0 ? (
+                shown.map((entry) => (
+                  <tr key={entry.id}>
+                    <td>
+                      <span className="date-cell" title={entry.ts}>
+                        {formatDate(entry.ts)}
+                        <span>{formatRelative(entry.ts)}</span>
+                      </span>
+                    </td>
+                    <td>
+                      <div className="exclave-cell">
+                        <span className="exclave-cell__icon">
+                          <Icon name="terminal" size={17} />
                         </span>
-                      </td>
-                      <td>
-                        <div className="exclave-cell">
-                          <span className="exclave-cell__icon">
-                            <Icon name="terminal" size={17} />
+                        <span className="exclave-cell__copy">
+                          <span className="exclave-cell__name">
+                            {entry.exclaveName ?? "deleted exclave"}
                           </span>
-                          <span className="exclave-cell__copy">
-                            <span className="exclave-cell__name">
-                              {entry.exclaveName ?? "deleted exclave"}
-                            </span>
-                            <span className="exclave-cell__id">{entry.exclaveId}</span>
-                          </span>
-                        </div>
-                      </td>
-                      <td>
-                        <span className="mono-muted">{entry.method ?? "—"}</span>
-                      </td>
-                      <td className="col-params">{paramsCell(entry.params)}</td>
-                      <td>
-                        <span className={`status-pill status-pill--${entry.status}`}>
-                          <span className="status-dot" />
-                          {entry.status}
-                          {entry.errorCode ? ` · ${entry.errorCode}` : ""}
+                          <span className="exclave-cell__id">{entry.exclaveId}</span>
                         </span>
-                      </td>
-                      <td className="col-ms">
-                        <span className="mono-muted">{entry.durationMs}</span>
-                      </td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={6}>
-                      <EmptyState
-                        icon="clock"
-                        title="No ops logged yet"
-                        description="When an exclave calls the gateway (secrets.list, secrets.get, secrets.inject), the request shows up here."
-                      />
+                      </div>
+                    </td>
+                    <td>
+                      <span className="mono-muted">{entry.method ?? "—"}</span>
+                      {entry.opId !== null ? (
+                        <span className="mono-muted mono-muted--dim">#{entry.opId}</span>
+                      ) : null}
+                    </td>
+                    <td className="col-params">{paramsCell(entry)}</td>
+                    <td>
+                      <span
+                        className={`status-pill status-pill--${entry.status}${
+                          entry.delivered ? "" : " status-pill--undelivered"
+                        }`}
+                      >
+                        <span className="status-dot" />
+                        {entry.status}
+                        {entry.errorCode ? ` · ${entry.errorCode}` : ""}
+                        {entry.delivered ? "" : " · not delivered"}
+                      </span>
+                    </td>
+                    <td className="col-ms">
+                      <span className="mono-muted">{entry.durationMs}</span>
                     </td>
                   </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={6}>
+                    <EmptyState
+                      icon="clock"
+                      title="No ops logged yet"
+                      description="When an exclave calls the gateway (secrets.list, secrets.get, secrets.inject), the request shows up here."
+                    />
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
     </>
   );
 }
 
-function paramsCell(params: Record<string, unknown> | null) {
-  if (!params) return <span className="mono-muted">—</span>;
-  const text = JSON.stringify(params);
+function paramsCell(entry: OpLogEntry) {
+  if (!entry.params) return <span className="mono-muted">—</span>;
+  const text = JSON.stringify(entry.params);
   const summary = text.length > 90 ? `${text.slice(0, 90)}…` : text;
   return (
     <details className="params-cell">
       <summary className="mono-muted" title={text}>
         {summary}
       </summary>
-      <pre>{JSON.stringify(params, null, 2)}</pre>
+      {entry.paramsTruncated ? (
+        <p className="params-cell__note">Params truncated to 4 KiB.</p>
+      ) : null}
+      <pre>{JSON.stringify(entry.params, null, 2)}</pre>
     </details>
   );
 }

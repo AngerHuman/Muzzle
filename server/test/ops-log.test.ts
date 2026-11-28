@@ -54,6 +54,25 @@ describe("ops log", () => {
     expect(get?.params).toEqual({ key: "missing_key" });
     expect(typeof get?.durationMs).toBe("number");
     expect(typeof get?.sessionId).toBe("string");
+    expect(get?.opId).toBe(2);
+    expect(get?.delivered).toBe(true);
+    expect(get?.paramsTruncated).toBe(false);
+  });
+
+  test("keeps the record after the exclave is deleted", async () => {
+    const { connection, exclaveId } = await connectExclave(ctx);
+    const conn = trackConnection(connection);
+    sendOp(conn, 1, "secrets.list", {});
+    await opResponse<OkFrame>(conn, 1);
+
+    const removed = await ctx.api(`/api/exclaves/${exclaveId}`, { method: "DELETE" });
+    expect(removed.status).toBe(204);
+
+    const mine = (await listLogs(`?exclaveId=${exclaveId}`)).filter(
+      (entry) => entry.exclaveId === exclaveId,
+    );
+    expect(mine.length).toBeGreaterThan(0);
+    expect(mine.every((entry) => entry.exclaveName === null)).toBe(true);
   });
 
   test("filters by exclaveId, method, status and limit", async () => {
@@ -85,6 +104,63 @@ describe("ops log", () => {
     for (let i = 1; i < all.length; i += 1) {
       expect(all[i - 1]?.id).toBeGreaterThan(all[i]?.id ?? 0);
     }
+  });
+
+  test("rejects an unknown status and a non-decimal limit instead of guessing", async () => {
+    const bogus = await ctx.api("/api/logs?status=bogus");
+    expect(bogus.status).toBe(400);
+    expect(((await bogus.json()) as { error: string }).error).toContain("ok");
+
+    const hex = await ctx.api("/api/logs?limit=0x3");
+    expect(hex.status).toBe(400);
+
+    const zero = await ctx.api("/api/logs?limit=0");
+    expect(zero.status).toBe(400);
+
+    // Oversized limits clamp to the window instead of failing.
+    const clamped = await ctx.api("/api/logs?limit=99999");
+    expect(clamped.status).toBe(200);
+    expect(((await clamped.json()) as OpLogRecord[]).length).toBeLessThanOrEqual(1000);
+  });
+
+  test("records an op whose opId the parser rejects, and caps big params", async () => {
+    const { connection } = await connectExclave(ctx);
+    const conn = trackConnection(connection);
+
+    sendOp(conn, 0, "secrets.get", { key: "x" });
+    await opResponse<ErrFrame>(conn, null);
+
+    sendOp(conn, 11, "secrets.inject", {
+      key: "qbit_pass",
+      envVar: "QBIT_PASS",
+      command: "qbittorrent-nox",
+      // ~8 KiB: over the 4 KiB params cap, under the 128 KiB frame cap.
+      args: Array.from({ length: 8 }, () => "a".repeat(1024)),
+    });
+    await opResponse(conn, 11);
+
+    const logs = await listLogs();
+    const rejected = logs.find((entry) => entry.opId === 0);
+    expect(rejected?.status).toBe("err");
+    expect(rejected?.errorCode).toBe("bad_request");
+
+    const inject = logs.find((entry) => entry.method === "secrets.inject");
+    expect(inject?.paramsTruncated).toBe(true);
+    expect(JSON.stringify(inject?.params ?? {}).length).toBeLessThanOrEqual(4096);
+  });
+
+  test("oversized op frames are answered outside the window", async () => {
+    const { connection } = await connectExclave(ctx);
+    const conn = trackConnection(connection);
+
+    conn.sendRaw(
+      `{"type":"op","opId":21,"method":"secrets.list","params":{"pad":"${"p".repeat(140_000)}"}}`,
+    );
+    const err = await opResponse<ErrFrame>(conn, null);
+    expect(err.code).toBe("bad_request");
+
+    const logged = await listLogs("?method=secrets.list");
+    expect(logged.every((entry) => entry.opId !== 21)).toBe(true);
   });
 
   test("requires admin auth", async () => {

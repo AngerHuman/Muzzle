@@ -2,17 +2,25 @@
 
 ## Unreleased — ui logs (`feat/ui-logs`)
 
-- Server: новый feature `logs` — таблица `ops_log` (ring buffer, последние 1000
-  записей). Каждый `op`-фрейм на TCP-канале пишется в hub через `runOpLogged`:
-  только запросная сторона (`exclave_id`, `session_id`, `method`, `params`,
-  `status`, `error_code`, `duration_ms`) — значения секретов не логируются.
-  REST `GET /api/logs?exclaveId=&method=&status=&limit=` (admin, новые сверху).
-- Web: новая вкладка Logs (`/logs`) — таблица ops-запросов (время, эксклав,
-  метод, params в раскрывающейся ячейке, результат, длительность), фильтры по
-  эксклаву/методу/статусу, авто-опрос каждые 5 с.
-- Тесты: `server/src/features/logs/logs.test.ts` (repository + capture),
-  `server/test/ops-log.test.ts` (end-to-end: реальный mTLS TCP op → запись →
-  `GET /api/logs`), `web/src/pages/LogsPage.test.tsx`.
+- Server: новый feature `logs` — окно `ops_log` (последние 1000 записей, не архив).
+  Каждый `op`-фрейм, дошедший до диспетча, пишется в hub через `runOpLogged`: только
+  запросная сторона (`exclave_id`, `session_id`, `op_id`, `method`, `params`,
+  `status`, `error_code`, `delivered`, `duration_ms`) — `result` со значением секрета
+  не сохраняется. `params` обрезаются до 4 КиБ с маркером `__truncated__`.
+  Запись аудита не может уронить op: вставка best-effort, сбой только логируется.
+  Foreign key на `exclaves` отсутствует намеренно — запись переживает удаление
+  эксклава; `seed --force` чистит окно явно.
+  REST `GET /api/logs?exclaveId=&method=&status=&limit=` (admin, новые сверху,
+  limit по умолчанию 200 / max 1000, неизвестный `status` и не-десятичный `limit` → `400`).
+- Web: новая вкладка Logs (`/logs`) — таблица ops-запросов (время, эксклав, метод,
+  `op_id`, params в раскрывающейся ячейке с пометкой обрезки, результат и
+  «not delivered», длительность), фильтры по эксклаву/методу/статусу, авто-опрос
+  каждые 5 с только на видимой вкладке, последний ответ не перетирается более ранним,
+  при ошибке опроса остаются показанные строки, список эксклавов грузится отдельно.
+- Тесты: `server/src/features/logs/logs.test.ts` (repository + cap + capture +
+  изоляция сбоя записи), `server/test/ops-log.test.ts` (end-to-end: реальный mTLS
+  TCP op → запись → `GET /api/logs`, валидация query, oversize-кадр мимо окна),
+  `web/src/pages/LogsPage.test.tsx`.
 
 ## Unreleased — codebase diet (`fixes/codebase-diet`)
 

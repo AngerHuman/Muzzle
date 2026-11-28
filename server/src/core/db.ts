@@ -2,6 +2,37 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
+/**
+ * The ops rolling window. Kept separate from `SCHEMA` because a pre-current
+ * database rebuilds it in place (see `migrateOpsLogTable`).
+ *
+ * This is a window of recent ops, not an audit archive: only OPS_LOG_LIMIT (1000)
+ * rows are kept, so under load history is minutes old (20 ops/10 s per exclave ⇒
+ * ~8 min for one exclave, ~2.5 min for three). Only the request side is stored; the `ok`
+ * result carries the secret value and is never written. `params` is stored as the
+ * exclave sent it — for `secrets.inject` that includes `command`/`args` — capped to
+ * 4 KiB. `exclave_id` deliberately has no foreign key: what an exclave did must
+ * outlive the exclave row (hard delete, `seed --force`); the reader LEFT JOINs for
+ * the name and falls back to "deleted exclave". `id` is the rowid, so newest-first
+ * reads need no index; at this row count the filters scan by design.
+ */
+const OPS_LOG_SCHEMA = `
+CREATE TABLE IF NOT EXISTS ops_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  exclave_id TEXT NOT NULL,
+  session_id TEXT,
+  op_id INTEGER,
+  method TEXT,
+  params TEXT,
+  params_truncated INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('ok','err')),
+  error_code TEXT,
+  delivered INTEGER NOT NULL DEFAULT 1,
+  duration_ms INTEGER NOT NULL DEFAULT 0
+);
+`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS secrets (
   id TEXT PRIMARY KEY,
@@ -57,18 +88,7 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
 
-CREATE TABLE IF NOT EXISTS ops_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT NOT NULL,
-  exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
-  session_id TEXT,
-  method TEXT,
-  params TEXT,
-  status TEXT NOT NULL CHECK (status IN ('ok','err')),
-  error_code TEXT,
-  duration_ms INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_ops_log_id ON ops_log(id DESC);
+${OPS_LOG_SCHEMA}
 `;
 
 /**
@@ -169,6 +189,56 @@ function migrateExclavesTable(db: Database): void {
   })();
 }
 
+/**
+ * Rebuilds an `ops_log` written by an earlier build of this feature: the first
+ * shape had a foreign key to `exclaves` (so deleting an exclave erased what it
+ * had done) and no `op_id` / `params_truncated` / `delivered` columns. SQLite
+ * cannot drop a constraint in place, so the rows are copied into the current
+ * shape inside one transaction. Fresh databases skip this entirely — `SCHEMA`
+ * already creates the final layout. The `id DESC` index is dropped on the way:
+ * `id` is the rowid and newest-first reads use it directly.
+ */
+function migrateOpsLogTable(db: Database): void {
+  if (!tableNames(db).has("ops_log")) return;
+
+  const names = columnNames(db, "ops_log");
+  const current = names.has("op_id") && names.has("delivered") && names.has("params_truncated");
+  const noForeignKey =
+    (
+      db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'").get() as {
+        sql: string | null;
+      } | null
+    )?.sql?.includes("REFERENCES") !== true;
+  if (current && noForeignKey) {
+    db.exec("DROP INDEX IF EXISTS idx_ops_log_id");
+    return;
+  }
+
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE ops_log_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        exclave_id TEXT NOT NULL,
+        session_id TEXT,
+        op_id INTEGER,
+        method TEXT,
+        params TEXT,
+        params_truncated INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('ok','err')),
+        error_code TEXT,
+        delivered INTEGER NOT NULL DEFAULT 1,
+        duration_ms INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO ops_log_new (id, ts, exclave_id, session_id, method, params, status, error_code, duration_ms)
+        SELECT id, ts, exclave_id, session_id, method, params, status, error_code, duration_ms FROM ops_log;
+      DROP TABLE ops_log;
+      ALTER TABLE ops_log_new RENAME TO ops_log;
+      DROP INDEX IF EXISTS idx_ops_log_id;
+    `);
+  })();
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -179,6 +249,7 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   migrateExclavesTable(db);
+  migrateOpsLogTable(db);
   db.exec(SCHEMA);
   migrateSecretsTable(db);
   return db;

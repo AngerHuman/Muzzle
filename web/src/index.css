@@ -33,6 +33,8 @@
   --green-soft: rgba(94, 230, 168, 0.09);
   --danger: #ff7272;
   --danger-soft: rgba(255, 114, 114, 0.09);
+  --warn: #ffc861;
+  --warn-soft: rgba(255, 200, 97, 0.1);
   --blue: #84b6ff;
   --blue-soft: rgba(132, 182, 255, 0.08);
   --violet: #b7a4ff;
@@ -1193,6 +1195,30 @@ code {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+.params-cell__note {
+  margin: 4px 0 0;
+  color: var(--warn);
+  font-size: 10px;
+}
+
+/* The opId as the exclave sent it, under the method name. */
+.mono-muted--dim {
+  display: block;
+  color: #6c7480;
+}
+
+/* The op ran, but its response never reached the channel. */
+.status-pill--undelivered {
+  border-color: rgba(255, 200, 97, 0.28);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.status-pill--undelivered .status-dot {
+  background: var(--warn);
+  box-shadow: none;
 }
 
 .row-actions {
