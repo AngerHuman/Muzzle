@@ -76,6 +76,12 @@ describe("exclave WebSocket", () => {
     ).json()) as SessionRecord[];
     expect(activeSessions.some((session) => session.id === welcome.sessionId)).toBe(true);
 
+    // The pre-rename query parameter is still a working alias, not a silent no-op.
+    const legacyParamSessions = (await (
+      await ctx.api(`/api/sessions?enclaveId=${built.exclave.id}&active=true`)
+    ).json()) as SessionRecord[];
+    expect(legacyParamSessions.some((session) => session.id === welcome.sessionId)).toBe(true);
+
     connection.close();
     const closed = await connection.closed;
     expect(closed.code).toBe(1000);

@@ -60,6 +60,24 @@ function boolEnv(raw: string | undefined): boolean {
   return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
 }
 
+/**
+ * Reads the current env name, falling back to the pre-exclave one for a
+ * deprecation window. The fallback warns instead of failing so an upgraded
+ * deployment keeps its port/host, but operators are told to rename the variable.
+ */
+function renamedEnv(
+  env: Record<string, string | undefined>,
+  current: string,
+  legacy: string,
+): string | undefined {
+  const currentValue = env[current];
+  if (currentValue !== undefined && currentValue.trim() !== "") return currentValue;
+  const legacyValue = env[legacy];
+  if (legacyValue === undefined || legacyValue.trim() === "") return undefined;
+  console.warn(`[config] ${legacy} is deprecated; use ${current} instead.`);
+  return legacyValue;
+}
+
 function generatePassword(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(18));
   return Buffer.from(bytes).toString("base64url");
@@ -130,8 +148,12 @@ export function loadConfig(
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
     opsFrameBytes: overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, 131_072),
     opsMaxConcurrent: overrides.opsMaxConcurrent ?? positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, 4),
-    exclaveTcpPort: overrides.exclaveTcpPort ?? nonNegativeInt(env.MUZZLE_EXCLAVE_TCP_PORT, 8443),
-    exclaveTcpHost: overrides.exclaveTcpHost ?? (env.MUZZLE_EXCLAVE_TCP_HOST?.trim() || "0.0.0.0"),
+    exclaveTcpPort:
+      overrides.exclaveTcpPort ??
+      nonNegativeInt(renamedEnv(env, "MUZZLE_EXCLAVE_TCP_PORT", "MUZZLE_ENCLAVE_TCP_PORT"), 8443),
+    exclaveTcpHost:
+      overrides.exclaveTcpHost ??
+      (renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")?.trim() || "0.0.0.0"),
     tlsCertPath: overrides.tlsCertPath ?? env.MUZZLE_TLS_CERT_PATH?.trim(),
     tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
