@@ -130,3 +130,91 @@ describe("exclave naming migration", () => {
     expect(() => openDatabase(path)).toThrow(/both `enclaves` and `exclaves` tables/);
   });
 });
+
+describe("ops window schema guard", () => {
+  /** The FK-bound shape an earlier build of this unreleased feature created. */
+  function downgradeOpsLog(path: string): void {
+    const raw = new Database(path);
+    raw.exec("PRAGMA foreign_keys = ON;");
+    raw.exec("DROP TABLE ops_log;");
+    raw.exec(`
+      CREATE TABLE ops_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        exclave_id TEXT NOT NULL REFERENCES exclaves(id) ON DELETE CASCADE,
+        session_id TEXT,
+        method TEXT,
+        params TEXT,
+        status TEXT NOT NULL CHECK (status IN ('ok','err')),
+        error_code TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX idx_ops_log_id ON ops_log(id DESC);
+      INSERT INTO ops_log (ts, exclave_id, session_id, method, params, status, duration_ms)
+      VALUES ('2026-01-01', 'cl_abc', 's1', 'secrets.get', '{"key":"k"}', 'ok', 3);
+    `);
+    raw.close();
+  }
+
+  test("drops a stale window shape, recreates the current one, keeps the exclaves", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    downgradeOpsLog(path);
+
+    const db = openDatabase(path);
+    expect(columns(db, "ops_log")).toEqual([
+      "id",
+      "ts",
+      "exclave_id",
+      "session_id",
+      "op_id",
+      "method",
+      "params",
+      "params_truncated",
+      "status",
+      "error_code",
+      "duration_ms",
+    ]);
+    const ddl = db
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'")
+      .get() as {
+      sql: string;
+    };
+    expect(ddl.sql).not.toContain("REFERENCES");
+    expect(
+      (
+        db
+          .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ops_log'")
+          .all() as {
+          name: string;
+        }[]
+      )
+        .map((row) => row.name)
+        .sort(),
+    ).toEqual(["idx_ops_log_exclave_id", "idx_ops_log_ts"]);
+
+    // Incompatible pre-release shapes are dropped rather than copied into
+    // columns the old shape never had (`op_id`, `params_truncated`).
+    expect(
+      (db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number }).count,
+    ).toBe(0);
+    expect(
+      (db.query("SELECT COUNT(*) AS count FROM exclaves").get() as { count: number }).count,
+    ).toBe(1);
+    db.close();
+  });
+
+  test("leaves a current-shape window and its rows alone", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    let db = openDatabase(path);
+    db.exec("INSERT INTO ops_log (ts, exclave_id, status) VALUES ('2026-01-02','cl_abc','ok')");
+    db.close();
+
+    db = openDatabase(path);
+    expect(
+      (db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number }).count,
+    ).toBe(1);
+    db.close();
+  });
+});

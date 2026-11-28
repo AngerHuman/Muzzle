@@ -2,6 +2,36 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
+/**
+ * Ops audit log: keeps 30 days of history per exclave (pruned by `ts` cutoff).
+ * Kept separate from `SCHEMA` because an earlier build's incompatible shape is
+ * dropped and recreated by `migrateOpsLogTable`.
+ *
+ * Only the request side is stored; the `ok` result carries the secret value and
+ * is never written. `params` is stored as the text the exclave sent (any JSON
+ * shape, so a `bad_request` row keeps its evidence), capped to 4 KiB bytes at
+ * insert; `method` is capped to 64 characters for the same reason. `exclave_id`
+ * deliberately has no foreign key so history outlives exclave deletion; the
+ * reader LEFT JOINs for the name and falls back to "deleted exclave".
+ */
+const OPS_LOG_SCHEMA = `
+CREATE TABLE IF NOT EXISTS ops_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  exclave_id TEXT NOT NULL,
+  session_id TEXT,
+  op_id INTEGER,
+  method TEXT,
+  params TEXT,
+  params_truncated INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK (status IN ('ok','err')),
+  error_code TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ops_log_ts ON ops_log(ts);
+CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC);
+`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS secrets (
   id TEXT PRIMARY KEY,
@@ -56,6 +86,8 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
+
+${OPS_LOG_SCHEMA}
 `;
 
 /**
@@ -156,6 +188,31 @@ function migrateExclavesTable(db: Database): void {
   })();
 }
 
+/** The `ops_log` column layout this build reads and writes. */
+const OPS_LOG_COLUMNS = [
+  "id",
+  "ts",
+  "exclave_id",
+  "session_id",
+  "op_id",
+  "method",
+  "params",
+  "params_truncated",
+  "status",
+  "error_code",
+  "duration_ms",
+].join(",");
+
+/**
+ * Drops and recreates `ops_log` if its columns do not match `OPS_LOG_COLUMNS`
+ * (e.g. an earlier dev build's layout). Fresh databases skip this.
+ */
+function migrateOpsLogTable(db: Database): void {
+  if (!tableNames(db).has("ops_log")) return;
+  if ([...columnNames(db, "ops_log")].join(",") === OPS_LOG_COLUMNS) return;
+  db.exec("DROP TABLE ops_log;");
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -166,6 +223,7 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   migrateExclavesTable(db);
+  migrateOpsLogTable(db);
   db.exec(SCHEMA);
   migrateSecretsTable(db);
   return db;

@@ -24,6 +24,7 @@ import {
   Hub,
   type SocketData,
 } from "./features/hub";
+import { pruneOpLogs, registerLogRoutes } from "./features/logs";
 import {
   countSecrets,
   createSecretsOpsHandler,
@@ -109,6 +110,7 @@ interface ServerHandle {
   server: Bun.Server<SocketData>;
   db: Database;
   stopPairingBanner: () => void;
+  stopLogPrune: () => void;
 }
 
 /**
@@ -130,6 +132,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   if (flag.stopped) return;
   flag.stopped = true;
   handle.stopPairingBanner();
+  handle.stopLogPrune();
   handle.exclaveTransport.shutdown();
   handle.hub.shutdown();
   try {
@@ -260,6 +263,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   if (config.seedDemo && isDatabaseEmpty(db)) {
     await seedDemo(db);
   }
+  pruneOpLogs(db);
 
   const serverCertificate = ensureServerCertificate(config);
   if (serverCertificate.source === "generated") {
@@ -292,6 +296,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   registerAuthRoutes(router, { auth, pairing, corsOrigins: config.corsOrigins });
   registerSecretRoutes(router, { db, auth, events: hub });
   registerSessionRoutes(router, { db, auth });
+  registerLogRoutes(router, { db, auth });
   registerStatsRoutes(router, {
     db,
     auth,
@@ -349,6 +354,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   );
 
   const stopPairingBanner = startPairingBanner(pairing, server.port ?? config.port);
+  const logPruneTimer = setInterval(() => pruneOpLogs(db), 5 * 60 * 1000);
+  logPruneTimer.unref?.();
 
   // Exclave routes are registered after the TCP listener is bound so builds
   // embed the real exclave port, not the configured (possibly ephemeral) one.
@@ -374,6 +381,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     exclaveTcpPort,
     server,
     stop: () =>
-      stopMuzzleServer({ hub, exclaveTransport, server, db, stopPairingBanner }, stopFlag),
+      stopMuzzleServer(
+        {
+          hub,
+          exclaveTransport,
+          server,
+          db,
+          stopPairingBanner,
+          stopLogPrune: () => clearInterval(logPruneTimer),
+        },
+        stopFlag,
+      ),
   };
 }

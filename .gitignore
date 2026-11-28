@@ -13,8 +13,8 @@ data/
 coverage
 *.lcov
 
-# logs
-logs
+# logs (runtime output at the repo root only — the server's logs feature is code)
+/logs
 _.log
 report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 

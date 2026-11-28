@@ -12,6 +12,7 @@ import { Topbar } from "./components/Topbar";
 import { LogoMark } from "./icons";
 import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
+import { LogsPage } from "./pages/LogsPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import type { SessionUser } from "./shared/types";
 import "./index.css";
@@ -21,18 +22,31 @@ type AuthState =
   | { status: "anonymous" }
   | { status: "authenticated"; user: SessionUser };
 
-type Route = "/login" | "/exclaves" | "/secrets";
+type Route = "/login" | "/exclaves" | "/secrets" | "/logs";
 
 const routeTitles: Record<Exclude<Route, "/login">, string> = {
   "/exclaves": "Exclaves",
   "/secrets": "Secrets",
+  "/logs": "Logs",
 };
 
 function readRoute(): Route {
   const path = (window.location.pathname.replace(/\/+$/, "") || "/").toLowerCase();
   if (path === "/secrets") return "/secrets";
+  if (path === "/logs") return "/logs";
   if (path === "/login") return "/login";
   return "/exclaves";
+}
+
+/**
+ * Maps a navigation click onto the known routes. The known set is derived from
+ * `routeTitles`, so a nav item without a title cannot navigate the shell to a
+ * route with no page.
+ */
+const knownRoutes: readonly string[] = Object.keys(routeTitles);
+
+function toAppRoute(path: string): Route {
+  return knownRoutes.includes(path) ? (path as Route) : "/exclaves";
 }
 
 export function App() {
@@ -198,14 +212,14 @@ export function App() {
         user={auth.user}
         mockApi={mockApi}
         menuOpen={menuOpen}
-        onNavigate={(path) => navigate(path === "/secrets" ? "/secrets" : "/exclaves")}
+        onNavigate={(path) => navigate(toAppRoute(path))}
         onLogout={() => void handleLogout()}
         onCloseMenu={() => setMenuOpen(false)}
       />
 
       <div className="app-main">
         <Topbar
-          title={route === "/secrets" ? "Secrets" : "Exclaves"}
+          title={route === "/login" ? "Exclaves" : routeTitles[route]}
           mockApi={mockApi}
           onOpenMenu={() => setMenuOpen(true)}
         />
@@ -213,6 +227,8 @@ export function App() {
           <div className="page-transition" key={route}>
             {route === "/secrets" ? (
               <SecretsPage notify={notify} />
+            ) : route === "/logs" ? (
+              <LogsPage />
             ) : (
               <ExclavesPage notify={notify} />
             )}

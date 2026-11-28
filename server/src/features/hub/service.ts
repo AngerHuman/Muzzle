@@ -8,6 +8,7 @@ import {
   type PresenceSource,
   recordConflict,
 } from "../exclaves";
+import { insertOpLog } from "../logs";
 import {
   closeAllOpenSessions,
   closeOpenExclaveSessions,
@@ -186,7 +187,27 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     }
 
     if (payload.type === "op" && this.ops) {
-      this.ops.handle(connection, payload);
+      const startedAt = performance.now();
+      const ts = new Date(now).toISOString();
+      const outcome = this.ops.handle(connection, payload);
+      try {
+        insertOpLog(this.db, {
+          ts,
+          exclaveId: connection.identity.exclaveId,
+          sessionId: connection.sessionId,
+          opId:
+            typeof payload.opId === "number" && Number.isSafeInteger(payload.opId)
+              ? payload.opId
+              : null,
+          method: typeof payload.method === "string" ? payload.method : null,
+          params: payload.params ?? null,
+          status: outcome.status,
+          errorCode: outcome.errorCode,
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+        });
+      } catch (error) {
+        console.warn("[ops-log] failed to record op:", (error as Error).message);
+      }
       return;
     }
     // Unknown payload types are ignored (deny-by-default), and the ops path

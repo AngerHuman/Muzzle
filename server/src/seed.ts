@@ -57,6 +57,9 @@ export async function seedDemo(
       db.exec("DELETE FROM sessions;");
       db.exec("DELETE FROM exclaves;");
       db.exec("DELETE FROM secrets;");
+      // The ops window has no foreign key on purpose, so demo op rows would
+      // otherwise outlive the exclaves they refer to.
+      db.exec("DELETE FROM ops_log;");
     })();
   }
 

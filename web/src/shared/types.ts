@@ -25,6 +25,30 @@ export interface BuildExclaveResponse {
   fileName: string;
 }
 
+export type OpLogStatus = "ok" | "err";
+
+/**
+ * One row of the server's `ops_log`: an ops request an exclave made (request side
+ * only). History is kept for 30 days (up to 1 GB) per exclave.
+ */
+export interface OpLogEntry {
+  id: number;
+  ts: string;
+  exclaveId: string;
+  exclaveName: string | null;
+  sessionId: string | null;
+  /** `opId` exactly as the exclave sent it (`null` when absent). */
+  opId: number | null;
+  method: string | null;
+  /** `params` exactly as the exclave sent them, as stored text (may be clipped). */
+  params: string | null;
+  /** `true` when the gateway cut `params` to 4 KiB bytes; only its head is kept. */
+  paramsTruncated: boolean;
+  status: OpLogStatus;
+  errorCode: string | null;
+  durationMs: number;
+}
+
 export interface SecretModes {
   plain: boolean;
   inject: boolean;
