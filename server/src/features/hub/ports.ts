@@ -22,7 +22,10 @@ export interface ExclaveConnection extends OpsPeer {
   sessionId: string;
   lastActivity: number;
   closeReason?: CloseReason;
-  /** Sends a JSON payload; false ⇒ the channel is dead or full. Never throws. */
+  /**
+   * Sends a JSON payload; false ⇒ the frame did not leave whole (socket gone or its
+   * send window full). Never throws. Not an ack — see `OpsPeer.send`.
+   */
   send(payload: unknown): boolean;
   /** D7: the adapter maps the reason to the WS close code. Never throws. */
   close(reason: CloseReason): void;
@@ -52,7 +55,10 @@ export interface ExclaveTransportEvents {
 }
 
 export interface AdminChannel {
-  /** Sends a JSON payload; false ⇒ the channel is dead or full. Never throws. */
+  /**
+   * Sends a JSON payload; false ⇒ the frame did not leave whole (socket gone or its
+   * send window full). Never throws.
+   */
   send(payload: unknown): boolean;
   /**
    * Admin closes are code-driven (`4408`/`1001`), not session-reason driven.
