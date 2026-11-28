@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { ApiError } from "../api";
 import { Icon } from "../icons";
 import {
@@ -17,6 +16,7 @@ import {
   type SecretRecord,
   type SecretType,
 } from "../shared/types";
+import { DialogShell } from "./Ui";
 
 const MODE_OPTIONS: { key: keyof SecretModes; label: string; description: string }[] = [
   { key: "plain", label: "Plain", description: "Raw value is handed to the agent" },
@@ -136,23 +136,6 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     return () => window.clearTimeout(timer);
   }, [open, secret, editing]);
 
-  useEffect(() => {
-    if (!open) return;
-
-    const originalOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !saving) onClose();
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.body.style.overflow = originalOverflow;
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, saving, onClose]);
-
   if (!open) return null;
 
   const fieldDefs = SECRET_FIELDS[type];
@@ -257,266 +240,226 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     }
   }
 
-  return createPortal(
-    <div className="dialog-backdrop">
-      <button
-        className="dialog-backdrop__dismiss"
-        type="button"
-        onClick={onClose}
-        disabled={saving}
-        tabIndex={-1}
-        aria-label="Close dialog"
-      />
-      <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="secret-dialog-title">
-        <div className="dialog__head">
-          <div>
-            <span className="dialog__eyebrow">Vault inventory</span>
-            <h2 id="secret-dialog-title">{editing ? "Edit secret" : "Add a secret"}</h2>
-          </div>
-          <button
-            className="icon-button"
-            type="button"
-            onClick={onClose}
-            aria-label="Close dialog"
-            disabled={saving}
+  return (
+    <DialogShell
+      open={open}
+      eyebrow="Vault inventory"
+      title={editing ? "Edit secret" : "Add a secret"}
+      titleId="secret-dialog-title"
+      onClose={onClose}
+      blocked={saving}
+      error={error}
+      onSubmit={handleSubmit}
+      saving={saving}
+      submitLabel={editing ? "Save changes" : "Add secret"}
+      submitIcon="check"
+    >
+      <p className="dialog__intro">
+        The value is stored server-side and only leaves the gateway through the modes enabled below.
+      </p>
+
+      <div className="field">
+        <label className="field__label" htmlFor="secret-key">
+          Key
+        </label>
+        <input
+          ref={keyRef}
+          id="secret-key"
+          className="input input--mono"
+          value={key}
+          onChange={(event) => {
+            setKey(event.target.value);
+            if (error) setError(null);
+          }}
+          placeholder="openai_api_key"
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={128}
+        />
+        <span className="field__hint">Letters, numbers, dots, dashes and underscores.</span>
+      </div>
+
+      <div className="field">
+        <label className="field__label" htmlFor="secret-type">
+          Type
+        </label>
+        <div className="select-wrap">
+          <select
+            id="secret-type"
+            className="select"
+            value={type}
+            disabled={editing}
+            onChange={(event) => {
+              setType(event.target.value as SecretType);
+              setFields({});
+              setInitialFields({});
+              setUris("");
+              setUriMatches({});
+              if (error) setError(null);
+            }}
           >
-            <Icon name="x" size={17} />
-          </button>
+            {SECRET_TYPES.map((option) => (
+              <option key={option} value={option}>
+                {SECRET_TYPE_LABELS[option]}
+              </option>
+            ))}
+          </select>
+          <Icon name="chevron-down" size={16} />
         </div>
+        <span className="field__hint">
+          {editing
+            ? "The type of an existing secret cannot be changed."
+            : "Login keeps username, password, TOTP and URIs together in one entry."}
+        </span>
+      </div>
 
-        <form className="dialog__body" onSubmit={handleSubmit} noValidate>
-          <p className="dialog__intro">
-            The value is stored server-side and only leaves the gateway through the modes enabled
-            below.
-          </p>
-
-          <div className="field">
-            <label className="field__label" htmlFor="secret-key">
-              Key
+      <div className="field-row field-row--stacked">
+        {fieldDefs.map((field) => (
+          <div className="field" key={field.name}>
+            <label className="field__label" htmlFor={`secret-field-${field.name}`}>
+              {field.label}
+              {field.required ? " *" : ""}
             </label>
             <input
-              ref={keyRef}
-              id="secret-key"
-              className="input input--mono"
-              value={key}
-              onChange={(event) => {
-                setKey(event.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="openai_api_key"
-              autoComplete="off"
-              spellCheck={false}
-              maxLength={128}
-            />
-            <span className="field__hint">Letters, numbers, dots, dashes and underscores.</span>
-          </div>
-
-          <div className="field">
-            <label className="field__label" htmlFor="secret-type">
-              Type
-            </label>
-            <div className="select-wrap">
-              <select
-                id="secret-type"
-                className="select"
-                value={type}
-                disabled={editing}
-                onChange={(event) => {
-                  setType(event.target.value as SecretType);
-                  setFields({});
-                  setInitialFields({});
-                  setUris("");
-                  setUriMatches({});
-                  if (error) setError(null);
-                }}
-              >
-                {SECRET_TYPES.map((option) => (
-                  <option key={option} value={option}>
-                    {SECRET_TYPE_LABELS[option]}
-                  </option>
-                ))}
-              </select>
-              <Icon name="chevron-down" size={16} />
-            </div>
-            <span className="field__hint">
-              {editing
-                ? "The type of an existing secret cannot be changed."
-                : "Login keeps username, password, TOTP and URIs together in one entry."}
-            </span>
-          </div>
-
-          <div className="field-row field-row--stacked">
-            {fieldDefs.map((field) => (
-              <div className="field" key={field.name}>
-                <label className="field__label" htmlFor={`secret-field-${field.name}`}>
-                  {field.label}
-                  {field.required ? " *" : ""}
-                </label>
-                <input
-                  id={`secret-field-${field.name}`}
-                  className={`input ${field.mono ? "input--mono" : ""}`}
-                  type={field.secret ? "password" : "text"}
-                  value={fields[field.name] ?? ""}
-                  onChange={(event) => setField(field.name, event.target.value)}
-                  placeholder={
-                    editing
-                      ? field.secret
-                        ? "unchanged"
-                        : field.name in initialFields
-                          ? "erase to delete"
-                          : (field.placeholder ?? "")
+              id={`secret-field-${field.name}`}
+              className={`input ${field.mono ? "input--mono" : ""}`}
+              type={field.secret ? "password" : "text"}
+              value={fields[field.name] ?? ""}
+              onChange={(event) => setField(field.name, event.target.value)}
+              placeholder={
+                editing
+                  ? field.secret
+                    ? "unchanged"
+                    : field.name in initialFields
+                      ? "erase to delete"
                       : (field.placeholder ?? "")
-                  }
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </div>
-            ))}
-          </div>
-
-          <div className="field">
-            <label className="field__label" htmlFor="secret-note">
-              Note
-            </label>
-            <textarea
-              id="secret-note"
-              className="input input--area"
-              value={note}
-              onChange={(event) => {
-                setNote(event.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="http://192.0.2.10:8096 — Media on devbox"
+                  : (field.placeholder ?? "")
+              }
               autoComplete="off"
               spellCheck={false}
-              rows={2}
             />
-            <span className="field__hint">
-              Not secret: stored in plaintext and shown to agents in list_secrets.
-            </span>
           </div>
-
-          {type === "login" ? (
-            <div className="field">
-              <label className="field__label" htmlFor="secret-uris">
-                URIs
-              </label>
-              <textarea
-                id="secret-uris"
-                className="input input--mono input--area"
-                value={uris}
-                onChange={(event) => {
-                  setUris(event.target.value);
-                  if (error) setError(null);
-                }}
-                placeholder={"https://example.com/login\nhttps://app.example.com"}
-                autoComplete="off"
-                spellCheck={false}
-                rows={3}
-              />
-              <span className="field__hint">One per line; used for autofill matching.</span>{" "}
-            </div>
-          ) : null}
-
-          <fieldset className="field field--modes">
-            <legend className="field__label">Access modes</legend>
-            <div className="mode-picker">
-              {MODE_OPTIONS.map((option) => (
-                <button
-                  className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
-                  type="button"
-                  key={option.key}
-                  onClick={() => toggleMode(option.key)}
-                  aria-pressed={modes[option.key]}
-                >
-                  <span className="mode-picker__mark">
-                    {modes[option.key] ? <Icon name="check" size={12} /> : null}
-                  </span>
-                  <span className="mode-picker__copy">
-                    <strong>{option.label}</strong>
-                    <span>{option.description}</span>
-                  </span>
-                </button>
-              ))}
-            </div>
-          </fieldset>
-
-          {modes.plain ? (
-            <div className="callout">
-              <Icon name="alert" size={17} />
-              <p>
-                <strong>Plain access is dangerous.</strong> Any agent holding this key can read the
-                raw value. Prefer <code>inject</code> or <code>rest</code>.
-              </p>
-            </div>
-          ) : null}
-
-          <div className="field-row field-row--stacked">
-            <div className="field">
-              <label className="field__label" htmlFor="secret-domains">
-                Allowed domains
-              </label>
-              <input
-                id="secret-domains"
-                className="input input--mono"
-                value={domains}
-                onChange={(event) => {
-                  setDomains(event.target.value);
-                  if (error) setError(null);
-                }}
-                placeholder="api.openai.com, grafana.example.com"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <span className="field__hint">Comma-separated, used by REST mode.</span>
-            </div>
-
-            <div className="field">
-              <label className="field__label" htmlFor="secret-bins">
-                Allowed binaries
-              </label>
-              <input
-                id="secret-bins"
-                className="input input--mono"
-                value={bins}
-                onChange={(event) => {
-                  setBins(event.target.value);
-                  if (error) setError(null);
-                }}
-                placeholder="git, psql"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <span className="field__hint">
-                Empty means allow-all. Values containing a path are rejected.
-              </span>
-            </div>
-          </div>
-
-          {error ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{error}</span>
-            </div>
-          ) : null}
-
-          <div className="dialog__actions">
-            <button
-              className="button button--ghost"
-              type="button"
-              onClick={onClose}
-              disabled={saving}
-            >
-              Cancel
-            </button>
-            <button className="button button--primary" type="submit" disabled={saving}>
-              {saving ? <span className="spinner" /> : <Icon name="check" size={16} />}
-              {editing ? "Save changes" : "Add secret"}
-            </button>
-          </div>
-        </form>
+        ))}
       </div>
-    </div>,
-    document.body,
+
+      <div className="field">
+        <label className="field__label" htmlFor="secret-note">
+          Note
+        </label>
+        <textarea
+          id="secret-note"
+          className="input input--area"
+          value={note}
+          onChange={(event) => {
+            setNote(event.target.value);
+            if (error) setError(null);
+          }}
+          placeholder="http://192.0.2.10:8096 — Media on devbox"
+          autoComplete="off"
+          spellCheck={false}
+          rows={2}
+        />
+        <span className="field__hint">
+          Not secret: stored in plaintext and shown to agents in list_secrets.
+        </span>
+      </div>
+
+      {type === "login" ? (
+        <div className="field">
+          <label className="field__label" htmlFor="secret-uris">
+            URIs
+          </label>
+          <textarea
+            id="secret-uris"
+            className="input input--mono input--area"
+            value={uris}
+            onChange={(event) => {
+              setUris(event.target.value);
+              if (error) setError(null);
+            }}
+            placeholder={"https://example.com/login\nhttps://app.example.com"}
+            autoComplete="off"
+            spellCheck={false}
+            rows={3}
+          />
+          <span className="field__hint">One per line; used for autofill matching.</span>{" "}
+        </div>
+      ) : null}
+
+      <fieldset className="field field--modes">
+        <legend className="field__label">Access modes</legend>
+        <div className="mode-picker">
+          {MODE_OPTIONS.map((option) => (
+            <button
+              className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
+              type="button"
+              key={option.key}
+              onClick={() => toggleMode(option.key)}
+              aria-pressed={modes[option.key]}
+            >
+              <span className="mode-picker__mark">
+                {modes[option.key] ? <Icon name="check" size={12} /> : null}
+              </span>
+              <span className="mode-picker__copy">
+                <strong>{option.label}</strong>
+                <span>{option.description}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </fieldset>
+
+      {modes.plain ? (
+        <div className="callout">
+          <Icon name="alert" size={17} />
+          <p>
+            <strong>Plain access is dangerous.</strong> Any agent holding this key can read the raw
+            value. Prefer <code>inject</code> or <code>rest</code>.
+          </p>
+        </div>
+      ) : null}
+
+      <div className="field-row field-row--stacked">
+        <div className="field">
+          <label className="field__label" htmlFor="secret-domains">
+            Allowed domains
+          </label>
+          <input
+            id="secret-domains"
+            className="input input--mono"
+            value={domains}
+            onChange={(event) => {
+              setDomains(event.target.value);
+              if (error) setError(null);
+            }}
+            placeholder="api.openai.com, grafana.example.com"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <span className="field__hint">Comma-separated, used by REST mode.</span>
+        </div>
+
+        <div className="field">
+          <label className="field__label" htmlFor="secret-bins">
+            Allowed binaries
+          </label>
+          <input
+            id="secret-bins"
+            className="input input--mono"
+            value={bins}
+            onChange={(event) => {
+              setBins(event.target.value);
+              if (error) setError(null);
+            }}
+            placeholder="git, psql"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <span className="field__hint">
+            Empty means allow-all. Values containing a path are rejected.
+          </span>
+        </div>
+      </div>
+    </DialogShell>
   );
 }
