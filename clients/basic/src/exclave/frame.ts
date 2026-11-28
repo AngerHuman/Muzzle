@@ -1,5 +1,5 @@
 /**
- * Binary framing for the enclave TCP channel (`muzzle-tcp-v1`), client side.
+ * Binary framing for the exclave TCP channel (`muzzle-tcp-v1`), client side.
  * Mirrors server/src/core/frame.ts — keep both in sync.
  *
  * Wire format: `uint32BE bodyLen | uint8 type | body` (body = UTF-8 JSON,

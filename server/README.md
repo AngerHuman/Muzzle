@@ -11,7 +11,7 @@ WebSocket-протокол написаны руками, а код разлож
 `features/*` поверх общего `core/`.
 
 > Старый MCP-контракт (`POST /build`, `GET /_temp/secret*`) удалён. Действующий
-> контракт энклава — Ops v1 поверх WS; он заморожен в `docs/protocol-v1.md`.
+> контракт эксклава — Ops v1 поверх mTLS TCP (`muzzle-tcp-v1`); он заморожен в `docs/protocol-v1.md`.
 > Хаб учитывает подключения, heartbeat и историю сессий, а также маршрутизирует
 > `op`-фреймы в `features/secrets/ops.ts`.
 
@@ -25,7 +25,7 @@ WebSocket-протокол написаны руками, а код разлож
    бинарника на второй хост — не поддерживаемый сценарий, а нарушение, которое
    сервер обязан **обнаружить**, а не молча потерпеть.
 2. **У бинаря может быть только одна активная сессия.** Не более одного живого
-   соединения на энклаву в каждый момент времени. История сессий
+   соединения на эксклаву в каждый момент времени. История сессий
    (реконнекты) — не ограничена, но одновременно активна ровно одна.
 3. **Identity два, не три:** токен — credential выдачи (навсегда, до revoke);
    `sessionId` — одно соединение. Отдельного identity «инсталляция» (`env_id`)
@@ -35,7 +35,7 @@ WebSocket-протокол написаны руками, а код разлож
    подключения при живой сессии закрывается (политика конфликта: reject /
    takeover по staleness), считается и рассылается админам как инцидент.
 
-Энфорсится на сервере: одна активная сессия на энклаву — reject `4409` /
+Энфорсится на сервере: одна активная сессия на эксклаву — reject `4409` /
 stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт сессий»).
 
 ---
@@ -59,7 +59,7 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 │    │                           guard для cookie-мутаций:      │
 │    │                           ├─ features/health             │
 │    │                           ├─ features/auth               │
-│    │                           ├─ features/enclaves            │
+│    │                           ├─ features/exclaves            │
 │    │                           ├─ features/secrets            │
 │    │                           ├─ features/sessions           │
 │    │                           └─ features/stats              │
@@ -68,20 +68,20 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 │                                                               │
 │  core/ (config, db, http, ws, frame, tls, crypto, errors)     │
 │  bun:sqlite (WAL, foreign_keys, busy_timeout)                 │
-│    secrets, enclaves, sessions, admin_sessions               │
+│    secrets, exclaves, sessions, admin_sessions               │
 └──────────────────────────────────────────────────────────────┘
                ▲                              ▲
                │ WebSocket /ws/admin          │ TCP+TLS (mTLS) :8443
                │                              │ muzzle-tcp-v1
 ┌──────────────┴───────────────┐ ┌────────────┴───────────────┐
-│ Muzzle admin UI              │ │ Muzzle enclave binary      │
+│ Muzzle admin UI              │ │ Muzzle exclave binary      │
 └──────────────────────────────┘ └────────────────────────────┘
 ```
 
 ### Поток HTTP-запроса
 
 1. `app.ts` разбирает `URL` и метод, обрабатывает `OPTIONS`,
-   `/ws/enclave`/`/ws/admin`, `/api/*` и статику.
+   `/ws/admin`, `/api/*` и статику (`/ws/exclave` — заглушка 400, см. ниже).
 2. Роутер (`core/http/router.ts`) выбирает маршрут из таблиц, которые
    зарегистрировали фичи. Статический сегмент приоритетнее параметра; если путь
    совпал, а метод нет — `405` с `Allow`.
@@ -95,24 +95,24 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
 7. Все API-ответы получают `cache-control: no-store`; для разрешённого Origin
    добавляются CORS-заголовки с `Access-Control-Allow-Credentials: true`.
 
-### Поток WebSocket (admin) и TCP (enclave)
+### Поток WebSocket (admin) и TCP (exclave)
 
 1. `GET /ws/admin` приходит в обычный `fetch`; `app.ts` передаёт его в
    `transport-ws-admin.ts`. Любой другой путь `/ws*` — HTTP `400` до апгрейда;
-   `/ws/enclave` отвечает `400` (канал энклава — на TCP-порту).
-2. Enclave: отдельный TCP+TLS слушатель (`MUZZLE_ENCLAVE_TCP_PORT`, дефолт
-   `8443`) — `transport-tcp-enclave.ts`. В `open` после TLS handshake: per-IP
+   `/ws/exclave` отвечает `400` (канал эксклава — на TCP-порту).
+2. Exclave: отдельный TCP+TLS слушатель (`MUZZLE_EXCLAVE_TCP_PORT`, дефолт
+   `8443`) — `transport-tcp-exclave.ts`. В `open` после TLS handshake: per-IP
    лимит, затем fingerprint peer-сертификата (`getPeerX509Certificate().fingerprint256`)
-   ищется в `enclaves.cert_fingerprint`; нет/отозван → bye `4401`/`4403`.
+   ищется в `exclaves.cert_fingerprint`; нет/отозван → bye `4401`/`4403`.
    Далее бинарные фреймы `uint32BE len | uint8 type | JSON` (`core/frame.ts`).
 3. Для `/ws/admin` проверяется тот же per-IP лимит, затем cookie `muzzle_session`
    (браузерный путь из pairing-кода), `Authorization: Bearer <session token>`
    или HTTP Basic. Невалидный admin получает HTTP `401` до апгрейда.
-4. `features/hub/service.ts` проверяет единственный слот сессии энклава
+4. `features/hub/service.ts` проверяет единственный слот сессии эксклава
    (конфликт/takeover, см. `docs/protocol-v1.md`), создаёт строку в `sessions`, отправляет
    `welcome`/`snapshot` и рассылает события админам.
 5. Heartbeat: сервер шлёт ping-фреймы каждые
-   `MUZZLE_SESSION_HEARTBEAT_MS`; энклава отвечает pong. Sweeper раз в
+   `MUZZLE_SESSION_HEARTBEAT_MS`; эксклава отвечает pong. Sweeper раз в
    `min(15 s, timeout / 3)` закрывает молчащие сокеты bye `4408`.
 
 ### Контекст запроса (AsyncLocalStorage)
@@ -132,14 +132,12 @@ stale-aware takeover `4410` (см. `docs/protocol-v1.md`, «Конфликт с�
   `AdminIdentity`, и хендлеры используют возвращаемое значение. Контекст
   намеренно не мутируется: в нём только `requestId` и socket-пропсы.
 - **WS:** контекст сокета кладётся в `ws.data.ctx` при upgrade
-  (`enclaveId`/`sessionId`); его `requestId` — id upgrade-запроса, то есть id
+  (`exclaveId`/`sessionId`); его `requestId` — id upgrade-запроса, то есть id
   соединения. В Bun store, созданный вокруг `server.upgrade()`, **не
   протекает** в `message`/`close`/`pong` (проверено на Bun 1.4.5; `enterWith`
   в `open` тоже не помогает — каждое WS-событие отдельная задача). Поэтому
   `ws-handler.ts` (единственный `Bun.WebSocketHandler` хаба) ре-энтерит
   каждое событие через `withSocketContext(ws, ...)`.
-  Поля `enclaveId`/`sessionId` в `AppContext` зарезервированы под будущий
-  клиентский протокол поверх WS; per-message `eventId` появится вместе с ним.
 - **Чего в контексте нет:** долгоживущие зависимости (`db`, `hub`,
   `buildQueue`) передаются явно через composition root; ссылки на `Request`
   или сокеты в контекст не кладутся — только строки, чтобы не держать
@@ -179,7 +177,7 @@ server/
 │       │   ├── service.ts    # Auth, credential parsing (cookie/Bearer/Basic), requireAdmin
 │       │   ├── repository.ts # admin_sessions SQL
 │       │   └── types.ts
-│       ├── enclaves/         # enclaves CRUD, токены, артефакты, build queue
+│       ├── exclaves/         # exclaves CRUD, токены, артефакты, build queue
 │       │   ├── index.ts
 │       │   ├── routes.ts
 │       │   ├── service.ts
@@ -205,7 +203,7 @@ server/
 │       │   ├── index.ts
 │       │   ├── ports.ts      # порты: домен хаба не знает Bun-сокетов
 │       │   ├── service.ts    # Hub: слот, сессии, события (домен)
-│       │   ├── transport-tcp-enclave.ts # TCP+TLS :8443: mTLS + бинарные фреймы
+│       │   ├── transport-tcp-exclave.ts # TCP+TLS :8443: mTLS + бинарные фреймы
 │       │   ├── transport-ws-admin.ts    # /ws/admin: cookie/Bearer/Basic + WS-механика
 │       │   ├── types.ts
 │       │   └── ws-handler.ts # единственный Bun.WebSocketHandler (role fan-out)
@@ -226,7 +224,7 @@ server/
     ├── architecture.test.ts
     ├── auth.test.ts
     ├── secrets.test.ts
-    ├── enclaves.test.ts
+    ├── exclaves.test.ts
     ├── ws.test.ts
     ├── ops-hardening.test.ts
     ├── ops-rate-limit.test.ts
@@ -259,7 +257,7 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
                          │  регистрирует и связывает
         ┌────────────────┼────────────────┐
         ▼                ▼                ▼
-  features/auth    features/enclaves   features/...
+  features/auth    features/exclaves   features/...
         │                │
         │  только через features/<name>/index.ts
         └────────┬───────┘
@@ -304,11 +302,11 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 
 ### Что эта организация делает простым
 
-- **Discoverability.** Всё про auth лежит в `features/auth`, всё про энклавы —
-  в `features/enclaves`. Не нужно прыгать между старыми `services/`,
+- **Discoverability.** Всё про auth лежит в `features/auth`, всё про эксклавы —
+  в `features/exclaves`. Не нужно прыгать между старыми `services/`,
   `http/router.ts` и `types.ts`.
 - **Локальные изменения.** Новый endpoint обычно трогает 2–3 файла одной фичи
-  плюс тест. Канареечный `GET /api/enclaves/:id` — ровно такой случай.
+  плюс тест. Канареечный `GET /api/exclaves/:id` — ровно такой случай.
 - **Unit-тесты без сервера.** `service.ts` и `validation.ts` можно тестировать
   с `:memory:` БД и обычными объектами, не поднимая `Bun.serve`.
 - **Удаление/замена фичи.** Удалили папку и регистрацию в `app.ts` — остальные
@@ -319,9 +317,9 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 ### Что эта организация делает дорогим
 
 - **Cross-cutting изменения.** Auth guard, формат ошибок, CORS, presence и
-  общие типы проходят через несколько фич. Изменение контракта `EnclaveRecord`
-  задевает enclaves, hub, stats и тесты.
-- **Широкие публичные API.** `stats` и `hub` читают данные из enclaves,
+  общие типы проходят через несколько фич. Изменение контракта `ExclaveRecord`
+  задевает exclaves, hub, stats и тесты.
+- **Широкие публичные API.** `stats` и `hub` читают данные из exclaves,
   secrets и sessions; их `index.ts` становятся мини-шлюзами. Легко начать
   экспортировать «на всякий случай» слишком много.
 - **Дублирование.** Похожие route-паттерны, проверки и SQL могут разъехаться
@@ -332,9 +330,9 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 - **Границы только в тесте.** Компилятор не поймает deep-import; нужен
   `architecture.test.ts` в CI. Он проверяет deep-import, слои
   `routes → service → repository`, SQL-границу и циклы между фичами. Цикл,
-  который нельзя разорвать, всё равно требует дизайна: например, `enclaves`
+  который нельзя разорвать, всё равно требует дизайна: например, `exclaves`
   не должен импортировать `hub`, поэтому hub передаётся в routes через узкий
-  интерфейс `EnclaveRuntime`.
+  интерфейс `ExclaveRuntime`.
 
 ---
 
@@ -343,30 +341,30 @@ HTTP-маршрутом, сервисом, SQL-репозиторием и ти�
 Все переменные читаются один раз при старте. Значения по умолчанию указаны в
 скобках.
 
-| Переменная                                                           | Назначение                                                                                                                                                                                          |
-| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `API_PORT` (`8081`)                                                  | HTTP-порт (REST, `/ws/admin`, статика).                                                                                                                                                             |
-| `MUZZLE_ENCLAVE_TCP_PORT` (`8443`)                                   | TCP+TLS порт канала энклава (`muzzle-tcp-v1`, mTLS). `0` — эфемерный (тесты).                                                                                                                       |
-| `MUZZLE_ENCLAVE_TCP_HOST` (`0.0.0.0`)                                | Bind-хост TCP-слушателя энклава.                                                                                                                                                                    |
-| `MUZZLE_TLS_CERT_PATH` / `MUZZLE_TLS_KEY_PATH`                       | PEM-сертификат/ключ сервера (HTTPS/WSS и TCP-порт энклава). Если не задан — self-signed Ed25519 генерируется и сохраняется рядом с БД (`server-cert.pem`/`server-key.pem`), fingerprint логируется. |
-| `MUZZLE_WEB_PASSWORD`                                                | Пароль администратора. Алиас: `MUZZLE_SERVER_PASSWORD`.                                                                                                                                             |
-| `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                                                                                                                          |
-| `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                                                                                                                      |
-| `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                                                                                                                             |
-| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты энклав.                                                                                                                                                                         |
-| `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                                                                                                                             |
-| `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                                                                                                                          |
-| `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                                                                                                                          |
-| `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                                                                                                                        |
-| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал WS ping.                                                                                                                                                                                   |
-| `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                                                                                                            |
-| `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`, но не меньше `heartbeat + 1`.                                                |
-| `MUZZLE_OPS_LIMIT` (`20`)                                            | Ops-сообщений на энклав в скользящем окне.                                                                                                                                                          |
-| `MUZZLE_OPS_WINDOW_MS` (`10000`)                                     | Длина окна rate-limit'а ops.                                                                                                                                                                        |
-| `MUZZLE_OPS_FRAME_BYTES` (`131072`)                                  | Cap полезной нагрузки фрейма энклава; больше — `err bad_request/too_large`. Wire-cap фрейма — `max(512 KiB, 3 × этот лимит)`.                                                                       |
-| `MUZZLE_OPS_MAX_CONCURRENT` (`4`)                                    | In-flight cap на соединение; рекламируется в `welcome.limits.maxConcurrentOps`.                                                                                                                     |
-| `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста.                                                                                                       |
-| `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                                                                                                                                 |
+| Переменная                                                           | Назначение                                                                                                                                                                                           |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `API_PORT` (`8081`)                                                  | HTTP-порт (REST, `/ws/admin`, статика).                                                                                                                                                              |
+| `MUZZLE_EXCLAVE_TCP_PORT` (`8443`)                                   | TCP+TLS порт канала эксклава (`muzzle-tcp-v1`, mTLS). `0` — эфемерный (тесты).                                                                                                                       |
+| `MUZZLE_EXCLAVE_TCP_HOST` (`0.0.0.0`)                                | Bind-хост TCP-слушателя эксклава.                                                                                                                                                                    |
+| `MUZZLE_TLS_CERT_PATH` / `MUZZLE_TLS_KEY_PATH`                       | PEM-сертификат/ключ сервера (HTTPS/WSS и TCP-порт эксклава). Если не задан — self-signed Ed25519 генерируется и сохраняется рядом с БД (`server-cert.pem`/`server-key.pem`), fingerprint логируется. |
+| `MUZZLE_WEB_PASSWORD`                                                | Пароль администратора. Алиас: `MUZZLE_SERVER_PASSWORD`.                                                                                                                                              |
+| `MUZZLE_WEB_USERNAME` (`operator`)                                   | Имя пользователя в сессии.                                                                                                                                                                           |
+| `NODE_ENV`                                                           | Если не `production` и пароль не задан — демо-пароль `muzzle`.                                                                                                                                       |
+| `MUZZLE_DB_PATH` (`./data/muzzle.db`)                                | Файл SQLite. `:memory:` поддерживается.                                                                                                                                                              |
+| `MUZZLE_ARTIFACT_DIR` (`./data/artifacts`)                           | Собранные артефакты эксклав.                                                                                                                                                                         |
+| `MUZZLE_BUILD_SCRIPT` (`<repo>/clients/basic/build.sh`)              | Скрипт реальной сборки.                                                                                                                                                                              |
+| `MUZZLE_BUILD_MOCK` (`0`)                                            | `1`/`true`/`yes` — писать JSON-манифест вместо компиляции.                                                                                                                                           |
+| `MUZZLE_STATIC_DIR` (`web/dist`)                                     | Если директория существует, раздаётся SPA.                                                                                                                                                           |
+| `MUZZLE_CORS_ORIGIN` (`http://localhost:3000,http://localhost:5173`) | Список Origin через запятую.                                                                                                                                                                         |
+| `MUZZLE_SESSION_HEARTBEAT_MS` (`30000`)                              | Интервал ping-фреймов (TCP-канал эксклава и admin WS).                                                                                                                                               |
+| `MUZZLE_SESSION_TIMEOUT_MS` (`90000`)                                | Таймаут молчания сокета.                                                                                                                                                                             |
+| `MUZZLE_SESSION_STALE_MS` (`60000`)                                  | Живой сокет без активности дольше этого — stale и может быть вытеснен. По умолчанию `2 × MUZZLE_SESSION_HEARTBEAT_MS`, но не меньше `heartbeat + 1`.                                                 |
+| `MUZZLE_OPS_LIMIT` (`20`)                                            | Ops-сообщений на эксклав в скользящем окне.                                                                                                                                                          |
+| `MUZZLE_OPS_WINDOW_MS` (`10000`)                                     | Длина окна rate-limit'а ops.                                                                                                                                                                         |
+| `MUZZLE_OPS_FRAME_BYTES` (`131072`)                                  | Cap полезной нагрузки фрейма эксклава; больше — `err bad_request/too_large`. Wire-cap фрейма — `max(512 KiB, 3 × этот лимит)`.                                                                       |
+| `MUZZLE_OPS_MAX_CONCURRENT` (`4`)                                    | In-flight cap на соединение; рекламируется в `welcome.limits.maxConcurrentOps`.                                                                                                                      |
+| `VAULT_SEED_FILE_PATH`                                               | Необязательный плоский JSON `{ "key": "value" }`; импортируется, только если `secrets` пуста.                                                                                                        |
+| `MUZZLE_SEED_DEMO` (`0`)                                             | `1` — автоматически засеять пустую БД демо-данными.                                                                                                                                                  |
 
 Пример стартового вывода:
 
@@ -467,14 +465,14 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
   `403` (login CSRF), код при этом не тратится. Ввод длиннее 32 символов или с
   символами кроме цифр/пробелов/дефисов отклоняется до сканирования.
 
-### Токены энклав
+### Токены эксклав
 
-- Генерируются при сборке: `ag_live_` + 24 случайных байта в hex.
-- Префиксы `cl_` (id энклавы) и `ag_live_` (токен) — **замороженный формат
+- Генерируются при сборке: `ex_live_` + 24 случайных байта в hex.
+- Префиксы `ex_` (id эксклавы) и `ex_live_` (токен) — **замороженный формат
   данных** (решение владельца): они вшиты в уже выданные бинарники и
   mock-манифесты, переименовывать их нельзя.
 - В БД хранятся только `token_hash` (SHA-256 hex), `token_prefix` (последние
-  8 символов) и `cert_fingerprint` (sha256 сертификата клиента энклава).
+  8 символов) и `cert_fingerprint` (sha256 сертификата клиента эксклава).
 - API возвращает маску `"••••••••" + token_prefix`; сырой токен и приватный
   ключ сертификата не попадают ни в ответы, ни в логи.
 - Client-сертификат (`clientCert`/`clientKey`) и pin серверного сертификата
@@ -483,24 +481,24 @@ HTTP Basic (`Authorization: Basic base64("<username>:<password>")`) приним
 
 ### Auth каналов
 
-- Enclave: mTLS на TCP-порту — сервер проверяет fingerprint клиентского
-  сертификата по `enclaves.cert_fingerprint`; клиент пинит серверный
+- Exclave: mTLS на TCP-порту — сервер проверяет fingerprint клиентского
+  сертификата по `exclaves.cert_fingerprint`; клиент пинит серверный
   сертификат по fingerprint. Неизвестный/отозванный сертификат → bye
   `4401`/`4403`.
 - Admin: `GET /ws/admin` с same-origin cookie `muzzle_session` (браузерный
   путь из pairing-кода), `Authorization: Bearer <session token>` или
   HTTP Basic (CLI/инструменты).
-- Enclave TCP и admin upgrade сначала проверяют per-IP credential-лимит
+- Exclave TCP и admin upgrade сначала проверяют per-IP credential-лимит
   (8/60 с): при исчерпании admin получает HTTP `429` с `retry-after`, а
-  enclave-соединение закрывается на уровне open без bye; каждая неудачная
+  exclave-соединение закрывается на уровне open без bye; каждая неудачная
   попытка записывается в счётчик.
 - Невалидный admin → HTTP `401` до апгрейда.
-- **Асимметрия «admin 401 до апгрейда» vs «enclave 4401 после» —
+- **Асимметрия «admin 401 до апгрейда» vs «exclave 4401 после» —
   намеренная.** Интерактивный браузер читает HTTP-статусы, поэтому админу
   отказ приходит как обычный `401`. Автономный бинарник живёт на close-кодах
   — это его единственный диагностический канал: `4401` значит «токен
   терминально плох, не ретраить», `1006` — «рвануло соединение, реконнектись».
-  Поэтому enclave-токен проверяется до апгрейда, но отказ отдаётся уже
+  Поэтому exclave-токен проверяется до апгрейда, но отказ отдаётся уже
   закрытием сокета, а не HTTP-статусом.
 
 ---
@@ -521,24 +519,39 @@ PRAGMA busy_timeout = 5000;
   `data` (JSON-блоб типизированного payload'а — единственный источник истины;
   legacy-колонка `value` дропнута миграцией), `plain`, `inject`, `rest`,
   `allowed_domains` (JSON-массив), `allowed_bins` (JSON-массив), timestamps.
-- `enclaves` — `id`, `name` (UNIQUE COLLATE NOCASE), `token_hash` (UNIQUE),
+- `exclaves` — `id`, `name` (UNIQUE COLLATE NOCASE), `token_hash` (UNIQUE),
   `token_prefix`, `base_url`, `target`, `artifact_path`, `artifact_size`,
   `downloads`, `conflict_count`, `last_conflict_at`, `created_at`, `revoked_at`.
-- `sessions` — история подключений: `enclave_id` (FK → enclaves, ON DELETE
+- `sessions` — история подключений: `exclave_id` (FK → exclaves, ON DELETE
   CASCADE), `connected_at`, `disconnected_at`, `last_heartbeat_at`,
   `remote_addr`, `user_agent`, `close_reason`.
 - `admin_sessions` — только `token_hash`, имя, роль, `created_at`, `expires_at`.
 
-Индексы: `idx_sessions_enclave`, частичный `idx_sessions_open`,
+Индексы: `idx_sessions_exclave`, частичный `idx_sessions_open`,
 `idx_admin_sessions_expiry`.
 
+> **Перед апгрейдом** остановите сервер и скопируйте `data/muzzle.db` вместе
+> с `-wal`/`-shm` (или `sqlite3 data/muzzle.db ".backup backup.db"`). Миграция
+> exclave-имён транзакционная и идемпотентная; если после отката на старый
+> бинарь в файле остались обе таблицы (`enclaves` и `exclaves`), сервер
+> откажется стартовать с инструкцией — удалите устаревшую пустую таблицу
+> вручную. Старые env-имена `MUZZLE_ENCLAVE_TCP_HOST`/`_PORT` ещё читаются с
+> предупреждением, но в конфигурации их стоит заменить на `MUZZLE_EXCLAVE_*`.
+>
 > **Старые dev-БД.** Миграция типизированных секретов добавляет колонки
 > `secrets.type`/`secrets.data`, заливает legacy-строки из `value` в `data` и
 > **дропает колонку `value`** — даунгрейд сервера ниже этой миграции на
 > мигрированной БД не поддерживается (старый бинарник выбирает `value`).
-> Более ранние переименования (`clients` → `enclaves` и т.п.) миграцией не
-> покрыты: такой файл `data/muzzle.db` нужно просто удалить (`data/` в
-> `.gitignore`) — сервер создаст новую схему сам.
+> Переименование `enclaves` → `exclaves` (и `sessions.enclave_id` →
+> `exclave_id`) покрыто миграцией в `openDatabase`. Более раннее
+> переименование `clients` → `enclaves` миграцией не покрыто: такой файл
+> `data/muzzle.db` нужно просто удалить (`data/` в `.gitignore`) — сервер
+> создаст новую схему сам.
+>
+> **Legacy-префиксы.** До переименования enclave → exclave id генерировались
+> как `cl_…`, а токены как `ag_live_…`; теперь — `ex_…` и `ex_live_…`.
+> Старые префиксы остаются валидными (они зашиты в CN сертификатов
+> существующих эксклав), но новые выпуски используют `ex_`/`ex_live_`.
 
 ### Согласование после рестарта
 
@@ -561,10 +574,10 @@ WHERE disconnected_at IS NULL;
 
 ```bash
 bun run seed          # демо-данные, только если БД пуста
-bun run seed -- --force  # очистить secrets/enclaves/sessions и засеять заново
+bun run seed -- --force  # очистить secrets/exclaves/sessions и засеять заново
 ```
 
-Демо-набор: 6 секретов, 4 энклава (один revoked), 3 сессии (одна открытая).
+Демо-набор: 6 секретов, 4 эксклава (один revoked), 3 сессии (одна открытая).
 Повторный запуск без `--force` завершается ошибкой и ничего не меняет.
 `MUZZLE_SEED_DEMO=1` автоматически засевает пустую БД при старте.
 
@@ -588,14 +601,14 @@ bun run seed -- --force  # очистить secrets/enclaves/sessions и зас�
 | POST   | `/api/auth/pair/consume`                      | public       | `{ token, user, expiresAt }` по коду       |
 | GET    | `/api/auth/session`                           | Bearer/Basic | `{ authenticated, user, expiresAt }`       |
 | POST   | `/api/auth/logout`                            | Bearer/Basic | `{ "ok": true }`, сессия отозвана          |
-| GET    | `/api/enclaves`                               | admin        | `EnclaveRecord[]`                          |
-| GET    | `/api/enclaves/:id`                           | admin        | `EnclaveRecord`, отсутствует → `404`       |
-| POST   | `/api/enclaves/build`                         | admin        | `201 { enclave, fileName }`                |
-| GET    | `/api/enclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`    |
-| DELETE | `/api/enclaves/:id`                           | admin        | `204`, энклав отозван                      |
-| POST   | `/api/enclaves/:id/revoke`                    | admin        | `200 EnclaveRecord`                        |
-| GET    | `/api/enclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху            |
-| GET    | `/api/sessions?enclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100        |
+| GET    | `/api/exclaves`                               | admin        | `ExclaveRecord[]`                          |
+| GET    | `/api/exclaves/:id`                           | admin        | `ExclaveRecord`, отсутствует → `404`       |
+| POST   | `/api/exclaves/build`                         | admin        | `201 { exclave, fileName }`                |
+| GET    | `/api/exclaves/:id/download`                  | admin        | файл, `Content-Disposition: attachment`    |
+| DELETE | `/api/exclaves/:id`                           | admin        | `204`, эксклав отозван                     |
+| POST   | `/api/exclaves/:id/revoke`                    | admin        | `200 ExclaveRecord`                        |
+| GET    | `/api/exclaves/:id/sessions`                  | admin        | `SessionRecord[]`, новые сверху            |
+| GET    | `/api/sessions?exclaveId=&active=true&limit=` | admin        | `SessionRecord[]`, по умолчанию 100        |
 | GET    | `/api/secrets`                                | admin        | `SecretRecord[]`                           |
 | POST   | `/api/secrets`                                | admin        | `201 SecretRecord`, дубликат → `409`       |
 | PATCH  | `/api/secrets/:id`                            | admin        | частичное обновление, `200 SecretRecord`   |
@@ -603,10 +616,10 @@ bun run seed -- --force  # очистить secrets/enclaves/sessions и зас�
 | GET    | `/api/stats`                                  | admin        | агрегаты                                   |
 | GET    | `/`, статика                                  | public       | `MUZZLE_STATIC_DIR` + SPA fallback         |
 
-`EnclaveRecord` содержит дополнительные поля `connected`, `activeSessions`
-(всегда `0` или `1` — одна активная сессия на энклаву), `lastSeenAt`,
+`ExclaveRecord` содержит дополнительные поля `connected`, `activeSessions`
+(всегда `0` или `1` — одна активная сессия на эксклаву), `lastSeenAt`,
 `conflictCount` и `lastConflictAt`; presence-поля вычисляются по живым сокетам,
-heartbeat — по истории, счётчики конфликтов хранятся в `enclaves`.
+heartbeat — по истории, счётчики конфликтов хранятся в `exclaves`.
 
 ### Примеры
 
@@ -624,10 +637,10 @@ curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/auth/session
 # build (mock)
 curl -s -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"name":"hermes-anime","baseUrl":"http://192.168.1.100","port":8081,"target":"bun-linux-x64"}' \
-  http://localhost:8081/api/enclaves/build
+  http://localhost:8081/api/exclaves/build
 
 # download
-curl -s -H "authorization: Bearer $TOKEN" -OJ http://localhost:8081/api/enclaves/cl_xxx/download
+curl -s -H "authorization: Bearer $TOKEN" -OJ http://localhost:8081/api/exclaves/ex_xxx/download
 
 # secrets
 curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/secrets
@@ -683,32 +696,32 @@ curl -s -H "authorization: Bearer $TOKEN" http://localhost:8081/api/stats
 ## 8. WebSocket-протокол
 
 Контракт v1 вынесен в отдельный документ:
-[`docs/protocol-v1.md`](../docs/protocol-v1.md). Там TCP+TLS порт энклава
+[`docs/protocol-v1.md`](../docs/protocol-v1.md). Там TCP+TLS порт эксклава
 (`muzzle-tcp-v1`: mTLS, бинарный фрейминг, bye-коды), `/ws/admin`, auth
 (cookie / Basic), `welcome`, Ops v1, конфликт сессий, admin-события и
 таблица close-кодов.
 
 Серверная реализация — `features/hub/*` (транспорты, слот, presence) и
-`features/secrets/ops.ts` (Ops v1); клиентская — `clients/basic/src/enclave/`
-и `clients/basic/src/api/ws.ts`.
+`features/secrets/ops.ts` (Ops v1); клиентская — `clients/basic/src/exclave/`
+и `clients/basic/src/api/tcp.ts`.
 
 ---
 
-## 9. Сборка энклав
+## 9. Сборка эксклав
 
 - Артефакт: `muzzle-<name>-<tokenPrefix>`; для `bun-windows-x64` добавляется
   `.exe`.
 - Реальный режим (по умолчанию) запускает `sh <MUZZLE_BUILD_SCRIPT>` с env:
   `BUN_BIN`, `OUTFILE`, `BUILD_TARGET`, `MUZZLE_EMBED_BASE_URL`,
-  `MUZZLE_EMBED_ENCLAVE_TCP_PORT`, `MUZZLE_EMBED_CLIENT_CERT`,
+  `MUZZLE_EMBED_EXCLAVE_TCP_PORT`, `MUZZLE_EMBED_CLIENT_CERT`,
   `MUZZLE_EMBED_CLIENT_KEY`, `MUZZLE_EMBED_SERVER_CERT`.
-- `MUZZLE_BUILD_MOCK=1` пишет JSON-манифест с `mock: true`, `enclave`,
-  `runtime.baseUrl`, `runtime.enclaveTcpPort`, `runtime.clientCert`,
+- `MUZZLE_BUILD_MOCK=1` пишет JSON-манифест с `mock: true`, `exclave`,
+  `runtime.baseUrl`, `runtime.exclaveTcpPort`, `runtime.clientCert`,
   `runtime.clientKey`, `runtime.serverCert`, `runtime.protocol: "muzzle-tcp-v1"`.
 - Одновременно выполняется не более 2 сборок; остальные ждут в очереди.
 - При ошибке сборки: `502`, хвост stderr (приватный ключ и пароль вырезаны),
-  частичный файл удаляется, строка энклава не создаётся.
-- Приватный ключ клиента не попадает в `EnclaveRecord`, API-ответы и логи.
+  частичный файл удаляется, строка эксклава не создаётся.
+- Приватный ключ клиента не попадает в `ExclaveRecord`, API-ответы и логи.
 
 ---
 
@@ -759,7 +772,6 @@ MUZZLE_WEB_PASSWORD=change-me \
 bun server/src/index.ts
 ```
 
-UI живёт в параллельном worktree (`web/`) и в этот сервер не входит. Собранный
 бандл нужно положить в `MUZZLE_STATIC_DIR` — сервер раздаст его с того же
 origin (SPA fallback). `MUZZLE_STATIC_DIR=/app/web/dist` в Dockerfile —
 заглушка до решения по стратегии сборки UI.
@@ -794,24 +806,24 @@ unit-тесты (`src/features/*/*.test.ts`) и тесты `clients/basic`. Те
 сервер на случайном порту с временной БД (`useTestServer` в `helpers.ts`) и
 останавливают его через `stop(true)`.
 
-| Файл                             | Гарантия                                                                                         |
-| -------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `auth.test.ts`                   | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела           |
-| `enclaves.test.ts`               | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`                         |
-| `secrets.test.ts`                | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                          |
-| `ws.test.ts`                     | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                            |
-| `ops-hardening.test.ts`          | rate gate до валидации, fail-closed `allowed_bins`, `scope_corrupt`, trim-паритет                |
-| `ops-rate-limit.test.ts`         | окно не продлевается отказом, истекает, per-enclave изоляция                                     |
-| `ops-request-forms.test.ts`      | битые `key`/`envVar`, inject `not_found`, точная граница `maxOpFrameBytes`                       |
-| `secrets-list-cap.test.ts`       | `secrets.list` 512/513: cap, honest total/truncated, сортировка                                  |
-| `enclave-tcp-rate-limit.test.ts` | TCP-порт энклава: 8 фейлов сертификата → IP заблокирован; admin WS upgrade `429` после 8 отказов |
-| `tcp-mtls.test.ts`               | mTLS handshake, rogue/revoked cert → `4401`/`4403`, бинарные фреймы, 4409, pin → 4402            |
-| `contract.test.ts`               | исполняемая ops-v1 матрица из JSON-векторов + completeness meta-тесты                            |
-| `static.test.ts`                 | SPA fallback, статика, path traversal, CORS, JSON `404`                                          |
-| `context.test.ts`                | request-scoped `x-request-id` (ALS) для API и ошибок                                             |
-| `config.test.ts`                 | env/alias/demo/generated пароли, overrides                                                       |
-| `seed.test.ts`                   | идемпотентность seed, `--force`, хеши токенов                                                    |
-| `architecture.test.ts`           | границы feature-sliced импортов (deep-import, core→feature и т.д.)                               |
+| Файл                             | Гарантия                                                                                          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `auth.test.ts`                   | cookie/Basic-сессии, logout, rate limit `429` (login и admin-маршруты), валидация тела            |
+| `exclaves.test.ts`               | build/download/revoke, маскировка токена, `404/409/422`, `405` + `Allow`                          |
+| `secrets.test.ts`                | lifecycle секретов, `409/422`, отсутствие утечки value, `405` + `Allow`                           |
+| `ws.test.ts`                     | welcome/ping-pong, `4401/4403/4408/4409/4410`, admin-события, рестарт                             |
+| `ops-hardening.test.ts`          | rate gate до валидации, fail-closed `allowed_bins`, `scope_corrupt`, trim-паритет                 |
+| `ops-rate-limit.test.ts`         | окно не продлевается отказом, истекает, per-exclave изоляция                                      |
+| `ops-request-forms.test.ts`      | битые `key`/`envVar`, inject `not_found`, точная граница `maxOpFrameBytes`                        |
+| `secrets-list-cap.test.ts`       | `secrets.list` 512/513: cap, honest total/truncated, сортировка                                   |
+| `exclave-tcp-rate-limit.test.ts` | TCP-порт эксклава: 8 фейлов сертификата → IP заблокирован; admin WS upgrade `429` после 8 отказов |
+| `tcp-mtls.test.ts`               | mTLS handshake, rogue/revoked cert → `4401`/`4403`, бинарные фреймы, 4409, pin → 4402             |
+| `contract.test.ts`               | исполняемая ops-v1 матрица из JSON-векторов + completeness meta-тесты                             |
+| `static.test.ts`                 | SPA fallback, статика, path traversal, CORS, JSON `404`                                           |
+| `context.test.ts`                | request-scoped `x-request-id` (ALS) для API и ошибок                                              |
+| `config.test.ts`                 | env/alias/demo/generated пароли, overrides                                                        |
+| `seed.test.ts`                   | идемпотентность seed, `--force`, хеши токенов                                                     |
+| `architecture.test.ts`           | границы feature-sliced импортов (deep-import, core→feature и т.д.)                                |
 
 Внешний контракт дополнительно закреплён бенчем `bun run bench:server`
 (22 проверки через публичный HTTP/WS, включая рестарт-реконсиляцию и
@@ -841,7 +853,7 @@ bun run verify          # check + typecheck + coverage gate + bench + e2e
   потерянный код реестра валят прогон. Явные DEDICATED-исключения: `busy`
   (M3 async rest) и `server_error` (dedicated fault tests).
 - **E2E A** (`e2e/binary.e2e.ts`, `bun run test:e2e`): настоящий скомпилированный
-  клиент (через `POST /api/enclaves/build`) в отдельном процессе против
+  эксклав (артефакт через `POST /api/exclaves/build`) в отдельном процессе против
   отдельного серверного процесса с реальными SQLite/WS/build. Покрывает вшитый
   токен и handshake, `list`/`get`/`inject`, policy-отказы и oversize, revoke,
   duplicate `4409` и reconnect после SIGTERM. Бюджет: 30 s wall, 15 s на тест;
@@ -867,9 +879,9 @@ bun run verify          # check + typecheck + coverage gate + bench + e2e
 ## 14. Известные ограничения
 
 - Нет шифрования секретов at rest: значения лежат в SQLite открытым текстом.
-- Протокол энклава (ops v1) реализован: `secrets.list` / `secrets.get` /
-  `secrets.inject` поверх WS, серверный enforcement режимов и `allowed_bins`.
-  Хаб маршрутизирует op-фреймы в `EnclaveOpsHandler` и сам сокет не закрывает.
+- Протокол эксклава (ops v1) реализован: `secrets.list` / `secrets.get` /
+  `secrets.inject` поверх TCP-канала эксклава, серверный enforcement режимов и `allowed_bins`.
+  Хаб маршрутизирует op-фреймы в `ExclaveOpsHandler` и сам сокет не закрывает.
   `secrets.rest` — M3 (спека заморожена в `docs/protocol-v1.md`).
 - Credential rate limit (8/60 с на IP) покрывает login, HTTP Basic на
   админ-маршрутах и оба WS-upgrade'а, но это не общий request-throttling:
@@ -886,7 +898,7 @@ bun run verify          # check + typecheck + coverage gate + bench + e2e
   логине.
 - Нет audit log чтения секретов (это следующий этап).
 - Демо-seed создаёт одну открытую сессию для красоты статистики; реального
-  сокета за ней нет — при первом реальном подключении этого энклава (или после
+  сокета за ней нет — при первом реальном подключении этого эксклава (или после
   рестарта) она закроется с `close_reason = 'server_restart'`.
 - Скачивание артефакта — целиком, без Range/resume.
 - Build-скрипт считается доверенным и не изолируется (sandbox отсутствует).
@@ -903,9 +915,9 @@ bun run verify          # check + typecheck + coverage gate + bench + e2e
 - `GET /api/auth/session` при Basic-аутентификации возвращает вычисленный
   `expiresAt` (сейчас + 12 ч), потому что Basic не создаёт строку сессии.
 - Добавлены `active=false` и `limit` у `GET /api/sessions` (сверх требования).
-- `DELETE /api/enclaves/:id` идемпотентен: повторный вызов для уже отозванного
-  энклава возвращает `204`.
-- `POST /api/enclaves/:id/revoke` возвращает `EnclaveRecord`; `DELETE` — `204`.
+- `DELETE /api/exclaves/:id` идемпотентен: повторный вызов для уже отозванного
+  эксклава возвращает `204`.
+- `POST /api/exclaves/:id/revoke` возвращает `ExclaveRecord`; `DELETE` — `204`.
 - `close_reason` может принимать значение `server_shutdown` (корректная
   остановка) в дополнение к перечисленным в спецификации.
 - Mock-артефакт содержит сырой токен в `runtime.token` — это требование

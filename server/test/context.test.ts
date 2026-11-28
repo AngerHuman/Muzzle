@@ -38,7 +38,7 @@ describe("context: AsyncLocalStorage primitives", () => {
     const ctx = {
       kind: "ws" as const,
       requestId: "ws-1",
-      enclaveId: "cl_ws",
+      exclaveId: "ex_ws",
       sessionId: "session_ws",
     };
 
@@ -64,7 +64,7 @@ describe("context: HTTP request scope", () => {
   });
 
   test("error responses keep the request's x-request-id", async () => {
-    const response = await ctx.api("/api/enclaves/cl_missing");
+    const response = await ctx.api("/api/exclaves/ex_missing");
 
     expect(response.status).toBe(404);
     expect(response.headers.get("x-request-id")).toBeTruthy();

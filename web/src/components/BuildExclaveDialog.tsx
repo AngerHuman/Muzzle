@@ -5,16 +5,16 @@ import { formatBytes } from "../format";
 import { Icon } from "../icons";
 import {
   BUILD_TARGETS,
-  type BuildClientInput,
-  type BuildClientResponse,
+  type BuildExclaveInput,
+  type BuildExclaveResponse,
   type BuildTarget,
-  type ClientRecord,
+  type ExclaveRecord,
   getTargetLabel,
 } from "../shared/types";
 
 const BUILD_STEPS = [
   "Generating access token",
-  "Compiling client runtime",
+  "Compiling exclave runtime",
   "Embedding credentials",
   "Preparing artifact",
 ] as const;
@@ -24,19 +24,19 @@ type Phase = "form" | "building" | "success";
 interface Props {
   open: boolean;
   onClose: () => void;
-  onBuild: (input: BuildClientInput) => Promise<BuildClientResponse>;
-  onBuilt: (response: BuildClientResponse) => void;
-  onDownload: (client: ClientRecord) => Promise<void>;
+  onBuild: (input: BuildExclaveInput) => Promise<BuildExclaveResponse>;
+  onBuilt: (response: BuildExclaveResponse) => void;
+  onDownload: (exclave: ExclaveRecord) => Promise<void>;
 }
 
-export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload }: Props) {
+export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload }: Props) {
   const [phase, setPhase] = useState<Phase>("form");
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("http://192.168.1.100");
   const [port, setPort] = useState("8081");
   const [target, setTarget] = useState<BuildTarget>("bun-linux-x64");
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<BuildClientResponse | null>(null);
+  const [result, setResult] = useState<BuildExclaveResponse | null>(null);
   const [step, setStep] = useState(0);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
@@ -90,12 +90,12 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
 
   if (!open) return null;
 
-  async function startDownload(client: ClientRecord) {
+  async function startDownload(exclave: ExclaveRecord) {
     setDownloading(true);
     setDownloadError(null);
 
     try {
-      await onDownload(client);
+      await onDownload(exclave);
     } catch (downloadFailure) {
       setDownloadError(
         downloadFailure instanceof ApiError
@@ -143,7 +143,7 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
       setResult(response);
       setPhase("success");
       onBuilt(response);
-      await startDownload(response.client);
+      await startDownload(response.exclave);
     } catch (buildFailure) {
       setError(
         buildFailure instanceof ApiError
@@ -156,10 +156,10 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
 
   const title =
     phase === "success"
-      ? "Client built"
+      ? "Exclave built"
       : phase === "building"
-        ? "Building client"
-        : "Build a new client";
+        ? "Building exclave"
+        : "Build a new exclave";
 
   return createPortal(
     <div className="dialog-backdrop">
@@ -174,7 +174,7 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="build-dialog-title">
         <div className="dialog__head">
           <div>
-            <span className="dialog__eyebrow">MCP client factory</span>
+            <span className="dialog__eyebrow">MCP exclave factory</span>
             <h2 id="build-dialog-title">{title}</h2>
           </div>
           <button
@@ -210,8 +210,8 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
               <div className="artifact__copy">
                 <span className="artifact__name">{result.fileName}</span>
                 <span className="artifact__meta">
-                  {result.client.name} · {getTargetLabel(result.client.target)} ·{" "}
-                  {formatBytes(result.client.sizeBytes)}
+                  {result.exclave.name} · {getTargetLabel(result.exclave.target)} ·{" "}
+                  {formatBytes(result.exclave.sizeBytes)}
                 </span>
               </div>
             </div>
@@ -232,7 +232,7 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
               <button
                 className="button button--ghost"
                 type="button"
-                onClick={() => void startDownload(result.client)}
+                onClick={() => void startDownload(result.exclave)}
                 disabled={downloading}
               >
                 <Icon name="download" size={16} />
@@ -254,7 +254,7 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
               </div>
               <div className="build-progress__copy">
                 <strong>Building {name.trim()}</strong>
-                <span>Compiling a self-contained client with its own access token.</span>
+                <span>Compiling a self-contained exclave with its own access token.</span>
               </div>
             </div>
 
@@ -287,17 +287,17 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
         ) : (
           <form className="dialog__body" onSubmit={handleSubmit} noValidate>
             <p className="dialog__intro">
-              Generate a client with the server endpoint baked in. The access token is created
+              Generate a exclave with the server endpoint baked in. The access token is created
               server-side and never shown on the agent’s machine.
             </p>
 
             <div className="field">
-              <label className="field__label" htmlFor="client-name">
-                Client name
+              <label className="field__label" htmlFor="exclave-name">
+                Exclave name
               </label>
               <input
                 ref={nameRef}
-                id="client-name"
+                id="exclave-name"
                 className="input"
                 value={name}
                 onChange={(event) => {
@@ -376,7 +376,7 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
             <div className="callout">
               <Icon name="info" size={17} />
               <p>
-                The client receives <code>BASE_URL</code> and <code>TOKEN</code> at compile time.
+                The exclave receives <code>BASE_URL</code> and <code>TOKEN</code> at compile time.
                 Revoking it later cuts off access without touching the agent host.
               </p>
             </div>
@@ -394,7 +394,7 @@ export function BuildClientDialog({ open, onClose, onBuild, onBuilt, onDownload 
               </button>
               <button className="button button--primary" type="submit">
                 <Icon name="plus" size={16} />
-                Build client
+                Build exclave
               </button>
             </div>
           </form>

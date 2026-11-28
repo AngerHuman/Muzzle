@@ -17,19 +17,19 @@ export interface ServerConfig {
   sessionTimeoutMs: number;
   /** A live socket with no activity for this long is stale and may be displaced. */
   sessionStaleMs: number;
-  /** Op messages allowed per enclave within `opsWindowMs` (sliding window). */
+  /** Op messages allowed per exclave within `opsWindowMs` (sliding window). */
   opsLimit: number;
   /** Sliding window length for the op rate limit. */
   opsWindowMs: number;
-  /** Raw frame cap for enclave messages; larger frames get `bad_request`. */
+  /** Raw frame cap for exclave messages; larger frames get `bad_request`. */
   opsFrameBytes: number;
   /** In-flight ops advertised to and accepted from one connection. */
   opsMaxConcurrent: number;
-  /** Dedicated TCP+TLS port for enclave channels (`muzzle-tcp-v1`); 0 = ephemeral. */
-  enclaveTcpPort: number;
-  /** Bind host for the enclave TCP listener. */
-  enclaveTcpHost: string;
-  /** Optional PEM certificate & private key for TLS (HTTP `https://`/`wss://` and the enclave TCP port). */
+  /** Dedicated TCP+TLS port for exclave channels (`muzzle-tcp-v1`); 0 = ephemeral. */
+  exclaveTcpPort: number;
+  /** Bind host for the exclave TCP listener. */
+  exclaveTcpHost: string;
+  /** Optional PEM certificate & private key for TLS (HTTP `https://`/`wss://` and the exclave TCP port). */
   tlsCertPath?: string;
   tlsKeyPath?: string;
   seedFilePath?: string;
@@ -58,6 +58,24 @@ function nonNegativeInt(raw: string | undefined, fallback: number): number {
 function boolEnv(raw: string | undefined): boolean {
   if (!raw) return false;
   return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
+}
+
+/**
+ * Reads the current env name, falling back to the pre-exclave one for a
+ * deprecation window. The fallback warns instead of failing so an upgraded
+ * deployment keeps its port/host, but operators are told to rename the variable.
+ */
+function renamedEnv(
+  env: Record<string, string | undefined>,
+  current: string,
+  legacy: string,
+): string | undefined {
+  const currentValue = env[current];
+  if (currentValue !== undefined && currentValue.trim() !== "") return currentValue;
+  const legacyValue = env[legacy];
+  if (legacyValue === undefined || legacyValue.trim() === "") return undefined;
+  console.warn(`[config] ${legacy} is deprecated; use ${current} instead.`);
+  return legacyValue;
 }
 
 function generatePassword(): string {
@@ -130,8 +148,12 @@ export function loadConfig(
     opsWindowMs: overrides.opsWindowMs ?? positiveInt(env.MUZZLE_OPS_WINDOW_MS, 10_000),
     opsFrameBytes: overrides.opsFrameBytes ?? positiveInt(env.MUZZLE_OPS_FRAME_BYTES, 131_072),
     opsMaxConcurrent: overrides.opsMaxConcurrent ?? positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, 4),
-    enclaveTcpPort: overrides.enclaveTcpPort ?? nonNegativeInt(env.MUZZLE_ENCLAVE_TCP_PORT, 8443),
-    enclaveTcpHost: overrides.enclaveTcpHost ?? (env.MUZZLE_ENCLAVE_TCP_HOST?.trim() || "0.0.0.0"),
+    exclaveTcpPort:
+      overrides.exclaveTcpPort ??
+      nonNegativeInt(renamedEnv(env, "MUZZLE_EXCLAVE_TCP_PORT", "MUZZLE_ENCLAVE_TCP_PORT"), 8443),
+    exclaveTcpHost:
+      overrides.exclaveTcpHost ??
+      (renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")?.trim() || "0.0.0.0"),
     tlsCertPath: overrides.tlsCertPath ?? env.MUZZLE_TLS_CERT_PATH?.trim(),
     tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,

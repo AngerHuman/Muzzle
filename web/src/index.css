@@ -970,11 +970,11 @@ code {
   background: rgba(255, 255, 255, 0.016);
 }
 
-.data-table tbody tr.is-revoked .client-cell__name {
+.data-table tbody tr.is-revoked .exclave-cell__name {
   color: var(--muted);
 }
 
-.data-table tbody tr.is-revoked .client-cell__icon {
+.data-table tbody tr.is-revoked .exclave-cell__icon {
   opacity: 0.55;
 }
 
@@ -1029,14 +1029,14 @@ code {
   white-space: nowrap;
 }
 
-.client-cell {
+.exclave-cell {
   display: flex;
   align-items: center;
   gap: 11px;
   min-width: 0;
 }
 
-.client-cell__icon,
+.exclave-cell__icon,
 .secret-cell__icon {
   display: grid;
   place-items: center;
@@ -1049,7 +1049,7 @@ code {
   flex: none;
 }
 
-.client-cell__copy,
+.exclave-cell__copy,
 .secret-cell__copy {
   display: flex;
   flex-direction: column;
@@ -1057,7 +1057,7 @@ code {
   min-width: 0;
 }
 
-.client-cell__name {
+.exclave-cell__name {
   overflow: hidden;
   color: var(--text);
   font-size: 12.5px;
@@ -1068,7 +1068,7 @@ code {
   white-space: nowrap;
 }
 
-.client-cell__id {
+.exclave-cell__id {
   color: var(--faint);
   font-family: var(--font-mono);
   font-size: 9px;
@@ -2946,16 +2946,16 @@ code {
     display: none;
   }
 
-  .clients-table .col-target {
+  .exclaves-table .col-target {
     display: none;
   }
 
-  .clients-table .th-actions,
-  .clients-table .td-actions {
+  .exclaves-table .th-actions,
+  .exclaves-table .td-actions {
     width: 68px;
   }
 
-  .clients-table .download-tally {
+  .exclaves-table .download-tally {
     display: none;
   }
 
@@ -2963,7 +2963,7 @@ code {
     display: none;
   }
 
-  .client-cell__icon,
+  .exclave-cell__icon,
   .secret-cell__icon {
     width: 28px;
     height: 28px;

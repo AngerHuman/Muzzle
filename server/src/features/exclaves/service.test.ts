@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { artifactFileName, toEnclaveRecord } from "./service";
-import type { EnclaveRow } from "./types";
+import { artifactFileName, toExclaveRecord } from "./service";
+import type { ExclaveRow } from "./types";
 
-const ROW: EnclaveRow = {
-  id: "cl_test",
-  name: "test-enclave",
+const ROW: ExclaveRow = {
+  id: "ex_test",
+  name: "test-exclave",
   token_hash: "hash",
   token_prefix: "abcd1234",
   cert_fingerprint: "fp",
@@ -19,9 +19,9 @@ const ROW: EnclaveRow = {
   revoked_at: null,
 };
 
-describe("enclave records", () => {
+describe("exclave records", () => {
   test("masks the token and merges presence", () => {
-    const record = toEnclaveRecord(ROW, {
+    const record = toExclaveRecord(ROW, {
       connected: true,
       activeSessions: 1,
       lastSeenAt: "2026-01-01T00:01:00.000Z",
@@ -38,7 +38,7 @@ describe("enclave records", () => {
   });
 
   test("exposes the conflict counters recorded by the hub", () => {
-    const record = toEnclaveRecord(
+    const record = toExclaveRecord(
       { ...ROW, conflict_count: 3, last_conflict_at: "2026-01-01T00:02:00.000Z" },
       { connected: false, activeSessions: 0, lastSeenAt: null },
     );
@@ -47,8 +47,8 @@ describe("enclave records", () => {
     expect(record.lastConflictAt).toBe("2026-01-01T00:02:00.000Z");
   });
 
-  test("falls back to the latest heartbeat and marks revoked enclaves", () => {
-    const record = toEnclaveRecord(
+  test("falls back to the latest heartbeat and marks revoked exclaves", () => {
+    const record = toExclaveRecord(
       { ...ROW, revoked_at: "2026-01-02T00:00:00.000Z" },
       { connected: false, activeSessions: 0, lastSeenAt: null },
       "2026-01-01T00:00:30.000Z",

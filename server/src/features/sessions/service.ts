@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   closeAllOpenSessionRows,
-  closeOpenEnclaveSessionRows,
+  closeOpenExclaveSessionRows,
   closeSessionRow,
   countSessionRows,
   findSessionRow,
@@ -21,8 +21,8 @@ export function toSessionRecord(row: SessionRow): SessionRecord {
 
   return {
     id: row.id,
-    enclaveId: row.enclave_id,
-    enclaveName: row.enclave_name,
+    exclaveId: row.exclave_id,
+    exclaveName: row.exclave_name,
     connectedAt: row.connected_at,
     disconnectedAt: row.disconnected_at,
     lastHeartbeatAt: row.last_heartbeat_at,
@@ -73,16 +73,16 @@ export function closeAllOpenSessions(
 }
 
 /**
- * Closes open session rows of one enclave that have no live socket behind
+ * Closes open session rows of one exclave that have no live socket behind
  * them (a startup-reconcile leftover); the reconnect proceeds afterwards.
  */
-export function closeOpenEnclaveSessions(
+export function closeOpenExclaveSessions(
   db: Database,
-  enclaveId: string,
+  exclaveId: string,
   reason: string,
   now = new Date().toISOString(),
 ): number {
-  return closeOpenEnclaveSessionRows(db, enclaveId, reason, now);
+  return closeOpenExclaveSessionRows(db, exclaveId, reason, now);
 }
 
 export function countSessions(db: Database, activeOnly = false): number {

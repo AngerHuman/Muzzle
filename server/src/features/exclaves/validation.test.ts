@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { HttpError } from "../../core/errors";
 import { normalizeBaseUrl, validateBuildInput } from "./validation";
 
-describe("enclave build validation", () => {
+describe("exclave build validation", () => {
   test("normalizes baseUrl and port into an origin", () => {
     expect(normalizeBaseUrl("http://192.168.1.10", 8081)).toBe("http://192.168.1.10:8081");
     expect(normalizeBaseUrl("https://example.com/", 443)).toBe("https://example.com");

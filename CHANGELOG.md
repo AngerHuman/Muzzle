@@ -1,9 +1,35 @@
 # CHANGELOG
 
+## Unreleased — exclave naming (`fixes/exclave-naming`)
+
+BREAKING: `enclave` переименован в `exclave` во всём: таблица `exclaves`,
+`sessions.exclave_id`, REST `/api/exclaves/*`, env `MUZZLE_EXCLAVE_TCP_PORT` /
+`MUZZLE_EMBED_EXCLAVE_TCP_PORT`, поле welcome `exclaveId`, события
+`exclave.*`, web-страница `/exclaves` («Exclaves» вместо «Clients"),
+артефакт `muzzle-exclave`.
+
+Что именно ломается: admin REST/WS — имена событий `enclave.*` →
+`exclave.*` и ключ snapshot `enclaves` → `exclaves`. Собранные ранее
+бинарники эксклавов продолжают работать: welcome только добавляет
+`exclaveId`, а клиент это поле не читает; пересобирать их не нужно.
+Параметр `/api/sessions?enclaveId=` принимается как deprecated-алиас.
+
+- Миграция в `openDatabase` переименовывает `enclaves` → `exclaves` и
+  `sessions.enclave_id` → `exclave_id` на месте, одной транзакцией; шаги
+  идемпотентны, прерванный запуск не оставляет полумигрированную БД. Если в
+  файле уже есть обе таблицы (откат на старый бинарь после миграции), сервер
+  отказывается стартовать с инструкцией по восстановлению.
+- Старые env-имена `MUZZLE_ENCLAVE_TCP_PORT` / `MUZZLE_ENCLAVE_TCP_HOST`
+  ещё читаются с предупреждением; используйте `MUZZLE_EXCLAVE_*`.
+- Префиксы новых id/токенов: `ex_…` и `ex_live_…`. Legacy `cl_…`/`ag_live_…`
+  остаются валидными (зашиты в CN сертификатов) и задокументированы в глоссарии.
+- Глоссарий терминов — в README («Terminology»); док-дрейф почищен
+  (`api/ws.ts` → `api/tcp.ts`); устаревший MVP-бриф `muzzle_mvp.md` удалён.
+
 ## Unreleased — agents QoL (`fixes/agents-qol`)
 
 - У секрета появилось не-секретное поле `note` (plaintext, до 4 KiB): удобно
-  держать там адрес хоста — `http://100.64.0.22:8096`. Работает на create/PATCH
+  держать там адрес хоста — `http://192.0.2.10:8096`. Работает на create/PATCH
   REST (`null` в PATCH чистит), видно в REST-записи, в `secrets.list` агентам и
   в web-диалоге. Миграция добавляет колонку `note` к существующим БД.
 - Описание `get_plain_secret`/`inject_secret` и `docs/protocol-v1.md` теперь

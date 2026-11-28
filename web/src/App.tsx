@@ -10,7 +10,7 @@ import { Sidebar } from "./components/Sidebar";
 import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
 import { Topbar } from "./components/Topbar";
 import { LogoMark } from "./icons";
-import { ClientsPage } from "./pages/ClientsPage";
+import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import type { SessionUser } from "./shared/types";
@@ -21,10 +21,10 @@ type AuthState =
   | { status: "anonymous" }
   | { status: "authenticated"; user: SessionUser };
 
-type Route = "/login" | "/clients" | "/secrets";
+type Route = "/login" | "/exclaves" | "/secrets";
 
 const routeTitles: Record<Exclude<Route, "/login">, string> = {
-  "/clients": "Clients",
+  "/exclaves": "Exclaves",
   "/secrets": "Secrets",
 };
 
@@ -32,7 +32,7 @@ function readRoute(): Route {
   const path = (window.location.pathname.replace(/\/+$/, "") || "/").toLowerCase();
   if (path === "/secrets") return "/secrets";
   if (path === "/login") return "/login";
-  return "/clients";
+  return "/exclaves";
 }
 
 export function App() {
@@ -145,7 +145,7 @@ export function App() {
 
   useEffect(() => {
     if (auth.status === "authenticated" && route === "/login") {
-      navigate("/clients", { replace: true });
+      navigate("/exclaves", { replace: true });
     }
   }, [auth.status, route, navigate]);
 
@@ -182,10 +182,10 @@ export function App() {
         onAuthenticated={(user) => {
           // Switch the route in the same batch as the auth state: otherwise
           // the first authenticated render still has route === "/login",
-          // ClientsPage mounts once under key="/login" and remounts (double
-          // GET /api/enclaves) when the effect below navigates to /clients.
+          // ExclavesPage mounts once under key="/login" and remounts (double
+          // GET /api/exclaves) when the effect below navigates to /exclaves.
           setAuth({ status: "authenticated", user });
-          if (route === "/login") navigate("/clients", { replace: true });
+          if (route === "/login") navigate("/exclaves", { replace: true });
         }}
       />
     );
@@ -198,14 +198,14 @@ export function App() {
         user={auth.user}
         mockApi={mockApi}
         menuOpen={menuOpen}
-        onNavigate={(path) => navigate(path === "/secrets" ? "/secrets" : "/clients")}
+        onNavigate={(path) => navigate(path === "/secrets" ? "/secrets" : "/exclaves")}
         onLogout={() => void handleLogout()}
         onCloseMenu={() => setMenuOpen(false)}
       />
 
       <div className="app-main">
         <Topbar
-          title={route === "/secrets" ? "Secrets" : "Clients"}
+          title={route === "/secrets" ? "Secrets" : "Exclaves"}
           mockApi={mockApi}
           onOpenMenu={() => setMenuOpen(true)}
         />
@@ -214,7 +214,7 @@ export function App() {
             {route === "/secrets" ? (
               <SecretsPage notify={notify} />
             ) : (
-              <ClientsPage notify={notify} />
+              <ExclavesPage notify={notify} />
             )}
           </div>
         </main>

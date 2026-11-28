@@ -3,9 +3,9 @@ import { TcpApi } from "../api/tcp";
 import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "./frame";
 import {
   createDefaultBackoff,
-  createEnclaveSession,
-  type EnclaveLimits,
-  type EnclaveSession,
+  createExclaveSession,
+  type ExclaveLimits,
+  type ExclaveSession,
   parseStaleFromCloseReason,
 } from "./session";
 import { createSelfSignedEd25519Cert } from "./x509";
@@ -17,7 +17,7 @@ function makeCert(cn: string, sans?: string[]): { certPem: string; keyPem: strin
 }
 
 const SERVER_CERT = makeCert("muzzle-test-server", ["IP:127.0.0.1", "DNS:localhost"]);
-const CLIENT_CERT = makeCert("cl_test0001");
+const CLIENT_CERT = makeCert("ex_test0001");
 
 type FakeSocket = Bun.Socket<{ handshake: number; parser: FrameParser }>;
 
@@ -25,7 +25,7 @@ interface FakeHubOptions {
   /** Sent in `welcome`; controls the client's app-ping cadence. */
   heartbeatIntervalMs?: number;
   /** Overrides merged into `welcome.limits`. */
-  limits?: Partial<EnclaveLimits>;
+  limits?: Partial<ExclaveLimits>;
   /** Methods advertised in `welcome.capabilities` (default: all three). */
   capabilities?: string[];
   /** The first N handshakes receive a `welcome` with an invalid `sessionId`. */
@@ -55,7 +55,7 @@ interface FakeHub {
 }
 
 const hubs: FakeHub[] = [];
-const sessions: EnclaveSession[] = [];
+const sessions: ExclaveSession[] = [];
 
 afterEach(() => {
   for (const session of sessions.splice(0)) session.stop();
@@ -171,7 +171,7 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
       encodeFrame(frameTypeForPayload({ type: "welcome" }), {
         type: "welcome",
         sessionId: `sess-${handshake}`,
-        enclaveId: "cl_test",
+        exclaveId: "ex_test",
         serverTime: new Date().toISOString(),
         heartbeatIntervalMs: options.heartbeatIntervalMs ?? 5_000,
         protocolVersion: 1,
@@ -276,13 +276,13 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
   return hub;
 }
 
-function track(session: EnclaveSession): EnclaveSession {
+function track(session: ExclaveSession): ExclaveSession {
   sessions.push(session);
   return session;
 }
 
-function connect(hub: FakeHub, extra: Partial<Parameters<typeof createEnclaveSession>[0]> = {}) {
-  return createEnclaveSession({
+function connect(hub: FakeHub, extra: Partial<Parameters<typeof createExclaveSession>[0]> = {}) {
+  return createExclaveSession({
     baseUrl: hub.baseUrl(),
     tcpPort: hub.tcpPort(),
     clientCert: CLIENT_CERT.certPem,
@@ -334,7 +334,7 @@ describe("parseStaleFromCloseReason", () => {
   });
 });
 
-describe("enclave session", () => {
+describe("exclave session", () => {
   test("connects over mTLS and becomes ready on welcome", async () => {
     const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
     const session = track(connect(hub));
@@ -370,7 +370,7 @@ describe("enclave session", () => {
     const delays: number[] = [];
     let watchdogFirings = 0;
     const session = track(
-      createEnclaveSession({
+      createExclaveSession({
         baseUrl: `http://127.0.0.1:${stalled.port}`,
         tcpPort: stalled.port,
         clientCert: CLIENT_CERT.certPem,
@@ -452,7 +452,7 @@ describe("enclave session", () => {
 
     await waitFor(() => session.state() === "terminal");
 
-    expect(lines).toEqual(["enclave rejected: client certificate invalid or revoked"]);
+    expect(lines).toEqual(["exclave rejected: client certificate invalid or revoked"]);
     // A retry (5ms backoff) would have fired well inside this window.
     await Bun.sleep(80);
     expect(hub.handshakes()).toBe(1);
@@ -466,7 +466,7 @@ describe("enclave session", () => {
 
     await waitFor(() => session.state() === "terminal");
 
-    expect(lines).toEqual(["enclave rejected: client certificate invalid or revoked"]);
+    expect(lines).toEqual(["exclave rejected: client certificate invalid or revoked"]);
     await Bun.sleep(80);
     expect(hub.handshakes()).toBe(1);
   });
@@ -510,7 +510,7 @@ describe("enclave session", () => {
 
     const attempts: number[] = [];
     const session = track(
-      createEnclaveSession({
+      createExclaveSession({
         baseUrl: `http://127.0.0.1:${deadPort}`,
         tcpPort: deadPort,
         clientCert: CLIENT_CERT.certPem,
@@ -661,7 +661,7 @@ describe("enclave session", () => {
   });
 });
 
-describe("TcpApi over the enclave session", () => {
+describe("TcpApi over the exclave session", () => {
   function createApi(hub: FakeHub, options: { timeoutMs?: number } = {}) {
     const session = track(connect(hub));
     const api = new TcpApi(
@@ -794,7 +794,7 @@ describe("TcpApi over the enclave session", () => {
     const { api } = createApi(hub);
 
     await expect(api.get("my_token")).rejects.toThrow(
-      "muzzle: enclave session down (state=connecting)",
+      "muzzle: exclave session down (state=connecting)",
     );
   });
 
@@ -807,7 +807,7 @@ describe("TcpApi over the enclave session", () => {
     await waitFor(() => hub.ops().length === 1);
     hub.terminateAll();
 
-    await expect(pending).rejects.toThrow("muzzle: enclave session lost (close 1006)");
+    await expect(pending).rejects.toThrow("muzzle: exclave session lost (close 1006)");
   });
 
   test("a pre-ops server has no secrets protocol", async () => {
@@ -817,7 +817,7 @@ describe("TcpApi over the enclave session", () => {
           encodeFrame(frameTypeForPayload({ type: "welcome" }), {
             type: "welcome",
             sessionId: "sess-legacy",
-            enclaveId: "cl_test",
+            exclaveId: "ex_test",
             serverTime: new Date().toISOString(),
             heartbeatIntervalMs: 5_000,
           }),

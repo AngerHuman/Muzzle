@@ -9,7 +9,7 @@ interface NavItem {
 }
 
 const navigation: NavItem[] = [
-  { path: "/clients", label: "Clients", icon: "clients", hint: "Build & download agents" },
+  { path: "/exclaves", label: "Exclaves", icon: "exclaves", hint: "Build & download agents" },
   { path: "/secrets", label: "Secrets", icon: "key", hint: "Access modes & scope" },
 ];
 
@@ -41,10 +41,10 @@ export function Sidebar({
         <div className="sidebar__brand">
           <a
             className="brand"
-            href="/clients"
+            href="/exclaves"
             onClick={(event) => {
               event.preventDefault();
-              onNavigate("/clients");
+              onNavigate("/exclaves");
               onCloseMenu();
             }}
           >
@@ -102,7 +102,7 @@ export function Sidebar({
                 <span className="status-dot status-dot--pulse" />
                 <span>Mock API</span>
               </div>
-              <p>Clients and secrets are served from an in-memory demo store.</p>
+              <p>Exclaves and secrets are served from an in-memory demo store.</p>
             </div>
           ) : null}
 

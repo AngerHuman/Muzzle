@@ -6,12 +6,12 @@ import type { BuildTarget } from "./types";
 
 export interface ArtifactBuildInput {
   config: ServerConfig;
-  enclaveId: string;
+  exclaveId: string;
   name: string;
   target: BuildTarget;
   baseUrl: string;
-  /** Enclave TCP channel port the built binary should dial (mTLS). */
-  enclaveTcpPort: number;
+  /** Exclave TCP channel port the built binary should dial (mTLS). */
+  exclaveTcpPort: number;
   /** Self-signed client certificate (PEM) for mTLS; embedded in the binary. */
   clientCert: string;
   /** Private key (PEM) matching `clientCert`; embedded, never logged. */
@@ -76,7 +76,7 @@ export function removeIfPresent(path: string): void {
 }
 
 /**
- * Builds the enclave artifact. The raw token is only ever passed to the build
+ * Builds the exclave artifact. The raw token is only ever passed to the build
  * script through the environment (or embedded in the mock manifest).
  */
 export async function buildArtifact(input: ArtifactBuildInput): Promise<number> {
@@ -85,17 +85,17 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
 
   if (input.config.buildMock) {
     const manifest = {
-      $schema: "https://muzzle.local/schemas/enclave-artifact/v0",
+      $schema: "https://muzzle.local/schemas/exclave-artifact/v0",
       mock: true,
-      enclave: {
-        id: input.enclaveId,
+      exclave: {
+        id: input.exclaveId,
         name: input.name,
         target: input.target,
         createdAt: input.createdAt,
       },
       runtime: {
         baseUrl: input.baseUrl,
-        enclaveTcpPort: input.enclaveTcpPort,
+        exclaveTcpPort: input.exclaveTcpPort,
         clientCert: input.clientCert,
         clientKey: input.clientKey,
         serverCert: input.serverCertPem,
@@ -114,7 +114,7 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     OUTFILE: outfile,
     BUILD_TARGET: input.target,
     MUZZLE_EMBED_BASE_URL: input.baseUrl,
-    MUZZLE_EMBED_ENCLAVE_TCP_PORT: String(input.enclaveTcpPort),
+    MUZZLE_EMBED_EXCLAVE_TCP_PORT: String(input.exclaveTcpPort),
     MUZZLE_EMBED_CLIENT_CERT: input.clientCert,
     MUZZLE_EMBED_CLIENT_KEY: input.clientKey,
     MUZZLE_EMBED_SERVER_CERT: input.serverCertPem,
@@ -138,13 +138,13 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     throw new HttpError(
       502,
       detail
-        ? `Enclave build failed (exit ${exitCode}): ${detail}`
-        : `Enclave build failed (exit ${exitCode}).`,
+        ? `Exclave build failed (exit ${exitCode}): ${detail}`
+        : `Exclave build failed (exit ${exitCode}).`,
     );
   }
 
   if (!existsSync(outfile)) {
-    throw new HttpError(502, "Enclave build finished without producing an artifact.");
+    throw new HttpError(502, "Exclave build finished without producing an artifact.");
   }
 
   return statSync(outfile).size;

@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
-import type { EnclaveRecord } from "../src/features/enclaves";
-import { CLOSE_CODES } from "../src/features/hub/transport-tcp-enclave";
+import type { ExclaveRecord } from "../src/features/exclaves";
+import { CLOSE_CODES } from "../src/features/hub/transport-tcp-exclave";
 import type { CloseReason } from "../src/features/hub/types";
 import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
@@ -12,16 +12,16 @@ import {
   adminWsUrl,
   basicAuth,
   bearerHeaders,
-  closeCodeForEnclave,
-  connectEnclave,
+  closeCodeForExclave,
+  connectExclave,
   connectWs,
   cookieHeaders,
   type ErrFrame,
   isType,
-  type MockEnclaveCredentials,
+  type MockExclaveCredentials,
   makeTestServer,
   type OkFrame,
-  openEnclave,
+  openExclave,
   opResponse,
   sendOp,
   type TestContext,
@@ -40,21 +40,21 @@ async function connectAdmin(target: TestContext): Promise<WsConnection> {
   return admin;
 }
 
-describe("enclave WebSocket", () => {
+describe("exclave WebSocket", () => {
   test("welcome, ping/pong and session history", async () => {
-    const built = await ctx.buildMockEnclave();
-    const opened = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const opened = await openExclave(ctx, built.credentials);
     const connection = opened.connection;
     const welcome = opened.welcome as {
       type: string;
       sessionId: string;
-      enclaveId: string;
+      exclaveId: string;
       serverTime: string;
       heartbeatIntervalMs: number;
     };
 
     expect(welcome.type).toBe("welcome");
-    expect(welcome.enclaveId).toBe(built.enclave.id);
+    expect(welcome.exclaveId).toBe(built.exclave.id);
     expect(welcome.heartbeatIntervalMs).toBe(30_000);
     expect(Number.isNaN(Date.parse(welcome.serverTime))).toBe(false);
 
@@ -65,16 +65,22 @@ describe("enclave WebSocket", () => {
     expect(pong.ts).toBe(42);
     expect(Number.isNaN(Date.parse(pong.serverTime))).toBe(false);
 
-    const connectedList = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
-    const connectedEnclave = connectedList.find((enclave) => enclave.id === built.enclave.id);
-    expect(connectedEnclave?.connected).toBe(true);
-    expect(connectedEnclave?.activeSessions).toBe(1);
-    expect(connectedEnclave?.lastSeenAt).not.toBeNull();
+    const connectedList = (await (await ctx.api("/api/exclaves")).json()) as ExclaveRecord[];
+    const connectedExclave = connectedList.find((exclave) => exclave.id === built.exclave.id);
+    expect(connectedExclave?.connected).toBe(true);
+    expect(connectedExclave?.activeSessions).toBe(1);
+    expect(connectedExclave?.lastSeenAt).not.toBeNull();
 
     const activeSessions = (await (
-      await ctx.api(`/api/sessions?enclaveId=${built.enclave.id}&active=true`)
+      await ctx.api(`/api/sessions?exclaveId=${built.exclave.id}&active=true`)
     ).json()) as SessionRecord[];
     expect(activeSessions.some((session) => session.id === welcome.sessionId)).toBe(true);
+
+    // The pre-rename query parameter is still a working alias, not a silent no-op.
+    const legacyParamSessions = (await (
+      await ctx.api(`/api/sessions?enclaveId=${built.exclave.id}&active=true`)
+    ).json()) as SessionRecord[];
+    expect(legacyParamSessions.some((session) => session.id === welcome.sessionId)).toBe(true);
 
     connection.close();
     const closed = await connection.closed;
@@ -82,42 +88,42 @@ describe("enclave WebSocket", () => {
 
     await waitFor(async () => {
       const sessions = (await (
-        await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+        await ctx.api(`/api/exclaves/${built.exclave.id}/sessions`)
       ).json()) as SessionRecord[];
       const session = sessions.find((item) => item.id === welcome.sessionId);
       return Boolean(session?.disconnectedAt);
     });
 
     const sessions = (await (
-      await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+      await ctx.api(`/api/exclaves/${built.exclave.id}/sessions`)
     ).json()) as SessionRecord[];
     const session = sessions.find((item) => item.id === welcome.sessionId);
     expect(session).toBeDefined();
-    expect(session?.closeReason).toBe("enclave_closed");
+    expect(session?.closeReason).toBe("exclave_closed");
     expect(session?.disconnectedAt).not.toBeNull();
     expect(session?.durationSeconds).not.toBeNull();
     expect(session?.remoteAddr).not.toBeNull();
 
-    const afterList = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
-    const afterEnclave = afterList.find((enclave) => enclave.id === built.enclave.id);
-    expect(afterEnclave?.connected).toBe(false);
-    expect(afterEnclave?.activeSessions).toBe(0);
+    const afterList = (await (await ctx.api("/api/exclaves")).json()) as ExclaveRecord[];
+    const afterExclave = afterList.find((exclave) => exclave.id === built.exclave.id);
+    expect(afterExclave?.connected).toBe(false);
+    expect(afterExclave?.activeSessions).toBe(0);
 
     const noLongerActive = (await (
-      await ctx.api(`/api/sessions?enclaveId=${built.enclave.id}&active=true`)
+      await ctx.api(`/api/sessions?exclaveId=${built.exclave.id}&active=true`)
     ).json()) as SessionRecord[];
     expect(noLongerActive.some((item) => item.id === welcome.sessionId)).toBe(false);
   });
 
-  test("Authorization Bearer is accepted for enclave sockets", async () => {
-    const built = await ctx.buildMockEnclave();
-    const { connection, welcome } = await openEnclave(ctx, built.credentials);
-    expect(welcome.enclaveId).toBe(built.enclave.id);
+  test("Authorization Bearer is accepted for exclave sockets", async () => {
+    const built = await ctx.buildMockExclave();
+    const { connection, welcome } = await openExclave(ctx, built.credentials);
+    expect(welcome.exclaveId).toBe(built.exclave.id);
     connection.close();
     await connection.closed;
   });
 
-  test("idle enclaves are closed with 4408 and heartbeat_timeout", async () => {
+  test("idle exclaves are closed with 4408 and heartbeat_timeout", async () => {
     const short = await makeTestServer({
       heartbeatIntervalMs: 30_000,
       sessionTimeoutMs: 200,
@@ -125,8 +131,8 @@ describe("enclave WebSocket", () => {
 
     try {
       await short.login();
-      const built = await short.buildMockEnclave();
-      const { connection, welcome } = await openEnclave(short, built.credentials);
+      const built = await short.buildMockExclave();
+      const { connection, welcome } = await openExclave(short, built.credentials);
 
       const closed = await connection.closed;
       expect(closed.code).toBe(4408);
@@ -134,7 +140,7 @@ describe("enclave WebSocket", () => {
 
       await waitFor(async () => {
         const sessions = (await (
-          await short.api(`/api/enclaves/${built.enclave.id}/sessions`)
+          await short.api(`/api/exclaves/${built.exclave.id}/sessions`)
         ).json()) as SessionRecord[];
         const session = sessions.find((item) => item.id === welcome.sessionId);
         return session?.closeReason === "heartbeat_timeout";
@@ -144,21 +150,21 @@ describe("enclave WebSocket", () => {
     }
   });
 
-  test("revoking a connected enclave closes it with 4403", async () => {
+  test("revoking a connected exclave closes it with 4403", async () => {
     const admin = await connectAdmin(ctx);
 
-    const built = await ctx.buildMockEnclave();
-    const { connection, welcome } = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const { connection, welcome } = await openExclave(ctx, built.credentials);
 
-    const response = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, {
+    const response = await ctx.api(`/api/exclaves/${built.exclave.id}/revoke`, {
       method: "POST",
     });
     expect(response.status).toBe(200);
 
-    const revoked = await admin.waitFor<{ type: string; enclave: EnclaveRecord }>((message) =>
-      isType(message, "enclave.revoked"),
+    const revoked = await admin.waitFor<{ type: string; exclave: ExclaveRecord }>((message) =>
+      isType(message, "exclave.revoked"),
     );
-    expect(revoked.enclave.status).toBe("revoked");
+    expect(revoked.exclave.status).toBe("revoked");
 
     const closed = await connection.closed;
     expect(closed.code).toBe(4403);
@@ -166,7 +172,7 @@ describe("enclave WebSocket", () => {
 
     await waitFor(async () => {
       const sessions = (await (
-        await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+        await ctx.api(`/api/exclaves/${built.exclave.id}/sessions`)
       ).json()) as SessionRecord[];
       const session = sessions.find((item) => item.id === welcome.sessionId);
       return session?.closeReason === "revoked" && Boolean(session.disconnectedAt);
@@ -176,16 +182,16 @@ describe("enclave WebSocket", () => {
   });
 
   test("missing and revoked client certificates close with 4401/4403", async () => {
-    const built = await ctx.buildMockEnclave();
+    const built = await ctx.buildMockExclave();
 
-    const invalid = await closeCodeForEnclave(ctx, built.credentials, { noClientCert: true });
+    const invalid = await closeCodeForExclave(ctx, built.credentials, { noClientCert: true });
     expect(invalid.code).toBe(4401);
     expect(invalid.reason).toBe("invalid_certificate");
 
-    const revoke = await ctx.api(`/api/enclaves/${built.enclave.id}/revoke`, { method: "POST" });
+    const revoke = await ctx.api(`/api/exclaves/${built.exclave.id}/revoke`, { method: "POST" });
     expect(revoke.status).toBe(200);
 
-    const revoked = await closeCodeForEnclave(ctx, built.credentials);
+    const revoked = await closeCodeForExclave(ctx, built.credentials);
     expect(revoked.code).toBe(4403);
     expect(revoked.reason).toBe("revoked");
   });
@@ -194,7 +200,7 @@ describe("enclave WebSocket", () => {
     // Keep this list frozen with the protocol: a new union member must fail
     // here (and in the README table) before it can close a socket.
     const reasons: CloseReason[] = [
-      "enclave_closed",
+      "exclave_closed",
       "error",
       "heartbeat_timeout",
       "revoked",
@@ -215,10 +221,10 @@ describe("enclave WebSocket", () => {
   test("a second connect while a fresh session is live is rejected with 4409", async () => {
     const admin = await connectAdmin(ctx);
 
-    const built = await ctx.buildMockEnclave();
-    const { connection: first } = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const { connection: first } = await openExclave(ctx, built.credentials);
 
-    const second = await closeCodeForEnclave(ctx, built.credentials);
+    const second = await closeCodeForExclave(ctx, built.credentials);
     expect(second.code).toBe(4409);
     // The additive `stale_ms` lets a client rejected before `welcome` pace its
     // retry from the operator-tuned window.
@@ -226,19 +232,19 @@ describe("enclave WebSocket", () => {
 
     const conflict = await admin.waitFor<{
       type: string;
-      enclave: EnclaveRecord;
+      exclave: ExclaveRecord;
       remoteAddr: string | null;
       occurredAt: string;
     }>((message) => isType(message, "session.conflict"));
-    expect(conflict.enclave.id).toBe(built.enclave.id);
-    expect(conflict.enclave.conflictCount).toBe(1);
-    expect(conflict.enclave.activeSessions).toBe(1);
+    expect(conflict.exclave.id).toBe(built.exclave.id);
+    expect(conflict.exclave.conflictCount).toBe(1);
+    expect(conflict.exclave.activeSessions).toBe(1);
     expect(conflict.remoteAddr).not.toBeNull();
     expect(Number.isNaN(Date.parse(conflict.occurredAt))).toBe(false);
 
     const record = (await (
-      await ctx.api(`/api/enclaves/${built.enclave.id}`)
-    ).json()) as EnclaveRecord;
+      await ctx.api(`/api/exclaves/${built.exclave.id}`)
+    ).json()) as ExclaveRecord;
     expect(record.conflictCount).toBe(1);
     expect(record.lastConflictAt).not.toBeNull();
     expect(record.connected).toBe(true);
@@ -259,15 +265,15 @@ describe("enclave WebSocket", () => {
   test("a stale live socket is displaced by a reconnect with 4410 superseded", async () => {
     const admin = await connectAdmin(ctx);
 
-    const built = await ctx.buildMockEnclave();
-    const openedFirst = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const openedFirst = await openExclave(ctx, built.credentials);
     const first = openedFirst.connection;
     const welcome = openedFirst.welcome as { sessionId: string };
 
     // Age the live connection beyond the stale window (in-process, no sleeps).
     ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
 
-    const openedSecond = await openEnclave(ctx, built.credentials);
+    const openedSecond = await openExclave(ctx, built.credentials);
     const second = openedSecond.connection;
     const newcomer = openedSecond.welcome as { sessionId: string };
     expect(newcomer.sessionId).not.toBe(welcome.sessionId);
@@ -278,28 +284,28 @@ describe("enclave WebSocket", () => {
 
     const disconnected = await admin.waitFor<{
       type: string;
-      enclave: EnclaveRecord;
+      exclave: ExclaveRecord;
       session: SessionRecord;
-    }>((message) => isType(message, "enclave.disconnected"));
+    }>((message) => isType(message, "exclave.disconnected"));
     expect(disconnected.session.id).toBe(welcome.sessionId);
     expect(disconnected.session.closeReason).toBe("superseded");
 
     await waitFor(async () => {
       const sessions = (await (
-        await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+        await ctx.api(`/api/exclaves/${built.exclave.id}/sessions`)
       ).json()) as SessionRecord[];
       const old = sessions.find((item) => item.id === welcome.sessionId);
       return old?.closeReason === "superseded" && Boolean(old?.disconnectedAt);
     });
 
     const active = (await (
-      await ctx.api(`/api/sessions?enclaveId=${built.enclave.id}&active=true`)
+      await ctx.api(`/api/sessions?exclaveId=${built.exclave.id}&active=true`)
     ).json()) as SessionRecord[];
     expect(active).toHaveLength(1);
     expect(active[0]?.id).toBe(newcomer.sessionId);
 
-    const list = (await (await ctx.api("/api/enclaves")).json()) as EnclaveRecord[];
-    const record = list.find((enclave) => enclave.id === built.enclave.id);
+    const list = (await (await ctx.api("/api/exclaves")).json()) as ExclaveRecord[];
+    const record = list.find((exclave) => exclave.id === built.exclave.id);
     expect(record?.activeSessions).toBe(1);
     // A takeover of a silent socket is a reconnect, not an incident.
     expect(record?.conflictCount).toBe(0);
@@ -310,13 +316,13 @@ describe("enclave WebSocket", () => {
   });
 
   test("an immediate reconnect after a normal close gets welcome (no conflict)", async () => {
-    const built = await ctx.buildMockEnclave();
-    const { connection: first } = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const { connection: first } = await openExclave(ctx, built.credentials);
 
     first.close();
     await first.closed;
 
-    const { connection: second, welcome } = await openEnclave(ctx, built.credentials);
+    const { connection: second, welcome } = await openExclave(ctx, built.credentials);
     expect(welcome.type).toBe("welcome");
 
     second.close();
@@ -324,22 +330,22 @@ describe("enclave WebSocket", () => {
   });
 
   test("an orphan open session row is closed as server_restart on the next connect", async () => {
-    const built = await ctx.buildMockEnclave();
+    const built = await ctx.buildMockExclave();
     const orphanId = crypto.randomUUID();
     ctx.instance.db
       .query(
         `INSERT INTO sessions
-          (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at,
+          (id, exclave_id, connected_at, disconnected_at, last_heartbeat_at,
            remote_addr, user_agent, close_reason)
          VALUES (?, ?, ?, NULL, ?, NULL, NULL, NULL)`,
       )
-      .run(orphanId, built.enclave.id, new Date().toISOString(), new Date().toISOString());
+      .run(orphanId, built.exclave.id, new Date().toISOString(), new Date().toISOString());
 
-    const { connection, welcome } = await openEnclave(ctx, built.credentials);
+    const { connection, welcome } = await openExclave(ctx, built.credentials);
     expect(welcome.sessionId).not.toBe(orphanId);
 
     const sessions = (await (
-      await ctx.api(`/api/enclaves/${built.enclave.id}/sessions`)
+      await ctx.api(`/api/exclaves/${built.exclave.id}/sessions`)
     ).json()) as SessionRecord[];
     const orphan = sessions.find((item) => item.id === orphanId);
     expect(orphan?.closeReason).toBe("server_restart");
@@ -350,7 +356,7 @@ describe("enclave WebSocket", () => {
   });
 });
 
-describe("enclave ops", () => {
+describe("exclave ops", () => {
   async function createSecret(body: Record<string, unknown>): Promise<string> {
     const key = (body.key as string | undefined) ?? `op_${crypto.randomUUID().slice(0, 8)}`;
     const response = await ctx.api("/api/secrets", {
@@ -362,8 +368,8 @@ describe("enclave ops", () => {
   }
 
   test("welcome advertises protocolVersion, limits and capabilities", async () => {
-    const built = await ctx.buildMockEnclave();
-    const opened = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const opened = await openExclave(ctx, built.credentials);
     const connection = opened.connection;
     const welcome = opened.welcome as {
       protocolVersion: number;
@@ -392,8 +398,8 @@ describe("enclave ops", () => {
   });
 
   test("advertised capabilities come from the single dispatch catalog", async () => {
-    const built = await ctx.buildMockEnclave();
-    const { connection, welcome } = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const { connection, welcome } = await openExclave(ctx, built.credentials);
 
     // The table in secrets/ops.ts is the only source of both capabilities and
     // dispatch: a 4th method cannot be advertised without a handler entry.
@@ -432,7 +438,7 @@ describe("enclave ops", () => {
       },
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 1, "secrets.list");
     const frame = await opResponse<OkFrame>(connection, 1);
@@ -505,7 +511,7 @@ describe("enclave ops", () => {
       value: "plain-release-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 11, "secrets.get", { key });
     const frame = await opResponse<OkFrame>(connection, 11);
@@ -527,7 +533,7 @@ describe("enclave ops", () => {
     });
     // Simulate a hand-edited / crashed-write blob and the bare schema default.
     ctx.instance.db.query("UPDATE secrets SET data = 'not-json' WHERE key = ?").run(corruptKey);
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     // The listing survives and flags the row instead of dying with server_error.
     sendOp(connection, 30, "secrets.list");
@@ -564,7 +570,7 @@ describe("enclave ops", () => {
       value: "hidden-inject-only",
       modes: { plain: false, inject: true, rest: false },
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 12, "secrets.get", { key });
     const frame = await opResponse<ErrFrame>(connection, 12);
@@ -578,7 +584,7 @@ describe("enclave ops", () => {
   });
 
   test("secrets.get on an unknown key is not_found", async () => {
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 13, "secrets.get", { key: "definitely_absent" });
     const frame = await opResponse<ErrFrame>(connection, 13);
@@ -595,7 +601,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 21, "secrets.inject", { key, envVar: "TOKEN", command: "sh", args: ["-c"] });
     const frame = await opResponse<OkFrame>(connection, 21);
@@ -612,7 +618,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: ["sh"],
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 22, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
     const frame = await opResponse<ErrFrame>(connection, 22);
@@ -631,7 +637,7 @@ describe("enclave ops", () => {
       modes: { plain: false, inject: true, rest: false },
       allowedBins: [],
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 23, "secrets.inject", {
       key,
@@ -657,7 +663,7 @@ describe("enclave ops", () => {
         modes: { plain: true, inject: false, rest: false },
       });
     }
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     const list = async (
       opId: number,
@@ -727,7 +733,7 @@ describe("enclave ops", () => {
       value: "plain-only-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 24, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
     const frame = await opResponse<ErrFrame>(connection, 24);
@@ -740,7 +746,7 @@ describe("enclave ops", () => {
   });
 
   test("an unknown method is unknown_op and the socket stays usable", async () => {
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 31, "secrets.put", { key: "x" });
     const frame = await opResponse<ErrFrame>(connection, 31);
@@ -763,7 +769,7 @@ describe("enclave ops", () => {
   });
 
   test("a malformed op is bad_request", async () => {
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     connection.send({ type: "op", method: "secrets.list", params: {} });
     const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
@@ -779,7 +785,7 @@ describe("enclave ops", () => {
   });
 
   test("the op rate window answers rate_limited", async () => {
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     for (let opId = 1; opId <= 25; opId += 1) {
       sendOp(connection, opId, "secrets.list");
@@ -825,7 +831,7 @@ describe("enclave ops", () => {
       value: "correlation-value",
       modes: { plain: true, inject: false, rest: false },
     });
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     sendOp(connection, 700, "secrets.list");
     sendOp(connection, 701, "secrets.get", { key });
@@ -841,14 +847,14 @@ describe("enclave ops", () => {
   });
 
   test("an op from a superseded socket is ignored", async () => {
-    const built = await ctx.buildMockEnclave();
-    const openedFirst = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const openedFirst = await openExclave(ctx, built.credentials);
     const first = openedFirst.connection;
     const oldWelcome = openedFirst.welcome as { sessionId: string };
 
     ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
 
-    const openedSecond = await openEnclave(ctx, built.credentials);
+    const openedSecond = await openExclave(ctx, built.credentials);
     const second = openedSecond.connection;
     const newWelcome = openedSecond.welcome as { sessionId: string };
     expect(newWelcome.sessionId).not.toBe(oldWelcome.sessionId);
@@ -873,7 +879,7 @@ describe("enclave ops", () => {
   });
 
   test("an oversized frame is bad_request/too_large", async () => {
-    const { connection } = await connectEnclave(ctx);
+    const { connection } = await connectExclave(ctx);
 
     const padding = "x".repeat(131_072);
     connection.send({ type: "op", opId: 1, method: "secrets.list", params: { padding } });
@@ -890,18 +896,18 @@ describe("enclave ops", () => {
 });
 
 describe("admin WebSocket", () => {
-  test("snapshot, ping/pong, enclave events and secret events", async () => {
+  test("snapshot, ping/pong, exclave events and secret events", async () => {
     const admin = await connectAdmin(ctx);
 
     const snapshot = await admin.waitFor<{
       type: string;
       stats: unknown;
-      enclaves: unknown[];
+      exclaves: unknown[];
       sessions: unknown[];
     }>((message) => isType(message, "snapshot"));
     expect(snapshot.type).toBe("snapshot");
     expect(snapshot.stats).toBeDefined();
-    expect(Array.isArray(snapshot.enclaves)).toBe(true);
+    expect(Array.isArray(snapshot.exclaves)).toBe(true);
     expect(Array.isArray(snapshot.sessions)).toBe(true);
 
     admin.ws.send(JSON.stringify({ type: "ping", ts: 7 }));
@@ -910,16 +916,16 @@ describe("admin WebSocket", () => {
     );
     expect(pong.ts).toBe(7);
 
-    const built = await ctx.buildMockEnclave();
-    const { connection: enclave, welcome } = await openEnclave(ctx, built.credentials);
+    const built = await ctx.buildMockExclave();
+    const { connection: exclave, welcome } = await openExclave(ctx, built.credentials);
 
     const connected = await admin.waitFor<{
       type: string;
-      enclave: EnclaveRecord;
+      exclave: ExclaveRecord;
       session: SessionRecord;
-    }>((message) => isType(message, "enclave.connected"));
-    expect(connected.enclave.id).toBe(built.enclave.id);
-    expect(connected.enclave.connected).toBe(true);
+    }>((message) => isType(message, "exclave.connected"));
+    expect(connected.exclave.id).toBe(built.exclave.id);
+    expect(connected.exclave.connected).toBe(true);
     expect(connected.session.id).toBe(String(welcome.sessionId));
 
     const key = `event_${crypto.randomUUID().slice(0, 8)}`;
@@ -935,14 +941,14 @@ describe("admin WebSocket", () => {
     expect(secret.secret.key).toBe(key);
     expect(JSON.stringify(secret)).not.toContain("event-value");
 
-    enclave.close();
+    exclave.close();
     const disconnected = await admin.waitFor<{
       type: string;
-      enclave: EnclaveRecord;
+      exclave: ExclaveRecord;
       session: SessionRecord;
-    }>((message) => isType(message, "enclave.disconnected"));
-    expect(disconnected.enclave.id).toBe(built.enclave.id);
-    expect(disconnected.session.closeReason).toBe("enclave_closed");
+    }>((message) => isType(message, "exclave.disconnected"));
+    expect(disconnected.exclave.id).toBe(built.exclave.id);
+    expect(disconnected.session.closeReason).toBe("exclave_closed");
 
     admin.close();
   });
@@ -992,13 +998,13 @@ describe("restart and persistence", () => {
     const now = new Date().toISOString();
 
     db.query(
-      `INSERT INTO enclaves
+      `INSERT INTO exclaves
         (id, name, token_hash, token_prefix, base_url, target, artifact_path,
          artifact_size, downloads, created_at, revoked_at)
        VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL)`,
     ).run(
-      "cl_restart",
-      "restart-enclave",
+      "ex_restart",
+      "restart-exclave",
       "hash-restart",
       "restart1",
       "http://127.0.0.1:8081",
@@ -1009,16 +1015,16 @@ describe("restart and persistence", () => {
     const sessionId = crypto.randomUUID();
     db.query(
       `INSERT INTO sessions
-        (id, enclave_id, connected_at, disconnected_at, last_heartbeat_at,
+        (id, exclave_id, connected_at, disconnected_at, last_heartbeat_at,
          remote_addr, user_agent, close_reason)
        VALUES (?, ?, ?, NULL, ?, ?, ?, NULL)`,
-    ).run(sessionId, "cl_restart", now, now, "127.0.0.1", "test");
+    ).run(sessionId, "ex_restart", now, now, "127.0.0.1", "test");
 
     db.close();
 
     const instance = await startMuzzleServer({
       port: 0,
-      enclaveTcpPort: 0,
+      exclaveTcpPort: 0,
       password: "restart-password",
       dbPath,
       artifactDir: join(dir, "artifacts"),
@@ -1044,7 +1050,7 @@ describe("restart and persistence", () => {
     const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-shutdown-"));
     const options = {
       port: 0,
-      enclaveTcpPort: 0,
+      exclaveTcpPort: 0,
       password: "shutdown-password",
       dbPath: join(dir, "muzzle.db"),
       artifactDir: join(dir, "artifacts"),
@@ -1067,26 +1073,26 @@ describe("restart and persistence", () => {
       const { token } = (await login.json()) as { token: string };
       const authorization = `Bearer ${token}`;
 
-      const build = await fetch(`${base}/api/enclaves/build`, {
+      const build = await fetch(`${base}/api/exclaves/build`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization },
         body: JSON.stringify({
-          name: "shutdown-enclave",
+          name: "shutdown-exclave",
           baseUrl: "http://127.0.0.1",
           port,
           target: "bun-linux-x64",
         }),
       });
-      const built = (await build.json()) as { enclave: { id: string } };
-      const download = await fetch(`${base}/api/enclaves/${built.enclave.id}/download`, {
+      const built = (await build.json()) as { exclave: { id: string } };
+      const download = await fetch(`${base}/api/exclaves/${built.exclave.id}/download`, {
         headers: { authorization },
       });
       const artifact = (await download.json()) as {
-        runtime: MockEnclaveCredentials;
+        runtime: MockExclaveCredentials;
       };
 
-      const { connection, welcome } = await openEnclave(
-        { instance, tcpPort: instance.enclaveTcpPort } as TestContext,
+      const { connection, welcome } = await openExclave(
+        { instance, tcpPort: instance.exclaveTcpPort } as TestContext,
         artifact.runtime,
       );
       sessionId = String(welcome.sessionId);
@@ -1118,7 +1124,7 @@ describe("restart and persistence", () => {
     const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-admin-restart-"));
     const options = {
       port: 0,
-      enclaveTcpPort: 0,
+      exclaveTcpPort: 0,
       password: "persist-password",
       dbPath: join(dir, "muzzle.db"),
       artifactDir: join(dir, "artifacts"),

@@ -2,10 +2,9 @@
 
 Self-hosted secrets gateway for AI agents. The agent gets a **compiled MCP binary**
 with no `.env` next to it; the server enforces per-secret modes (`plain`, `inject`,
-`rest`) and one active session per enclave.
+`rest`) and one active session per exclave.
 
-- Product brief and status: [`muzzle_mvp.md`](muzzle_mvp.md)
-- Frozen WebSocket contract v1: [`docs/protocol-v1.md`](docs/protocol-v1.md)
+- Frozen protocol contract v1 (admin WS + exclave TCP): [`docs/protocol-v1.md`](docs/protocol-v1.md)
 - Server internals (architecture, REST, SQLite, build): [`server/README.md`](server/README.md)
 
 ## Quick start
@@ -31,14 +30,14 @@ server (HMR) that talks to the real server directly over CORS — see
 
 ## Repository map
 
-| Path                  | What it is                                                          |
-| --------------------- | ------------------------------------------------------------------- |
-| `server/`             | Bun HTTP + WS server, SQLite, enclave build/download/revoke         |
-| `clients/basic/`      | MCP client compiled to a single binary (`bun build --compile`)      |
-| `scripts/`            | external contract bench and the coverage-manifest gate              |
-| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)  |
-| `docs/protocol-v1.md` | WS contract shared by server, clients and e2e                       |
-| `web/`                | React SPA console (Vite dev server; built bundles served by server) |
+| Path                  | What it is                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------ |
+| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke                          |
+| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)             |
+| `scripts/`            | external contract bench and the coverage-manifest gate                               |
+| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)                   |
+| `docs/protocol-v1.md` | HTTP API + admin WS + exclave TCP contract, shared by server, exclave binary and e2e |
+| `web/`                | React SPA console (Vite dev server; built bundles served by server)                  |
 
 Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 
@@ -48,22 +47,42 @@ Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
 | -------------------------------------------------- | ------------------------------------------------ |
 | `bun run dev:server`                               | server with `--watch`                            |
 | `bun run dev:web`                                  | Vite dev server for the console (with HMR)       |
-| `bun run seed -- --force`                          | reset + seed demo secrets/enclaves/sessions      |
-| `bun test`                                         | unit + integration suite (208 tests)             |
-| `bun run test:e2e`                                 | 7 scenarios: compiled binary ↔ real server, ~3 s |
+| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions      |
+| `bun test`                                         | unit + integration suite (300 tests)             |
+| `bun run test:e2e`                                 | 8 scenarios: compiled binary ↔ real server, ~3 s |
 | `bun run typecheck`                                | all five workspaces                              |
 | `bun run check`                                    | Biome                                            |
 | `bun run bench:server`                             | 22-check black-box contract bench                |
 | `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)   |
 | `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e  |
 
+## Terminology
+
+One name per entity, across code, API, UI and docs:
+
+| Term                 | Meaning                                                                                                                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **server** / gateway | the Muzzle process: REST + admin WS on `:8081`, mTLS TCP on `:8443`, SQLite                                                                                                    |
+| **exclave**          | a registered outpost: row in `exclaves`, REST `/api/exclaves/*`, id `ex_…` — a detached piece of the server running on an agent's host (the geopolitical meaning of "exclave") |
+| **exclave artifact** | the compiled binary `muzzle-<name>-<tokenPrefix>` built for one exclave (`clients/basic`)                                                                                      |
+| **session**          | one live mTLS connection of an exclave (max one active; conflict → close `4409`)                                                                                               |
+| **agent**            | the LLM agent (Hermes, Claude Code, …) that runs the artifact and calls its MCP tools                                                                                          |
+| **secrets store**    | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                             |
+| **frame**            | the binary length-prefixed protocol unit (not "binary file")                                                                                                                   |
+
+Legacy id/token prefixes `cl_` and `ag_live_` remain valid (they are baked into
+existing certificates) but must not be used in new code/docs. Historical names
+from before the rename — the `enclaves` table and REST `/api/enclaves` — are
+**not** aliases: the table is renamed in place by the migration, and the REST
+prefix no longer exists.
+
 ## How it fits together
 
-1. An admin creates an enclave in the UI/API; the server compiles a client
-   binary with its mTLS client certificate and the pinned server certificate
+1. An admin creates an exclave in the UI/API; the server compiles an exclave
+   artifact with its mTLS client certificate and the pinned server certificate
    baked in; only the certificate fingerprint is stored server-side.
-2. The binary opens a mutual-TLS TCP connection to the enclave port
-   (`MUZZLE_ENCLAVE_TCP_PORT`, default `8443`), receives `welcome` (`limits`,
+2. The artifact opens a mutual-TLS TCP connection to the exclave port
+   (`MUZZLE_EXCLAVE_TCP_PORT`, default `8443`), receives `welcome` (`limits`,
    `capabilities`) as a binary frame and serves MCP tools over stdio.
 3. Tool calls become `op` frames (`secrets.list/get/inject`); every mode and
    `allowed_bins` check happens on the server. Ops never close the socket —
