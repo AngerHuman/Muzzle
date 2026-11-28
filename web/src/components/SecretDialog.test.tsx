@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cleanup, click, render, submitForm, type } from "../../test/render";
+import { cleanup, render, submitForm, type } from "../../test/render";
 import type { SecretDraft, SecretRecord } from "../shared/types";
 import { SecretDialog } from "./SecretDialog";
 
