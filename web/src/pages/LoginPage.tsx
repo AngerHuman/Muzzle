@@ -221,7 +221,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
           </div>
 
           <p className="login-card__foot">
-            The browser keeps an HTTP-only session cookie that expires after 12 hours. The real
+            The browser keeps an HTTP-only session cookie that expires after 30 days. The real
             server token never reaches page JavaScript.
           </p>
         </div>

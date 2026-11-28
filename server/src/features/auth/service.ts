@@ -11,7 +11,14 @@ import {
 } from "./repository";
 import type { AdminIdentity, SessionUser } from "./types";
 
-export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+/**
+ * Long-lived device sessions: the console belongs to one operator's device,
+ * and re-pairing it every visit buys nothing — the cookie is HttpOnly, the
+ * token is hashed at rest, and logout/revocation stays immediate. 30 days
+ * matches the familiar "remember me" window; shorten it if the gateway is
+ * ever exposed beyond LAN/Tailscale.
+ */
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const SESSION_TTL_SECONDS = SESSION_TTL_MS / 1000;
 
 /** The browser's session cookie. Its value is the bearer token itself. */
