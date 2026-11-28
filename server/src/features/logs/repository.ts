@@ -1,12 +1,67 @@
 import type { Database } from "bun:sqlite";
-import type { NewOpLog, OpLogFilter, OpLogRecord, OpLogRow } from "./types";
+import type { OpOutcome } from "../../core/ops";
+
+export type OpLogStatus = OpOutcome["status"];
+
+interface OpLogRow {
+  id: number;
+  ts: string;
+  exclave_id: string;
+  session_id: string | null;
+  op_id: number | null;
+  method: string | null;
+  params: string | null;
+  params_truncated: number;
+  status: OpLogStatus;
+  error_code: string | null;
+  duration_ms: number;
+  exclave_name: string | null;
+}
+
+/** API record shape (camelCase; `params` is the stored text, not a parsed object). */
+export interface OpLogRecord {
+  id: number;
+  ts: string;
+  exclaveId: string;
+  exclaveName: string | null;
+  sessionId: string | null;
+  opId: number | null;
+  method: string | null;
+  params: string | null;
+  paramsTruncated: boolean;
+  status: OpLogStatus;
+  errorCode: string | null;
+  durationMs: number;
+}
+
+export interface OpLogFilter {
+  exclaveId?: string;
+  method?: string;
+  status?: OpLogStatus;
+  limit?: number;
+}
+
+export interface NewOpLog {
+  ts: string;
+  exclaveId: string;
+  sessionId?: string | null;
+  opId?: number | null;
+  method?: string | null;
+  params?: unknown;
+  status: OpLogStatus;
+  errorCode?: string | null;
+  durationMs?: number;
+}
+
+/** Retention window: rows older than 30 days are pruned. */
+export const OPS_LOG_RETENTION_DAYS = 30;
+const OPS_LOG_RETENTION_MS = OPS_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 /**
- * Rolling window: only the newest entries are kept. This is a "recent ops" view,
- * not an archive — at the default `MUZZLE_OPS_LIMIT` (20 ops / 10 s per exclave)
- * 1000 rows is about 8 minutes for a single exclave, less with several connected.
+ * Per-exclave row cap (~1 GiB at max 4 KiB params + metadata ≈ 4.3 KiB/row).
+ * Enforced via index-only count + rowid range delete (no blob scans).
  */
-export const OPS_LOG_LIMIT = 1000;
+export const OPS_LOG_MAX_ROWS_PER_EXCLAVE = 250_000;
 
 /** Stored cap for one `params` blob, in bytes: longer payloads keep their head. */
 export const OPS_PARAMS_BYTES = 4_096;
@@ -16,15 +71,49 @@ export const OPS_METHOD_CHARS = 64;
 
 const OPS_LOG_SELECT = `
   SELECT l.id, l.ts, l.exclave_id, l.session_id, l.op_id, l.method, l.params,
-         l.params_truncated, l.status, l.error_code, l.delivered, l.duration_ms,
+         l.params_truncated, l.status, l.error_code, l.duration_ms,
          c.name AS exclave_name
   FROM ops_log l
   LEFT JOIN exclaves c ON c.id = l.exclave_id
 `;
 
 /**
- * Inserts one op record and prunes the window. Deliberately returns nothing and
- * never reads back: this runs on every dispatched op frame, on the hot path.
+ * Deletes `ops_log` rows older than `OPS_LOG_RETENTION_DAYS` days, then trims
+ * any exclave whose row count exceeds `maxRowsPerExclave`.
+ */
+export function pruneOpLogs(
+  db: Database,
+  nowMs = Date.now(),
+  maxRowsPerExclave = OPS_LOG_MAX_ROWS_PER_EXCLAVE,
+): number {
+  const cutoff = new Date(nowMs - OPS_LOG_RETENTION_MS).toISOString();
+  let deleted = db.query(`DELETE FROM ops_log WHERE ts < ?`).run(cutoff).changes;
+
+  const overCap = db
+    .query(
+      `SELECT exclave_id
+       FROM ops_log
+       GROUP BY exclave_id
+       HAVING COUNT(*) > ?`,
+    )
+    .all(maxRowsPerExclave) as Array<{ exclave_id: string }>;
+
+  for (const { exclave_id: exclaveId } of overCap) {
+    deleted += db
+      .query(
+        `DELETE FROM ops_log
+         WHERE exclave_id = ?1
+           AND id <= (SELECT MAX(id) FROM ops_log WHERE exclave_id = ?1) - ?2`,
+      )
+      .run(exclaveId, maxRowsPerExclave).changes;
+  }
+
+  return deleted;
+}
+
+/**
+ * Inserts one op record. Pure insert on the hot path; pruning runs on startup
+ * and periodically via `pruneOpLogs`.
  */
 export function insertOpLog(db: Database, entry: NewOpLog): void {
   const params = capParams(entry.params);
@@ -33,8 +122,8 @@ export function insertOpLog(db: Database, entry: NewOpLog): void {
   db.query(
     `INSERT INTO ops_log
       (ts, exclave_id, session_id, op_id, method, params, params_truncated,
-       status, error_code, delivered, duration_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       status, error_code, duration_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     entry.ts,
     entry.exclaveId,
@@ -45,14 +134,8 @@ export function insertOpLog(db: Database, entry: NewOpLog): void {
     params?.truncated ? 1 : 0,
     entry.status,
     entry.errorCode ?? null,
-    entry.delivered === false ? 0 : 1,
     entry.durationMs ?? 0,
   );
-
-  // Rolling-window prune by rowid range: `id` is the rowid and ids only ever move
-  // forward, so the cutoff is arithmetic — no OFFSET scan on the hot path. No-op
-  // while the window is not full.
-  db.query(`DELETE FROM ops_log WHERE id <= (SELECT MAX(id) FROM ops_log) - ?`).run(OPS_LOG_LIMIT);
 }
 
 export function listOpLogs(db: Database, filter: OpLogFilter = {}): OpLogRecord[] {
@@ -93,17 +176,12 @@ export function toOpLogRecord(row: OpLogRow): OpLogRecord {
     paramsTruncated: row.params_truncated === 1,
     status: row.status,
     errorCode: row.error_code,
-    delivered: row.delivered === 1,
     durationMs: row.duration_ms,
   };
 }
 
 /**
  * Serializes `params` for storage as text, capped to `OPS_PARAMS_BYTES` BYTES.
- *
- * Text, not a parsed object: a frame rejected as `bad_request` often carries the
- * evidence in a non-object `params`, so anything JSON-serializable is stored, and no
- * per-field walk means no field order roulette and no re-parsing on the read path.
  */
 export function capParams(params: unknown): { text: string; truncated: boolean } | null {
   if (params === null || params === undefined) return null;

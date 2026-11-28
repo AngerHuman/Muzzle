@@ -11,7 +11,6 @@ import "../src/core/ops";
 import "../src/features/auth/types";
 import "../src/features/hub/ports";
 import "../src/features/hub/types";
-import "../src/features/logs/types";
 import "../src/features/secrets/types";
 import "../src/features/sessions/types";
 import "../src/features/stats/types";

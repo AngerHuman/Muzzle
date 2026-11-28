@@ -29,7 +29,7 @@ export type OpLogStatus = "ok" | "err";
 
 /**
  * One row of the server's `ops_log`: an ops request an exclave made (request side
- * only). The window keeps the newest 1000 rows — recent activity, not an archive.
+ * only). History is kept for 30 days (up to 1 GB) per exclave.
  */
 export interface OpLogEntry {
   id: number;
@@ -46,8 +46,6 @@ export interface OpLogEntry {
   paramsTruncated: boolean;
   status: OpLogStatus;
   errorCode: string | null;
-  /** `false` when the response could not be written to the exclave channel. */
-  delivered: boolean;
   durationMs: number;
 }
 

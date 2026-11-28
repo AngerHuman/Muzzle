@@ -55,7 +55,6 @@ describe("ops log", () => {
     expect(typeof get?.durationMs).toBe("number");
     expect(typeof get?.sessionId).toBe("string");
     expect(get?.opId).toBe(2);
-    expect(get?.delivered).toBe(true);
     expect(get?.paramsTruncated).toBe(false);
   });
 

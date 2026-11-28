@@ -3,21 +3,16 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 /**
- * The ops rolling window. Kept separate from `SCHEMA` because a pre-current
- * database drops and recreates it (see `migrateOpsLogTable`).
+ * Ops audit log: keeps 30 days of history per exclave (pruned by `ts` cutoff).
+ * Kept separate from `SCHEMA` because an earlier build's incompatible shape is
+ * dropped and recreated by `migrateOpsLogTable`.
  *
- * This is a window of recent ops, not an audit archive: only OPS_LOG_LIMIT (1000)
- * rows are kept, so under load history is minutes old (20 ops/10 s per exclave ⇒
- * ~8 min for one exclave, ~2.5 min for three). Only the request side is stored; the `ok`
- * result carries the secret value and is never written. `params` is stored as the text
- * the exclave sent (any JSON shape, so a `bad_request` row keeps its evidence),
- * capped to 4 KiB BYTES at insert; `method` is capped to 64 characters for the same
- * reason — both are agent-controlled. `delivered` records whether the response frame
- * was written to the socket whole; it is not an ack. `exclave_id` deliberately has no
- * foreign key: what an exclave did must outlive the exclave row (hard delete,
- * `seed --force`); the reader LEFT JOINs for the name and falls back to "deleted
- * exclave". `id` is the rowid, so newest-first reads need no index, and the window
- * prune is a rowid range delete; at this row count the filters scan by design.
+ * Only the request side is stored; the `ok` result carries the secret value and
+ * is never written. `params` is stored as the text the exclave sent (any JSON
+ * shape, so a `bad_request` row keeps its evidence), capped to 4 KiB bytes at
+ * insert; `method` is capped to 64 characters for the same reason. `exclave_id`
+ * deliberately has no foreign key so history outlives exclave deletion; the
+ * reader LEFT JOINs for the name and falls back to "deleted exclave".
  */
 const OPS_LOG_SCHEMA = `
 CREATE TABLE IF NOT EXISTS ops_log (
@@ -31,9 +26,10 @@ CREATE TABLE IF NOT EXISTS ops_log (
   params_truncated INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL CHECK (status IN ('ok','err')),
   error_code TEXT,
-  delivered INTEGER NOT NULL DEFAULT 1,
   duration_ms INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_ops_log_ts ON ops_log(ts);
+CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC);
 `;
 
 const SCHEMA = `
@@ -204,17 +200,12 @@ const OPS_LOG_COLUMNS = [
   "params_truncated",
   "status",
   "error_code",
-  "delivered",
   "duration_ms",
 ].join(",");
 
 /**
- * The ops window is disposable by contract ("recent ops, not an archive"), so a
- * table left by an earlier build of this unreleased feature is dropped, not copied.
- * The copy path served exactly one shape, and the columns that shape did not have
- * (`params_truncated`, `delivered`) came back as defaults — invented history. Worst
- * case for someone who ran an earlier build: up to `OPS_LOG_LIMIT` rows vanish at
- * the next start. Fresh databases skip this; `SCHEMA` creates the layout above.
+ * Drops and recreates `ops_log` if its columns do not match `OPS_LOG_COLUMNS`
+ * (e.g. an earlier dev build's layout). Fresh databases skip this.
  */
 function migrateOpsLogTable(db: Database): void {
   if (!tableNames(db).has("ops_log")) return;

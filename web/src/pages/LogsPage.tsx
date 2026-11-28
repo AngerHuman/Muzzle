@@ -12,11 +12,9 @@ const LIMIT = 200;
  * Recent-ops tab: the last `LIMIT` ops an exclave made against the gateway —
  * which exclave, which method, with what params, and the outcome.
  *
- * It is a rolling window of 1000 server-side rows, not an archive: under load the
- * oldest entries are minutes old. Secret values are never stored; `params` are shown
- * as the exclave sent them (up to 4 KiB, `secrets.inject` therefore shows
- * `command`/`args`), and `not delivered` means the gateway could not write the
- * response to the socket — the protocol has no ack either way.
+ * History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored;
+ * `params` are shown as the exclave sent them (up to 4 KiB, `secrets.inject`
+ * therefore shows `command`/`args`).
  */
 export function LogsPage() {
   const [logs, setLogs] = useState<OpLogEntry[] | null>(null);
@@ -83,7 +81,7 @@ export function LogsPage() {
       <PageHeader
         eyebrow="Activity"
         title="Logs"
-        description="Recent ops requests from exclaves — method, params and outcome. A rolling window of the last 1000 requests, not an archive. Secret values are never stored; params are shown exactly as the exclave sent them, up to 4 KiB."
+        description="Recent ops requests from exclaves — method, params and outcome. History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored; params are shown as sent, up to 4 KiB."
         actions={
           <button
             className="button button--quiet button--small"
@@ -197,15 +195,10 @@ export function LogsPage() {
                     </td>
                     <td className="col-params">{paramsCell(entry)}</td>
                     <td>
-                      <span
-                        className={`status-pill status-pill--${entry.status}${
-                          entry.delivered ? "" : " status-pill--undelivered"
-                        }`}
-                      >
+                      <span className={`status-pill status-pill--${entry.status}`}>
                         <span className="status-dot" />
                         {entry.status}
                         {entry.errorCode ? ` · ${entry.errorCode}` : ""}
-                        {entry.delivered ? "" : " · not delivered"}
                       </span>
                     </td>
                   </tr>

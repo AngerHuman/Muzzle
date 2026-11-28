@@ -34,10 +34,16 @@ export interface ExclaveOpsDescriptor {
   limits: ExclaveOpsLimits;
 }
 
+/** Outcome of dispatching one `op` frame, used for audit logging. */
+export interface OpOutcome {
+  status: "ok" | "err";
+  errorCode: string | null;
+}
+
 /** The hub routes op messages to this handler; it never closes sockets. */
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
-  handle(conn: Peer, payload: Record<string, unknown>): void;
+  handle(conn: Peer, payload: Record<string, unknown>): OpOutcome;
   /** An oversized frame; the handler owns the error code/message. */
   oversize(conn: Peer, bytes: number): void;
 }

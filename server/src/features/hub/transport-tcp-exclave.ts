@@ -60,9 +60,6 @@ export interface FrameSink {
  *
  * Bun reports the number of bytes it took — a short count means the peer's window is
  * full, a negative count means the socket is gone — and it does not throw for either.
- * A short write leaves the frame truncated on the wire, so the peer sees a broken
- * stream rather than a message: that is a failed send, not a delivered one. Treating
- * any non-throwing write as success is what made `ops_log.delivered` a constant.
  */
 export function tryWrite(socket: FrameSink, data: Buffer): boolean {
   try {
