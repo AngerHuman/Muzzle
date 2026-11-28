@@ -216,46 +216,44 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
           )}
         </>
       ) : phase === "building" ? (
-        <>
-          <div className="build-progress">
-            <div className="build-progress__scene">
-              <span className="build-progress__ring" />
-              <span className="build-progress__core">
-                <Icon name="terminal" size={22} />
-              </span>
-              <div className="build-progress__copy">
-                <strong>Building {name.trim()}</strong>
-                <span>Compiling a self-contained exclave with its own access token.</span>
-              </div>
+        <div className="build-progress">
+          <div className="build-progress__scene">
+            <span className="build-progress__ring" />
+            <span className="build-progress__core">
+              <Icon name="terminal" size={22} />
+            </span>
+            <div className="build-progress__copy">
+              <strong>Building {name.trim()}</strong>
+              <span>Compiling a self-contained exclave with its own access token.</span>
             </div>
-
-            <ol className="build-steps">
-              {BUILD_STEPS.map((label, index) => {
-                const state = index < step ? "done" : index === step ? "active" : "pending";
-                return (
-                  <li className={`build-step build-step--${state}`} key={label}>
-                    <span className="build-step__marker">
-                      {state === "done" ? (
-                        <Icon name="check" size={12} />
-                      ) : state === "active" ? (
-                        <span className="spinner spinner--small" />
-                      ) : null}
-                    </span>
-                    <span>{label}</span>
-                  </li>
-                );
-              })}
-            </ol>
-
-            <div className="build-progress__bar" aria-hidden="true">
-              <span style={{ width: `${((step + 1) / BUILD_STEPS.length) * 100}%` }} />
-            </div>
-
-            <p className="dialog__footnote">
-              Mock build — this prototype downloads a JSON manifest instead of a compiled binary.
-            </p>
           </div>
-        </>
+
+          <ol className="build-steps">
+            {BUILD_STEPS.map((label, index) => {
+              const state = index < step ? "done" : index === step ? "active" : "pending";
+              return (
+                <li className={`build-step build-step--${state}`} key={label}>
+                  <span className="build-step__marker">
+                    {state === "done" ? (
+                      <Icon name="check" size={12} />
+                    ) : state === "active" ? (
+                      <span className="spinner spinner--small" />
+                    ) : null}
+                  </span>
+                  <span>{label}</span>
+                </li>
+              );
+            })}
+          </ol>
+
+          <div className="build-progress__bar" aria-hidden="true">
+            <span style={{ width: `${((step + 1) / BUILD_STEPS.length) * 100}%` }} />
+          </div>
+
+          <p className="dialog__footnote">
+            Mock build — this prototype downloads a JSON manifest instead of a compiled binary.
+          </p>
+        </div>
       ) : (
         <>
           <p className="dialog__intro">

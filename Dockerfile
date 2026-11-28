@@ -34,6 +34,7 @@ COPY e2e/package.json ./e2e/
 RUN bun install --frozen-lockfile --production
 
 COPY server/src ./server/src
+COPY server/fixtures ./server/fixtures
 COPY clients/basic ./clients/basic
 COPY --from=web /app/web/dist ./web/dist
 
