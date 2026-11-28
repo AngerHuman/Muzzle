@@ -8,7 +8,7 @@ export class GetPlainSecretTool extends Tool {
     "login and card secrets require an explicit `field` (see list_secrets for the field names). " +
     "Using the value with curl via inject_secret: args are passed to the process directly (no shell, " +
     "so $VAR does not expand) — let curl read the env var itself, e.g. " +
-    'curl --variable %EMBY_TOKEN --expand-header "X-Emby-Token: {{EMBY_TOKEN}}" http://100.64.0.22:8096/System/Info ' +
+    'curl --variable %EMBY_TOKEN --expand-header "X-Emby-Token: {{EMBY_TOKEN}}" http://192.0.2.10:8096/System/Info ' +
     "(host often lives in the secret's `note` from list_secrets)";
   inputSchema = {
     type: "object",

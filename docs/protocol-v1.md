@@ -8,6 +8,12 @@
 > cookie или Basic для admin) и таблица close-кодов ниже — контракт v1.
 > Exclave-канал — выделенный TCP+TLS порт (`muzzle-tcp-v1`), см. ниже.
 
+> **Переименование exclave (breaking для admin-клиентов).** Admin-события
+> `enclave.*` стали `exclave.*`, ключ snapshot `enclaves` — `exclaves`.
+> Замороженные пути, auth и close-коды не менялись; welcome эксклава только
+> получил `exclaveId` (старые бинарники это поле не читают и продолжают
+> работать). `?enclaveId=` остаётся deprecated-алиасом для `?exclaveId=`.
+
 Два transport'а: `GET /ws/admin` (WebSocket, HTTP-порт `:8081`) и TCP+TLS порт
 эксклава `MUZZLE_EXCLAVE_TCP_PORT` (дефолт `8443`). Прочие пути `/ws*` на
 HTTP-порту — `400 {"error":"Unknown WebSocket path."}`; `/ws/exclave` отвечает
