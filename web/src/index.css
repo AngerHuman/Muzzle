@@ -1170,11 +1170,6 @@ code {
   max-width: 380px;
 }
 
-.logs-table .col-ms {
-  width: 56px;
-  text-align: right;
-}
-
 .params-cell summary {
   cursor: pointer;
   max-width: 340px;

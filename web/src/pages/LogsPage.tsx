@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, listExclaves, listLogs } from "../api";
 import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
 import { formatDate, formatRelative } from "../format";
@@ -13,9 +13,10 @@ const LIMIT = 200;
  * which exclave, which method, with what params, and the outcome.
  *
  * It is a rolling window of 1000 server-side rows, not an archive: under load the
- * oldest entries are minutes old. Secret values are never stored (only `params`, as
- * the exclave sent them, capped to 4 KiB); `params` for `secrets.inject` therefore
- * shows `command`/`args`, which the agent controls.
+ * oldest entries are minutes old. Secret values are never stored; `params` are shown
+ * as the exclave sent them (up to 4 KiB, `secrets.inject` therefore shows
+ * `command`/`args`), and `not delivered` means the gateway could not write the
+ * response to the socket — the protocol has no ack either way.
  */
 export function LogsPage() {
   const [logs, setLogs] = useState<OpLogEntry[] | null>(null);
@@ -23,28 +24,20 @@ export function LogsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exclaveFilter, setExclaveFilter] = useState("");
-  const [methodFilter, setMethodFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | OpLogStatus>("");
   // The newest request wins: a slow earlier poll must not overwrite a newer one.
   const requestId = useRef(0);
-  // Methods seen in an unfiltered read, so filtering by one keeps the others selectable.
-  const [knownMethods, setKnownMethods] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     const id = ++requestId.current;
     try {
       const entries = await listLogs({
         exclaveId: exclaveFilter || undefined,
-        method: methodFilter || undefined,
         status: statusFilter || undefined,
         limit: LIMIT,
       });
       if (id !== requestId.current) return;
       setLogs(entries);
-      if (!methodFilter) {
-        const seen = entries.map((entry) => entry.method).filter((name): name is string => !!name);
-        setKnownMethods((previous) => [...new Set([...previous, ...seen])].sort());
-      }
       setError(null);
     } catch (loadError) {
       if (id !== requestId.current) return;
@@ -52,7 +45,7 @@ export function LogsPage() {
     } finally {
       if (id === requestId.current) setLoading(false);
     }
-  }, [exclaveFilter, methodFilter, statusFilter]);
+  }, [exclaveFilter, statusFilter]);
 
   useEffect(() => {
     setLoading(true);
@@ -83,11 +76,6 @@ export function LogsPage() {
     };
   }, []);
 
-  const methods = useMemo(
-    () => (methodFilter ? [...new Set([...knownMethods, methodFilter])].sort() : knownMethods),
-    [knownMethods, methodFilter],
-  );
-
   const shown = logs ?? [];
 
   return (
@@ -95,7 +83,7 @@ export function LogsPage() {
       <PageHeader
         eyebrow="Activity"
         title="Logs"
-        description="Recent ops requests from exclaves — method, params and outcome. A rolling window of the last 1000 requests, not an archive. Secret values are never stored; params are kept as sent, up to 4 KiB."
+        description="Recent ops requests from exclaves — method, params and outcome. A rolling window of the last 1000 requests, not an archive. Secret values are never stored; params are shown exactly as the exclave sent them, up to 4 KiB."
         actions={
           <button
             className="button button--quiet button--small"
@@ -126,22 +114,6 @@ export function LogsPage() {
                 {exclaves.map((exclave) => (
                   <option key={exclave.id} value={exclave.id}>
                     {exclave.name}
-                  </option>
-                ))}
-              </select>
-              <Icon name="chevron-down" size={14} />
-            </div>
-            <div className="select-wrap">
-              <select
-                className="select"
-                aria-label="Filter by method"
-                value={methodFilter}
-                onChange={(event) => setMethodFilter(event.target.value)}
-              >
-                <option value="">All methods</option>
-                {methods.map((method) => (
-                  <option key={method} value={method}>
-                    {method}
                   </option>
                 ))}
               </select>
@@ -190,12 +162,11 @@ export function LogsPage() {
                 <th>Method</th>
                 <th>Params</th>
                 <th>Result</th>
-                <th className="col-ms">Ms</th>
               </tr>
             </thead>
             <tbody>
               {loading && !logs ? (
-                <TableLoading columns={6} rows={5} />
+                <TableLoading columns={5} rows={5} />
               ) : shown.length > 0 ? (
                 shown.map((entry) => (
                   <tr key={entry.id}>
@@ -237,14 +208,11 @@ export function LogsPage() {
                         {entry.delivered ? "" : " · not delivered"}
                       </span>
                     </td>
-                    <td className="col-ms">
-                      <span className="mono-muted">{entry.durationMs}</span>
-                    </td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan={6}>
+                  <td colSpan={5}>
                     <EmptyState
                       icon="clock"
                       title="No ops logged yet"
@@ -262,8 +230,8 @@ export function LogsPage() {
 }
 
 function paramsCell(entry: OpLogEntry) {
-  if (!entry.params) return <span className="mono-muted">—</span>;
-  const text = JSON.stringify(entry.params);
+  const text = entry.params;
+  if (!text) return <span className="mono-muted">—</span>;
   const summary = text.length > 90 ? `${text.slice(0, 90)}…` : text;
   return (
     <details className="params-cell">
@@ -271,9 +239,10 @@ function paramsCell(entry: OpLogEntry) {
         {summary}
       </summary>
       {entry.paramsTruncated ? (
-        <p className="params-cell__note">Params truncated to 4 KiB.</p>
+        <p className="params-cell__note">The gateway cut this payload to 4 KiB.</p>
       ) : null}
-      <pre>{JSON.stringify(entry.params, null, 2)}</pre>
+      {/* Stored text, not re-parsed: a clipped payload may not be valid JSON. */}
+      <pre>{text}</pre>
     </details>
   );
 }

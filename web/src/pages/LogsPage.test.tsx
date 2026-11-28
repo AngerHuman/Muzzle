@@ -34,7 +34,7 @@ const LOGS: OpLogEntry[] = [
     sessionId: "sess-1",
     opId: 42,
     method: "secrets.inject",
-    params: { key: "worker_pass", command: "worker-daemon", envVar: "WORKER_PASS" },
+    params: '{"key":"worker_pass","command":"worker-daemon","envVar":"WORKER_PASS"}',
     paramsTruncated: false,
     status: "err",
     errorCode: "mode_forbidden",
@@ -49,7 +49,8 @@ const LOGS: OpLogEntry[] = [
     sessionId: "sess-1",
     opId: 41,
     method: "secrets.get",
-    params: { key: "very_long_key_that_makes_the_serialized_payload_run_on_and_on_and_on" },
+    // Cut by the gateway mid-string, so it is not parseable JSON anymore.
+    params: '{"key":"very_long_key_that_makes_the_serialized_payload_run_on',
     paramsTruncated: true,
     status: "ok",
     errorCode: null,
@@ -64,7 +65,7 @@ const LOGS: OpLogEntry[] = [
     sessionId: "sess-0",
     opId: 7,
     method: "secrets.list",
-    params: {},
+    params: "{}",
     paramsTruncated: false,
     status: "ok",
     errorCode: null,
@@ -114,6 +115,19 @@ describe("LogsPage", () => {
     expect(container.querySelector(".status-pill--err")).not.toBeNull();
   });
 
+  test("shows stored params text as-is, even when the cut left invalid JSON", async () => {
+    mockApi();
+    const { container } = render(<LogsPage />);
+    await settle();
+
+    const pre = [...container.querySelectorAll(".params-cell pre")].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(pre).toContain(LOGS[1]?.params ?? "");
+    // Marked as cut instead of silently looking like a complete payload.
+    expect(container.textContent).toContain("cut this payload to 4 KiB");
+  });
+
   test("flags an op whose response never reached the channel", async () => {
     mockApi();
     const { container } = render(<LogsPage />);
@@ -124,18 +138,19 @@ describe("LogsPage", () => {
     expect(undelivered?.textContent).toContain("not delivered");
   });
 
-  test("marks truncated params instead of implying they are complete", async () => {
-    mockApi();
-    const { container } = render(<LogsPage />);
-    await settle();
-    expect(container.textContent).toContain("truncated to 4 KiB");
-  });
-
   test("names a log row whose exclave is gone", async () => {
     mockApi();
     const { container } = render(<LogsPage />);
     await settle();
     expect(container.textContent).toContain("deleted exclave");
+  });
+
+  test("says the window is rolling, not an archive", async () => {
+    mockApi();
+    const { container } = render(<LogsPage />);
+    await settle();
+    expect(container.textContent).toContain("rolling window");
+    expect(container.textContent).toContain("not an archive");
   });
 
   test("shows the empty state when nothing is logged", async () => {
@@ -199,7 +214,7 @@ describe("LogsPage", () => {
     const { container } = render(<LogsPage />);
     await settle();
 
-    const statusSelect = container.querySelectorAll("select")[2] as HTMLSelectElement;
+    const statusSelect = container.querySelectorAll("select")[1] as HTMLSelectElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
     interact(() => {
       setter?.call(statusSelect, "err");
@@ -210,22 +225,20 @@ describe("LogsPage", () => {
     expect(calls.some((call) => call.includes("status=err"))).toBe(true);
   });
 
-  test("keeps other methods selectable after filtering by one", async () => {
+  test("exclave filter re-queries with the chosen id", async () => {
     const calls: string[] = [];
     mockApi(LOGS, calls);
     const { container } = render(<LogsPage />);
     await settle();
 
-    const methodSelect = container.querySelectorAll("select")[1] as HTMLSelectElement;
+    const exclaveSelect = container.querySelectorAll("select")[0] as HTMLSelectElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
     interact(() => {
-      setter?.call(methodSelect, "secrets.inject");
-      methodSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      setter?.call(exclaveSelect, "ex_1");
+      exclaveSelect.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await settle();
 
-    const options = [...methodSelect.querySelectorAll("option")].map((option) => option.value);
-    expect(options).toContain("secrets.list");
-    expect(options).toContain("secrets.get");
+    expect(calls.some((call) => call.includes("exclaveId=ex_1"))).toBe(true);
   });
 });
