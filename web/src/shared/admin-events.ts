@@ -2,6 +2,11 @@ import type { AdminEvent } from "./types";
 
 export interface AdminEventsHandlers {
   onEvent(event: AdminEvent): void;
+  /**
+   * Socket lifecycle. `true` once a connection is open, `false` on close.
+   * Callers use it to decide whether REST may paint over live state.
+   */
+  onStatus?(live: boolean): void;
 }
 
 const PING_INTERVAL_MS = 30_000;
@@ -41,7 +46,9 @@ export function openAdminEvents(handlers: AdminEventsHandlers): () => void {
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl());
-    } catch {
+    } catch (cause) {
+      // Bad URL or engine-level refusal: surface it, then retry like any drop.
+      console.warn("admin events: failed to open socket", cause);
       scheduleReconnect();
       return;
     }
@@ -49,6 +56,7 @@ export function openAdminEvents(handlers: AdminEventsHandlers): () => void {
 
     ws.onopen = () => {
       attempt = 0;
+      handlers.onStatus?.(true);
       stopPing();
       pingTimer = window.setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ping" }));
@@ -59,14 +67,16 @@ export function openAdminEvents(handlers: AdminEventsHandlers): () => void {
       try {
         const payload = JSON.parse(message.data) as AdminEvent;
         if (payload && typeof payload.type === "string") handlers.onEvent(payload);
-      } catch {
+      } catch (cause) {
         // Not JSON or not an event shape; the hub never sends such frames.
+        console.warn("admin events: dropping malformed frame", cause);
       }
     };
 
     ws.onclose = () => {
       stopPing();
       socket = null;
+      handlers.onStatus?.(false);
       scheduleReconnect();
     };
 

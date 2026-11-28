@@ -57,6 +57,12 @@ export type AdminEvent =
       occurredAt: string;
     }
   | { type: "exclave.revoked"; exclave: ExclaveRecord }
+  // Secret mutations: the exclaves page ignores them, but they are part of
+  // the frozen admin contract (docs/protocol-v1.md, "Admin") — the union
+  // must stay complete so exhaustiveness checks keep meaning something.
+  | { type: "secret.created"; secret: unknown }
+  | { type: "secret.updated"; secret: unknown }
+  | { type: "secret.deleted"; secret: unknown }
   | { type: "pong"; ts: number | null; serverTime: string };
 
 export interface BuildExclaveInput {

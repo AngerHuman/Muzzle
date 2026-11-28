@@ -11,6 +11,10 @@ if (typeof globalThis.document === "undefined") {
   g.window = window;
   g.document = window.document;
   g.navigator = window.navigator;
+  // `shared/admin-events.ts` derives the WS URL from `location.origin`;
+  // without this the effect throws before `new WebSocket` and tests silently
+  // exercise zero of the live path.
+  g.location = window.location;
   g.HTMLElement = window.HTMLElement;
   g.HTMLInputElement = window.HTMLInputElement;
   g.HTMLTextAreaElement = window.HTMLTextAreaElement;
