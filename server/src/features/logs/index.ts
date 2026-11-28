@@ -1,4 +1,9 @@
-export { runOpLogged } from "./ops";
-export { insertOpLog, listOpLogs, OPS_LOG_LIMIT } from "./repository";
+export {
+  insertOpLog,
+  type NewOpLog,
+  type OpLogFilter,
+  type OpLogRecord,
+  type OpLogStatus,
+  pruneOpLogs,
+} from "./repository";
 export { registerLogRoutes } from "./routes";
-export type { NewOpLog, OpLogFilter, OpLogRecord, OpLogRow, OpLogStatus } from "./types";

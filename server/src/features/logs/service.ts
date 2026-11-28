@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { HttpError } from "../../core/errors";
-import { listOpLogs, OPS_LOG_LIMIT } from "./repository";
-import type { OpLogRecord, OpLogStatus } from "./types";
+import { listOpLogs, type OpLogRecord, type OpLogStatus } from "./repository";
 
 const DEFAULT_LIMIT = 200;
+const MAX_LIMIT = 1000;
 
 /**
  * Parses the `GET /api/logs` query string and returns the matching entries.
@@ -34,5 +34,5 @@ function parseLimit(raw: string | null): number {
   }
   const parsed = Number(raw);
   if (parsed < 1) throw new HttpError(400, `Invalid limit "${raw}"; expected a positive integer.`);
-  return Math.min(parsed, OPS_LOG_LIMIT);
+  return Math.min(parsed, MAX_LIMIT);
 }

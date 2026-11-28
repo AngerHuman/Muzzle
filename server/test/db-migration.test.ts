@@ -173,7 +173,6 @@ describe("ops window schema guard", () => {
       "params_truncated",
       "status",
       "error_code",
-      "delivered",
       "duration_ms",
     ]);
     const ddl = db
@@ -189,11 +188,13 @@ describe("ops window schema guard", () => {
           .all() as {
           name: string;
         }[]
-      ).map((row) => row.name),
-    ).toEqual([]);
+      )
+        .map((row) => row.name)
+        .sort(),
+    ).toEqual(["idx_ops_log_exclave_id", "idx_ops_log_ts"]);
 
-    // The window is declared disposable, so the old rows are dropped rather than
-    // copied into columns the old shape never had (`params_truncated`, `delivered`).
+    // Incompatible pre-release shapes are dropped rather than copied into
+    // columns the old shape never had (`op_id`, `params_truncated`).
     expect(
       (db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number }).count,
     ).toBe(0);

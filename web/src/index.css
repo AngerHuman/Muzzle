@@ -1204,18 +1204,6 @@ code {
   color: #6c7480;
 }
 
-/* The op ran, but its response never reached the channel. */
-.status-pill--undelivered {
-  border-color: rgba(255, 200, 97, 0.28);
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-
-.status-pill--undelivered .status-dot {
-  background: var(--warn);
-  box-shadow: none;
-}
-
 .row-actions {
   display: flex;
   align-items: center;

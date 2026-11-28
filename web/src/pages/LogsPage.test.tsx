@@ -38,7 +38,6 @@ const LOGS: OpLogEntry[] = [
     paramsTruncated: false,
     status: "err",
     errorCode: "mode_forbidden",
-    delivered: true,
     durationMs: 4,
   },
   {
@@ -54,7 +53,6 @@ const LOGS: OpLogEntry[] = [
     paramsTruncated: true,
     status: "ok",
     errorCode: null,
-    delivered: false,
     durationMs: 7,
   },
   {
@@ -69,7 +67,6 @@ const LOGS: OpLogEntry[] = [
     paramsTruncated: false,
     status: "ok",
     errorCode: null,
-    delivered: true,
     durationMs: 2,
   },
 ];
@@ -128,16 +125,6 @@ describe("LogsPage", () => {
     expect(container.textContent).toContain("cut this payload to 4 KiB");
   });
 
-  test("flags an op whose response never reached the channel", async () => {
-    mockApi();
-    const { container } = render(<LogsPage />);
-    await settle();
-
-    const undelivered = container.querySelector(".status-pill--undelivered");
-    expect(undelivered).not.toBeNull();
-    expect(undelivered?.textContent).toContain("not delivered");
-  });
-
   test("names a log row whose exclave is gone", async () => {
     mockApi();
     const { container } = render(<LogsPage />);
@@ -145,12 +132,11 @@ describe("LogsPage", () => {
     expect(container.textContent).toContain("deleted exclave");
   });
 
-  test("says the window is rolling, not an archive", async () => {
+  test("says history is kept for 30 days (up to 1 GB) per exclave", async () => {
     mockApi();
     const { container } = render(<LogsPage />);
     await settle();
-    expect(container.textContent).toContain("rolling window");
-    expect(container.textContent).toContain("not an archive");
+    expect(container.textContent).toContain("30 days (up to 1 GB) per exclave");
   });
 
   test("shows the empty state when nothing is logged", async () => {

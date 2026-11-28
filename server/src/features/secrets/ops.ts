@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
-import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpsPeer } from "../../core/ops";
+import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import {
   listSecretSummaries,
@@ -116,8 +116,9 @@ function rateGate(
   return Math.max(1, config.opsWindowMs - (now - oldest));
 }
 
-function sendOpOk(conn: OpsPeer, opId: number, result: unknown): void {
+function sendOpOk(conn: OpsPeer, opId: number, result: unknown): OpOutcome {
   conn.send({ type: "ok", opId, result });
+  return { status: "ok", errorCode: null };
 }
 
 function sendOpErr(
@@ -125,7 +126,7 @@ function sendOpErr(
   opId: number | null,
   code: OpErrorCode,
   details?: Record<string, unknown>,
-): void {
+): OpOutcome {
   const frame: Record<string, unknown> = {
     type: "err",
     opId,
@@ -134,6 +135,7 @@ function sendOpErr(
   };
   if (details) frame.details = details;
   conn.send(frame);
+  return { status: "err", errorCode: code };
 }
 
 /** One shared, exhaustive mapping from `revealSecret` failures to op errors. */
@@ -141,39 +143,35 @@ function sendRevealError(
   conn: OpsPeer,
   opId: number,
   revealed: Extract<SecretRevealResult, { error: string }>,
-): void {
+): OpOutcome {
   switch (revealed.error) {
     case "not_found":
-      sendOpErr(conn, opId, "not_found");
-      return;
+      return sendOpErr(conn, opId, "not_found");
     case "mode_forbidden":
-      sendOpErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
-      return;
+      return sendOpErr(conn, opId, "mode_forbidden", { reason: "mode", mode: revealed.mode });
     case "bin_not_allowed":
-      sendOpErr(conn, opId, "bin_not_allowed", {
+      return sendOpErr(conn, opId, "bin_not_allowed", {
         reason: "scope",
         scope: "bins",
         command: revealed.command,
       });
-      return;
     case "field_not_found":
-      sendOpErr(conn, opId, "bad_request", { reason: "field", field: revealed.field });
-      return;
+      return sendOpErr(conn, opId, "bad_request", { reason: "field", field: revealed.field });
     case "field_required":
-      sendOpErr(conn, opId, "bad_request", { reason: "field_required", type: revealed.type });
-      return;
+      return sendOpErr(conn, opId, "bad_request", {
+        reason: "field_required",
+        type: revealed.type,
+      });
     case "scope_corrupt":
       console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
-      sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
-      return;
+      return sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });
     case "data_corrupt":
       console.warn("[secrets] unreadable data blob; refusing to reveal");
-      sendOpErr(conn, opId, "server_error", { reason: "data_corrupt" });
-      return;
+      return sendOpErr(conn, opId, "server_error", { reason: "data_corrupt" });
     default: {
       const never: never = revealed;
       void never;
-      sendOpErr(conn, opId, "server_error");
+      return sendOpErr(conn, opId, "server_error");
     }
   }
 }
@@ -187,23 +185,25 @@ function sendRevealed(
   mode: "plain" | "inject",
   command?: string,
   field?: string,
-): void {
+): OpOutcome {
   const revealed = revealSecret(db, key, mode, command, field);
   if ("error" in revealed) {
-    sendRevealError(conn, opId, revealed);
-    return;
+    return sendRevealError(conn, opId, revealed);
   }
-  sendOpOk(conn, opId, { value: revealed.value });
+  return sendOpOk(conn, opId, { value: revealed.value });
 }
 
-function opSecretsList(db: Database, ctx: OpContext, config: ServerConfig): void {
+function opSecretsList(db: Database, ctx: OpContext, config: ServerConfig): OpOutcome {
   const limit = parsePagingParam(ctx.params.limit, 1, MAX_LIST_ENTRIES);
   const offset = parsePagingParam(ctx.params.offset, 0, MAX_OP_ID);
   if (limit === null || offset === null) {
-    sendOpErr(ctx.conn, ctx.opId, "bad_request");
-    return;
+    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   }
-  sendOpOk(ctx.conn, ctx.opId, listSecretSummaries(db, { limit, offset }, config.opsFrameBytes));
+  return sendOpOk(
+    ctx.conn,
+    ctx.opId,
+    listSecretSummaries(db, { limit, offset }, config.opsFrameBytes),
+  );
 }
 
 /**
@@ -226,16 +226,15 @@ function parseFieldParam(value: unknown): string | undefined | null {
   return typeof value === "string" && FIELD_RE.test(value) ? value : null;
 }
 
-function opSecretsGet(db: Database, ctx: OpContext): void {
+function opSecretsGet(db: Database, ctx: OpContext): OpOutcome {
   const key = parseSecretKey(ctx.params.key);
   // Optional `field` selects a typed payload field (e.g. "username" of a
   // login); multi-field types require it, text/note default to `value`.
   const field = parseFieldParam(ctx.params.field);
   if (key === null || field === null) {
-    sendOpErr(ctx.conn, ctx.opId, "bad_request");
-    return;
+    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   }
-  sendRevealed(db, ctx.conn, ctx.opId, key, "plain", undefined, field);
+  return sendRevealed(db, ctx.conn, ctx.opId, key, "plain", undefined, field);
 }
 
 function isValidEnvVar(value: unknown): value is string {
@@ -255,7 +254,7 @@ function isValidArgs(value: unknown): value is string[] | undefined {
   );
 }
 
-function opSecretsInject(db: Database, ctx: OpContext): void {
+function opSecretsInject(db: Database, ctx: OpContext): OpOutcome {
   const { key, envVar, command, args, field } = ctx.params;
   const parsedKey = parseSecretKey(key);
   const parsedField = parseFieldParam(field);
@@ -267,11 +266,10 @@ function opSecretsInject(db: Database, ctx: OpContext): void {
     !isValidCommand(command) ||
     !isValidArgs(args)
   ) {
-    sendOpErr(ctx.conn, ctx.opId, "bad_request");
-    return;
+    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   }
 
-  sendRevealed(db, ctx.conn, ctx.opId, parsedKey, "inject", command, parsedField);
+  return sendRevealed(db, ctx.conn, ctx.opId, parsedKey, "inject", command, parsedField);
 }
 
 /**
@@ -279,7 +277,7 @@ function opSecretsInject(db: Database, ctx: OpContext): void {
  * cannot be advertised without a handler here, and vice versa. The record
  * type makes a catalog entry without a handler a compile error.
  */
-type OpsHandler = (db: Database, ctx: OpContext, config: ServerConfig) => void;
+type OpsHandler = (db: Database, ctx: OpContext, config: ServerConfig) => OpOutcome;
 
 const OPS_METHODS: Record<OpsMethodName, OpsHandler> = {
   "secrets.list": opSecretsList,
@@ -294,7 +292,7 @@ function dispatchOp(
   method: string,
   params: Record<string, unknown>,
   config: ServerConfig,
-): void {
+): OpOutcome {
   // Own-property lookup: `toString`/`__proto__` must be unknown ops, not
   // Object.prototype members silently answering nothing.
   const handler = Object.hasOwn(OPS_METHODS, method)
@@ -303,11 +301,10 @@ function dispatchOp(
   if (!handler) {
     // `secrets.rest` is deliberately absent from the M2 catalog: its spec is
     // frozen in docs/protocol-v1.md, but M3 ships the code.
-    sendOpErr(conn, opId, "unknown_op");
-    return;
+    return sendOpErr(conn, opId, "unknown_op");
   }
 
-  handler(db, { conn, opId, params }, config);
+  return handler(db, { conn, opId, params }, config);
 }
 
 function handleOps(
@@ -316,7 +313,7 @@ function handleOps(
   config: ServerConfig,
   conn: OpsPeer,
   payload: Record<string, unknown>,
-): void {
+): OpOutcome {
   const opId = parseOpId(payload.opId);
 
   // Admission order matters: every `op` frame — valid or not — consumes the
@@ -324,21 +321,19 @@ function handleOps(
   const now = Date.now();
   const retryAfterMs = rateGate(opWindows, config, conn, now);
   if (retryAfterMs !== null) {
-    sendOpErr(conn, opId, "rate_limited", { retryAfterMs });
-    return;
+    return sendOpErr(conn, opId, "rate_limited", { retryAfterMs });
   }
 
   const method = payload.method;
   const params = payload.params;
   if (opId === null || typeof method !== "string" || !isRecord(params)) {
-    sendOpErr(conn, opId, "bad_request");
-    return;
+    return sendOpErr(conn, opId, "bad_request");
   }
 
   try {
-    dispatchOp(db, conn, opId, method, params, config);
+    return dispatchOp(db, conn, opId, method, params, config);
   } catch {
-    sendOpErr(conn, opId, "server_error");
+    return sendOpErr(conn, opId, "server_error");
   }
 }
 
@@ -363,7 +358,7 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Exc
     describe: () => describeOps(config),
     handle(conn, payload) {
       try {
-        handleOps(db, opWindows, config, conn, payload);
+        return handleOps(db, opWindows, config, conn, payload);
       } catch {
         // Best-effort last line of defence: a defect must neither escape nor
         // close the socket. `handleOps` itself already answers server_error
@@ -374,6 +369,7 @@ export function createSecretsOpsHandler(db: Database, config: ServerConfig): Exc
           // The port contract says send() never throws; even if it did, the
           // socket is the transport's problem, not the ops handler's.
         }
+        return { status: "err", errorCode: "server_error" };
       }
     },
     oversize(conn, _bytes) {
