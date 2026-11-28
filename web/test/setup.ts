@@ -12,6 +12,9 @@ if (typeof globalThis.document === "undefined") {
   g.document = window.document;
   g.navigator = window.navigator;
   g.HTMLElement = window.HTMLElement;
+  g.HTMLInputElement = window.HTMLInputElement;
+  g.HTMLTextAreaElement = window.HTMLTextAreaElement;
+  g.HTMLSelectElement = window.HTMLSelectElement;
   g.Element = window.Element;
   g.Node = window.Node;
   g.Event = window.Event;
