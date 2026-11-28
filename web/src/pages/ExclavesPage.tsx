@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   buildExclave,
@@ -26,17 +26,31 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Single writer for live state: once the hub has delivered its subscribe
+  // snapshot, presence may only be written by hub events. A REST response
+  // that was assembled before some event but lands after it would otherwise
+  // roll that event back (last-write-wins between two baselines). While no
+  // snapshot has landed — cold start, or the socket died and hasn't
+  // resubscribed — REST owns the paint, including manual Refresh. Events
+  // lost inside a reconnect window are healed by the next subscribe
+  // snapshot; the durable record of what happened lives in sessions/ops_log.
+  const wsBaseline = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
 
     try {
-      setExclaves(await listExclaves());
+      const rows = await listExclaves();
+      if (!wsBaseline.current) setExclaves(rows);
     } catch (loadError) {
-      setError(
-        loadError instanceof ApiError ? loadError.message : "The exclave list is unavailable.",
-      );
+      // While the hub owns the list, a failed REST refresh must not hide the
+      // live table behind an error panel.
+      if (!wsBaseline.current) {
+        setError(
+          loadError instanceof ApiError ? loadError.message : "The exclave list is unavailable.",
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -47,8 +61,9 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   }, [load]);
 
   // Live presence: the admin hub pushes every connect, disconnect, conflict
-  // and revoke with a fresh record. A dead socket degrades to the last REST
-  // snapshot — the list goes quiet, never wrong.
+  // and revoke with a fresh record. Once a snapshot has landed the hub is
+  // the single writer (see `wsBaseline`); when the socket dies the list
+  // goes quiet on the last hub state until resubscribe or a manual Refresh.
   useEffect(() => {
     const mergeRecord = (record: ExclaveRecord) => {
       setExclaves((current) =>
@@ -61,7 +76,15 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
     return openAdminEvents({
       onEvent(event) {
         if (event.type === "snapshot" && Array.isArray(event.exclaves)) {
-          setExclaves(event.exclaves);
+          const rows = event.exclaves.filter(
+            (row): row is ExclaveRecord =>
+              row != null && typeof row === "object" && typeof row.id === "string",
+          );
+          if (rows.length !== event.exclaves.length) {
+            console.warn("admin events: snapshot contained malformed exclave rows", event);
+          }
+          wsBaseline.current = true;
+          setExclaves(rows);
           return;
         }
         if (
@@ -70,8 +93,14 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           event.type === "exclave.revoked" ||
           event.type === "session.conflict"
         ) {
-          mergeRecord(event.exclave);
+          const record = event.exclave;
+          if (record != null && typeof record.id === "string") mergeRecord(record);
         }
+      },
+      onStatus(live) {
+        // Dead socket: REST regains the right to paint (cold-start list and
+        // the Refresh button) until a fresh snapshot arrives.
+        if (!live) wsBaseline.current = false;
       },
     });
   }, []);
@@ -101,7 +130,6 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
     }
   }
 
-  const active = exclaves?.filter((exclave) => exclave.status === "active").length ?? 0;
   const online =
     exclaves?.filter((exclave) => deriveExclavePresence(exclave) === "connected").length ?? 0;
   const revoked = exclaves?.filter((exclave) => exclave.status === "revoked").length ?? 0;
@@ -165,7 +193,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           icon="shield"
           label="Online now"
           value={exclaves ? online : "—"}
-          detail={exclaves ? `of ${active} issued` : "loading"}
+          detail={exclaves ? `of ${exclaves.length} issued` : "loading"}
           tone="accent"
         />
         <StatCard

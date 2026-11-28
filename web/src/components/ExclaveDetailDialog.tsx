@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, listExclaveSessions } from "../api";
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
 import { Icon } from "../icons";
@@ -44,13 +44,20 @@ export function ExclaveDetailDialog({
   const exclaveId = exclave?.id ?? null;
   const [sessions, setSessions] = useState<ExclaveSession[] | null>(null);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
+  // Guards against a slow response for a previously opened exclave landing
+  // after the dialog has switched to another one (or closed).
+  const sessionsSeq = useRef(0);
 
   const loadSessions = useCallback(async (id: string) => {
+    const seq = ++sessionsSeq.current;
     setSessions(null);
     setSessionsError(null);
     try {
-      setSessions(await listExclaveSessions(id));
+      const rows = await listExclaveSessions(id);
+      if (seq !== sessionsSeq.current) return;
+      setSessions(rows);
     } catch (error) {
+      if (seq !== sessionsSeq.current) return;
       setSessionsError(
         error instanceof ApiError ? error.message : "The session history is unavailable.",
       );

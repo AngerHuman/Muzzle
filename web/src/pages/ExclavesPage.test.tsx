@@ -9,6 +9,8 @@ const realWebSocket = globalThis.WebSocket;
 
 class StubWebSocket {
   static instances: StubWebSocket[] = [];
+  static OPEN = 1;
+  static CLOSED = 3;
   readyState = 0;
   onopen: (() => void) | null = null;
   onclose: (() => void) | null = null;
@@ -20,7 +22,25 @@ class StubWebSocket {
   }
 
   send(): void {}
-  close(): void {}
+  close(): void {
+    this.readyState = StubWebSocket.CLOSED;
+  }
+
+  /** Drive the live path the way the hub does: open, then frames. */
+  fireOpen(): void {
+    this.readyState = StubWebSocket.OPEN;
+    this.onopen?.();
+  }
+  fireClose(): void {
+    this.readyState = StubWebSocket.CLOSED;
+    this.onclose?.();
+  }
+  fireMessage(event: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+  fireRaw(data: string): void {
+    this.onmessage?.({ data });
+  }
 }
 
 function exclave(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
@@ -128,5 +148,209 @@ describe("ExclavesPage", () => {
     expect(dialog?.textContent).toContain("Session history");
     expect(dialog?.textContent).toContain("10.0.0.4");
     expect(dialog?.textContent).toContain("live");
+  });
+});
+
+function response(body: unknown): Response {
+  return new Response(JSON.stringify(body), { status: 200 });
+}
+
+function snapshotOf(exclaves: unknown[]): unknown {
+  return { type: "snapshot", stats: {}, exclaves, sessions: [] };
+}
+
+function pillTexts(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll(".status-pill")).map((el) => el.textContent ?? "");
+}
+
+function deferredListFetch(): { settle: (body: unknown) => void } {
+  let resolve!: (res: Response) => void;
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    if (String(input).split("?")[0] === "/api/exclaves") {
+      return new Promise<Response>((r) => {
+        resolve = r;
+      });
+    }
+    return Promise.resolve(response({ error: "not found" }));
+  }) as typeof fetch;
+  return {
+    settle: (body: unknown) => resolve(response(body)),
+  };
+}
+
+function lastSocket(): StubWebSocket {
+  const ws = StubWebSocket.instances[StubWebSocket.instances.length - 1];
+  if (!ws) throw new Error("no stub websocket was created");
+  return ws;
+}
+
+const tick = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+describe("ExclavesPage live hub ingestion", () => {
+  test("a late REST response does not roll back a fresher hub snapshot", async () => {
+    const list = deferredListFetch();
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const ws = lastSocket();
+
+    // The hub answers the subscribe with a live exclave while REST is in flight.
+    act(() => {
+      ws.fireOpen();
+      ws.fireMessage(snapshotOf([exclave({ connected: true })]));
+    });
+    expect(pillTexts(container)).toContain("Connected");
+
+    // REST was assembled before that connection and lands after it: ignored.
+    act(() => {
+      list.settle([exclave({ connected: false, lastSeenAt: "2026-11-26T00:00:00.000Z" })]);
+    });
+    await tick();
+
+    expect(pillTexts(container)).toContain("Connected");
+    expect(pillTexts(container)).not.toContain("Offline");
+  });
+
+  test("exclave.connected merges into a REST-painted list", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    expect(pillTexts(container)).toContain("Offline");
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage({
+        type: "exclave.connected",
+        exclave: exclave({ connected: true, lastSeenAt: "2026-11-27T09:30:00.000Z" }),
+        session: { id: "se_9" },
+      });
+    });
+    await tick();
+
+    expect(pillTexts(container)).toContain("Connected");
+    expect(pillTexts(container)).not.toContain("Offline");
+  });
+
+  test("malformed frames and snapshot rows are dropped, never fatal", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    act(() => {
+      const ws = lastSocket();
+      ws.fireOpen();
+      ws.fireRaw("{not json");
+      ws.fireMessage({ type: "secret.created", secret: { id: "sec_1" } });
+      ws.fireMessage({ type: "exclave.connected", exclave: null });
+      ws.fireMessage(snapshotOf([null, exclave({ id: "ex_ok", name: "ok", connected: true })]));
+    });
+    await tick();
+
+    expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
+    expect(pillTexts(container)).toContain("Connected");
+  });
+
+  test("Refresh repaints from REST only while the socket is dead", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    const clickRefresh = () => {
+      const button = Array.from(container.querySelectorAll("button")).find((el) =>
+        el.textContent?.includes("Refresh"),
+      );
+      interact(() => {
+        button?.click();
+      });
+    };
+
+    // Hub baseline says the exclave went offline.
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage(snapshotOf([exclave({ connected: false })]));
+    });
+    await tick();
+    expect(pillTexts(container)).toContain("Offline");
+
+    // Socket alive with a baseline: the fresher hub state wins over REST.
+    clickRefresh();
+    await tick();
+    expect(pillTexts(container)).toContain("Offline");
+
+    // Socket died: REST regains the paint.
+    act(() => {
+      lastSocket().fireClose();
+    });
+    clickRefresh();
+    await tick();
+    expect(pillTexts(container)).toContain("Connected");
+  });
+
+  test("session responses arriving out of order cannot leak into another dialog", async () => {
+    let resolveFirst!: (res: Response) => void;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0] ?? String(input);
+      if (path === "/api/exclaves/ex_1/sessions") {
+        return new Promise<Response>((r) => {
+          resolveFirst = r;
+        });
+      }
+      if (path === "/api/exclaves") {
+        return Promise.resolve(response([exclave(), exclave({ id: "ex_2", name: "drone" })]));
+      }
+      if (path === "/api/exclaves/ex_2/sessions") {
+        return Promise.resolve(
+          response([
+            {
+              id: "se_2",
+              exclaveId: "ex_2",
+              exclaveName: "drone",
+              connectedAt: "2026-11-27T08:30:00.000Z",
+              disconnectedAt: null,
+              lastHeartbeatAt: "2026-11-27T09:30:00.000Z",
+              remoteAddr: "10.0.0.9",
+              userAgent: null,
+              closeReason: null,
+              durationSeconds: null,
+            },
+          ]),
+        );
+      }
+      return Promise.resolve(response({ error: "not found" }));
+    }) as typeof fetch;
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    const rows = () => container.querySelectorAll<HTMLTableRowElement>(".exclave-row");
+    interact(() => {
+      rows()[0]?.click();
+    });
+    await tick();
+    interact(() => {
+      rows()[1]?.click();
+    });
+    await tick();
+
+    // ex_1's slow history lands after the dialog switched to ex_2.
+    act(() => {
+      resolveFirst(response(SESSIONS));
+    });
+    await tick();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("drone");
+    expect(dialog?.textContent).toContain("10.0.0.9");
+    expect(dialog?.textContent).not.toContain("10.0.0.4");
   });
 });
