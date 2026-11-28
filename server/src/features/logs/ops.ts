@@ -13,14 +13,15 @@ export const NO_RESPONSE_CODE = "unanswered";
  * - Only the request side is recorded: `secrets.get` answers with the secret value
  *   in `result`, and `result` is never stored. `params` is stored as the exclave
  *   sent it — for `secrets.inject` that includes `command`/`args`, which the agent
- *   controls — capped to `OPS_PARAMS_BYTES`.
+ *   controls — as text capped to `OPS_PARAMS_BYTES` bytes.
  * - The response is matched as "the first `ok`/`err` frame of this dispatch", not
  *   by `opId`: the handler answers malformed requests with `opId: null`, which
  *   cannot match a numeric request id, and a client may send an id the parser
  *   rejects (`opId: 0`). The request `opId` is stored verbatim so both sides can
  *   still be correlated.
- * - `delivered` reflects the transport: an `ok` the channel refused to write
- *   (`send()` → false, dead or full) is not a successful op for the client.
+ * - `delivered` is what the transport reported about that frame: false means the
+ *   socket did not take the whole response (dead or full). It is not an ack — the
+ *   protocol has none.
  * - A failed audit write must not disturb the op: the row was already answered, so
  *   the insert is best-effort and its failure is only logged.
  */
@@ -45,23 +46,20 @@ export function runOpLogged(
   const peer: OpsPeer = {
     identity: conn.identity,
     send(message) {
-      let isResponse = false;
       if (!answered && typeof message === "object" && message !== null && !Array.isArray(message)) {
         const frame = message as Record<string, unknown>;
         if (frame.type === "ok" || frame.type === "err") {
           answered = true;
-          isResponse = true;
           status = frame.type;
           errorCode = typeof frame.code === "string" ? frame.code : null;
-          const frameOpId = typeof frame.opId === "number" ? frame.opId : null;
-          if (frameOpId !== null && opId !== null && frameOpId !== opId) {
-            console.warn(`[ops-log] response opId ${frameOpId} != request opId ${opId}`);
-          }
+          const written = conn.send(message);
+          // `delivered` reports what the transport said about THIS frame: an ok the
+          // socket refused is not a successful op for the client.
+          if (!written) delivered = false;
+          return written;
         }
       }
-      const written = conn.send(message);
-      if (isResponse && !written) delivered = false;
-      return written;
+      return conn.send(message);
     },
   };
 
@@ -69,19 +67,15 @@ export function runOpLogged(
     respond(peer);
   } finally {
     try {
-      const params =
-        typeof payload.params === "object" &&
-        payload.params !== null &&
-        !Array.isArray(payload.params)
-          ? (payload.params as Record<string, unknown>)
-          : null;
       insertOpLog(db, {
         ts,
         exclaveId: conn.identity.exclaveId,
         sessionId: conn.sessionId ?? null,
         opId,
         method: typeof payload.method === "string" ? payload.method : null,
-        params,
+        // Stored as sent, whatever its JSON shape: a `bad_request` row often carries
+        // its evidence in a non-object `params`.
+        params: payload.params ?? null,
         status,
         errorCode,
         delivered,

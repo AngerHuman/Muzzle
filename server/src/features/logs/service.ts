@@ -3,7 +3,6 @@ import { HttpError } from "../../core/errors";
 import { listOpLogs, OPS_LOG_LIMIT } from "./repository";
 import type { OpLogRecord, OpLogStatus } from "./types";
 
-const MAX_LIMIT = OPS_LOG_LIMIT;
 const DEFAULT_LIMIT = 200;
 
 /**
@@ -35,5 +34,5 @@ function parseLimit(raw: string | null): number {
   }
   const parsed = Number(raw);
   if (parsed < 1) throw new HttpError(400, `Invalid limit "${raw}"; expected a positive integer.`);
-  return Math.min(parsed, MAX_LIMIT);
+  return Math.min(parsed, OPS_LOG_LIMIT);
 }

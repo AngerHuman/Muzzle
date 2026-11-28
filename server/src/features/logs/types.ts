@@ -17,7 +17,7 @@ export interface OpLogRow {
   exclave_name: string | null;
 }
 
-/** API record shape (camelCase, `params` parsed back to JSON). */
+/** API record shape (camelCase; `params` is the stored text, not a parsed object). */
 export interface OpLogRecord {
   id: number;
   ts: string;
@@ -27,7 +27,8 @@ export interface OpLogRecord {
   /** The `opId` exactly as the exclave sent it (`null` when absent/unsafely large). */
   opId: number | null;
   method: string | null;
-  params: Record<string, unknown> | null;
+  /** Serialized `params`, capped to `OPS_PARAMS_BYTES` bytes; any JSON type. */
+  params: string | null;
   /** `true` when `params` exceeded the stored cap and only its head is kept. */
   paramsTruncated: boolean;
   status: OpLogStatus;
@@ -50,8 +51,8 @@ export interface NewOpLog {
   sessionId?: string | null;
   opId?: number | null;
   method?: string | null;
-  /** Stored through `capParams`; the serialization decision lives in the repository. */
-  params?: Record<string, unknown> | null;
+  /** Serialized through `capParams` as text; the size decision lives in the repository. */
+  params?: unknown;
   status: OpLogStatus;
   errorCode?: string | null;
   delivered?: boolean;

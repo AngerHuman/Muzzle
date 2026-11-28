@@ -8,11 +8,11 @@ import type { NewOpLog, OpLogFilter, OpLogRecord, OpLogRow } from "./types";
  */
 export const OPS_LOG_LIMIT = 1000;
 
-/** Stored cap for one `params` blob; longer payloads keep their head + a marker. */
+/** Stored cap for one `params` blob, in bytes: longer payloads keep their head. */
 export const OPS_PARAMS_BYTES = 4_096;
 
-/** Marker key added to `params` when the payload did not fit into `OPS_PARAMS_BYTES`. */
-export const PARAMS_TRUNCATION_KEY = "__truncated__";
+/** `method` arrives as agent text; a 100 KB one would ride every admin poll. */
+export const OPS_METHOD_CHARS = 64;
 
 const OPS_LOG_SELECT = `
   SELECT l.id, l.ts, l.exclave_id, l.session_id, l.op_id, l.method, l.params,
@@ -27,7 +27,8 @@ const OPS_LOG_SELECT = `
  * never reads back: this runs on every dispatched op frame, on the hot path.
  */
 export function insertOpLog(db: Database, entry: NewOpLog): void {
-  const params = entry.params ? capParams(entry.params) : null;
+  const params = capParams(entry.params);
+  const method = entry.method ?? null;
 
   db.query(
     `INSERT INTO ops_log
@@ -39,7 +40,7 @@ export function insertOpLog(db: Database, entry: NewOpLog): void {
     entry.exclaveId,
     entry.sessionId ?? null,
     entry.opId ?? null,
-    entry.method ?? null,
+    method === null ? null : method.slice(0, OPS_METHOD_CHARS),
     params?.text ?? null,
     params?.truncated ? 1 : 0,
     entry.status,
@@ -48,13 +49,10 @@ export function insertOpLog(db: Database, entry: NewOpLog): void {
     entry.durationMs ?? 0,
   );
 
-  // Rolling-window prune: keep the newest OPS_LOG_LIMIT rows. The cutoff id comes
-  // from a rowid scan with an offset, so the delete is a range delete; no-op while
-  // the window is not full.
-  db.query(
-    `DELETE FROM ops_log
-     WHERE id <= (SELECT id FROM ops_log ORDER BY id DESC LIMIT 1 OFFSET ?)`,
-  ).run(OPS_LOG_LIMIT);
+  // Rolling-window prune by rowid range: `id` is the rowid and ids only ever move
+  // forward, so the cutoff is arithmetic — no OFFSET scan on the hot path. No-op
+  // while the window is not full.
+  db.query(`DELETE FROM ops_log WHERE id <= (SELECT MAX(id) FROM ops_log) - ?`).run(OPS_LOG_LIMIT);
 }
 
 export function listOpLogs(db: Database, filter: OpLogFilter = {}): OpLogRecord[] {
@@ -91,7 +89,7 @@ export function toOpLogRecord(row: OpLogRow): OpLogRecord {
     sessionId: row.session_id,
     opId: row.op_id,
     method: row.method,
-    params: parseParams(row.params),
+    params: row.params,
     paramsTruncated: row.params_truncated === 1,
     status: row.status,
     errorCode: row.error_code,
@@ -101,51 +99,18 @@ export function toOpLogRecord(row: OpLogRow): OpLogRecord {
 }
 
 /**
- * Serializes `params` for storage, keeping at most `OPS_PARAMS_BYTES` bytes.
- * Entries that fit are kept whole; the first one that does not is stored as a
- * clipped preview of itself, and `PARAMS_TRUNCATION_KEY` marks the blob.
+ * Serializes `params` for storage as text, capped to `OPS_PARAMS_BYTES` BYTES.
+ *
+ * Text, not a parsed object: a frame rejected as `bad_request` often carries the
+ * evidence in a non-object `params`, so anything JSON-serializable is stored, and no
+ * per-field walk means no field order roulette and no re-parsing on the read path.
  */
-export function capParams(params: Record<string, unknown>): {
-  text: string;
-  truncated: boolean;
-} {
+export function capParams(params: unknown): { text: string; truncated: boolean } | null {
+  if (params === null || params === undefined) return null;
   const full = JSON.stringify(params);
-  if (full.length <= OPS_PARAMS_BYTES) return { text: full, truncated: false };
-
-  const budget = OPS_PARAMS_BYTES - (PARAMS_TRUNCATION_KEY.length + 20);
-  const kept: Record<string, unknown> = {};
-  let used = 2;
-  let truncated = false;
-
-  for (const [key, value] of Object.entries(params)) {
-    const entry = JSON.stringify({ [key]: value });
-    if (used + entry.length + 1 <= budget) {
-      kept[key] = value;
-      used += entry.length + 1;
-      continue;
-    }
-    truncated = true;
-    // Keep a preview of the value that did not fit rather than dropping it whole.
-    const remaining = budget - used - (key.length + 6);
-    if (remaining > 32) {
-      const preview = JSON.stringify(value);
-      if (preview) kept[key] = `${preview.slice(0, remaining)}…`;
-    }
-    break;
-  }
-
-  kept[PARAMS_TRUNCATION_KEY] = true;
-  return { text: JSON.stringify(kept), truncated };
-}
-
-function parseParams(raw: string | null): Record<string, unknown> | null {
-  if (raw === null) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  if (full === undefined) return null;
+  if (Buffer.byteLength(full, "utf8") <= OPS_PARAMS_BYTES) return { text: full, truncated: false };
+  // Byte slice, then drop a trailing partial code point so the text stays valid.
+  const clipped = Buffer.from(full, "utf8").subarray(0, OPS_PARAMS_BYTES).toString("utf8");
+  return { text: clipped.endsWith("\uFFFD") ? clipped.slice(0, -1) : clipped, truncated: true };
 }

@@ -4,17 +4,20 @@ import { dirname } from "node:path";
 
 /**
  * The ops rolling window. Kept separate from `SCHEMA` because a pre-current
- * database rebuilds it in place (see `migrateOpsLogTable`).
+ * database drops and recreates it (see `migrateOpsLogTable`).
  *
  * This is a window of recent ops, not an audit archive: only OPS_LOG_LIMIT (1000)
  * rows are kept, so under load history is minutes old (20 ops/10 s per exclave ⇒
  * ~8 min for one exclave, ~2.5 min for three). Only the request side is stored; the `ok`
- * result carries the secret value and is never written. `params` is stored as the
- * exclave sent it — for `secrets.inject` that includes `command`/`args` — capped to
- * 4 KiB. `exclave_id` deliberately has no foreign key: what an exclave did must
- * outlive the exclave row (hard delete, `seed --force`); the reader LEFT JOINs for
- * the name and falls back to "deleted exclave". `id` is the rowid, so newest-first
- * reads need no index; at this row count the filters scan by design.
+ * result carries the secret value and is never written. `params` is stored as the text
+ * the exclave sent (any JSON shape, so a `bad_request` row keeps its evidence),
+ * capped to 4 KiB BYTES at insert; `method` is capped to 64 characters for the same
+ * reason — both are agent-controlled. `delivered` records whether the response frame
+ * was written to the socket whole; it is not an ack. `exclave_id` deliberately has no
+ * foreign key: what an exclave did must outlive the exclave row (hard delete,
+ * `seed --force`); the reader LEFT JOINs for the name and falls back to "deleted
+ * exclave". `id` is the rowid, so newest-first reads need no index, and the window
+ * prune is a rowid range delete; at this row count the filters scan by design.
  */
 const OPS_LOG_SCHEMA = `
 CREATE TABLE IF NOT EXISTS ops_log (
@@ -189,54 +192,34 @@ function migrateExclavesTable(db: Database): void {
   })();
 }
 
+/** The `ops_log` column layout this build reads and writes. */
+const OPS_LOG_COLUMNS = [
+  "id",
+  "ts",
+  "exclave_id",
+  "session_id",
+  "op_id",
+  "method",
+  "params",
+  "params_truncated",
+  "status",
+  "error_code",
+  "delivered",
+  "duration_ms",
+].join(",");
+
 /**
- * Rebuilds an `ops_log` written by an earlier build of this feature: the first
- * shape had a foreign key to `exclaves` (so deleting an exclave erased what it
- * had done) and no `op_id` / `params_truncated` / `delivered` columns. SQLite
- * cannot drop a constraint in place, so the rows are copied into the current
- * shape inside one transaction. Fresh databases skip this entirely — `SCHEMA`
- * already creates the final layout. The `id DESC` index is dropped on the way:
- * `id` is the rowid and newest-first reads use it directly.
+ * The ops window is disposable by contract ("recent ops, not an archive"), so a
+ * table left by an earlier build of this unreleased feature is dropped, not copied.
+ * The copy path served exactly one shape, and the columns that shape did not have
+ * (`params_truncated`, `delivered`) came back as defaults — invented history. Worst
+ * case for someone who ran an earlier build: up to `OPS_LOG_LIMIT` rows vanish at
+ * the next start. Fresh databases skip this; `SCHEMA` creates the layout above.
  */
 function migrateOpsLogTable(db: Database): void {
   if (!tableNames(db).has("ops_log")) return;
-
-  const names = columnNames(db, "ops_log");
-  const current = names.has("op_id") && names.has("delivered") && names.has("params_truncated");
-  const noForeignKey =
-    (
-      db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'").get() as {
-        sql: string | null;
-      } | null
-    )?.sql?.includes("REFERENCES") !== true;
-  if (current && noForeignKey) {
-    db.exec("DROP INDEX IF EXISTS idx_ops_log_id");
-    return;
-  }
-
-  db.transaction(() => {
-    db.exec(`
-      CREATE TABLE ops_log_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts TEXT NOT NULL,
-        exclave_id TEXT NOT NULL,
-        session_id TEXT,
-        op_id INTEGER,
-        method TEXT,
-        params TEXT,
-        params_truncated INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL CHECK (status IN ('ok','err')),
-        error_code TEXT,
-        delivered INTEGER NOT NULL DEFAULT 1,
-        duration_ms INTEGER NOT NULL DEFAULT 0
-      );
-      INSERT INTO ops_log_new (id, ts, exclave_id, session_id, method, params, status, error_code, duration_ms)
-        SELECT id, ts, exclave_id, session_id, method, params, status, error_code, duration_ms FROM ops_log;
-      DROP TABLE ops_log;
-      ALTER TABLE ops_log_new RENAME TO ops_log;
-      DROP INDEX IF EXISTS idx_ops_log_id;
-    `);
-  })();
+  if ([...columnNames(db, "ops_log")].join(",") === OPS_LOG_COLUMNS) return;
+  db.exec("DROP TABLE ops_log;");
 }
 
 export function openDatabase(path: string): Database {

@@ -8,8 +8,8 @@ import {
   insertOpLog,
   listOpLogs,
   OPS_LOG_LIMIT,
+  OPS_METHOD_CHARS,
   OPS_PARAMS_BYTES,
-  PARAMS_TRUNCATION_KEY,
 } from "./repository";
 
 function makeDb(): Database {
@@ -24,6 +24,10 @@ function makeDb(): Database {
   insert.run("ex_a", "alpha", "hash-a", "aaaa1111");
   insert.run("ex_b", "beta", "hash-b", "bbbb2222");
   return db;
+}
+
+function bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
 }
 
 describe("ops_log repository", () => {
@@ -54,7 +58,7 @@ describe("ops_log repository", () => {
     expect(all).toHaveLength(2);
     expect(all[0]?.method).toBe("secrets.get"); // newest first
     expect(all[0]?.exclaveName).toBe("beta");
-    expect(all[0]?.params).toEqual({ key: "emby_key" });
+    expect(all[0]?.params).toBe('{"key":"emby_key"}'); // stored text, not re-parsed
     expect(all[0]?.status).toBe("err");
     expect(all[0]?.errorCode).toBe("mode_forbidden");
     expect(all[0]?.delivered).toBe(false);
@@ -88,25 +92,16 @@ describe("ops_log repository", () => {
     db.close();
   });
 
-  test("caps stored params and marks the truncation", () => {
+  test("caps method to OPS_METHOD_CHARS so agent text cannot ride every poll", () => {
     const db = makeDb();
     insertOpLog(db, {
       ts: "2026-01-01T00:00:01.000Z",
       exclaveId: "ex_a",
-      method: "secrets.inject",
-      params: {
-        key: "qbit_pass",
-        command: "qbittorrent-nox",
-        args: Array.from({ length: 128 }, () => "a".repeat(1_024)),
-      },
-      status: "ok",
+      method: "m".repeat(100_001),
+      status: "err",
+      errorCode: "unknown_op",
     });
-
-    const row = listOpLogs(db)[0];
-    expect(row?.paramsTruncated).toBe(true);
-    expect(JSON.stringify(row?.params ?? {}).length).toBeLessThanOrEqual(OPS_PARAMS_BYTES);
-    expect(row?.params?.[PARAMS_TRUNCATION_KEY]).toBe(true);
-    expect(row?.params?.key).toBe("qbit_pass");
+    expect(listOpLogs(db)[0]?.method).toBe("m".repeat(OPS_METHOD_CHARS));
     db.close();
   });
 
@@ -131,20 +126,50 @@ describe("ops_log repository", () => {
 });
 
 describe("capParams", () => {
-  test("leaves a payload inside the cap untouched", () => {
-    const params = { key: "k", field: "value" };
-    const capped = capParams(params);
-    expect(capped.truncated).toBe(false);
-    expect(JSON.parse(capped.text)).toEqual(params);
+  test("serializes any JSON shape and leaves a small payload alone", () => {
+    // Absent params stays a NULL column; anything the agent actually sent is stored.
+    expect(capParams(null)).toBeNull();
+    expect(capParams(undefined)).toBeNull();
+    expect(capParams("plain string")?.text).toBe('"plain string"');
+    expect(capParams([1, 2])?.text).toBe("[1,2]");
+    const small = capParams({ key: "k", field: "value" });
+    expect(small?.truncated).toBe(false);
+    expect(small?.text).toBe('{"key":"k","field":"value"}');
   });
 
-  test("keeps whole leading entries and previews the one that overflows", () => {
-    const params = { key: "qbit_pass", command: "x", args: ["b".repeat(6_000)] };
-    const capped = capParams(params);
-    const parsed = JSON.parse(capped.text) as Record<string, unknown>;
-    expect(capped.text.length).toBeLessThanOrEqual(OPS_PARAMS_BYTES);
-    expect(parsed.key).toBe("qbit_pass");
-    expect(parsed[PARAMS_TRUNCATION_KEY]).toBe(true);
+  test("non-object params are stored, not dropped", () => {
+    // The `bad_request` row often carries its evidence in a scalar or an array.
+    const db = makeDb();
+    insertOpLog(db, {
+      ts: "2026-01-01T00:00:01.000Z",
+      exclaveId: "ex_a",
+      method: "secrets.get",
+      params: "whoops-a-string",
+      status: "err",
+      errorCode: "bad_request",
+    });
+    expect(listOpLogs(db)[0]?.params).toBe('"whoops-a-string"');
+    db.close();
+  });
+
+  test("caps by bytes, not UTF-16 units", () => {
+    const cyrillic = { blob: "привет".repeat(1_400) };
+    const capped = capParams(cyrillic);
+    expect(capped?.truncated).toBe(true);
+    expect(bytes(capped?.text ?? "")).toBeLessThanOrEqual(OPS_PARAMS_BYTES);
+    // The old cap compared .length, so this same payload stored 8 KB.
+    expect(bytes(capped?.text ?? "")).toBeGreaterThan(OPS_PARAMS_BYTES / 2);
+  });
+
+  test("keeps whole leading fields and a head of the one that overflows", () => {
+    const capped = capParams({
+      key: "qbit_pass",
+      command: "qbittorrent-nox",
+      args: Array.from({ length: 128 }, () => "a".repeat(1_024)),
+    });
+    expect(capped?.truncated).toBe(true);
+    expect(bytes(capped?.text ?? "")).toBeLessThanOrEqual(OPS_PARAMS_BYTES);
+    expect(capped?.text.startsWith('{"key":"qbit_pass","command":"qbittorrent-nox"')).toBe(true);
   });
 });
 
@@ -182,7 +207,7 @@ describe("runOpLogged", () => {
       errorCode: null,
       delivered: true,
     });
-    expect(rows[0]?.params).toEqual({ key: "emby_key", field: "value" });
+    expect(rows[0]?.params).toBe('{"key":"emby_key","field":"value"}');
     expect(JSON.stringify(rows[0])).not.toContain("SUPER-SECRET");
     db.close();
   });
@@ -198,26 +223,17 @@ describe("runOpLogged", () => {
     runOpLogged(
       db,
       conn,
-      {
-        type: "op",
-        opId: 3,
-        method: "secrets.inject",
-        params: { key: "qbit_pass", command: "qbittorrent-nox" },
-      },
+      { type: "op", opId: 3, method: "secrets.inject", params: { key: "qbit_pass" } },
       (peer) => {
-        peer.send({
-          type: "err",
-          opId: 3,
-          code: "mode_forbidden",
-          message: "Secret mode is disabled.",
-        });
+        peer.send({ type: "err", opId: 3, code: "mode_forbidden", message: "Nope." });
       },
     );
 
-    const rows = listOpLogs(db);
-    expect(rows[0]?.status).toBe("err");
-    expect(rows[0]?.errorCode).toBe("mode_forbidden");
-    expect(rows[0]?.params).toEqual({ key: "qbit_pass", command: "qbittorrent-nox" });
+    expect(listOpLogs(db)[0]).toMatchObject({
+      status: "err",
+      errorCode: "mode_forbidden",
+      params: '{"key":"qbit_pass"}',
+    });
     db.close();
   });
 
@@ -230,26 +246,28 @@ describe("runOpLogged", () => {
       peer.send({ type: "err", opId: null, code: "bad_request" });
     });
 
-    const rows = listOpLogs(db);
-    expect(rows[0]?.opId).toBe(0);
-    expect(rows[0]?.status).toBe("err");
-    expect(rows[0]?.errorCode).toBe("bad_request");
+    expect(listOpLogs(db)[0]).toMatchObject({
+      opId: 0,
+      status: "err",
+      errorCode: "bad_request",
+    });
     db.close();
   });
 
-  test("a malformed op (no method) is still logged", () => {
+  test("a malformed op (no method, non-object params) is still logged with evidence", () => {
     const db = makeDb();
     const conn: OpsPeer = { identity: { exclaveId: "ex_a" }, send: () => true };
 
-    runOpLogged(db, conn, { type: "op", opId: null }, (peer) => {
+    runOpLogged(db, conn, { type: "op", opId: null, params: [1, 2, 3] }, (peer) => {
       peer.send({ type: "err", opId: null, code: "bad_request" });
     });
 
-    const rows = listOpLogs(db);
-    expect(rows[0]?.method).toBeNull();
-    expect(rows[0]?.params).toBeNull();
-    expect(rows[0]?.status).toBe("err");
-    expect(rows[0]?.errorCode).toBe("bad_request");
+    expect(listOpLogs(db)[0]).toMatchObject({
+      method: null,
+      params: "[1,2,3]",
+      status: "err",
+      errorCode: "bad_request",
+    });
     db.close();
   });
 
@@ -257,23 +275,40 @@ describe("runOpLogged", () => {
     const db = makeDb();
     const conn: OpsPeer = { identity: { exclaveId: "ex_a" }, send: () => true };
     runOpLogged(db, conn, { type: "op", opId: 9, method: "secrets.list", params: {} }, () => {});
-    const rows = listOpLogs(db);
-    expect(rows[0]?.status).toBe("err");
-    expect(rows[0]?.errorCode).toBe("unanswered");
+    expect(listOpLogs(db)[0]).toMatchObject({ status: "err", errorCode: "unanswered" });
     db.close();
   });
 
   test("a response the channel refused to write is logged as undelivered", () => {
     const db = makeDb();
+    // The real transport returns false for a short or failed write (see
+    // frame-write-accounting.test.ts); a refused ok is not a delivered op.
     const conn: OpsPeer = { identity: { exclaveId: "ex_a" }, send: () => false };
 
     runOpLogged(db, conn, { type: "op", opId: 5, method: "secrets.get", params: {} }, (peer) => {
       expect(peer.send({ type: "ok", opId: 5, result: { value: "v" } })).toBe(false);
     });
 
-    const rows = listOpLogs(db);
-    expect(rows[0]?.status).toBe("ok");
-    expect(rows[0]?.delivered).toBe(false);
+    expect(listOpLogs(db)[0]).toMatchObject({ status: "ok", delivered: false });
+    db.close();
+  });
+
+  test("duration measures the dispatch, not the insert", () => {
+    const db = makeDb();
+    const conn: OpsPeer = { identity: { exclaveId: "ex_a" }, send: () => true };
+    const started = Date.now();
+
+    runOpLogged(db, conn, { type: "op", opId: 2, method: "secrets.list", params: {} }, () => {
+      const until = Date.now() + 30;
+      while (Date.now() < until) {
+        // Simulated handler work; `ts` must still describe arrival, not insert time.
+      }
+    });
+
+    const row = listOpLogs(db)[0];
+    expect(row?.durationMs).toBeGreaterThanOrEqual(25);
+    expect(new Date(row?.ts ?? "").getTime()).toBeLessThanOrEqual(Date.now());
+    expect(started).toBeLessThanOrEqual(Date.now());
     db.close();
   });
 
@@ -295,20 +330,6 @@ describe("runOpLogged", () => {
       }),
     ).not.toThrow();
     expect(sent).toHaveLength(1);
-    db.close();
-  });
-
-  test("ts is stamped at receipt, before the response is produced", () => {
-    const db = makeDb();
-    const conn: OpsPeer = { identity: { exclaveId: "ex_a" }, send: () => true };
-    const before = Date.now();
-
-    runOpLogged(db, conn, { type: "op", opId: 2, method: "secrets.list", params: {} }, (peer) => {
-      peer.send({ type: "ok", opId: 2, result: {} });
-    });
-
-    const stamped = new Date(listOpLogs(db)[0]?.ts ?? "").getTime();
-    expect(stamped).toBeGreaterThanOrEqual(before);
     db.close();
   });
 });

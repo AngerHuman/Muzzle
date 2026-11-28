@@ -131,8 +131,8 @@ describe("exclave naming migration", () => {
   });
 });
 
-describe("ops window schema migration", () => {
-  /** Rewrites `ops_log` to the first shape this feature shipped. */
+describe("ops window schema guard", () => {
+  /** The FK-bound shape an earlier build of this unreleased feature created. */
   function downgradeOpsLog(path: string): void {
     const raw = new Database(path);
     raw.exec("PRAGMA foreign_keys = ON;");
@@ -156,7 +156,7 @@ describe("ops window schema migration", () => {
     raw.close();
   }
 
-  test("adds the missing columns, drops the FK and keeps the rows", () => {
+  test("drops a stale window shape, recreates the current one, keeps the exclaves", () => {
     const path = tempDbPath();
     createCurrentDatabase(path);
     downgradeOpsLog(path);
@@ -176,7 +176,6 @@ describe("ops window schema migration", () => {
       "delivered",
       "duration_ms",
     ]);
-
     const ddl = db
       .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'")
       .get() as {
@@ -193,32 +192,28 @@ describe("ops window schema migration", () => {
       ).map((row) => row.name),
     ).toEqual([]);
 
-    const row = db.query("SELECT id, exclave_id, method, status FROM ops_log").get() as {
-      id: number;
-      exclave_id: string;
-      method: string;
-      status: string;
-    };
-    expect(row).toMatchObject({ exclave_id: "cl_abc", method: "secrets.get", status: "ok" });
+    // The window is declared disposable, so the old rows are dropped rather than
+    // copied into columns the old shape never had (`params_truncated`, `delivered`).
+    expect(
+      (db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number }).count,
+    ).toBe(0);
+    expect(
+      (db.query("SELECT COUNT(*) AS count FROM exclaves").get() as { count: number }).count,
+    ).toBe(1);
     db.close();
   });
 
-  test("op rows outlive the exclave after the migration", () => {
+  test("leaves a current-shape window and its rows alone", () => {
     const path = tempDbPath();
     createCurrentDatabase(path);
-    downgradeOpsLog(path);
+    let db = openDatabase(path);
+    db.exec("INSERT INTO ops_log (ts, exclave_id, status) VALUES ('2026-01-02','cl_abc','ok')");
+    db.close();
 
-    const db = openDatabase(path);
-    const migrated = db.query("SELECT id FROM ops_log").get() as { id: number };
-
-    db.exec("DELETE FROM exclaves WHERE id = 'cl_abc'");
-    const kept = db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number };
-    expect(kept.count).toBe(1);
-
-    // Ids keep increasing across the rebuild instead of restarting at 1.
-    db.exec("INSERT INTO ops_log (ts, exclave_id, status) VALUES ('2026-01-02','cl_new','ok')");
-    const last = db.query("SELECT MAX(id) AS id FROM ops_log").get() as { id: number };
-    expect(last.id).toBeGreaterThan(migrated.id);
+    db = openDatabase(path);
+    expect(
+      (db.query("SELECT COUNT(*) AS count FROM ops_log").get() as { count: number }).count,
+    ).toBe(1);
     db.close();
   });
 });
