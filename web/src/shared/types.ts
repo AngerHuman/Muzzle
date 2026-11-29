@@ -66,6 +66,32 @@ export function isExclaveRecord(value: unknown): value is ExclaveRecord {
   );
 }
 
+/**
+ * Runtime guard for session records crossing the wire (`sessions.get` replies
+ * and the session payloads inside connection events). Checks every field the
+ * detail dialog dereferences.
+ */
+export function isExclaveSession(value: unknown): value is ExclaveSession {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const optionalStringOrNull = (key: string): boolean => {
+    const field = row[key];
+    return field === null || typeof field === "string";
+  };
+  return (
+    typeof row.id === "string" &&
+    typeof row.exclaveId === "string" &&
+    typeof row.connectedAt === "string" &&
+    typeof row.lastHeartbeatAt === "string" &&
+    optionalStringOrNull("exclaveName") &&
+    optionalStringOrNull("disconnectedAt") &&
+    optionalStringOrNull("remoteAddr") &&
+    optionalStringOrNull("userAgent") &&
+    optionalStringOrNull("closeReason") &&
+    (row.durationSeconds === null || typeof row.durationSeconds === "number")
+  );
+}
+
 /** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
 export type AdminEvent =
   | { type: "snapshot"; stats: unknown; exclaves: ExclaveRecord[]; sessions: unknown[] }
@@ -73,6 +99,8 @@ export type AdminEvent =
   | { type: "exclave.connected"; exclave: ExclaveRecord; session: ExclaveSession }
   | { type: "exclave.disconnected"; exclave: ExclaveRecord; session: ExclaveSession }
   | { type: "exclave.deleted"; exclaveId: string }
+  /** Answer to `sessions.get`; newest first, same shape as the REST list. */
+  | { type: "sessions.snapshot"; exclaveId: string; sessions: ExclaveSession[] }
   | {
       type: "session.conflict";
       exclave: ExclaveRecord;

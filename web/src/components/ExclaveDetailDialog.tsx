@@ -1,18 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, listExclaveSessions } from "../api";
+import { useCallback, useEffect, useState } from "react";
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
 import { Icon } from "../icons";
 import {
+  type AdminEvent,
   deriveExclavePresence,
   type ExclaveRecord,
   type ExclaveSession,
   getTargetLabel,
+  isExclaveRecord,
+  isExclaveSession,
 } from "../shared/types";
 import { DialogShell } from "./Ui";
 
 interface Props {
   /** The live record; the page refreshes it from admin events while open. */
   exclave: ExclaveRecord | null;
+  /** True while the page view is backed by a current hub snapshot. */
+  live: boolean;
+  /** Sends a request frame over the page's hub socket; false when down. */
+  request: (payload: unknown) => boolean;
+  /** Receives hub events relevant to session history. */
+  subscribe: (listener: (event: AdminEvent) => void) => () => void;
   onClose: () => void;
   onDownload: (exclave: ExclaveRecord) => void;
   downloading: boolean;
@@ -25,6 +33,19 @@ const PRESENCE_LABELS: Record<string, string> = {
   revoked: "Revoked",
 };
 
+/** Same page size as the REST endpoint and the hub answer. */
+const SESSION_CAP = 100;
+
+function upsertSession(
+  current: ExclaveSession[] | null,
+  session: ExclaveSession,
+): ExclaveSession[] {
+  const rest = (current ?? []).filter((item) => item.id !== session.id);
+  return [session, ...rest]
+    .sort((a, b) => Date.parse(b.connectedAt) - Date.parse(a.connectedAt))
+    .slice(0, SESSION_CAP);
+}
+
 function MetaItem({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="detail-meta__item">
@@ -36,6 +57,9 @@ function MetaItem({ label, children }: { label: string; children: React.ReactNod
 
 export function ExclaveDetailDialog({
   exclave,
+  live,
+  request,
+  subscribe,
   onClose,
   onDownload,
   downloading,
@@ -44,29 +68,57 @@ export function ExclaveDetailDialog({
   const exclaveId = exclave?.id ?? null;
   const [sessions, setSessions] = useState<ExclaveSession[] | null>(null);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
-  // Guards against a slow response for a previously opened exclave landing
-  // after the dialog has switched to another one (or closed).
-  const sessionsSeq = useRef(0);
 
-  const loadSessions = useCallback(async (id: string) => {
-    const seq = ++sessionsSeq.current;
+  // Fresh read per exclave: the history of a previous dialog must not flash
+  // inside this one while the reply is in flight.
+  useEffect(() => {
     setSessions(null);
     setSessionsError(null);
-    try {
-      const rows = await listExclaveSessions(id);
-      if (seq !== sessionsSeq.current) return;
-      setSessions(rows);
-    } catch (error) {
-      if (seq !== sessionsSeq.current) return;
-      setSessionsError(
-        error instanceof ApiError ? error.message : "The session history is unavailable.",
-      );
-    }
-  }, []);
+  }, [exclaveId]);
 
+  // `live` in the dependency list is the reconnect hook: after the feed
+  // returns, the dialog re-asks instead of showing pre-outage history.
   useEffect(() => {
-    if (exclaveId) void loadSessions(exclaveId);
-  }, [exclaveId, loadSessions]);
+    if (!exclaveId || !live) return;
+    request({ type: "sessions.get", exclaveId });
+  }, [exclaveId, live, request]);
+
+  const handleEvent = useCallback(
+    (event: AdminEvent): void => {
+      if (!exclaveId) return;
+
+      if (event.type === "sessions.snapshot") {
+        // Replies are matched by id, not by arrival order: a response for
+        // the previously opened exclave cannot leak into this dialog.
+        if (event.exclaveId !== exclaveId) return;
+        const rows = event.sessions.filter(isExclaveSession);
+        if (event.sessions.length > 0 && rows.length === 0) {
+          // A protocol anomaly is not "no sessions recorded".
+          setSessionsError("The session history came back malformed.");
+          return;
+        }
+        setSessions(rows.slice(0, SESSION_CAP));
+        setSessionsError(null);
+        return;
+      }
+
+      if (event.type === "exclave.connected" || event.type === "exclave.disconnected") {
+        if (!isExclaveRecord(event.exclave) || event.exclave.id !== exclaveId) return;
+        if (!isExclaveSession(event.session)) return;
+        setSessions((current) => upsertSession(current, event.session));
+        setSessionsError(null);
+        return;
+      }
+
+      if (event.type === "admin.error") {
+        if (event.for !== "sessions.get" || event.exclaveId !== exclaveId) return;
+        setSessionsError(event.message);
+      }
+    },
+    [exclaveId],
+  );
+
+  useEffect(() => subscribe(handleEvent), [subscribe, handleEvent]);
 
   if (!exclave) return null;
 
@@ -162,7 +214,9 @@ export function ExclaveDetailDialog({
         {sessionsError ? (
           <div className="detail-sessions__empty">{sessionsError}</div>
         ) : !sessions ? (
-          <div className="detail-sessions__empty">Loading sessions…</div>
+          <div className="detail-sessions__empty">
+            {live ? "Loading sessions…" : "Live session history unavailable — reconnecting…"}
+          </div>
         ) : sessions.length === 0 ? (
           <div className="detail-sessions__empty">No sessions recorded yet.</div>
         ) : (
@@ -192,18 +246,18 @@ export function ExclaveDetailDialog({
                   <td>
                     {session.disconnectedAt ? (
                       <span title={session.disconnectedAt}>{session.closeReason ?? "closed"}</span>
-                    ) : exclave.connected ? (
+                    ) : live ? (
                       <span className="status-pill status-pill--active">
                         <span className="status-dot status-dot--pulse" />
                         live
                       </span>
                     ) : (
-                      // The history is a REST snapshot (see loadSessions); when
-                      // the live exclave is already offline, a green "live"
-                      // would contradict the presence pill above.
+                      // The hub feed dropped: open rows are shown as of the
+                      // last read, and a green "live" would contradict the
+                      // presence pill above.
                       <span
                         className="status-pill status-pill--offline"
-                        title="Session history is loaded when the dialog opens; reconnect events refresh it only after reopening."
+                        title="The live feed dropped; this row reflects the last read before it."
                       >
                         stale
                       </span>

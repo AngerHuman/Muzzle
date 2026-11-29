@@ -115,6 +115,36 @@ function openAndSnapshot(...exclaves: ExclaveRecord[]): void {
   });
 }
 
+function sessionsSnapshot(exclaveId: string, sessions: unknown[]): void {
+  act(() => {
+    lastSocket().fireMessage({ type: "sessions.snapshot", exclaveId, sessions });
+  });
+}
+
+function dialogText(): string {
+  return document.body.querySelector('[role="dialog"]')?.textContent ?? "";
+}
+
+const CLOSED_SESSION: ExclaveSession = {
+  ...(SESSIONS[0] as ExclaveSession),
+  id: "se_0",
+  disconnectedAt: "2026-11-26T10:00:00.000Z",
+  closeReason: "exclave_closed",
+  remoteAddr: "10.0.0.2",
+};
+
+const OPEN_SESSION_TWO: ExclaveSession = {
+  ...(SESSIONS[0] as ExclaveSession),
+  id: "se_9",
+  connectedAt: "2026-11-27T09:45:00.000Z",
+  lastHeartbeatAt: "2026-11-27T09:46:00.000Z",
+  remoteAddr: "10.0.0.9",
+};
+
+function sessionOf(id: string, exclaveId: string, remoteAddr: string): ExclaveSession {
+  return { ...(SESSIONS[0] as ExclaveSession), id, exclaveId, remoteAddr };
+}
+
 async function waitForSecondSocket(timeoutMs = 2_000): Promise<void> {
   const started = Date.now();
   while (StubWebSocket.instances.length < 2 && Date.now() - started < timeoutMs) {
@@ -147,14 +177,12 @@ describe("ExclavesPage", () => {
   });
 
   test("clicking a row opens the detail dialog with session history", async () => {
-    mockFetch({
-      "/api/exclaves": [exclave()],
-      "/api/exclaves/ex_1/sessions": SESSIONS,
-    });
+    mockFetch({ "/api/exclaves": [exclave()] });
     globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
 
     const { container } = render(<ExclavesPage notify={() => {}} />);
     await tick();
+    openAndSnapshot(exclave());
 
     interact(() => {
       container.querySelector<HTMLTableRowElement>(".exclave-row")?.click();
@@ -164,7 +192,11 @@ describe("ExclavesPage", () => {
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog?.getAttribute("aria-labelledby")).toBe("exclave-detail-title");
     expect(dialog?.textContent).toContain("Session history");
+
+    sessionsSnapshot("ex_1", SESSIONS);
+    await tick();
     expect(dialog?.textContent).toContain("10.0.0.4");
+    expect(dialog?.textContent).toContain("live");
   });
 });
 
@@ -606,63 +638,230 @@ describe("ExclavesPage phase model", () => {
   });
 });
 
-describe("ExclavesPage detail dialog", () => {
-  test("session responses arriving out of order cannot leak into another dialog", async () => {
-    let resolveFirst!: (res: Response) => void;
-    globalThis.fetch = ((input: RequestInfo | URL) => {
-      const path = String(input).split("?")[0] ?? String(input);
-      if (path === "/api/exclaves/ex_1/sessions") {
-        return new Promise<Response>((r) => {
-          resolveFirst = r;
-        });
-      }
-      if (path === "/api/exclaves") {
-        return Promise.resolve(response([exclave(), exclave({ id: "ex_2", name: "drone" })]));
-      }
-      if (path === "/api/exclaves/ex_2/sessions") {
-        return Promise.resolve(
-          response([
-            {
-              id: "se_2",
-              exclaveId: "ex_2",
-              exclaveName: "drone",
-              connectedAt: "2026-11-27T08:30:00.000Z",
-              disconnectedAt: null,
-              lastHeartbeatAt: "2026-11-27T09:30:00.000Z",
-              remoteAddr: "10.0.0.9",
-              userAgent: null,
-              closeReason: null,
-              durationSeconds: null,
-            },
-          ]),
-        );
-      }
-      return Promise.resolve(response({ error: "not found" }));
-    }) as typeof fetch;
+describe("ExclavesPage detail dialog sessions over the hub", () => {
+  async function openDialogForFirstRow(container: HTMLElement): Promise<void> {
+    await tick();
+    openAndSnapshot(exclave());
+    await tick();
+    interact(() => {
+      container.querySelector<HTMLTableRowElement>(".exclave-row")?.click();
+    });
+    await tick();
+  }
+
+  test("opening the dialog sends sessions.get over the socket", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
+    const frame = lastSocket()
+      .sent.map((raw) => JSON.parse(raw) as Record<string, unknown>)
+      .find((payload) => payload.type === "sessions.get");
+    expect(frame?.exclaveId).toBe("ex_1");
+    expect(dialogText()).toContain("Loading sessions…");
+  });
+
+  test("a sessions.snapshot for another exclave is ignored", async () => {
+    mockFetch({ "/api/exclaves": [exclave(), exclave({ id: "ex_2", name: "drone" })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
+    sessionsSnapshot("ex_2", [sessionOf("se_2", "ex_2", "10.0.0.9")]);
+    await tick();
+
+    expect(dialogText()).toContain("Loading sessions…");
+    expect(dialogText()).not.toContain("10.0.0.9");
+
+    sessionsSnapshot("ex_1", SESSIONS);
+    await tick();
+    expect(dialogText()).toContain("10.0.0.4");
+    expect(dialogText()).not.toContain("10.0.0.9");
+  });
+
+  test("exclave.disconnected while the dialog is open closes the live row", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+    sessionsSnapshot("ex_1", SESSIONS);
+    await tick();
+    expect(dialogText()).toContain("live");
+
+    act(() => {
+      lastSocket().fireMessage({
+        type: "exclave.disconnected",
+        exclave: exclave({ connected: false }),
+        session: {
+          ...SESSIONS[0],
+          disconnectedAt: "2026-11-27T09:50:00.000Z",
+          closeReason: "exclave_closed",
+        },
+      });
+    });
+    await tick();
+
+    expect(dialogText()).toContain("exclave_closed");
+    expect(dialogText()).not.toContain("live");
+  });
+
+  test("exclave.connected while the dialog is open adds a row", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+    sessionsSnapshot("ex_1", [CLOSED_SESSION]);
+    await tick();
+    expect(dialogText()).toContain("10.0.0.2");
+    expect(dialogText()).not.toContain("10.0.0.9");
+
+    act(() => {
+      lastSocket().fireMessage({
+        type: "exclave.connected",
+        exclave: exclave({ connected: true }),
+        session: OPEN_SESSION_TWO,
+      });
+    });
+    await tick();
+
+    expect(dialogText()).toContain("10.0.0.9");
+    expect(dialogText()).toContain("10.0.0.2");
+  });
+
+  test("the dialog re-requests sessions after a reconnect", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
+    expect(
+      lastSocket()
+        .sentTypes()
+        .filter((type) => type === "sessions.get"),
+    ).toHaveLength(1);
+
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await waitForSecondSocket();
+    act(() => {
+      const ws = lastSocket();
+      ws.fireOpen();
+      ws.fireMessage(snapshotOf([exclave()]));
+    });
+    await tick();
+
+    expect(lastSocket().sentTypes()).toContain("sessions.get");
+  });
+
+  test("offline dialog marks open rows stale", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+    sessionsSnapshot("ex_1", SESSIONS);
+    await tick();
+    expect(dialogText()).toContain("live");
+
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await tick();
+
+    expect(dialogText()).toContain("stale");
+    expect(dialogText()).not.toContain("live");
+  });
+
+  test("opening the dialog while offline sends nothing and loads on connect", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
     globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
 
     const { container } = render(<ExclavesPage notify={() => {}} />);
     await tick();
-
-    const rows = () => container.querySelectorAll<HTMLTableRowElement>(".exclave-row");
     interact(() => {
-      rows()[0]?.click();
-    });
-    await tick();
-    interact(() => {
-      rows()[1]?.click();
+      container.querySelector<HTMLTableRowElement>(".exclave-row")?.click();
     });
     await tick();
 
-    // ex_1's slow history lands after the dialog switched to ex_2.
+    // Socket never opened: no request was thrown away on a dead pipe.
+    expect(lastSocket().sentTypes()).not.toContain("sessions.get");
+    expect(dialogText()).toContain("Live session history unavailable");
+
+    openAndSnapshot(exclave());
+    await tick();
+    expect(lastSocket().sentTypes()).toContain("sessions.get");
+
+    sessionsSnapshot("ex_1", SESSIONS);
+    await tick();
+    expect(dialogText()).toContain("10.0.0.4");
+  });
+
+  test("a malformed sessions.snapshot is not rendered as an empty history", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
+    sessionsSnapshot("ex_1", [{ bogus: true }]);
+    await tick();
+
+    expect(dialogText()).toContain("malformed");
+    expect(dialogText()).not.toContain("No sessions recorded");
+  });
+
+  test("admin.error for sessions.get surfaces in the dialog", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
     act(() => {
-      resolveFirst(response(SESSIONS));
+      lastSocket().fireMessage({
+        type: "admin.error",
+        for: "sessions.get",
+        code: "not_found",
+        message: "Exclave not found.",
+        exclaveId: "ex_1",
+      });
     });
     await tick();
 
-    const dialog = document.body.querySelector('[role="dialog"]');
-    expect(dialog?.textContent).toContain("drone");
-    expect(dialog?.textContent).toContain("10.0.0.9");
-    expect(dialog?.textContent).not.toContain("10.0.0.4");
+    expect(dialogText()).toContain("Exclave not found.");
+  });
+
+  test("a stale-row merge keeps newest-first order and caps the list", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+    sessionsSnapshot("ex_1", [CLOSED_SESSION]);
+    await tick();
+
+    act(() => {
+      lastSocket().fireMessage({
+        type: "exclave.connected",
+        exclave: exclave({ connected: true }),
+        session: OPEN_SESSION_TWO,
+      });
+    });
+    await tick();
+
+    const rows = Array.from(
+      document.body.querySelectorAll('[role="dialog"] .detail-sessions__table tbody tr'),
+    );
+    expect(rows).toHaveLength(2);
+    // Newest connection first.
+    expect(rows[0]?.textContent).toContain("10.0.0.9");
+    expect(rows[1]?.textContent).toContain("10.0.0.2");
   });
 });

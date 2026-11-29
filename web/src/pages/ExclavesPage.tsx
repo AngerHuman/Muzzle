@@ -15,6 +15,7 @@ import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format"
 import { Icon } from "../icons";
 import { type AdminEventsHandle, openAdminEvents } from "../shared/admin-events";
 import {
+  type AdminEvent,
   deriveExclavePresence,
   type ExclaveRecord,
   getTargetLabel,
@@ -104,6 +105,25 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
     void load();
   }, [load]);
 
+  // The detail dialog reads its sessions over the same hub socket: it asks
+  // through `request` and merges live updates delivered to its listener.
+  const sessionListeners = useRef(new Set<(event: AdminEvent) => void>());
+
+  const subscribeSessions = useCallback((listener: (event: AdminEvent) => void) => {
+    sessionListeners.current.add(listener);
+    return () => {
+      sessionListeners.current.delete(listener);
+    };
+  }, []);
+
+  const requestEvent = useCallback((payload: unknown): boolean => {
+    return eventsRef.current?.send(payload) ?? false;
+  }, []);
+
+  const notifySessionListeners = useCallback((event: AdminEvent): void => {
+    for (const listener of sessionListeners.current) listener(event);
+  }, []);
+
   // Live presence: the admin hub pushes composition (created/deleted) and
   // presence (connected/disconnected/revoked/conflict), and answers resync
   // with a fresh snapshot. Full-shape guards reject malformed payloads —
@@ -111,6 +131,12 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   useEffect(() => {
     const handle = openAdminEvents({
       onEvent(event) {
+        if (event.type === "sessions.snapshot" || event.type === "admin.error") {
+          // Answers to dialog/log requests ride past the phase gate: the
+          // consumer validates them (id match, error `for`) on its side.
+          notifySessionListeners(event);
+          return;
+        }
         if (event.type === "snapshot") {
           if (!Array.isArray(event.exclaves)) {
             console.warn("admin events: snapshot without exclaves array", event);
@@ -161,6 +187,10 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
         ) {
           if (isExclaveRecord(event.exclave)) {
             setExclaves((current) => mergeExclave(current, event.exclave));
+          }
+          if (event.type === "exclave.connected" || event.type === "exclave.disconnected") {
+            // The dialog merges the session row out of the same event.
+            notifySessionListeners(event);
           }
         }
       },
@@ -511,6 +541,9 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
 
       <ExclaveDetailDialog
         exclave={selected}
+        live={phase === "live"}
+        request={requestEvent}
+        subscribe={subscribeSessions}
         onClose={() => setDetailId(null)}
         onDownload={(exclave) => void downloadRow(exclave)}
         downloading={downloadingId !== null}
