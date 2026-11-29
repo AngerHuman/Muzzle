@@ -69,8 +69,10 @@ export function isExclaveRecord(value: unknown): value is ExclaveRecord {
 /** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
 export type AdminEvent =
   | { type: "snapshot"; stats: unknown; exclaves: ExclaveRecord[]; sessions: unknown[] }
+  | { type: "exclave.created"; exclave: ExclaveRecord }
   | { type: "exclave.connected"; exclave: ExclaveRecord; session: ExclaveSession }
   | { type: "exclave.disconnected"; exclave: ExclaveRecord; session: ExclaveSession }
+  | { type: "exclave.deleted"; exclaveId: string }
   | {
       type: "session.conflict";
       exclave: ExclaveRecord;
@@ -84,6 +86,14 @@ export type AdminEvent =
   | { type: "secret.created"; secret: unknown }
   | { type: "secret.updated"; secret: unknown }
   | { type: "secret.deleted"; secret: unknown }
+  /** Answers to admin request frames; errors never close the socket. */
+  | {
+      type: "admin.error";
+      for: string;
+      code: "bad_request" | "not_found" | "rate_limited";
+      message: string;
+      exclaveId?: string;
+    }
   | { type: "pong"; ts: number | null; serverTime: string };
 
 export interface BuildExclaveInput {
