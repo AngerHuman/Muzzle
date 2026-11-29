@@ -137,20 +137,32 @@ describe("hub admin channel failures", () => {
     }
   });
 
-  test("logs.page echoes the filter it was drafted under", () => {
+  test("logs.page echoes the filter and cursor it was drafted under", () => {
     const hub = makeHub();
     try {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
-      hub.request(channel, { type: "logs.subscribe", exclaveId: null, status: "err", limit: 50 });
+      hub.request(channel, {
+        type: "logs.subscribe",
+        exclaveId: null,
+        status: "err",
+        limit: 50,
+      });
 
       const page = channel.frames.find((frame) => frame.type === "logs.page");
       expect(page).toMatchObject({
         filter: { exclaveId: null, status: "err" },
+        before: null, // baseline: the client replaces its table
         entries: [],
         oldestId: null,
         hasMore: false,
       });
+
+      // An older page echoes its numeric cursor: the client merges those.
+      channel.frames = [];
+      hub.request(channel, { type: "logs.more", before: 5, limit: 50 });
+      const more = channel.frames.find((frame) => frame.type === "logs.page");
+      expect(more).toMatchObject({ before: 5 });
     } finally {
       hub.shutdown();
     }
@@ -190,6 +202,7 @@ describe("hub admin channel failures", () => {
 
       const first = fakeExclaveConnection("ex_1");
       expect(hub.admit(first).type).toBe("accept");
+      hub.heartbeat(first); // leaves a lastTouch entry to clean up
 
       // Hard delete evicts; the row still exists for a moment. A binary
       // reconnecting inside that window must not pay a conflict against a
@@ -205,6 +218,11 @@ describe("hub admin channel failures", () => {
       hub.closed(first, "revoked");
       const third = fakeExclaveConnection("ex_1");
       expect(hub.admit(third).type).toBe("conflict");
+
+      // No bookkeeping left behind by the eviction: the late `closed()`
+      // never reaches `lastTouch` cleanup for a connection already gone.
+      const touch = (hub as unknown as { lastTouch: Map<unknown, number> }).lastTouch;
+      expect(touch.has(first)).toBe(false);
     } finally {
       hub.shutdown();
     }

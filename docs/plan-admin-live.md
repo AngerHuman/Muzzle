@@ -834,11 +834,14 @@ Every new behaviour has a named test; a removed guard must fail a named test.
 6. **Session live updates use the existing event stream** (`exclave.connected` /
    `exclave.disconnected` are already full session records) plus a page-level
    listener set — no per-topic subscription frame, no second socket.
-7. **Refresh is a merge, not a reset.** `oldestId`/`hasMore` describe the page
-   that carries them; after the `MAX_ROWS` cap or server-side pruning, "Load
-   older" may re-fetch rows already on screen (dedupe makes it invisible) and a
-   refresh can leave pruned rows displayed. Honest, minor; a reset flag on the
-   answer is deferred until it earns its keep.
+7. **Baseline log pages replace; older pages merge.** After the Argon review
+   this is no longer a plain "refresh is a merge": `logs.page` echoes `before`
+   (null = fresh subscription baseline → the client replaces its table;
+   a number = an older `logs.more` page → merged by id). Merging a baseline
+   over retained rows left a silent middle gap after a disconnect — retained
+   tail rows sat below the new page where the server's page no longer
+   reaches, and pagination could not fill it. `oldestId`/`hasMore` still
+   describe the page that carries them.
 8. **Downloads tally has one over-count window (pre-existing).** If a hub event
    carrying the already-incremented count lands between the server's
    `incrementDownloads` and the local `+1`, the row double-counts once;

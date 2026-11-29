@@ -99,6 +99,14 @@ export function ExclaveDetailDialog({
         // Replies are matched by id, not by arrival order: a response for
         // the previously opened exclave cannot leak into this dialog.
         if (event.exclaveId !== exclaveId) return;
+        if (!Array.isArray(event.sessions)) {
+          // Garbage, but it is this dialog's answer: surface it instead of
+          // letting the `.filter` below throw into the socket handler and
+          // strand "Loading sessions…".
+          console.warn("admin events: sessions.snapshot without sessions array", event);
+          setSessionsError("The session history came back malformed.");
+          return;
+        }
         const rows = event.sessions.filter(isExclaveSession);
         if (event.sessions.length > 0 && rows.length === 0) {
           // A protocol anomaly is not "no sessions recorded".

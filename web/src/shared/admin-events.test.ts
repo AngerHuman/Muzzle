@@ -13,7 +13,13 @@ const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
 
 const openHandles: AdminEventsHandle[] = [];
 
-function setup(options: { pingIntervalMs?: number; pongTimeoutMs?: number } = {}) {
+function setup(
+  options: {
+    pingIntervalMs?: number;
+    pongTimeoutMs?: number;
+    reconnectDelayMs?: (attempt: number) => number;
+  } = {},
+) {
   const statuses: boolean[] = [];
   const events: unknown[] = [];
   const handle = openAdminEvents(
@@ -140,21 +146,28 @@ describe("admin events socket", () => {
 
   test("becoming visible reconnects right away when the socket died", async () => {
     installStubWebSocket();
-    setup();
+    // A long backoff keeps the scheduled reconnect pending: only the
+    // visibility handler is allowed to connect in this test.
+    setup({ reconnectDelayMs: () => 10_000 });
     const first = lastSocket();
     first.fireOpen();
 
     setVisibility("hidden");
     first.fireClose(); // dies quietly while nobody watches
-    await sleep(200); // past the backoff; a scheduled reconnect already ran
+    await sleep(50);
+    expect(StubWebSocket.instances.length).toBe(1); // the backoff has not fired
+
     setVisibility("visible");
     const before = StubWebSocket.instances.length;
     document.dispatchEvent(new Event("visibilitychange"));
 
-    expect(StubWebSocket.instances.length).toBeGreaterThan(0);
-    expect(StubWebSocket.instances.length).toBeGreaterThanOrEqual(before);
-    const current = lastSocket();
-    expect(current.readyState).toBe(StubWebSocket.CONNECTING);
+    // Exactly one socket appears — the visible operator waits for no timer.
+    expect(StubWebSocket.instances.length).toBe(before + 1);
+    expect(lastSocket().readyState).toBe(StubWebSocket.CONNECTING);
+
+    // And the pending backoff was cancelled: no second connect sneaks in.
+    await sleep(50);
+    expect(StubWebSocket.instances.length).toBe(before + 1);
   });
 
   test("malformed frames are dropped without changing status", async () => {
