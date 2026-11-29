@@ -1,7 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act } from "react";
-import { cleanup, interact, render } from "../../test/render";
-import { lastSocket, restoreStubs, StubWebSocket } from "../../test/stub-websocket";
+import { renderLive } from "../../test/live";
+import { cleanup, interact } from "../../test/render";
+import {
+  installStubWebSocket,
+  lastSocket,
+  restoreStubs,
+  StubWebSocket,
+} from "../../test/stub-websocket";
 import type { ExclaveRecord, ExclaveSession } from "../shared/types";
 import { ExclavesPage } from "./ExclavesPage";
 
@@ -118,12 +124,6 @@ function openAndSnapshot(...exclaves: ExclaveRecord[]): void {
   });
 }
 
-function sessionsSnapshot(exclaveId: string, sessions: unknown[]): void {
-  act(() => {
-    lastSocket().fireMessage({ type: "sessions.snapshot", exclaveId, sessions });
-  });
-}
-
 function dialogText(): string {
   return document.body.querySelector('[role="dialog"]')?.textContent ?? "";
 }
@@ -165,9 +165,9 @@ describe("ExclavesPage", () => {
         exclave({ id: "ex_3", name: "old", status: "revoked", connected: false }),
       ],
     });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
 
     expect(pillTexts(container)).toContain("Connected");
@@ -180,10 +180,10 @@ describe("ExclavesPage", () => {
   });
 
   test("clicking a row opens the detail dialog with session history", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave());
 
@@ -196,7 +196,6 @@ describe("ExclavesPage", () => {
     expect(dialog?.getAttribute("aria-labelledby")).toBe("exclave-detail-title");
     expect(dialog?.textContent).toContain("Session history");
 
-    sessionsSnapshot("ex_1", SESSIONS);
     await tick();
     expect(dialog?.textContent).toContain("10.0.0.4");
     expect(dialog?.textContent).toContain("live");
@@ -206,9 +205,9 @@ describe("ExclavesPage", () => {
 describe("ExclavesPage phase model", () => {
   test("cold start paints from REST while the socket is connecting", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
 
     expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
@@ -218,9 +217,9 @@ describe("ExclavesPage phase model", () => {
 
   test("the first snapshot replaces the REST paint and marks the view live", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
 
     openAndSnapshot(exclave({ connected: true }));
@@ -232,9 +231,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a late REST response cannot overwrite a live snapshot", async () => {
     const list = deferredListFetch();
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     const ws = lastSocket();
 
     // The hub answers the subscribe with a live exclave while REST is in flight.
@@ -256,9 +255,9 @@ describe("ExclavesPage phase model", () => {
 
   test("events before the first snapshot do not paint while connecting", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
 
     act(() => {
@@ -280,9 +279,9 @@ describe("ExclavesPage phase model", () => {
 
   test("Refresh sends resync and repaints from the snapshot", async () => {
     const calls = mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
 
     // Hub baseline: offline.
@@ -309,9 +308,9 @@ describe("ExclavesPage phase model", () => {
 
   test("Refresh while the socket is down falls back to REST and stays degraded", async () => {
     const calls = mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
     await tick();
@@ -333,9 +332,9 @@ describe("ExclavesPage phase model", () => {
 
   test("events lost during a reconnect are healed by the next snapshot", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     expect(pillTexts(container)).toContain("Connected");
@@ -369,9 +368,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a refused resync unlocks the Refresh button", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     await tick();
@@ -408,9 +407,9 @@ describe("ExclavesPage phase model", () => {
 
   test("an all-malformed resync answer unlocks Refresh but keeps the paint", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     await tick();
@@ -432,9 +431,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a snapshot without an exclaves array also unlocks the Refresh spinner", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     await tick();
@@ -456,9 +455,9 @@ describe("ExclavesPage phase model", () => {
 
   test("exclave.created adds a row REST never mentioned", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
     await tick();
@@ -477,9 +476,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a malformed exclave.created is dropped", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -496,9 +495,9 @@ describe("ExclavesPage phase model", () => {
       "/api/exclaves": [exclave(), exclave({ id: "ex_2", name: "drone" })],
       "/api/exclaves/ex_1/sessions": SESSIONS,
     });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave(), exclave({ id: "ex_2", name: "drone" }));
     await tick();
@@ -520,9 +519,9 @@ describe("ExclavesPage phase model", () => {
 
   test("exclave.connected merges into the hub-painted list", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
     expect(pillTexts(container)).toContain("Offline");
@@ -542,9 +541,9 @@ describe("ExclavesPage phase model", () => {
 
   test("exclave.disconnected paints the row offline", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
 
@@ -562,9 +561,9 @@ describe("ExclavesPage phase model", () => {
 
   test("exclave.revoked outranks a live connection in the same event", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
 
@@ -581,9 +580,9 @@ describe("ExclavesPage phase model", () => {
 
   test("session.conflict surfaces the conflict badge", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     expect(container.querySelector(".conflict-badge")).toBeNull();
@@ -607,9 +606,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a partial event record cannot poison good state via spread", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -630,9 +629,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a hub event read before a download cannot roll back the local tally", async () => {
     mockFetch({ "/api/exclaves": [exclave({ downloads: 5 })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: true, downloads: 5 }));
 
@@ -649,10 +648,11 @@ describe("ExclavesPage phase model", () => {
   });
 
   test("malformed frames and snapshot rows are dropped, never fatal", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
 
     act(() => {
@@ -665,15 +665,16 @@ describe("ExclavesPage phase model", () => {
     });
     await tick();
 
+    warn.mockRestore();
     expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
     expect(pillTexts(container)).toContain("Connected");
   });
 
   test("an all-malformed snapshot keeps the previous list", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -687,9 +688,9 @@ describe("ExclavesPage phase model", () => {
 
   test("a snapshot without an exclaves array is ignored; the next one still rules", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -714,9 +715,9 @@ describe("ExclavesPage phase model", () => {
       void input;
       return Promise.resolve(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
     }) as typeof fetch;
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     expect(container.querySelector(".data-table")).toBeNull();
 
@@ -728,7 +729,7 @@ describe("ExclavesPage phase model", () => {
   });
 });
 
-describe("ExclavesPage detail dialog sessions over the hub", () => {
+describe("ExclavesPage detail dialog sessions over REST", () => {
   async function openDialogForFirstRow(container: HTMLElement): Promise<void> {
     await tick();
     openAndSnapshot(exclave());
@@ -739,46 +740,75 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
     await tick();
   }
 
-  test("opening the dialog sends sessions.get over the socket", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("opening the dialog reads history over REST, not the socket", async () => {
+    const calls = mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": SESSIONS,
+    });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
+    await tick();
 
-    const frame = lastSocket()
-      .sent.map((raw) => JSON.parse(raw) as Record<string, unknown>)
-      .find((payload) => payload.type === "sessions.get");
-    expect(frame?.exclaveId).toBe("ex_1");
-    expect(dialogText()).toContain("Loading sessions…");
+    expect(calls.some((url) => url.endsWith("/api/exclaves/ex_1/sessions"))).toBe(true);
+    expect(lastSocket().sentTypes()).not.toContain("sessions.get");
+    expect(dialogText()).toContain("10.0.0.4");
   });
 
-  test("a sessions.snapshot for another exclave is ignored", async () => {
-    mockFetch({ "/api/exclaves": [exclave(), exclave({ id: "ex_2", name: "drone" })] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("reopening the dialog re-reads the history", async () => {
+    const calls = mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": SESSIONS,
+    });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
+    await tick();
+    expect(dialogText()).toContain("10.0.0.4");
 
-    sessionsSnapshot("ex_2", [sessionOf("se_2", "ex_2", "10.0.0.9")]);
+    interact(() => {
+      document.body
+        .querySelector<HTMLButtonElement>('[role="dialog"] [aria-label="Close dialog"]')
+        ?.click();
+    });
+    await tick();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    interact(() => container.querySelector<HTMLTableRowElement>(".exclave-row")?.click());
     await tick();
 
-    expect(dialogText()).toContain("Loading sessions…");
-    expect(dialogText()).not.toContain("10.0.0.9");
+    // The second open is a new question: a cached "already read" mark would
+    // leave the fresh dialog at "Loading sessions…" forever.
+    expect(calls.filter((url) => url.includes("/sessions"))).toHaveLength(2);
+    expect(dialogText()).toContain("10.0.0.4");
+  });
 
-    sessionsSnapshot("ex_1", SESSIONS);
+  test("history is fetched only for the opened exclave", async () => {
+    const calls = mockFetch({
+      "/api/exclaves": [exclave(), exclave({ id: "ex_2", name: "drone" })],
+      "/api/exclaves/ex_1/sessions": SESSIONS,
+      "/api/exclaves/ex_2/sessions": [sessionOf("se_2", "ex_2", "10.0.0.9")],
+    });
+    installStubWebSocket();
+
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
     await tick();
+
+    const sessionReads = calls.filter((url) => url.includes("/sessions"));
+    expect(sessionReads).toEqual(["/api/exclaves/ex_1/sessions"]);
     expect(dialogText()).toContain("10.0.0.4");
     expect(dialogText()).not.toContain("10.0.0.9");
   });
 
   test("exclave.disconnected while the dialog is open closes the live row", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-    sessionsSnapshot("ex_1", SESSIONS);
     await tick();
     expect(dialogText()).toContain("live");
 
@@ -800,12 +830,14 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
   });
 
   test("exclave.connected while the dialog is open adds a row", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": [CLOSED_SESSION],
+    });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-    sessionsSnapshot("ex_1", [CLOSED_SESSION]);
     await tick();
     expect(dialogText()).toContain("10.0.0.2");
     expect(dialogText()).not.toContain("10.0.0.9");
@@ -823,18 +855,18 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
     expect(dialogText()).toContain("10.0.0.2");
   });
 
-  test("the dialog re-requests sessions after a reconnect", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("the dialog re-reads history after a reconnect", async () => {
+    const calls = mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": SESSIONS,
+    });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-
-    expect(
-      lastSocket()
-        .sentTypes()
-        .filter((type) => type === "sessions.get"),
-    ).toHaveLength(1);
+    await tick();
+    const reads = () => calls.filter((url) => url.includes("/sessions")).length;
+    expect(reads()).toBe(1);
 
     act(() => {
       lastSocket().fireClose();
@@ -846,17 +878,19 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
       ws.fireMessage(snapshotOf([exclave()]));
     });
     await tick();
+    await tick();
 
-    expect(lastSocket().sentTypes()).toContain("sessions.get");
+    // Rows missed while the feed was down are healed by the server's own
+    // list, not by replaying events.
+    expect(reads()).toBe(2);
   });
 
   test("offline dialog marks open rows stale", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+    mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-    sessionsSnapshot("ex_1", SESSIONS);
     await tick();
     expect(dialogText()).toContain("live");
 
@@ -869,117 +903,78 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
     expect(dialogText()).not.toContain("live");
   });
 
-  test("opening the dialog while offline sends nothing and loads on connect", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("history still loads when the socket never opened", async () => {
+    const calls = mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": SESSIONS,
+    });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await tick();
     interact(() => {
       container.querySelector<HTMLTableRowElement>(".exclave-row")?.click();
     });
     await tick();
 
-    // Socket never opened: no request was thrown away on a dead pipe.
-    expect(lastSocket().sentTypes()).not.toContain("sessions.get");
-    expect(dialogText()).toContain("Live session history unavailable");
-
-    openAndSnapshot(exclave());
-    await tick();
-    expect(lastSocket().sentTypes()).toContain("sessions.get");
-
-    sessionsSnapshot("ex_1", SESSIONS);
-    await tick();
+    // Reads are REST: a dead socket is not a reason to hide the history.
+    expect(calls.some((url) => url.includes("/sessions"))).toBe(true);
     expect(dialogText()).toContain("10.0.0.4");
+    expect(dialogText()).toContain("stale");
   });
 
-  test("a malformed sessions.snapshot is not rendered as an empty history", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("a body with no valid rows is reported as malformed, not empty", async () => {
+    mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": [{ bogus: true }],
+    });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-
-    sessionsSnapshot("ex_1", [{ bogus: true }]);
     await tick();
 
     expect(dialogText()).toContain("malformed");
     expect(dialogText()).not.toContain("No sessions recorded");
   });
 
-  test("admin.error for sessions.get surfaces in the dialog", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("an HTTP error surfaces in the dialog", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/exclaves") return response([exclave()]);
+      return new Response(JSON.stringify({ error: "Exclave not found." }), { status: 404 });
+    }) as typeof fetch;
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-
-    act(() => {
-      lastSocket().fireMessage({
-        type: "admin.error",
-        for: "sessions.get",
-        code: "not_found",
-        message: "Exclave not found.",
-        exclaveId: "ex_1",
-      });
-    });
     await tick();
 
     expect(dialogText()).toContain("Exclave not found.");
+    expect(dialogText()).not.toContain("Loading sessions…");
   });
 
-  test("a malformed sessions.snapshot reports itself instead of stranding the dialog", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+  test("a non-array body is reported instead of stranding the dialog", async () => {
+    mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": "nope" });
+    installStubWebSocket();
 
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-
-    // `sessions: "nope"` would throw inside the handler if unguarded, and
-    // the dialog would sit at "Loading sessions…" on a caught exception.
-    act(() => {
-      lastSocket().fireMessage({
-        type: "sessions.snapshot",
-        exclaveId: "ex_1",
-        sessions: "nope",
-      });
-    });
     await tick();
 
     expect(dialogText()).toContain("malformed");
     expect(dialogText()).not.toContain("Loading sessions…");
   });
 
-  test("a rate-window refusal without exclaveId still releases the dialog", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
-
-    const { container } = render(<ExclavesPage notify={() => {}} />);
-    await openDialogForFirstRow(container);
-
-    // The server refuses before any lookup, so there is no id to echo;
-    // dropping such a frame would strand "Loading sessions…".
-    act(() => {
-      lastSocket().fireMessage({
-        type: "admin.error",
-        for: "sessions.get",
-        code: "rate_limited",
-        message: "Too many admin requests. Slow down.",
-      });
+  test("a live upsert keeps newest-first order", async () => {
+    mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/sessions": [CLOSED_SESSION],
     });
-    await tick();
+    installStubWebSocket();
 
-    expect(dialogText()).toContain("Too many admin requests");
-    expect(dialogText()).not.toContain("Loading sessions…");
-  });
-
-  test("a stale-row merge keeps newest-first order and caps the list", async () => {
-    mockFetch({ "/api/exclaves": [exclave()] });
-    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
-
-    const { container } = render(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
     await openDialogForFirstRow(container);
-    sessionsSnapshot("ex_1", [CLOSED_SESSION]);
     await tick();
 
     act(() => {

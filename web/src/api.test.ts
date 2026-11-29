@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ApiError, buildExclave, fetchHealth, UNAUTHORIZED_EVENT } from "./api";
+import { ApiError, buildExclave, fetchHealth, probeSession, UNAUTHORIZED_EVENT } from "./api";
 
 const realFetch = globalThis.fetch;
 
@@ -41,6 +41,32 @@ describe("request()", () => {
     await expect(fetchHealth()).rejects.toBeInstanceOf(ApiError);
     window.removeEventListener(UNAUTHORIZED_EVENT, listener);
     expect(events).toBe(1);
+  });
+
+  test("probeSession turns a 401 upgrade refusal into the login redirect", async () => {
+    mockFetch(() => new Response(JSON.stringify({ error: "no" }), { status: 401 }));
+    let events = 0;
+    const listener = () => {
+      events += 1;
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, listener);
+
+    await expect(probeSession()).resolves.toBe(false);
+    window.removeEventListener(UNAUTHORIZED_EVENT, listener);
+    // A WebSocket close cannot tell 401 from a network drop; this REST probe
+    // is how the app learns to leave for /login.
+    expect(events).toBe(1);
+  });
+
+  test("probeSession answers true for a live session", async () => {
+    mockFetch(() =>
+      Response.json({
+        authenticated: true,
+        user: { name: "operator", role: "admin" },
+        expiresAt: "2026-12-01T00:00:00.000Z",
+      }),
+    );
+    await expect(probeSession()).resolves.toBe(true);
   });
 
   test("ApiError carries the server error message and status", async () => {

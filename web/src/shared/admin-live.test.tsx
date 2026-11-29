@@ -1,0 +1,258 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { act } from "react";
+import { cleanup, render } from "../../test/render";
+import {
+  installStubWebSocket,
+  lastSocket,
+  restoreStubs,
+  StubWebSocket,
+} from "../../test/stub-websocket";
+import { type AdminLive, AdminLiveProvider, useAdminLive } from "./admin-live";
+import type { ExclaveRecord } from "./types";
+
+afterEach(() => {
+  cleanup();
+  restoreStubs();
+});
+
+function record(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
+  return {
+    id: "ex_1",
+    name: "laptop",
+    token: "ex_live_abcdef1234567890",
+    baseUrl: "http://127.0.0.1:8081",
+    target: "bun-linux-x64",
+    createdAt: "2026-11-20T10:00:00.000Z",
+    status: "active",
+    sizeBytes: 1024,
+    downloads: 0,
+    connected: false,
+    activeSessions: 0,
+    lastSeenAt: null,
+    conflictCount: 0,
+    lastConflictAt: null,
+    ...overrides,
+  };
+}
+
+function snapshot(exclaves: unknown[]): unknown {
+  return { type: "snapshot", stats: {}, exclaves, sessions: [] };
+}
+
+async function tick(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function fire(message: unknown): void {
+  act(() => {
+    lastSocket().fireMessage(message);
+  });
+}
+
+/** Test probe: hands the live value to the test on every render. */
+function Probe({ tag, onValue }: { tag: string; onValue: (live: AdminLive) => void }) {
+  const live = useAdminLive();
+  onValue(live);
+  return <span className={`probe probe-${tag}`} />;
+}
+
+/** Renders the provider with a probe that exposes its value to the test. */
+function mountProvider(): { container: HTMLElement; live: () => AdminLive } {
+  let current: AdminLive | null = null;
+  const capture = (live: AdminLive) => {
+    current = live;
+  };
+
+  const { container } = render(
+    <AdminLiveProvider>
+      <Probe tag="a" onValue={capture} />
+      <Probe tag="b" onValue={capture} />
+    </AdminLiveProvider>,
+  );
+
+  return {
+    container,
+    live: () => {
+      if (!current) throw new Error("provider not mounted");
+      return current;
+    },
+  };
+}
+
+describe("AdminLiveProvider", () => {
+  test("two consumers share one socket", () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    expect(StubWebSocket.instances).toHaveLength(1);
+    expect(live().phase).toBe("connecting");
+  });
+
+  test("a snapshot seeds the fleet and marks the feed live", async () => {
+    installStubWebSocket();
+    const { container, live } = mountProvider();
+
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record(), record({ id: "ex_2", name: "drone" })]));
+    await tick();
+
+    expect(live().phase).toBe("live");
+    expect(live().exclaves?.map((row) => row.id)).toEqual(["ex_1", "ex_2"]);
+    expect(container.querySelectorAll(".probe")).toHaveLength(2); // one socket
+  });
+
+  test("live events upsert and remove by id", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record({ connected: false })]));
+
+    fire({ type: "exclave.connected", exclave: record({ connected: true }), session: {} });
+    fire({ type: "exclave.created", exclave: record({ id: "ex_2", name: "drone" }) });
+    await tick();
+    expect(live().exclaves?.find((row) => row.id === "ex_1")?.connected).toBe(true);
+    expect(live().exclaves?.map((row) => row.id)).toEqual(["ex_2", "ex_1"]);
+
+    fire({ type: "exclave.deleted", exclaveId: "ex_2" });
+    await tick();
+    expect(live().exclaves?.map((row) => row.id)).toEqual(["ex_1"]);
+  });
+
+  test("an all-malformed snapshot keeps the last paint; an empty one clears it", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+
+    fire(snapshot([{ id: "ex_1" }]));
+    await tick();
+    expect(live().exclaves).toHaveLength(1);
+
+    // A genuinely empty fleet is an answer, not an anomaly.
+    fire(snapshot([]));
+    await tick();
+    expect(live().exclaves).toEqual([]);
+    warn.mockRestore();
+  });
+
+  test("seed paints while connecting but never over a snapshot", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+
+    act(() => {
+      live().seed([record({ name: "cold-start" })]);
+    });
+    await tick();
+    expect(live().exclaves?.[0]?.name).toBe("cold-start");
+
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record({ name: "from-hub" })]));
+    await tick();
+
+    act(() => {
+      live().seed([record({ name: "stale-rest" })]);
+    });
+    await tick();
+    expect(live().exclaves?.[0]?.name).toBe("from-hub");
+    expect(live().isLive()).toBe(true);
+  });
+
+  test("local actions upsert, remove and bump the tally", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record({ downloads: 3 })]));
+    await tick();
+
+    act(() => {
+      live().bumpDownloads("ex_1");
+    });
+    await tick();
+    expect(live().exclaves?.[0]?.downloads).toBe(4);
+
+    // A record assembled before the download must not roll the tally back.
+    act(() => {
+      live().upsert(record({ downloads: 2, connected: true }));
+    });
+    await tick();
+    expect(live().exclaves?.[0]?.connected).toBe(true);
+    expect(live().exclaves?.[0]?.downloads).toBe(4);
+
+    act(() => {
+      live().remove("ex_1");
+    });
+    await tick();
+    expect(live().exclaves).toEqual([]);
+  });
+
+  test("resync sends a fresh correlation id each time", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+
+    act(() => {
+      expect(live().resync()).toBe(true);
+      expect(live().resync()).toBe(true);
+    });
+
+    const frames = lastSocket()
+      .sent.map((raw) => JSON.parse(raw) as Record<string, unknown>)
+      .filter((frame) => frame.type === "resync");
+    expect(frames).toHaveLength(2);
+    expect(frames[0]?.reqId).not.toBe(frames[1]?.reqId);
+  });
+
+  test("a closed socket degrades the phase but keeps the fleet", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await tick();
+
+    expect(live().phase).toBe("degraded");
+    expect(live().isLive()).toBe(false);
+    expect(live().exclaves).toHaveLength(1);
+  });
+
+  test("subscribers receive every frame, including excluded pre-baseline events", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    const seen: string[] = [];
+    const unsubscribe = live().subscribe((event) => seen.push(event.type));
+
+    // Before the snapshot the fleet ignores events, but consumers that
+    // validate their own frames still see them.
+    fire({ type: "exclave.connected", exclave: record({ connected: true }), session: {} });
+    fire(snapshot([record()]));
+    await tick();
+
+    expect(seen).toEqual(["exclave.connected", "snapshot"]);
+    unsubscribe();
+    fire({ type: "exclave.deleted", exclaveId: "ex_1" });
+    expect(seen).toHaveLength(2);
+  });
+});

@@ -47,12 +47,25 @@ export function deriveExclavePresence(exclave: ExclaveRecord): ExclavePresenceSt
 
 /**
  * Runtime guard for exclave records crossing the wire (REST and WS). Checks
- * every field the exclaves page dereferences — a partial record that passes
- * here cannot crash the render.
+ * every field the UI dereferences, including the live presence fields that
+ * are spread into page state — a record that passes here cannot poison good
+ * state with `connected: "yes"` or a non-numeric tally.
  */
 export function isExclaveRecord(value: unknown): value is ExclaveRecord {
   if (value === null || typeof value !== "object") return false;
   const row = value as Record<string, unknown>;
+  const optionalBoolean = (key: string): boolean => {
+    const field = row[key];
+    return field === undefined || typeof field === "boolean";
+  };
+  const optionalNumber = (key: string): boolean => {
+    const field = row[key];
+    return field === undefined || (typeof field === "number" && Number.isFinite(field));
+  };
+  const optionalStringOrNull = (key: string): boolean => {
+    const field = row[key];
+    return field === undefined || field === null || typeof field === "string";
+  };
   return (
     typeof row.id === "string" &&
     typeof row.name === "string" &&
@@ -62,12 +75,18 @@ export function isExclaveRecord(value: unknown): value is ExclaveRecord {
     (row.status === "active" || row.status === "revoked") &&
     typeof row.createdAt === "string" &&
     typeof row.sizeBytes === "number" &&
-    typeof row.downloads === "number"
+    typeof row.downloads === "number" &&
+    optionalBoolean("connected") &&
+    optionalNumber("activeSessions") &&
+    optionalNumber("conflictCount") &&
+    optionalStringOrNull("lastSeenAt") &&
+    optionalStringOrNull("lastConflictAt") &&
+    optionalStringOrNull("revokedAt")
   );
 }
 
 /**
- * Runtime guard for session records crossing the wire (`sessions.get` replies
+ * Runtime guard for session records crossing the wire (REST session history
  * and the session payloads inside connection events). Checks every field the
  * detail dialog dereferences.
  */
@@ -92,28 +111,24 @@ export function isExclaveSession(value: unknown): value is ExclaveSession {
   );
 }
 
+/** Client-chosen correlation id, echoed by the answering frame. */
+export type AdminReqId = string | number;
+
 /** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
 export type AdminEvent =
-  | { type: "snapshot"; stats: unknown; exclaves: ExclaveRecord[]; sessions: unknown[] }
+  | {
+      type: "snapshot";
+      stats: unknown;
+      exclaves: ExclaveRecord[];
+      sessions: unknown[];
+      /** Present when this snapshot answers a `resync`. */
+      reqId?: AdminReqId;
+    }
   | { type: "exclave.created"; exclave: ExclaveRecord }
   | { type: "exclave.connected"; exclave: ExclaveRecord; session: ExclaveSession }
   | { type: "exclave.disconnected"; exclave: ExclaveRecord; session: ExclaveSession }
   | { type: "exclave.deleted"; exclaveId: string }
-  /** Answer to `sessions.get`; newest first, same shape as the REST list. */
-  | { type: "sessions.snapshot"; exclaveId: string; sessions: ExclaveSession[] }
-  /** Answer to `logs.subscribe`/`logs.more`; `oldestId` is the page cursor,
-   * `filter` is the subscription identity it was drafted under, `before`
-   * echoes the request cursor (null = fresh baseline → replace, number =
-   * older page → merge). */
-  | {
-      type: "logs.page";
-      filter?: { exclaveId?: string | null; status?: string | null };
-      before?: number | null;
-      entries: OpLogEntry[];
-      oldestId: number | null;
-      hasMore: boolean;
-    }
-  /** Live tail row delivered to channels whose filter matches. */
+  /** Live tail row delivered to channels whose `logs.watch` filter matches. */
   | { type: "logs.entry"; entry: OpLogEntry }
   | {
       type: "session.conflict";
@@ -132,9 +147,10 @@ export type AdminEvent =
   | {
       type: "admin.error";
       for: string;
-      code: "bad_request" | "not_found" | "rate_limited";
+      code: "bad_request" | "rate_limited";
       message: string;
-      exclaveId?: string;
+      /** Echo of the request's reqId, when it carried a usable one. */
+      reqId?: AdminReqId;
     }
   | { type: "pong"; ts: number | null; serverTime: string };
 
@@ -175,9 +191,10 @@ export interface OpLogEntry {
 }
 
 /**
- * Runtime guard for ops-log rows crossing the wire (`logs.page` /
- * `logs.entry`). Checks every field the logs table dereferences; a row with
- * a missing or wrongly-typed field is dropped rather than rendered half-wide.
+ * Runtime guard for ops-log rows crossing the wire (REST pages and the
+ * `logs.entry` tail). Checks every field the logs table dereferences; a row
+ * with a missing or wrongly-typed field is dropped rather than rendered
+ * half-wide.
  */
 export function isOpLogEntry(value: unknown): value is OpLogEntry {
   if (value === null || typeof value !== "object") return false;

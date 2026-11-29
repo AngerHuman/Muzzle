@@ -1,10 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
-  ADMIN_REQUEST_WINDOW_MS,
-  ADMIN_REQUESTS_PER_WINDOW,
+  ADMIN_RESYNC_MIN_INTERVAL_MS,
   parseAdminRequest,
-  pruneWindow,
-  windowExceeded,
+  REQ_ID_MAX_CHARS,
 } from "./admin-requests";
 
 describe("parseAdminRequest", () => {
@@ -12,6 +10,17 @@ describe("parseAdminRequest", () => {
     expect(parseAdminRequest({ type: "resync", junk: [1, 2] })).toEqual({
       ok: true,
       request: { kind: "resync" },
+    });
+  });
+
+  test("resync echoes a reqId so the client can correlate the snapshot", () => {
+    expect(parseAdminRequest({ type: "resync", reqId: 7 })).toEqual({
+      ok: true,
+      request: { kind: "resync", reqId: 7 },
+    });
+    expect(parseAdminRequest({ type: "resync", reqId: "tab-2" })).toEqual({
+      ok: true,
+      request: { kind: "resync", reqId: "tab-2" },
     });
   });
 
@@ -23,116 +32,81 @@ describe("parseAdminRequest", () => {
     expect(parseAdminRequest({})).toBeNull();
   });
 
-  test("sessions.get accepts an id within bounds", () => {
-    expect(parseAdminRequest({ type: "sessions.get", exclaveId: "ex_1" })).toEqual({
+  test("the removed RPC frames are now unknown, not errors", () => {
+    // Paging and session history moved to REST; an old cached bundle sending
+    // them must be ignored, never answered with an error it cannot use.
+    expect(parseAdminRequest({ type: "sessions.get", exclaveId: "ex_1" })).toBeNull();
+    expect(parseAdminRequest({ type: "logs.subscribe", limit: 200 })).toBeNull();
+    expect(parseAdminRequest({ type: "logs.more", before: 10 })).toBeNull();
+  });
+
+  test("logs.watch accepts the full filter and treats null/empty as all", () => {
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: "ex_1", status: "err" })).toEqual({
       ok: true,
-      request: { kind: "sessions.get", exclaveId: "ex_1" },
+      request: { kind: "logs.watch", filter: { exclaveId: "ex_1", status: "err" } },
+    });
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: "", status: null })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: {} },
+    });
+    expect(parseAdminRequest({ type: "logs.watch" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: {} },
+    });
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: null, reqId: "w1" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: {}, reqId: "w1" },
     });
   });
 
-  test("sessions.get requires a bounded string id", () => {
-    for (const exclaveId of [undefined, null, 42, "", " ".repeat(129), {}, []]) {
-      const parsed = parseAdminRequest({ type: "sessions.get", exclaveId });
-      expect(parsed).toMatchObject({ ok: false, for: "sessions.get", code: "bad_request" });
-    }
-  });
-
-  test('logs.subscribe treats null/empty exclaveId as "all exclaves"', () => {
-    expect(parseAdminRequest({ type: "logs.subscribe", exclaveId: "", status: null })).toEqual({
-      ok: true,
-      request: { kind: "logs.subscribe", filter: {}, limit: 200 },
-    });
-    expect(parseAdminRequest({ type: "logs.subscribe" })).toEqual({
-      ok: true,
-      request: { kind: "logs.subscribe", filter: {}, limit: 200 },
-    });
-  });
-
-  test("logs.subscribe rejects unknown status and out-of-range limits", () => {
+  test("logs.watch rejects unknown status and malformed ids", () => {
     const rejects: Record<string, unknown>[] = [
-      { type: "logs.subscribe", status: "pending" },
-      { type: "logs.subscribe", limit: "10" },
-      { type: "logs.subscribe", limit: 0 },
-      { type: "logs.subscribe", limit: 501 },
-      { type: "logs.subscribe", limit: 1.5 },
-      { type: "logs.subscribe", exclaveId: 42 },
+      { type: "logs.watch", status: "pending" },
+      { type: "logs.watch", status: 1 },
+      { type: "logs.watch", exclaveId: 42 },
+      { type: "logs.watch", exclaveId: " ".repeat(129) },
     ];
     for (const payload of rejects) {
       expect(parseAdminRequest(payload)).toMatchObject({
         ok: false,
-        for: payload.type,
+        for: "logs.watch",
         code: "bad_request",
       });
     }
   });
 
-  test("logs.subscribe accepts a full valid filter", () => {
-    expect(
-      parseAdminRequest({
-        type: "logs.subscribe",
-        exclaveId: "ex_1",
-        status: "err",
-        limit: 50,
-      }),
-    ).toEqual({
-      ok: true,
-      request: {
-        kind: "logs.subscribe",
-        filter: { exclaveId: "ex_1", status: "err" },
-        limit: 50,
-      },
-    });
-  });
-
-  test("logs.more requires a positive integer cursor and inherits its limit", () => {
-    for (const before of [undefined, null, 0, -1, "5", 1.5]) {
-      expect(parseAdminRequest({ type: "logs.more", before })).toMatchObject({
-        ok: false,
-        for: "logs.more",
-        code: "bad_request",
-      });
-    }
-    expect(parseAdminRequest({ type: "logs.more", before: 4211 })).toEqual({
-      ok: true,
-      request: { kind: "logs.more", before: 4211, limit: undefined },
-    });
-    expect(parseAdminRequest({ type: "logs.more", before: 4211, limit: "200" })).toMatchObject({
+  test("logs.watch echoes a usable reqId on a rejected filter", () => {
+    expect(parseAdminRequest({ type: "logs.watch", status: "nope", reqId: 9 })).toEqual({
       ok: false,
+      for: "logs.watch",
       code: "bad_request",
+      message: 'logs.watch status must be "ok" or "err".',
+      reqId: 9,
     });
   });
 
-  test("logs.unsubscribe parses", () => {
-    expect(parseAdminRequest({ type: "logs.unsubscribe" })).toEqual({
+  test("logs.unwatch parses and needs nothing else", () => {
+    expect(parseAdminRequest({ type: "logs.unwatch" })).toEqual({
       ok: true,
-      request: { kind: "logs.unsubscribe" },
+      request: { kind: "logs.unwatch" },
     });
   });
 
-  test("an unknown type is ignored, not an error", () => {
-    expect(parseAdminRequest({ type: "exclave.subscribe" })).toBeNull();
-    expect(parseAdminRequest({ type: "ping" })).toBeNull();
-    expect(parseAdminRequest({})).toBeNull();
-  });
-});
-
-describe("admin request rate window", () => {
-  test("pruneWindow drops entries that fell out of the window", () => {
-    const now = 1_000_000;
-    const inside = now - ADMIN_REQUEST_WINDOW_MS + 1;
-    const outside = now - ADMIN_REQUEST_WINDOW_MS;
-    expect(pruneWindow([outside, inside, now], now)).toEqual([inside, now]);
-  });
-
-  test("pruneWindow keeps the same array when nothing expired", () => {
-    const now = 1_000_000;
-    const timestamps = [now - 10, now - 5];
-    expect(pruneWindow(timestamps, now)).toBe(timestamps);
+  test("a malformed reqId is a bad_request answered without an echo", () => {
+    const bad: unknown[] = [{}, [], 1.5, -1, "", "x".repeat(REQ_ID_MAX_CHARS + 1), true, null];
+    for (const reqId of [undefined, ...bad]) {
+      const payload = { type: "resync", ...(reqId === undefined ? {} : { reqId }) };
+      const parsed = parseAdminRequest(payload);
+      if (reqId === undefined || reqId === null) {
+        expect(parsed).toEqual({ ok: true, request: { kind: "resync" } });
+        continue;
+      }
+      expect(parsed).toMatchObject({ ok: false, for: "resync", code: "bad_request" });
+      expect(parsed && "reqId" in parsed ? parsed.reqId : undefined).toBeUndefined();
+    }
   });
 
-  test("windowExceeded trips at the configured cap", () => {
-    const stamps = Array.from({ length: ADMIN_REQUESTS_PER_WINDOW }, (_unused, index) => index);
-    expect(windowExceeded(stamps.slice(0, -1))).toBe(false);
-    expect(windowExceeded(stamps)).toBe(true);
+  test("resync throttle is a positive window", () => {
+    expect(ADMIN_RESYNC_MIN_INTERVAL_MS).toBeGreaterThan(0);
   });
 });

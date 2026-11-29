@@ -24,9 +24,9 @@ export interface WsRoleHandler {
 export function createHubWsHandler(deps: HubWsHandlerDeps): Bun.WebSocketHandler<SocketData> {
   return {
     data: {} as SocketData,
-    // Admin inbound frames are small requests (`resync`, `sessions.get`,
-    // `logs.more`): 64 KiB is generous headroom, and oversize garbage gets
-    // a clean 1009 close instead of an unbounded per-frame JSON.parse.
+    // Admin inbound frames are small requests (`resync`, `logs.watch`):
+    // 64 KiB is generous headroom, and oversize garbage gets a clean 1009
+    // close instead of an unbounded per-frame JSON.parse.
     maxPayloadLength: 65_536,
     open: (ws) => withSocketContext(ws, () => deps.admin.open(ws)),
     message: (ws, message) => withSocketContext(ws, () => deps.admin.message(ws, message)),

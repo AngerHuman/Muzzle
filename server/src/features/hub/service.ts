@@ -9,13 +9,7 @@ import {
   type PresenceSource,
   recordConflict,
 } from "../exclaves";
-import {
-  insertOpLog,
-  listOpLogsPage,
-  matchesLogFilter,
-  type OpLogFilter,
-  type OpLogRecord,
-} from "../logs";
+import { insertOpLog, matchesLogFilter, type OpLogRecord } from "../logs";
 import {
   closeAllOpenSessions,
   closeOpenExclaveSessions,
@@ -28,10 +22,10 @@ import {
 } from "../sessions";
 import { getStats } from "../stats";
 import {
-  ADMIN_SESSIONS_LIMIT,
+  ADMIN_RESYNC_MIN_INTERVAL_MS,
+  type AdminLogFilter,
+  type AdminReqId,
   parseAdminRequest,
-  pruneWindow,
-  windowExceeded,
 } from "./admin-requests";
 import type {
   AdminChannel,
@@ -43,18 +37,13 @@ import type {
 } from "./ports";
 import type { CloseReason } from "./types";
 
-/** Per-channel admin bookkeeping: liveness, the request rate window, logs. */
-interface LogSubscription {
-  filter: OpLogFilter;
-  limit: number;
-}
-
+/** Per-channel admin bookkeeping: liveness, the resync floor, the log tail. */
 interface AdminState {
   lastActivity: number;
-  /** Timestamps of recognized request frames inside the sliding window. */
-  requests: number[];
-  /** Active log tail subscription; null when the channel never subscribed. */
-  logs: LogSubscription | null;
+  /** Last accepted `resync`; a snapshot read must not become a SQL loop. */
+  lastResyncAt: number;
+  /** Active log tail filter; null when the channel never watched / unwatched. */
+  logs: AdminLogFilter | null;
 }
 
 /**
@@ -327,13 +316,13 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     this.finishDisconnection(connection.identity.exclaveId, connection.sessionId, reason);
   }
 
-  subscribe(channel: AdminChannel): void {
+  subscribe(channel: AdminChannel, reqId?: AdminReqId): void {
     this.adminChannels.set(channel, {
       lastActivity: Date.now(),
-      requests: [],
+      lastResyncAt: 0,
       logs: null,
     });
-    this.sendSnapshot(channel);
+    this.sendSnapshot(channel, reqId);
   }
 
   unsubscribe(channel: AdminChannel): void {
@@ -342,52 +331,46 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
   /**
    * Request frames from the admin transport. Parsing and bounds live in
-   * `admin-requests.ts`; this is routing, data reads and honest errors.
-   * Unknown types were already dropped by the parser (`null`) — they neither
-   * consume the rate window nor produce a reply.
+   * `admin-requests.ts`; this is routing, state changes and honest errors.
+   * Unknown types were already dropped by the parser (`null`) — they never
+   * produce a reply and never re-arm a lost channel.
+   *
+   * The surface is three verbs: `resync` (a fresh snapshot floor), `logs.watch`
+   * (a tail filter) and `logs.unwatch`. Pagination and session history are
+   * REST reads, so no request here returns rows.
    */
   request(channel: AdminChannel, payload: Record<string, unknown>): void {
     const parsed = parseAdminRequest(payload);
-    // Unknown types were dropped by the parser: they neither re-arm a lost
-    // channel nor consume the rate window (the docs promise re-subscribe
-    // only for recognized requests).
     if (!parsed) return;
+
+    // Nothing to stop on a dead channel: unwatch must not resurrect it with
+    // a snapshot nobody consumes.
+    if (parsed.ok && parsed.request.kind === "logs.unwatch") {
+      const current = this.adminChannels.get(channel);
+      if (current) current.logs = null;
+      return;
+    }
 
     let state = this.adminChannels.get(channel);
     if (!state) {
       // The transport forwards only frames from subscribed channels; a lost
-      // state means an earlier failure evicted this one. Re-arm (the
-      // subscribe sends its snapshot baseline) and then answer the request
-      // normally — silence would strand the consumer that asked. For
-      // `resync` the fresh baseline IS the answer: no duplicate snapshot.
-      this.subscribe(channel);
+      // state means an earlier failed send evicted this one. Re-arm: the
+      // fresh snapshot carries this request's reqId, so it *is* the answer to
+      // a `resync`. Any other recognized request is applied on the re-armed
+      // state below — silence would strand the caller.
+      const reqId = parsed.ok
+        ? parsed.request.kind === "logs.unwatch"
+          ? undefined
+          : parsed.request.reqId
+        : parsed.reqId;
+      this.subscribe(channel, reqId);
       state = this.adminChannels.get(channel);
       if (!state) return;
-      if (parsed.ok && parsed.request.kind === "resync") return;
+      if (parsed.ok && parsed.request.kind === "resync") {
+        state.lastResyncAt = Date.now();
+        return;
+      }
     }
-
-    // A plausible id on a rejected frame is echoed back so the client can
-    // route the error to the consumer that asked (the guard matches by id).
-    // Garbage longer than the id bound is not worth echoing.
-    const echo =
-      typeof payload.exclaveId === "string" && payload.exclaveId.length <= 128
-        ? payload.exclaveId
-        : undefined;
-    const now = Date.now();
-    state.requests = pruneWindow(state.requests, now);
-    // Every recognized request consumes the window, valid or not: a buggy
-    // client must not turn a UI loop into a SQLite loop.
-    if (windowExceeded(state.requests)) {
-      this.respond(channel, {
-        type: "admin.error",
-        for: String(payload.type),
-        code: "rate_limited",
-        message: "Too many admin requests. Slow down.",
-        ...(echo === undefined ? {} : { exclaveId: echo }),
-      });
-      return;
-    }
-    state.requests.push(now);
 
     if (!parsed.ok) {
       this.respond(channel, {
@@ -395,100 +378,44 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
         for: parsed.for,
         code: parsed.code,
         message: parsed.message,
-        ...(echo === undefined ? {} : { exclaveId: echo }),
+        ...(parsed.reqId === undefined ? {} : { reqId: parsed.reqId }),
       });
       return;
     }
 
     switch (parsed.request.kind) {
-      case "resync":
-        this.sendSnapshot(channel);
-        return;
-      case "sessions.get": {
-        const { exclaveId } = parsed.request;
-        // The WS equivalent of the REST 404: "this exclave no longer exists"
-        // must not masquerade as "no sessions recorded".
-        if (!getExclaveRecord(this.db, exclaveId, this)) {
+      case "resync": {
+        const now = Date.now();
+        if (now - state.lastResyncAt < ADMIN_RESYNC_MIN_INTERVAL_MS) {
           this.respond(channel, {
             type: "admin.error",
-            for: "sessions.get",
-            code: "not_found",
-            message: "Exclave not found.",
-            exclaveId,
+            for: "resync",
+            code: "rate_limited",
+            message: "Too many resync requests. Slow down.",
+            ...(parsed.request.reqId === undefined ? {} : { reqId: parsed.request.reqId }),
           });
           return;
         }
-        this.respond(channel, {
-          type: "sessions.snapshot",
-          exclaveId,
-          sessions: listSessions(this.db, { exclaveId, limit: ADMIN_SESSIONS_LIMIT }),
-        });
+        state.lastResyncAt = now;
+        this.sendSnapshot(channel, parsed.request.reqId);
         return;
       }
-      case "logs.subscribe": {
-        // Register the tail first, then read the page, in the same
-        // synchronous turn: no insert can slip between them, so the page is
-        // a seamless baseline for the live entries that follow. A filter
-        // change replaces the subscription wholesale.
-        state.logs = { filter: parsed.request.filter, limit: parsed.request.limit };
-        this.sendLogPage(channel, state.logs);
+      case "logs.watch":
+        // Fire-and-forget: the tail starts, no answer frame is owed. A filter
+        // change replaces the previous one wholesale.
+        state.logs = parsed.request.filter;
         return;
-      }
-      case "logs.more": {
-        if (!state.logs) {
-          this.respond(channel, {
-            type: "admin.error",
-            for: "logs.more",
-            code: "bad_request",
-            message: "logs.more requires an active logs subscription.",
-          });
-          return;
-        }
-        this.sendLogPage(channel, state.logs, parsed.request.before, parsed.request.limit);
-        return;
-      }
-      case "logs.unsubscribe":
+      case "logs.unwatch":
         state.logs = null;
         return;
     }
   }
 
-  /** One page of the ops log for a subscribed channel, newest first. */
-  private sendLogPage(
-    channel: AdminChannel,
-    subscription: LogSubscription,
-    before?: number,
-    limitOverride?: number,
-  ): void {
-    const limit = limitOverride ?? subscription.limit;
-    const page = listOpLogsPage(this.db, subscription.filter, { before, limit });
-    const last = page.entries[page.entries.length - 1];
-    // The filter rides along as identity: a page drafted for an older
-    // subscription must not be applied under a newer filter's label, and
-    // its cursor does not describe that table either. `before` echoes what
-    // kind of answer this is: null = the baseline of a fresh subscription
-    // (the client replaces its table — merging a baseline over old rows
-    // would leave a silent gap where the disconnect lost entries),
-    // a number = an older page (merged, never replaces).
-    const ok = channel.send({
-      type: "logs.page",
-      filter: {
-        exclaveId: subscription.filter.exclaveId ?? null,
-        status: subscription.filter.status ?? null,
-      },
-      before: before ?? null,
-      entries: page.entries,
-      oldestId: page.entries.length > 0 ? (last?.id ?? null) : null,
-      hasMore: page.hasMore,
-    });
-    if (!ok) this.evictChannel(channel);
-  }
-
   /** Live tail: one stored record to every channel whose filter matches. */
   private broadcastLogEntry(entry: OpLogRecord): void {
     for (const [channel, state] of Array.from(this.adminChannels)) {
-      const subscription = state.logs;
-      if (!subscription || !matchesLogFilter(subscription.filter, entry)) continue;
+      const filter = state.logs;
+      if (!filter || !matchesLogFilter(filter, entry)) continue;
       if (!channel.send({ type: "logs.entry", entry })) this.evictChannel(channel);
     }
   }
@@ -598,12 +525,13 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     }
   }
 
-  private sendSnapshot(channel: AdminChannel): void {
+  private sendSnapshot(channel: AdminChannel, reqId?: AdminReqId): void {
     const ok = channel.send({
       type: "snapshot",
       stats: getStats(this.db, this.connectedExclaveCount()),
       exclaves: listExclaves(this.db, this),
       sessions: listSessions(this.db, { limit: 100 }),
+      ...(reqId === undefined ? {} : { reqId }),
     });
     if (!ok) this.evictChannel(channel);
   }

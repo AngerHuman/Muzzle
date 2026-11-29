@@ -38,6 +38,8 @@ export interface OpLogFilter {
   exclaveId?: string;
   method?: string;
   status?: OpLogStatus;
+  /** Exclusive cursor: rows with a greater id are excluded (older pages). */
+  before?: number;
   limit?: number;
 }
 
@@ -172,41 +174,10 @@ export function listOpLogs(db: Database, filter: OpLogFilter = {}): OpLogRecord[
   return (db.query(sql).all(...values) as OpLogRow[]).map(toOpLogRecord);
 }
 
-export interface OpLogPage {
-  entries: OpLogRecord[];
-  /** Older rows exist beyond this page (the cursor `oldestId` can go back). */
-  hasMore: boolean;
-}
-
 /**
- * Newest-first page for the admin log tail: optionally bounded by
- * `before` (id strictly greater rows are excluded — the cursor is exclusive,
- * so pages never duplicate their boundary row). `hasMore` comes from fetching
- * `limit + 1`, not from an extra count query.
- */
-export function listOpLogsPage(
-  db: Database,
-  filter: OpLogFilter,
-  opts: { before?: number; limit: number },
-): OpLogPage {
-  const { clauses, values } = filterClauses(filter);
-  if (opts.before !== undefined) {
-    clauses.push("l.id < ?");
-    values.push(opts.before);
-  }
-  const sql = `${OPS_LOG_SELECT} ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
-    ORDER BY l.id DESC LIMIT ?`;
-  values.push(opts.limit + 1);
-
-  const rows = (db.query(sql).all(...values) as OpLogRow[]).map(toOpLogRecord);
-  const hasMore = rows.length > opts.limit;
-  return { entries: hasMore ? rows.slice(0, opts.limit) : rows, hasMore };
-}
-
-/**
- * The one filter predicate shared by the page query and the live tail: an
- * entry that would survive `listOpLogsPage` with the same filter must pass
- * this check, and vice versa.
+ * The one filter predicate shared by the REST page and the live tail: an
+ * entry that would survive a REST read with the same filter must pass this
+ * check, and vice versa.
  */
 export function matchesLogFilter(filter: OpLogFilter, entry: OpLogRecord): boolean {
   if (filter.exclaveId !== undefined && entry.exclaveId !== filter.exclaveId) return false;
@@ -239,6 +210,10 @@ function filterClauses(filter: OpLogFilter): {
   if (filter.status !== undefined) {
     clauses.push("l.status = ?");
     values.push(filter.status);
+  }
+  if (filter.before !== undefined) {
+    clauses.push("l.id < ?");
+    values.push(filter.before);
   }
 
   return { clauses, values };

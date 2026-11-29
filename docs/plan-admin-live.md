@@ -1,5 +1,13 @@
 # Admin-live (M2.5) — WebSocket-driven reads for the operator console
 
+> **Superseded in part by `plan-admin-live-rethink.md`.** The log tail and the
+> admin request surface were simplified after review: log history is paged over
+> REST and only the live tail rides the socket; session history is a REST read;
+> requests correlate by `reqId` instead of echoed payload identity. Sections
+> 4.4–4.7, 6.1, 6.3, 6.5 and the test matrix below describe the _original_
+> shipped design and are kept as the record of that iteration. Everything about
+> the socket lifecycle, phases, presence and hard delete is unchanged.
+
 > **Implementation plan.** Target: `feat/exclave-ui` @ `742ab02`. Owner-approved
 > direction: the Exclaves page reads exclusively from the admin hub once a
 > snapshot has landed; REST stays for commands (`POST /api/exclaves/build`,
@@ -61,16 +69,16 @@ timestamps.
 
 ## 3. Current state (verified in this tree)
 
-| Fact | Where |
-| --- | --- |
-| Admin inbound frames reach **only** `AdminWsTransport.message`, which calls `heartbeat()` and answers `ping`; every other type is silently dropped and never reaches `Hub.message()`. | `server/src/features/hub/transport-ws-admin.ts:83-96` |
-| The hub pings admin sockets every `heartbeatIntervalMs` (30 s) and sweeps a silent channel after `sessionTimeoutMs` (90 s) with close `4408`. | `server/src/features/hub/service.ts:336-360`, `server/src/core/config.ts:115-118` |
-| The client pings every 30 s and has no pong timeout; a half-open TCP socket is only noticed when the browser eventually fires `onclose`. | `web/src/shared/admin-events.ts:66-95` |
-| `ops_log.id` is `INTEGER PRIMARY KEY AUTOINCREMENT` — monotonic and safe as a pagination cursor. | `server/src/core/db.ts:18-30` |
-| `GET /api/logs` returns newest-first, default 200, max 1000; `status`/`limit` are validated, not guessed. | `server/src/features/logs/service.ts:15-45` |
+| Fact                                                                                                                                                                                            | Where                                                                                        |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Admin inbound frames reach **only** `AdminWsTransport.message`, which calls `heartbeat()` and answers `ping`; every other type is silently dropped and never reaches `Hub.message()`.           | `server/src/features/hub/transport-ws-admin.ts:83-96`                                        |
+| The hub pings admin sockets every `heartbeatIntervalMs` (30 s) and sweeps a silent channel after `sessionTimeoutMs` (90 s) with close `4408`.                                                   | `server/src/features/hub/service.ts:336-360`, `server/src/core/config.ts:115-118`            |
+| The client pings every 30 s and has no pong timeout; a half-open TCP socket is only noticed when the browser eventually fires `onclose`.                                                        | `web/src/shared/admin-events.ts:66-95`                                                       |
+| `ops_log.id` is `INTEGER PRIMARY KEY AUTOINCREMENT` — monotonic and safe as a pagination cursor.                                                                                                | `server/src/core/db.ts:18-30`                                                                |
+| `GET /api/logs` returns newest-first, default 200, max 1000; `status`/`limit` are validated, not guessed.                                                                                       | `server/src/features/logs/service.ts:15-45`                                                  |
 | Hard delete calls `runtime.revokeExclave(id)`, which broadcasts `exclave.revoked` **with a record whose `status` is still `"active"`** (the row is deleted, not revoked), then deletes the row. | `server/src/features/exclaves/routes.ts:196-205`, `server/src/features/hub/service.ts:82-91` |
-| Build does not broadcast anything; other tabs learn about a new exclave only via REST Refresh. | `server/src/features/exclaves/routes.ts:99-154` |
-| `web/src/shared/types.ts` already carries the frozen admin union and the full-shape `isExclaveRecord` guard. | `web/src/shared/types.ts:53-87` |
+| Build does not broadcast anything; other tabs learn about a new exclave only via REST Refresh.                                                                                                  | `server/src/features/exclaves/routes.ts:99-154`                                              |
+| `web/src/shared/types.ts` already carries the frozen admin union and the full-shape `isExclaveRecord` guard.                                                                                    | `web/src/shared/types.ts:53-87`                                                              |
 
 The hard-delete event is not just imprecise — it is a lie the client cannot
 detect (`type: "exclave.revoked"` with `status: "active"`). M2.5 replaces it
@@ -115,9 +123,11 @@ same cookie/Bearer/Basic identity as the subscribe.
 ```json
 {
   "type": "snapshot",
-  "stats": { "exclaves": { "total": 4, "active": 3, "revoked": 1, "connected": 1 },
-             "secrets": { "total": 6 },
-             "sessions": { "active": 1, "total": 3 } },
+  "stats": {
+    "exclaves": { "total": 4, "active": 3, "revoked": 1, "connected": 1 },
+    "secrets": { "total": 6 },
+    "sessions": { "active": 1, "total": 3 }
+  },
   "exclaves": [],
   "sessions": []
 }
@@ -141,8 +151,13 @@ one client guard, one baseline code path.
 ```
 
 ```json
-{ "type": "admin.error", "for": "sessions.get", "code": "not_found",
-  "message": "Exclave not found.", "exclaveId": "ex_1a2b3c4d" }
+{
+  "type": "admin.error",
+  "for": "sessions.get",
+  "code": "not_found",
+  "message": "Exclave not found.",
+  "exclaveId": "ex_1a2b3c4d"
+}
 ```
 
 - `exclave` is the same full `ExclaveRecord` the REST list returns (masked
@@ -165,15 +180,15 @@ Parsing lives in a pure module (`server/src/features/hub/admin-requests.ts`) so
 it is unit-testable without a server. A frame is only acted on when every field
 it uses is valid; nothing is coerced.
 
-| Frame | Accepted | Rejected → `admin.error` |
-| --- | --- | --- |
-| `resync` | any extra fields ignored | — |
-| `sessions.get` | `exclaveId`: string, 1..128 chars | `bad_request` |
-| `logs.subscribe` | `exclaveId`: absent, `null`, `""` or string 1..128; `status`: absent or `"ok"`/`"err"`; `limit`: absent or integer 1..500 (default 200) | `bad_request` |
-| `logs.more` | `before`: integer ≥ 1; `limit`: absent or integer 1..500 (default = the channel's subscribed limit) | `bad_request`; `bad_request` when the channel has no active subscription |
-| `logs.unsubscribe` | — | — |
-| unknown `type` | ignored silently, no reply | — |
-| non-JSON / non-object frame | ignored silently | — |
+| Frame                       | Accepted                                                                                                                                | Rejected → `admin.error`                                                 |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `resync`                    | any extra fields ignored                                                                                                                | —                                                                        |
+| `sessions.get`              | `exclaveId`: string, 1..128 chars                                                                                                       | `bad_request`                                                            |
+| `logs.subscribe`            | `exclaveId`: absent, `null`, `""` or string 1..128; `status`: absent or `"ok"`/`"err"`; `limit`: absent or integer 1..500 (default 200) | `bad_request`                                                            |
+| `logs.more`                 | `before`: integer ≥ 1; `limit`: absent or integer 1..500 (default = the channel's subscribed limit)                                     | `bad_request`; `bad_request` when the channel has no active subscription |
+| `logs.unsubscribe`          | —                                                                                                                                       | —                                                                        |
+| unknown `type`              | ignored silently, no reply                                                                                                              | —                                                                        |
+| non-JSON / non-object frame | ignored silently                                                                                                                        | —                                                                        |
 
 An unknown `exclaveId` in `sessions.get` answers `admin.error` with
 `code: "not_found"` — the WS equivalent of the REST `404`, so the dialog can say
@@ -232,7 +247,7 @@ request order because the handler is synchronous — the client may therefore ke
 "last reply wins" per `exclaveId` without a request id. If the handler ever
 becomes async, a request id must be added first (documented invariant).
 
-**Logs.** `logs.subscribe` registers the filter and *then* reads the page in the
+**Logs.** `logs.subscribe` registers the filter and _then_ reads the page in the
 same turn, and sends the page last. No insert can interleave, so the page is a
 seamless baseline for the tail. When the filter changes, the new page replaces
 the list; any `logs.entry` that was already queued belongs to the old filter and
@@ -379,8 +394,8 @@ validated request surface (`resync`, `sessions.get`, `logs.*`).
 
 ```ts
 export interface ExclaveRuntime extends PresenceSource {
-  revokeExclave(exclaveId: string): void;   // soft revoke (unchanged)
-  evictExclave(exclaveId: string): void;    // hard delete: kick only
+  revokeExclave(exclaveId: string): void; // soft revoke (unchanged)
+  evictExclave(exclaveId: string): void; // hard delete: kick only
   exclaveCreated(record: ExclaveRecord): void;
   exclaveDeleted(exclaveId: string): void;
 }
@@ -446,8 +461,8 @@ close-code table):
 
 ```ts
 export interface AdminEventsOptions {
-  pingIntervalMs?: number;      // 30_000
-  pongTimeoutMs?: number;       // 2 × pingIntervalMs (60_000)
+  pingIntervalMs?: number; // 30_000
+  pongTimeoutMs?: number; // 2 × pingIntervalMs (60_000)
   reconnectDelayMs?: (attempt: number) => number; // test seam; default capped jitter
 }
 
@@ -520,7 +535,7 @@ State model (replaces `wsBaseline`):
 ```ts
 type Phase = "connecting" | "live" | "degraded";
 const [phase, setPhase] = useState<Phase>("connecting");
-const phaseRef = useRef<Phase>("connecting");   // read at apply time, written with setPhase
+const phaseRef = useRef<Phase>("connecting"); // read at apply time, written with setPhase
 const eventsRef = useRef<AdminEventsHandle | null>(null);
 const sessionListeners = useRef(new Set<(event: AdminEvent) => void>());
 const [resyncing, setResyncing] = useState(false);
@@ -528,11 +543,11 @@ const [resyncing, setResyncing] = useState(false);
 
 Writers per phase — no overlap possible:
 
-| Phase | Who may write `exclaves` |
-| --- | --- |
-| `connecting` (no snapshot yet on this mount) | one REST cold-start `GET /api/exclaves`, applied only if `phaseRef.current === "connecting"` |
+| Phase                                                | Who may write `exclaves`                                                                                                             |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `connecting` (no snapshot yet on this mount)         | one REST cold-start `GET /api/exclaves`, applied only if `phaseRef.current === "connecting"`                                         |
 | `live` (snapshot received on the current connection) | `snapshot`, `exclave.created`, `exclave.deleted`, `exclave.connected`, `exclave.disconnected`, `exclave.revoked`, `session.conflict` |
-| `degraded` (had a baseline, socket down) | only an explicit Refresh → REST `GET`, which keeps the phase `degraded` |
+| `degraded` (had a baseline, socket down)             | only an explicit Refresh → REST `GET`, which keeps the phase `degraded`                                                              |
 
 Transitions: `connecting --snapshot--> live`; `live --onStatus(false)--> degraded`;
 `degraded --snapshot--> live`. `onStatus(true)` alone never sets `live` — only a
@@ -694,121 +709,121 @@ Every new behaviour has a named test; a removed guard must fail a named test.
 
 ### 8.1 Server unit — `server/src/features/hub/admin-requests.test.ts` (new)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `resync is accepted with any extra fields` | lenient on unknown fields | the parser starts rejecting forward-compatible frames |
-| `unknown request types are ignored, not answered` | deny-by-default (`null`, no error frame) | a typo in the client turns into an error storm |
-| `sessions.get requires a bounded string id` | id type/length validation | `exclaveId: 42` or a 10 KB id reaches SQL |
-| `logs.subscribe rejects unknown status and out-of-range limits` | status enum, 1..500, integer-only | `limit: "10"`, `0`, `501`, `1.5` are coerced/clamped |
-| `logs.subscribe treats null/empty exclaveId as "all exclaves"` | filter normalisation | `""` becomes a filter that matches nothing |
-| `logs.more requires a positive integer cursor` | `before ≥ 1` | `before: 0` silently pages from the top |
-| `logs.more defaults its limit to the subscribed limit` | limit inheritance | `more` suddenly returns 200 while the page was 50 |
+| Test                                                            | Guards                                   | Fails if                                              |
+| --------------------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------- |
+| `resync is accepted with any extra fields`                      | lenient on unknown fields                | the parser starts rejecting forward-compatible frames |
+| `unknown request types are ignored, not answered`               | deny-by-default (`null`, no error frame) | a typo in the client turns into an error storm        |
+| `sessions.get requires a bounded string id`                     | id type/length validation                | `exclaveId: 42` or a 10 KB id reaches SQL             |
+| `logs.subscribe rejects unknown status and out-of-range limits` | status enum, 1..500, integer-only        | `limit: "10"`, `0`, `501`, `1.5` are coerced/clamped  |
+| `logs.subscribe treats null/empty exclaveId as "all exclaves"`  | filter normalisation                     | `""` becomes a filter that matches nothing            |
+| `logs.more requires a positive integer cursor`                  | `before ≥ 1`                             | `before: 0` silently pages from the top               |
+| `logs.more defaults its limit to the subscribed limit`          | limit inheritance                        | `more` suddenly returns 200 while the page was 50     |
 
 ### 8.2 Server unit — `server/src/features/logs/logs.test.ts` (extend)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `insertOpLog returns the stored record with the joined name` | live-entry shape parity with REST | `logs.entry` loses `exclaveName` or `paramsTruncated` |
-| `listOpLogsPage is newest-first and honours before` | cursor pagination | `before` is applied as `<=` and duplicates the boundary row |
-| `listOpLogsPage reports hasMore with limit+1` | honest truncation | the last page shows "Load more" forever |
-| `matchesLogFilter mirrors the SQL filter` | one predicate for page and tail | the tail delivers entries the page would have filtered out |
+| Test                                                         | Guards                            | Fails if                                                    |
+| ------------------------------------------------------------ | --------------------------------- | ----------------------------------------------------------- |
+| `insertOpLog returns the stored record with the joined name` | live-entry shape parity with REST | `logs.entry` loses `exclaveName` or `paramsTruncated`       |
+| `listOpLogsPage is newest-first and honours before`          | cursor pagination                 | `before` is applied as `<=` and duplicates the boundary row |
+| `listOpLogsPage reports hasMore with limit+1`                | honest truncation                 | the last page shows "Load more" forever                     |
+| `matchesLogFilter mirrors the SQL filter`                    | one predicate for page and tail   | the tail delivers entries the page would have filtered out  |
 
 ### 8.3 Server integration — `server/test/ws.test.ts` (extend `admin WebSocket`)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `resync re-reads the fleet, not the subscribe snapshot` | resync is a fresh read | the hub caches or replays the old snapshot |
-| `exclave.created is broadcast on build` | build hook | another tab never sees a new exclave |
-| `hard delete broadcasts exclave.deleted and no revoked` | delete sequence | the fake `revoked`(status `active`) event returns |
-| `soft revoke still broadcasts exclave.revoked` | revoke path untouched | the split breaks the existing contract |
-| `delete kicks the live socket and broadcasts no disconnected` | evict-before-delete ordering | a deleted row is resurrected in the UI by a late event |
-| `sessions.get answers only the requested exclave` | per-id query | sessions of another exclave leak into the dialog |
-| `sessions.get on an unknown exclave is admin.error/not_found` | not-found path | an empty list masquerades as "no sessions yet" |
-| `malformed admin requests are rejected and the socket survives` | validation + no close | a bad frame kills the feed |
-| `unknown admin frames are ignored and ping still answers` | deny-by-default | unknown types are answered or close the socket |
-| `the admin request window rate-limits a flood` | 20/10 s window | a UI loop can hammer SQLite |
-| `logs.subscribe pages, then tails new entries` | subscribe atomicity + tail | the first entry after subscribe is lost |
-| `logs.subscribe filters by exclave and status` | live filter | another exclave's ops appear in a filtered tab |
-| `logs.more pages backwards with an honest hasMore` | pagination | the client can never reach older rows |
-| `logs.more without a subscription is bad_request` | state precondition | a stray `more` queries the whole table |
-| `logs.unsubscribe stops the tail` | unsubscribe | frames keep arriving after leaving the tab |
-| `a live log entry carries the stored params text` | record parity | the tail re-serialises or un-truncates params |
+| Test                                                            | Guards                       | Fails if                                               |
+| --------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------ |
+| `resync re-reads the fleet, not the subscribe snapshot`         | resync is a fresh read       | the hub caches or replays the old snapshot             |
+| `exclave.created is broadcast on build`                         | build hook                   | another tab never sees a new exclave                   |
+| `hard delete broadcasts exclave.deleted and no revoked`         | delete sequence              | the fake `revoked`(status `active`) event returns      |
+| `soft revoke still broadcasts exclave.revoked`                  | revoke path untouched        | the split breaks the existing contract                 |
+| `delete kicks the live socket and broadcasts no disconnected`   | evict-before-delete ordering | a deleted row is resurrected in the UI by a late event |
+| `sessions.get answers only the requested exclave`               | per-id query                 | sessions of another exclave leak into the dialog       |
+| `sessions.get on an unknown exclave is admin.error/not_found`   | not-found path               | an empty list masquerades as "no sessions yet"         |
+| `malformed admin requests are rejected and the socket survives` | validation + no close        | a bad frame kills the feed                             |
+| `unknown admin frames are ignored and ping still answers`       | deny-by-default              | unknown types are answered or close the socket         |
+| `the admin request window rate-limits a flood`                  | 20/10 s window               | a UI loop can hammer SQLite                            |
+| `logs.subscribe pages, then tails new entries`                  | subscribe atomicity + tail   | the first entry after subscribe is lost                |
+| `logs.subscribe filters by exclave and status`                  | live filter                  | another exclave's ops appear in a filtered tab         |
+| `logs.more pages backwards with an honest hasMore`              | pagination                   | the client can never reach older rows                  |
+| `logs.more without a subscription is bad_request`               | state precondition           | a stray `more` queries the whole table                 |
+| `logs.unsubscribe stops the tail`                               | unsubscribe                  | frames keep arriving after leaving the tab             |
+| `a live log entry carries the stored params text`               | record parity                | the tail re-serialises or un-truncates params          |
 
 ### 8.4 Web — `web/src/shared/admin-events.test.ts` (new)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `a socket that stops answering pings is abandoned and reconnected` | pong watchdog | a half-open socket stays "live" forever |
-| `any inbound frame counts as liveness` | liveness definition | a busy event stream is killed for a missing pong |
-| `a late close from an abandoned socket does not schedule a second reconnect` | generation guard (`socket !== ws`) | duplicate sockets multiply after a force close |
-| `send returns false while the socket is not open` | handle contract | callers believe a resync was delivered |
-| `a hidden tab does not abandon a healthy socket` | visibility guard | backgrounded tabs reconnect in a loop |
-| `malformed frames are dropped without changing status` | frame guard | a bad frame tears the feed down |
+| Test                                                                         | Guards                             | Fails if                                         |
+| ---------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------ |
+| `a socket that stops answering pings is abandoned and reconnected`           | pong watchdog                      | a half-open socket stays "live" forever          |
+| `any inbound frame counts as liveness`                                       | liveness definition                | a busy event stream is killed for a missing pong |
+| `a late close from an abandoned socket does not schedule a second reconnect` | generation guard (`socket !== ws`) | duplicate sockets multiply after a force close   |
+| `send returns false while the socket is not open`                            | handle contract                    | callers believe a resync was delivered           |
+| `a hidden tab does not abandon a healthy socket`                             | visibility guard                   | backgrounded tabs reconnect in a loop            |
+| `malformed frames are dropped without changing status`                       | frame guard                        | a bad frame tears the feed down                  |
 
 ### 8.5 Web — `web/src/pages/ExclavesPage.test.tsx` (rewrite + extend)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `cold start paints from REST while the socket is connecting` | `connecting` writer | the table is blank for the whole first paint |
-| `the first snapshot replaces the REST paint and marks the view live` | phase transition | the chip says "Reconnecting" while live |
-| `a late REST response cannot overwrite a live snapshot` | apply-time phase guard | the old dual-writer rollback returns |
-| `Refresh sends resync and repaints from the snapshot` | resync path | Refresh falls back to REST while live |
-| `Refresh while the socket is down falls back to REST and stays degraded` | degraded writer | the operator has no escape hatch |
-| `exclave.created adds a row REST never mentioned` | created event | a build in another tab is invisible |
-| `exclave.deleted removes the row and closes its dialog` | deleted event | a deleted exclave stays clickable |
-| `a malformed exclave.created is dropped` | `isExclaveRecord` on the new event | a partial record poisons the row |
-| `events lost during a reconnect are healed by the next snapshot` | resubscribe baseline | stale presence survives a reconnect |
-| `exclave.connected merges into the REST-painted list` | existing merge | presence regresses |
-| `exclave.disconnected paints the row offline` | existing merge | presence regresses |
-| `exclave.revoked outranks a live connection in the same event` | precedence | revoked rows show "Connected" |
-| `session.conflict surfaces the conflict badge` | conflict merge | conflicts become invisible |
-| `a partial event record cannot poison good state via spread` | full-shape guard | `undefined` overwrites live fields |
-| `a hub event read before a download cannot roll back the local tally` | `Math.max` tally | the download counter flickers down |
-| `an all-malformed snapshot keeps the previous list` | anomaly rule | a protocol bug empties the fleet |
-| `a snapshot without an exclaves array is ignored` | frame guard | a renamed key blanks the table |
+| Test                                                                     | Guards                             | Fails if                                     |
+| ------------------------------------------------------------------------ | ---------------------------------- | -------------------------------------------- |
+| `cold start paints from REST while the socket is connecting`             | `connecting` writer                | the table is blank for the whole first paint |
+| `the first snapshot replaces the REST paint and marks the view live`     | phase transition                   | the chip says "Reconnecting" while live      |
+| `a late REST response cannot overwrite a live snapshot`                  | apply-time phase guard             | the old dual-writer rollback returns         |
+| `Refresh sends resync and repaints from the snapshot`                    | resync path                        | Refresh falls back to REST while live        |
+| `Refresh while the socket is down falls back to REST and stays degraded` | degraded writer                    | the operator has no escape hatch             |
+| `exclave.created adds a row REST never mentioned`                        | created event                      | a build in another tab is invisible          |
+| `exclave.deleted removes the row and closes its dialog`                  | deleted event                      | a deleted exclave stays clickable            |
+| `a malformed exclave.created is dropped`                                 | `isExclaveRecord` on the new event | a partial record poisons the row             |
+| `events lost during a reconnect are healed by the next snapshot`         | resubscribe baseline               | stale presence survives a reconnect          |
+| `exclave.connected merges into the REST-painted list`                    | existing merge                     | presence regresses                           |
+| `exclave.disconnected paints the row offline`                            | existing merge                     | presence regresses                           |
+| `exclave.revoked outranks a live connection in the same event`           | precedence                         | revoked rows show "Connected"                |
+| `session.conflict surfaces the conflict badge`                           | conflict merge                     | conflicts become invisible                   |
+| `a partial event record cannot poison good state via spread`             | full-shape guard                   | `undefined` overwrites live fields           |
+| `a hub event read before a download cannot roll back the local tally`    | `Math.max` tally                   | the download counter flickers down           |
+| `an all-malformed snapshot keeps the previous list`                      | anomaly rule                       | a protocol bug empties the fleet             |
+| `a snapshot without an exclaves array is ignored`                        | frame guard                        | a renamed key blanks the table               |
 
 ### 8.6 Web — dialog tests (inside `ExclavesPage.test.tsx`)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `opening the dialog sends sessions.get over the socket` | no REST session read | the dialog silently keeps polling REST |
-| `sessions.snapshot renders the history` | response handling | the dialog stays on "Loading sessions…" |
-| `a sessions.snapshot for another exclave is ignored` | id-keyed guard (replaces seq) | history of the previous row leaks |
-| `exclave.disconnected while the dialog is open closes the live row` | live merge | the dialog shows "live" for a closed session |
-| `exclave.connected while the dialog is open adds a row` | live merge | new sessions need a reopen |
-| `the dialog re-requests sessions after a reconnect` | `live` dependency | the dialog shows pre-outage history forever |
-| `a malformed sessions.snapshot is not rendered as an empty history` | full-shape guard + anomaly rule | a protocol bug looks like "no sessions" |
-| `offline dialog marks open rows stale` | honest pill | a stale row claims to be live |
-| `opening the dialog while offline sends nothing and loads on connect` | queued intent | the dialog is stuck on "unavailable" after a reconnect |
+| Test                                                                  | Guards                          | Fails if                                               |
+| --------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------ |
+| `opening the dialog sends sessions.get over the socket`               | no REST session read            | the dialog silently keeps polling REST                 |
+| `sessions.snapshot renders the history`                               | response handling               | the dialog stays on "Loading sessions…"                |
+| `a sessions.snapshot for another exclave is ignored`                  | id-keyed guard (replaces seq)   | history of the previous row leaks                      |
+| `exclave.disconnected while the dialog is open closes the live row`   | live merge                      | the dialog shows "live" for a closed session           |
+| `exclave.connected while the dialog is open adds a row`               | live merge                      | new sessions need a reopen                             |
+| `the dialog re-requests sessions after a reconnect`                   | `live` dependency               | the dialog shows pre-outage history forever            |
+| `a malformed sessions.snapshot is not rendered as an empty history`   | full-shape guard + anomaly rule | a protocol bug looks like "no sessions"                |
+| `offline dialog marks open rows stale`                                | honest pill                     | a stale row claims to be live                          |
+| `opening the dialog while offline sends nothing and loads on connect` | queued intent                   | the dialog is stuck on "unavailable" after a reconnect |
 
 ### 8.7 Web — `web/src/pages/LogsPage.test.tsx` (rewrite)
 
-| Test | Guards | Fails if |
-| --- | --- | --- |
-| `renders logs.page rows with exclave, method, params and outcome` | page frame | the tab regresses to a blank table |
-| `a live logs.entry prepends a row without a refetch` | tail | the tail is really polling |
-| `duplicate ids from a page overlap are merged` | id dedupe | reloading duplicates rows |
-| `a filter change resubscribes and replaces the page` | subscribe reset | rows of the old filter linger |
-| `load more requests logs.more before the oldest id` | cursor | pagination skips or repeats rows |
-| `the exclave dropdown comes from the snapshot, not REST` | no REST read | a hidden `/api/exclaves` call survives |
-| `no /api/logs request is made` | polling removal | the 5 s poll returns |
-| `a malformed logs.entry is dropped` | `isOpLogEntry` | a partial entry crashes the render |
-| `a degraded socket keeps the rows and shows the paused banner` | honest state | rows vanish on a blip |
-| `admin.error for logs.subscribe surfaces inline` | error frame | a rejected subscription looks empty |
+| Test                                                              | Guards          | Fails if                               |
+| ----------------------------------------------------------------- | --------------- | -------------------------------------- |
+| `renders logs.page rows with exclave, method, params and outcome` | page frame      | the tab regresses to a blank table     |
+| `a live logs.entry prepends a row without a refetch`              | tail            | the tail is really polling             |
+| `duplicate ids from a page overlap are merged`                    | id dedupe       | reloading duplicates rows              |
+| `a filter change resubscribes and replaces the page`              | subscribe reset | rows of the old filter linger          |
+| `load more requests logs.more before the oldest id`               | cursor          | pagination skips or repeats rows       |
+| `the exclave dropdown comes from the snapshot, not REST`          | no REST read    | a hidden `/api/exclaves` call survives |
+| `no /api/logs request is made`                                    | polling removal | the 5 s poll returns                   |
+| `a malformed logs.entry is dropped`                               | `isOpLogEntry`  | a partial entry crashes the render     |
+| `a degraded socket keeps the rows and shows the paused banner`    | honest state    | rows vanish on a blip                  |
+| `admin.error for logs.subscribe surfaces inline`                  | error frame     | a rejected subscription looks empty    |
 
 ## 9. Risks and mitigations
 
-| Risk | Mitigation |
-| --- | --- |
-| **Half-open socket not detected** (NAT drop, sleeping laptop) | app-level pong watchdog at 2 × 30 s; any inbound frame counts; force-abandon does not wait for `onclose`; server sweep (90 s) is the second line. |
-| **False positive on a throttled background tab** | watchdog skipped while `document.visibilityState === "hidden"`; on visible, `lastInboundAt` is reset and a ping is sent immediately. |
-| **Proxy kills idle WS** | app ping every 30 s (well under common 60 s idle caps); reconnect with capped jittered backoff. |
-| **First paint** | one REST cold start on the Exclaves page, applied only while `connecting`; the Logs tab shows "Connecting…" instead of inventing a static page. |
-| **Log volume** | ops are rate-limited to 20/10 s per exclave; page capped at 200/500; in-memory tail capped at 2000 rows; only the Logs tab subscribes; a failed `send` drops the channel (it reconnects and resubscribes). |
-| **Multi-tab** | each tab owns a socket and its own phase; REST commands broadcast to all tabs; per-tab `exclave.created`/`deleted` keep every tab honest. |
-| **Snapshot size** | unchanged from today's subscribe snapshot (full fleet + 100 sessions). Resync frequency is bounded by the 20/10 s window. |
-| **Rate limit hits a real operator** | 20 requests/10 s is far above human use; the Refresh button disables itself while a resync is in flight. |
-| **Old client bundles** | `exclave.created`/`deleted` are additive and ignored by old bundles; old tabs keep working and still see `exclave.revoked` on soft revoke. Hard-delete visibility for an old bundle regresses — accepted (the SPA ships with the server), see §10. |
+| Risk                                                          | Mitigation                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Half-open socket not detected** (NAT drop, sleeping laptop) | app-level pong watchdog at 2 × 30 s; any inbound frame counts; force-abandon does not wait for `onclose`; server sweep (90 s) is the second line.                                                                                                  |
+| **False positive on a throttled background tab**              | watchdog skipped while `document.visibilityState === "hidden"`; on visible, `lastInboundAt` is reset and a ping is sent immediately.                                                                                                               |
+| **Proxy kills idle WS**                                       | app ping every 30 s (well under common 60 s idle caps); reconnect with capped jittered backoff.                                                                                                                                                    |
+| **First paint**                                               | one REST cold start on the Exclaves page, applied only while `connecting`; the Logs tab shows "Connecting…" instead of inventing a static page.                                                                                                    |
+| **Log volume**                                                | ops are rate-limited to 20/10 s per exclave; page capped at 200/500; in-memory tail capped at 2000 rows; only the Logs tab subscribes; a failed `send` drops the channel (it reconnects and resubscribes).                                         |
+| **Multi-tab**                                                 | each tab owns a socket and its own phase; REST commands broadcast to all tabs; per-tab `exclave.created`/`deleted` keep every tab honest.                                                                                                          |
+| **Snapshot size**                                             | unchanged from today's subscribe snapshot (full fleet + 100 sessions). Resync frequency is bounded by the 20/10 s window.                                                                                                                          |
+| **Rate limit hits a real operator**                           | 20 requests/10 s is far above human use; the Refresh button disables itself while a resync is in flight.                                                                                                                                           |
+| **Old client bundles**                                        | `exclave.created`/`deleted` are additive and ignored by old bundles; old tabs keep working and still see `exclave.revoked` on soft revoke. Hard-delete visibility for an old bundle regresses — accepted (the SPA ships with the server), see §10. |
 
 ## 10. Deviations from the agreed scope (flagged)
 

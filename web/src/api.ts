@@ -2,6 +2,9 @@ import type {
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveRecord,
+  ExclaveSession,
+  OpLogEntry,
+  OpLogStatus,
   SecretDraft,
   SecretRecord,
   SessionUser,
@@ -86,6 +89,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+/**
+ * Cheap auth probe for long-lived sockets: a `GET /api/auth/session` with a
+ * 401 dispatches `UNAUTHORIZED_EVENT`, which is the only way the app learns
+ * that a live socket's upgrade is being refused because the session expired
+ * (a browser WS close cannot tell 401 from a network failure). `false` means
+ * "not authenticated"; a network error is thrown to the caller.
+ */
+export async function probeSession(): Promise<boolean> {
+  const session = await fetchSession();
+  if (session === null) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    return false;
+  }
+  return true;
+}
+
 export async function fetchSession(): Promise<SessionResponse | null> {
   const response = await fetch(`${API_BASE}/api/auth/session`, {
     credentials: "include",
@@ -136,6 +155,35 @@ export function listExclaves(): Promise<ExclaveRecord[]> {
 
 export function listSecrets(): Promise<SecretRecord[]> {
   return request<SecretRecord[]>("/api/secrets");
+}
+
+export interface LogsQuery {
+  exclaveId?: string;
+  method?: string;
+  status?: OpLogStatus;
+  /** Exclusive cursor: only rows older than this ops_log id come back. */
+  before?: number;
+  limit?: number;
+}
+
+/**
+ * Newest-first ops log entries (`GET /api/logs`). Paging is REST by design:
+ * the admin socket carries only the live tail, so a page request survives a
+ * dead socket and needs no protocol correlation.
+ */
+export function listLogs(query: LogsQuery = {}): Promise<OpLogEntry[]> {
+  const params = new URLSearchParams();
+  if (query.exclaveId) params.set("exclaveId", query.exclaveId);
+  if (query.method) params.set("method", query.method);
+  if (query.status) params.set("status", query.status);
+  if (query.before !== undefined) params.set("before", String(query.before));
+  params.set("limit", String(query.limit ?? 200));
+  return request<OpLogEntry[]>(`/api/logs?${params.toString()}`);
+}
+
+/** Session history for one exclave, newest first (limit 100, same as the hub). */
+export function listExclaveSessions(id: string): Promise<ExclaveSession[]> {
+  return request<ExclaveSession[]>(`/api/exclaves/${encodeURIComponent(id)}/sessions`);
 }
 
 export function createSecret(draft: SecretDraft): Promise<SecretRecord> {

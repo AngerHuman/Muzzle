@@ -7,6 +7,12 @@ export interface AdminEventsHandlers {
    * Callers use it to decide whether REST may paint over live state.
    */
   onStatus?(live: boolean): void;
+  /**
+   * Called before every reconnection attempt with its 1-based number. The
+   * app uses it as a cheap auth probe: a browser WS close cannot distinguish
+   * "session expired (401 upgrade)" from "network down", but a REST call can.
+   */
+  onReconnectAttempt?(attempt: number): void;
 }
 
 export interface AdminEventsOptions {
@@ -40,8 +46,9 @@ const MAX_DELAY_MS = 30_000;
  * authenticated by the same-origin session cookie. The socket is bidirectional
  * but minimal: it keeps itself warm (app-level ping, server answers `pong`),
  * watches for half-open staleness (no inbound frame within `pongTimeoutMs` ⇒
- * abandon and reconnect), and carries small request frames (`resync`,
- * `sessions.get`, `logs.*`) that the caller sends through `handle.send`.
+ * abandon and reconnect), and carries the few small request frames the live
+ * feed needs (`resync`, `logs.watch`) that the caller sends through
+ * `handle.send`.
  * Everything the hub reports arrives through `onEvent`; when the socket dies
  * the caller keeps its last snapshot — presence goes quiet, not wrong.
  */
@@ -100,6 +107,7 @@ export function openAdminEvents(
   const scheduleReconnect = (): void => {
     if (closed || reconnectTimer !== null) return;
     attempt += 1;
+    handlers.onReconnectAttempt?.(attempt);
     reconnectTimer = window.setTimeout(connect, backoff(attempt));
   };
 

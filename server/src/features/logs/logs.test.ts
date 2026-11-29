@@ -5,13 +5,13 @@ import {
   capParams,
   insertOpLog,
   listOpLogs,
-  listOpLogsPage,
   matchesLogFilter,
   OPS_LOG_RETENTION_DAYS,
   OPS_METHOD_CHARS,
   OPS_PARAMS_BYTES,
   pruneOpLogs,
 } from "./repository";
+import { listOpLogsFromQuery } from "./service";
 
 function makeDb(): Database {
   const db = openDatabase(":memory:");
@@ -195,26 +195,23 @@ describe("ops_log pagination and filter parity", () => {
     db.close();
   });
 
-  test("listOpLogsPage is newest-first and honours an exclusive before", () => {
+  test("listOpLogs is newest-first and honours an exclusive before cursor", () => {
     const db = makeDb();
     seedFiveOps(db);
 
-    const first = listOpLogsPage(db, {}, { limit: 2 });
-    expect(first.entries).toHaveLength(2);
-    expect(first.hasMore).toBe(true);
+    const first = listOpLogs(db, { limit: 2 });
+    expect(first).toHaveLength(2);
 
-    const second = listOpLogsPage(db, {}, { limit: 2, before: first.entries[1]?.id });
-    expect(second.entries).toHaveLength(2);
-    expect(second.hasMore).toBe(true);
+    const second = listOpLogs(db, { limit: 2, before: first[1]?.id });
+    expect(second).toHaveLength(2);
     // Exclusive cursor: the boundary row never repeats.
-    expect(second.entries.map((row) => row.id)).not.toContain(first.entries[1]?.id);
+    expect(second.map((row) => row.id)).not.toContain(first[1]?.id);
 
-    const third = listOpLogsPage(db, {}, { limit: 2, before: second.entries[1]?.id });
-    expect(third.entries).toHaveLength(1);
-    expect(third.hasMore).toBe(false);
-    expect(third.entries[0]?.id).toBe(1);
+    const third = listOpLogs(db, { limit: 2, before: second[1]?.id });
+    expect(third).toHaveLength(1);
+    expect(third[0]?.id).toBe(1);
 
-    const ids = [...first.entries, ...second.entries, ...third.entries].map((row) => row.id);
+    const ids = [...first, ...second, ...third].map((row) => row.id);
     expect(ids).toEqual([5, 4, 3, 2, 1]);
     db.close();
   });
@@ -223,20 +220,18 @@ describe("ops_log pagination and filter parity", () => {
     const db = makeDb();
     seedFiveOps(db);
 
-    const page = listOpLogsPage(db, { exclaveId: "ex_a", status: "ok" }, { limit: 10 });
-    expect(page.entries).toHaveLength(3);
-    for (const entry of page.entries) {
+    const page = listOpLogs(db, { exclaveId: "ex_a", status: "ok", limit: 10 });
+    expect(page).toHaveLength(3);
+    for (const entry of page) {
       expect(matchesLogFilter({ exclaveId: "ex_a", status: "ok" }, entry)).toBe(true);
     }
-    expect(matchesLogFilter({ exclaveId: "ex_b" }, page.entries[0] ?? ({} as never))).toBe(false);
-    expect(matchesLogFilter({ method: "secrets.get" }, page.entries[0] ?? ({} as never))).toBe(
-      false,
-    );
-    expect(matchesLogFilter({}, page.entries[0] ?? ({} as never))).toBe(true);
+    expect(matchesLogFilter({ exclaveId: "ex_b" }, page[0] ?? ({} as never))).toBe(false);
+    expect(matchesLogFilter({ method: "secrets.get" }, page[0] ?? ({} as never))).toBe(false);
+    expect(matchesLogFilter({}, page[0] ?? ({} as never))).toBe(true);
 
     // A row the SQL filter would drop never passes the predicate.
-    const errPage = listOpLogsPage(db, { status: "err" }, { limit: 10 });
-    for (const entry of errPage.entries) {
+    const errPage = listOpLogs(db, { status: "err", limit: 10 });
+    for (const entry of errPage) {
       expect(matchesLogFilter({ status: "err" }, entry)).toBe(true);
       expect(matchesLogFilter({ status: "ok" }, entry)).toBe(false);
     }
@@ -286,5 +281,61 @@ describe("capParams", () => {
     expect(capped?.truncated).toBe(true);
     expect(bytes(capped?.text ?? "")).toBeLessThanOrEqual(OPS_PARAMS_BYTES);
     expect(capped?.text.startsWith('{"key":"qbit_pass","command":"qbittorrent-nox"')).toBe(true);
+  });
+});
+
+describe("GET /api/logs query", () => {
+  function seed(db: Database, count: number): void {
+    for (let i = 1; i <= count; i += 1) {
+      insertOpLog(db, {
+        ts: new Date(Date.parse("2026-03-01T00:00:00.000Z") + i * 1000).toISOString(),
+        exclaveId: "ex_a",
+        method: "secrets.list",
+        status: "ok",
+      });
+    }
+  }
+
+  test("before pages backwards with an exclusive cursor", () => {
+    const db = makeDb();
+    seed(db, 4);
+
+    const first = listOpLogsFromQuery(db, new URL("http://x/api/logs?limit=2"));
+    expect(first.map((row) => row.id)).toEqual([4, 3]);
+
+    const second = listOpLogsFromQuery(
+      db,
+      new URL(`http://x/api/logs?limit=2&before=${first[1]?.id}`),
+    );
+    expect(second.map((row) => row.id)).toEqual([2, 1]);
+    db.close();
+  });
+
+  test("limit + 1 is how the client learns that older rows exist", () => {
+    const db = makeDb();
+    seed(db, 3);
+
+    // The page size is 2; asking for 3 makes "there is more" observable
+    // without a COUNT query or a protocol field.
+    const page = listOpLogsFromQuery(db, new URL("http://x/api/logs?limit=3"));
+    expect(page).toHaveLength(3);
+    db.close();
+  });
+
+  test("a malformed before cursor is a 400, not a silent first page", () => {
+    const db = makeDb();
+    for (const before of ["0", "abc", "1.5", "-3"]) {
+      expect(() => listOpLogsFromQuery(db, new URL(`http://x/api/logs?before=${before}`))).toThrow(
+        /Invalid before/,
+      );
+    }
+    db.close();
+  });
+
+  test("an empty before means no cursor", () => {
+    const db = makeDb();
+    seed(db, 1);
+    expect(listOpLogsFromQuery(db, new URL("http://x/api/logs?before="))).toHaveLength(1);
+    db.close();
   });
 });

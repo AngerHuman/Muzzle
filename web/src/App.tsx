@@ -14,6 +14,7 @@ import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsPage } from "./pages/LogsPage";
 import { SecretsPage } from "./pages/SecretsPage";
+import { AdminLiveProvider } from "./shared/admin-live";
 import type { SessionUser } from "./shared/types";
 import "./index.css";
 
@@ -206,38 +207,40 @@ export function App() {
   }
 
   return (
-    <div className="app-shell">
-      <Sidebar
-        path={route}
-        user={auth.user}
-        mockApi={mockApi}
-        menuOpen={menuOpen}
-        onNavigate={(path) => navigate(toAppRoute(path))}
-        onLogout={() => void handleLogout()}
-        onCloseMenu={() => setMenuOpen(false)}
-      />
-
-      <div className="app-main">
-        <Topbar
-          title={route === "/login" ? "Exclaves" : routeTitles[route]}
+    <AdminLiveProvider>
+      <div className="app-shell">
+        <Sidebar
+          path={route}
+          user={auth.user}
           mockApi={mockApi}
-          onOpenMenu={() => setMenuOpen(true)}
+          menuOpen={menuOpen}
+          onNavigate={(path) => navigate(toAppRoute(path))}
+          onLogout={() => void handleLogout()}
+          onCloseMenu={() => setMenuOpen(false)}
         />
-        <main className="app-content">
-          <div className="page-transition" key={route}>
-            {route === "/secrets" ? (
-              <SecretsPage notify={notify} />
-            ) : route === "/logs" ? (
-              <LogsPage />
-            ) : (
-              <ExclavesPage notify={notify} />
-            )}
-          </div>
-        </main>
-      </div>
 
-      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
-    </div>
+        <div className="app-main">
+          <Topbar
+            title={route === "/login" ? "Exclaves" : routeTitles[route]}
+            mockApi={mockApi}
+            onOpenMenu={() => setMenuOpen(true)}
+          />
+          <main className="app-content">
+            <div className="page-transition" key={route}>
+              {route === "/secrets" ? (
+                <SecretsPage notify={notify} />
+              ) : route === "/logs" ? (
+                <LogsPage />
+              ) : (
+                <ExclavesPage notify={notify} />
+              )}
+            </div>
+          </main>
+        </div>
+
+        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    </AdminLiveProvider>
   );
 }
 
