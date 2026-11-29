@@ -65,17 +65,13 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   // the single writer (see `wsBaseline`); when the socket dies the list
   // goes quiet on the last hub state until resubscribe or a manual Refresh.
   useEffect(() => {
-    const mergeRecord = (record: ExclaveRecord) => {
-      setExclaves((current) =>
-        current
-          ? current.map((item) => (item.id === record.id ? { ...item, ...record } : item))
-          : current,
-      );
-    };
-
     return openAdminEvents({
       onEvent(event) {
-        if (event.type === "snapshot" && Array.isArray(event.exclaves)) {
+        if (event.type === "snapshot") {
+          if (!Array.isArray(event.exclaves)) {
+            console.warn("admin events: snapshot without exclaves array", event);
+            return;
+          }
           const rows = event.exclaves.filter(
             (row): row is ExclaveRecord =>
               row != null && typeof row === "object" && typeof row.id === "string",
@@ -83,8 +79,17 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           if (rows.length !== event.exclaves.length) {
             console.warn("admin events: snapshot contained malformed exclave rows", event);
           }
+          if (rows.length === 0 && event.exclaves.length > 0) {
+            // Every row was garbage: that is a protocol anomaly, not an empty
+            // fleet. Keep whatever the REST baseline painted instead of
+            // claiming an empty world.
+            return;
+          }
           wsBaseline.current = true;
           setExclaves(rows);
+          // A live hub view outranks a failed REST cold start: stop hiding the
+          // table behind the error panel.
+          setError(null);
           return;
         }
         if (
@@ -94,7 +99,24 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           event.type === "session.conflict"
         ) {
           const record = event.exclave;
-          if (record != null && typeof record.id === "string") mergeRecord(record);
+          if (record != null && typeof record.id === "string") {
+            setExclaves((current) =>
+              current
+                ? current.map((item) =>
+                    item.id === record.id
+                      ? {
+                          ...item,
+                          ...record,
+                          // The tally is a server-side counter echoed by local
+                          // actions; never let an event read before a download
+                          // roll it backwards.
+                          downloads: Math.max(item.downloads ?? 0, record.downloads ?? 0),
+                        }
+                      : item,
+                  )
+                : current,
+            );
+          }
         }
       },
       onStatus(live) {

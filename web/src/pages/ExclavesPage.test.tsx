@@ -353,4 +353,61 @@ describe("ExclavesPage live hub ingestion", () => {
     expect(dialog?.textContent).toContain("10.0.0.9");
     expect(dialog?.textContent).not.toContain("10.0.0.4");
   });
+
+  test("a valid snapshot clears a cold-start REST error", async () => {
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      void input;
+      return Promise.resolve(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+    }) as typeof fetch;
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    expect(container.querySelector(".data-table")).toBeNull();
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage(snapshotOf([exclave({ connected: true })]));
+    });
+    await tick();
+
+    expect(container.querySelector(".data-table")).not.toBeNull();
+    expect(pillTexts(container)).toContain("Connected");
+  });
+
+  test("a hub event read before a download cannot roll back the local tally", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ downloads: 5 })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage({
+        type: "exclave.connected",
+        exclave: exclave({ connected: true, downloads: 3 }),
+        session: { id: "se_9" },
+      });
+    });
+    await tick();
+
+    expect(container.querySelector(".download-tally")?.textContent).toContain("5");
+  });
+
+  test("an all-malformed snapshot keeps the REST-painted list", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage(snapshotOf([null, { bogus: true }]));
+    });
+    await tick();
+
+    expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
+  });
 });
