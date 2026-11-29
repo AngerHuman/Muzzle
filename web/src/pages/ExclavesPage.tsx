@@ -21,6 +21,28 @@ import {
   isExclaveRecord,
 } from "../shared/types";
 
+/** Who owns the exclave table at each point of the socket's lifecycle. */
+type Phase = "connecting" | "live" | "degraded";
+
+/**
+ * Upsert a full record into the table. The download tally is a server-side
+ * counter echoed by local actions; never let an event read assembled before
+ * a download roll it backwards.
+ */
+function mergeExclave(current: ExclaveRecord[] | null, record: ExclaveRecord): ExclaveRecord[] {
+  if (!current) return [record];
+  if (!current.some((item) => item.id === record.id)) return [record, ...current];
+  return current.map((item) =>
+    item.id === record.id
+      ? {
+          ...item,
+          ...record,
+          downloads: Math.max(item.downloads ?? 0, record.downloads ?? 0),
+        }
+      : item,
+  );
+}
+
 export function ExclavesPage({ notify }: { notify: Notify }) {
   const [exclaves, setExclaves] = useState<ExclaveRecord[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -31,31 +53,33 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  // Single writer for live state: once the hub has delivered its subscribe
-  // snapshot, presence may only be written by hub events. A REST response
-  // that was assembled before some event but lands after it would otherwise
-  // roll that event back (last-write-wins between two baselines). While no
-  // snapshot has landed — cold start, or the socket died and hasn't
-  // resubscribed — REST owns the paint, including manual Refresh. Events
-  // lost inside a reconnect window are healed by the next subscribe
-  // snapshot; the durable record of what happened lives in sessions/ops_log.
-  const wsBaseline = useRef(false);
+  // Phase machine (admin-live): `connecting` until the hub's first snapshot
+  // lands on this mount, `live` while a snapshot-backed view is current,
+  // `degraded` once the socket died after having been live. Writers never
+  // overlap: while connecting, one REST cold-start paints (applied at
+  // resolve time only if still not live); while live, only hub events write;
+  // while degraded, only an explicit operator Refresh paints (over the
+  // socket as `resync` when it reopened, REST while it is down). Events lost
+  // inside a reconnect window are healed by the next snapshot; the durable
+  // record of what happened lives in sessions/ops_log.
+  const [phase, setPhase] = useState<Phase>("connecting");
+  const phaseRef = useRef<Phase>("connecting");
   const eventsRef = useRef<AdminEventsHandle | null>(null);
+  const [resyncing, setResyncing] = useState(false);
 
-  const load = useCallback(async (opts: { manual?: boolean } = {}) => {
+  const load = useCallback(async () => {
     setLoading(true);
     setError(null);
 
     try {
       const rows = await listExclaves();
-      // Auto-loads yield to the hub baseline; an explicit Refresh is the
-      // operator asking for the server's current composition — deleted or
-      // built rows from other sessions become visible through it.
-      if (opts.manual || !wsBaseline.current) setExclaves(rows);
+      // Apply-time guard: a response assembled before some hub event must not
+      // roll that event back once the hub owns the table.
+      if (phaseRef.current !== "live") setExclaves(rows);
     } catch (loadError) {
       // While the hub owns the list, a failed REST refresh must not hide the
       // live table behind an error panel.
-      if (opts.manual || !wsBaseline.current) {
+      if (phaseRef.current !== "live") {
         setError(
           loadError instanceof ApiError ? loadError.message : "The exclave list is unavailable.",
         );
@@ -69,10 +93,21 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
     void load();
   }, [load]);
 
-  // Live presence: the admin hub pushes every connect, disconnect, conflict
-  // and revoke with a fresh record. Once a snapshot has landed the hub is
-  // the single writer (see `wsBaseline`); when the socket dies the list
-  // goes quiet on the last hub state until resubscribe or a manual Refresh.
+  const refresh = useCallback(() => {
+    // The operator asking for the server's current composition: over the
+    // live socket the hub answers with a fresh snapshot; REST is the honest
+    // fallback while the socket is down.
+    if (eventsRef.current?.send({ type: "resync" })) {
+      setResyncing(true);
+      return;
+    }
+    void load();
+  }, [load]);
+
+  // Live presence: the admin hub pushes composition (created/deleted) and
+  // presence (connected/disconnected/revoked/conflict), and answers resync
+  // with a fresh snapshot. Full-shape guards reject malformed payloads —
+  // partial records would poison good state via spread.
   useEffect(() => {
     const handle = openAdminEvents({
       onEvent(event) {
@@ -87,15 +122,35 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           }
           if (rows.length === 0 && event.exclaves.length > 0) {
             // Every row was garbage: that is a protocol anomaly, not an empty
-            // fleet. Keep whatever the REST baseline painted instead of
+            // fleet. Keep whatever the previous paint showed instead of
             // claiming an empty world.
             return;
           }
-          wsBaseline.current = true;
+          phaseRef.current = "live";
+          setPhase("live");
           setExclaves(rows);
           // A live hub view outranks a failed REST cold start: stop hiding the
           // table behind the error panel.
           setError(null);
+          setResyncing(false);
+          return;
+        }
+        // Only the hub that owns the baseline makes its events authoritative:
+        // before the first snapshot (or while degraded) the table belongs to
+        // the last honest paint, not to stray frames.
+        if (phaseRef.current !== "live") return;
+
+        if (event.type === "exclave.created") {
+          if (isExclaveRecord(event.exclave)) {
+            setExclaves((current) => mergeExclave(current, event.exclave));
+          }
+          return;
+        }
+        if (event.type === "exclave.deleted") {
+          setExclaves((current) =>
+            current ? current.filter((item) => item.id !== event.exclaveId) : current,
+          );
+          setDetailId((current) => (current === event.exclaveId ? null : current));
           return;
         }
         if (
@@ -104,33 +159,20 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           event.type === "exclave.revoked" ||
           event.type === "session.conflict"
         ) {
-          const record = event.exclave;
-          // A partial record would poison good state via spread (undefined
-          // overwriting live fields), so require the full rendered shape.
-          if (isExclaveRecord(record)) {
-            setExclaves((current) =>
-              current
-                ? current.map((item) =>
-                    item.id === record.id
-                      ? {
-                          ...item,
-                          ...record,
-                          // The tally is a server-side counter echoed by local
-                          // actions; never let an event read before a download
-                          // roll it backwards.
-                          downloads: Math.max(item.downloads ?? 0, record.downloads ?? 0),
-                        }
-                      : item,
-                  )
-                : current,
-            );
+          if (isExclaveRecord(event.exclave)) {
+            setExclaves((current) => mergeExclave(current, event.exclave));
           }
         }
       },
       onStatus(live) {
-        // Dead socket: REST regains the right to paint (cold-start list and
-        // the Refresh button) until a fresh snapshot arrives.
-        if (!live) wsBaseline.current = false;
+        if (live) return;
+        // Dead socket: a live view degrades (the table keeps the last hub
+        // state and says so); a never-live one keeps connecting honestly.
+        if (phaseRef.current === "live") {
+          phaseRef.current = "degraded";
+          setPhase("degraded");
+        }
+        setResyncing(false);
       },
     });
     eventsRef.current = handle;
@@ -251,12 +293,29 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           <div className="panel__title">
             Issued exclaves
             <span className="count-pill">{exclaves?.length ?? "—"}</span>
+            {phase === "connecting" ? (
+              <span
+                className="status-pill status-pill--offline"
+                title="Waiting for the first snapshot from the hub."
+              >
+                <span className="status-dot" />
+                Connecting…
+              </span>
+            ) : phase === "degraded" ? (
+              <span
+                className="status-pill status-pill--offline"
+                title="The live feed dropped; the table shows the last known hub state until it reconnects."
+              >
+                <span className="status-dot" />
+                Reconnecting…
+              </span>
+            ) : null}
           </div>
           <button
             className="button button--quiet button--small"
             type="button"
-            onClick={() => void load({ manual: true })}
-            disabled={loading}
+            onClick={refresh}
+            disabled={loading || resyncing}
           >
             <Icon name="refresh" size={14} />
             Refresh
@@ -265,7 +324,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
 
         {error ? (
           <div className="panel__padded">
-            <InlineError message={error} onRetry={() => void load({ manual: true })} />
+            <InlineError message={error} onRetry={refresh} />
           </div>
         ) : (
           <div className="table-wrap">
@@ -480,18 +539,9 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
         onClose={() => setBuildOpen(false)}
         onBuild={buildExclave}
         onBuilt={(response) => {
-          setExclaves((current) => {
-            if (!current) return [response.exclave];
-            // A subscribe snapshot assembled after the POST can land before
-            // the POST response itself; upsert instead of a blind prepend so
-            // the same exclave never renders twice.
-            if (current.some((item) => item.id === response.exclave.id)) {
-              return current.map((item) =>
-                item.id === response.exclave.id ? { ...item, ...response.exclave } : item,
-              );
-            }
-            return [response.exclave, ...current];
-          });
+          // A hub `exclave.created` can land before this HTTP response (and
+          // vice versa); upsert by id so the row never renders twice.
+          setExclaves((current) => mergeExclave(current, response.exclave));
         }}
         onDownload={async (exclave) => {
           await downloadExclaveArtifact(exclave.id);
