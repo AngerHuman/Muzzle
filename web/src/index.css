@@ -913,6 +913,14 @@ code {
   padding: 20px;
 }
 
+.panel__footer {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+}
+
 .table-wrap {
   width: 100%;
   overflow-x: auto;

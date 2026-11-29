@@ -2,8 +2,6 @@ import type {
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveRecord,
-  OpLogEntry,
-  OpLogStatus,
   SecretDraft,
   SecretRecord,
   SessionUser,
@@ -138,23 +136,6 @@ export function listExclaves(): Promise<ExclaveRecord[]> {
 
 export function listSecrets(): Promise<SecretRecord[]> {
   return request<SecretRecord[]>("/api/secrets");
-}
-
-export interface LogsQuery {
-  exclaveId?: string;
-  method?: string;
-  status?: OpLogStatus;
-  limit?: number;
-}
-
-/** Newest-first ops log entries (the request side of every exclave op). */
-export function listLogs(query: LogsQuery = {}): Promise<OpLogEntry[]> {
-  const params = new URLSearchParams();
-  if (query.exclaveId) params.set("exclaveId", query.exclaveId);
-  if (query.method) params.set("method", query.method);
-  if (query.status) params.set("status", query.status);
-  params.set("limit", String(query.limit ?? 200));
-  return request<OpLogEntry[]>(`/api/logs?${params.toString()}`);
 }
 
 export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
