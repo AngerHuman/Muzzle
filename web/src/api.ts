@@ -2,7 +2,6 @@ import type {
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveRecord,
-  ExclaveSession,
   OpLogEntry,
   OpLogStatus,
   SecretDraft,
@@ -191,11 +190,6 @@ export async function buildExclave(input: BuildExclaveInput): Promise<BuildExcla
 /** Hard-deletes the exclave: its record, stored artifact and live session. */
 export function deleteExclave(id: string): Promise<void> {
   return request<void>(`/api/exclaves/${encodeURIComponent(id)}`, { method: "DELETE" });
-}
-
-/** Session history of one exclave, newest first. */
-export function listExclaveSessions(id: string): Promise<ExclaveSession[]> {
-  return request<ExclaveSession[]>(`/api/exclaves/${encodeURIComponent(id)}/sessions`);
 }
 
 export async function downloadExclaveArtifact(id: string): Promise<string> {
