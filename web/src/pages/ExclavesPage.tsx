@@ -131,9 +131,17 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   useEffect(() => {
     const handle = openAdminEvents({
       onEvent(event) {
-        if (event.type === "sessions.snapshot" || event.type === "admin.error") {
-          // Answers to dialog/log requests ride past the phase gate: the
-          // consumer validates them (id match, error `for`) on its side.
+        if (event.type === "admin.error") {
+          // A refused `resync` (e.g. rate_limited) must stop the Refresh
+          // spinner: the table stays on its last honest paint, and the
+          // operator can ask again once the window rolls over.
+          if (event.for === "resync") setResyncing(false);
+          // Answers ride past the phase gate: the consumer validates them
+          // (id match, error `for`) on its side.
+          notifySessionListeners(event);
+          return;
+        }
+        if (event.type === "sessions.snapshot") {
           notifySessionListeners(event);
           return;
         }
@@ -149,7 +157,9 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           if (rows.length === 0 && event.exclaves.length > 0) {
             // Every row was garbage: that is a protocol anomaly, not an empty
             // fleet. Keep whatever the previous paint showed instead of
-            // claiming an empty world.
+            // claiming an empty world — but the answer did arrive, so stop
+            // the Refresh spinner rather than strand it.
+            setResyncing(false);
             return;
           }
           phaseRef.current = "live";

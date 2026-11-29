@@ -137,9 +137,27 @@ async function openWithPage(entries: unknown[] = LOGS, extra: Record<string, unk
     lastSocket().fireOpen();
   });
   await settle();
-  fireOn(lastSocket(), snapshotFrame(), pageFrame(entries, extra));
+  fireOn(lastSocket(), snapshotFrame());
+  await settle();
+  fireOn(lastSocket(), pageFrame(entries, extra));
   await settle();
   return container;
+}
+
+function setStatusFilter(container: HTMLElement, value: string): void {
+  const select = container.querySelectorAll("select")[1] as HTMLSelectElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+  interact(() => {
+    setter?.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+/** Method-column texts of rendered data rows (skeletons have empty cells). */
+function rowMethods(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll(".logs-table tbody tr td:nth-child(3)"))
+    .map((td) => td.textContent ?? "")
+    .filter((text) => text.length > 0);
 }
 
 function rowTexts(container: HTMLElement): string[] {
@@ -213,6 +231,25 @@ describe("LogsPage", () => {
       limit: 200,
     });
     expect(container.textContent).not.toContain("Connecting…");
+  });
+
+  test("an open socket without a snapshot does not claim live", async () => {
+    installStubWebSocket();
+    const { container } = render(<LogsPage />);
+    await settle();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    await settle();
+
+    // Open is not subscribed: no tail request before the baseline arrives.
+    expect(container.textContent).toContain("Connecting…");
+    expect(lastSocket().sentTypes()).not.toContain("logs.subscribe");
+
+    fireOn(lastSocket(), snapshotFrame());
+    await settle();
+    expect(container.textContent).not.toContain("Connecting…");
+    expect(lastSocket().sentTypes()).toContain("logs.subscribe");
   });
 
   test("shows the empty state when nothing is logged", async () => {
@@ -403,6 +440,59 @@ describe("LogsPage", () => {
     fireOn(lastSocket(), pageFrame([LOGS[0]], { oldestId: 3 }));
     await settle();
     expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(1);
+  });
+
+  test("a late page answering an older filter cannot contaminate the new one", async () => {
+    const container = await openWithPage(LOGS);
+    setStatusFilter(container, "err");
+    await settle();
+    expect(rowMethods(container)).not.toContain("secrets.get");
+
+    // The all-filter page drafted before the switch lands now: no filter
+    // echo rides on `logs.page`, so the client must be the one refusing it.
+    fireOn(lastSocket(), pageFrame([{ ...LOGS[1], id: 55 }]));
+    await settle();
+    expect(rowMethods(container)).not.toContain("secrets.get");
+    expect(rowMethods(container)).not.toContain("secrets.inject");
+  });
+
+  test("filter change while degraded clears the table and asks on reconnect", async () => {
+    const container = await openWithPage(LOGS);
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await settle();
+    expect(container.textContent).toContain("Reconnecting…");
+
+    setStatusFilter(container, "err");
+    await settle();
+    // Rows of another filter do not keep their old label.
+    expect(rowMethods(container)).toHaveLength(0);
+
+    const first = StubWebSocket.instances.length;
+    const started = Date.now();
+    while (StubWebSocket.instances.length < first + 1 && Date.now() - started < 2_000) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const second = lastSocket();
+    expect(second).not.toBe(StubWebSocket.instances[0]);
+    act(() => {
+      second.fireOpen();
+    });
+    fireOn(second, snapshotFrame());
+    await settle();
+
+    const subscribe = second.sent
+      .map((raw) => JSON.parse(raw) as Record<string, unknown>)
+      .filter((p) => p.type === "logs.subscribe")
+      .at(-1);
+    expect(subscribe).toMatchObject({ type: "logs.subscribe", status: "err" });
+
+    // The err-filter page repaints the cleared table.
+    fireOn(second, pageFrame([LOGS[0]], { oldestId: 3 }));
+    await settle();
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(1);
+    expect(container.textContent).not.toContain("secrets.get");
   });
 
   test("the exclave filter rides the subscribe frame", async () => {

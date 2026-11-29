@@ -96,12 +96,15 @@ const tick = () =>
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
-function clickRefresh(container: HTMLElement): void {
-  const button = Array.from(container.querySelectorAll("button")).find((el) =>
+function refreshButton(container: HTMLElement): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll("button")).find((el) =>
     el.textContent?.includes("Refresh"),
-  );
+  ) as HTMLButtonElement | undefined;
+}
+
+function clickRefresh(container: HTMLElement): void {
   interact(() => {
-    button?.click();
+    refreshButton(container)?.click();
   });
 }
 
@@ -362,6 +365,69 @@ describe("ExclavesPage phase model", () => {
     await tick();
     expect(pillTexts(container)).toContain("Offline");
     expect(container.textContent).not.toContain("Reconnecting…");
+  });
+
+  test("a refused resync unlocks the Refresh button", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    openAndSnapshot(exclave({ connected: true }));
+    await tick();
+
+    clickRefresh(container);
+    await tick();
+    expect(lastSocket().sentTypes()).toContain("resync");
+    // The spinner may not strand: a refusal has to clear it too.
+    expect(refreshButton(container)?.disabled).toBe(true);
+
+    act(() => {
+      lastSocket().fireMessage({
+        type: "admin.error",
+        for: "resync",
+        code: "rate_limited",
+        message: "Too many requests.",
+      });
+    });
+    await tick();
+
+    expect(refreshButton(container)?.disabled).toBe(false);
+    // The table keeps its last honest paint through the refusal.
+    expect(pillTexts(container)).toContain("Connected");
+
+    // A second click can ask again.
+    clickRefresh(container);
+    await tick();
+    expect(
+      lastSocket()
+        .sentTypes()
+        .filter((type) => type === "resync"),
+    ).toHaveLength(2);
+  });
+
+  test("an all-malformed resync answer unlocks Refresh but keeps the paint", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    openAndSnapshot(exclave({ connected: true }));
+    await tick();
+
+    clickRefresh(container);
+    await tick();
+    expect(refreshButton(container)?.disabled).toBe(true);
+
+    act(() => {
+      lastSocket().fireMessage({ type: "snapshot", stats: {}, exclaves: [null], sessions: [] });
+    });
+    await tick();
+
+    // The answer was garbage, but it was an answer: no stranded spinner,
+    // and the table keeps the last trustworthy paint.
+    expect(refreshButton(container)?.disabled).toBe(false);
+    expect(pillTexts(container)).toContain("Connected");
   });
 
   test("exclave.created adds a row REST never mentioned", async () => {
@@ -836,6 +902,29 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
     await tick();
 
     expect(dialogText()).toContain("Exclave not found.");
+  });
+
+  test("a rate-window refusal without exclaveId still releases the dialog", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
+    // The server refuses before any lookup, so there is no id to echo;
+    // dropping such a frame would strand "Loading sessions…".
+    act(() => {
+      lastSocket().fireMessage({
+        type: "admin.error",
+        for: "sessions.get",
+        code: "rate_limited",
+        message: "Too many admin requests. Slow down.",
+      });
+    });
+    await tick();
+
+    expect(dialogText()).toContain("Too many admin requests");
+    expect(dialogText()).not.toContain("Loading sessions…");
   });
 
   test("a stale-row merge keeps newest-first order and caps the list", async () => {
