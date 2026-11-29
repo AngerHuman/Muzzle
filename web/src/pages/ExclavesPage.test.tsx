@@ -1,47 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { cleanup, interact, render } from "../../test/render";
+import { lastSocket, restoreStubs, StubWebSocket } from "../../test/stub-websocket";
 import type { ExclaveRecord, ExclaveSession } from "../shared/types";
 import { ExclavesPage } from "./ExclavesPage";
 
 const realFetch = globalThis.fetch;
-const realWebSocket = globalThis.WebSocket;
-
-class StubWebSocket {
-  static instances: StubWebSocket[] = [];
-  static OPEN = 1;
-  static CLOSED = 3;
-  readyState = 0;
-  onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onerror: (() => void) | null = null;
-
-  constructor() {
-    StubWebSocket.instances.push(this);
-  }
-
-  send(): void {}
-  close(): void {
-    this.readyState = StubWebSocket.CLOSED;
-  }
-
-  /** Drive the live path the way the hub does: open, then frames. */
-  fireOpen(): void {
-    this.readyState = StubWebSocket.OPEN;
-    this.onopen?.();
-  }
-  fireClose(): void {
-    this.readyState = StubWebSocket.CLOSED;
-    this.onclose?.();
-  }
-  fireMessage(event: unknown): void {
-    this.onmessage?.({ data: JSON.stringify(event) });
-  }
-  fireRaw(data: string): void {
-    this.onmessage?.({ data });
-  }
-}
 
 function exclave(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
   return {
@@ -93,8 +57,7 @@ function mockFetch(payloads: Record<string, unknown>): string[] {
 
 afterEach(() => {
   globalThis.fetch = realFetch;
-  globalThis.WebSocket = realWebSocket;
-  StubWebSocket.instances = [];
+  restoreStubs();
   cleanup();
 });
 
@@ -176,12 +139,6 @@ function deferredListFetch(): { settle: (body: unknown) => void } {
   return {
     settle: (body: unknown) => resolve(response(body)),
   };
-}
-
-function lastSocket(): StubWebSocket {
-  const ws = StubWebSocket.instances[StubWebSocket.instances.length - 1];
-  if (!ws) throw new Error("no stub websocket was created");
-  return ws;
 }
 
 const tick = () =>
