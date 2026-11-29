@@ -13,7 +13,7 @@ import type { Notify } from "../components/Toast";
 import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../components/Ui";
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
 import { Icon } from "../icons";
-import { openAdminEvents } from "../shared/admin-events";
+import { type AdminEventsHandle, openAdminEvents } from "../shared/admin-events";
 import {
   deriveExclavePresence,
   type ExclaveRecord,
@@ -40,6 +40,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   // lost inside a reconnect window are healed by the next subscribe
   // snapshot; the durable record of what happened lives in sessions/ops_log.
   const wsBaseline = useRef(false);
+  const eventsRef = useRef<AdminEventsHandle | null>(null);
 
   const load = useCallback(async (opts: { manual?: boolean } = {}) => {
     setLoading(true);
@@ -73,7 +74,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   // the single writer (see `wsBaseline`); when the socket dies the list
   // goes quiet on the last hub state until resubscribe or a manual Refresh.
   useEffect(() => {
-    return openAdminEvents({
+    const handle = openAdminEvents({
       onEvent(event) {
         if (event.type === "snapshot") {
           if (!Array.isArray(event.exclaves)) {
@@ -132,6 +133,11 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
         if (!live) wsBaseline.current = false;
       },
     });
+    eventsRef.current = handle;
+    return () => {
+      eventsRef.current = null;
+      handle.close();
+    };
   }, []);
 
   async function downloadRow(exclave: ExclaveRecord) {
