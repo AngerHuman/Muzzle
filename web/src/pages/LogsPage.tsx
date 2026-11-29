@@ -255,7 +255,7 @@ export function LogsPage() {
   const shown = logs ?? [];
 
   return (
-    <>
+    <div className="page">
       <PageHeader
         eyebrow="Activity"
         title="Logs"
@@ -274,7 +274,30 @@ export function LogsPage() {
       />
 
       <section className="panel">
-        <div className="panel__head">
+        <div className="panel__head panel__head--toolbar">
+          <div className="panel__title">
+            Recent ops
+            <span className="count-pill">
+              {logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
+            </span>
+            {phase === "connecting" ? (
+              <span
+                className="status-pill status-pill--offline"
+                title="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
+              >
+                <span className="status-dot" />
+                Connecting…
+              </span>
+            ) : phase === "degraded" ? (
+              <span
+                className="status-pill status-pill--offline"
+                title="The live tail dropped; the table keeps the last read and pages still load over REST."
+              >
+                <span className="status-dot" />
+                Reconnecting…
+              </span>
+            ) : null}
+          </div>
           <div className="logs-filters">
             <div className="select-wrap">
               <select
@@ -305,29 +328,6 @@ export function LogsPage() {
               </select>
               <Icon name="chevron-down" size={14} />
             </div>
-          </div>
-          <div className="panel__title">
-            Recent ops
-            <span className="count-pill">
-              {logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
-            </span>
-            {phase === "connecting" ? (
-              <span
-                className="status-pill status-pill--offline"
-                title="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
-              >
-                <span className="status-dot" />
-                Connecting…
-              </span>
-            ) : phase === "degraded" ? (
-              <span
-                className="status-pill status-pill--offline"
-                title="The live tail dropped; the table keeps the last read and pages still load over REST."
-              >
-                <span className="status-dot" />
-                Reconnecting…
-              </span>
-            ) : null}
           </div>
         </div>
 
@@ -426,7 +426,7 @@ export function LogsPage() {
           </div>
         ) : null}
       </section>
-    </>
+    </div>
   );
 }
 
