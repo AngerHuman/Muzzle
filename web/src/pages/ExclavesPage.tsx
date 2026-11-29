@@ -467,7 +467,18 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
         onClose={() => setBuildOpen(false)}
         onBuild={buildExclave}
         onBuilt={(response) => {
-          setExclaves((current) => (current ? [response.exclave, ...current] : [response.exclave]));
+          setExclaves((current) => {
+            if (!current) return [response.exclave];
+            // A subscribe snapshot assembled after the POST can land before
+            // the POST response itself; upsert instead of a blind prepend so
+            // the same exclave never renders twice.
+            if (current.some((item) => item.id === response.exclave.id)) {
+              return current.map((item) =>
+                item.id === response.exclave.id ? { ...item, ...response.exclave } : item,
+              );
+            }
+            return [response.exclave, ...current];
+          });
         }}
         onDownload={async (exclave) => {
           await downloadExclaveArtifact(exclave.id);

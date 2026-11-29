@@ -28,9 +28,18 @@ export function openAdminEvents(handlers: AdminEventsHandlers): () => void {
   let attempt = 0;
 
   const wsUrl = (): string => {
-    const base = import.meta.env?.VITE_API_BASE ?? "";
-    const origin = base ? new URL(base).origin : globalThis.location.origin;
-    return `${origin.replace(/^http/, "ws")}/ws/admin`;
+    // Keep the base path: behind a subpath reverse proxy the socket lives
+    // under the same prefix as REST. A relative base ("/api") resolves
+    // against the document origin instead of throwing into the retry loop.
+    // `origin === "null"` happens only on opaque origins (test harnesses).
+    const docOrigin = globalThis.location?.origin;
+    const baseOrigin = docOrigin && docOrigin !== "null" ? docOrigin : "http://localhost";
+    const url = new URL(import.meta.env?.VITE_API_BASE || baseOrigin, baseOrigin);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.pathname = `${url.pathname.replace(/\/+$/, "")}/ws/admin`;
+    url.search = "";
+    url.hash = "";
+    return url.toString();
   };
 
   const stopPing = (): void => {
@@ -88,8 +97,10 @@ export function openAdminEvents(handlers: AdminEventsHandlers): () => void {
   const scheduleReconnect = (): void => {
     if (closed) return;
     attempt += 1;
-    const delay = Math.min(BASE_DELAY_MS * 2 ** (attempt - 1), MAX_DELAY_MS);
-    window.setTimeout(connect, delay);
+    // Full jitter: open tabs after a server restart spread over the window
+    // instead of reconnecting in lockstep.
+    const capped = Math.min(BASE_DELAY_MS * 2 ** (attempt - 1), MAX_DELAY_MS);
+    window.setTimeout(connect, Math.round(capped * (0.25 + Math.random() * 0.75)));
   };
 
   connect();

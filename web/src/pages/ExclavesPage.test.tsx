@@ -410,4 +410,28 @@ describe("ExclavesPage live hub ingestion", () => {
 
     expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
   });
+
+  test("a snapshot without an exclaves array is ignored; the next one still rules", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    act(() => {
+      lastSocket().fireOpen();
+      // e.g. a renamed key from a drifted protocol: silently tolerated, no
+      // ownership claimed.
+      lastSocket().fireMessage({ type: "snapshot", stats: {}, enclaves: [], sessions: [] });
+    });
+    await tick();
+    expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
+    expect(pillTexts(container)).toContain("Offline");
+
+    act(() => {
+      lastSocket().fireMessage(snapshotOf([exclave({ connected: true })]));
+    });
+    await tick();
+    expect(pillTexts(container)).toContain("Connected");
+  });
 });
