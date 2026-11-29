@@ -28,7 +28,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   const exclaves = live.exclaves;
   const phase = live.phase;
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !live.isLive());
   const [error, setError] = useState<string | null>(null);
   const [buildOpen, setBuildOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -61,8 +61,8 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   }, [live.seed, live.isLive]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (!live.isLive()) void load();
+  }, [live.isLive, load]);
 
   // Refresh and the hub's own frames are the two things that can end the
   // spinner. A snapshot is an answer too, even when it arrives unprompted.
