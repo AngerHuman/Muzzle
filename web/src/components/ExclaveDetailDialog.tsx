@@ -113,7 +113,11 @@ export function ExclaveDetailDialog({
       }
 
       if (event.type === "admin.error") {
-        if (event.for !== "sessions.get" || event.exclaveId !== exclaveId) return;
+        if (event.for !== "sessions.get") return;
+        // An echoed id must match this exclave; an error without one (e.g.
+        // the rate window refusing before any lookup) cannot be attributed
+        // to a different dialog — dropping it would strand "Loading…".
+        if (event.exclaveId && event.exclaveId !== exclaveId) return;
         setSessionsError(event.message);
       }
     },

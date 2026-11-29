@@ -19,12 +19,28 @@ const MAX_ROWS = 2_000;
 
 type Phase = "connecting" | "live" | "degraded";
 
+interface LogFilter {
+  exclaveId: string;
+  status: string;
+}
+
+function matchesFilter(filter: LogFilter, entry: OpLogEntry): boolean {
+  if (filter.exclaveId && entry.exclaveId !== filter.exclaveId) return false;
+  if (filter.status && entry.status !== filter.status) return false;
+  return true;
+}
+
 /**
  * Recent-ops tab: ops an exclave made against the gateway — which exclave,
  * which method, with what params, and the outcome. Fed entirely by the admin
  * hub: `logs.subscribe` answers the first page, `logs.more` pages backwards
  * from `oldestId`, and every op the gateway records streams in as
- * `logs.entry` while the tail is open.
+ * `logs.entry` while the tail is open. No REST, no polling.
+ *
+ * Honesty rules: `live` is claimed only by a snapshot (open alone is not a
+ * baseline); a row of another filter never stands under the current label
+ * (pages and streamed entries are both guarded); a refusal is an error, not
+ * a silently empty log.
  *
  * History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored;
  * `params` are shown as the exclave sent them (up to 4 KiB, `secrets.inject`
@@ -42,25 +58,35 @@ export function LogsPage() {
   const [exclaveFilter, setExclaveFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | OpLogStatus>("");
   const eventsRef = useRef<AdminEventsHandle | null>(null);
-  // The live guard for streamed rows: the server filters too, but an entry
-  // from before a filter change can still be in flight when the new filter
-  // is already on screen.
-  const filterRef = useRef<{ exclaveId: string; status: string }>({ exclaveId: "", status: "" });
-  // A filter change repaints from scratch; a reconnect keeps the old rows
-  // until the fresh page lands.
-  const filterKeyRef = useRef<string | null>(null);
+  // The live guard for incoming frames: the server filters too, but a page
+  // or entry from before a filter change can still be in flight when the new
+  // filter is already on screen. `logs.page` carries no filter echo, so the
+  // client checks rows against what it last asked for.
+  const filterRef = useRef<LogFilter>({ exclaveId: "", status: "" });
 
   const mergeEntries = useCallback((current: OpLogEntry[], incoming: OpLogEntry[]) => {
     const known = new Set(current.map((entry) => entry.id));
     const fresh = incoming.filter((entry) => !known.has(entry.id));
     if (fresh.length === 0) return current;
-    // Server rows are immutable (insert-only), so existing rows are never
-    // overwritten by a duplicate id — the freshest read is the same row.
+    // Server rows are immutable (insert-only), so a duplicate id is the same
+    // row, never a newer version — keeping the first arrival is correct.
     return [...current, ...fresh].sort((a, b) => b.id - a.id).slice(0, MAX_ROWS);
   }, []);
 
-  // The hub socket: snapshot feeds the filter dropdown, log pages and live
-  // entries feed the table. Full-shape guards reject malformed payloads.
+  const askForTail = useCallback(() => {
+    setWaiting(true);
+    eventsRef.current?.send({
+      type: "logs.subscribe",
+      exclaveId: exclaveFilter || null,
+      status: statusFilter || null,
+      limit: PAGE_LIMIT,
+    });
+  }, [exclaveFilter, statusFilter]);
+
+  // The hub socket: snapshot feeds the filter dropdown and marks the
+  // baseline; log pages and live entries feed the table. Full-shape guards
+  // reject malformed payloads, and rows of another filter never leak into
+  // this view.
   useEffect(() => {
     const handle = openAdminEvents({
       onEvent(event: AdminEvent) {
@@ -69,7 +95,15 @@ export function LogsPage() {
             console.warn("admin events: snapshot without exclaves array", event);
             return;
           }
-          setExclaves(event.exclaves.filter((row): row is ExclaveRecord => isExclaveRecord(row)));
+          const rows = event.exclaves.filter((row): row is ExclaveRecord => isExclaveRecord(row));
+          if (rows.length !== event.exclaves.length) {
+            console.warn("admin events: snapshot contained malformed exclave rows", event);
+          }
+          // An all-malformed dropdown keeps the previous list rather than
+          // claiming an empty fleet; either way the snapshot is this
+          // connection's baseline, so the feed is live from here on.
+          if (rows.length > 0) setExclaves(rows);
+          setPhase("live");
           return;
         }
         if (event.type === "logs.page") {
@@ -77,16 +111,23 @@ export function LogsPage() {
             console.warn("admin events: logs.page without entries array", event);
             return;
           }
-          const rows = event.entries.filter(isOpLogEntry);
-          if (event.entries.length > 0 && rows.length === 0) {
+          const valid = event.entries.filter(isOpLogEntry);
+          if (event.entries.length > 0 && valid.length === 0) {
             // A protocol anomaly is not "no ops logged".
             setWaiting(false);
             setPaging(false);
             setError("The log page came back malformed.");
             return;
           }
+          const filter = filterRef.current;
+          const rows = valid.filter((entry) => matchesFilter(filter, entry));
           setWaiting(false);
           setPaging(false);
+          if (valid.length > 0 && rows.length === 0) {
+            // A page answering some earlier, different filter: its rows do
+            // not belong here and its cursor does not describe this table.
+            return;
+          }
           setError(null);
           setLogs((current) => mergeEntries(current ?? [], rows));
           setOldestId(typeof event.oldestId === "number" ? event.oldestId : null);
@@ -95,9 +136,7 @@ export function LogsPage() {
         }
         if (event.type === "logs.entry") {
           if (!isOpLogEntry(event.entry)) return;
-          const filter = filterRef.current;
-          if (filter.exclaveId && event.entry.exclaveId !== filter.exclaveId) return;
-          if (filter.status && event.entry.status !== filter.status) return;
+          if (!matchesFilter(filterRef.current, event.entry)) return;
           setLogs((current) => mergeEntries(current ?? [], [event.entry]));
           return;
         }
@@ -111,12 +150,11 @@ export function LogsPage() {
         }
       },
       onStatus(live) {
-        if (live) {
-          setPhase("live");
-          return;
-        }
+        if (live) return;
         // Dead socket: the tail pauses and the honest label goes up; the
-        // rows on screen stay — they are the last known truth.
+        // rows on screen stay — they are the last known truth. `live` is
+        // only ever claimed by a snapshot (see above), so an open-but
+        // un-baselined socket stays `connecting`.
         setPhase((current) => (current === "connecting" ? "connecting" : "degraded"));
         setWaiting(false);
         setPaging(false);
@@ -130,43 +168,45 @@ export function LogsPage() {
   }, [mergeEntries]);
 
   // (Re)ask for the tail whenever the filter changes or the feed returns.
-  // A filter change resets the table: rows of another filter must not linger
-  // under a label that no longer describes them. The first subscribe after
-  // connecting must not wipe a page that raced ahead of this effect (open +
-  // page can land in the same tick), and a reconnect keeps the old rows as
-  // the last known truth until the fresh page arrives.
+  // The filter itself is recorded even while offline, so the subscribe sent
+  // when the socket comes back carries the operator's current intent.
   useEffect(() => {
-    if (phase !== "live") return;
-    const key = `${exclaveFilter}|${statusFilter}`;
-    if (filterKeyRef.current !== key) {
-      if (filterKeyRef.current !== null) {
-        setLogs(null);
-        setOldestId(null);
-        setHasMore(false);
-      }
-      filterKeyRef.current = key;
-    }
     filterRef.current = { exclaveId: exclaveFilter, status: statusFilter };
-    setWaiting(true);
-    setError(null);
-    eventsRef.current?.send({
-      type: "logs.subscribe",
-      exclaveId: exclaveFilter || null,
-      status: statusFilter || null,
-      limit: PAGE_LIMIT,
-    });
-  }, [phase, exclaveFilter, statusFilter]);
+    if (phase !== "live") return;
+    askForTail();
+  }, [phase, exclaveFilter, statusFilter, askForTail]);
+
+  // A filter change is the operator changing what the table claims to show:
+  // rows of another filter must not linger under the new label, in any
+  // phase. While offline the request simply waits for the feed to return.
+  const changeExclaveFilter = useCallback(
+    (value: string) => {
+      setExclaveFilter(value);
+      setLogs(null);
+      setOldestId(null);
+      setHasMore(false);
+      setError(null);
+      setWaiting(phase === "live");
+    },
+    [phase],
+  );
+
+  const changeStatusFilter = useCallback(
+    (value: "" | OpLogStatus) => {
+      setStatusFilter(value);
+      setLogs(null);
+      setOldestId(null);
+      setHasMore(false);
+      setError(null);
+      setWaiting(phase === "live");
+    },
+    [phase],
+  );
 
   const refresh = useCallback(() => {
     if (phase !== "live") return;
-    setWaiting(true);
-    eventsRef.current?.send({
-      type: "logs.subscribe",
-      exclaveId: exclaveFilter || null,
-      status: statusFilter || null,
-      limit: PAGE_LIMIT,
-    });
-  }, [phase, exclaveFilter, statusFilter]);
+    askForTail();
+  }, [phase, askForTail]);
 
   const loadMore = useCallback(() => {
     if (phase !== "live" || oldestId === null || !hasMore) return;
@@ -204,7 +244,7 @@ export function LogsPage() {
                 className="select"
                 aria-label="Filter by exclave"
                 value={exclaveFilter}
-                onChange={(event) => setExclaveFilter(event.target.value)}
+                onChange={(event) => changeExclaveFilter(event.target.value)}
               >
                 <option value="">All exclaves</option>
                 {exclaves.map((exclave) => (
@@ -220,7 +260,7 @@ export function LogsPage() {
                 className="select"
                 aria-label="Filter by status"
                 value={statusFilter}
-                onChange={(event) => setStatusFilter(event.target.value as "" | OpLogStatus)}
+                onChange={(event) => changeStatusFilter(event.target.value as "" | OpLogStatus)}
               >
                 <option value="">All statuses</option>
                 <option value="ok">ok</option>

@@ -1257,6 +1257,29 @@ describe("admin WebSocket request surface", () => {
     admin.close();
   });
 
+  test("a rate_limited sessions.get echoes the exclaveId for routing", async () => {
+    const admin = await connectAdmin(ctx);
+    const built = await ctx.buildMockExclave();
+
+    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 1; index += 1) {
+      admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: built.exclave.id }));
+    }
+
+    const { frame } = await waitForFrame<{ for: string; code: string; exclaveId?: string }>(
+      admin,
+      admin.messages.length,
+      (message) =>
+        isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
+      "a rate_limited sessions.get refusal",
+    );
+    expect(frame.for).toBe("sessions.get");
+    // The dialog guard matches by id: a refusal without the echo would
+    // strand the consumer that asked.
+    expect(frame.exclaveId).toBe(built.exclave.id);
+
+    admin.close();
+  });
+
   test("unknown types do not consume the window", async () => {
     const admin = await connectAdmin(ctx);
 

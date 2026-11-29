@@ -318,11 +318,25 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
    */
   request(channel: AdminChannel, payload: Record<string, unknown>): void {
     const state = this.adminChannels.get(channel);
-    if (!state) return;
+    if (!state) {
+      // The transport forwards only frames from subscribed channels; a lost
+      // state means an earlier send failure evicted this one. Answering with
+      // a fresh subscribe (and its snapshot) is honest; silence would strand
+      // the client's pending request forever.
+      this.subscribe(channel);
+      return;
+    }
 
     const parsed = parseAdminRequest(payload);
     if (!parsed) return;
 
+    // A plausible id on a rejected frame is echoed back so the client can
+    // route the error to the consumer that asked (the guard matches by id).
+    // Garbage longer than the id bound is not worth echoing.
+    const echo =
+      typeof payload.exclaveId === "string" && payload.exclaveId.length <= 128
+        ? payload.exclaveId
+        : undefined;
     const now = Date.now();
     state.requests = pruneWindow(state.requests, now);
     // Every recognized request consumes the window, valid or not: a buggy
@@ -333,6 +347,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
         for: String(payload.type),
         code: "rate_limited",
         message: "Too many admin requests. Slow down.",
+        ...(echo === undefined ? {} : { exclaveId: echo }),
       });
       return;
     }
@@ -344,6 +359,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
         for: parsed.for,
         code: parsed.code,
         message: parsed.message,
+        ...(echo === undefined ? {} : { exclaveId: echo }),
       });
       return;
     }
