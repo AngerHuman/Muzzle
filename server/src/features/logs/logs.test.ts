@@ -5,6 +5,8 @@ import {
   capParams,
   insertOpLog,
   listOpLogs,
+  listOpLogsPage,
+  matchesLogFilter,
   OPS_LOG_RETENTION_DAYS,
   OPS_METHOD_CHARS,
   OPS_PARAMS_BYTES,
@@ -154,6 +156,90 @@ describe("ops_log repository", () => {
     expect(remainingA).toHaveLength(2);
     expect(remainingA.map((row) => row.params)).toEqual(['{"key":"k","i":5}', '{"key":"k","i":4}']);
     expect(listOpLogs(db, { exclaveId: "ex_b" })).toHaveLength(1);
+    db.close();
+  });
+});
+
+describe("ops_log pagination and filter parity", () => {
+  function seedFiveOps(db: Database): number[] {
+    const ids: number[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const record = insertOpLog(db, {
+        ts: new Date(Date.parse("2026-03-01T00:00:00.000Z") + i * 1000).toISOString(),
+        exclaveId: i % 2 === 1 ? "ex_a" : "ex_b",
+        method: i % 2 === 1 ? "secrets.list" : "secrets.get",
+        params: { i },
+        status: i % 2 === 1 ? "ok" : "err",
+        errorCode: i % 2 === 1 ? null : "mode_forbidden",
+      });
+      ids.push(record.id);
+    }
+    return ids;
+  }
+
+  test("insertOpLog returns the stored record with the joined name", () => {
+    const db = makeDb();
+    const record = insertOpLog(db, {
+      ts: "2026-03-01T00:00:01.000Z",
+      exclaveId: "ex_a",
+      method: "secrets.list",
+      params: { key: "media_key" },
+      status: "ok",
+    });
+
+    expect(record.id).toBeGreaterThan(0);
+    expect(record.exclaveName).toBe("alpha"); // same join as the REST select
+    expect(record.params).toBe('{"key":"media_key"}'); // stored text, verbatim
+    expect(record.paramsTruncated).toBe(false);
+    expect(listOpLogs(db)[0]?.id).toBe(record.id);
+    db.close();
+  });
+
+  test("listOpLogsPage is newest-first and honours an exclusive before", () => {
+    const db = makeDb();
+    seedFiveOps(db);
+
+    const first = listOpLogsPage(db, {}, { limit: 2 });
+    expect(first.entries).toHaveLength(2);
+    expect(first.hasMore).toBe(true);
+
+    const second = listOpLogsPage(db, {}, { limit: 2, before: first.entries[1]?.id });
+    expect(second.entries).toHaveLength(2);
+    expect(second.hasMore).toBe(true);
+    // Exclusive cursor: the boundary row never repeats.
+    expect(second.entries.map((row) => row.id)).not.toContain(first.entries[1]?.id);
+
+    const third = listOpLogsPage(db, {}, { limit: 2, before: second.entries[1]?.id });
+    expect(third.entries).toHaveLength(1);
+    expect(third.hasMore).toBe(false);
+    expect(third.entries[0]?.id).toBe(1);
+
+    const ids = [...first.entries, ...second.entries, ...third.entries].map((row) => row.id);
+    expect(ids).toEqual([5, 4, 3, 2, 1]);
+    db.close();
+  });
+
+  test("matchesLogFilter mirrors the SQL filter", () => {
+    const db = makeDb();
+    seedFiveOps(db);
+
+    const page = listOpLogsPage(db, { exclaveId: "ex_a", status: "ok" }, { limit: 10 });
+    expect(page.entries).toHaveLength(3);
+    for (const entry of page.entries) {
+      expect(matchesLogFilter({ exclaveId: "ex_a", status: "ok" }, entry)).toBe(true);
+    }
+    expect(matchesLogFilter({ exclaveId: "ex_b" }, page.entries[0] ?? ({} as never))).toBe(false);
+    expect(matchesLogFilter({ method: "secrets.get" }, page.entries[0] ?? ({} as never))).toBe(
+      false,
+    );
+    expect(matchesLogFilter({}, page.entries[0] ?? ({} as never))).toBe(true);
+
+    // A row the SQL filter would drop never passes the predicate.
+    const errPage = listOpLogsPage(db, { status: "err" }, { limit: 10 });
+    for (const entry of errPage.entries) {
+      expect(matchesLogFilter({ status: "err" }, entry)).toBe(true);
+      expect(matchesLogFilter({ status: "ok" }, entry)).toBe(false);
+    }
     db.close();
   });
 });

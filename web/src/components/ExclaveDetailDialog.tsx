@@ -70,7 +70,9 @@ export function ExclaveDetailDialog({
   const [sessionsError, setSessionsError] = useState<string | null>(null);
 
   // Fresh read per exclave: the history of a previous dialog must not flash
-  // inside this one while the reply is in flight.
+  // inside this one while the reply is in flight. The reset is keyed by
+  // exclaveId on purpose even though the body does not read it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset-on-key-change is the whole point
   useEffect(() => {
     setSessions(null);
     setSessionsError(null);

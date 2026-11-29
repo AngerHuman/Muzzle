@@ -112,55 +112,136 @@ export function pruneOpLogs(
 }
 
 /**
- * Inserts one op record. Pure insert on the hot path; pruning runs on startup
- * and periodically via `pruneOpLogs`.
+ * Inserts one op record and returns the stored shape (join included), so the
+ * hub can broadcast the exact record it persisted. Pure insert on the hot
+ * path; pruning runs on startup and periodically via `pruneOpLogs`.
  */
-export function insertOpLog(db: Database, entry: NewOpLog): void {
+export function insertOpLog(db: Database, entry: NewOpLog): OpLogRecord {
   const params = capParams(entry.params);
   const method = entry.method ?? null;
 
-  db.query(
-    `INSERT INTO ops_log
+  const result = db
+    .query(
+      `INSERT INTO ops_log
       (ts, exclave_id, session_id, op_id, method, params, params_truncated,
        status, error_code, duration_ms)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    entry.ts,
-    entry.exclaveId,
-    entry.sessionId ?? null,
-    entry.opId ?? null,
-    method === null ? null : method.slice(0, OPS_METHOD_CHARS),
-    params?.text ?? null,
-    params?.truncated ? 1 : 0,
-    entry.status,
-    entry.errorCode ?? null,
-    entry.durationMs ?? 0,
+    )
+    .run(
+      entry.ts,
+      entry.exclaveId,
+      entry.sessionId ?? null,
+      entry.opId ?? null,
+      method === null ? null : method.slice(0, OPS_METHOD_CHARS),
+      params?.text ?? null,
+      params?.truncated ? 1 : 0,
+      entry.status,
+      entry.errorCode ?? null,
+      entry.durationMs ?? 0,
+    );
+
+  const id = Number(result.lastInsertRowid);
+  // A concurrent prune landing between the insert and this read is vanishingly
+  // rare (30-day window, ops rate-limited); fall back to the known shape so
+  // the caller always gets a record.
+  return (
+    getOpLog(db, id) ?? {
+      id,
+      ts: entry.ts,
+      exclaveId: entry.exclaveId,
+      exclaveName: null,
+      sessionId: entry.sessionId ?? null,
+      opId: entry.opId ?? null,
+      method: method === null ? null : method.slice(0, OPS_METHOD_CHARS),
+      params: params?.text ?? null,
+      paramsTruncated: params?.truncated ?? false,
+      status: entry.status,
+      errorCode: entry.errorCode ?? null,
+      durationMs: entry.durationMs ?? 0,
+    }
   );
 }
 
 export function listOpLogs(db: Database, filter: OpLogFilter = {}): OpLogRecord[] {
-  const where: string[] = [];
-  const values: Array<string | number> = [];
-
-  if (filter.exclaveId !== undefined) {
-    where.push("l.exclave_id = ?");
-    values.push(filter.exclaveId);
-  }
-  if (filter.method !== undefined) {
-    where.push("l.method = ?");
-    values.push(filter.method);
-  }
-  if (filter.status !== undefined) {
-    where.push("l.status = ?");
-    values.push(filter.status);
-  }
-
+  const { clauses, values } = filterClauses(filter);
   const limit = filter.limit ?? 200;
-  const sql = `${OPS_LOG_SELECT} ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+  const sql = `${OPS_LOG_SELECT} ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
     ORDER BY l.id DESC LIMIT ?`;
   values.push(limit);
 
   return (db.query(sql).all(...values) as OpLogRow[]).map(toOpLogRecord);
+}
+
+export interface OpLogPage {
+  entries: OpLogRecord[];
+  /** Older rows exist beyond this page (the cursor `oldestId` can go back). */
+  hasMore: boolean;
+}
+
+/**
+ * Newest-first page for the admin log tail: optionally bounded by
+ * `before` (id strictly greater rows are excluded — the cursor is exclusive,
+ * so pages never duplicate their boundary row). `hasMore` comes from fetching
+ * `limit + 1`, not from an extra count query.
+ */
+export function listOpLogsPage(
+  db: Database,
+  filter: OpLogFilter,
+  opts: { before?: number; limit: number },
+): OpLogPage {
+  const { clauses, values } = filterClauses(filter);
+  if (opts.before !== undefined) {
+    clauses.push("l.id < ?");
+    values.push(opts.before);
+  }
+  const sql = `${OPS_LOG_SELECT} ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
+    ORDER BY l.id DESC LIMIT ?`;
+  values.push(opts.limit + 1);
+
+  const rows = (db.query(sql).all(...values) as OpLogRow[]).map(toOpLogRecord);
+  const hasMore = rows.length > opts.limit;
+  return { entries: hasMore ? rows.slice(0, opts.limit) : rows, hasMore };
+}
+
+/**
+ * The one filter predicate shared by the page query and the live tail: an
+ * entry that would survive `listOpLogsPage` with the same filter must pass
+ * this check, and vice versa.
+ */
+export function matchesLogFilter(filter: OpLogFilter, entry: OpLogRecord): boolean {
+  if (filter.exclaveId !== undefined && entry.exclaveId !== filter.exclaveId) return false;
+  if (filter.method !== undefined && entry.method !== filter.method) return false;
+  if (filter.status !== undefined && entry.status !== filter.status) return false;
+  return true;
+}
+
+/** Reads one stored record (join included); undefined when the row is gone. */
+export function getOpLog(db: Database, id: number): OpLogRecord | undefined {
+  const row = db.query(`${OPS_LOG_SELECT} WHERE l.id = ?`).get(id) as OpLogRow | undefined;
+  return row ? toOpLogRecord(row) : undefined;
+}
+
+function filterClauses(filter: OpLogFilter): {
+  clauses: string[];
+  values: Array<string | number>;
+} {
+  const clauses: string[] = [];
+  const values: Array<string | number> = [];
+
+  if (filter.exclaveId !== undefined) {
+    clauses.push("l.exclave_id = ?");
+    values.push(filter.exclaveId);
+  }
+  if (filter.method !== undefined) {
+    clauses.push("l.method = ?");
+    values.push(filter.method);
+  }
+  if (filter.status !== undefined) {
+    clauses.push("l.status = ?");
+    values.push(filter.status);
+  }
+
+  return { clauses, values };
 }
 
 export function toOpLogRecord(row: OpLogRow): OpLogRecord {
