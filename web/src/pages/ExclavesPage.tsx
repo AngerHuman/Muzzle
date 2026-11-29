@@ -14,7 +14,12 @@ import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
 import { Icon } from "../icons";
 import { openAdminEvents } from "../shared/admin-events";
-import { deriveExclavePresence, type ExclaveRecord, getTargetLabel } from "../shared/types";
+import {
+  deriveExclavePresence,
+  type ExclaveRecord,
+  getTargetLabel,
+  isExclaveRecord,
+} from "../shared/types";
 
 export function ExclavesPage({ notify }: { notify: Notify }) {
   const [exclaves, setExclaves] = useState<ExclaveRecord[] | null>(null);
@@ -36,17 +41,20 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
   // snapshot; the durable record of what happened lives in sessions/ops_log.
   const wsBaseline = useRef(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts: { manual?: boolean } = {}) => {
     setLoading(true);
     setError(null);
 
     try {
       const rows = await listExclaves();
-      if (!wsBaseline.current) setExclaves(rows);
+      // Auto-loads yield to the hub baseline; an explicit Refresh is the
+      // operator asking for the server's current composition — deleted or
+      // built rows from other sessions become visible through it.
+      if (opts.manual || !wsBaseline.current) setExclaves(rows);
     } catch (loadError) {
       // While the hub owns the list, a failed REST refresh must not hide the
       // live table behind an error panel.
-      if (!wsBaseline.current) {
+      if (opts.manual || !wsBaseline.current) {
         setError(
           loadError instanceof ApiError ? loadError.message : "The exclave list is unavailable.",
         );
@@ -72,10 +80,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
             console.warn("admin events: snapshot without exclaves array", event);
             return;
           }
-          const rows = event.exclaves.filter(
-            (row): row is ExclaveRecord =>
-              row != null && typeof row === "object" && typeof row.id === "string",
-          );
+          const rows = event.exclaves.filter((row): row is ExclaveRecord => isExclaveRecord(row));
           if (rows.length !== event.exclaves.length) {
             console.warn("admin events: snapshot contained malformed exclave rows", event);
           }
@@ -99,7 +104,9 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           event.type === "session.conflict"
         ) {
           const record = event.exclave;
-          if (record != null && typeof record.id === "string") {
+          // A partial record would poison good state via spread (undefined
+          // overwriting live fields), so require the full rendered shape.
+          if (isExclaveRecord(record)) {
             setExclaves((current) =>
               current
                 ? current.map((item) =>
@@ -242,7 +249,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
           <button
             className="button button--quiet button--small"
             type="button"
-            onClick={() => void load()}
+            onClick={() => void load({ manual: true })}
             disabled={loading}
           >
             <Icon name="refresh" size={14} />
@@ -252,7 +259,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
 
         {error ? (
           <div className="panel__padded">
-            <InlineError message={error} onRetry={() => void load()} />
+            <InlineError message={error} onRetry={() => void load({ manual: true })} />
           </div>
         ) : (
           <div className="table-wrap">
