@@ -9,6 +9,15 @@
 > Gates for every step: `bun test`, `bun run typecheck` (6 workspaces),
 > `bunx biome check web` with **exactly 16** pre-existing CSS warnings and zero
 > new ones. No new CSS classes, no runtime dependencies, no git push.
+>
+> **Status: shipped on `feat/exclave-ui`** — `74d56fb` (socket watchdog),
+> `ed84c21` (server events + request surface), `2418c48` (ExclavesPage phase
+> model), `9a1bd6c` (dialog over the hub), `c1e4dbd` (server log tail),
+> `7ef7272` (LogsPage tail), then docs/final gates. Final: full suite green,
+> typecheck 6/6, biome at the 16-CSS budget, coverage manifest complete.
+> Where the shipped code deviates from this text (e.g. the Logs page merges
+> pages by id instead of replacing, so a page can never erase streamed rows),
+> the commit message says so.
 
 ---
 
