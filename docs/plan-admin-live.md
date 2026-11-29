@@ -834,6 +834,16 @@ Every new behaviour has a named test; a removed guard must fail a named test.
 6. **Session live updates use the existing event stream** (`exclave.connected` /
    `exclave.disconnected` are already full session records) plus a page-level
    listener set — no per-topic subscription frame, no second socket.
+7. **Refresh is a merge, not a reset.** `oldestId`/`hasMore` describe the page
+   that carries them; after the `MAX_ROWS` cap or server-side pruning, "Load
+   older" may re-fetch rows already on screen (dedupe makes it invisible) and a
+   refresh can leave pruned rows displayed. Honest, minor; a reset flag on the
+   answer is deferred until it earns its keep.
+8. **Downloads tally has one over-count window (pre-existing).** If a hub event
+   carrying the already-incremented count lands between the server's
+   `incrementDownloads` and the local `+1`, the row double-counts once;
+   `Math.max` covers the rollback direction only. Single operator tab, cosmetic
+   counter — noted, not fixed.
 
 ## 11. Open questions for the owner
 

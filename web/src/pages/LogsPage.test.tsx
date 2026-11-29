@@ -460,6 +460,24 @@ describe("LogsPage", () => {
     expect(container.textContent).not.toContain("Load older");
   });
 
+  test("a stale page landing in the same turn as the filter change cannot repaint", async () => {
+    const container = await openWithPage(LOGS);
+    const stale = pageFrame(LOGS, { filter: { exclaveId: null, status: null } });
+    const select = container.querySelectorAll("select")[1] as HTMLSelectElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+
+    // The nastiest ordering: the old-filter page is already in flight and
+    // lands in the same flush as the operator's filter change — before any
+    // passive effect runs. The guard must already see the new intent.
+    act(() => {
+      setter?.call(select, "err");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      fireOn(lastSocket(), stale);
+    });
+    await settle();
+    expect(rowMethods(container).some((text) => text.includes("secrets.get"))).toBe(false);
+  });
+
   test("a page echoed under the current filter applies rows and cursor", async () => {
     const container = await openWithPage(LOGS);
     setStatusFilter(container, "err");
