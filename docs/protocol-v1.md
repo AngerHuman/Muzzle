@@ -475,13 +475,16 @@ Hard delete больше **не** шлёт `exclave.revoked` — раньше э
 
 ### Admin requests (additive к v1)
 
-Канал двусторонний, но поверх frozen-пути ездят только эти пять фреймов (плюс
+Канал двусторонний, но поверх frozen-пути ездят только эти восемь фреймов (плюс
 неизменный `ping`). Всё остальное — deny-by-default: неизвестный `type` молча
 игнорируется, без error-фрейма и без расхода rate-окна.
 
 ```json
 { "type": "resync" }
 { "type": "sessions.get", "exclaveId": "ex_1a2b3c4d" }
+{ "type": "logs.subscribe", "exclaveId": "ex_…|null", "status": "ok|err|null", "limit": 200 }
+{ "type": "logs.more", "before": 4211, "limit": 200 }
+{ "type": "logs.unsubscribe" }
 ```
 
 Ответы: `resync` → тот же `snapshot`-фрейм, что и при subscribe (один тип, один
@@ -493,6 +496,40 @@ Hard delete больше **не** шлёт `exclave.revoked` — раньше э
 
 `sessions` — тот же `SessionRecord[]`, что `GET /api/exclaves/:id/sessions`
 (новые сверху, limit 100 — транспорты согласованы).
+
+### Log tail (additive к v1)
+
+`logs.subscribe` регистрирует хвост операционного журнала на канале и сразу
+отвечает страницей; новые записи приходят событиями; `logs.more` листает
+историю назад; `logs.unsubscribe` снимает подписку молча (без ack — тишина
+и есть ответ).
+
+```json
+{ "type": "logs.subscribe", "exclaveId": "ex_…", "status": "err", "limit": 200 }
+{ "type": "logs.page", "entries": [], "oldestId": null, "hasMore": false }
+{ "type": "logs.entry", "entry": {} }
+```
+
+`logs.page.entries` — те же `OpLogRecord[]`, что `GET /api/logs` (новые сверху);
+`oldestId` — id самой старой строки страницы, курсор для `logs.more`
+(эксклюзивный: `before` исключает границу, страницы не дублируют строку);
+`hasMore` считается через `limit + 1`, не через COUNT. `logs.entry.entry` —
+та же запись сразу после INSERT: страница с открытой подпиской видит оп
+в том же порядке, в каком он попал в SQLite.
+
+Поле `filter` — `exclaveId`/`status` (`null`/`""` = «все»); `limit` — целое
+`1..500` (default 200), без коэрции. Одна подписка на канал: повторный
+`logs.subscribe` заменяет фильтр и limit целиком, старая страница при этом не
+перечитывается ошибочно — ответ приходит только на принятый запрос.
+`logs.more` без активной подписки → `admin.error` `bad_request` («requires an
+active logs subscription»), не пустая страница: это ошибка программирования
+клиента, а не «журнал пуст».
+
+Гонка страница/стрим закрыта порядком внутри одного синхронного обработчика:
+`logs.subscribe` сначала регистрирует подписку, потом читает страницу — между
+чтением и отправкой в тот же канал не вклинится ни один оп, страница служит
+бесшовным baseline для последующих `logs.entry`. Потерянные в окне реконнекта
+записи восстанавливает новый `logs.subscribe` (новая страница).
 
 Ошибки — фрейм `admin.error`, сокет не закрывается:
 

@@ -210,7 +210,7 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
       eventsRef.current = null;
       handle.close();
     };
-  }, []);
+  }, [notifySessionListeners]);
 
   async function downloadRow(exclave: ExclaveRecord) {
     if (downloadingId) return;

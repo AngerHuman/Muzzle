@@ -9,7 +9,13 @@ import {
   type PresenceSource,
   recordConflict,
 } from "../exclaves";
-import { insertOpLog } from "../logs";
+import {
+  insertOpLog,
+  listOpLogsPage,
+  matchesLogFilter,
+  type OpLogFilter,
+  type OpLogRecord,
+} from "../logs";
 import {
   closeAllOpenSessions,
   closeOpenExclaveSessions,
@@ -37,11 +43,18 @@ import type {
 } from "./ports";
 import type { CloseReason } from "./types";
 
-/** Per-channel admin bookkeeping: liveness and the request rate window. */
+/** Per-channel admin bookkeeping: liveness, the request rate window, logs. */
+interface LogSubscription {
+  filter: OpLogFilter;
+  limit: number;
+}
+
 interface AdminState {
   lastActivity: number;
   /** Timestamps of recognized request frames inside the sliding window. */
   requests: number[];
+  /** Active log tail subscription; null when the channel never subscribed. */
+  logs: LogSubscription | null;
 }
 
 /**
@@ -228,7 +241,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
       const ts = new Date(now).toISOString();
       const outcome = this.ops.handle(connection, payload);
       try {
-        insertOpLog(this.db, {
+        const record = insertOpLog(this.db, {
           ts,
           exclaveId: connection.identity.exclaveId,
           sessionId: connection.sessionId,
@@ -242,6 +255,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
           errorCode: outcome.errorCode,
           durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
         });
+        this.broadcastLogEntry(record);
       } catch (error) {
         console.warn("[ops-log] failed to record op:", (error as Error).message);
       }
@@ -284,7 +298,11 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   }
 
   subscribe(channel: AdminChannel): void {
-    this.adminChannels.set(channel, { lastActivity: Date.now(), requests: [] });
+    this.adminChannels.set(channel, {
+      lastActivity: Date.now(),
+      requests: [],
+      logs: null,
+    });
     this.sendSnapshot(channel);
   }
 
@@ -355,6 +373,58 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
         });
         return;
       }
+      case "logs.subscribe": {
+        // Register the tail first, then read the page, in the same
+        // synchronous turn: no insert can slip between them, so the page is
+        // a seamless baseline for the live entries that follow. A filter
+        // change replaces the subscription wholesale.
+        state.logs = { filter: parsed.request.filter, limit: parsed.request.limit };
+        this.sendLogPage(channel, state.logs);
+        return;
+      }
+      case "logs.more": {
+        if (!state.logs) {
+          channel.send({
+            type: "admin.error",
+            for: "logs.more",
+            code: "bad_request",
+            message: "logs.more requires an active logs subscription.",
+          });
+          return;
+        }
+        this.sendLogPage(channel, state.logs, parsed.request.before, parsed.request.limit);
+        return;
+      }
+      case "logs.unsubscribe":
+        state.logs = null;
+        return;
+    }
+  }
+
+  /** One page of the ops log for a subscribed channel, newest first. */
+  private sendLogPage(
+    channel: AdminChannel,
+    subscription: LogSubscription,
+    before?: number,
+    limitOverride?: number,
+  ): void {
+    const limit = limitOverride ?? subscription.limit;
+    const page = listOpLogsPage(this.db, subscription.filter, { before, limit });
+    const last = page.entries[page.entries.length - 1];
+    channel.send({
+      type: "logs.page",
+      entries: page.entries,
+      oldestId: page.entries.length > 0 ? (last?.id ?? null) : null,
+      hasMore: page.hasMore,
+    });
+  }
+
+  /** Live tail: one stored record to every channel whose filter matches. */
+  private broadcastLogEntry(entry: OpLogRecord): void {
+    for (const [channel, state] of Array.from(this.adminChannels)) {
+      const subscription = state.logs;
+      if (!subscription || !matchesLogFilter(subscription.filter, entry)) continue;
+      if (!channel.send({ type: "logs.entry", entry })) this.adminChannels.delete(channel);
     }
   }
 
