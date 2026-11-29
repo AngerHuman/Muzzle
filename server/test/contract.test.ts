@@ -3,10 +3,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExclaveOpsDescriptor } from "../src/features/hub";
 import {
-  createSecretsOpsHandler,
+  createVaultOpsHandler as createSecretsOpsHandler,
   OPS_ERROR_CODES,
   OPS_METHOD_NAMES,
-} from "../src/features/secrets/ops";
+} from "../src/features/vault/ops";
 import { SECRET_FIELD_NAMES, type SecretType } from "../src/features/secrets/types";
 import {
   closeTrackedConnections,
@@ -232,9 +232,17 @@ async function runVector(vector: ContractVector): Promise<void> {
 
   for (const corruption of vector.corrupt ?? []) {
     expect(["allowed_bins", "data"], `${vector.id} corrupt column`).toContain(corruption.column);
-    ctx.instance.db
-      .query(`UPDATE secrets SET ${corruption.column} = ? WHERE key = ?`)
-      .run(corruption.value, corruption.key);
+    if (corruption.column === "data") {
+      ctx.instance.db
+        .query(
+          "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = ?)",
+        )
+        .run(corruption.value, corruption.key);
+    } else {
+      ctx.instance.db
+        .query(`UPDATE secrets SET ${corruption.column} = ? WHERE key = ?`)
+        .run(corruption.value, corruption.key);
+    }
   }
   const { connection } = await connectExclave(ctx);
   trackConnection(connection);
@@ -280,6 +288,11 @@ describe("Ops v1 contract completeness", () => {
     "busy",
     // Covered by dedicated fault tests (scope corruption / admission path).
     "server_error",
+    // Covered by dedicated external source adapter tests.
+    "upstream_unavailable",
+    "upstream_auth",
+    "upstream_timeout",
+    "upstream_rate_limited",
   ]);
 
   function descriptor(): ExclaveOpsDescriptor {

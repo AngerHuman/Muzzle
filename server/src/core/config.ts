@@ -34,6 +34,16 @@ export interface ServerConfig {
   tlsKeyPath?: string;
   seedFilePath?: string;
   seedDemo: boolean;
+  /** External secret sources (behind one switch; off by default). */
+  sourcesEnabled: boolean;
+  /** Interval of the background health + presence sync timer for enabled sources. */
+  sourceSyncMs: number;
+  /** Default concurrent subprocesses per source. */
+  sourceMaxConcurrent: number;
+  /** Per-call timeout budget for external provider operations. */
+  sourceTimeoutMs: number;
+  /** Hard byte cap on stdout/stderr from a provider subprocess. */
+  sourceOutputCapBytes: number;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -158,5 +168,12 @@ export function loadConfig(
     tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
+    sourcesEnabled: overrides.sourcesEnabled ?? boolEnv(env.MUZZLE_SOURCES),
+    sourceSyncMs: overrides.sourceSyncMs ?? positiveInt(env.MUZZLE_SOURCE_SYNC_MS, 60_000),
+    sourceMaxConcurrent:
+      overrides.sourceMaxConcurrent ?? positiveInt(env.MUZZLE_SOURCE_MAX_CONCURRENT, 4),
+    sourceTimeoutMs: overrides.sourceTimeoutMs ?? positiveInt(env.MUZZLE_SOURCE_TIMEOUT_MS, 15_000),
+    sourceOutputCapBytes:
+      overrides.sourceOutputCapBytes ?? positiveInt(env.MUZZLE_SOURCE_OUTPUT_CAP, 4_194_304),
   };
 }

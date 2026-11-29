@@ -490,7 +490,7 @@ describe("exclave ops", () => {
     ]) {
       expect(payload).not.toContain(forbidden);
     }
-    const allowedKeys = ["fields", "key", "modes", "type", "uris"];
+    const allowedKeys = ["fields", "freshness", "key", "modes", "origin", "type", "uris"];
     const markers = new Set(["<REDACTED>", "EMPTY"]);
     for (const entry of result.secrets) {
       for (const key of Object.keys(entry)) expect(allowedKeys).toContain(key);
@@ -532,7 +532,11 @@ describe("exclave ops", () => {
       modes: { plain: true, inject: true, rest: false },
     });
     // Simulate a hand-edited / crashed-write blob and the bare schema default.
-    ctx.instance.db.query("UPDATE secrets SET data = 'not-json' WHERE key = ?").run(corruptKey);
+    ctx.instance.db
+      .query(
+        "UPDATE secret_values SET data = 'not-json' WHERE secret_id = (SELECT id FROM secrets WHERE key = ?)",
+      )
+      .run(corruptKey);
     const { connection } = await connectExclave(ctx);
 
     // The listing survives and flags the row instead of dying with server_error.

@@ -1,4 +1,36 @@
-export { createSecretsOpsHandler } from "./ops";
 export { registerSecretRoutes } from "./routes";
-export { countSecrets, importFlatSeedFile } from "./service";
-export type { SecretRecord } from "./types";
+export {
+  authorizePolicy,
+  countSecrets,
+  deleteSecretRow,
+  FIELD_EMPTY,
+  FIELD_PRESENT,
+  getSecretRow,
+  getSecretRowByKey,
+  importFlatSeedFile,
+  insertPolicyRow,
+  listSecretSummaries,
+  type PolicyAuthFailure,
+  type PolicyAuthResult,
+  revealSecret,
+  type SecretListQuery,
+  type SecretRevealResult,
+  type SecretSummaryList,
+  stripUriForAgents,
+  toSecretRecord,
+  updateSecretPolicy,
+} from "./service";
+export {
+  defaultFieldFor,
+  type LoginUri,
+  SECRET_FIELD_NAMES,
+  SECRET_TYPES,
+  type SecretModes,
+  type SecretPolicyRow,
+  type SecretRecord,
+  type SecretRow,
+  type SecretType,
+  URI_MATCHES,
+  type UriMatch,
+} from "./types";
+export { parseSecretKey } from "./validation";

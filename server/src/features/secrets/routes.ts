@@ -3,7 +3,14 @@ import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
-import { createSecret, deleteSecret, getSecretRow, listSecrets, updateSecret } from "./service";
+import {
+  createSecret,
+  deleteSecret,
+  getSecretRow,
+  listSecrets,
+  updateSecret,
+  updateSecretPolicy,
+} from "./service";
 import type { SecretType } from "./types";
 import { validateSecretCreate, validateSecretPatch } from "./validation";
 
@@ -40,8 +47,18 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       const row = getSecretRow(deps.db, id);
       if (!row) return errorJson("Secret not found.", 404);
 
-      const patch = validateSecretPatch(await readJsonObject(req), row.type as SecretType);
-      const record = updateSecret(deps.db, row, patch);
+      const body = await readJsonObject(req);
+      if (row.data === null && ("value" in body || "data" in body || "type" in body)) {
+        return errorJson(
+          "value_managed_by_source: value, data, and type are managed by the external source.",
+          422,
+        );
+      }
+      const patch = validateSecretPatch(body, row.type as SecretType);
+      const record =
+        row.data === null
+          ? updateSecretPolicy(deps.db, row, patch)
+          : updateSecret(deps.db, row, patch);
       deps.events.broadcast({ type: "secret.updated", secret: record });
       return json(record);
     },

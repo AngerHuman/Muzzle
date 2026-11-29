@@ -7,6 +7,8 @@ import { isApiPath, requestIp } from "./core/http/body";
 import { crossOrigin } from "./core/http/origin";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
+import { createProviderRegistry } from "./core/providers/registry";
+import { createSingleFlight } from "./core/providers/singleflight";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
 import {
   Auth,
@@ -16,6 +18,7 @@ import {
   registerAuthRoutes,
 } from "./features/auth";
 import { BuildQueue, registerExclaveRoutes } from "./features/exclaves";
+import { registerExternalRoutes, syncAllSourcesPresence } from "./features/external";
 import { registerHealthRoutes } from "./features/health";
 import {
   AdminWsTransport,
@@ -27,13 +30,19 @@ import {
 import { pruneOpLogs, registerLogRoutes } from "./features/logs";
 import {
   countSecrets,
-  createSecretsOpsHandler,
   importFlatSeedFile,
   registerSecretRoutes,
 } from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
+import {
+  createSourceSyncTimer,
+  loadProviderSlot,
+  registerSourceRoutes,
+  runSourceSyncPass,
+} from "./features/sources";
 import { handleStaticRequest } from "./features/static";
 import { registerStatsRoutes } from "./features/stats";
+import { createVaultOpsHandler } from "./features/vault";
 import { seedDemo } from "./seed";
 
 export interface MuzzleServer {
@@ -111,6 +120,7 @@ interface ServerHandle {
   db: Database;
   stopPairingBanner: () => void;
   stopLogPrune: () => void;
+  stopSources: () => void;
 }
 
 /**
@@ -133,6 +143,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   flag.stopped = true;
   handle.stopPairingBanner();
   handle.stopLogPrune();
+  handle.stopSources();
   handle.exclaveTransport.shutdown();
   handle.hub.shutdown();
   try {
@@ -275,7 +286,11 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   }
   const auth = new Auth(db, config);
   const pairing = new PairingCodes();
-  const ops = createSecretsOpsHandler(db, config);
+  const providers = config.sourcesEnabled
+    ? createProviderRegistry((id) => loadProviderSlot(db, id, config))
+    : undefined;
+  const revealFlight = providers ? createSingleFlight() : undefined;
+  const ops = createVaultOpsHandler(db, config, providers, revealFlight);
   const hub = new Hub(db, config, ops);
   const exclaveTransport = new ExclaveTcpTransport({
     auth,
@@ -295,6 +310,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   registerHealthRoutes(router, { config });
   registerAuthRoutes(router, { auth, pairing, corsOrigins: config.corsOrigins });
   registerSecretRoutes(router, { db, auth, events: hub });
+  if (providers) {
+    registerSourceRoutes(router, { db, auth, events: hub, registry: providers });
+    registerExternalRoutes(router, { db, auth, events: hub, registry: providers });
+  }
   registerSessionRoutes(router, { db, auth });
   registerLogRoutes(router, { db, auth });
   registerStatsRoutes(router, {
@@ -369,6 +388,32 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     exclaveTcpPort,
   });
 
+  const sourceSync = providers
+    ? createSourceSyncTimer({
+        db,
+        registry: providers,
+        config,
+        afterPass: () => syncAllSourcesPresence(db, providers),
+      })
+    : null;
+  if (providers) {
+    void runSourceSyncPass(db, providers)
+      .then(async (report) => {
+        const presence = await syncAllSourcesPresence(db, providers);
+        if (report.checked === 0 && presence.checked === 0) return;
+        console.log(
+          `[muzzle-server] sources: ${report.checked} checked, ` +
+            `${report.degraded} degraded, ${report.disabled} disabled; ` +
+            `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed`,
+        );
+      })
+      .catch((error: unknown) => {
+        console.warn(
+          `[muzzle-server] source boot pass failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+  }
+
   const stopFlag = { stopped: false };
 
   return {
@@ -389,6 +434,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           db,
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
+          stopSources: () => {
+            sourceSync?.stop();
+            providers?.dispose();
+          },
         },
         stopFlag,
       ),

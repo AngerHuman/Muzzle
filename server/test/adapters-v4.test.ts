@@ -1,0 +1,326 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../src/core/db";
+import type { ProviderListResult, ProviderReveal, SecretProvider } from "../src/core/providers/port";
+import { runProcess, sanitizeDiagnostic } from "../src/core/providers/process";
+import { createProviderRegistry } from "../src/core/providers/registry";
+import { createSingleFlight } from "../src/core/providers/singleflight";
+import { bindExternalItem, getBindingView } from "../src/features/external";
+import { createSecret } from "../src/features/secrets/service";
+import { createSource } from "../src/features/sources";
+import { listVault, revealFromVault } from "../src/features/vault";
+
+function createTestDb(): { db: Database; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), "muzzle-v4-"));
+  const db = openDatabase(join(dir, "muzzle.db"));
+  return {
+    db,
+    cleanup: () => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeFakeProvider(options: {
+  onReveal?: (ref: string) => Promise<ProviderReveal>;
+}): SecretProvider {
+  return {
+    kind: "bitwarden-cli",
+    async probe() {
+      return { ok: true, status: "unlocked", syncedAt: "2026-11-29T00:00:00.000Z" };
+    },
+    async list(): Promise<ProviderListResult> {
+      return {
+        items: [
+          {
+            externalRef: "item-1",
+            type: "login",
+            label: "GitHub Prod",
+            fieldPresence: { username: true, password: true, totp: false },
+            uris: [{ uri: "https://user:pass@github.com/login?token=123#frag", match: "host" }],
+            revision: "rev-1",
+            updatedAt: "2026-11-29T00:00:00.000Z",
+            deletedAt: null,
+            decryptable: true,
+          },
+          {
+            externalRef: "item-2",
+            type: "text",
+            label: "API Key",
+            fieldPresence: { value: true },
+            revision: "rev-2",
+            deletedAt: null,
+            decryptable: true,
+          },
+        ],
+      };
+    },
+    async reveal(ref) {
+      if (options.onReveal) return options.onReveal(ref.ref);
+      return {
+        fields: { username: "octocat", password: "super-secret-password" },
+        revision: "rev-1",
+        freshness: "cache",
+      };
+    },
+  };
+}
+
+describe("v4 Policy vs Value separation", () => {
+  test("secrets table has no data column; local lives in secret_values, external in secret_bindings", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const cols = (db.query("PRAGMA table_info(secrets)").all() as { name: string }[]).map(
+        (c) => c.name,
+      );
+      expect(cols).not.toContain("data");
+
+      const local = createSecret(db, {
+        key: "local_key",
+        type: "text",
+        data: { type: "text", value: "local-val" },
+        modes: { plain: true, inject: true, rest: false },
+        allowedDomains: [],
+        allowedBins: [],
+        note: "",
+      });
+
+      const localVal = db
+        .query("SELECT data FROM secret_values WHERE secret_id = ?")
+        .get(local.id) as { data: string } | null;
+      expect(localVal).not.toBeNull();
+
+      const source = createSource(db, {
+        name: "vw",
+        kind: "bitwarden-cli",
+        baseUrl: null,
+        config: { cliPath: "/usr/bin/bw", appDataDir: "/tmp/bw", env: {} },
+        credentialRef: null,
+        refreshMode: "cache",
+        refreshTtlMs: null,
+        maxConcurrent: 2,
+        enabled: true,
+      });
+
+      const provider = makeFakeProvider({});
+      const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 2 }));
+
+      const { secret } = await bindExternalItem(
+        db,
+        source.id,
+        { externalRef: "item-1", modes: { plain: false, inject: true, rest: false } },
+        registry,
+      );
+
+      // External secret has NO row in secret_values (never a fake '{}')
+      const extVal = db
+        .query("SELECT data FROM secret_values WHERE secret_id = ?")
+        .get(secret.id);
+      expect(extVal).toBeNull();
+      expect(getBindingView(db, secret.id)?.externalRef).toBe("item-1");
+
+      // listVault projects both cleanly without any corrupt flag
+      const listing = listVault(db);
+      const extEntry = listing.secrets.find((s) => s.key === secret.key) as unknown as Record<
+        string,
+        unknown
+      >;
+      expect(extEntry).toBeDefined();
+      expect(extEntry.origin).toBe("external");
+      expect(extEntry.corrupt).toBeUndefined();
+      expect(extEntry.fields).toEqual({
+        username: "<REDACTED>",
+        password: "<REDACTED>",
+        totp: "EMPTY",
+      });
+      // URIs are stripped of userinfo/query/fragment
+      expect(extEntry.uris).toEqual([{ uri: "https://github.com/login", match: "host" }]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("policy gate runs BEFORE external provider (forbidden mode/bin never calls reveal)", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "bitwarden-cli",
+        baseUrl: null,
+        config: { cliPath: "/usr/bin/bw", appDataDir: "/tmp/bw", env: {} },
+        credentialRef: null,
+        refreshMode: "cache",
+        refreshTtlMs: null,
+        maxConcurrent: 2,
+        enabled: true,
+      });
+
+      let revealCalls = 0;
+      const provider = makeFakeProvider({
+        async onReveal() {
+          revealCalls += 1;
+          return { fields: { password: "secret" }, freshness: "cache" };
+        },
+      });
+      const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 2 }));
+
+      const { secret } = await bindExternalItem(
+        db,
+        source.id,
+        {
+          externalRef: "item-1",
+          modes: { plain: false, inject: true, rest: false },
+          allowedBins: ["curl"],
+        },
+        registry,
+      );
+
+      // 1. Forbidden mode (plain=false) -> 0 provider calls
+      const plainRes = await revealFromVault(db, registry, secret.key, "plain", undefined, "password");
+      expect(plainRes).toEqual({ error: "mode_forbidden", mode: "plain" });
+      expect(revealCalls).toBe(0);
+
+      // 2. Forbidden binary (cat not in ["curl"]) -> 0 provider calls
+      const binRes = await revealFromVault(db, registry, secret.key, "inject", "cat", "password");
+      expect(binRes).toEqual({ error: "bin_not_allowed", command: "cat" });
+      expect(revealCalls).toBe(0);
+
+      // 3. Allowed binary -> 1 provider call
+      const okRes = await revealFromVault(db, registry, secret.key, "inject", "curl", "password");
+      expect(okRes).toEqual({ value: "secret", sourceId: source.id });
+      expect(revealCalls).toBe(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("single-flight deduplicates concurrent reveals for the same bound key", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "bitwarden-cli",
+        baseUrl: null,
+        config: { cliPath: "/usr/bin/bw", appDataDir: "/tmp/bw", env: {} },
+        credentialRef: null,
+        refreshMode: "cache",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        enabled: true,
+      });
+
+      let revealCalls = 0;
+      const provider = makeFakeProvider({
+        async onReveal() {
+          revealCalls += 1;
+          await Bun.sleep(30);
+          return {
+            fields: { username: "octocat", password: "pw" },
+            freshness: "cache",
+          };
+        },
+      });
+      const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 4 }));
+      const flight = createSingleFlight();
+
+      const { secret } = await bindExternalItem(
+        db,
+        source.id,
+        { externalRef: "item-1", modes: { plain: true, inject: true, rest: false } },
+        registry,
+      );
+
+      const results = await Promise.all([
+        revealFromVault(db, registry, secret.key, "plain", undefined, "username", flight),
+        revealFromVault(db, registry, secret.key, "plain", undefined, "password", flight),
+        revealFromVault(db, registry, secret.key, "plain", undefined, "password", flight),
+      ]);
+
+      expect(revealCalls).toBe(1);
+      expect(results).toEqual([
+        { value: "octocat", sourceId: source.id },
+        { value: "pw", sourceId: source.id },
+        { value: "pw", sourceId: source.id },
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("migrates pre-v4 secrets.data into secret_values and drops secrets.data", () => {
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-v4-mig-"));
+    const dbPath = join(dir, "legacy.db");
+    try {
+      const raw = new Database(dbPath, { create: true });
+      raw.exec(`
+        CREATE TABLE secrets (
+          id TEXT PRIMARY KEY,
+          key TEXT NOT NULL UNIQUE,
+          type TEXT NOT NULL DEFAULT 'text',
+          data TEXT NOT NULL DEFAULT '{}',
+          plain INTEGER NOT NULL DEFAULT 0,
+          inject INTEGER NOT NULL DEFAULT 1,
+          rest INTEGER NOT NULL DEFAULT 1,
+          allowed_domains TEXT NOT NULL DEFAULT '[]',
+          allowed_bins TEXT NOT NULL DEFAULT '[]',
+          note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO secrets VALUES (
+          'sec_legacy', 'legacy_key', 'text', '{"type":"text","value":"migrated-val"}',
+          1, 1, 0, '[]', '[]', 'hello', '2026-01-01', '2026-01-01'
+        );
+      `);
+      raw.close();
+
+      const db = openDatabase(dbPath);
+      const cols = (db.query("PRAGMA table_info(secrets)").all() as { name: string }[]).map(
+        (c) => c.name,
+      );
+      expect(cols).not.toContain("data");
+
+      const val = db
+        .query("SELECT data FROM secret_values WHERE secret_id = 'sec_legacy'")
+        .get() as { data: string } | null;
+      expect(val?.data).toBe('{"type":"text","value":"migrated-val"}');
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("process transport hygiene", () => {
+  test("sanitizeDiagnostic redacts credentials BEFORE length capping", () => {
+    const secret = "MY_SUPER_SECRET_SESSION_KEY_12345";
+    const prefix = "x".repeat(290);
+    const out = sanitizeDiagnostic(`${prefix} ${secret} tail`, [secret]);
+    expect(out).not.toContain("MY_SUPER_SECRET");
+    expect(out.length).toBeLessThanOrEqual(300);
+  });
+
+  test("runProcess kills subprocess on oversize output", async () => {
+    const res = await runProcess({
+      argv: [process.execPath, "-e", "process.stdout.write('A'.repeat(20000))"],
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      timeoutMs: 5_000,
+      outputCapBytes: 1024,
+    });
+    expect(res.kind).toBe("size");
+  });
+
+  test("runProcess kills subprocess on timeout", async () => {
+    const res = await runProcess({
+      argv: [process.execPath, "-e", "setTimeout(() => {}, 10000)"],
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      timeoutMs: 120,
+      outputCapBytes: 4096,
+    });
+    expect(res.kind).toBe("timeout");
+  });
+});

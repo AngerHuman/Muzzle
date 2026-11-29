@@ -2,16 +2,18 @@ import type { Database } from "bun:sqlite";
 import { basename } from "node:path";
 import { HttpError } from "../../core/errors";
 import { isRecord } from "../../core/validation";
-import type { SecretSummaryRow } from "./repository";
+import type { PolicyPatchInput, SecretSummaryRow } from "./repository";
 import {
   countSecrets,
   deleteSecretRow,
   getSecretRow,
   getSecretRowByKey,
+  insertPolicyRow,
   insertSecretRow,
   insertSeedSecretRows,
   listSecretRows,
   listSecretSummaryRows,
+  updatePolicyRow,
   updateSecretRow,
 } from "./repository";
 import {
@@ -22,6 +24,7 @@ import {
   SECRET_TYPES,
   type SecretData,
   type SecretModes,
+  type SecretPolicyRow,
   type SecretRecord,
   type SecretRow,
   type SecretType,
@@ -148,7 +151,7 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
     key: row.key,
     type,
     ...(corrupt ? { corrupt: true } : {}),
-    maskedFields: corrupt ? {} : maskSecretFields(data),
+    maskedFields: row.data === null || corrupt ? {} : maskSecretFields(data),
     modes,
     allowedDomains: parseList(row.allowed_domains),
     allowedBins: parseList(row.allowed_bins),
@@ -268,11 +271,13 @@ export function listSecretSummaries(
   db: Database,
   query: SecretListQuery = {},
   maxFrameBytes?: number,
+  enrich?: (ids: string[]) => Map<string, Record<string, unknown>>,
 ): SecretSummaryList {
   const limit = Math.min(Math.max(query.limit ?? MAX_LIST_ENTRIES, 1), MAX_LIST_ENTRIES);
   const offset = Math.max(query.offset ?? 0, 0);
   const rows = listSecretSummaryRows(db, limit, offset);
   const total = countSecrets(db);
+  const extras = enrich ? enrich(rows.map((r) => r.id)) : undefined;
 
   // Defence in depth for the frozen "ops never close the socket" invariant:
   // a marker entry is tiny, but a hand-crafted vault (16 URIs x 2 KiB each)
@@ -286,7 +291,9 @@ export function listSecretSummaries(
   let byteTruncated = false;
   const secrets: SecretSummary[] = [];
   for (const row of rows) {
-    const entry = buildSummaryEntry(row);
+    const base = buildSummaryEntry(row);
+    const extra = extras?.get(row.id);
+    const entry = extra ? ({ ...base, ...extra } as SecretSummary) : base;
     const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
     if (secrets.length > 0 && bytes + entryBytes > budget) {
       byteTruncated = true;
@@ -426,6 +433,28 @@ export function updateSecret(
   }
 }
 
+/** Updates only policy fields on `secrets` without touching `secret_values`. */
+export function updateSecretPolicy(
+  db: Database,
+  row: SecretRow,
+  patch: PolicyPatchInput,
+): SecretRecord {
+  if (patch.key !== undefined && patch.key !== row.key) {
+    const existing = getSecretRowByKey(db, patch.key);
+    if (existing && existing.id !== row.id) {
+      throw new HttpError(409, `A secret with key "${patch.key}" already exists.`);
+    }
+  }
+  try {
+    return toSecretRecord(updatePolicyRow(db, row, patch));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+      throw new HttpError(409, `A secret with key "${patch.key ?? row.key}" already exists.`);
+    }
+    throw error;
+  }
+}
+
 export function deleteSecret(db: Database, id: string): SecretRecord {
   const row = getSecretRow(db, id);
   if (!row) throw new HttpError(404, "Secret not found.");
@@ -435,28 +464,63 @@ export function deleteSecret(db: Database, id: string): SecretRecord {
   return record;
 }
 
+export type PolicyAuthFailure =
+  | { error: "mode_forbidden"; mode: "plain" | "inject" }
+  | { error: "bin_not_allowed"; command: string }
+  | { error: "scope_corrupt" }
+  | { error: "field_required"; type: SecretType }
+  | { error: "field_not_found"; field: string };
+
+export type PolicyAuthResult = { ok: true; target: string } | PolicyAuthFailure;
+
 export type SecretRevealResult =
   | { value: string }
   | { error: "not_found" }
-  | { error: "mode_forbidden"; mode: "plain" | "inject" }
-  | { error: "bin_not_allowed"; command: string }
-  | { error: "field_not_found"; field: string }
-  | { error: "field_required"; type: SecretType }
   | { error: "data_corrupt" }
-  | { error: "scope_corrupt" };
+  | PolicyAuthFailure;
 
 /**
- * The single server-side authority that releases a raw secret value: the mode
- * column and (for inject) the binary allow-list are checked here, never by the
- * agent. An empty `allowed_bins` means allow-all — the seed-import contract.
+ * Pure policy gate — runs BEFORE any value store (local or external) is touched.
  *
- * When an allow-list exists, a `command` containing `/` is rejected instead of
- * being basename-matched: users name the binary (`sh`) and let PATH resolve it,
- * so a path can never smuggle a binary past the list.
- *
- * Multi-field types (login, card) have no implicit "primary" field: the caller
- * must name the field (`field_required` otherwise); text/note default to
- * `value`.
+ * Checks mode (`plain`/`inject`), binary allow-list (`allowed_bins` for `inject`),
+ * and field resolution/whitelisting against the declared secret type.
+ */
+export function authorizePolicy(
+  policy: SecretPolicyRow,
+  mode: "plain" | "inject",
+  command?: string,
+  field?: string,
+): PolicyAuthResult {
+  if (mode === "plain" && policy.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
+  if (mode === "inject" && policy.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
+
+  if (mode === "inject") {
+    const allowed = parseAllowedBins(policy.allowed_bins);
+    if (allowed.kind === "invalid") return { error: "scope_corrupt" };
+    if (allowed.kind === "list") {
+      const commandText = command ?? "";
+      if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
+      const binary = basename(commandText);
+      if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
+    }
+  }
+
+  const type = (SECRET_TYPES as readonly string[]).includes(policy.type)
+    ? (policy.type as SecretType)
+    : "text";
+  const target = field ?? defaultFieldFor(type);
+  if (target === undefined) return { error: "field_required", type };
+  // The field must belong to the type: "type" itself, prototype keys and
+  // extra keys of a hand-edited blob are not revealable fields.
+  if (!(SECRET_FIELD_NAMES[type] as readonly string[]).includes(target)) {
+    return { error: "field_not_found", field: target };
+  }
+
+  return { ok: true, target };
+}
+
+/**
+ * Local secret reveal: authorizes policy first, then reads `secret_values`.
  */
 export function revealSecret(
   db: Database,
@@ -468,46 +532,21 @@ export function revealSecret(
   const row = getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
 
+  // Mode check precedes corruption check (existing contract).
   if (mode === "plain" && row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
   if (mode === "inject" && row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
 
-  // A row whose payload is unreadable (or does not match its declared type)
-  // releases nothing, regardless of modes or scopes: fail closed with an
-  // explicit corruption error instead of guessing a fallback.
+  if (row.data === null) return { error: "not_found" };
+
   const { data, corrupt } = parseStoredData(row);
   if (corrupt) return { error: "data_corrupt" };
 
-  const type = row.type as SecretType;
-  const target = field ?? defaultFieldFor(type);
-  if (target === undefined) return { error: "field_required", type };
-  // The field must belong to the type: "type" itself, prototype keys and
-  // extra keys of a hand-edited blob are not revealable fields.
-  if (!(SECRET_FIELD_NAMES[type] as readonly string[]).includes(target)) {
-    return { error: "field_not_found", field: target };
-  }
+  const auth = authorizePolicy(row, mode, command, field);
+  if ("error" in auth) return auth;
 
-  const value = (data as Record<string, unknown>)[target];
-
-  if (mode === "plain") {
-    if (typeof value !== "string") return { error: "field_not_found", field: target };
-    return { value };
-  }
-
-  const allowed = parseAllowedBins(row.allowed_bins);
-  if (allowed.kind === "invalid") return { error: "scope_corrupt" };
-
-  // An empty `allowed_bins` is allow-all (the seed-import contract); a list
-  // rejects any path outright and otherwise matches on the basename only.
-  const commandText = command ?? "";
-  const resolve = (): SecretRevealResult =>
-    typeof value === "string" ? { value } : { error: "field_not_found", field: target };
-
-  if (allowed.kind !== "list") return resolve();
-  if (commandText.includes("/")) return { error: "bin_not_allowed", command: commandText };
-  const binary = basename(commandText);
-  if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
-
-  return resolve();
+  const value = (data as Record<string, unknown>)[auth.target];
+  if (typeof value !== "string") return { error: "field_not_found", field: auth.target };
+  return { value };
 }
 
 /**
@@ -533,4 +572,11 @@ export async function importFlatSeedFile(db: Database, path: string): Promise<nu
   return entries.length;
 }
 
-export { countSecrets, getSecretRow, getSecretRowByKey };
+export {
+  countSecrets,
+  deleteSecretRow,
+  getSecretRow,
+  getSecretRowByKey,
+  insertPolicyRow,
+  stripUriForAgents,
+};
