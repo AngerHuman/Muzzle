@@ -76,12 +76,16 @@ export function ExclaveDetailDialog({
   const lastReadLive = useRef<boolean | null>(null);
   const readFor = useRef<string | null>(null);
   const readSeq = useRef(0);
+  // Live session events that arrived while a REST read was in flight: folded
+  // on top of the REST answer so a slower response never clobbers them.
+  const inFlightUpserts = useRef(new Map<string, ExclaveSession>());
 
   // Fresh read per exclave: the history of a previous dialog must not flash
   // inside this one while the reply is in flight.
   useEffect(() => {
     setSessions(null);
     setSessionsError(null);
+    inFlightUpserts.current.clear();
     // Closing the dialog must clear the "already read for this exclave" mark,
     // or reopening the same exclave would wait for a read it never starts.
     if (!exclaveId) readFor.current = null;
@@ -98,6 +102,7 @@ export function ExclaveDetailDialog({
     if (!opened && !(live && lastReadLive.current === false)) return;
     lastReadLive.current = live;
     const sequence = ++readSeq.current;
+    inFlightUpserts.current.clear();
 
     listExclaveSessions(exclaveId)
       .then((rows) => {
@@ -112,7 +117,12 @@ export function ExclaveDetailDialog({
           setSessionsError("The session history came back malformed.");
           return;
         }
-        setSessions(valid.slice(0, SESSION_CAP));
+        let merged = valid.slice(0, SESSION_CAP);
+        for (const liveSession of inFlightUpserts.current.values()) {
+          merged = upsertSession(merged, liveSession);
+        }
+        inFlightUpserts.current.clear();
+        setSessions(merged);
         setSessionsError(null);
       })
       .catch((error: unknown) => {
@@ -134,6 +144,7 @@ export function ExclaveDetailDialog({
       if (event.type !== "exclave.connected" && event.type !== "exclave.disconnected") return;
       if (!isExclaveRecord(event.exclave) || event.exclave.id !== exclaveId) return;
       if (!isExclaveSession(event.session)) return;
+      inFlightUpserts.current.set(event.session.id, event.session);
       setSessions((current) => upsertSession(current, event.session));
       setSessionsError(null);
     },

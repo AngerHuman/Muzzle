@@ -79,6 +79,12 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
     });
   }, [live.subscribe]);
 
+  // If the socket drops mid-resync, unlock Refresh so the operator can fall
+  // back to REST immediately.
+  useEffect(() => {
+    if (phase !== "live") setResyncing(false);
+  }, [phase]);
+
   const refresh = useCallback(() => {
     // Over a live socket the hub answers with a fresh snapshot; REST is the
     // honest fallback while the socket is down.
