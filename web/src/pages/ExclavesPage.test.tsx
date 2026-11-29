@@ -928,6 +928,28 @@ describe("ExclavesPage detail dialog sessions over the hub", () => {
     expect(dialogText()).toContain("Exclave not found.");
   });
 
+  test("a malformed sessions.snapshot reports itself instead of stranding the dialog", async () => {
+    mockFetch({ "/api/exclaves": [exclave()] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await openDialogForFirstRow(container);
+
+    // `sessions: "nope"` would throw inside the handler if unguarded, and
+    // the dialog would sit at "Loading sessions…" on a caught exception.
+    act(() => {
+      lastSocket().fireMessage({
+        type: "sessions.snapshot",
+        exclaveId: "ex_1",
+        sessions: "nope",
+      });
+    });
+    await tick();
+
+    expect(dialogText()).toContain("malformed");
+    expect(dialogText()).not.toContain("Loading sessions…");
+  });
+
   test("a rate-window refusal without exclaveId still releases the dialog", async () => {
     mockFetch({ "/api/exclaves": [exclave()] });
     globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;

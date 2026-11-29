@@ -129,8 +129,11 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
       // deletion a binary can reconnect, and a doomed exclave must not make
       // it pay a 4409 kick plus a durable conflict count. `closed()` later
       // no-ops via `slotHolder`; session rows die with the FK cascade.
+      // `lastTouch` must be dropped here, not there — the late `closed()`
+      // never reaches its cleanup for an evicted connection.
       connection.closeReason = "revoked";
       this.exclaveConnections.delete(exclaveId);
+      this.lastTouch.delete(connection);
       connection.close("revoked");
     }
   }
@@ -462,13 +465,18 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     const last = page.entries[page.entries.length - 1];
     // The filter rides along as identity: a page drafted for an older
     // subscription must not be applied under a newer filter's label, and
-    // its cursor does not describe that table either.
+    // its cursor does not describe that table either. `before` echoes what
+    // kind of answer this is: null = the baseline of a fresh subscription
+    // (the client replaces its table — merging a baseline over old rows
+    // would leave a silent gap where the disconnect lost entries),
+    // a number = an older page (merged, never replaces).
     const ok = channel.send({
       type: "logs.page",
       filter: {
         exclaveId: subscription.filter.exclaveId ?? null,
         status: subscription.filter.status ?? null,
       },
+      before: before ?? null,
       entries: page.entries,
       oldestId: page.entries.length > 0 ? (last?.id ?? null) : null,
       hasMore: page.hasMore,

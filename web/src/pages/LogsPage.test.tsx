@@ -84,7 +84,9 @@ function snapshotFrame(exclaves: unknown[] = EXCLAVES): unknown {
 
 function pageFrame(entries: unknown[], extra: Record<string, unknown> = {}): unknown {
   const oldest = entries.length > 0 ? (entries[entries.length - 1] as { id?: number }).id : null;
-  return { type: "logs.page", entries, oldestId: oldest, hasMore: false, ...extra };
+  // A shipped server always echoes `before`; null marks the subscription
+  // baseline (replace), a number marks an older page (merge).
+  return { type: "logs.page", before: null, entries, oldestId: oldest, hasMore: false, ...extra };
 }
 
 function entryFrame(entry: unknown): unknown {
@@ -302,7 +304,8 @@ describe("LogsPage", () => {
     const container = await openWithPage(LOGS.slice(0, 2), { oldestId: 2, hasMore: true });
     await settle();
 
-    fireOn(lastSocket(), pageFrame(LOGS.slice(1), { oldestId: 1, hasMore: false }));
+    // An answer to `logs.more` carries its cursor echo: such pages merge.
+    fireOn(lastSocket(), pageFrame(LOGS.slice(1), { before: 2, oldestId: 1, hasMore: false }));
     await settle();
 
     expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
@@ -333,7 +336,10 @@ describe("LogsPage", () => {
     interact(() => loadMore.click());
     await settle();
 
-    fireOn(lastSocket(), pageFrame(LOGS.slice(1, 3), { oldestId: null, hasMore: false }));
+    fireOn(
+      lastSocket(),
+      pageFrame(LOGS.slice(1, 3), { before: 3, oldestId: null, hasMore: false }),
+    );
     await settle();
 
     expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
@@ -571,6 +577,100 @@ describe("LogsPage", () => {
     await settle();
 
     expect(sentPayloads().filter((p) => p.type === "logs.subscribe")).toHaveLength(2);
+  });
+
+  test("a refresh baseline replaces the table — merged gaps cannot strand rows", async () => {
+    const container = await openWithPage([{ ...LOGS[0], id: 10 }], {
+      oldestId: 10,
+      hasMore: true,
+    });
+    expect(rowMethods(container).some((text) => text.includes("#42"))).toBe(true);
+
+    // Time passes, ops pile up server-side; the operator hits Refresh.
+    const refresh = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Refresh"),
+    ) as HTMLButtonElement;
+    interact(() => refresh.click());
+    await settle();
+
+    // The answer is a fresh baseline (`before: null`) covering newer rows.
+    // Merging would leave id 10 below 20 as a phantom where older ops live
+    // in a gap the server page no longer describes; replacing cannot.
+    fireOn(
+      lastSocket(),
+      pageFrame([{ ...LOGS[1], id: 20, opId: 77 }], {
+        oldestId: 20,
+        hasMore: true,
+        filter: { exclaveId: null, status: null },
+      }),
+    );
+    await settle();
+
+    const rows = rowMethods(container);
+    expect(rows.some((text) => text.includes("#77"))).toBe(true);
+    expect(rows.some((text) => text.includes("#42"))).toBe(false);
+  });
+
+  test("a page without an entries array wakes the waiter with an error", async () => {
+    installStubWebSocket();
+    const { container } = render(<LogsPage />);
+    await settle();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    await settle();
+    fireOn(lastSocket(), snapshotFrame());
+    await settle();
+
+    // The subscribe is out; the answer is garbage. It is still an answer:
+    // the skeleton must not stay up forever (same rule as ExclavesPage).
+    fireOn(lastSocket(), {
+      type: "logs.page",
+      filter: { exclaveId: null, status: null },
+      before: null,
+      entries: "nope",
+    });
+    await settle();
+
+    expect(container.querySelectorAll(".skeleton-row")).toHaveLength(0);
+    expect(container.textContent).toContain("malformed");
+  });
+
+  test("an empty fleet snapshot clears the exclave dropdown", async () => {
+    // The last exclave was deleted: an empty fleet is a real answer, and
+    // the dropdown must not keep offering a ghost option.
+    const container = await openWithPage(LOGS);
+    fireOn(lastSocket(), snapshotFrame([]));
+    await settle();
+    const select = container.querySelectorAll("select")[0] as HTMLSelectElement;
+    expect(select.options).toHaveLength(1); // just "All exclaves"
+  });
+
+  test("the echo guard refuses a page whose rows would pass the row filter", async () => {
+    const container = await openWithPage(LOGS);
+    setStatusFilter(container, "err");
+    await settle();
+
+    // Rows that match the err filter — the row guard alone would accept
+    // them — but the page was drafted for another exclave's subscription.
+    fireOn(
+      lastSocket(),
+      pageFrame([{ ...LOGS[0], id: 88, exclaveId: "ex_other", opId: 99 }], {
+        filter: { exclaveId: "ex_other", status: "err" },
+      }),
+    );
+    await settle();
+    expect(rowMethods(container)).toHaveLength(0);
+
+    // Positive control: the same rows under the right identity do paint.
+    fireOn(
+      lastSocket(),
+      pageFrame([{ ...LOGS[0], id: 88, opId: 99 }], {
+        filter: { exclaveId: null, status: "err" },
+      }),
+    );
+    await settle();
+    expect(rowMethods(container).some((text) => text.includes("#99"))).toBe(true);
   });
 
   test("admin.error for the tail surfaces and keeps the rows", async () => {

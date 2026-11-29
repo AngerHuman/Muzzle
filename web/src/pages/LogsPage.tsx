@@ -70,8 +70,9 @@ export function LogsPage() {
   const eventsRef = useRef<AdminEventsHandle | null>(null);
   // The live guard for incoming frames: the server filters too, but a page
   // or entry from before a filter change can still be in flight when the new
-  // filter is already on screen. `logs.page` carries no filter echo, so the
-  // client checks rows against what it last asked for.
+  // filter is already on screen. `logs.page` echoes its filter and its
+  // `before` cursor, and the client also checks rows against what it last
+  // asked for — both must agree before anything paints.
   const filterRef = useRef<LogFilter>({ exclaveId: "", status: "" });
 
   const mergeEntries = useCallback((current: OpLogEntry[], incoming: OpLogEntry[]) => {
@@ -110,15 +111,20 @@ export function LogsPage() {
             console.warn("admin events: snapshot contained malformed exclave rows", event);
           }
           // An all-malformed dropdown keeps the previous list rather than
-          // claiming an empty fleet; either way the snapshot is this
-          // connection's baseline, so the feed is live from here on.
-          if (rows.length > 0) setExclaves(rows);
+          // claiming an empty fleet — but a genuinely empty fleet (last
+          // exclave deleted) is a real answer and must clear the dropdown.
+          if (rows.length > 0 || event.exclaves.length === 0) setExclaves(rows);
           setPhase("live");
           return;
         }
         if (event.type === "logs.page") {
           if (!Array.isArray(event.entries)) {
+            // Garbage, but it is an answer to the request we made: wake the
+            // waiter (same rule as ExclavesPage's snapshot guard).
             console.warn("admin events: logs.page without entries array", event);
+            setWaiting(false);
+            setPaging(false);
+            setError("The log page came back malformed.");
             return;
           }
           // Identity first: the frame carries the filter it was drafted
@@ -145,7 +151,17 @@ export function LogsPage() {
             return;
           }
           setError(null);
-          setLogs((current) => mergeEntries(current ?? [], rows));
+          // `before === null` marks the baseline of a fresh subscription:
+          // it replaces the table. Merging a baseline over retained rows
+          // would leave a silent middle gap (entries produced during a
+          // disconnect) that pagination cannot fill. An older page (`before`
+          // a number) merges by id. Frames without the echo predate it:
+          // merge conservatively.
+          if (event.before === null) {
+            setLogs(rows.slice(0, MAX_ROWS));
+          } else {
+            setLogs((current) => mergeEntries(current ?? [], rows));
+          }
           setOldestId(typeof event.oldestId === "number" ? event.oldestId : null);
           setHasMore(event.hasMore === true);
           return;
