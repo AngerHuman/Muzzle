@@ -82,7 +82,13 @@ export function ExclaveDetailDialog({
   // returns, the dialog re-asks instead of showing pre-outage history.
   useEffect(() => {
     if (!exclaveId || !live) return;
-    request({ type: "sessions.get", exclaveId });
+    // A frame that never left is not a pending request: say so instead of
+    // showing "Loading…" forever (the feed returning re-runs this effect).
+    if (!request({ type: "sessions.get", exclaveId })) {
+      setSessionsError("The live feed was not ready; sessions reload when it returns.");
+      return;
+    }
+    setSessionsError(null);
   }, [exclaveId, live, request]);
 
   const handleEvent = useCallback(

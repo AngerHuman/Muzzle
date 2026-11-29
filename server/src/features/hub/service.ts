@@ -125,7 +125,12 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   evictExclave(exclaveId: string): void {
     const connection = this.exclaveConnections.get(exclaveId);
     if (connection) {
+      // Free the slot right away: between the kick landing and the row
+      // deletion a binary can reconnect, and a doomed exclave must not make
+      // it pay a 4409 kick plus a durable conflict count. `closed()` later
+      // no-ops via `slotHolder`; session rows die with the FK cascade.
       connection.closeReason = "revoked";
+      this.exclaveConnections.delete(exclaveId);
       connection.close("revoked");
     }
   }
@@ -142,8 +147,20 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
   broadcast(payload: unknown): void {
     for (const [channel] of Array.from(this.adminChannels)) {
-      if (!channel.send(payload)) this.adminChannels.delete(channel);
+      if (!channel.send(payload)) this.evictChannel(channel);
     }
+  }
+
+  /**
+   * A failed write means this feed is broken (gone socket or full window).
+   * Forgetting the channel while leaving the socket open makes a zombie:
+   * the transport keepalive keeps answering pings, the client stays
+   * `live`, and every event after the failure is lost in silence. Close
+   * honestly — the client degrades immediately and re-subscribes.
+   */
+  private evictChannel(channel: AdminChannel): void {
+    this.adminChannels.delete(channel);
+    channel.close(1001, "send_failed");
   }
 
   shutdown(): void {
@@ -317,14 +334,15 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
    * consume the rate window nor produce a reply.
    */
   request(channel: AdminChannel, payload: Record<string, unknown>): void {
-    const state = this.adminChannels.get(channel);
+    let state = this.adminChannels.get(channel);
     if (!state) {
       // The transport forwards only frames from subscribed channels; a lost
-      // state means an earlier send failure evicted this one. Answering with
-      // a fresh subscribe (and its snapshot) is honest; silence would strand
-      // the client's pending request forever.
+      // state means an earlier failure evicted this one. Re-arm (the
+      // subscribe sends its snapshot baseline) and then answer the request
+      // normally — silence would strand the consumer that asked.
       this.subscribe(channel);
-      return;
+      state = this.adminChannels.get(channel);
+      if (!state) return;
     }
 
     const parsed = parseAdminRequest(payload);
@@ -427,12 +445,20 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     const limit = limitOverride ?? subscription.limit;
     const page = listOpLogsPage(this.db, subscription.filter, { before, limit });
     const last = page.entries[page.entries.length - 1];
-    channel.send({
+    // The filter rides along as identity: a page drafted for an older
+    // subscription must not be applied under a newer filter's label, and
+    // its cursor does not describe that table either.
+    const ok = channel.send({
       type: "logs.page",
+      filter: {
+        exclaveId: subscription.filter.exclaveId ?? null,
+        status: subscription.filter.status ?? null,
+      },
       entries: page.entries,
       oldestId: page.entries.length > 0 ? (last?.id ?? null) : null,
       hasMore: page.hasMore,
     });
+    if (!ok) this.evictChannel(channel);
   }
 
   /** Live tail: one stored record to every channel whose filter matches. */
@@ -440,7 +466,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     for (const [channel, state] of Array.from(this.adminChannels)) {
       const subscription = state.logs;
       if (!subscription || !matchesLogFilter(subscription.filter, entry)) continue;
-      if (!channel.send({ type: "logs.entry", entry })) this.adminChannels.delete(channel);
+      if (!channel.send({ type: "logs.entry", entry })) this.evictChannel(channel);
     }
   }
 
@@ -550,11 +576,12 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   }
 
   private sendSnapshot(channel: AdminChannel): void {
-    channel.send({
+    const ok = channel.send({
       type: "snapshot",
       stats: getStats(this.db, this.connectedExclaveCount()),
       exclaves: listExclaves(this.db, this),
       sessions: listSessions(this.db, { limit: 100 }),
     });
+    if (!ok) this.evictChannel(channel);
   }
 }

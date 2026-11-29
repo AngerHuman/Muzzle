@@ -448,12 +448,34 @@ describe("LogsPage", () => {
     await settle();
     expect(rowMethods(container)).not.toContain("secrets.get");
 
-    // The all-filter page drafted before the switch lands now: no filter
-    // echo rides on `logs.page`, so the client must be the one refusing it.
-    fireOn(lastSocket(), pageFrame([{ ...LOGS[1], id: 55 }]));
+    // The all-filter page drafted before the switch lands now: its echoed
+    // filter says "not this table" — rows and cursor both refused.
+    fireOn(
+      lastSocket(),
+      pageFrame([{ ...LOGS[1], id: 55 }], { filter: { exclaveId: null, status: null } }),
+    );
     await settle();
-    expect(rowMethods(container)).not.toContain("secrets.get");
-    expect(rowMethods(container)).not.toContain("secrets.inject");
+    expect(rowMethods(container).some((text) => text.includes("secrets.get"))).toBe(false);
+    // And its cursor does not drive this pagination.
+    expect(container.textContent).not.toContain("Load older");
+  });
+
+  test("a page echoed under the current filter applies rows and cursor", async () => {
+    const container = await openWithPage(LOGS);
+    setStatusFilter(container, "err");
+    await settle();
+
+    fireOn(
+      lastSocket(),
+      pageFrame([{ ...LOGS[0], id: 9 }], {
+        filter: { exclaveId: null, status: "err" },
+        oldestId: 9,
+        hasMore: true,
+      }),
+    );
+    await settle();
+    expect(rowMethods(container).some((text) => text.includes("secrets.inject"))).toBe(true);
+    expect(container.textContent).toContain("Load older");
   });
 
   test("filter change while degraded clears the table and asks on reconnect", async () => {

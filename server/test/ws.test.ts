@@ -1302,6 +1302,17 @@ describe("admin WebSocket request surface", () => {
 
     admin.close();
   });
+
+  test("an oversize inbound frame closes with 1009", async () => {
+    const admin = await connectAdmin(ctx);
+
+    // 64 KiB cap: request frames are tiny; big garbage gets a clean close,
+    // not an unbounded JSON.parse on every frame.
+    admin.ws.send(`{"type":"resync","pad":"${"x".repeat(100_000)}"}`);
+
+    const bye = await admin.closed;
+    expect(bye.code).toBe(1009);
+  });
 });
 
 interface TestLogEntry {
