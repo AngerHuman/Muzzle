@@ -583,8 +583,13 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
         onBuild={buildExclave}
         onBuilt={(response) => {
           // A hub `exclave.created` can land before this HTTP response (and
-          // vice versa); upsert by id so the row never renders twice.
-          setExclaves((current) => mergeExclave(current, response.exclave));
+          // vice versa). If the hub already painted this row, its version is
+          // at least as fresh as the response — the response confirms
+          // creation, it does not roll the row back to broadcast time.
+          setExclaves((current) => {
+            if (current?.some((item) => item.id === response.exclave.id)) return current;
+            return [response.exclave, ...(current ?? [])];
+          });
         }}
         onDownload={async (exclave) => {
           await downloadExclaveArtifact(exclave.id);

@@ -101,9 +101,11 @@ export type AdminEvent =
   | { type: "exclave.deleted"; exclaveId: string }
   /** Answer to `sessions.get`; newest first, same shape as the REST list. */
   | { type: "sessions.snapshot"; exclaveId: string; sessions: ExclaveSession[] }
-  /** Answer to `logs.subscribe`/`logs.more`; `oldestId` is the page cursor. */
+  /** Answer to `logs.subscribe`/`logs.more`; `oldestId` is the page cursor,
+   * `filter` is the subscription identity it was drafted under. */
   | {
       type: "logs.page";
+      filter?: { exclaveId?: string | null; status?: string | null };
       entries: OpLogEntry[];
       oldestId: number | null;
       hasMore: boolean;

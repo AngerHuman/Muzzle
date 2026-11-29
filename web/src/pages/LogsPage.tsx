@@ -30,6 +30,16 @@ function matchesFilter(filter: LogFilter, entry: OpLogEntry): boolean {
   return true;
 }
 
+/** Does this page's echoed filter describe what we currently display? */
+function matchesEcho(
+  echo: { exclaveId?: string | null; status?: string | null },
+  filter: LogFilter,
+): boolean {
+  if ((echo.exclaveId ?? null) !== (filter.exclaveId || null)) return false;
+  if ((echo.status ?? null) !== (filter.status || null)) return false;
+  return true;
+}
+
 /**
  * Recent-ops tab: ops an exclave made against the gateway — which exclave,
  * which method, with what params, and the outcome. Fed entirely by the admin
@@ -109,6 +119,12 @@ export function LogsPage() {
         if (event.type === "logs.page") {
           if (!Array.isArray(event.entries)) {
             console.warn("admin events: logs.page without entries array", event);
+            return;
+          }
+          // Identity first: the frame carries the filter it was drafted
+          // under. A page for another filter would put foreign rows under
+          // this label and, worse, a foreign cursor on this pagination.
+          if (event.filter && !matchesEcho(event.filter, filterRef.current)) {
             return;
           }
           const valid = event.entries.filter(isOpLogEntry);
