@@ -165,7 +165,6 @@ export function ExclaveDetailDialog({
       title={exclave.name}
       titleId="exclave-detail-title"
       onClose={onClose}
-      compact
       actions={
         <div className="dialog__actions dialog__actions--split">
           <span className="detail-dialog__id mono-muted">{exclave.id}</span>
@@ -251,53 +250,57 @@ export function ExclaveDetailDialog({
         ) : sessions.length === 0 ? (
           <div className="detail-sessions__empty">No sessions recorded yet.</div>
         ) : (
-          <table className="data-table detail-sessions__table">
-            <thead>
-              <tr>
-                <th>Connected</th>
-                <th>Last heartbeat</th>
-                <th>Remote</th>
-                <th>Ended</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sessions.slice(0, 10).map((session) => (
-                <tr key={session.id}>
-                  <td>
-                    <span title={session.connectedAt}>{formatRelative(session.connectedAt)}</span>
-                  </td>
-                  <td>
-                    <span title={session.lastHeartbeatAt}>
-                      {formatRelative(session.lastHeartbeatAt)}
-                    </span>
-                  </td>
-                  <td>
-                    <span className="mono-muted">{session.remoteAddr ?? "—"}</span>
-                  </td>
-                  <td>
-                    {session.disconnectedAt ? (
-                      <span title={session.disconnectedAt}>{session.closeReason ?? "closed"}</span>
-                    ) : live ? (
-                      <span className="status-pill status-pill--active">
-                        <span className="status-dot status-dot--pulse" />
-                        live
-                      </span>
-                    ) : (
-                      // The hub feed dropped: open rows are shown as of the
-                      // last read, and a green "live" would contradict the
-                      // presence pill above.
-                      <span
-                        className="status-pill status-pill--offline"
-                        title="The live feed dropped; this row reflects the last read before it."
-                      >
-                        stale
-                      </span>
-                    )}
-                  </td>
+          <div className="table-wrap detail-sessions__wrap">
+            <table className="data-table detail-sessions__table">
+              <thead>
+                <tr>
+                  <th>Connected</th>
+                  <th>Last heartbeat</th>
+                  <th>Remote</th>
+                  <th>Ended</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {sessions.slice(0, 10).map((session) => (
+                  <tr key={session.id}>
+                    <td>
+                      <span title={session.connectedAt}>{formatRelative(session.connectedAt)}</span>
+                    </td>
+                    <td>
+                      <span title={session.lastHeartbeatAt}>
+                        {formatRelative(session.lastHeartbeatAt)}
+                      </span>
+                    </td>
+                    <td>
+                      <span className="mono-muted">{session.remoteAddr ?? "—"}</span>
+                    </td>
+                    <td>
+                      {session.disconnectedAt ? (
+                        <span className="detail-sessions__reason" title={session.disconnectedAt}>
+                          {session.closeReason ?? "closed"}
+                        </span>
+                      ) : live ? (
+                        <span className="status-pill status-pill--active">
+                          <span className="status-dot status-dot--pulse" />
+                          live
+                        </span>
+                      ) : (
+                        // The hub feed dropped: open rows are shown as of the
+                        // last read, and a green "live" would contradict the
+                        // presence pill above.
+                        <span
+                          className="status-pill status-pill--offline"
+                          title="The live feed dropped; this row reflects the last read before it."
+                        >
+                          stale
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </DialogShell>
