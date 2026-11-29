@@ -147,7 +147,10 @@ export function ExclavesPage({ notify }: { notify: Notify }) {
         }
         if (event.type === "snapshot") {
           if (!Array.isArray(event.exclaves)) {
+            // Garbage, but it is an answer: the Refresh spinner must not
+            // strand waiting for a frame that already arrived.
             console.warn("admin events: snapshot without exclaves array", event);
+            setResyncing(false);
             return;
           }
           const rows = event.exclaves.filter((row): row is ExclaveRecord => isExclaveRecord(row));

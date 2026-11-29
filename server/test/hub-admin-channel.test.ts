@@ -95,6 +95,48 @@ describe("hub admin channel failures", () => {
     }
   });
 
+  test("unknown frames on an evicted channel do not re-arm it", () => {
+    const hub = makeHub();
+    try {
+      const channel = new FakeAdminChannel();
+      hub.subscribe(channel);
+      channel.sendOk = false;
+      hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
+
+      channel.frames = [];
+      channel.sendOk = true;
+      hub.request(channel, { type: "bogus" });
+      expect(channel.frames).toEqual([]); // no snapshot for unrecognized junk
+
+      hub.request(channel, { type: "resync" });
+      expect(channel.types()).toEqual(["snapshot"]); // re-arm answers in full
+    } finally {
+      hub.shutdown();
+    }
+  });
+
+  test("a dropped request response closes the channel honestly", () => {
+    const hub = makeHub();
+    try {
+      const channel = new FakeAdminChannel();
+      hub.subscribe(channel);
+
+      // The answer to `sessions.get` cannot leave: that is a broken feed,
+      // not a consumer problem — close, don't strand "Loading…".
+      channel.sendOk = false;
+      hub.request(channel, { type: "sessions.get", exclaveId: "ex_missing" });
+      expect(channel.closed).toEqual({ code: 1001, reason: "send_failed" });
+
+      // Surviving client asks again after the close lands: clean re-arm.
+      channel.frames = [];
+      channel.sendOk = true;
+      hub.request(channel, { type: "resync" });
+      expect(channel.types()).toEqual(["snapshot"]);
+    } finally {
+      hub.shutdown();
+    }
+  });
+
   test("logs.page echoes the filter it was drafted under", () => {
     const hub = makeHub();
     try {

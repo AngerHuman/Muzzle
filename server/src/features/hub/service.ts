@@ -152,6 +152,16 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   }
 
   /**
+   * A request answer that never left is worse than silence elsewhere: the
+   * consumer sits at "Loading…" with nothing to retry on. Same rule as the
+   * broadcast path — a failed write closes the channel honestly, and the
+   * client reconnects and re-asks.
+   */
+  private respond(channel: AdminChannel, payload: unknown): void {
+    if (!channel.send(payload)) this.evictChannel(channel);
+  }
+
+  /**
    * A failed write means this feed is broken (gone socket or full window).
    * Forgetting the channel while leaving the socket open makes a zombie:
    * the transport keepalive keeps answering pings, the client stays
@@ -334,19 +344,24 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
    * consume the rate window nor produce a reply.
    */
   request(channel: AdminChannel, payload: Record<string, unknown>): void {
+    const parsed = parseAdminRequest(payload);
+    // Unknown types were dropped by the parser: they neither re-arm a lost
+    // channel nor consume the rate window (the docs promise re-subscribe
+    // only for recognized requests).
+    if (!parsed) return;
+
     let state = this.adminChannels.get(channel);
     if (!state) {
       // The transport forwards only frames from subscribed channels; a lost
       // state means an earlier failure evicted this one. Re-arm (the
       // subscribe sends its snapshot baseline) and then answer the request
-      // normally — silence would strand the consumer that asked.
+      // normally — silence would strand the consumer that asked. For
+      // `resync` the fresh baseline IS the answer: no duplicate snapshot.
       this.subscribe(channel);
       state = this.adminChannels.get(channel);
       if (!state) return;
+      if (parsed.ok && parsed.request.kind === "resync") return;
     }
-
-    const parsed = parseAdminRequest(payload);
-    if (!parsed) return;
 
     // A plausible id on a rejected frame is echoed back so the client can
     // route the error to the consumer that asked (the guard matches by id).
@@ -360,7 +375,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     // Every recognized request consumes the window, valid or not: a buggy
     // client must not turn a UI loop into a SQLite loop.
     if (windowExceeded(state.requests)) {
-      channel.send({
+      this.respond(channel, {
         type: "admin.error",
         for: String(payload.type),
         code: "rate_limited",
@@ -372,7 +387,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     state.requests.push(now);
 
     if (!parsed.ok) {
-      channel.send({
+      this.respond(channel, {
         type: "admin.error",
         for: parsed.for,
         code: parsed.code,
@@ -391,7 +406,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
         // The WS equivalent of the REST 404: "this exclave no longer exists"
         // must not masquerade as "no sessions recorded".
         if (!getExclaveRecord(this.db, exclaveId, this)) {
-          channel.send({
+          this.respond(channel, {
             type: "admin.error",
             for: "sessions.get",
             code: "not_found",
@@ -400,7 +415,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
           });
           return;
         }
-        channel.send({
+        this.respond(channel, {
           type: "sessions.snapshot",
           exclaveId,
           sessions: listSessions(this.db, { exclaveId, limit: ADMIN_SESSIONS_LIMIT }),
@@ -418,7 +433,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
       }
       case "logs.more": {
         if (!state.logs) {
-          channel.send({
+          this.respond(channel, {
             type: "admin.error",
             for: "logs.more",
             code: "bad_request",

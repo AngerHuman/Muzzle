@@ -430,6 +430,30 @@ describe("ExclavesPage phase model", () => {
     expect(pillTexts(container)).toContain("Connected");
   });
 
+  test("a snapshot without an exclaves array also unlocks the Refresh spinner", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    openAndSnapshot(exclave({ connected: true }));
+    await tick();
+
+    clickRefresh(container);
+    await tick();
+    expect(refreshButton(container)?.disabled).toBe(true);
+
+    // Wrong key shape (missing/renamed `exclaves`): same "garbage but an
+    // answer" rule — the frame arrived, the waiter must wake up.
+    act(() => {
+      lastSocket().fireMessage({ type: "snapshot", stats: {}, exclaves: "nope", sessions: [] });
+    });
+    await tick();
+
+    expect(refreshButton(container)?.disabled).toBe(false);
+    expect(pillTexts(container)).toContain("Connected");
+  });
+
   test("exclave.created adds a row REST never mentioned", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;

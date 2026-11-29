@@ -195,8 +195,13 @@ export function LogsPage() {
   // A filter change is the operator changing what the table claims to show:
   // rows of another filter must not linger under the new label, in any
   // phase. While offline the request simply waits for the feed to return.
+  // `filterRef` is updated synchronously here, not only in the effect: a
+  // page for the old filter can land in the window between this handler and
+  // the passive-effect flush, and the echo guard must already see the new
+  // intent or that page repopulates the table we just cleared.
   const changeExclaveFilter = useCallback(
     (value: string) => {
+      filterRef.current = { exclaveId: value, status: filterRef.current.status };
       setExclaveFilter(value);
       setLogs(null);
       setOldestId(null);
@@ -209,6 +214,7 @@ export function LogsPage() {
 
   const changeStatusFilter = useCallback(
     (value: "" | OpLogStatus) => {
+      filterRef.current = { exclaveId: filterRef.current.exclaveId, status: value };
       setStatusFilter(value);
       setLogs(null);
       setOldestId(null);
