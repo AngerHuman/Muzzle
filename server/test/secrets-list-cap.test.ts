@@ -8,18 +8,20 @@ describe("secrets.list summary cap", () => {
   test("513 rows answer 512 sorted entries with an honest total and truncation flag", () => {
     const insert = ctx.instance.db.prepare(
       `INSERT INTO secrets
-        (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-       VALUES (?, ?, 'text', ?, 1, 0, 0, '[]', '[]', ?, ?)`,
+        (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+       VALUES (?, ?, 'text', 1, 0, 0, '[]', '[]', ?, ?)`,
+    );
+    const insertVal = ctx.instance.db.prepare(
+      `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
     );
     const now = new Date().toISOString();
     ctx.instance.db.transaction(() => {
       for (let index = 0; index < 513; index += 1) {
         const suffix = String(index).padStart(4, "0");
-        insert.run(
+        insert.run(`sec_cap_${suffix}`, `cap_${suffix}`, now, now);
+        insertVal.run(
           `sec_cap_${suffix}`,
-          `cap_${suffix}`,
           JSON.stringify({ type: "text", value: `value-${suffix}` }),
-          now,
           now,
         );
       }

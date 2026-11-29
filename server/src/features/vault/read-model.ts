@@ -1,0 +1,157 @@
+import type { Database } from "bun:sqlite";
+import {
+  type ProviderError,
+  type ProviderRegistry,
+  type ProviderReveal,
+  RegistryError,
+} from "../../core/providers/port";
+import type { SingleFlight } from "../../core/providers/singleflight";
+import { bindingsForSecrets, getBindingView } from "../external";
+import {
+  authorizePolicy,
+  FIELD_EMPTY,
+  FIELD_PRESENT,
+  getSecretRowByKey,
+  listSecretSummaries,
+  revealSecret,
+  SECRET_FIELD_NAMES,
+  type SecretListQuery,
+  type SecretRevealResult,
+  type SecretSummaryList,
+  type SecretType,
+  stripUriForAgents,
+} from "../secrets";
+
+/**
+ * Vault read-model: the single composition point of Policy (`features/secrets`),
+ * Local Value Store (`secret_values`), and External Value Store (`features/external`
+ * + `ProviderRegistry`).
+ *
+ * Policy ALWAYS runs first (`authorizePolicy`) before any external provider is
+ * touched: a forbidden mode or binary never spawns a subprocess or pulls plaintext.
+ */
+
+export interface VaultValue {
+  value: string;
+  sourceId?: string;
+}
+
+export interface ExternalFailure {
+  error: "external_error";
+  code: ProviderError | "inflight_overflow";
+  detail?: string;
+  sourceId: string;
+}
+
+export type VaultFailure = Exclude<SecretRevealResult, { value: string }> | ExternalFailure;
+export type VaultRevealResult = VaultValue | VaultFailure;
+
+export async function revealFromVault(
+  db: Database,
+  registry: ProviderRegistry | undefined,
+  key: string,
+  mode: "plain" | "inject",
+  command?: string,
+  field?: string,
+  flight?: SingleFlight,
+): Promise<VaultRevealResult> {
+  const row = getSecretRowByKey(db, key);
+  if (!row) return { error: "not_found" };
+
+  const binding = getBindingView(db, row.id);
+
+  // Local value store path.
+  if (!binding) return revealSecret(db, key, mode, command, field);
+
+  // 1. Policy gate FIRST — pure, local, zero subprocesses.
+  const auth = authorizePolicy(row, mode, command, field);
+  if ("error" in auth) return auth;
+
+  const sourceId = binding.sourceId;
+  const fail = (code: ProviderError | "inflight_overflow", detail?: string): ExternalFailure => ({
+    error: "external_error",
+    code,
+    ...(detail ? { detail } : {}),
+    sourceId,
+  });
+
+  // 2. Cheap binding/source checks — still zero subprocesses.
+  if (!binding.sourceEnabled) return fail("disabled", "source is disabled");
+  if (binding.deletedAt) return fail("deleted", "item is in the upstream trash");
+  if (!binding.decryptable) return fail("not_decryptable", "source cannot decrypt items");
+  if (!registry) return fail("disabled", "sources are disabled");
+
+  // 3. External value resolution (single-flight deduped + registry concurrency gated).
+  let revealed: ProviderReveal;
+  try {
+    const call = (): Promise<ProviderReveal> =>
+      registry.withProvider(sourceId, (provider) =>
+        provider.reveal({ sourceId, ref: binding.externalRef }),
+      );
+    revealed = flight ? await flight.run(`${sourceId} ${binding.externalRef}`, call) : await call();
+  } catch (error) {
+    if (error instanceof RegistryError) return fail(error.code, error.message);
+    return fail("upstream_unavailable", "driver failed");
+  }
+
+  if ("error" in revealed) {
+    if (revealed.error === "field_missing") return { error: "field_not_found", field: auth.target };
+    return fail(revealed.error, revealed.detail);
+  }
+
+  const value = revealed.fields[auth.target];
+  if (typeof value !== "string" || value === "") {
+    return { error: "field_not_found", field: auth.target };
+  }
+
+  return { value, sourceId };
+}
+
+function presenceProjection(
+  type: SecretType,
+  presence: Record<string, boolean>,
+): Record<string, string> {
+  const fields: Record<string, string> = Object.create(null);
+  for (const name of SECRET_FIELD_NAMES[type]) {
+    if (name === "uris") continue;
+    fields[name] = presence[name] ? FIELD_PRESENT : FIELD_EMPTY;
+  }
+  return fields;
+}
+
+export function provenanceForSecrets(
+  db: Database,
+  ids: string[],
+): Map<string, Record<string, unknown>> {
+  const out = new Map<string, Record<string, unknown>>();
+  for (const id of ids) out.set(id, { origin: "local", freshness: { mode: "local" } });
+  if (ids.length === 0) return out;
+
+  for (const [secretId, binding] of bindingsForSecrets(db, ids)) {
+    const fields = presenceProjection(binding.itemType, binding.presence);
+    const uris = binding.uris.map((u) => ({
+      uri: stripUriForAgents(u.uri),
+      match: u.match,
+    }));
+    out.set(secretId, {
+      origin: "external",
+      source: binding.sourceName,
+      externalRef: binding.externalRef,
+      freshness: { mode: binding.refreshMode, syncedAt: binding.syncedAt },
+      sourceEnabled: binding.sourceEnabled,
+      decryptable: binding.decryptable,
+      ...(binding.deletedAt ? { externalDeletedAt: binding.deletedAt } : {}),
+      fields,
+      ...(uris.length > 0 ? { uris } : {}),
+    });
+  }
+  return out;
+}
+
+export function listVault(
+  db: Database,
+  query: SecretListQuery = {},
+  maxFrameBytes?: number,
+): SecretSummaryList {
+  return listSecretSummaries(db, query, maxFrameBytes, (ids) => provenanceForSecrets(db, ids));
+}

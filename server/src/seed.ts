@@ -73,8 +73,11 @@ export async function seedDemo(
 
   const insertSecret = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
-     VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, created_at, updated_at)
+     VALUES (?, ?, 'text', ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertSecretValue = db.prepare(
+    `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
   );
   const insertExclave = db.prepare(
     `INSERT INTO exclaves
@@ -97,13 +100,17 @@ export async function seedDemo(
       insertSecret.run(
         secret.id,
         secret.key,
-        JSON.stringify({ type: "text", value: secret.value }),
         secret.modes[0],
         secret.modes[1],
         secret.modes[2],
         JSON.stringify(secret.domains),
         JSON.stringify(secret.bins),
         createdAt,
+        secret.updatedAt,
+      );
+      insertSecretValue.run(
+        secret.id,
+        JSON.stringify({ type: "text", value: secret.value }),
         secret.updatedAt,
       );
     }

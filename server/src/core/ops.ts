@@ -38,12 +38,17 @@ export interface ExclaveOpsDescriptor {
 export interface OpOutcome {
   status: "ok" | "err";
   errorCode: string | null;
+  /** Set when the op touched an external source; absent for local ops. */
+  sourceId?: string;
 }
 
-/** The hub routes op messages to this handler; it never closes sockets. */
+/**
+ * The hub routes op messages to this handler; it never closes sockets and
+ * promises never to reject (any defect becomes a `server_error` frame).
+ */
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
-  handle(conn: Peer, payload: Record<string, unknown>): OpOutcome;
+  handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
   /** An oversized frame; the handler owns the error code/message. */
   oversize(conn: Peer, bytes: number): void;
 }

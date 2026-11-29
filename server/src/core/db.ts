@@ -33,11 +33,13 @@ CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC
 `;
 
 const SCHEMA = `
+-- Policy layer: Muzzle's own authority (key, type, modes, scopes, note).
+-- Values never live here: a key's value lives either in \`secret_values\`
+-- (local store) or behind \`secret_bindings\` (external provider).
 CREATE TABLE IF NOT EXISTS secrets (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
   type TEXT NOT NULL DEFAULT 'text',
-  data TEXT NOT NULL DEFAULT '{}',
   plain INTEGER NOT NULL DEFAULT 0 CHECK (plain IN (0,1)),
   inject INTEGER NOT NULL DEFAULT 1 CHECK (inject IN (0,1)),
   rest INTEGER NOT NULL DEFAULT 1 CHECK (rest IN (0,1)),
@@ -47,6 +49,52 @@ CREATE TABLE IF NOT EXISTS secrets (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Local value store: one payload row per locally-stored secret.
+-- External secrets have no row here (never a fake '{}').
+CREATE TABLE IF NOT EXISTS secret_values (
+  secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
+  data TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- External secret sources (e.g. Bitwarden CLI).
+CREATE TABLE IF NOT EXISTS secret_sources (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL CHECK (kind IN ('bitwarden-cli','http','vaultwarden')),
+  base_url TEXT,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  credential_ref TEXT,
+  refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
+  refresh_ttl_ms INTEGER,
+  max_concurrent INTEGER NOT NULL DEFAULT 4,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
+  last_sync_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- External value bindings: links a policy row in \`secrets\` to an upstream item.
+-- Values are never written here — only presence, URIs, and revision metadata.
+CREATE TABLE IF NOT EXISTS secret_bindings (
+  secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL REFERENCES secret_sources(id) ON DELETE RESTRICT,
+  external_ref TEXT NOT NULL,
+  item_type TEXT NOT NULL,
+  presence_json TEXT NOT NULL DEFAULT '{}',
+  uris_json TEXT NOT NULL DEFAULT '[]',
+  revision TEXT,
+  external_updated_at TEXT,
+  external_deleted_at TEXT,
+  last_check_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (source_id, external_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_secret_bindings_source ON secret_bindings(source_id);
 
 CREATE TABLE IF NOT EXISTS exclaves (
   id TEXT PRIMARY KEY,
@@ -108,30 +156,44 @@ function migrateSecretsTable(db: Database): void {
   if (!names.has("type")) {
     db.exec("ALTER TABLE secrets ADD COLUMN type TEXT NOT NULL DEFAULT 'text'");
   }
-  if (!names.has("data")) {
-    db.exec("ALTER TABLE secrets ADD COLUMN data TEXT NOT NULL DEFAULT '{}'");
-  }
   // Non-secret annotation (e.g. the host a key belongs to); empty by default.
   if (!names.has("note")) {
     db.exec("ALTER TABLE secrets ADD COLUMN note TEXT NOT NULL DEFAULT ''");
   }
 
-  if (!names.has("value")) return;
+  // Legacy flat rows (pre-typed databases): move `value` into `secret_values`
+  // as a typed text blob and drop the column.
+  if (names.has("value")) {
+    const legacy = db
+      .query("SELECT id, value, updated_at FROM secrets")
+      .all() as { id: string; value: string; updated_at: string }[];
+    const insert = db.prepare(
+      "INSERT OR IGNORE INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)",
+    );
+    db.transaction(() => {
+      for (const row of legacy) {
+        insert.run(row.id, JSON.stringify({ type: "text", value: row.value }), row.updated_at);
+      }
+    })();
+    db.exec("ALTER TABLE secrets DROP COLUMN value");
+  }
 
-  // Legacy flat rows (pre-typed databases and direct inserts): the flat value
-  // becomes a text blob before the column goes away. Empty values are
-  // backfilled too — a row left as '{}' would read as corrupt after the drop,
-  // while the seed importer stores "" as a valid empty text blob.
-  const legacy = db
-    .query("SELECT id, value FROM secrets WHERE type = 'text' AND data = '{}'")
-    .all() as { id: string; value: string }[];
-  const update = db.prepare("UPDATE secrets SET data = ? WHERE id = ?");
-  db.transaction(() => {
-    for (const row of legacy) {
-      update.run(JSON.stringify({ type: "text", value: row.value }), row.id);
-    }
-  })();
-  db.exec("ALTER TABLE secrets DROP COLUMN value");
+  // Pre-v4 databases stored local payloads in `secrets.data`. Move them into
+  // `secret_values` so `secrets` holds policy only, then drop `secrets.data`.
+  if (names.has("data")) {
+    const existing = db
+      .query("SELECT id, data, updated_at FROM secrets")
+      .all() as { id: string; data: string; updated_at: string }[];
+    const insert = db.prepare(
+      "INSERT OR IGNORE INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)",
+    );
+    db.transaction(() => {
+      for (const row of existing) {
+        insert.run(row.id, row.data, row.updated_at);
+      }
+    })();
+    db.exec("ALTER TABLE secrets DROP COLUMN data");
+  }
 }
 
 function tableNames(db: Database): Set<string> {
