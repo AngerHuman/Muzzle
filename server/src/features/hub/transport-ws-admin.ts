@@ -37,9 +37,10 @@ class WsAdminChannel implements AdminChannel {
 /**
  * Admin transport (`GET /ws/admin`): the same-origin session cookie (browser
  * path), a Bearer session token or HTTP Basic (tools). A bad identity gets
- * HTTP `401` before the upgrade — an interactive browser reads HTTP statuses. Ping messages are
- * answered here (transport keepalive); everything else is the one-way
- * snapshot + event feed from the domain.
+ * HTTP `401` before the upgrade — an interactive browser reads HTTP statuses.
+ * Ping messages are answered here (transport keepalive); every other frame is
+ * forwarded to the domain's small, validated request surface (`resync`,
+ * `sessions.get`, `logs.*`) alongside the snapshot + event feed.
  */
 export class AdminWsTransport {
   private readonly channels = new Map<MuzzleSocket, WsAdminChannel>();
@@ -92,7 +93,10 @@ export class AdminWsTransport {
         ts: typeof payload.ts === "number" ? payload.ts : null,
         serverTime: new Date().toISOString(),
       });
+      return;
     }
+    // The domain parses, validates and answers (or silently ignores).
+    this.deps.notifications.request(channel, payload);
   }
 
   pong(ws: MuzzleSocket): void {
