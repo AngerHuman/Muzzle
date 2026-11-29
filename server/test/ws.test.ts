@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
 import type { ExclaveRecord } from "../src/features/exclaves";
+import { ADMIN_REQUESTS_PER_WINDOW } from "../src/features/hub/admin-requests";
 import { CLOSE_CODES } from "../src/features/hub/transport-tcp-exclave";
 import type { CloseReason } from "../src/features/hub/types";
 import type { SessionRecord } from "../src/features/sessions";
@@ -987,6 +988,296 @@ describe("admin WebSocket", () => {
     const response = await fetch(`${ctx.baseUrl}/ws/admin`);
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Not authenticated." });
+  });
+});
+
+/** Frame index is explicit: request/response assertions must not confuse a
+ * fresh answer with the subscribe-time snapshot or an earlier event. */
+async function waitForFrame<T>(
+  ws: WsConnection,
+  since: number,
+  predicate: (message: unknown) => boolean,
+  what: string,
+  timeoutMs = 2_000,
+): Promise<{ frame: T; next: number }> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    for (let index = since; index < ws.messages.length; index += 1) {
+      if (predicate(ws.messages[index])) {
+        return { frame: ws.messages[index] as T, next: index + 1 };
+      }
+    }
+    await Bun.sleep(5);
+  }
+  throw new Error(`Timed out waiting for ${what}: ${JSON.stringify(ws.messages)}`);
+}
+
+describe("admin WebSocket request surface", () => {
+  test("build broadcasts exclave.created with the full record", async () => {
+    const admin = await connectAdmin(ctx);
+    const built = await ctx.buildMockExclave();
+
+    const event = await admin.waitFor<{ type: string; exclave: ExclaveRecord }>(
+      (message) =>
+        isType(message, "exclave.created") &&
+        (message as { exclave?: { id?: string } }).exclave?.id === built.exclave.id,
+    );
+    expect(event.exclave.id).toBe(built.exclave.id);
+    expect(event.exclave.status).toBe("active");
+    expect(event.exclave.connected).toBe(false);
+
+    admin.close();
+  });
+
+  test("hard delete broadcasts exclave.deleted and no fake revoked", async () => {
+    const admin = await connectAdmin(ctx);
+    const built = await ctx.buildMockExclave();
+
+    const deleted = await ctx.api(`/api/exclaves/${built.exclave.id}`, { method: "DELETE" });
+    expect(deleted.status).toBe(204);
+
+    const event = await admin.waitFor<{ type: string; exclaveId: string }>(
+      (message) =>
+        isType(message, "exclave.deleted") &&
+        (message as { exclaveId?: string }).exclaveId === built.exclave.id,
+    );
+    expect(event.exclaveId).toBe(built.exclave.id);
+
+    await Bun.sleep(50);
+    // The pre-M2.5 event was a lie (`revoked` with `status: "active"`);
+    // hard delete now announces the disappearance, nothing else.
+    expect(
+      admin.messages.some(
+        (message) =>
+          isType(message, "exclave.revoked") &&
+          (message as { exclave?: { id?: string } }).exclave?.id === built.exclave.id,
+      ),
+    ).toBe(false);
+
+    admin.close();
+  });
+
+  test("soft revoke still broadcasts exclave.revoked", async () => {
+    const admin = await connectAdmin(ctx);
+    const built = await ctx.buildMockExclave();
+
+    const revoked = await ctx.api(`/api/exclaves/${built.exclave.id}/revoke`, {
+      method: "POST",
+    });
+    expect(revoked.status).toBe(200);
+
+    const event = await admin.waitFor<{ type: string; exclave: ExclaveRecord }>(
+      (message) =>
+        isType(message, "exclave.revoked") &&
+        (message as { exclave?: { id?: string } }).exclave?.id === built.exclave.id,
+    );
+    expect(event.exclave.status).toBe("revoked");
+
+    admin.close();
+  });
+
+  test("hard delete kicks the live socket and broadcasts no disconnected", async () => {
+    const admin = await connectAdmin(ctx);
+    const built = await ctx.buildMockExclave();
+    const { connection } = await openExclave(ctx, built.credentials);
+    await admin.waitFor<{ exclave: ExclaveRecord }>(
+      (message) =>
+        isType(message, "exclave.connected") &&
+        (message as { exclave?: { id?: string } }).exclave?.id === built.exclave.id,
+    );
+
+    const deleted = await ctx.api(`/api/exclaves/${built.exclave.id}`, { method: "DELETE" });
+    expect(deleted.status).toBe(204);
+
+    await admin.waitFor<{ exclaveId: string }>(
+      (message) =>
+        isType(message, "exclave.deleted") &&
+        (message as { exclaveId?: string }).exclaveId === built.exclave.id,
+    );
+    const closed = await connection.closed;
+    expect(closed.code).toBe(4403);
+
+    await Bun.sleep(50);
+    // The row is gone before the close lands, so the disconnected broadcast
+    // finds no exclave and stays silent: no ghost resurrection.
+    expect(
+      admin.messages.some(
+        (message) =>
+          isType(message, "exclave.disconnected") &&
+          (message as { exclave?: { id?: string } }).exclave?.id === built.exclave.id,
+      ),
+    ).toBe(false);
+
+    admin.close();
+  });
+
+  test("resync answers a fresh read of the fleet", async () => {
+    const admin = await connectAdmin(ctx);
+    const built = await ctx.buildMockExclave();
+
+    // A direct DB write produces no event at all: only a fresh read can see
+    // it, which is exactly what `resync` promises to the Refresh button.
+    ctx.instance.db
+      .query("UPDATE exclaves SET name = ? WHERE id = ?")
+      .run("renamed-directly", built.exclave.id);
+
+    const startIndex = admin.messages.length;
+    admin.ws.send(JSON.stringify({ type: "resync" }));
+    const { frame } = await waitForFrame<{ exclaves: { id: string; name: string }[] }>(
+      admin,
+      startIndex,
+      (message) => isType(message, "snapshot"),
+      "a resync snapshot",
+    );
+    expect(frame.exclaves.find((row) => row.id === built.exclave.id)?.name).toBe(
+      "renamed-directly",
+    );
+
+    admin.close();
+  });
+
+  test("sessions.get answers only the requested exclave", async () => {
+    const admin = await connectAdmin(ctx);
+    const first = await ctx.buildMockExclave();
+    const second = await ctx.buildMockExclave();
+    const { connection } = await openExclave(ctx, first.credentials);
+
+    const startIndex = admin.messages.length;
+    admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: first.exclave.id }));
+    const { frame } = await waitForFrame<{
+      exclaveId: string;
+      sessions: { exclaveId: string }[];
+    }>(
+      admin,
+      startIndex,
+      (message) =>
+        isType(message, "sessions.snapshot") &&
+        (message as { exclaveId?: string }).exclaveId === first.exclave.id,
+      "a sessions snapshot for the first exclave",
+    );
+    expect(frame.sessions.length).toBeGreaterThanOrEqual(1);
+    expect(frame.sessions.every((session) => session.exclaveId === first.exclave.id)).toBe(true);
+    void second;
+
+    connection.close();
+    admin.close();
+  });
+
+  test("sessions.get on an unknown exclave answers not_found, socket survives", async () => {
+    const admin = await connectAdmin(ctx);
+
+    const startIndex = admin.messages.length;
+    admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: "ex_missing" }));
+    const { frame } = await waitForFrame<{ for: string; code: string; exclaveId?: string }>(
+      admin,
+      startIndex,
+      (message) =>
+        isType(message, "admin.error") && (message as { for?: string }).for === "sessions.get",
+      "a not_found admin error",
+    );
+    expect(frame.code).toBe("not_found");
+    expect(frame.exclaveId).toBe("ex_missing");
+
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 3 }));
+    await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
+
+    admin.close();
+  });
+
+  test("malformed admin requests are answered bad_request without closing", async () => {
+    const admin = await connectAdmin(ctx);
+
+    const startIndex = admin.messages.length;
+    admin.ws.send(JSON.stringify({ type: "sessions.get" }));
+    const { frame } = await waitForFrame<{ for: string; code: string }>(
+      admin,
+      startIndex,
+      (message) =>
+        isType(message, "admin.error") && (message as { for?: string }).for === "sessions.get",
+      "a bad_request admin error",
+    );
+    expect(frame.code).toBe("bad_request");
+
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 4 }));
+    await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
+
+    admin.close();
+  });
+
+  test("unknown frame types are ignored silently and ping still answers", async () => {
+    const admin = await connectAdmin(ctx);
+
+    admin.ws.send(JSON.stringify({ type: "bogus" }));
+    admin.ws.send(JSON.stringify({ hello: "world" }));
+    await Bun.sleep(50);
+
+    expect(admin.messages.some((message) => isType(message, "admin.error"))).toBe(false);
+
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 5 }));
+    await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
+
+    admin.close();
+  });
+
+  test("the request window rate-limits a resync flood", async () => {
+    const admin = await connectAdmin(ctx);
+
+    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 5; index += 1) {
+      admin.ws.send(JSON.stringify({ type: "resync" }));
+    }
+
+    const limited = await admin.waitFor<{ type: string; for: string; code: string }>(
+      (message) =>
+        isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
+    );
+    expect(limited.for).toBe("resync");
+
+    // The window let the legitimate part through: 20 snapshots were answered.
+    const snapshots = admin.messages.filter((message) => isType(message, "snapshot")).length;
+    expect(snapshots).toBe(ADMIN_REQUESTS_PER_WINDOW + 1); // subscribe + 20 resyncs
+
+    admin.close();
+  });
+
+  test("malformed recognized requests consume the window too", async () => {
+    const admin = await connectAdmin(ctx);
+
+    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 1; index += 1) {
+      admin.ws.send(JSON.stringify({ type: "sessions.get" })); // no exclaveId
+    }
+
+    const limited = await admin.waitFor<{ type: string; for: string; code: string }>(
+      (message) =>
+        isType(message, "admin.error") &&
+        (message as { code?: string }).code === "rate_limited" &&
+        (message as { for?: string }).for === "sessions.get",
+    );
+    expect(limited).toBeDefined();
+
+    admin.close();
+  });
+
+  test("unknown types do not consume the window", async () => {
+    const admin = await connectAdmin(ctx);
+
+    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 10; index += 1) {
+      admin.ws.send(JSON.stringify({ type: "bogus" }));
+    }
+    for (let index = 0; index < 5; index += 1) {
+      admin.ws.send(JSON.stringify({ type: "resync" }));
+    }
+
+    await Bun.sleep(100);
+    expect(
+      admin.messages.some(
+        (message) =>
+          isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
+      ),
+    ).toBe(false);
+    const snapshots = admin.messages.filter((message) => isType(message, "snapshot")).length;
+    expect(snapshots).toBe(6); // subscribe + 5 resyncs
+
+    admin.close();
   });
 });
 

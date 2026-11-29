@@ -3,6 +3,7 @@ import type { ServerConfig } from "../../core/config";
 import { currentContext } from "../../core/context";
 import {
   type ExclavePresence,
+  type ExclaveRecord,
   getExclaveRecord,
   listExclaves,
   type PresenceSource,
@@ -20,6 +21,12 @@ import {
   touchSession,
 } from "../sessions";
 import { getStats } from "../stats";
+import {
+  ADMIN_SESSIONS_LIMIT,
+  parseAdminRequest,
+  pruneWindow,
+  windowExceeded,
+} from "./admin-requests";
 import type {
   AdminChannel,
   AdminNotifications,
@@ -29,6 +36,13 @@ import type {
   ExclaveTransportEvents,
 } from "./ports";
 import type { CloseReason } from "./types";
+
+/** Per-channel admin bookkeeping: liveness and the request rate window. */
+interface AdminState {
+  lastActivity: number;
+  /** Timestamps of recognized request frames inside the sliding window. */
+  requests: number[];
+}
 
 /**
  * The hub domain: slot arbitration (one live connection per exclave), session
@@ -44,8 +58,8 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
    * first.
    */
   private readonly exclaveConnections = new Map<string, ExclaveConnection>();
-  /** Admin channels keyed by identity; the value is the last sign of life. */
-  private readonly adminChannels = new Map<AdminChannel, number>();
+  /** Admin channels keyed by identity; the value tracks liveness and rate. */
+  private readonly adminChannels = new Map<AdminChannel, AdminState>();
   /** Last session-row write per connection; message frames are throttled to 1/s. */
   private readonly lastTouch = new Map<ExclaveConnection, number>();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
@@ -88,6 +102,29 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
       connection.closeReason = "revoked";
       connection.close("revoked");
     }
+  }
+
+  /**
+   * Hard delete: kick the live socket without broadcasting a `revoked` record
+   * (the row is about to be gone, not revoked). The later `closed()` finds
+   * no exclave row and stays silent — `exclaveDeleted` is the announcement.
+   */
+  evictExclave(exclaveId: string): void {
+    const connection = this.exclaveConnections.get(exclaveId);
+    if (connection) {
+      connection.closeReason = "revoked";
+      connection.close("revoked");
+    }
+  }
+
+  /** Build completed: announce the new row to every admin channel. */
+  exclaveCreated(record: ExclaveRecord): void {
+    this.broadcast({ type: "exclave.created", exclave: record });
+  }
+
+  /** Hard delete completed: the row is gone; nothing trustworthy remains. */
+  exclaveDeleted(exclaveId: string): void {
+    this.broadcast({ type: "exclave.deleted", exclaveId });
   }
 
   broadcast(payload: unknown): void {
@@ -226,7 +263,8 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     const now = Date.now();
 
     if (!("identity" in peer)) {
-      if (this.adminChannels.has(peer)) this.adminChannels.set(peer, now);
+      const state = this.adminChannels.get(peer);
+      if (state) state.lastActivity = now;
       return;
     }
 
@@ -246,12 +284,78 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   }
 
   subscribe(channel: AdminChannel): void {
-    this.adminChannels.set(channel, Date.now());
+    this.adminChannels.set(channel, { lastActivity: Date.now(), requests: [] });
     this.sendSnapshot(channel);
   }
 
   unsubscribe(channel: AdminChannel): void {
     this.adminChannels.delete(channel);
+  }
+
+  /**
+   * Request frames from the admin transport. Parsing and bounds live in
+   * `admin-requests.ts`; this is routing, data reads and honest errors.
+   * Unknown types were already dropped by the parser (`null`) — they neither
+   * consume the rate window nor produce a reply.
+   */
+  request(channel: AdminChannel, payload: Record<string, unknown>): void {
+    const state = this.adminChannels.get(channel);
+    if (!state) return;
+
+    const parsed = parseAdminRequest(payload);
+    if (!parsed) return;
+
+    const now = Date.now();
+    state.requests = pruneWindow(state.requests, now);
+    // Every recognized request consumes the window, valid or not: a buggy
+    // client must not turn a UI loop into a SQLite loop.
+    if (windowExceeded(state.requests)) {
+      channel.send({
+        type: "admin.error",
+        for: String(payload.type),
+        code: "rate_limited",
+        message: "Too many admin requests. Slow down.",
+      });
+      return;
+    }
+    state.requests.push(now);
+
+    if (!parsed.ok) {
+      channel.send({
+        type: "admin.error",
+        for: parsed.for,
+        code: parsed.code,
+        message: parsed.message,
+      });
+      return;
+    }
+
+    switch (parsed.request.kind) {
+      case "resync":
+        this.sendSnapshot(channel);
+        return;
+      case "sessions.get": {
+        const { exclaveId } = parsed.request;
+        // The WS equivalent of the REST 404: "this exclave no longer exists"
+        // must not masquerade as "no sessions recorded".
+        if (!getExclaveRecord(this.db, exclaveId, this)) {
+          channel.send({
+            type: "admin.error",
+            for: "sessions.get",
+            code: "not_found",
+            message: "Exclave not found.",
+            exclaveId,
+          });
+          return;
+        }
+        channel.send({
+          type: "sessions.snapshot",
+          exclaveId,
+          sessions: listSessions(this.db, { exclaveId, limit: ADMIN_SESSIONS_LIMIT }),
+        });
+        return;
+      }
+    }
   }
 
   /**
@@ -352,8 +456,8 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
       connection.close("heartbeat_timeout");
     }
 
-    for (const [channel, lastActivity] of Array.from(this.adminChannels)) {
-      if (now - lastActivity <= timeout) continue;
+    for (const [channel, state] of Array.from(this.adminChannels)) {
+      if (now - state.lastActivity <= timeout) continue;
       channel.close(4408, "heartbeat_timeout");
       this.adminChannels.delete(channel);
     }

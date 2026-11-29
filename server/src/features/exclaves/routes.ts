@@ -26,7 +26,14 @@ import { validateBuildInput } from "./validation";
 
 /** The parts of the WS hub the exclaves feature is allowed to use. */
 export interface ExclaveRuntime extends PresenceSource {
+  /** Soft revoke: broadcast `exclave.revoked`, then kick the live socket. */
   revokeExclave(exclaveId: string): void;
+  /** Hard delete step 1: kick the live socket, no broadcast (the row goes). */
+  evictExclave(exclaveId: string): void;
+  /** Hard delete step 2: the row is gone — announce `exclave.deleted`. */
+  exclaveDeleted(exclaveId: string): void;
+  /** Build completed: announce the new row (`exclave.created`). */
+  exclaveCreated(record: ExclaveRecord): void;
 }
 
 export interface ExclaveRouteDeps {
@@ -143,6 +150,11 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       fileName: credentials.fileName,
     };
 
+    // Announce before the HTTP response: other tabs learn about the new row
+    // through the hub, not through a REST refresh. The client upserts by id,
+    // so the event landing before or after this response converges.
+    deps.runtime.exclaveCreated(body.exclave);
+
     return json(body, 201);
   } catch (error) {
     removeIfPresent(artifactPath);
@@ -198,8 +210,11 @@ async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> 
   if (!row) throw new HttpError(404, "Exclave not found.");
 
   // Kick the live socket first (no-op without one), then remove the row so
-  // the connection cannot re-admit itself during the delete.
-  deps.runtime.revokeExclave(id);
+  // the connection cannot re-admit itself during the delete. No
+  // `exclave.revoked` here: hard delete is not a revoke, and the client's
+  // honest view is a row that disappears — `exclave.deleted`, id only.
+  deps.runtime.evictExclave(id);
   if (!deleteExclaveRow(deps.db, id)) throw new HttpError(404, "Exclave not found.");
+  deps.runtime.exclaveDeleted(id);
   if (row.artifact_path) removeIfPresent(row.artifact_path);
 }

@@ -456,16 +456,73 @@ Takeover — это реконнект «после обрыва», он **не*
 События:
 
 ```json
+{ "type": "exclave.created", "exclave": {} }
 { "type": "exclave.connected", "exclave": {}, "session": {} }
 { "type": "exclave.disconnected", "exclave": {}, "session": {} }
 { "type": "exclave.revoked", "exclave": {} }
+{ "type": "exclave.deleted", "exclaveId": "ex_..." }
 { "type": "session.conflict", "exclave": {}, "remoteAddr": "…", "occurredAt": "…" }
 { "type": "secret.created", "secret": {} }
 { "type": "secret.updated", "secret": {} }
 { "type": "secret.deleted", "secret": {} }
 ```
 
-Admin тоже может отправлять `{ "type": "ping", "ts": 1 }` и получать `pong`.
+`exclave.created` — билд вставил строку (additive к v1: старые клиенты игнорируют
+неизвестные типы). `exclave.deleted` — hard delete завершился; в событии только id
+(после удаления строки нечего достоверно отправить), имя страница знает из своей копии.
+Hard delete больше **не** шлёт `exclave.revoked` — раньше это было событием-ложью
+(`revoked` с `status: "active"`); soft revoke не изменился.
+
+### Admin requests (additive к v1)
+
+Канал двусторонний, но поверх frozen-пути ездят только эти пять фреймов (плюс
+неизменный `ping`). Всё остальное — deny-by-default: неизвестный `type` молча
+игнорируется, без error-фрейма и без расхода rate-окна.
+
+```json
+{ "type": "resync" }
+{ "type": "sessions.get", "exclaveId": "ex_1a2b3c4d" }
+```
+
+Ответы: `resync` → тот же `snapshot`-фрейм, что и при subscribe (один тип, один
+путь обработки); `sessions.get` →
+
+```json
+{ "type": "sessions.snapshot", "exclaveId": "ex_1a2b3c4d", "sessions": [] }
+```
+
+`sessions` — тот же `SessionRecord[]`, что `GET /api/exclaves/:id/sessions`
+(новые сверху, limit 100 — транспорты согласованы).
+
+Ошибки — фрейм `admin.error`, сокет не закрывается:
+
+```json
+{ "type": "admin.error", "for": "sessions.get", "code": "not_found",
+  "message": "Exclave not found.", "exclaveId": "ex_1a2b3c4d" }
+```
+
+`code` ∈ `bad_request | not_found | rate_limited`; `for` — тип запроса, на который
+отвечают; `exclaveId` эхом, если запрос его нёс. `not_found` — WS-эквивалент REST
+404: «этого эксклава нет» не притворяется «сессий не было».
+
+Валидация (deny-by-default, ничего не коэрциится): `sessions.get.exclaveId` —
+строка `1..128`, иначе `bad_request`. Rate window: **20 распознанных запросов / 10 с**
+на канал (зеркалит ops-окно); валидные и невалидные распознанные запросы окно
+расходуют, `ping` и неизвестные типы — нет. Превышение → `admin.error`
+`rate_limited`, фрейм отброшен.
+
+Порядок и гонки: на одном сокете все кадры (snapshot-ответы, события, pong)
+уходят через один `send` в той же сборке событий, что и породившее их изменение;
+Bun доставляет кадры сокета по порядку — последовательность фреймов полностью
+упорядочена и согласна с порядком мутаций сервера. `resync` читает SQLite и шлёт
+snapshot синхронно, поэтому событие не может вклиниться между чтением и отправкой:
+событие либо уже в snapshot, либо новее него. События, потерянные в окне
+реконнекта, приняты как есть: следующий snapshot их лечит. `epoch`/`seq` нет до поры
+(нет второго сервера и resumable-стрима). Ответы на последовательные `sessions.get`
+приходят в порядке запроса (хендлер синхронный) — «last reply wins» по `exclaveId`
+без request id; если хендлер станет асинхронным, request id добавить первым.
+
+---
 
 ## Close codes
 
