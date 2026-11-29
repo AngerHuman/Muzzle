@@ -197,7 +197,7 @@ export function LogsPage() {
   const loadMore = useCallback(() => {
     const current = logs;
     const oldest = current && current.length > 0 ? current[current.length - 1]?.id : undefined;
-    if (paging || !hasMore || oldest === undefined) return;
+    if (paging || !hasMore || oldest === undefined || (current?.length ?? 0) >= MAX_ROWS) return;
 
     const sequence = gen.current;
     const filter = filterRef.current;
@@ -412,7 +412,7 @@ export function LogsPage() {
           </table>
         </div>
 
-        {hasMore ? (
+        {hasMore && shown.length < MAX_ROWS ? (
           <div className="panel__padded">
             <button
               className="button button--quiet button--small"
