@@ -27,9 +27,9 @@ const BW_CIPHER_TYPE: Record<number, "login" | "note" | "card" | "text"> = {
 
 const BW_URI_MATCH: Record<number, string> = {
   0: "default",
-  1: "exact",
+  1: "host",
   2: "startsWith",
-  3: "host",
+  3: "exact",
   4: "regex",
   5: "never",
 };
@@ -79,12 +79,12 @@ export class BitwardenCliDriver implements SecretProvider {
   }
 
   private buildEnv(credential: string | null): Record<string, string> {
-    const env: Record<string, string> = {
-      PATH: process.env.PATH ?? DEFAULT_PATH,
-      HOME: process.env.HOME as string,
-      NO_COLOR: "1",
-    };
+    const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(this.config.env)) env[k] = v;
+    // Gateway-controlled variables always win over `config.env`.
+    env.PATH = process.env.PATH ?? DEFAULT_PATH;
+    env.HOME = process.env.HOME as string;
+    env.NO_COLOR = "1";
     env.BITWARDENCLI_APPDATA_DIR = this.config.appDataDir;
     if (credential !== null && this.credentialEnv) {
       env[this.credentialEnv] = credential;
@@ -132,11 +132,12 @@ export class BitwardenCliDriver implements SecretProvider {
     }
 
     if (result.code !== 0) {
-      const diag = result.stderr.trim() !== "" ? result.stderr : result.stdout;
+      // Never fall back to raw stdout in diagnostics: partial JSON could carry plaintext.
+      const diag = result.stderr.trim();
       return {
         ok: false,
-        error: classifyFailure(diag),
-        detail: sanitizeDiagnostic(diag, [cred.value]) || `exit ${result.code}`,
+        error: diag !== "" ? classifyFailure(diag) : "upstream_unavailable",
+        detail: diag !== "" ? sanitizeDiagnostic(diag, [cred.value]) : `exit ${result.code}`,
       };
     }
 
@@ -171,7 +172,10 @@ export class BitwardenCliDriver implements SecretProvider {
     let payload: unknown;
     try {
       payload = unwrapEnvelope(res.stdout);
-    } catch {
+    } catch (error) {
+      if (error instanceof EnvelopeFailure) {
+        return { error: error.code, detail: error.message };
+      }
       return { error: "invalid_response", detail: "bw list items did not return JSON" };
     }
     if (!Array.isArray(payload)) {
@@ -198,7 +202,10 @@ export class BitwardenCliDriver implements SecretProvider {
     let payload: unknown;
     try {
       payload = unwrapEnvelope(res.stdout);
-    } catch {
+    } catch (error) {
+      if (error instanceof EnvelopeFailure) {
+        return { error: error.code, detail: error.message };
+      }
       return { error: "invalid_response", detail: "bw get item did not return JSON" };
     }
 
@@ -228,17 +235,26 @@ export class BitwardenCliDriver implements SecretProvider {
 
 function unwrapEnvelope(text: string): unknown {
   const parsed: unknown = JSON.parse(text);
-  if (
-    parsed !== null &&
-    typeof parsed === "object" &&
-    !Array.isArray(parsed) &&
-    "data" in (parsed as Record<string, unknown>) &&
-    ("success" in (parsed as Record<string, unknown>) ||
-      "status" in (parsed as Record<string, unknown>))
-  ) {
-    return (parsed as { data: unknown }).data;
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    if (obj.success === false) {
+      const msg = typeof obj.message === "string" ? obj.message : "command failed";
+      throw new EnvelopeFailure(classifyFailure(msg), msg);
+    }
+    if ("data" in obj && ("success" in obj || "status" in obj)) {
+      return obj.data;
+    }
   }
   return parsed;
+}
+
+class EnvelopeFailure extends Error {
+  constructor(
+    readonly code: ProviderError,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 function parseStatus(text: string): { state: string; syncedAt: string | null } | null {

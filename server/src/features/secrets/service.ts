@@ -416,6 +416,12 @@ export function updateSecret(
   row: SecretRow,
   patch: ValidatedSecretPatch,
 ): SecretRecord {
+  if (row.data === null) {
+    throw new HttpError(
+      422,
+      "value_managed_by_source: use updateSecretPolicy for externally bound secrets.",
+    );
+  }
   if (patch.key !== undefined && patch.key !== row.key) {
     const existing = getSecretRowByKey(db, patch.key);
     if (existing && existing.id !== row.id) {
@@ -510,9 +516,9 @@ export function authorizePolicy(
     : "text";
   const target = field ?? defaultFieldFor(type);
   if (target === undefined) return { error: "field_required", type };
-  // The field must belong to the type: "type" itself, prototype keys and
-  // extra keys of a hand-edited blob are not revealable fields.
-  if (!(SECRET_FIELD_NAMES[type] as readonly string[]).includes(target)) {
+  // `uris` is non-secret listing metadata, never a revealable string field;
+  // other names must belong to the type's vocabulary.
+  if (target === "uris" || !(SECRET_FIELD_NAMES[type] as readonly string[]).includes(target)) {
     return { error: "field_not_found", field: target };
   }
 

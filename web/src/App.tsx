@@ -14,6 +14,7 @@ import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { LogsPage } from "./pages/LogsPage";
 import { SecretsPage } from "./pages/SecretsPage";
+import { SourcesPage } from "./pages/SourcesPage";
 import { AdminLiveProvider } from "./shared/admin-live";
 import type { SessionUser } from "./shared/types";
 import "./index.css";
@@ -23,17 +24,19 @@ type AuthState =
   | { status: "anonymous" }
   | { status: "authenticated"; user: SessionUser };
 
-type Route = "/login" | "/exclaves" | "/secrets" | "/logs";
+type Route = "/login" | "/exclaves" | "/secrets" | "/sources" | "/logs";
 
 const routeTitles: Record<Exclude<Route, "/login">, string> = {
   "/exclaves": "Exclaves",
   "/secrets": "Secrets",
+  "/sources": "Sources",
   "/logs": "Logs",
 };
 
 function readRoute(): Route {
   const path = (window.location.pathname.replace(/\/+$/, "") || "/").toLowerCase();
   if (path === "/secrets") return "/secrets";
+  if (path === "/sources") return "/sources";
   if (path === "/logs") return "/logs";
   if (path === "/login") return "/login";
   return "/exclaves";
@@ -229,6 +232,8 @@ export function App() {
             <div className="page-transition" key={route}>
               {route === "/secrets" ? (
                 <SecretsPage notify={notify} />
+              ) : route === "/sources" ? (
+                <SourcesPage />
               ) : route === "/logs" ? (
                 <LogsPage />
               ) : (

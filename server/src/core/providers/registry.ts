@@ -65,7 +65,7 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
       entries.delete(sourceId);
       if (!previous) return;
       try {
-        void previous.slot.provider.dispose?.();
+        void Promise.resolve(previous.slot.provider.dispose?.()).catch(() => undefined);
       } catch {
         // Disposal is best-effort.
       }
@@ -74,7 +74,7 @@ export function createProviderRegistry(loader: ProviderLoader): ProviderRegistry
     dispose(): void {
       for (const entry of entries.values()) {
         try {
-          void entry.slot.provider.dispose?.();
+          void Promise.resolve(entry.slot.provider.dispose?.()).catch(() => undefined);
         } catch {
           // Best-effort.
         }

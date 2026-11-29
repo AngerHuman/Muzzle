@@ -280,6 +280,9 @@ function readScope(value: unknown, label: string): string[] {
 
 export function validateSecretCreate(body: Record<string, unknown>): ValidatedSecretCreate {
   const key = validateSecretKey(body.key);
+  if (key.startsWith("ext_")) {
+    invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
+  }
   const type = body.type === undefined ? "text" : parseSecretType(body.type);
   if (type === null) invalid(`Type must be one of: ${SECRET_TYPES.join(", ")}.`);
 
@@ -313,10 +316,20 @@ export function validateSecretPatch(
   // depend on the row's current type, and guessing "text" would silently
   // accept a shorthand that the real type forbids.
   currentType: SecretType,
+  options: { external?: boolean } = {},
 ): ValidatedSecretPatch {
   const patch: ValidatedSecretPatch = {};
 
-  if ("key" in body) patch.key = validateSecretKey(body.key);
+  if ("key" in body) {
+    const key = validateSecretKey(body.key);
+    if (!options.external && key.startsWith("ext_")) {
+      invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
+    }
+    if (options.external && !key.startsWith("ext_")) {
+      invalid('Externally bound secret keys must keep the "ext_" prefix.');
+    }
+    patch.key = key;
+  }
   // Same rule as create: the shorthand and a `data` payload are mutually
   // exclusive, so the merge has a single unambiguous source per field.
   if ("value" in body && "data" in body) {
@@ -348,4 +361,28 @@ export function validateSecretPatch(
   }
 
   return patch;
+}
+
+/** Validates policy fields for an externally bound secret. */
+export function validateBindPolicy(body: Record<string, unknown>): {
+  key?: string;
+  modes: SecretModes;
+  allowedDomains: string[];
+  allowedBins: string[];
+  note: string;
+} {
+  let key: string | undefined;
+  if (body.key !== undefined && body.key !== null && body.key !== "") {
+    key = validateSecretKey(body.key);
+    if (!key.startsWith("ext_")) {
+      invalid('Externally bound secret keys must start with "ext_".');
+    }
+  }
+  return {
+    ...(key !== undefined ? { key } : {}),
+    modes: readModes(body.modes, { plain: false, inject: true, rest: false }),
+    allowedDomains: readScope(body.allowedDomains, "Allowed domains"),
+    allowedBins: readScope(body.allowedBins, "Allowed binaries"),
+    note: readNote(body.note, false),
+  };
 }

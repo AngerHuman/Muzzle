@@ -18,7 +18,12 @@ import {
   registerAuthRoutes,
 } from "./features/auth";
 import { BuildQueue, registerExclaveRoutes } from "./features/exclaves";
-import { registerExternalRoutes, syncAllSourcesPresence } from "./features/external";
+import {
+  bindingCountsBySource,
+  registerExternalRoutes,
+  syncAllSourcesPresence,
+  unbindAllForSource,
+} from "./features/external";
 import { registerHealthRoutes } from "./features/health";
 import {
   AdminWsTransport,
@@ -36,13 +41,14 @@ import {
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import {
   createSourceSyncTimer,
+  listCredentialRefs,
   loadProviderSlot,
   registerSourceRoutes,
   runSourceSyncPass,
 } from "./features/sources";
 import { handleStaticRequest } from "./features/static";
 import { registerStatsRoutes } from "./features/stats";
-import { createVaultOpsHandler } from "./features/vault";
+import { createVaultOpsHandler, provenanceForSecrets } from "./features/vault";
 import { seedDemo } from "./seed";
 
 export interface MuzzleServer {
@@ -309,9 +315,21 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
 
   registerHealthRoutes(router, { config });
   registerAuthRoutes(router, { auth, pairing, corsOrigins: config.corsOrigins });
-  registerSecretRoutes(router, { db, auth, events: hub });
+  registerSecretRoutes(router, {
+    db,
+    auth,
+    events: hub,
+    enrichRecords: (ids) => provenanceForSecrets(db, ids),
+  });
   if (providers) {
-    registerSourceRoutes(router, { db, auth, events: hub, registry: providers });
+    registerSourceRoutes(router, {
+      db,
+      auth,
+      events: hub,
+      registry: providers,
+      bindingCounts: () => bindingCountsBySource(db),
+      onForceUnbind: (sourceId) => unbindAllForSource(db, sourceId),
+    });
     registerExternalRoutes(router, { db, auth, events: hub, registry: providers });
   }
   registerSessionRoutes(router, { db, auth });
@@ -386,19 +404,24 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     runtime: hub,
     serverCertificate,
     exclaveTcpPort,
+    sourceCredentialNames: () => listCredentialRefs(db),
   });
+
+  const stopFlag = { stopped: false };
 
   const sourceSync = providers
     ? createSourceSyncTimer({
         db,
         registry: providers,
         config,
-        afterPass: () => syncAllSourcesPresence(db, providers),
+        afterPass: () =>
+          stopFlag.stopped ? Promise.resolve() : syncAllSourcesPresence(db, providers),
       })
     : null;
   if (providers) {
     void runSourceSyncPass(db, providers)
       .then(async (report) => {
+        if (stopFlag.stopped) return;
         const presence = await syncAllSourcesPresence(db, providers);
         if (report.checked === 0 && presence.checked === 0) return;
         console.log(
@@ -408,13 +431,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         );
       })
       .catch((error: unknown) => {
+        if (stopFlag.stopped) return;
         console.warn(
           `[muzzle-server] source boot pass failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       });
   }
-
-  const stopFlag = { stopped: false };
 
   return {
     config,

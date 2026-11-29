@@ -46,6 +46,8 @@ export interface ExclaveRouteDeps {
   serverCertificate: ServerCertificate;
   /** Bound exclave mTLS TCP port; embedded into every built exclave binary. */
   exclaveTcpPort: number;
+  /** Optional provider of source credential env var names to scrub from builds. */
+  sourceCredentialNames?: () => string[];
 }
 
 export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): void {
@@ -127,6 +129,7 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
       serverCertPem: deps.serverCertificate.certPem,
       fileName: credentials.fileName,
       createdAt,
+      secretEnvNames: deps.sourceCredentialNames?.(),
     }),
   );
 
