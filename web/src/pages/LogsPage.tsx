@@ -336,7 +336,7 @@ export function LogsPage() {
         </div>
 
         {hasMore ? (
-          <div className="panel__footer">
+          <div className="panel__padded">
             <button
               className="button button--quiet button--small"
               type="button"

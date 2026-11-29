@@ -221,6 +221,16 @@ describe("LogsPage", () => {
     expect(container.textContent).toContain("No ops logged yet");
   });
 
+  test("the page makes no REST request at all — the hub is the only read", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return new Response("[]", { status: 200 });
+    }) as typeof fetch;
+    await openWithPage(LOGS);
+    expect(calls.filter((call) => call.includes("/api/"))).toHaveLength(0);
+  });
+
   test("streams a live entry on top of the page", async () => {
     const container = await openWithPage(LOGS);
     await settle();
