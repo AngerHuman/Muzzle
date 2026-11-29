@@ -257,7 +257,7 @@ describe("ExclavesPage live hub ingestion", () => {
     expect(pillTexts(container)).toContain("Connected");
   });
 
-  test("Refresh repaints from REST only while the socket is dead", async () => {
+  test("auto REST yields to the hub baseline; a manual Refresh repaints", async () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
 
@@ -281,18 +281,101 @@ describe("ExclavesPage live hub ingestion", () => {
     await tick();
     expect(pillTexts(container)).toContain("Offline");
 
-    // Socket alive with a baseline: the fresher hub state wins over REST.
-    clickRefresh();
-    await tick();
-    expect(pillTexts(container)).toContain("Offline");
-
-    // Socket died: REST regains the paint.
-    act(() => {
-      lastSocket().fireClose();
-    });
+    // The operator explicitly asked for the server's current composition:
+    // manual Refresh outranks the baseline (deleted/built elsewhere becomes
+    // visible through it).
     clickRefresh();
     await tick();
     expect(pillTexts(container)).toContain("Connected");
+  });
+
+  test("exclave.disconnected paints the row offline", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    expect(pillTexts(container)).toContain("Connected");
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage({
+        type: "exclave.disconnected",
+        exclave: exclave({ connected: false }),
+        session: { id: "se_9" },
+      });
+    });
+    await tick();
+
+    expect(pillTexts(container)).toContain("Offline");
+  });
+
+  test("exclave.revoked outranks a live connection in the same event", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage({
+        type: "exclave.revoked",
+        exclave: exclave({ connected: true, status: "revoked" }),
+      });
+    });
+    await tick();
+
+    expect(pillTexts(container)).toContain("Revoked");
+  });
+
+  test("session.conflict surfaces the conflict badge", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+    expect(container.querySelector(".conflict-badge")).toBeNull();
+
+    act(() => {
+      lastSocket().fireOpen();
+      lastSocket().fireMessage({
+        type: "session.conflict",
+        exclave: exclave({
+          connected: true,
+          conflictCount: 2,
+          lastConflictAt: "2026-11-27T09:00:00.000Z",
+        }),
+        remoteAddr: "203.0.113.7",
+        occurredAt: "2026-11-27T09:00:00.000Z",
+      });
+    });
+    await tick();
+
+    expect(container.querySelector(".conflict-badge")?.textContent).toContain("2");
+  });
+
+  test("a partial event record cannot poison good state via spread", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
+    globalThis.WebSocket = StubWebSocket as unknown as typeof WebSocket;
+
+    const { container } = render(<ExclavesPage notify={() => {}} />);
+    await tick();
+
+    act(() => {
+      lastSocket().fireOpen();
+      // Passes an id-only check but would wipe name/baseUrl via spread.
+      lastSocket().fireMessage({
+        type: "exclave.connected",
+        exclave: { id: "ex_1", connected: true },
+        session: { id: "se_9" },
+      });
+    });
+    await tick();
+
+    // Dropped as malformed: the honest offline pill survives, not poisoned data.
+    expect(pillTexts(container)).toContain("Offline");
+    expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
   });
 
   test("session responses arriving out of order cannot leak into another dialog", async () => {

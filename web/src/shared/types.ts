@@ -45,6 +45,27 @@ export function deriveExclavePresence(exclave: ExclaveRecord): ExclavePresenceSt
   return exclave.connected ? "connected" : "offline";
 }
 
+/**
+ * Runtime guard for exclave records crossing the wire (REST and WS). Checks
+ * every field the exclaves page dereferences — a partial record that passes
+ * here cannot crash the render.
+ */
+export function isExclaveRecord(value: unknown): value is ExclaveRecord {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.name === "string" &&
+    typeof row.baseUrl === "string" &&
+    typeof row.target === "string" &&
+    typeof row.token === "string" &&
+    (row.status === "active" || row.status === "revoked") &&
+    typeof row.createdAt === "string" &&
+    typeof row.sizeBytes === "number" &&
+    typeof row.downloads === "number"
+  );
+}
+
 /** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
 export type AdminEvent =
   | { type: "snapshot"; stats: unknown; exclaves: ExclaveRecord[]; sessions: unknown[] }

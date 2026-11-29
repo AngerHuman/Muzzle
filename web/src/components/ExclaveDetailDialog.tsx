@@ -192,10 +192,20 @@ export function ExclaveDetailDialog({
                   <td>
                     {session.disconnectedAt ? (
                       <span title={session.disconnectedAt}>{session.closeReason ?? "closed"}</span>
-                    ) : (
+                    ) : exclave.connected ? (
                       <span className="status-pill status-pill--active">
                         <span className="status-dot status-dot--pulse" />
                         live
+                      </span>
+                    ) : (
+                      // The history is a REST snapshot (see loadSessions); when
+                      // the live exclave is already offline, a green "live"
+                      // would contradict the presence pill above.
+                      <span
+                        className="status-pill status-pill--offline"
+                        title="Session history is loaded when the dialog opens; reconnect events refresh it only after reopening."
+                      >
+                        stale
                       </span>
                     )}
                   </td>
