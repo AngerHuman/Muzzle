@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
 import type { ExclaveRecord } from "../src/features/exclaves";
-import { ADMIN_REQUESTS_PER_WINDOW } from "../src/features/hub/admin-requests";
 import { CLOSE_CODES } from "../src/features/hub/transport-tcp-exclave";
 import type { CloseReason } from "../src/features/hub/types";
 import type { SessionRecord } from "../src/features/sessions";
@@ -1122,83 +1121,94 @@ describe("admin WebSocket request surface", () => {
       .run("renamed-directly", built.exclave.id);
 
     const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "resync" }));
-    const { frame } = await waitForFrame<{ exclaves: { id: string; name: string }[] }>(
-      admin,
-      startIndex,
-      (message) => isType(message, "snapshot"),
-      "a resync snapshot",
-    );
+    admin.ws.send(JSON.stringify({ type: "resync", reqId: "refresh-1" }));
+    const { frame } = await waitForFrame<{
+      exclaves: { id: string; name: string }[];
+      reqId?: unknown;
+    }>(admin, startIndex, (message) => isType(message, "snapshot"), "a resync snapshot");
     expect(frame.exclaves.find((row) => row.id === built.exclave.id)?.name).toBe(
       "renamed-directly",
     );
+    // The answer is correlated by id, not by "the next snapshot to arrive".
+    expect(frame.reqId).toBe("refresh-1");
 
     admin.close();
   });
 
-  test("sessions.get answers only the requested exclave", async () => {
-    const admin = await connectAdmin(ctx);
-    const first = await ctx.buildMockExclave();
-    const second = await ctx.buildMockExclave();
-    const { connection } = await openExclave(ctx, first.credentials);
-
-    const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: first.exclave.id }));
-    const { frame } = await waitForFrame<{
-      exclaveId: string;
-      sessions: { exclaveId: string }[];
-    }>(
-      admin,
-      startIndex,
-      (message) =>
-        isType(message, "sessions.snapshot") &&
-        (message as { exclaveId?: string }).exclaveId === first.exclave.id,
-      "a sessions snapshot for the first exclave",
-    );
-    expect(frame.sessions.length).toBeGreaterThanOrEqual(1);
-    expect(frame.sessions.every((session) => session.exclaveId === first.exclave.id)).toBe(true);
-    void second;
-
-    connection.close();
-    admin.close();
-  });
-
-  test("sessions.get on an unknown exclave answers not_found, socket survives", async () => {
+  test("resync inside the floor is refused with a routable reqId", async () => {
     const admin = await connectAdmin(ctx);
 
     const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: "ex_missing" }));
-    const { frame } = await waitForFrame<{ for: string; code: string; exclaveId?: string }>(
-      admin,
-      startIndex,
-      (message) =>
-        isType(message, "admin.error") && (message as { for?: string }).for === "sessions.get",
-      "a not_found admin error",
-    );
-    expect(frame.code).toBe("not_found");
-    expect(frame.exclaveId).toBe("ex_missing");
+    admin.ws.send(JSON.stringify({ type: "resync", reqId: 1 }));
+    await waitForFrame(admin, startIndex, (message) => isType(message, "snapshot"), "first resync");
 
-    admin.ws.send(JSON.stringify({ type: "ping", ts: 3 }));
+    admin.ws.send(JSON.stringify({ type: "resync", reqId: 2 }));
+    const { frame } = await waitForFrame<{ for: string; code: string; reqId?: unknown }>(
+      admin,
+      admin.messages.length,
+      (message) =>
+        isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
+      "a rate_limited resync",
+    );
+    expect(frame.for).toBe("resync");
+    expect(frame.reqId).toBe(2);
+
+    // The socket survives a refusal.
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 9 }));
     await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
 
     admin.close();
   });
 
-  test("malformed admin requests are answered bad_request without closing", async () => {
+  test("logs.watch is fire-and-forget and needs no snapshot", async () => {
     const admin = await connectAdmin(ctx);
 
     const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "sessions.get" }));
-    const { frame } = await waitForFrame<{ for: string; code: string }>(
+    admin.ws.send(JSON.stringify({ type: "logs.watch", exclaveId: "ex_1", status: "err" }));
+    await Bun.sleep(50);
+
+    expect(
+      admin.messages.slice(startIndex).filter((message) => isType(message, "admin.error")),
+    ).toHaveLength(0);
+
+    admin.close();
+  });
+
+  test("a malformed logs.watch answers bad_request with its reqId", async () => {
+    const admin = await connectAdmin(ctx);
+
+    const startIndex = admin.messages.length;
+    admin.ws.send(JSON.stringify({ type: "logs.watch", status: "pending", reqId: "w-1" }));
+    const { frame } = await waitForFrame<{ for: string; code: string; reqId?: unknown }>(
       admin,
       startIndex,
       (message) =>
-        isType(message, "admin.error") && (message as { for?: string }).for === "sessions.get",
-      "a bad_request admin error",
+        isType(message, "admin.error") && (message as { for?: string }).for === "logs.watch",
+      "a bad_request for logs.watch",
     );
     expect(frame.code).toBe("bad_request");
+    expect(frame.reqId).toBe("w-1");
 
-    admin.ws.send(JSON.stringify({ type: "ping", ts: 4 }));
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 10 }));
+    await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
+
+    admin.close();
+  });
+
+  test("the retired RPC frames are ignored silently, not answered", async () => {
+    const admin = await connectAdmin(ctx);
+
+    admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: "ex_1" }));
+    admin.ws.send(JSON.stringify({ type: "logs.subscribe", limit: 200 }));
+    admin.ws.send(JSON.stringify({ type: "logs.more", before: 10 }));
+    await Bun.sleep(50);
+
+    // An old cached bundle must not receive an error frame it cannot handle,
+    // and must not see a page it did not ask for in the new protocol.
+    expect(admin.messages.some((message) => isType(message, "admin.error"))).toBe(false);
+    expect(admin.messages.some((message) => isType(message, "logs.page"))).toBe(false);
+
+    admin.ws.send(JSON.stringify({ type: "ping", ts: 11 }));
     await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
 
     admin.close();
@@ -1219,88 +1229,30 @@ describe("admin WebSocket request surface", () => {
     admin.close();
   });
 
-  test("the request window rate-limits a resync flood", async () => {
-    const admin = await connectAdmin(ctx);
-
-    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 5; index += 1) {
-      admin.ws.send(JSON.stringify({ type: "resync" }));
-    }
-
-    const limited = await admin.waitFor<{ type: string; for: string; code: string }>(
-      (message) =>
-        isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
-    );
-    expect(limited.for).toBe("resync");
-
-    // The window let the legitimate part through: 20 snapshots were answered.
-    const snapshots = admin.messages.filter((message) => isType(message, "snapshot")).length;
-    expect(snapshots).toBe(ADMIN_REQUESTS_PER_WINDOW + 1); // subscribe + 20 resyncs
-
-    admin.close();
-  });
-
-  test("malformed recognized requests consume the window too", async () => {
-    const admin = await connectAdmin(ctx);
-
-    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 1; index += 1) {
-      admin.ws.send(JSON.stringify({ type: "sessions.get" })); // no exclaveId
-    }
-
-    const limited = await admin.waitFor<{ type: string; for: string; code: string }>(
-      (message) =>
-        isType(message, "admin.error") &&
-        (message as { code?: string }).code === "rate_limited" &&
-        (message as { for?: string }).for === "sessions.get",
-    );
-    expect(limited).toBeDefined();
-
-    admin.close();
-  });
-
-  test("a rate_limited sessions.get echoes the exclaveId for routing", async () => {
-    const admin = await connectAdmin(ctx);
+  test("REST log pages walk backwards on the exclusive before cursor", async () => {
     const built = await ctx.buildMockExclave();
-
-    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 1; index += 1) {
-      admin.ws.send(JSON.stringify({ type: "sessions.get", exclaveId: built.exclave.id }));
+    const { connection } = await openExclave(ctx, built.credentials);
+    for (const opId of [4201, 4202, 4203]) {
+      sendOp(connection, opId, "secrets.list");
+      await opResponse(connection, opId);
     }
 
-    const { frame } = await waitForFrame<{ for: string; code: string; exclaveId?: string }>(
-      admin,
-      admin.messages.length,
-      (message) =>
-        isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
-      "a rate_limited sessions.get refusal",
-    );
-    expect(frame.for).toBe("sessions.get");
-    // The dialog guard matches by id: a refusal without the echo would
-    // strand the consumer that asked.
-    expect(frame.exclaveId).toBe(built.exclave.id);
+    const url = `/api/logs?exclaveId=${built.exclave.id}&limit=2`;
+    const firstResponse = await ctx.api(url);
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as TestLogEntry[];
+    expect(first.map((entry) => entry.opId)).toEqual([4203, 4202]);
 
-    admin.close();
-  });
+    const secondResponse = await ctx.api(`${url}&before=${first[1]?.id}`);
+    expect(secondResponse.status).toBe(200);
+    const second = (await secondResponse.json()) as TestLogEntry[];
+    // Exclusive cursor: the boundary row never repeats.
+    expect(second.map((entry) => entry.opId)).toEqual([4201]);
 
-  test("unknown types do not consume the window", async () => {
-    const admin = await connectAdmin(ctx);
+    const badResponse = await ctx.api(`${url}&before=nope`);
+    expect(badResponse.status).toBe(400);
 
-    for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW + 10; index += 1) {
-      admin.ws.send(JSON.stringify({ type: "bogus" }));
-    }
-    for (let index = 0; index < 5; index += 1) {
-      admin.ws.send(JSON.stringify({ type: "resync" }));
-    }
-
-    await Bun.sleep(100);
-    expect(
-      admin.messages.some(
-        (message) =>
-          isType(message, "admin.error") && (message as { code?: string }).code === "rate_limited",
-      ),
-    ).toBe(false);
-    const snapshots = admin.messages.filter((message) => isType(message, "snapshot")).length;
-    expect(snapshots).toBe(6); // subscribe + 5 resyncs
-
-    admin.close();
+    connection.close();
   });
 
   test("an oversize inbound frame closes with 1009", async () => {
@@ -1323,54 +1275,19 @@ interface TestLogEntry {
   status: string;
 }
 
-interface TestLogPageFrame {
-  type: string;
-  entries: TestLogEntry[];
-  oldestId: number | null;
-  hasMore: boolean;
-}
-
-async function subscribeLogs(
-  admin: WsConnection,
-  filter: Record<string, unknown> = {},
-): Promise<TestLogPageFrame> {
-  const startIndex = admin.messages.length;
-  admin.ws.send(JSON.stringify({ type: "logs.subscribe", ...filter }));
-  const { frame } = await waitForFrame<TestLogPageFrame>(
-    admin,
-    startIndex,
-    (message) => isType(message, "logs.page"),
-    "a logs.page frame",
-  );
-  return frame;
+/** Starts a tail and waits until the hub has accepted it (no ack frame). */
+async function watchLogs(admin: WsConnection, filter: Record<string, unknown> = {}): Promise<void> {
+  admin.ws.send(JSON.stringify({ type: "logs.watch", ...filter }));
+  await Bun.sleep(25);
 }
 
 describe("admin WebSocket log tail", () => {
-  test("logs.subscribe answers a newest-first page of matching entries", async () => {
-    const built = await ctx.buildMockExclave();
-    const { connection } = await openExclave(ctx, built.credentials);
-    sendOp(connection, 4101, "secrets.list");
-    await opResponse(connection, 4101);
-    sendOp(connection, 4102, "secrets.get", { key: "absent-key" });
-    await opResponse(connection, 4102);
-
-    const admin = await connectAdmin(ctx);
-    const page = await subscribeLogs(admin, { exclaveId: built.exclave.id });
-    expect(page.entries.map((entry) => entry.opId)).toEqual([4102, 4101]);
-    expect(page.entries.every((entry) => entry.exclaveId === built.exclave.id)).toBe(true);
-    expect(page.hasMore).toBe(false);
-    expect(typeof page.oldestId).toBe("number");
-
-    admin.close();
-    connection.close();
-  });
-
-  test("new ops stream as logs.entry while subscribed", async () => {
+  test("watched ops stream as logs.entry with the stored shape", async () => {
     const built = await ctx.buildMockExclave();
     const { connection } = await openExclave(ctx, built.credentials);
 
     const admin = await connectAdmin(ctx);
-    await subscribeLogs(admin, { exclaveId: built.exclave.id });
+    await watchLogs(admin, { exclaveId: built.exclave.id });
 
     // The tail entry can land while opResponse is still settling, so the
     // scan starts before the op is sent.
@@ -1394,14 +1311,14 @@ describe("admin WebSocket log tail", () => {
     connection.close();
   });
 
-  test("the filter isolates exclaves and a resubscribe replaces it wholesale", async () => {
+  test("the filter isolates exclaves and re-watching replaces it wholesale", async () => {
     const first = await ctx.buildMockExclave();
     const second = await ctx.buildMockExclave();
     const firstConn = (await openExclave(ctx, first.credentials)).connection;
     const secondConn = (await openExclave(ctx, second.credentials)).connection;
 
     const admin = await connectAdmin(ctx);
-    await subscribeLogs(admin, { exclaveId: first.exclave.id });
+    await watchLogs(admin, { exclaveId: first.exclave.id });
 
     sendOp(secondConn, 4121, "secrets.list");
     await opResponse(secondConn, 4121);
@@ -1415,15 +1332,23 @@ describe("admin WebSocket log tail", () => {
       ),
     ).toBe(false);
 
-    // Filter change: the new page shows the second exclave only, and the old
-    // filter's silence on the first one proves the subscription was replaced,
-    // not merged.
-    const page = await subscribeLogs(admin, { exclaveId: second.exclave.id });
-    expect(page.entries.map((entry) => entry.opId)).toEqual([4121]);
-
+    // Filter change: the second exclave's ops flow, the first one's do not.
+    await watchLogs(admin, { exclaveId: second.exclave.id });
+    const startIndex = admin.messages.length;
     sendOp(firstConn, 4122, "secrets.list");
     await opResponse(firstConn, 4122);
-    await Bun.sleep(50);
+    sendOp(secondConn, 4123, "secrets.list");
+    await opResponse(secondConn, 4123);
+
+    const { frame } = await waitForFrame<{ entry: TestLogEntry }>(
+      admin,
+      startIndex,
+      (message) =>
+        isType(message, "logs.entry") &&
+        (message as { entry?: { opId?: number } }).entry?.opId === 4123,
+      "the new filter's tail entry",
+    );
+    expect(frame.entry.exclaveId).toBe(second.exclave.id);
     expect(
       admin.messages.some(
         (message) =>
@@ -1437,80 +1362,19 @@ describe("admin WebSocket log tail", () => {
     secondConn.close();
   });
 
-  test("logs.more pages backwards on an exclusive cursor", async () => {
-    const built = await ctx.buildMockExclave();
-    const { connection } = await openExclave(ctx, built.credentials);
-    for (const opId of [4131, 4132, 4133]) {
-      sendOp(connection, opId, "secrets.list");
-      await opResponse(connection, opId);
-    }
-
-    const admin = await connectAdmin(ctx);
-    const startIndex = admin.messages.length;
-    admin.ws.send(
-      JSON.stringify({ type: "logs.subscribe", exclaveId: built.exclave.id, limit: 2 }),
-    );
-    const firstPage = await waitForFrame<TestLogPageFrame>(
-      admin,
-      startIndex,
-      (message) => isType(message, "logs.page"),
-      "the first log page",
-    );
-    const first = firstPage.frame;
-    expect(first.entries.map((entry) => entry.opId)).toEqual([4133, 4132]);
-    expect(first.hasMore).toBe(true);
-    expect(first.oldestId).not.toBeNull();
-
-    admin.ws.send(JSON.stringify({ type: "logs.more", before: first.oldestId }));
-    const secondPage = await waitForFrame<TestLogPageFrame>(
-      admin,
-      firstPage.next,
-      (message) => isType(message, "logs.page"),
-      "the second log page",
-    );
-    const second = secondPage.frame;
-    // Exclusive cursor: the boundary row (4132) never repeats.
-    expect(second.entries.map((entry) => entry.opId)).toEqual([4131]);
-    expect(second.hasMore).toBe(false);
-
-    admin.close();
-    connection.close();
-  });
-
-  test("logs.more without a subscription answers bad_request, socket survives", async () => {
-    const admin = await connectAdmin(ctx);
-
-    const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "logs.more", before: 10 }));
-    const { frame } = await waitForFrame<{ for: string; code: string }>(
-      admin,
-      startIndex,
-      (message) =>
-        isType(message, "admin.error") && (message as { for?: string }).for === "logs.more",
-      "a bad_request for logs.more",
-    );
-    expect(frame.code).toBe("bad_request");
-
-    admin.ws.send(JSON.stringify({ type: "ping", ts: 7 }));
-    await waitForFrame(admin, admin.messages.length, (message) => isType(message, "pong"), "pong");
-
-    admin.close();
-  });
-
-  test("logs.unsubscribe stops the tail and frees the slot", async () => {
+  test("logs.unwatch stops the tail silently and a re-watch resumes it", async () => {
     const built = await ctx.buildMockExclave();
     const { connection } = await openExclave(ctx, built.credentials);
 
     const admin = await connectAdmin(ctx);
-    await subscribeLogs(admin, { exclaveId: built.exclave.id });
+    await watchLogs(admin, { exclaveId: built.exclave.id });
 
     const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "logs.unsubscribe" }));
+    admin.ws.send(JSON.stringify({ type: "logs.unwatch" }));
     await Bun.sleep(50);
-    // Unsubscribe is silent: no frame, and the slot is gone.
-    expect(admin.messages.slice(startIndex).some((message) => isType(message, "logs.page"))).toBe(
-      false,
-    );
+    // Unwatch is silent: no answer frame. Nothing says "done" because the
+    // absence of entries is the only observable.
+    expect(admin.messages.slice(startIndex)).toHaveLength(0);
 
     sendOp(connection, 4141, "secrets.list");
     await opResponse(connection, 4141);
@@ -1523,48 +1387,46 @@ describe("admin WebSocket log tail", () => {
       ),
     ).toBe(false);
 
-    // The slot really emptied: logs.more now behaves like an unterminated ask.
-    const moreIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "logs.more", before: 999_999 }));
-    await waitForFrame<{ for: string }>(
+    await watchLogs(admin, { exclaveId: built.exclave.id });
+    const resumedIndex = admin.messages.length;
+    sendOp(connection, 4142, "secrets.list");
+    await opResponse(connection, 4142);
+    await waitForFrame(
       admin,
-      moreIndex,
+      resumedIndex,
       (message) =>
-        isType(message, "admin.error") && (message as { for?: string }).for === "logs.more",
-      "an admin error after unsubscribe",
+        isType(message, "logs.entry") &&
+        (message as { entry?: { opId?: number } }).entry?.opId === 4142,
+      "the tail entry after re-watch",
     );
 
     admin.close();
     connection.close();
   });
 
-  test("malformed logs.subscribe answers bad_request and keeps the old tail", async () => {
+  test("a rejected logs.watch keeps the old tail streaming", async () => {
     const built = await ctx.buildMockExclave();
     const { connection } = await openExclave(ctx, built.credentials);
 
     const admin = await connectAdmin(ctx);
-    await subscribeLogs(admin, { exclaveId: built.exclave.id });
+    await watchLogs(admin, { exclaveId: built.exclave.id });
 
     const startIndex = admin.messages.length;
-    admin.ws.send(JSON.stringify({ type: "logs.subscribe", limit: 501 }));
-    const { frame: errorFrame } = await waitForFrame<{ for: string; code: string }>(
+    admin.ws.send(JSON.stringify({ type: "logs.watch", status: "pending" }));
+    const { frame } = await waitForFrame<{ for: string; code: string }>(
       admin,
       startIndex,
       (message) =>
-        isType(message, "admin.error") && (message as { for?: string }).for === "logs.subscribe",
-      "a bad_request for logs.subscribe",
+        isType(message, "admin.error") && (message as { for?: string }).for === "logs.watch",
+      "a bad_request for logs.watch",
     );
-    expect(errorFrame.code).toBe("bad_request");
-    // A rejected parse must not paint a page either: the old subscription
-    // keeps streaming, it is not re-asked and its baseline stays intact.
-    expect(admin.messages.slice(startIndex).some((message) => isType(message, "logs.page"))).toBe(
-      false,
-    );
+    expect(frame.code).toBe("bad_request");
 
+    // A rejected filter must not clear or corrupt the accepted one.
     const tailIndex = admin.messages.length;
     sendOp(connection, 4151, "secrets.list");
     await opResponse(connection, 4151);
-    const { frame } = await waitForFrame<{ entry: TestLogEntry }>(
+    const { frame: entry } = await waitForFrame<{ entry: TestLogEntry }>(
       admin,
       tailIndex,
       (message) =>
@@ -1572,7 +1434,7 @@ describe("admin WebSocket log tail", () => {
         (message as { entry?: { opId?: number } }).entry?.opId === 4151,
       "the still-live tail entry",
     );
-    expect(frame.entry.exclaveId).toBe(built.exclave.id);
+    expect(entry.entry.exclaveId).toBe(built.exclave.id);
 
     admin.close();
     connection.close();

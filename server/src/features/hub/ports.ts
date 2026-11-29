@@ -76,8 +76,9 @@ export interface AdminNotifications {
   /** Any sign of life from an admin channel. */
   heartbeat(channel: AdminChannel): void;
   /**
-   * A recognized request frame (`resync`, `sessions.get`, `logs.*`) already
-   * JSON-parsed by the adapter. Validation and deny-by-default live here.
+   * A recognized request frame (`resync`, `logs.watch`, `logs.unwatch`)
+   * already JSON-parsed by the adapter. Validation and deny-by-default live
+   * here.
    */
   request(channel: AdminChannel, payload: Record<string, unknown>): void;
   broadcast(payload: unknown): void;

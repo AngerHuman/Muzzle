@@ -2,38 +2,44 @@
  * Parsing and validation for the admin request surface (`docs/protocol-v1.md`,
  * "Admin requests"). Pure module: no socket, no database, unit-testable.
  *
+ * The surface is deliberately tiny. Read-heavy work — log pages, session
+ * history — belongs to REST, which already validates, pages and rate-limits
+ * itself; the socket carries only what a live feed needs: a floor to stand on
+ * (`resync`) and a tail filter to keep (`logs.watch`). Nothing here returns
+ * rows, so nothing here needs page sizes or cursors.
+ *
  * Deny-by-default: a frame with an unrecognized `type` parses to `null` and is
  * silently ignored (never an error frame — old and new clients coexist);
  * a recognized type with invalid fields answers `bad_request`. Nothing is
- * coerced: strings are never run through `Number()`, out-of-range values are
+ * coerced: strings are never run through `Number()`, out-of-range ids are
  * rejected, not clamped.
+ *
+ * Every request may carry `reqId` (string ≤ 64 chars or a non-negative safe
+ * integer). Answers that cannot be told apart by type alone — a `snapshot`
+ * and an `admin.error` — echo it, so the caller correlates by id instead of
+ * guessing from payload identity. A malformed `reqId` is itself a
+ * `bad_request`, answered without an echo.
  */
 
-/** Sliding rate window for recognized request frames, mirroring ops. */
-export const ADMIN_REQUEST_WINDOW_MS = 10_000;
-export const ADMIN_REQUESTS_PER_WINDOW = 20;
+/** `ops_log.id` is a SQLite rowid; the cursor is a positive safe integer. */
+export const EXCLAVE_ID_MAX_CHARS = 128;
+export const REQ_ID_MAX_CHARS = 64;
 
-/** Session history page size; kept identical to `GET /api/exclaves/:id/sessions`. */
-export const ADMIN_SESSIONS_LIMIT = 100;
+/** Floor for `resync`: a snapshot read must not become a UI-driven SQL loop. */
+export const ADMIN_RESYNC_MIN_INTERVAL_MS = 1_000;
 
-/** Log tail page size; `GET /api/logs` allows 1000, the tail caps tighter on purpose. */
-export const ADMIN_LOG_PAGE_DEFAULT = 200;
-export const ADMIN_LOG_PAGE_MAX = 500;
-
-const EXCLAVE_ID_MAX_CHARS = 128;
-
-/** Ops-log filter as the admin surface accepts it. */
+/** Ops-log filter as the admin tail accepts it (`""`/`null` = all). */
 export interface AdminLogFilter {
   exclaveId?: string;
   status?: "ok" | "err";
 }
 
+export type AdminReqId = string | number;
+
 export type AdminRequest =
-  | { kind: "resync" }
-  | { kind: "sessions.get"; exclaveId: string }
-  | { kind: "logs.subscribe"; filter: AdminLogFilter; limit: number }
-  | { kind: "logs.more"; before: number; limit?: number }
-  | { kind: "logs.unsubscribe" };
+  | { kind: "resync"; reqId?: AdminReqId }
+  | { kind: "logs.watch"; filter: AdminLogFilter; reqId?: AdminReqId }
+  | { kind: "logs.unwatch" };
 
 export interface AdminRequestError {
   ok: false;
@@ -41,43 +47,58 @@ export interface AdminRequestError {
   for: string;
   code: "bad_request";
   message: string;
+  /** Present when the frame carried a usable reqId. */
+  reqId?: AdminReqId;
 }
 
 export type ParsedAdminRequest = { ok: true; request: AdminRequest } | AdminRequestError;
 
-function isId(value: unknown, maxChars: number): value is string {
-  return typeof value === "string" && value.length >= 1 && value.length <= maxChars;
+const INVALID = Symbol("invalid");
+
+function isId(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= EXCLAVE_ID_MAX_CHARS;
+}
+
+/**
+ * A correlation id is caller-chosen; both JSON scalars that survive a
+ * round-trip are accepted, anything else is a client bug.
+ */
+function parseReqId(value: unknown): AdminReqId | undefined | typeof INVALID {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string" && value.length >= 1 && value.length <= REQ_ID_MAX_CHARS) {
+    return value;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+  return INVALID;
 }
 
 /**
  * `null` means "not an admin request" (unknown or missing `type`): ignore the
- * frame, do not consume the rate window, do not answer.
+ * frame, do not answer.
  */
 export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdminRequest | null {
   const type = payload.type;
 
-  if (type === "resync") return { ok: true, request: { kind: "resync" } };
-
-  if (type === "sessions.get") {
-    if (!isId(payload.exclaveId, EXCLAVE_ID_MAX_CHARS)) {
-      return {
-        ok: false,
-        for: "sessions.get",
-        code: "bad_request",
-        message: "sessions.get requires an exclaveId string.",
-      };
-    }
-    return { ok: true, request: { kind: "sessions.get", exclaveId: payload.exclaveId } };
+  if (type === "resync") {
+    const reqId = parseReqId(payload.reqId);
+    if (reqId === INVALID) return badRequest("resync", badReqIdMessage());
+    return {
+      ok: true,
+      request: reqId === undefined ? { kind: "resync" } : { kind: "resync", reqId },
+    };
   }
 
-  if (type === "logs.subscribe") {
+  if (type === "logs.watch") {
+    const reqId = parseReqId(payload.reqId);
+    if (reqId === INVALID) return badRequest("logs.watch", badReqIdMessage());
+
     const filter: AdminLogFilter = {};
 
     const exclaveId = payload.exclaveId;
     // `null` and `""` are the client's honest "all exclaves", not a filter.
     if (exclaveId !== undefined && exclaveId !== null && exclaveId !== "") {
-      if (!isId(exclaveId, EXCLAVE_ID_MAX_CHARS)) {
-        return badRequest("logs.subscribe", "logs.subscribe exclaveId must be a short string.");
+      if (!isId(exclaveId)) {
+        return badRequest("logs.watch", "logs.watch exclaveId must be a short string.", reqId);
       }
       filter.exclaveId = exclaveId;
     }
@@ -85,90 +106,37 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
     const status = payload.status;
     if (status !== undefined && status !== null && status !== "") {
       if (status !== "ok" && status !== "err") {
-        return badRequest("logs.subscribe", 'logs.subscribe status must be "ok" or "err".');
+        return badRequest("logs.watch", 'logs.watch status must be "ok" or "err".', reqId);
       }
       filter.status = status;
     }
 
-    const limit = parseOptionalLimit(payload.limit, ADMIN_LOG_PAGE_DEFAULT);
-    if (limit === INVALID) {
-      return badRequest(
-        "logs.subscribe",
-        `logs.subscribe limit must be an integer 1..${ADMIN_LOG_PAGE_MAX}.`,
-      );
-    }
     return {
       ok: true,
-      request: { kind: "logs.subscribe", filter, limit: limit ?? ADMIN_LOG_PAGE_DEFAULT },
+      request:
+        reqId === undefined
+          ? { kind: "logs.watch", filter }
+          : { kind: "logs.watch", filter, reqId },
     };
   }
 
-  if (type === "logs.more") {
-    const before = payload.before;
-    if (typeof before !== "number" || !Number.isInteger(before) || before < 1) {
-      return badRequest("logs.more", "logs.more requires a positive integer cursor.");
-    }
-    const limit = parseOptionalLimit(payload.limit, undefined);
-    if (limit === INVALID) {
-      return badRequest(
-        "logs.more",
-        `logs.more limit must be an integer 1..${ADMIN_LOG_PAGE_MAX}.`,
-      );
-    }
-    return { ok: true, request: { kind: "logs.more", before, limit } };
-  }
-
-  if (type === "logs.unsubscribe") {
-    return { ok: true, request: { kind: "logs.unsubscribe" } };
+  if (type === "logs.unwatch") {
+    return { ok: true, request: { kind: "logs.unwatch" } };
   }
 
   return null;
 }
 
-function badRequest(forType: string, message: string): AdminRequestError {
-  return { ok: false, for: forType, code: "bad_request", message };
+function badReqIdMessage(): string {
+  return `reqId must be a string of 1..${REQ_ID_MAX_CHARS} chars or a non-negative integer.`;
 }
 
-const INVALID = Symbol("invalid-limit");
-
-/**
- * No coercion: `"10"` is invalid, `0` is invalid, `1.5` is invalid, `501` is
- * rejected rather than clamped — same posture as `GET /api/logs`.
- */
-function parseOptionalLimit(
-  value: unknown,
-  fallback: number | undefined,
-): number | typeof INVALID | undefined {
-  if (value === undefined || value === null || value === "") return fallback;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < 1 ||
-    value > ADMIN_LOG_PAGE_MAX
-  ) {
-    return INVALID;
-  }
-  return value;
-}
-
-/**
- * Discards window entries older than `windowMs`. Returns the same array when
- * nothing was dropped (the common case; no allocation churn).
- */
-export function pruneWindow(
-  timestamps: number[],
-  now: number,
-  windowMs: number = ADMIN_REQUEST_WINDOW_MS,
-): number[] {
-  let firstFresh = 0;
-  while (firstFresh < timestamps.length) {
-    const stamp = timestamps[firstFresh];
-    if (stamp === undefined || now - stamp < windowMs) break;
-    firstFresh += 1;
-  }
-  return firstFresh === 0 ? timestamps : timestamps.slice(firstFresh);
-}
-
-export function windowExceeded(timestamps: number[]): boolean {
-  return timestamps.length >= ADMIN_REQUESTS_PER_WINDOW;
+function badRequest(forType: string, message: string, reqId?: AdminReqId): AdminRequestError {
+  return {
+    ok: false,
+    for: forType,
+    code: "bad_request",
+    message,
+    ...(reqId === undefined ? {} : { reqId }),
+  };
 }

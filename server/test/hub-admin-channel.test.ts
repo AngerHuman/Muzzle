@@ -9,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ServerConfig } from "../src/core/config";
 import { openDatabase } from "../src/core/db";
-import { ADMIN_REQUESTS_PER_WINDOW } from "../src/features/hub/admin-requests";
+import { ADMIN_RESYNC_MIN_INTERVAL_MS } from "../src/features/hub/admin-requests";
 import type { AdminChannel, ExclaveConnection } from "../src/features/hub/ports";
 import { Hub } from "../src/features/hub/service";
 
@@ -77,19 +77,14 @@ describe("hub admin channel failures", () => {
       hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
       expect(channel.closed).not.toBeNull();
 
-      // Client survived the close race and asks anyway: it gets a fresh
-      // baseline plus the real answer to its request.
+      // Client survived the close race and asks anyway: the re-armed state
+      // gets the watch applied and the snapshot baseline goes out.
       channel.frames = [];
       channel.sendOk = true;
-      hub.request(channel, { type: "sessions.get", exclaveId: "ex_missing" });
+      hub.request(channel, { type: "logs.watch", exclaveId: "ex_1", reqId: "w1" });
 
-      expect(channel.types()).toContain("snapshot");
-      const error = channel.frames.find((frame) => frame.type === "admin.error");
-      expect(error).toMatchObject({
-        for: "sessions.get",
-        code: "not_found",
-        exclaveId: "ex_missing",
-      });
+      expect(channel.types()).toEqual(["snapshot"]);
+      expect(channel.frames[0]).toMatchObject({ reqId: "w1" });
     } finally {
       hub.shutdown();
     }
@@ -121,10 +116,10 @@ describe("hub admin channel failures", () => {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
 
-      // The answer to `sessions.get` cannot leave: that is a broken feed,
-      // not a consumer problem — close, don't strand "Loading…".
+      // The answer to `resync` cannot leave: that is a broken feed, not a
+      // consumer problem — close, don't strand the Refresh spinner.
       channel.sendOk = false;
-      hub.request(channel, { type: "sessions.get", exclaveId: "ex_missing" });
+      hub.request(channel, { type: "resync" });
       expect(channel.closed).toEqual({ code: 1001, reason: "send_failed" });
 
       // Surviving client asks again after the close lands: clean re-arm.
@@ -137,54 +132,101 @@ describe("hub admin channel failures", () => {
     }
   });
 
-  test("logs.page echoes the filter and cursor it was drafted under", () => {
+  test("logs.watch changes the tail filter without answering", () => {
     const hub = makeHub();
     try {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
-      hub.request(channel, {
-        type: "logs.subscribe",
-        exclaveId: null,
-        status: "err",
-        limit: 50,
-      });
-
-      const page = channel.frames.find((frame) => frame.type === "logs.page");
-      expect(page).toMatchObject({
-        filter: { exclaveId: null, status: "err" },
-        before: null, // baseline: the client replaces its table
-        entries: [],
-        oldestId: null,
-        hasMore: false,
-      });
-
-      // An older page echoes its numeric cursor: the client merges those.
       channel.frames = [];
-      hub.request(channel, { type: "logs.more", before: 5, limit: 50 });
-      const more = channel.frames.find((frame) => frame.type === "logs.page");
-      expect(more).toMatchObject({ before: 5 });
+
+      hub.request(channel, { type: "logs.watch", exclaveId: "ex_1", status: "err" });
+      // Fire-and-forget: the tail is state, not a question.
+      expect(channel.frames).toEqual([]);
+
+      hub.request(channel, { type: "logs.watch", exclaveId: null, status: null });
+      hub.request(channel, { type: "logs.unwatch" });
+      expect(channel.frames).toEqual([]);
     } finally {
       hub.shutdown();
     }
   });
 
-  test("a rate-limited sessions.get echoes the exclaveId for routing", () => {
+  test("resync echoes the caller's reqId on the snapshot", () => {
     const hub = makeHub();
     try {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
-      for (let index = 0; index < ADMIN_REQUESTS_PER_WINDOW; index += 1) {
-        hub.request(channel, { type: "resync" });
-      }
       channel.frames = [];
-      hub.request(channel, { type: "sessions.get", exclaveId: "ex_1" });
 
-      const error = channel.frames.find((frame) => frame.type === "admin.error");
-      expect(error).toMatchObject({
-        for: "sessions.get",
-        code: "rate_limited",
-        exclaveId: "ex_1",
-      });
+      hub.request(channel, { type: "resync", reqId: "tab-7" });
+      expect(channel.frames).toEqual([
+        expect.objectContaining({ type: "snapshot", reqId: "tab-7" }),
+      ]);
+    } finally {
+      hub.shutdown();
+    }
+  });
+
+  test("a resync inside the floor is refused with reqId, not silently dropped", () => {
+    const hub = makeHub();
+    try {
+      const channel = new FakeAdminChannel();
+      hub.subscribe(channel);
+      hub.request(channel, { type: "resync" });
+      channel.frames = [];
+
+      hub.request(channel, { type: "resync", reqId: 3 });
+      expect(channel.frames).toEqual([
+        expect.objectContaining({
+          type: "admin.error",
+          for: "resync",
+          code: "rate_limited",
+          reqId: 3,
+        }),
+      ]);
+      expect(ADMIN_RESYNC_MIN_INTERVAL_MS).toBeGreaterThan(0);
+    } finally {
+      hub.shutdown();
+    }
+  });
+
+  test("a bad logs.watch filter answers bad_request and keeps the old tail", () => {
+    const hub = makeHub();
+    try {
+      const channel = new FakeAdminChannel();
+      hub.subscribe(channel);
+      hub.request(channel, { type: "logs.watch", status: "err", reqId: 11 });
+      channel.frames = [];
+
+      hub.request(channel, { type: "logs.watch", status: "pending", reqId: 12 });
+      expect(channel.frames).toEqual([
+        expect.objectContaining({
+          type: "admin.error",
+          for: "logs.watch",
+          code: "bad_request",
+          reqId: 12,
+        }),
+      ]);
+    } finally {
+      hub.shutdown();
+    }
+  });
+
+  test("a re-armed resync carries its reqId on the baseline snapshot", () => {
+    const hub = makeHub();
+    try {
+      const channel = new FakeAdminChannel();
+      hub.subscribe(channel);
+      channel.sendOk = false;
+      hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
+      expect(channel.closed).not.toBeNull();
+
+      channel.frames = [];
+      channel.sendOk = true;
+      hub.request(channel, { type: "resync", reqId: 21 });
+      expect(channel.frames).toEqual([expect.objectContaining({ type: "snapshot", reqId: 21 })]);
+      // Exactly one snapshot: the re-arm baseline is the answer, not a prelude.
+      expect(channel.types().filter((type) => type === "snapshot")).toHaveLength(1);
     } finally {
       hub.shutdown();
     }

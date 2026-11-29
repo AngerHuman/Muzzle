@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, listExclaveSessions } from "../api";
 import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
 import { Icon } from "../icons";
+import { useAdminLive } from "../shared/admin-live";
 import {
   type AdminEvent,
   deriveExclavePresence,
@@ -13,14 +15,10 @@ import {
 import { DialogShell } from "./Ui";
 
 interface Props {
-  /** The live record; the page refreshes it from admin events while open. */
+  /** The live record; the page keeps it current from the shared hub state. */
   exclave: ExclaveRecord | null;
   /** True while the page view is backed by a current hub snapshot. */
   live: boolean;
-  /** Sends a request frame over the page's hub socket; false when down. */
-  request: (payload: unknown) => boolean;
-  /** Receives hub events relevant to session history. */
-  subscribe: (listener: (event: AdminEvent) => void) => () => void;
   onClose: () => void;
   onDownload: (exclave: ExclaveRecord) => void;
   downloading: boolean;
@@ -33,7 +31,7 @@ const PRESENCE_LABELS: Record<string, string> = {
   revoked: "Revoked",
 };
 
-/** Same page size as the REST endpoint and the hub answer. */
+/** Same page size as the REST endpoint and the hub snapshot. */
 const SESSION_CAP = 100;
 
 function upsertSession(
@@ -55,85 +53,89 @@ function MetaItem({ label, children }: { label: string; children: React.ReactNod
   );
 }
 
+/**
+ * One exclave at a glance: presence, metadata and session history. History is
+ * a REST read (`GET /api/exclaves/:id/sessions`) — it works even while the
+ * hub socket is down — and live connect/disconnect frames are merged in by
+ * id, so the dialog never needs a correlation id to know what it is applying.
+ */
 export function ExclaveDetailDialog({
   exclave,
   live,
-  request,
-  subscribe,
   onClose,
   onDownload,
   downloading,
   onDelete,
 }: Props) {
+  const { subscribe } = useAdminLive();
   const exclaveId = exclave?.id ?? null;
   const [sessions, setSessions] = useState<ExclaveSession[] | null>(null);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
+  // Whether the most recent read happened while the tail was live. A read
+  // taken while the socket was down is refreshed as soon as the tail returns.
+  const lastReadLive = useRef<boolean | null>(null);
+  const readFor = useRef<string | null>(null);
+  const readSeq = useRef(0);
 
   // Fresh read per exclave: the history of a previous dialog must not flash
-  // inside this one while the reply is in flight. The reset is keyed by
-  // exclaveId on purpose even though the body does not read it.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset-on-key-change is the whole point
+  // inside this one while the reply is in flight.
   useEffect(() => {
     setSessions(null);
     setSessionsError(null);
+    // Closing the dialog must clear the "already read for this exclave" mark,
+    // or reopening the same exclave would wait for a read it never starts.
+    if (!exclaveId) readFor.current = null;
   }, [exclaveId]);
 
-  // `live` in the dependency list is the reconnect hook: after the feed
-  // returns, the dialog re-asks instead of showing pre-outage history.
+  // The read runs on open, once more when the tail first proves itself (the
+  // read may have raced the subscription), and on every return of the feed:
+  // rows missed while the socket was down are healed by the server's own
+  // list, not by guessing from events.
   useEffect(() => {
-    if (!exclaveId || !live) return;
-    // A frame that never left is not a pending request: say so instead of
-    // showing "Loading…" forever (the feed returning re-runs this effect).
-    if (!request({ type: "sessions.get", exclaveId })) {
-      setSessionsError("The live feed was not ready; sessions reload when it returns.");
-      return;
-    }
-    setSessionsError(null);
-  }, [exclaveId, live, request]);
+    if (!exclaveId) return;
+    const opened = readFor.current !== exclaveId;
+    if (opened) readFor.current = exclaveId;
+    if (!opened && !(live && lastReadLive.current === false)) return;
+    lastReadLive.current = live;
+    const sequence = ++readSeq.current;
 
-  const handleEvent = useCallback(
-    (event: AdminEvent): void => {
-      if (!exclaveId) return;
-
-      if (event.type === "sessions.snapshot") {
-        // Replies are matched by id, not by arrival order: a response for
-        // the previously opened exclave cannot leak into this dialog.
-        if (event.exclaveId !== exclaveId) return;
-        if (!Array.isArray(event.sessions)) {
-          // Garbage, but it is this dialog's answer: surface it instead of
-          // letting the `.filter` below throw into the socket handler and
-          // strand "Loading sessions…".
-          console.warn("admin events: sessions.snapshot without sessions array", event);
+    listExclaveSessions(exclaveId)
+      .then((rows) => {
+        if (sequence !== readSeq.current) return;
+        if (!Array.isArray(rows)) {
           setSessionsError("The session history came back malformed.");
           return;
         }
-        const rows = event.sessions.filter(isExclaveSession);
-        if (event.sessions.length > 0 && rows.length === 0) {
+        const valid = rows.filter((row): row is ExclaveSession => isExclaveSession(row));
+        if (rows.length > 0 && valid.length === 0) {
           // A protocol anomaly is not "no sessions recorded".
           setSessionsError("The session history came back malformed.");
           return;
         }
-        setSessions(rows.slice(0, SESSION_CAP));
+        setSessions(valid.slice(0, SESSION_CAP));
         setSessionsError(null);
-        return;
-      }
+      })
+      .catch((error: unknown) => {
+        if (sequence !== readSeq.current) return;
+        setSessionsError(
+          error instanceof ApiError ? error.message : "The session history is unavailable.",
+        );
+      });
+  }, [exclaveId, live]);
 
-      if (event.type === "exclave.connected" || event.type === "exclave.disconnected") {
-        if (!isExclaveRecord(event.exclave) || event.exclave.id !== exclaveId) return;
-        if (!isExclaveSession(event.session)) return;
-        setSessions((current) => upsertSession(current, event.session));
-        setSessionsError(null);
-        return;
-      }
+  // The tail died: the next successful read is the one that heals the gap.
+  useEffect(() => {
+    if (!live) lastReadLive.current = false;
+  }, [live]);
 
-      if (event.type === "admin.error") {
-        if (event.for !== "sessions.get") return;
-        // An echoed id must match this exclave; an error without one (e.g.
-        // the rate window refusing before any lookup) cannot be attributed
-        // to a different dialog — dropping it would strand "Loading…".
-        if (event.exclaveId && event.exclaveId !== exclaveId) return;
-        setSessionsError(event.message);
-      }
+  const handleEvent = useCallback(
+    (event: AdminEvent): void => {
+      if (!exclaveId) return;
+      if (event.type !== "exclave.connected" && event.type !== "exclave.disconnected") return;
+      if (!isExclaveRecord(event.exclave) || event.exclave.id !== exclaveId) return;
+      if (!isExclaveSession(event.session)) return;
+      setSessions((current) => upsertSession(current, event.session));
+      setSessionsError(null);
     },
     [exclaveId],
   );
@@ -234,9 +236,7 @@ export function ExclaveDetailDialog({
         {sessionsError ? (
           <div className="detail-sessions__empty">{sessionsError}</div>
         ) : !sessions ? (
-          <div className="detail-sessions__empty">
-            {live ? "Loading sessions…" : "Live session history unavailable — reconnecting…"}
-          </div>
+          <div className="detail-sessions__empty">Loading sessions…</div>
         ) : sessions.length === 0 ? (
           <div className="detail-sessions__empty">No sessions recorded yet.</div>
         ) : (

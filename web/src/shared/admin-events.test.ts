@@ -185,3 +185,30 @@ describe("admin events socket", () => {
     expect(ws.readyState).toBe(StubWebSocket.OPEN);
   });
 });
+
+describe("admin events reconnect probe", () => {
+  test("each failed attempt is reported, and a successful open resets the count", async () => {
+    installStubWebSocket();
+    const attempts: number[] = [];
+    const handle = openAdminEvents(
+      {
+        onEvent: () => {},
+        onReconnectAttempt: (attempt) => attempts.push(attempt),
+      },
+      { pingIntervalMs: 40, pongTimeoutMs: 80, reconnectDelayMs: () => 10 },
+    );
+    openHandles.push(handle);
+
+    // Drop the first socket without ever opening it: attempt 1.
+    lastSocket().fireClose();
+    await sleep(20);
+    expect(attempts).toEqual([1]);
+
+    // The replacement opens, then dies: the counter restarted from zero and
+    // the next failure is attempt 1 again, not 3.
+    lastSocket().fireOpen();
+    lastSocket().fireClose();
+    await sleep(20);
+    expect(attempts).toEqual([1, 1]);
+  });
+});

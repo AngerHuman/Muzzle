@@ -40,7 +40,7 @@ class WsAdminChannel implements AdminChannel {
  * HTTP `401` before the upgrade — an interactive browser reads HTTP statuses.
  * Ping messages are answered here (transport keepalive); every other frame is
  * forwarded to the domain's small, validated request surface (`resync`,
- * `sessions.get`, `logs.*`) alongside the snapshot + event feed.
+ * `logs.watch`, `logs.unwatch`) alongside the snapshot + event feed.
  */
 export class AdminWsTransport {
   private readonly channels = new Map<MuzzleSocket, WsAdminChannel>();
