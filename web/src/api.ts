@@ -8,8 +8,9 @@ import type {
   SecretDraft,
   SecretRecord,
   SessionUser,
+  SourceSummary,
 } from "./shared/types";
-import { draftToCreateBody, draftToPatchBody } from "./shared/types";
+import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
 
 export const UNAUTHORIZED_EVENT = "muzzle:unauthorized";
 
@@ -193,11 +194,30 @@ export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
   });
 }
 
-export function updateSecret(id: string, draft: SecretDraft): Promise<SecretRecord> {
+/**
+ * Edit a secret. `bound` marks a secret whose value lives in an external
+ * source: the body then carries policies only, because the server strips
+ * `value`/`data`/`type` on those rows anyway (docs/adapters.md §6).
+ */
+export function updateSecret(
+  id: string,
+  draft: SecretDraft,
+  options: { bound?: boolean } = {},
+): Promise<SecretRecord> {
   return request<SecretRecord>(`/api/secrets/${encodeURIComponent(id)}`, {
     method: "PATCH",
-    body: JSON.stringify(draftToPatchBody(draft)),
+    body: JSON.stringify(options.bound ? draftToPolicyPatchBody(draft) : draftToPatchBody(draft)),
   });
+}
+
+/**
+ * External sources (`GET /api/sources`, admin). The wire is an envelope, not a
+ * bare array, so health fields can be added without a new endpoint. Read-only
+ * in M-A: sources are created and edited through the API.
+ */
+export async function listSources(): Promise<SourceSummary[]> {
+  const payload = await request<{ sources?: SourceSummary[] }>("/api/sources");
+  return Array.isArray(payload?.sources) ? payload.sources : [];
 }
 
 export function deleteSecret(id: string): Promise<void> {

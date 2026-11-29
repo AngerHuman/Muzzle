@@ -26,6 +26,10 @@ export interface SourceRouteDeps {
   auth: Auth;
   events: SourceEvents;
   registry: ProviderRegistry;
+  /** Optional binding count lookup injected by composition root. */
+  bindingCounts?: () => Map<string, number>;
+  /** Optional cascade-unbind hook for `?force=1` deletes. */
+  onForceUnbind?: (sourceId: string) => number;
 }
 
 export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): void {
@@ -38,7 +42,11 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
   router.add("/api/sources", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return json({ sources: listSources(deps.db) });
+      const counts = deps.bindingCounts?.();
+      const sources = listSources(deps.db).map((s) =>
+        counts ? { ...s, bindingCount: counts.get(s.id) ?? 0 } : s,
+      );
+      return json({ sources });
     },
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
@@ -66,9 +74,16 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
-      const result = deleteSource(deps.db, row, deps.registry);
-      deps.events.broadcast({ type: "source.deleted", source: result });
-      return json(result);
+      const force = ctx.url.searchParams.get("force") === "1";
+      let unbound = 0;
+      const result = deps.db.transaction(() => {
+        if (force && deps.onForceUnbind) {
+          unbound = deps.onForceUnbind(row.id);
+        }
+        return deleteSource(deps.db, row, deps.registry);
+      })();
+      deps.events.broadcast({ type: "source.deleted", source: { ...result, unbound } });
+      return json({ ...result, unbound });
     },
   });
 

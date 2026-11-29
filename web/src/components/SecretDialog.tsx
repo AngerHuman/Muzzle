@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { Icon } from "../icons";
 import {
+  isBoundFieldMarker,
+  isBoundSecret,
   MAX_FIELD_BYTES,
   MAX_NOTE_BYTES,
   MAX_SCOPE_ITEM_LENGTH,
@@ -47,13 +49,18 @@ function scopeText(items: string[]): string {
   return items.join(", ");
 }
 
-/** Visible (unmasked) string fields of a stored record, keyed by field name. */
+/**
+ * Visible (unmasked) string fields of a stored record, keyed by field name.
+ * Presence markers of a bound secret are not values, so they are never
+ * prefilled: the form would otherwise show "<REDACTED>" as if it were the
+ * secret and send it back as an edit.
+ */
 function visibleFieldsOf(secret: SecretRecord | null): Record<string, string> {
   if (!secret) return {};
   const visible: Record<string, string> = {};
   for (const [name, value] of Object.entries(secret.maskedFields)) {
     if (name === "type" || name === "uris") continue;
-    if (typeof value === "string" && value !== "" && !value.includes("•")) {
+    if (typeof value === "string" && !isBoundFieldMarker(value) && !value.includes("•")) {
       visible[name] = value;
     }
   }
@@ -96,6 +103,9 @@ interface Props {
 
 export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const editing = secret !== null;
+  // A bound secret keeps its value in an external source: the dialog can edit
+  // policy, never payload (docs/adapters.md §6).
+  const bound = secret !== null && isBoundSecret(secret);
   const [key, setKey] = useState("");
   const [type, setType] = useState<SecretType>("text");
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -326,14 +336,17 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
               type={field.secret ? "password" : "text"}
               value={fields[field.name] ?? ""}
               onChange={(event) => setField(field.name, event.target.value)}
+              readOnly={bound}
               placeholder={
-                editing
-                  ? field.secret
-                    ? "unchanged"
-                    : field.name in initialFields
-                      ? "erase to delete"
-                      : (field.placeholder ?? "")
-                  : (field.placeholder ?? "")
+                bound
+                  ? "stored in the source"
+                  : editing
+                    ? field.secret
+                      ? "unchanged"
+                      : field.name in initialFields
+                        ? "erase to delete"
+                        : (field.placeholder ?? "")
+                    : (field.placeholder ?? "")
               }
               autoComplete="off"
               spellCheck={false}
@@ -341,6 +354,13 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
           </div>
         ))}
       </div>
+
+      {bound ? (
+        <p className="field__hint">
+          The value of this secret lives in {secret?.source ?? "an external source"}; it is read
+          from there and cannot be edited here. Saving updates policy only.
+        </p>
+      ) : null}
 
       <div className="field">
         <label className="field__label" htmlFor="secret-note">
@@ -373,6 +393,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
             id="secret-uris"
             className="input input--mono input--area"
             value={uris}
+            readOnly={bound}
             onChange={(event) => {
               setUris(event.target.value);
               if (error) setError(null);

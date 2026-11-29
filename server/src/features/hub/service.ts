@@ -258,7 +258,11 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     if (payload.type === "op" && this.ops) {
       const startedAt = performance.now();
       const ts = new Date(now).toISOString();
-      const recordOp = (outcome: { status: "ok" | "err"; errorCode: string | null }) => {
+      const recordOp = (outcome: {
+        status: "ok" | "err";
+        errorCode: string | null;
+        sourceId?: string;
+      }) => {
         try {
           const record = insertOpLog(this.db, {
             ts,
@@ -273,6 +277,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
             status: outcome.status,
             errorCode: outcome.errorCode,
             durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            sourceId: outcome.sourceId ?? null,
           });
           this.broadcastLogEntry(record);
         } catch (error) {

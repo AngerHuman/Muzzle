@@ -23,13 +23,23 @@ export interface SecretRouteDeps {
   db: Database;
   auth: Auth;
   events: SecretEvents;
+  /** Optional provenance enricher injected by composition root (vault read-model). */
+  enrichRecords?: (ids: string[]) => Map<string, Record<string, unknown>>;
 }
 
 export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): void {
   router.add("/api/secrets", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
-      return json(listSecrets(deps.db));
+      const records = listSecrets(deps.db);
+      if (!deps.enrichRecords) return json(records);
+      const extras = deps.enrichRecords(records.map((r) => r.id));
+      return json(
+        records.map((r) => {
+          const extra = extras.get(r.id);
+          return extra ? { ...r, ...extra } : r;
+        }),
+      );
     },
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
@@ -54,7 +64,9 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
           422,
         );
       }
-      const patch = validateSecretPatch(body, row.type as SecretType);
+      const patch = validateSecretPatch(body, row.type as SecretType, {
+        external: row.data === null,
+      });
       const record =
         row.data === null
           ? updateSecretPolicy(deps.db, row, patch)

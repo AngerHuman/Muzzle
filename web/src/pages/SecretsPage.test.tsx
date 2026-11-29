@@ -1,0 +1,214 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { act } from "react";
+import { cleanup, click, render, submitFormAsync, type } from "../../test/render";
+import { BOUND_FIELD_ABSENT, BOUND_FIELD_PRESENT, type SecretRecord } from "../shared/types";
+import { SecretsPage } from "./SecretsPage";
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = realFetch;
+});
+
+interface Call {
+  url: string;
+  method: string;
+  body: Record<string, unknown> | null;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+/**
+ * REST stub for the two endpoints the page talks to. PATCHed rows are merged
+ * back into the list, so a policy save is visible the way it is on a real
+ * server.
+ */
+function stubSecrets(initial: SecretRecord[]): { calls: Call[] } {
+  const calls: Call[] = [];
+  let rows = initial;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    calls.push({
+      url,
+      method,
+      body: init?.body === undefined ? null : (JSON.parse(String(init.body)) as Call["body"]),
+    });
+
+    if (url === "/api/secrets" && method === "GET") return json(rows);
+
+    if (method === "PATCH" && url.startsWith("/api/secrets/")) {
+      const id = decodeURIComponent(url.slice("/api/secrets/".length));
+      const patch = calls[calls.length - 1]?.body ?? {};
+      const updated = { ...(rows.find((row) => row.id === id) as SecretRecord), ...patch };
+      rows = rows.map((row) => (row.id === id ? updated : row));
+      return json(updated);
+    }
+
+    return json({ error: "not found" }, 404);
+  }) as typeof fetch;
+
+  return { calls };
+}
+
+/** Past `hours` hours, so relative ages in the table are deterministic. */
+function hoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * 3_600_000).toISOString();
+}
+
+function localSecret(overrides: Partial<SecretRecord> = {}): SecretRecord {
+  return {
+    id: "sec_local",
+    key: "emby_api_key",
+    type: "login",
+    maskedFields: {
+      username: "alice@example.com",
+      password: "sk-proj-••••••••",
+      uris: [{ uri: "https://emby.local", match: "host" }],
+    },
+    modes: { plain: false, inject: true, rest: true },
+    allowedDomains: [],
+    allowedBins: ["curl"],
+    note: "http://emby.local:8096",
+    updatedAt: "2026-11-28T09:00:00.000Z",
+    origin: "local",
+    source: null,
+    externalRef: null,
+    freshness: { mode: "local" },
+    ...overrides,
+  };
+}
+
+/** A bound secret: presence only, the value itself never reaches the browser. */
+function boundSecret(overrides: Partial<SecretRecord> = {}): SecretRecord {
+  return {
+    id: "sec_ext",
+    key: "ext_home_vault_api_key",
+    type: "text",
+    maskedFields: { type: "text", value: BOUND_FIELD_PRESENT },
+    modes: { plain: false, inject: true, rest: false },
+    allowedDomains: ["api.example.com"],
+    allowedBins: [],
+    note: "",
+    updatedAt: "2026-11-28T09:00:00.000Z",
+    origin: "external",
+    source: "home-vault",
+    externalRef: "bw-item-1",
+    freshness: { mode: "cache", syncedAt: hoursAgo(2) },
+    sourceEnabled: true,
+    decryptable: true,
+    externalDeletedAt: null,
+    ...overrides,
+  };
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/** Mounts the page; `stubSecrets` must already answer `GET /api/secrets`. */
+async function renderPage(): Promise<{ container: HTMLElement }> {
+  const { container } = render(<SecretsPage notify={() => {}} />);
+  await settle();
+  return { container };
+}
+
+function rowTexts(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll("tbody tr")).map((row) => row.textContent ?? "");
+}
+
+describe("SecretsPage local secrets", () => {
+  test("a local row keeps the masked subtitle and claims no source", async () => {
+    stubSecrets([localSecret()]);
+    const { container } = await renderPage();
+
+    const text = rowTexts(container).join(" ");
+    expect(text).toContain("emby_api_key");
+    // The mask, not a value; and no provenance line for a local secret.
+    expect(text).toContain("••••••••");
+    expect(text).not.toContain("managed by");
+  });
+
+  test("editing a local secret still sends type and data", async () => {
+    const stub = stubSecrets([localSecret()]);
+    await renderPage();
+
+    click('button[aria-label="Edit emby_api_key"]');
+    type("#secret-field-password", "sk-proj-new-value");
+    await submitFormAsync(document.body);
+
+    const patch = stub.calls.find((call) => call.method === "PATCH");
+    expect(patch).toBeDefined();
+    expect(patch?.body?.type).toBe("login");
+    const data = patch?.body?.data as Record<string, unknown> | undefined;
+    expect(data?.password).toBe("sk-proj-new-value");
+  });
+});
+
+describe("SecretsPage bound secrets", () => {
+  test("the row names the owning source and the age of the served copy", async () => {
+    stubSecrets([boundSecret()]);
+    const { container } = await renderPage();
+
+    const text = rowTexts(container).join(" ");
+    expect(text).toContain("managed by home-vault");
+    expect(text).toContain("synced 2h ago");
+    // Presence markers are not content and must never be rendered as one.
+    expect(text).not.toContain(BOUND_FIELD_PRESENT);
+    expect(text).not.toContain(BOUND_FIELD_ABSENT);
+  });
+
+  test("a trashed upstream item and a disabled source are both badged", async () => {
+    const row = boundSecret({
+      sourceEnabled: false,
+      externalDeletedAt: "2026-11-27T08:00:00.000Z",
+    });
+    stubSecrets([row]);
+    const { container } = await renderPage();
+
+    const pills = Array.from(container.querySelectorAll(".secret-cell .status-pill")).map(
+      (pill) => pill.textContent ?? "",
+    );
+    expect(pills).toContain("Deleted upstream");
+    expect(pills).toContain("Source disabled");
+  });
+
+  test("a healthy bound row carries no badge", async () => {
+    stubSecrets([boundSecret()]);
+    const { container } = await renderPage();
+
+    expect(container.querySelectorAll(".secret-cell .status-pill").length).toBe(0);
+  });
+
+  test("editing a bound secret is read-only and saves policy only", async () => {
+    const stub = stubSecrets([boundSecret()]);
+    await renderPage();
+
+    click('button[aria-label="Edit ext_home_vault_api_key"]');
+
+    const value = document.querySelector<HTMLInputElement>("#secret-field-value");
+    const typeSelect = document.querySelector<HTMLSelectElement>("#secret-type");
+    // No value can be edited here, and none is faked as a placeholder.
+    expect(value?.readOnly).toBe(true);
+    expect(value?.value).toBe("");
+    expect(value?.placeholder).not.toContain(BOUND_FIELD_PRESENT);
+    expect(typeSelect?.disabled).toBe(true);
+
+    type("#secret-note", "rotated by ops");
+    await submitFormAsync(document.body);
+
+    const patch = stub.calls.find((call) => call.method === "PATCH");
+    expect(patch).toBeDefined();
+    // The server ignores these on a bound row; the body must not claim them.
+    expect(patch?.body).not.toHaveProperty("type");
+    expect(patch?.body).not.toHaveProperty("data");
+    expect(patch?.body?.note).toBe("rotated by ops");
+    expect(patch?.body?.modes).toEqual({ plain: false, inject: true, rest: false });
+  });
+});

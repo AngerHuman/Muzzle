@@ -33,4 +33,4 @@ export {
   URI_MATCHES,
   type UriMatch,
 } from "./types";
-export { parseSecretKey } from "./validation";
+export { parseSecretKey, validateBindPolicy } from "./validation";

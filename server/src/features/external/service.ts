@@ -9,15 +9,16 @@ import {
 } from "../../core/providers/port";
 import {
   deleteSecretRow,
+  getSecretRow,
   getSecretRowByKey,
   insertPolicyRow,
   SECRET_TYPES,
-  type SecretModes,
   type SecretRecord,
   type SecretType,
   toSecretRecord,
   URI_MATCHES,
   type UriMatch,
+  validateBindPolicy,
 } from "../secrets";
 import {
   getSource,
@@ -25,11 +26,13 @@ import {
   listEnabledSourceRows,
 } from "../sources";
 import {
+  bindingCountsBySource,
   bindingsForSecrets,
   getBindingView,
   insertBindingRow,
   isBound,
   listBindingsBySource,
+  listBindingViewsBySource,
   type PresenceUpdate,
   updateBindingPresenceBatch,
 } from "./repository";
@@ -79,23 +82,6 @@ function normalizePresence(meta: ProviderSecretMeta): Record<string, boolean> {
   return out;
 }
 
-function parseModes(raw: unknown): SecretModes {
-  if (raw === undefined || raw === null || typeof raw !== "object") {
-    return { plain: false, inject: true, rest: false };
-  }
-  const obj = raw as Record<string, unknown>;
-  return {
-    plain: obj.plain === true,
-    inject: obj.inject === undefined ? true : obj.inject === true,
-    rest: obj.rest === true,
-  };
-}
-
-function parseStringArray(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((v): v is string => typeof v === "string" && v.trim() !== "");
-}
-
 /**
  * Atomically binds an upstream item to a new Muzzle policy row in `secrets` +
  * a pointer row in `secret_bindings` (never creates a `secret_values` row).
@@ -134,10 +120,9 @@ export async function bindExternalItem(
     ? (meta.type as SecretType)
     : "text";
 
-  let key =
-    typeof body.key === "string" && body.key.trim() !== ""
-      ? body.key.trim()
-      : deriveExternalKey(source.name, meta.label, ref);
+  const policy = validateBindPolicy(body);
+
+  let key = policy.key ?? deriveExternalKey(source.name, meta.label, ref);
 
   if (getSecretRowByKey(db, key)) {
     key = collisionTag(key, ref);
@@ -146,10 +131,7 @@ export async function bindExternalItem(
     }
   }
 
-  const modes = parseModes(body.modes);
-  const allowedDomains = parseStringArray(body.allowedDomains);
-  const allowedBins = parseStringArray(body.allowedBins);
-  const note = typeof body.note === "string" ? body.note : "";
+  const { modes, allowedDomains, allowedBins, note } = policy;
 
   try {
     const created = db.transaction(() => {
@@ -185,13 +167,27 @@ export async function bindExternalItem(
   }
 }
 
-export function unbindSecret(db: Database, secretId: string): { secretId: string } {
+export function unbindSecret(
+  db: Database,
+  secretId: string,
+): { secretId: string; secret: SecretRecord } {
   if (!isBound(db, secretId)) {
     throw new HttpError(404, "Binding not found.");
   }
+  const row = getSecretRow(db, secretId);
+  if (!row) throw new HttpError(404, "Secret not found.");
+  const secret = toSecretRecord(row);
   // Deleting the policy row cascades to `secret_bindings`.
   deleteSecretRow(db, secretId);
-  return { secretId };
+  return { secretId, secret };
+}
+
+export function unbindAllForSource(db: Database, sourceId: string): number {
+  const bindings = listBindingsBySource(db, sourceId);
+  db.transaction(() => {
+    for (const b of bindings) deleteSecretRow(db, b.secretId);
+  })();
+  return bindings.length;
 }
 
 export async function syncSourcePresence(
@@ -199,6 +195,9 @@ export async function syncSourcePresence(
   sourceId: string,
   registry: ProviderRegistry,
 ): Promise<PresenceSyncReport> {
+  if (!getSource(db, sourceId)) {
+    throw new HttpError(404, "Source not found.");
+  }
   let items: ProviderSecretMeta[];
   try {
     const res = await registry.withProvider(sourceId, (provider) => provider.list());
@@ -251,4 +250,4 @@ export async function syncAllSourcesPresence(
   return { checked, failed };
 }
 
-export { bindingsForSecrets, getBindingView, isBound };
+export { bindingCountsBySource, bindingsForSecrets, getBindingView, isBound, listBindingViewsBySource };

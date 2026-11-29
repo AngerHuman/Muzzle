@@ -8,9 +8,11 @@ import type { ProviderListResult, ProviderReveal, SecretProvider } from "../src/
 import { runProcess, sanitizeDiagnostic } from "../src/core/providers/process";
 import { createProviderRegistry } from "../src/core/providers/registry";
 import { createSingleFlight } from "../src/core/providers/singleflight";
-import { bindExternalItem, getBindingView } from "../src/features/external";
+import { bindExternalItem, getBindingView, syncSourcePresence } from "../src/features/external";
 import { createSecret } from "../src/features/secrets/service";
+import { validateSecretCreate } from "../src/features/secrets/validation";
 import { createSource } from "../src/features/sources";
+import { validateSourceCreate } from "../src/features/sources/validation";
 import { listVault, revealFromVault } from "../src/features/vault";
 
 function createTestDb(): { db: Database; cleanup: () => void } {
@@ -189,6 +191,11 @@ describe("v4 Policy vs Value separation", () => {
       expect(binRes).toEqual({ error: "bin_not_allowed", command: "cat" });
       expect(revealCalls).toBe(0);
 
+      // 2b. Requesting non-revealable "uris" field on login -> 0 provider calls
+      const urisRes = await revealFromVault(db, registry, secret.key, "inject", "curl", "uris");
+      expect(urisRes).toEqual({ error: "field_not_found", field: "uris" });
+      expect(revealCalls).toBe(0);
+
       // 3. Allowed binary -> 1 provider call
       const okRes = await revealFromVault(db, registry, secret.key, "inject", "curl", "password");
       expect(okRes).toEqual({ value: "secret", sourceId: source.id });
@@ -322,5 +329,44 @@ describe("process transport hygiene", () => {
       outputCapBytes: 4096,
     });
     expect(res.kind).toBe("timeout");
+  });
+});
+
+describe("v4 security & validation guards", () => {
+  test("ext_ prefix is reserved and rejected on local secret create", () => {
+    expect(() =>
+      validateSecretCreate({
+        key: "ext_vw_prod",
+        value: "nope",
+      }),
+    ).toThrow(/ext_/u);
+  });
+
+  test("config.env rejects LD_PRELOAD, NODE_OPTIONS, PATH, and HOME", () => {
+    for (const bad of ["LD_PRELOAD", "NODE_OPTIONS", "PATH", "HOME"]) {
+      expect(() =>
+        validateSourceCreate({
+          name: "vw",
+          kind: "bitwarden-cli",
+          config: {
+            cliPath: "/usr/bin/bw",
+            appDataDir: "/tmp/bw",
+            env: { [bad]: "evil" },
+          },
+        }),
+      ).toThrow(/reserved/u);
+    }
+  });
+
+  test("syncSourcePresence returns 404 for unknown source id", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const registry = createProviderRegistry(() => undefined);
+      await expect(syncSourcePresence(db, "src_nonexistent", registry)).rejects.toThrow(
+        /Source not found/u,
+      );
+    } finally {
+      cleanup();
+    }
   });
 });

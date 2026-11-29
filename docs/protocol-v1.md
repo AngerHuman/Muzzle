@@ -222,75 +222,84 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 ### Каталог методов M2
 
-| Метод            | params                              | result                                                            | Гейт                        |
-| ---------------- | ----------------------------------- | ----------------------------------------------------------------- | --------------------------- |
-| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields,note?,uris?}],total,truncated}` | нет                         |
-| `secrets.get`    | `{key,field?}`                      | `{value}`                                                         | `plain=1`                   |
-| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                         | `inject=1` + `allowed_bins` |
+| Метод            | params                              | result                                                                                                                                                 | Гейт                        |
+| ---------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------- |
+| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields,origin,freshness,note?,uris?,source?,externalRef?,sourceEnabled?,decryptable?,externalDeletedAt?}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key,field?}`                      | `{value}`                                                                                                                                              | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                                                                                                              | `inject=1` + `allowed_bins` |
 
-- `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
-  `allowedBins`, `updatedAt` и никогда не раскрывает ни содержимого, ни
-  размеров. Запись — `{key, type, modes, fields}` плюс опциональный
-  `note` (не-секретная аннотация вроде адреса хоста: хранится вне `data`,
-  уходит агенту verbatim и виден в REST-записи) и опциональный
-  `uris: [{uri, match}]` у login-записей. URI — не секрет, но агентам уходит
-  **урезанная форма** `scheme://host[:port]/path`: query, fragment и userinfo
-  (`user:pass@`, `?api_key=…`) не покидают сервер — полный URI хранится в
-  хранилище и виден только оператору в REST-консоли. `match` — стратегия
-  из набора `default|host|startsWith|exact|regex|never`, как UriMatchType в
-  Bitwarden. `fields` — карта присутствия строковых полей типа: непустое
-  поле — `"<REDACTED>"`, отсутствующее или пустое — `"EMPTY"`; длины и
-  содержимое не раскрываются никогда (`uris` — не строковое поле, оно видно
-  verbatim рядом, поэтому в `fields` не входит). SQL-проекция не выбирает
-  `value`/`data` как текст: в SQLite считаются только флаги непустоты
-  (`json_each`), так что plaintext не может утечь в ops-ответ по построению.
-  Список ограничен 512 записями (`MAX_LIST_ENTRIES`, сортировка по `key`);
-  `total` — реальное число строк. Опциональные
-  `limit` (1..512, дефолт 512) и `offset` (≥ 0, сортировка по `key`) дают
-  пагинацию для больших хранилищ; `truncated = осталось ещё строк за этой
+- **Провенанс (аддитивно, M-A).** Каждая запись несёт `origin`:
+  `"local"` для нашего ключа, `"external"` для ключа, которым владеет источник
+  (`docs/adapters.md`). `freshness` есть у обеих веток — `{mode:"local"}` у
+  локальной записи, `{mode:"cache", syncedAt}` у внешней (значение отдаёт
+  локальная копия источника, и возраст виден агенту). У внешней записи также
+  приходят `source` (имя источника), `externalRef`, `sourceEnabled`,
+  `decryptable` и `externalDeletedAt`, когда объект лежит в корзине upstream.
+  `fields` для неё строится из `presence_json` (синк метаданных), а не из
+  `data`: пустой блоб — штатное состояние указателя, не повреждение.
+- - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
+    `allowedBins`, `updatedAt` и никогда не раскрывает ни содержимого, ни
+    размеров. Запись — `{key, type, modes, fields}` плюс опциональный
+    `note` (не-секретная аннотация вроде адреса хоста: хранится вне `data`,
+    уходит агенту verbatim и виден в REST-записи) и опциональный
+    `uris: [{uri, match}]` у login-записей. URI — не секрет, но агентам уходит
+    **урезанная форма** `scheme://host[:port]/path`: query, fragment и userinfo
+    (`user:pass@`, `?api_key=…`) не покидают сервер — полный URI хранится в
+    хранилище и виден только оператору в REST-консоли. `match` — стратегия
+    из набора `default|host|startsWith|exact|regex|never`, как UriMatchType в
+    Bitwarden. `fields` — карта присутствия строковых полей типа: непустое
+    поле — `"<REDACTED>"`, отсутствующее или пустое — `"EMPTY"`; длины и
+    содержимое не раскрываются никогда (`uris` — не строковое поле, оно видно
+    verbatim рядом, поэтому в `fields` не входит). SQL-проекция не выбирает
+    `value`/`data` как текст: в SQLite считаются только флаги непустоты
+    (`json_each`), так что plaintext не может утечь в ops-ответ по построению.
+    Список ограничен 512 записями (`MAX_LIST_ENTRIES`, сортировка по `key`);
+    `total` — реальное число строк. Опциональные
+    `limit` (1..512, дефолт 512) и `offset` (≥ 0, сортировка по `key`) дают
+    пагинацию для больших хранилищ; `truncated = осталось ещё строк за этой
   страницей (offset + выдано < total) ИЛИ страница обрезана байтовым
   бюджетом` (сервер держит страницу в пределах `maxOpFrameBytes`, не доходя
-  до клиентского wire-капа). Строка с нечитаемым
-  или типо-несовместимым `data`-блобом не роняет список: она помечается
-  `corrupt: true` (поля — все `EMPTY`), а `secrets.get`/`secrets.inject` на ней
-  отвечают `server_error` c `{reason:"data_corrupt"}` — без фолбэков.
-- Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
-  `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
-  `revealSecret`; `secrets.list` значение не отдаёт.
-- `secrets.inject` передаёт `args` процессу **напрямую, без shell**: `$VAR`
-  в аргументах не раскрывается и уйдёт в программу литеральной строкой.
-  Для curl 8.x есть штатная замена — `--variable %EMBY_TOKEN
+    до клиентского wire-капа). Строка с нечитаемым
+    или типо-несовместимым `data`-блобом не роняет список: она помечается
+    `corrupt: true` (поля — все `EMPTY`), а `secrets.get`/`secrets.inject` на ней
+    отвечают `server_error` c `{reason:"data_corrupt"}` — без фолбэков.
+  - Сервер-gated точек выдачи значения ровно две: `secrets.get` (`plain=1`) и
+    `secrets.inject` (`inject=1` + `allowed_bins`). Обе проходят через одну
+    `revealSecret`; `secrets.list` значение не отдаёт.
+  - `secrets.inject` передаёт `args` процессу **напрямую, без shell**: `$VAR`
+    в аргументах не раскрывается и уйдёт в программу литеральной строкой.
+    Для curl 8.x есть штатная замена — `--variable %EMBY_TOKEN
   --expand-header "X-Emby-Token: {{EMBY_TOKEN}}"`: `--variable` читает
-  переменную окружения, `--expand-header` подставляет её внутри curl. Адрес
-  хоста для таких вызовов удобно держать в `note` записи (видно в
-  `secrets.list`), а не искать сканом сети.
-- У типизированных секреток (REST-поля `type`/`data`: `login`, `card`,
-  `note`, `text`) `secrets.get` и `secrets.inject` принимают опциональный
-  `field` (`/^[A-Za-z0-9_.-]{1,64}$/`). Понятия «главного» поля нет:
-  одно-полейные `text`/`note` без `field` отдают своё единственное поле
-  `value`; мульти-полейные `login`/`card` **требуют** явный `field` — без
-  него `bad_request` с `details:{reason:"field_required",type}`. Имена полей
-  агент видит в `secrets.list` (`fields`). Неизвестное поле — `bad_request`
-  с `details:{reason:"field",field}`. Старый сервер без поддержки `field`
-  параметр просто игнорирует и отдаёт значение как для text — оператор
-  обязан пересобрать эксклавы до типизации секретов (ADR-11 в CHANGELOG).
-- REST PATCH-семантика `data`: поле присутствует — заменяется; отсутствует —
-  хранится как было; **`null` — явно удаляется**, но только внутри одного
-  типа: при смене `type` payload заменяется целиком, наследования нет, и
-  `null` отклоняется (`422`). Удаление обязательного поля типа — тоже `422`
-  whole-payload-валидацией; `null` в create → `422` — удалять нечего. URIs
-  особого случая не имеют: `[]` и `null` равнозначны.
-- `secrets.inject` отпускает значение только после проверки `command` против
-  `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
-  отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.
-  Бинарь спавнит ребёнка с `{PATH, HOME, [envVar]: value}` и не прокидывает
-  gateway-окружение (`TOKEN`, `BASE_URL`).
-- Валидация: `key` — `/^[A-Za-z0-9_.-]{1,128}$/` (trim, как в REST),
-  `envVar` — `/^[A-Za-z_][A-Za-z0-9_]{0,255}$/`, `command` — 1..1024 символов,
-  `args` — массив строк (≤128 элементов, каждая ≤1024). Нарушение → `bad_request`.
-  Практический потолок задаёт 128 KiB frame cap: эти лимиты отсекают только
-  патологические payload'ы, которые ещё в него влезают.
-- Неизвестный метод (включая `secrets.rest` в M2) → `unknown_op`.
+    переменную окружения, `--expand-header` подставляет её внутри curl. Адрес
+    хоста для таких вызовов удобно держать в `note` записи (видно в
+    `secrets.list`), а не искать сканом сети.
+  - У типизированных секреток (REST-поля `type`/`data`: `login`, `card`,
+    `note`, `text`) `secrets.get` и `secrets.inject` принимают опциональный
+    `field` (`/^[A-Za-z0-9_.-]{1,64}$/`). Понятия «главного» поля нет:
+    одно-полейные `text`/`note` без `field` отдают своё единственное поле
+    `value`; мульти-полейные `login`/`card` **требуют** явный `field` — без
+    него `bad_request` с `details:{reason:"field_required",type}`. Имена полей
+    агент видит в `secrets.list` (`fields`). Неизвестное поле — `bad_request`
+    с `details:{reason:"field",field}`. Старый сервер без поддержки `field`
+    параметр просто игнорирует и отдаёт значение как для text — оператор
+    обязан пересобрать эксклавы до типизации секретов (ADR-11 в CHANGELOG).
+  - REST PATCH-семантика `data`: поле присутствует — заменяется; отсутствует —
+    хранится как было; **`null` — явно удаляется**, но только внутри одного
+    типа: при смене `type` payload заменяется целиком, наследования нет, и
+    `null` отклоняется (`422`). Удаление обязательного поля типа — тоже `422`
+    whole-payload-валидацией; `null` в create → `422` — удалять нечего. URIs
+    особого случая не имеют: `[]` и `null` равнозначны.
+  - `secrets.inject` отпускает значение только после проверки `command` против
+    `allowed_bins`. Пустой скоуп = allow-all; при непустом списке `command` с `/`
+    отвергается (`bin_not_allowed`), а имя бинаря сравнивается с `basename(command)`.
+    Бинарь спавнит ребёнка с `{PATH, HOME, [envVar]: value}` и не прокидывает
+    gateway-окружение (`TOKEN`, `BASE_URL`).
+  - Валидация: `key` — `/^[A-Za-z0-9_.-]{1,128}$/` (trim, как в REST),
+    `envVar` — `/^[A-Za-z_][A-Za-z0-9_]{0,255}$/`, `command` — 1..1024 символов,
+    `args` — массив строк (≤128 элементов, каждая ≤1024). Нарушение → `bad_request`.
+    Практический потолок задаёт 128 KiB frame cap: эти лимиты отсекают только
+    патологические payload'ы, которые ещё в него влезают.
+  - Неизвестный метод (включая `secrets.rest` в M2) → `unknown_op`.
 
 ### Матчинг login-URI (замороженная спека, потребителя пока нет)
 
@@ -327,20 +336,31 @@ URI-записи **не обязаны** быть валидными URL (это
 
 ### Реестр ошибок (заморожен)
 
-| Код               | Когда                                                | `details`                                                   |
-| ----------------- | ---------------------------------------------------- | ----------------------------------------------------------- |
-| `unknown_op`      | метод не из каталога                                 | —                                                           |
-| `bad_request`     | схема params/конверта невалидна                      | —                                                           |
-| `bad_request`     | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                | `{reason:"too_large",maxBytes}`                             |
-| `bad_request`     | метод есть, но params невалидны для типа секрета     | `{reason:"field",field}` / `{reason:"field_required",type}` |
-| `not_found`       | ключа нет                                            | —                                                           |
-| `mode_forbidden`  | режим выключен для ключа                             | `{reason:"mode",mode:"plain"\|"inject"}`                    |
-| `bin_not_allowed` | `command` не в `allowed_bins`                        | `{reason:"scope",scope:"bins",command}`                     |
-| `busy`            | зарезервирован под M3 async `secrets.rest`; в M2 нет | —                                                           |
-| `rate_limited`    | окно исчерпано                                       | `{retryAfterMs}`                                            |
-| `server_error`    | внутренняя ошибка                                    | —                                                           |
-| `server_error`    | `allowed_bins` нечитаем (fail-closed)                | `{reason:"scope_corrupt",scope:"bins"}`                     |
-| `server_error`    | `data` нечитаем или не совпадает с `type` строки     | `{reason:"data_corrupt"}`                                   |
+| Код                     | Когда                                                                                        | `details`                                                   |
+| ----------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `unknown_op`            | метод не из каталога                                                                         | —                                                           |
+| `bad_request`           | схема params/конверта невалидна                                                              | —                                                           |
+| `bad_request`           | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                                                        | `{reason:"too_large",maxBytes}`                             |
+| `bad_request`           | метод есть, но params невалидны для типа секрета                                             | `{reason:"field",field}` / `{reason:"field_required",type}` |
+| `not_found`             | ключа нет                                                                                    | —                                                           |
+| `mode_forbidden`        | режим выключен для ключа                                                                     | `{reason:"mode",mode:"plain"\|"inject"}`                    |
+| `bin_not_allowed`       | `command` не в `allowed_bins`                                                                | `{reason:"scope",scope:"bins",command}`                     |
+| `busy`                  | зарезервирован под M3 async `secrets.rest`; в M2 нет                                         | —                                                           |
+| `rate_limited`          | окно исчерпано                                                                               | `{retryAfterMs}`                                            |
+| `server_error`          | внутренняя ошибка                                                                            | —                                                           |
+| `server_error`          | `allowed_bins` нечитаем (fail-closed)                                                        | `{reason:"scope_corrupt",scope:"bins"}`                     |
+| `server_error`          | `data` нечитаем или не совпадает с `type` строки                                             | `{reason:"data_corrupt"}`                                   |
+| `upstream_unavailable`  | источник не отвечает (сеть, 5xx, выключен); `reason:"disabled"` — источник выключен локально | `{reason,sourceId?,provider?}`                              |
+| `upstream_auth`         | источник не аутентифицирован: `reason:"locked"` (замок) или `reason:"not_decryptable"`       | `{reason,sourceId?,provider?}`                              |
+| `upstream_timeout`      | источник не ответил за бюджет вызова                                                         | `{reason,sourceId?,provider?}`                              |
+| `upstream_rate_limited` | источник сам ограничил частоту (429)                                                         | `{reason,sourceId?,provider?}`                              |
+| `rate_limited`          | наша собственная очередь к источнику переполнена (`reason:"inflight"`)                       | `{reason:"inflight",sourceId?}`                             |
+
+`upstream_*` — аддитивные коды M-A: значение принадлежит другому хранилищу и оно
+не ответило. `details.provider` — диагностика драйвера, уже вычищенная от
+credential; значение в ней не появляется никогда. Запись аудита для такого
+релиза несёт `sourceId` (`ops_log.source_id`), поэтому по логу видно, какая
+система отдала значение, без разбора `params`.
 
 Тонкие причины M3 (`MODE_PLAIN_OFF`, `DOMAIN_NOT_ALLOWED`, `UPSTREAM_TIMEOUT`)
 добавляются новыми кодами, не дробя `mode_forbidden`.

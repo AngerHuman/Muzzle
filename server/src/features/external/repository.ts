@@ -124,6 +124,22 @@ export function listBindingsBySource(db: Database, sourceId: string): Array<{ se
   return rows.map((r) => ({ secretId: r.secret_id, externalRef: r.external_ref }));
 }
 
+export function listBindingViewsBySource(db: Database, sourceId: string): BindingView[] {
+  const rows = db
+    .query(`${BINDING_VIEW_SELECT} WHERE b.source_id = ? ORDER BY b.created_at ASC`)
+    .all(sourceId) as JoinedBindingRow[];
+  return rows.map(toBindingView);
+}
+
+export function bindingCountsBySource(db: Database): Map<string, number> {
+  const rows = db
+    .query("SELECT source_id, COUNT(*) AS count FROM secret_bindings GROUP BY source_id")
+    .all() as Array<{ source_id: string; count: number }>;
+  const map = new Map<string, number>();
+  for (const row of rows) map.set(row.source_id, row.count);
+  return map;
+}
+
 export interface InsertBindingInput {
   secretId: string;
   sourceId: string;

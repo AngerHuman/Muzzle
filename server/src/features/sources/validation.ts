@@ -39,6 +39,20 @@ function parseAbsolutePath(value: unknown, field: string): string {
   return value as string;
 }
 
+const FORBIDDEN_ENV_NAMES = new Set([
+  "PATH",
+  "HOME",
+  "NO_COLOR",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "BUN_OPTIONS",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "BITWARDENCLI_APPDATA_DIR",
+]);
+
 function readEnvMap(value: unknown): Record<string, string> {
   if (value === undefined) return {};
   if (!isRecord(value)) invalid('Field "config.env" must be an object of string values.');
@@ -49,6 +63,9 @@ function readEnvMap(value: unknown): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [name, raw] of entries) {
     if (!ENV_NAME_RE.test(name)) invalid(`Field "config.env" has an invalid name "${name}".`);
+    if (FORBIDDEN_ENV_NAMES.has(name.toUpperCase())) {
+      invalid(`Field "config.env.${name}" is reserved and cannot be overridden.`);
+    }
     if (typeof raw !== "string" || Buffer.byteLength(raw, "utf8") > MAX_PATH_BYTES) {
       invalid(`Field "config.env.${name}" must be a string of at most ${MAX_PATH_BYTES} bytes.`);
     }

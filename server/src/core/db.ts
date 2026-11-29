@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS ops_log (
   params_truncated INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL CHECK (status IN ('ok','err')),
   error_code TEXT,
-  duration_ms INTEGER NOT NULL DEFAULT 0
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  source_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ops_log_ts ON ops_log(ts);
 CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC);
@@ -251,7 +252,7 @@ function migrateExclavesTable(db: Database): void {
 }
 
 /** The `ops_log` column layout this build reads and writes. */
-const OPS_LOG_COLUMNS = [
+const OPS_LOG_COLUMNS_BASE = [
   "id",
   "ts",
   "exclave_id",
@@ -265,13 +266,20 @@ const OPS_LOG_COLUMNS = [
   "duration_ms",
 ].join(",");
 
+const OPS_LOG_COLUMNS = `${OPS_LOG_COLUMNS_BASE},source_id`;
+
 /**
- * Drops and recreates `ops_log` if its columns do not match `OPS_LOG_COLUMNS`
- * (e.g. an earlier dev build's layout). Fresh databases skip this.
+ * Brings `ops_log` to the current layout: adds `source_id` in place for
+ * pre-adapter databases, or drops and recreates an incompatible stale layout.
  */
 function migrateOpsLogTable(db: Database): void {
   if (!tableNames(db).has("ops_log")) return;
-  if ([...columnNames(db, "ops_log")].join(",") === OPS_LOG_COLUMNS) return;
+  const current = [...columnNames(db, "ops_log")].join(",");
+  if (current === OPS_LOG_COLUMNS) return;
+  if (current === OPS_LOG_COLUMNS_BASE) {
+    db.exec("ALTER TABLE ops_log ADD COLUMN source_id TEXT;");
+    return;
+  }
   db.exec("DROP TABLE ops_log;");
 }
 
