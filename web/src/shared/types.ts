@@ -101,6 +101,15 @@ export type AdminEvent =
   | { type: "exclave.deleted"; exclaveId: string }
   /** Answer to `sessions.get`; newest first, same shape as the REST list. */
   | { type: "sessions.snapshot"; exclaveId: string; sessions: ExclaveSession[] }
+  /** Answer to `logs.subscribe`/`logs.more`; `oldestId` is the page cursor. */
+  | {
+      type: "logs.page";
+      entries: OpLogEntry[];
+      oldestId: number | null;
+      hasMore: boolean;
+    }
+  /** Live tail row delivered to channels whose filter matches. */
+  | { type: "logs.entry"; entry: OpLogEntry }
   | {
       type: "session.conflict";
       exclave: ExclaveRecord;
@@ -158,6 +167,35 @@ export interface OpLogEntry {
   status: OpLogStatus;
   errorCode: string | null;
   durationMs: number;
+}
+
+/**
+ * Runtime guard for ops-log rows crossing the wire (`logs.page` /
+ * `logs.entry`). Checks every field the logs table dereferences; a row with
+ * a missing or wrongly-typed field is dropped rather than rendered half-wide.
+ */
+export function isOpLogEntry(value: unknown): value is OpLogEntry {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const optionalStringOrNull = (key: string): boolean => {
+    const field = row[key];
+    return field === null || typeof field === "string";
+  };
+  return (
+    typeof row.id === "number" &&
+    Number.isSafeInteger(row.id) &&
+    typeof row.ts === "string" &&
+    typeof row.exclaveId === "string" &&
+    (row.status === "ok" || row.status === "err") &&
+    typeof row.paramsTruncated === "boolean" &&
+    typeof row.durationMs === "number" &&
+    optionalStringOrNull("exclaveName") &&
+    optionalStringOrNull("sessionId") &&
+    optionalStringOrNull("method") &&
+    optionalStringOrNull("params") &&
+    optionalStringOrNull("errorCode") &&
+    (row.opId === null || (typeof row.opId === "number" && Number.isSafeInteger(row.opId)))
+  );
 }
 
 export interface SecretModes {

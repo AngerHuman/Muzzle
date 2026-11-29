@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { cleanup, interact, render } from "../../test/render";
+import {
+  installStubWebSocket,
+  lastSocket,
+  restoreStubs,
+  StubWebSocket,
+} from "../../test/stub-websocket";
 import type { ExclaveRecord, OpLogEntry } from "../shared/types";
 import { LogsPage } from "./LogsPage";
 
@@ -8,6 +14,7 @@ const realFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = realFetch;
+  restoreStubs();
   cleanup();
 });
 
@@ -71,30 +78,79 @@ const LOGS: OpLogEntry[] = [
   },
 ];
 
-function mockApi(logs: OpLogEntry[] = LOGS, calls: string[] = [], failExclaves = false): void {
-  globalThis.fetch = (async (url: unknown) => {
-    const path = String(url);
-    calls.push(path);
-    if (path.startsWith("/api/logs")) return Response.json(logs);
-    if (path.startsWith("/api/exclaves")) {
-      return failExclaves
-        ? new Response(JSON.stringify({ error: "exclaves unavailable" }), { status: 500 })
-        : Response.json(EXCLAVES);
-    }
-    return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
-  }) as typeof fetch;
+function snapshotFrame(exclaves: unknown[] = EXCLAVES): unknown {
+  return { type: "snapshot", stats: {}, exclaves, sessions: [] };
+}
+
+function pageFrame(entries: unknown[], extra: Record<string, unknown> = {}): unknown {
+  const oldest = entries.length > 0 ? (entries[entries.length - 1] as { id?: number }).id : null;
+  return { type: "logs.page", entries, oldestId: oldest, hasMore: false, ...extra };
+}
+
+function entryFrame(entry: unknown): unknown {
+  return { type: "logs.entry", entry };
 }
 
 async function settle(): Promise<void> {
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
+}
+
+function fire(...frames: unknown[]): void {
+  act(() => {
+    const ws = lastSocket();
+    ws.fireOpen();
+    for (const frame of frames) ws.fireMessage(frame);
+  });
+}
+
+function fireOn(socket: StubWebSocket, ...frames: unknown[]): void {
+  act(() => {
+    for (const frame of frames) socket.fireMessage(frame);
+  });
+}
+
+function sentPayloads(): Record<string, unknown>[] {
+  return lastSocket()
+    .sent.map((raw) => {
+      try {
+        return JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    })
+    .filter((payload) => payload.type !== "ping");
+}
+
+/**
+ * Opens the page and walks the hub to a live tail with the given entries,
+ * in the order the hub really plays it: open → snapshot → (the page asks for
+ * the tail) → page. Delivering the page before the request lands would let
+ * state that belongs to the request's answer stomp over it.
+ */
+async function openWithPage(entries: unknown[] = LOGS, extra: Record<string, unknown> = {}) {
+  installStubWebSocket();
+  const { container } = render(<LogsPage />);
+  await settle();
+  act(() => {
+    lastSocket().fireOpen();
+  });
+  await settle();
+  fireOn(lastSocket(), snapshotFrame(), pageFrame(entries, extra));
+  await settle();
+  return container;
+}
+
+function rowTexts(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll(".logs-table tbody tr")).map(
+    (row) => row.textContent ?? "",
+  );
 }
 
 describe("LogsPage", () => {
   test("renders rows with exclave, method, params and outcome", async () => {
-    mockApi();
-    const { container } = render(<LogsPage />);
+    const container = await openWithPage();
     await settle();
 
     const text = container.textContent ?? "";
@@ -113,8 +169,7 @@ describe("LogsPage", () => {
   });
 
   test("shows stored params text as-is, even when the cut left invalid JSON", async () => {
-    mockApi();
-    const { container } = render(<LogsPage />);
+    const container = await openWithPage();
     await settle();
 
     const pre = [...container.querySelectorAll(".params-cell pre")].map(
@@ -126,78 +181,174 @@ describe("LogsPage", () => {
   });
 
   test("names a log row whose exclave is gone", async () => {
-    mockApi();
-    const { container } = render(<LogsPage />);
+    const container = await openWithPage();
     await settle();
     expect(container.textContent).toContain("deleted exclave");
   });
 
   test("says history is kept for 30 days (up to 1 GB) per exclave", async () => {
-    mockApi();
-    const { container } = render(<LogsPage />);
+    const container = await openWithPage();
     await settle();
     expect(container.textContent).toContain("30 days (up to 1 GB) per exclave");
   });
 
-  test("shows the empty state when nothing is logged", async () => {
-    mockApi([]);
+  test("subscribes once live and keeps the request surface honest", async () => {
+    installStubWebSocket();
     const { container } = render(<LogsPage />);
+    await settle();
+
+    // While the socket is still connecting, no tail request is thrown away
+    // on a dead pipe; the table says so.
+    expect(sentPayloads()).toHaveLength(0);
+    expect(container.textContent).toContain("Connecting…");
+
+    fire(snapshotFrame(), pageFrame([]));
+    await settle();
+
+    const subscribe = sentPayloads().find((payload) => payload.type === "logs.subscribe");
+    expect(subscribe).toEqual({
+      type: "logs.subscribe",
+      exclaveId: null,
+      status: null,
+      limit: 200,
+    });
+    expect(container.textContent).not.toContain("Connecting…");
+  });
+
+  test("shows the empty state when nothing is logged", async () => {
+    const container = await openWithPage([]);
     await settle();
     expect(container.textContent).toContain("No ops logged yet");
   });
 
-  test("shows the server error when the log request fails", async () => {
-    globalThis.fetch = (async (_url: unknown, _init?: RequestInit) =>
-      new Response(JSON.stringify({ error: "log unavailable" }), {
-        status: 500,
-      })) as typeof fetch;
-    const { container } = render(<LogsPage />);
+  test("streams a live entry on top of the page", async () => {
+    const container = await openWithPage(LOGS);
     await settle();
-    expect(container.textContent).toContain("log unavailable");
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+
+    const live: OpLogEntry = {
+      ...(LOGS[0] as OpLogEntry),
+      id: 4,
+      ts: "2026-11-28T10:05:00.000Z",
+      method: "secrets.put",
+      opId: 43,
+    };
+    fireOn(lastSocket(), entryFrame(live));
+    await settle();
+
+    const rows = rowTexts(container);
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toContain("secrets.put");
   });
 
-  test("keeps the table when only the exclave list fails", async () => {
-    mockApi(LOGS, [], true);
-    const { container } = render(<LogsPage />);
+  test("a duplicate live entry never renders the row twice", async () => {
+    const container = await openWithPage(LOGS);
     await settle();
 
-    expect(container.textContent).not.toContain("exclaves unavailable");
-    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(LOGS.length);
+    fireOn(lastSocket(), entryFrame(LOGS[0]), entryFrame(LOGS[0]));
+    await settle();
+
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
   });
 
-  test("keeps the last successful read when a poll fails", async () => {
-    let logsFailed = false;
-    globalThis.fetch = (async (url: unknown) => {
-      const path = String(url);
-      if (path.startsWith("/api/logs")) {
-        if (logsFailed) {
-          return new Response(JSON.stringify({ error: "log unavailable" }), { status: 500 });
-        }
-        logsFailed = true;
-        return Response.json(LOGS);
-      }
-      if (path.startsWith("/api/exclaves")) return Response.json(EXCLAVES);
-      return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
-    }) as typeof fetch;
-
-    const { container } = render(<LogsPage />);
-    await settle();
-    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(LOGS.length);
-
-    // Force a second read: the failing one must keep the rows on screen.
-    const refresh = container.querySelector("button") as HTMLButtonElement;
-    interact(() => refresh.click());
+  test("an overlapping older page extends the table without duplicates", async () => {
+    const container = await openWithPage(LOGS.slice(0, 2), { oldestId: 2, hasMore: true });
     await settle();
 
-    expect(container.textContent).toContain("log unavailable");
-    expect(container.textContent).toContain("last successful read");
-    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(LOGS.length);
+    fireOn(lastSocket(), pageFrame(LOGS.slice(1), { oldestId: 1, hasMore: false }));
+    await settle();
+
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+    expect(container.textContent).toContain("secrets.list");
   });
 
-  test("status filter re-queries with status=err", async () => {
-    const calls: string[] = [];
-    mockApi(LOGS, calls);
-    const { container } = render(<LogsPage />);
+  test("hasMore offers Load older and pages on the exclusive cursor", async () => {
+    const container = await openWithPage(LOGS, { oldestId: 1, hasMore: true });
+    await settle();
+
+    const loadMore = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Load older"),
+    ) as HTMLButtonElement;
+    interact(() => loadMore.click());
+    await settle();
+
+    const more = sentPayloads().find((payload) => payload.type === "logs.more");
+    expect(more).toEqual({ type: "logs.more", before: 1, limit: 200 });
+  });
+
+  test("a second page after Load older merges and turns the offer off", async () => {
+    const container = await openWithPage(LOGS.slice(0, 1), { oldestId: 3, hasMore: true });
+    await settle();
+
+    const loadMore = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Load older"),
+    ) as HTMLButtonElement;
+    interact(() => loadMore.click());
+    await settle();
+
+    fireOn(lastSocket(), pageFrame(LOGS.slice(1, 3), { oldestId: null, hasMore: false }));
+    await settle();
+
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+    expect(
+      Array.from(container.querySelectorAll("button")).some((el) =>
+        el.textContent?.includes("Load older"),
+      ),
+    ).toBe(false);
+  });
+
+  test("reconnect re-subscribes and the next page merges", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+    const first = lastSocket();
+    expect(
+      first.sent
+        .map((raw) => JSON.parse(raw) as { type?: string })
+        .filter((p) => p.type === "logs.subscribe"),
+    ).toHaveLength(1);
+
+    act(() => {
+      first.fireClose();
+    });
+    await settle();
+    expect(container.textContent).toContain("Reconnecting…");
+
+    // The reconnect's socket answers with snapshot + page; the page heals
+    // whatever the outage window swallowed.
+    const started = Date.now();
+    while (StubWebSocket.instances.length < 2 && Date.now() - started < 2_000) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const second = StubWebSocket.instances[1] as StubWebSocket;
+    act(() => {
+      second.fireOpen();
+    });
+    await settle();
+    fireOn(second, snapshotFrame(), pageFrame(LOGS));
+    await settle();
+
+    const payloads = second.sent
+      .map((raw) => JSON.parse(raw) as Record<string, unknown>)
+      .filter((payload) => payload.type === "logs.subscribe");
+    expect(payloads).toHaveLength(1);
+    expect(container.textContent).not.toContain("Reconnecting…");
+  });
+
+  test("rows survive a dropped feed; the label says paused", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await settle();
+
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+    expect(container.textContent).toContain("Reconnecting…");
+  });
+
+  test("status filter re-subscribes and live entries honor it", async () => {
+    const container = await openWithPage(LOGS);
     await settle();
 
     const statusSelect = container.querySelectorAll("select")[1] as HTMLSelectElement;
@@ -208,13 +359,44 @@ describe("LogsPage", () => {
     });
     await settle();
 
-    expect(calls.some((call) => call.includes("status=err"))).toBe(true);
+    const subscribe = sentPayloads().at(-1);
+    expect(subscribe).toMatchObject({ type: "logs.subscribe", status: "err" });
+
+    // A live row of another status cannot leak under the err filter.
+    const okRow: OpLogEntry = { ...(LOGS[1] as OpLogEntry), id: 9 };
+    fireOn(lastSocket(), entryFrame(okRow));
+    await settle();
+    expect(container.textContent).not.toContain("#41");
+
+    const errRow: OpLogEntry = { ...(LOGS[0] as OpLogEntry), id: 10 };
+    fireOn(lastSocket(), entryFrame(errRow));
+    await settle();
+    expect(container.textContent).toContain("#42");
   });
 
-  test("exclave filter re-queries with the chosen id", async () => {
-    const calls: string[] = [];
-    mockApi(LOGS, calls);
-    const { container } = render(<LogsPage />);
+  test("a filter change repaints from scratch, not from the old filter rows", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+
+    const statusSelect = container.querySelectorAll("select")[1] as HTMLSelectElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    interact(() => {
+      setter?.call(statusSelect, "err");
+      statusSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+
+    // Waiting for the new page: the old-filter rows are gone, not mislabelled.
+    expect(container.textContent).not.toContain("secrets.inject");
+
+    fireOn(lastSocket(), pageFrame([LOGS[0]], { oldestId: 3 }));
+    await settle();
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(1);
+  });
+
+  test("the exclave filter rides the subscribe frame", async () => {
+    const container = await openWithPage(LOGS);
     await settle();
 
     const exclaveSelect = container.querySelectorAll("select")[0] as HTMLSelectElement;
@@ -225,6 +407,92 @@ describe("LogsPage", () => {
     });
     await settle();
 
-    expect(calls.some((call) => call.includes("exclaveId=ex_1"))).toBe(true);
+    expect(sentPayloads().at(-1)).toMatchObject({ type: "logs.subscribe", exclaveId: "ex_1" });
+  });
+
+  test("the dropdown is fed by the hub snapshot", async () => {
+    const container = await openWithPage([]);
+    await settle();
+
+    const options = container.querySelectorAll("select")[0]?.querySelectorAll("option") ?? [];
+    // "All exclaves" + the snapshot row.
+    expect(options).toHaveLength(2);
+    expect(options[1]?.textContent).toContain("laptop");
+  });
+
+  test("Refresh re-asks the server for a fresh page", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+
+    const refresh = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Refresh"),
+    ) as HTMLButtonElement;
+    interact(() => refresh.click());
+    await settle();
+
+    expect(sentPayloads().filter((p) => p.type === "logs.subscribe")).toHaveLength(2);
+  });
+
+  test("admin.error for the tail surfaces and keeps the rows", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+
+    fireOn(lastSocket(), {
+      type: "admin.error",
+      for: "logs.subscribe",
+      code: "rate_limited",
+      message: "Too many requests.",
+    });
+    await settle();
+
+    expect(container.textContent).toContain("Too many requests.");
+    expect(container.textContent).toContain("last successful read");
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+  });
+
+  test("malformed log frames are dropped, never fatal", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+
+    fireOn(
+      lastSocket(),
+      { type: "logs.entry", entry: { id: 77 } },
+      { type: "logs.page", entries: "nope" },
+      { type: "logs.page", entries: [{ bogus: true }] },
+    );
+    await settle();
+
+    // The good table survives; an all-malformed page is an anomaly, not
+    // "no ops logged".
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+    expect(container.textContent).not.toContain("No ops logged yet");
+  });
+
+  test("an all-malformed page reports the anomaly, not an empty log", async () => {
+    const container = await openWithPage([{ bogus: true }]);
+    expect(container.textContent).toContain("malformed");
+    expect(container.textContent).not.toContain("No ops logged yet");
+  });
+
+  test("keeps the last successful read when a refresh page errors", async () => {
+    const container = await openWithPage(LOGS);
+    await settle();
+
+    const refresh = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Refresh"),
+    ) as HTMLButtonElement;
+    interact(() => refresh.click());
+    await settle();
+
+    fireOn(lastSocket(), {
+      type: "admin.error",
+      for: "logs.subscribe",
+      code: "bad_request",
+      message: "logs.subscribe limit must be an integer 1..500.",
+    });
+    await settle();
+
+    expect(container.textContent).toContain("last successful read");
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
   });
 });
