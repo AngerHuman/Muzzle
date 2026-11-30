@@ -226,7 +226,7 @@ export interface SecretModes {
   rest: boolean;
 }
 
-export const SECRET_TYPES = ["text", "login", "card", "note"] as const;
+export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
 export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
@@ -234,7 +234,16 @@ export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
   login: "Login",
   card: "Card",
   note: "Note",
+  /** A bound item whose provider type is outside this vocabulary. */
+  custom: "Bound item",
 };
+
+/**
+ * Types a secret can be *created* as. `custom` is bind-only: the value lives in
+ * the source, so offering it in the create dialog would promise local storage
+ * the server refuses.
+ */
+export const CREATABLE_SECRET_TYPES = SECRET_TYPES.filter((type) => type !== "custom");
 
 export interface SecretFieldDef {
   name: string;
@@ -255,6 +264,7 @@ export const SECRET_FIELDS: Record<SecretType, SecretFieldDef[]> = {
     { name: "password", label: "Password", secret: true, required: true },
     { name: "totp", label: "TOTP secret", secret: true, mono: true },
   ],
+  custom: [],
   card: [
     { name: "number", label: "Card number", secret: true, required: true, mono: true },
     { name: "cardholderName", label: "Cardholder" },
@@ -494,30 +504,37 @@ export function isBuildTarget(value: string): value is BuildTarget {
 }
 
 /**
- * Driver configuration as `GET /api/sources` exposes it: paths and limits, no
- * credential values and no extra environment.
+ * Driver configuration as `GET /api/sources` exposes it: whatever keys the
+ * driver declares, with secret values replaced by `has<Key>` presence flags.
+ * The shape belongs to the driver, so the web does not interpret it.
  */
-export interface SourceConfigSummary {
-  cliPath?: string;
-  appDataDir?: string;
-  timeoutMs?: number;
-  outputCapBytes?: number;
-}
+export type SourceConfigSummary = Record<string, unknown>;
 
 /** One external secret source, read-only in M-A (`GET /api/sources`, admin). */
 export interface SourceSummary {
   id: string;
   name: string;
-  /** Driver kind, e.g. `bitwarden-cli`. */
+  /** Driver kind, e.g. `vaultwarden`. */
   kind: string;
+  baseUrl: string | null;
   enabled: boolean;
   /** `false` when the source cannot be read right now (locked vault, auth). */
   decryptable: boolean;
-  lastSyncAt: string | null;
+  /** Refresh policy of the source: `op` reads on demand, `cache` honours a TTL. */
+  freshness: { mode: string; syncedAt: string | null };
+  refreshTtlMs: number | null;
+  maxConcurrent: number;
   lastError: string | null;
   /** Name of the environment variable holding the credential, never its value. */
   credentialRef: string | null;
   config: SourceConfigSummary;
+  /**
+   * Derived server-side: `no_driver` (the build has no driver for `kind`),
+   * `disabled`, `locked`, `degraded`, `unprobed` or `ready`.
+   */
+  status: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /**
@@ -531,16 +548,84 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     const field = row[key];
     return field === undefined || field === null || typeof field === "string";
   };
+  const freshness = row.freshness;
   return (
     typeof row.id === "string" &&
     typeof row.name === "string" &&
     typeof row.kind === "string" &&
     typeof row.enabled === "boolean" &&
     typeof row.decryptable === "boolean" &&
-    optionalStringOrNull("lastSyncAt") &&
+    typeof row.status === "string" &&
+    typeof freshness === "object" &&
+    freshness !== null &&
     optionalStringOrNull("lastError") &&
     optionalStringOrNull("credentialRef") &&
     typeof row.config === "object" &&
     row.config !== null
+  );
+}
+
+/**
+ * One config field as the server describes it. The console renders exactly
+ * these fields instead of coding a provider's shape into the SPA, so a new
+ * provider shows up with no web change.
+ */
+export interface SourceConfigFieldDescriptor {
+  name: string;
+  type: "string" | "email" | "env" | "secret" | "int" | "enum";
+  required: boolean;
+  min?: number;
+  max?: number;
+  maxLength?: number;
+  values?: string[];
+  label: string;
+  hint?: string;
+}
+
+export interface SourceKindDescriptor {
+  kind: string;
+  requiresBaseUrl: boolean;
+  config: {
+    fields: SourceConfigFieldDescriptor[];
+    together: string[][];
+    atLeastOneOf: string[];
+  };
+}
+
+/** One item an external source reports, as `GET /api/sources/:id/items` returns it. */
+export interface SourceItem {
+  externalRef: string;
+  type: string;
+  label?: string;
+  collection?: string;
+  fieldPresence: Record<string, boolean>;
+  uris?: Array<{ uri: string; match?: string }>;
+  decryptable: boolean;
+  updatedAt?: string;
+  deletedAt?: string | null;
+}
+
+export function isSourceKindDescriptor(value: unknown): value is SourceKindDescriptor {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const config = row.config;
+  return (
+    typeof row.kind === "string" &&
+    typeof row.requiresBaseUrl === "boolean" &&
+    typeof config === "object" &&
+    config !== null &&
+    Array.isArray((config as Record<string, unknown>).fields)
+  );
+}
+
+export function isSourceItem(value: unknown): value is SourceItem {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.externalRef === "string" &&
+    typeof row.type === "string" &&
+    typeof row.decryptable === "boolean" &&
+    typeof row.fieldPresence === "object" &&
+    row.fieldPresence !== null
   );
 }

@@ -15,6 +15,7 @@ import {
   toSourceRecord,
   updateSource,
 } from "./service";
+import { describeSourceKinds } from "./specs";
 import { validateSourceCreate, validateSourcePatch } from "./validation";
 
 export interface SourceEvents {
@@ -57,6 +58,15 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
     },
   });
 
+  // The console renders a create form from these facts instead of coding
+  // provider fields into the SPA. Static path wins over `/api/sources/:id`.
+  router.add("/api/sources/kinds", {
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      return json({ kinds: describeSourceKinds() });
+    },
+  });
+
   router.add("/api/sources/:id", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
@@ -66,7 +76,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
     PATCH: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
-      const patch = validateSourcePatch(await readJsonObject(req));
+      const patch = validateSourcePatch(row.kind, await readJsonObject(req));
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
       return json(record);
@@ -75,15 +85,12 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
       const force = ctx.url.searchParams.get("force") === "1";
-      let unbound = 0;
-      const result = deps.db.transaction(() => {
-        if (force && deps.onForceUnbind) {
-          unbound = deps.onForceUnbind(row.id);
-        }
-        return deleteSource(deps.db, row, deps.registry);
-      })();
-      deps.events.broadcast({ type: "source.deleted", source: { ...result, unbound } });
-      return json({ ...result, unbound });
+      const result = deleteSource(deps.db, row, deps.registry, {
+        force,
+        onForceUnbind: deps.onForceUnbind,
+      });
+      deps.events.broadcast({ type: "source.deleted", source: result });
+      return json(result);
     },
   });
 

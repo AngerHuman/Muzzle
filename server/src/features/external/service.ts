@@ -1,17 +1,20 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { HttpError } from "../../core/errors";
+import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
   type ProviderRegistry,
   type ProviderSecretMeta,
   type ProviderUri,
   RegistryError,
+  type SourceDirectory,
 } from "../../core/providers/port";
 import {
   deleteSecretRow,
   getSecretRow,
   getSecretRowByKey,
   insertPolicyRow,
+  isSafeFieldName,
   SECRET_TYPES,
   type SecretRecord,
   type SecretType,
@@ -20,7 +23,6 @@ import {
   type UriMatch,
   validateBindPolicy,
 } from "../secrets";
-import { getSource, httpStatusForProvider, listEnabledSourceRows } from "../sources";
 import {
   type BindingView,
   bindingCountsBySource,
@@ -73,7 +75,7 @@ function normalizeUris(uris: ProviderUri[]): Array<{ uri: string; match: UriMatc
 function normalizePresence(meta: ProviderSecretMeta): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   for (const [k, v] of Object.entries(meta.fieldPresence ?? {})) {
-    if (k === "uris") continue;
+    if (!isSafeFieldName(k)) continue;
     out[k] = v === true;
   }
   return out;
@@ -85,11 +87,12 @@ function normalizePresence(meta: ProviderSecretMeta): Record<string, boolean> {
  */
 export async function bindExternalItem(
   db: Database,
+  sources: SourceDirectory,
   sourceId: string,
   body: Record<string, unknown>,
   registry: ProviderRegistry,
 ): Promise<{ secret: SecretRecord; binding: BindingView }> {
-  const source = getSource(db, sourceId);
+  const source = sources.get(sourceId);
   if (!source) throw new HttpError(404, "Source not found.");
 
   const ref = typeof body.externalRef === "string" ? body.externalRef.trim() : "";
@@ -113,9 +116,12 @@ export async function bindExternalItem(
   if (!meta) throw new HttpError(404, `Item "${ref}" was not reported by source "${source.name}".`);
   if (meta.deletedAt) throw new HttpError(409, `Item "${ref}" is in the source's trash.`);
 
+  // The provider's type survives in `provider_item_type`; policy gets `custom`
+  // when the type is outside this vocabulary, so the coercion stays reversible
+  // instead of destroying the only record of what the item is.
   const itemType = (SECRET_TYPES as readonly string[]).includes(meta.type)
     ? (meta.type as SecretType)
-    : "text";
+    : "custom";
 
   const policy = validateBindPolicy(body);
 
@@ -145,6 +151,7 @@ export async function bindExternalItem(
         sourceId: source.id,
         externalRef: ref,
         itemType,
+        providerItemType: meta.type,
         presenceJson: JSON.stringify(normalizePresence(meta)),
         urisJson: JSON.stringify(normalizeUris(meta.uris ?? [])),
         revision: meta.revision ?? null,
@@ -189,10 +196,11 @@ export function unbindAllForSource(db: Database, sourceId: string): number {
 
 export async function syncSourcePresence(
   db: Database,
+  sources: SourceDirectory,
   sourceId: string,
   registry: ProviderRegistry,
 ): Promise<PresenceSyncReport> {
-  if (!getSource(db, sourceId)) {
+  if (!sources.get(sourceId)) {
     throw new HttpError(404, "Source not found.");
   }
   let items: ProviderSecretMeta[];
@@ -231,14 +239,15 @@ export async function syncSourcePresence(
 
 export async function syncAllSourcesPresence(
   db: Database,
+  sources: SourceDirectory,
   registry: ProviderRegistry,
 ): Promise<{ checked: number; failed: number }> {
   let checked = 0;
   let failed = 0;
-  for (const source of listEnabledSourceRows(db)) {
+  for (const source of sources.listEnabled()) {
     if (listBindingsBySource(db, source.id).length === 0) continue;
     try {
-      const report = await syncSourcePresence(db, source.id, registry);
+      const report = await syncSourcePresence(db, sources, source.id, registry);
       checked += report.applied;
     } catch {
       failed += 1;

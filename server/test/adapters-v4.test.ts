@@ -15,7 +15,7 @@ import { createSingleFlight } from "../src/core/providers/singleflight";
 import { bindExternalItem, getBindingView, syncSourcePresence } from "../src/features/external";
 import { createSecret } from "../src/features/secrets/service";
 import { validateSecretCreate } from "../src/features/secrets/validation";
-import { createSource } from "../src/features/sources";
+import { createSource, createSourceDirectory } from "../src/features/sources";
 import { validateSourceCreate } from "../src/features/sources/validation";
 import { listVault, revealFromVault } from "../src/features/vault";
 
@@ -35,7 +35,6 @@ function makeFakeProvider(options: {
   onReveal?: (ref: string) => Promise<ProviderReveal>;
 }): SecretProvider {
   return {
-    kind: "vaultwarden",
     async probe() {
       return { ok: true, status: "unlocked", syncedAt: "2026-11-29T00:00:00.000Z" };
     },
@@ -104,7 +103,7 @@ describe("v4 Policy vs Value separation", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -117,6 +116,7 @@ describe("v4 Policy vs Value separation", () => {
 
       const { secret } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         { externalRef: "item-1", modes: { plain: false, inject: true, rest: false } },
         registry,
@@ -155,7 +155,7 @@ describe("v4 Policy vs Value separation", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -174,6 +174,7 @@ describe("v4 Policy vs Value separation", () => {
 
       const { secret } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         {
           externalRef: "item-1",
@@ -221,7 +222,7 @@ describe("v4 Policy vs Value separation", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -245,6 +246,7 @@ describe("v4 Policy vs Value separation", () => {
 
       const { secret } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         { externalRef: "item-1", modes: { plain: true, inject: true, rest: false } },
         registry,
@@ -351,12 +353,12 @@ describe("v4 security & validation guards", () => {
     ).toThrow(/ext_/u);
   });
 
-  test("vaultwarden source validation requires baseUrl, email, and masterPasswordEnv", () => {
+  test("vaultwarden source validation requires baseUrl, email, and masterPassword", () => {
     expect(() =>
       validateSourceCreate({
         name: "vw",
         kind: "vaultwarden",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
       }),
     ).toThrow(/baseUrl/u);
     expect(() =>
@@ -364,7 +366,7 @@ describe("v4 security & validation guards", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "not-an-email", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "not-an-email", masterPassword: "test-password" },
       }),
     ).toThrow(/email/u);
   });
@@ -373,9 +375,9 @@ describe("v4 security & validation guards", () => {
     const { db, cleanup } = createTestDb();
     try {
       const registry = createProviderRegistry(() => undefined);
-      await expect(syncSourcePresence(db, "src_nonexistent", registry)).rejects.toThrow(
-        /Source not found/u,
-      );
+      await expect(
+        syncSourcePresence(db, createSourceDirectory(db), "src_nonexistent", registry),
+      ).rejects.toThrow(/Source not found/u);
     } finally {
       cleanup();
     }

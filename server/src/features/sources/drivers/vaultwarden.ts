@@ -9,7 +9,9 @@ import type {
   SecretProvider,
 } from "../../../core/providers/port";
 import { sanitizeDiagnostic } from "../../../core/providers/process";
-import type { VaultwardenConfig } from "../types";
+import { createSingleFlight } from "../../../core/providers/singleflight";
+import { defineSpec } from "../driver-spec";
+import { VAULTWARDEN_CONFIG, type VaultwardenConfig } from "./vaultwarden-config";
 import {
   decryptCipherBytes,
   decryptCipherString,
@@ -70,8 +72,6 @@ interface UnlockedKeys {
  * ciphers directly over HTTPS/HTTP.
  */
 export class VaultwardenDriver implements SecretProvider {
-  readonly kind = "vaultwarden" as const;
-
   private readonly baseUrl: string;
   private readonly config: VaultwardenConfig;
   private readonly timeoutMs: number;
@@ -80,6 +80,7 @@ export class VaultwardenDriver implements SecretProvider {
   private token: TokenState | null = null;
   private keys: UnlockedKeys | null = null;
   private kdfParams: KdfParams | null = null;
+  private readonly flight = createSingleFlight();
 
   constructor(options: VaultwardenDriverOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/u, "");
@@ -91,20 +92,16 @@ export class VaultwardenDriver implements SecretProvider {
   private resolveCreds():
     | { ok: true; clientId: string | null; clientSecret: string | null; masterPassword: string }
     | { ok: false; missing: string } {
-    const masterPassword = this.config.masterPasswordEnv
-      ? process.env[this.config.masterPasswordEnv]
-      : this.config.masterPassword;
+    const masterPassword = this.config.masterPassword;
     if (!masterPassword) {
-      return { ok: false, missing: this.config.masterPasswordEnv ?? "masterPassword" };
+      return { ok: false, missing: "masterPassword" };
     }
-    if (this.config.clientIdEnv && this.config.clientSecretEnv) {
-      const clientId = process.env[this.config.clientIdEnv];
-      if (!clientId) return { ok: false, missing: this.config.clientIdEnv };
-      const clientSecret = process.env[this.config.clientSecretEnv];
-      if (!clientSecret) return { ok: false, missing: this.config.clientSecretEnv };
-      return { ok: true, clientId, clientSecret, masterPassword };
-    }
-    return { ok: true, clientId: null, clientSecret: null, masterPassword };
+    return {
+      ok: true,
+      clientId: this.config.clientId ?? null,
+      clientSecret: this.config.clientSecret ?? null,
+      masterPassword,
+    };
   }
 
   private async fetchJson(
@@ -119,6 +116,7 @@ export class VaultwardenDriver implements SecretProvider {
     try {
       res = await fetch(`${this.baseUrl}${path}`, {
         ...init,
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {
@@ -142,15 +140,16 @@ export class VaultwardenDriver implements SecretProvider {
 
     const contentLength = Number(res.headers.get("content-length") ?? "0");
     if (contentLength > this.outputCapBytes) {
+      await res.body?.cancel().catch(() => undefined);
       return { ok: false, error: "size", detail: `response exceeded ${this.outputCapBytes} bytes` };
     }
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength > this.outputCapBytes) {
+    const body = await readCappedBody(res, this.outputCapBytes);
+    if (body === null) {
       return { ok: false, error: "size", detail: `response exceeded ${this.outputCapBytes} bytes` };
     }
 
-    const text = buf.toString("utf8");
+    const text = body.toString("utf8");
     if (res.status === 401 || res.status === 403) {
       return {
         ok: false,
@@ -352,7 +351,8 @@ export class VaultwardenDriver implements SecretProvider {
         privDer.fill(0);
       }
 
-      if (this.keys) this.clearKeys();
+      // Atomically swap `this.keys` without zeroing the previous buffers: an
+      // in-flight decrypt may still hold a reference to them.
       this.keys = { userKey, orgKeys };
       return { ok: true, keys: this.keys };
     } catch (error) {
@@ -375,21 +375,25 @@ export class VaultwardenDriver implements SecretProvider {
   > {
     if (this.keys) return { ok: true, keys: this.keys };
 
-    const kdf = await this.ensureKdf(creds);
-    if (!kdf.ok) return kdf;
+    return this.flight.run("unlock", async () => {
+      if (this.keys) return { ok: true, keys: this.keys };
 
-    const sync = await this.authedGet("/api/sync", creds);
-    if (!sync.ok) return sync;
+      const kdf = await this.ensureKdf(creds);
+      if (!kdf.ok) return kdf;
 
-    const data = sync.data as Record<string, unknown>;
-    const profile = (data.profile ?? data.Profile) as Record<string, unknown> | undefined;
-    if (!profile || typeof profile !== "object") {
-      return { ok: false, error: "invalid_response", detail: "sync response missing profile" };
-    }
+      const sync = await this.authedGet("/api/sync", creds);
+      if (!sync.ok) return sync;
 
-    const unlocked = this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
-    if (!unlocked.ok) return unlocked;
-    return { ok: true, keys: unlocked.keys, syncData: data };
+      const data = sync.data as Record<string, unknown>;
+      const profile = (data.profile ?? data.Profile) as Record<string, unknown> | undefined;
+      if (!profile || typeof profile !== "object") {
+        return { ok: false, error: "invalid_response", detail: "sync response missing profile" };
+      }
+
+      const unlocked = this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
+      if (!unlocked.ok) return unlocked;
+      return { ok: true, keys: unlocked.keys, syncData: data };
+    });
   }
 
   private decryptOpt(value: unknown, key: SymmetricKey): string | undefined {
@@ -537,7 +541,7 @@ export class VaultwardenDriver implements SecretProvider {
         ok: false,
         status: "upstream_auth",
         syncedAt: null,
-        detail: `environment variable ${creds.missing} is not set`,
+        detail: `config field ${creds.missing} is not set`,
       };
     }
 
@@ -553,7 +557,7 @@ export class VaultwardenDriver implements SecretProvider {
     if (!creds.ok) {
       return {
         error: "upstream_auth",
-        detail: `environment variable ${creds.missing} is not set`,
+        detail: `config field ${creds.missing} is not set`,
       };
     }
 
@@ -585,7 +589,7 @@ export class VaultwardenDriver implements SecretProvider {
     if (!creds.ok) {
       return {
         error: "upstream_auth",
-        detail: `environment variable ${creds.missing} is not set`,
+        detail: `config field ${creds.missing} is not set`,
       };
     }
 
@@ -638,3 +642,51 @@ export class VaultwardenDriver implements SecretProvider {
     this.kdfParams = null;
   }
 }
+
+/** Streams a Response body up to `capBytes`; cancels and returns null on overflow. */
+async function readCappedBody(res: Response, capBytes: number): Promise<Buffer | null> {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      size += value.byteLength;
+      if (size > capBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, size);
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return null;
+  }
+}
+
+/**
+ * The same driver, as data: what its config looks like, what must never cross
+ * the wire, and how to build one. Written here rather than in the registry so
+ * everything about this provider sits in one folder; the registry only maps the
+ * kind to this object.
+ */
+export const VAULTWARDEN_SPEC = defineSpec<VaultwardenConfig, typeof VAULTWARDEN_CONFIG>({
+  schema: VAULTWARDEN_CONFIG,
+  requiresBaseUrl: true,
+  build({ baseUrl, config, server, maxConcurrent }) {
+    if (!baseUrl) throw new Error("A vaultwarden source requires a base URL.");
+    return {
+      provider: new VaultwardenDriver({
+        baseUrl,
+        config,
+        timeoutMs: server.sourceTimeoutMs,
+        outputCapBytes: server.sourceOutputCapBytes,
+      }),
+      maxConcurrent,
+    };
+  },
+});

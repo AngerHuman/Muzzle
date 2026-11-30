@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { cleanup, render } from "../../test/render";
-import type { SourceSummary } from "../shared/types";
+import type { SourceKindDescriptor, SourceSummary } from "../shared/types";
 import { SourcesPage } from "./SourcesPage";
 
 const realFetch = globalThis.fetch;
@@ -16,10 +16,32 @@ function json(body: unknown, status = 200): Response {
 }
 
 /** Stubs `GET /api/sources` with the wire envelope, or with a refusal. */
+const KIND: SourceKindDescriptor = {
+  kind: "vaultwarden",
+  requiresBaseUrl: true,
+  config: {
+    fields: [
+      { name: "email", type: "email", required: true, label: "Account email" },
+      {
+        name: "masterPasswordEnv",
+        type: "env",
+        required: false,
+        label: "Master password env var",
+        hint: "Environment variable holding the master password.",
+      },
+    ],
+    together: [],
+    atLeastOneOf: ["masterPassword", "masterPasswordEnv"],
+  },
+};
+
 function stubSources(rows: SourceSummary[] | null, failure?: { status: number; body: unknown }) {
   const calls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    calls.push(String(input));
+    const url = String(input);
+    calls.push(url);
+    // The console renders its create form from the server's descriptors.
+    if (url.endsWith("/api/sources/kinds")) return json({ kinds: [KIND] });
     if (failure) return json(failure.body, failure.status);
     return json({ sources: rows ?? [] });
   }) as typeof fetch;
@@ -30,18 +52,24 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
   return {
     id: "src_1",
     name: "home-vault",
-    kind: "bitwarden-cli",
+    kind: "vaultwarden",
+    baseUrl: "https://vault.example.com/",
     enabled: true,
     decryptable: true,
-    lastSyncAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+    freshness: { mode: "op", syncedAt: new Date(Date.now() - 3 * 3_600_000).toISOString() },
+    refreshTtlMs: null,
+    maxConcurrent: 4,
     lastError: null,
-    credentialRef: "BW_SESSION",
+    credentialRef: "VW_MASTER_PW",
     config: {
-      cliPath: "/usr/local/bin/bw",
-      appDataDir: "/var/lib/muzzle/bw/home-vault",
+      email: "ops@example.com",
+      hasMasterPassword: true,
       timeoutMs: 15_000,
       outputCapBytes: 4_194_304,
     },
+    status: "ready",
+    createdAt: "2026-11-29T00:00:00.000Z",
+    updatedAt: "2026-11-29T00:00:00.000Z",
     ...overrides,
   };
 }
@@ -67,17 +95,25 @@ describe("SourcesPage", () => {
     const row = container.querySelector("tbody tr");
     const text = row?.textContent ?? "";
     expect(text).toContain("home-vault");
-    expect(text).toContain("bitwarden-cli");
+    expect(text).toContain("vaultwarden");
     expect(text).toContain("3h ago");
     // The credential column is an env variable name, never its value.
-    expect(row?.querySelector(".token-badge")?.textContent).toBe("BW_SESSION");
-    // One plain read: the column is a name from the list, not a probed value.
-    expect(calls).toEqual(["/api/sources"]);
+    expect(row?.querySelector(".token-badge")?.textContent).toBe("VW_MASTER_PW");
+    // Two plain reads: the list, plus the descriptors that drive the form. The
+    // credential column stays a name from storage, never a probed value.
+    expect(calls).toEqual(["/api/sources", "/api/sources/kinds"]);
   });
 
   test("a source that cannot be read and one disabled are both visible", async () => {
     stubSources([
-      source({ id: "src_2", name: "shared", enabled: false, decryptable: false, lastSyncAt: null }),
+      source({
+        id: "src_2",
+        name: "shared",
+        enabled: false,
+        decryptable: false,
+        status: "disabled",
+        freshness: { mode: "op", syncedAt: null },
+      }),
     ]);
     const { container } = await renderPage();
 
@@ -98,8 +134,9 @@ describe("SourcesPage", () => {
     stubSources([source({ lastError: "upstream_auth: BW_SESSION is not set" })]);
     const { container } = await renderPage();
 
-    // Column 6 is the error cell; the sync age sits in column 5.
-    const cell = container.querySelector("tbody tr td:nth-child(6) span");
+    // Columns: source, kind, enabled, decryptable, status, last sync, error,
+    // credential. The error cell is the seventh.
+    const cell = container.querySelector("tbody tr td:nth-child(7) span");
     expect(cell?.textContent).toBe("upstream_auth: BW_SESSION is not set");
     expect(cell?.getAttribute("title")).toBe("upstream_auth: BW_SESSION is not set");
   });
@@ -112,9 +149,38 @@ describe("SourcesPage", () => {
     expect(empty?.textContent).toContain("No sources configured");
     expect(empty?.textContent).toContain("POST /api/sources");
     expect(container.querySelector(".page-head__actions button")?.textContent).toContain(
-      "Add Vaultwarden",
+      "Add source",
     );
     expect(container.querySelector(".empty-state__action")).toBeNull();
+  });
+
+  test("the create form renders the fields the server describes", async () => {
+    stubSources([]);
+    const { container } = await renderPage();
+
+    const addButton = Array.from(container.querySelectorAll(".page-head__actions button")).find(
+      (button) => button.textContent?.includes("Add source"),
+    );
+    addButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await settle();
+
+    const labels = Array.from(container.querySelectorAll(".field__label")).map(
+      (label) => label.textContent ?? "",
+    );
+    expect(labels).toEqual([
+      "Name",
+      "Kind",
+      "Server URL",
+      "Account email",
+      "Master password env var",
+    ]);
+    // The hint the server sent is the input's placeholder, not a web-side copy.
+    const envInput = Array.from(container.querySelectorAll(".field input")).find(
+      (input) =>
+        (input as HTMLInputElement).placeholder ===
+        "Environment variable holding the master password.",
+    );
+    expect(envInput).toBeDefined();
   });
 
   test("a refused read is an error, not an empty table", async () => {

@@ -1,9 +1,10 @@
+export type { SourceKindDescriptor, SourceKindSpec } from "./driver-spec";
 export { registerSourceRoutes } from "./routes";
 export {
   createSource,
+  createSourceDirectory,
   deleteSource,
   getSource,
-  httpStatusForProvider,
   listCredentialRefs,
   listEnabledSourceRows,
   listSourceItems,
@@ -15,5 +16,13 @@ export {
   toSourceRecord,
   updateSource,
 } from "./service";
+export { describeSourceKinds, SOURCE_SPECS, specFor } from "./specs";
 export { createSourceSyncTimer, type SourceSyncTimer } from "./sync";
-export type { SourceKind, SourceRecord, SourceRow, VaultwardenConfig } from "./types";
+export type {
+  SourceDriverConfig,
+  SourceKind,
+  SourceRecord,
+  SourceRow,
+  VaultwardenConfig,
+} from "./types";
+export { validateSourceCreate, validateSourcePatch } from "./validation";

@@ -8,6 +8,8 @@ import type {
   SecretDraft,
   SecretRecord,
   SessionUser,
+  SourceItem,
+  SourceKindDescriptor,
   SourceSummary,
 } from "./shared/types";
 import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
@@ -220,26 +222,57 @@ export async function listSources(): Promise<SourceSummary[]> {
   return Array.isArray(payload?.sources) ? payload.sources : [];
 }
 
-export interface CreateVaultwardenSourceInput {
-  name: string;
-  baseUrl: string;
-  email: string;
-  masterPassword: string;
+/**
+ * Every supported kind with the config it expects. The page renders its create
+ * form from this, so the SPA holds no provider-specific field lists.
+ */
+export async function listSourceKinds(): Promise<SourceKindDescriptor[]> {
+  const payload = await request<{ kinds?: SourceKindDescriptor[] }>("/api/sources/kinds");
+  return Array.isArray(payload?.kinds) ? payload.kinds : [];
 }
 
-export function createSource(input: CreateVaultwardenSourceInput): Promise<SourceSummary> {
+export interface CreateSourceInput {
+  name: string;
+  kind: string;
+  baseUrl?: string | null;
+  config: Record<string, unknown>;
+}
+
+export function createSource(input: CreateSourceInput): Promise<SourceSummary> {
   return request<SourceSummary>("/api/sources", {
     method: "POST",
     body: JSON.stringify({
       name: input.name,
-      kind: "vaultwarden",
-      baseUrl: input.baseUrl,
-      config: {
-        email: input.email,
-        masterPassword: input.masterPassword,
-      },
+      kind: input.kind,
+      ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+      config: input.config,
     }),
   });
+}
+
+/** Items a source reports; each carries the fields it is willing to serve. */
+export async function listSourceItems(sourceId: string): Promise<SourceItem[]> {
+  const payload = await request<{ items?: SourceItem[] }>(
+    `/api/sources/${encodeURIComponent(sourceId)}/items`,
+  );
+  return Array.isArray(payload?.items) ? payload.items : [];
+}
+
+export interface BindSourceItemInput {
+  externalRef: string;
+  key?: string;
+  modes?: { plain: boolean; inject: boolean; rest: boolean };
+  note?: string;
+}
+
+export function bindSourceItem(
+  sourceId: string,
+  input: BindSourceItemInput,
+): Promise<{ secret: unknown; binding: unknown }> {
+  return request<{ secret: unknown; binding: unknown }>(
+    `/api/sources/${encodeURIComponent(sourceId)}/bind`,
+    { method: "POST", body: JSON.stringify(input) },
+  );
 }
 
 export function probeSource(id: string): Promise<SourceSummary> {

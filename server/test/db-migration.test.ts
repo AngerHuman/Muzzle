@@ -219,3 +219,151 @@ describe("ops window schema guard", () => {
     db.close();
   });
 });
+
+describe("source kinds migration", () => {
+  /**
+   * A database from the build whose CHECK enumerated the supported providers:
+   * the old table, a legacy kind with no driver, a live binding child row, and
+   * no `provider_item_type` column.
+   */
+  function createCheckLayoutDatabase(path: string, options: { strayTable?: boolean } = {}): void {
+    const db = openDatabase(path);
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.exec(`
+      DROP TABLE secret_sources;
+      CREATE TABLE secret_sources (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        kind TEXT NOT NULL CHECK (kind IN ('bitwarden-cli','http','vaultwarden')),
+        base_url TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        credential_ref TEXT,
+        refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
+        refresh_ttl_ms INTEGER,
+        max_concurrent INTEGER NOT NULL DEFAULT 4,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+        decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
+        last_sync_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO secret_sources (id, name, kind, base_url, config_json, created_at, updated_at)
+      VALUES ('src_old', 'legacy', 'bitwarden-cli', 'https://legacy.example.com/', '{}',
+              '2026-01-01', '2026-01-01');
+
+      INSERT INTO secrets (id, key, type, plain, inject, rest, allowed_domains, allowed_bins,
+                           note, created_at, updated_at)
+      VALUES ('sec_1', 'ext_legacy', 'text', 1, 1, 1, '[]', '[]', '', '2026-01-01', '2026-01-01');
+      INSERT INTO secret_bindings (secret_id, source_id, external_ref, item_type, presence_json,
+                                   uris_json, revision, created_at, updated_at)
+      VALUES ('sec_1', 'src_old', 'item-1', 'text', '{"value":true}', '[]', 'rev-1',
+              '2026-01-01', '2026-01-01');
+
+      ALTER TABLE secret_bindings DROP COLUMN provider_item_type;
+    `);
+    if (options.strayTable) {
+      db.exec("CREATE TABLE secret_sources_new (id TEXT)");
+    }
+    db.close();
+  }
+
+  test("rebuilds the CHECK layout, keeps the row and its child, and enforces the reference table", () => {
+    const path = tempDbPath();
+    createCheckLayoutDatabase(path);
+
+    const db = openDatabase(path);
+    try {
+      const ddl = (
+        db.query("SELECT sql FROM sqlite_master WHERE name = 'secret_sources'").get() as {
+          sql: string;
+        }
+      ).sql;
+      // The provider list is gone; the kind now references a table of kinds.
+      expect(ddl).not.toContain("CHECK (kind IN");
+      expect(ddl).toContain("REFERENCES source_kinds");
+
+      // The row and its binding survived the rebuild.
+      expect(db.query("SELECT id, kind FROM secret_sources").get()).toEqual({
+        id: "src_old",
+        kind: "bitwarden-cli",
+      });
+      expect(
+        db.query("SELECT source_id, external_ref, revision FROM secret_bindings").get(),
+      ).toEqual({ source_id: "src_old", external_ref: "item-1", revision: "rev-1" });
+      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+
+      // The legacy kind was registered during the rebuild, so status can report
+      // `no_driver` instead of the row disappearing.
+      const kinds = (db.query("SELECT kind FROM source_kinds").all() as { kind: string }[]).map(
+        (entry) => entry.kind,
+      );
+      expect(kinds).toContain("bitwarden-cli");
+
+      // A raw insert with an unregistered kind is refused by the foreign key.
+      expect(() =>
+        db
+          .query(
+            `INSERT INTO secret_sources (id, name, kind, config_json, created_at, updated_at)
+             VALUES ('src_bad', 'bad', 'no-such-provider', '{}', '2026-01-01', '2026-01-01')`,
+          )
+          .run(),
+      ).toThrow(/FOREIGN KEY/i);
+    } finally {
+      db.close();
+    }
+
+    // Second start: the migration is behind us and must not duplicate anything.
+    const again = openDatabase(path);
+    try {
+      expect(
+        (again.query("SELECT COUNT(*) AS n FROM secret_sources").get() as { n: number }).n,
+      ).toBe(1);
+      expect((again.query("SELECT COUNT(*) AS n FROM source_kinds").get() as { n: number }).n).toBe(
+        1,
+      );
+      expect(again.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      again.close();
+    }
+  });
+
+  test("a leftover rebuild table does not brick the next start", () => {
+    const path = tempDbPath();
+    createCheckLayoutDatabase(path, { strayTable: true });
+
+    const db = openDatabase(path);
+    try {
+      expect(db.query("SELECT kind FROM secret_sources").get()).toEqual({ kind: "bitwarden-cli" });
+      expect(
+        (db.query("SELECT name FROM sqlite_master WHERE name = 'secret_sources_new'").get() as {
+          name: string;
+        } | null) ?? null,
+      ).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("bindings from an older build gain the raw provider item type", () => {
+    const path = tempDbPath();
+    // Start from a database that predates the column, so the ADD COLUMN branch
+    // actually runs (a fresh database gets it from CREATE TABLE).
+    const first = openDatabase(path);
+    first.exec("ALTER TABLE secret_bindings DROP COLUMN provider_item_type");
+    first.close();
+
+    const db = openDatabase(path);
+    try {
+      const columns = (
+        db.query("PRAGMA table_info(secret_bindings)").all() as { name: string }[]
+      ).map((column) => column.name);
+      expect(columns).toContain("provider_item_type");
+      expect(db.query("SELECT value FROM schema_meta WHERE key = 'version'").get()).toEqual({
+        value: "1",
+      });
+    } finally {
+      db.close();
+    }
+  });
+});
