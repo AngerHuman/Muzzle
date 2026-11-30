@@ -52,6 +52,11 @@ export function deriveMasterKey(
   return pbkdf2Sync(Buffer.from(password, "utf8"), Buffer.from(salt, "utf8"), iterations, 32, "sha256");
 }
 
+/** Derives the Base64 Master Password Hash used by Bitwarden's password grant. */
+export function deriveMasterPasswordHash(masterKey: Buffer, password: string): string {
+  return pbkdf2Sync(masterKey, Buffer.from(password, "utf8"), 1, 32, "sha256").toString("base64");
+}
+
 /** Stretches a 32-byte Master Key into a 64-byte SymmetricKey (32B enc + 32B mac). */
 export function stretchMasterKey(masterKey: Buffer): SymmetricKey {
   return {

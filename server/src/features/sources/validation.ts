@@ -195,8 +195,19 @@ export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
     }
     return val as string;
   };
-  const clientIdEnv = reqEnv("clientIdEnv");
-  const clientSecretEnv = reqEnv("clientSecretEnv");
+  const optEnv = (field: string): string | undefined => {
+    const val = config[field];
+    if (val === undefined || val === null || val === "") return undefined;
+    if (typeof val !== "string" || !ENV_NAME_RE.test(val)) {
+      invalid(`Field "config.${field}" must be an environment variable name.`);
+    }
+    return val as string;
+  };
+  const clientIdEnv = optEnv("clientIdEnv");
+  const clientSecretEnv = optEnv("clientSecretEnv");
+  if ((clientIdEnv && !clientSecretEnv) || (!clientIdEnv && clientSecretEnv)) {
+    invalid('Provide both "config.clientIdEnv" and "config.clientSecretEnv", or neither.');
+  }
   const masterPasswordEnv = reqEnv("masterPasswordEnv");
 
   let timeoutMs: number | undefined;
@@ -227,8 +238,8 @@ export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
 
   return {
     email: (config.email as string).trim(),
-    clientIdEnv,
-    clientSecretEnv,
+    ...(clientIdEnv ? { clientIdEnv } : {}),
+    ...(clientSecretEnv ? { clientSecretEnv } : {}),
     masterPasswordEnv,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(outputCapBytes !== undefined ? { outputCapBytes } : {}),

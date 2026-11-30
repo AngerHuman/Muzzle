@@ -14,6 +14,7 @@ import {
   decryptCipherBytes,
   decryptCipherString,
   deriveMasterKey,
+  deriveMasterPasswordHash,
   type KdfParams,
   stretchMasterKey,
   type SymmetricKey,
@@ -88,15 +89,18 @@ export class VaultwardenDriver implements SecretProvider {
   }
 
   private resolveCreds():
-    | { ok: true; clientId: string; clientSecret: string; masterPassword: string }
+    | { ok: true; clientId: string | null; clientSecret: string | null; masterPassword: string }
     | { ok: false; missing: string } {
-    const clientId = process.env[this.config.clientIdEnv];
-    if (!clientId) return { ok: false, missing: this.config.clientIdEnv };
-    const clientSecret = process.env[this.config.clientSecretEnv];
-    if (!clientSecret) return { ok: false, missing: this.config.clientSecretEnv };
     const masterPassword = process.env[this.config.masterPasswordEnv];
     if (!masterPassword) return { ok: false, missing: this.config.masterPasswordEnv };
-    return { ok: true, clientId, clientSecret, masterPassword };
+    if (this.config.clientIdEnv && this.config.clientSecretEnv) {
+      const clientId = process.env[this.config.clientIdEnv];
+      if (!clientId) return { ok: false, missing: this.config.clientIdEnv };
+      const clientSecret = process.env[this.config.clientSecretEnv];
+      if (!clientSecret) return { ok: false, missing: this.config.clientSecretEnv };
+      return { ok: true, clientId, clientSecret, masterPassword };
+    }
+    return { ok: true, clientId: null, clientSecret: null, masterPassword };
   }
 
   private async fetchJson(
@@ -162,22 +166,44 @@ export class VaultwardenDriver implements SecretProvider {
   }
 
   private async ensureToken(
-    creds: { clientId: string; clientSecret: string; masterPassword: string },
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
     forceRefresh = false,
   ): Promise<{ ok: true; accessToken: string } | { ok: false; error: ProviderError; detail: string }> {
     if (!forceRefresh && this.token && Date.now() < this.token.expiresAtMs) {
       return { ok: true, accessToken: this.token.accessToken };
     }
 
-    const form = new URLSearchParams({
-      grant_type: "client_credentials",
-      scope: "api",
-      client_id: creds.clientId,
-      client_secret: creds.clientSecret,
-      device_type: "21",
-      device_identifier: "muzzle-gateway",
-      device_name: "muzzle",
-    });
+    let form: URLSearchParams;
+    const redacts = [creds.masterPassword];
+    if (creds.clientId && creds.clientSecret) {
+      redacts.push(creds.clientId, creds.clientSecret);
+      form = new URLSearchParams({
+        grant_type: "client_credentials",
+        scope: "api",
+        client_id: creds.clientId,
+        client_secret: creds.clientSecret,
+        device_type: "21",
+        device_identifier: "muzzle-gateway",
+        device_name: "muzzle",
+      });
+    } else {
+      const kdf = await this.ensureKdf(creds);
+      if (!kdf.ok) return kdf;
+      const masterKey = deriveMasterKey(creds.masterPassword, this.config.email, kdf.kdf);
+      const pwHash = deriveMasterPasswordHash(masterKey, creds.masterPassword);
+      masterKey.fill(0);
+      redacts.push(pwHash);
+      form = new URLSearchParams({
+        grant_type: "password",
+        scope: "api offline_access",
+        client_id: "web",
+        username: this.config.email,
+        password: pwHash,
+        deviceType: "21",
+        deviceIdentifier: "muzzle-gateway",
+        deviceName: "muzzle",
+      });
+    }
 
     const res = await this.fetchJson(
       "/identity/connect/token",
@@ -186,7 +212,7 @@ export class VaultwardenDriver implements SecretProvider {
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: form.toString(),
       },
-      [creds.clientId, creds.clientSecret, creds.masterPassword],
+      redacts,
     );
     if (!res.ok) return res;
 
@@ -203,7 +229,7 @@ export class VaultwardenDriver implements SecretProvider {
   }
 
   private async ensureKdf(
-    creds: { clientId: string; clientSecret: string; masterPassword: string },
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
   ): Promise<{ ok: true; kdf: KdfParams } | { ok: false; error: ProviderError; detail: string }> {
     if (this.kdfParams) return { ok: true, kdf: this.kdfParams };
 
@@ -214,7 +240,7 @@ export class VaultwardenDriver implements SecretProvider {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ email: this.config.email }),
       },
-      [creds.clientId, creds.clientSecret, creds.masterPassword],
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword],
     );
     if (!res.ok) return res;
 
@@ -233,7 +259,7 @@ export class VaultwardenDriver implements SecretProvider {
 
   private async authedGet(
     path: string,
-    creds: { clientId: string; clientSecret: string; masterPassword: string },
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
   ) {
     const tok = await this.ensureToken(creds);
     if (!tok.ok) return tok;
@@ -241,7 +267,7 @@ export class VaultwardenDriver implements SecretProvider {
     const first = await this.fetchJson(
       path,
       { headers: { authorization: `Bearer ${tok.accessToken}` } },
-      [creds.clientId, creds.clientSecret, creds.masterPassword, tok.accessToken],
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, tok.accessToken],
     );
     if (first.ok || first.status !== 401) return first;
 
@@ -251,7 +277,7 @@ export class VaultwardenDriver implements SecretProvider {
     return this.fetchJson(
       path,
       { headers: { authorization: `Bearer ${refreshed.accessToken}` } },
-      [creds.clientId, creds.clientSecret, creds.masterPassword, refreshed.accessToken],
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, refreshed.accessToken],
     );
   }
 
@@ -314,7 +340,7 @@ export class VaultwardenDriver implements SecretProvider {
   }
 
   private async ensureUnlocked(
-    creds: { clientId: string; clientSecret: string; masterPassword: string },
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
   ): Promise<
     | { ok: true; keys: UnlockedKeys; syncData?: Record<string, unknown> }
     | { ok: false; error: ProviderError; detail: string }
@@ -368,8 +394,8 @@ export class VaultwardenDriver implements SecretProvider {
         : typeof item.OrganizationId === "string"
           ? item.OrganizationId
           : null;
-    const key = orgId ? keys.orgKeys.get(orgId) : keys.userKey;
-    if (!key) {
+    const baseKey = orgId ? keys.orgKeys.get(orgId) : keys.userKey;
+    if (!baseKey) {
       return {
         fields: {},
         meta: {
@@ -380,6 +406,30 @@ export class VaultwardenDriver implements SecretProvider {
           decryptable: false,
         },
       };
+    }
+
+    // Modern Bitwarden/Vaultwarden clients wrap each cipher in its own per-item
+    // 64-byte symmetric key (`cipher.key`), encrypted under `userKey` or `orgKey`.
+    let key = baseKey;
+    let ownedItemKey: SymmetricKey | null = null;
+    const cipherKeyStr =
+      typeof item.key === "string" ? item.key : typeof item.Key === "string" ? item.Key : null;
+    if (cipherKeyStr) {
+      try {
+        ownedItemKey = unlockUserKey(cipherKeyStr, baseKey);
+        key = ownedItemKey;
+      } catch {
+        return {
+          fields: {},
+          meta: {
+            externalRef: id,
+            type,
+            fieldPresence: {},
+            deletedAt: null,
+            decryptable: false,
+          },
+        };
+      }
     }
 
     const fields: Record<string, string> = {};
@@ -434,6 +484,8 @@ export class VaultwardenDriver implements SecretProvider {
         : typeof item.DeletedDate === "string"
           ? item.DeletedDate
           : null;
+
+    if (ownedItemKey) zeroSymmetricKey(ownedItemKey);
 
     return {
       fields,
