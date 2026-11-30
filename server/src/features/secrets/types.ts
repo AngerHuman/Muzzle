@@ -11,7 +11,7 @@ export interface SecretModes {
  * the single-field types (text, note) have an implicit `value` field; multi-
  * field types (login, card) require the caller to name the field explicitly.
  */
-export const SECRET_TYPES = ["text", "login", "card", "note"] as const;
+export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
 /** Bitwarden UriMatchType strategies for login entries (0=default … 5=never). */
@@ -47,6 +47,9 @@ export type SecretData =
 export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = {
   text: ["value"],
   note: ["value"],
+  // A bound item whose provider type is not in this vocabulary: its readable
+  // fields come from the binding's presence map, never from a local list.
+  custom: [],
   login: ["username", "password", "totp", "uris"],
   card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
 };

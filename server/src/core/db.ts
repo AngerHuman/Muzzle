@@ -33,6 +33,32 @@ CREATE INDEX IF NOT EXISTS idx_ops_log_ts ON ops_log(ts);
 CREATE INDEX IF NOT EXISTS idx_ops_log_exclave_id ON ops_log(exclave_id, id DESC);
 `;
 
+/**
+ * `secret_sources` in its current layout: `kind` references `source_kinds`
+ * rather than a CHECK that names providers, so a new provider is a row and not
+ * a schema rebuild. The rebuild in `migrateSourceKindsTable` uses the same
+ * builder, so the migrated table cannot drift from a fresh one.
+ */
+function secretSourcesDdl(table: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${table} (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL REFERENCES source_kinds(kind),
+  base_url TEXT,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  credential_ref TEXT,
+  refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
+  refresh_ttl_ms INTEGER,
+  max_concurrent INTEGER NOT NULL DEFAULT 4,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
+  last_sync_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);`;
+}
+
 const SCHEMA = `
 -- Policy layer: Muzzle's own authority (key, type, modes, scopes, note).
 -- Values never live here: a key's value lives either in \`secret_values\`
@@ -59,24 +85,23 @@ CREATE TABLE IF NOT EXISTS secret_values (
   updated_at TEXT NOT NULL
 );
 
--- External secret sources (e.g. Bitwarden CLI).
-CREATE TABLE IF NOT EXISTS secret_sources (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  kind TEXT NOT NULL CHECK (kind IN ('bitwarden-cli','http','vaultwarden')),
-  base_url TEXT,
-  config_json TEXT NOT NULL DEFAULT '{}',
-  credential_ref TEXT,
-  refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
-  refresh_ttl_ms INTEGER,
-  max_concurrent INTEGER NOT NULL DEFAULT 4,
-  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
-  decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
-  last_sync_at TEXT,
-  last_error TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+-- Provider kinds this database has seen. A row, not a CHECK: adding a provider
+-- used to mean rebuilding the secret_sources table, which is why every new
+-- provider carried a migration. The foreign key still rejects an unknown kind
+-- written by raw SQL or an older binary.
+CREATE TABLE IF NOT EXISTS source_kinds (
+  kind TEXT PRIMARY KEY
 );
+
+-- Schema bookkeeping, so a future irreversible migration can be detected
+-- instead of guessed by introspecting columns.
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- External secret sources (e.g. Bitwarden CLI, Vaultwarden).
+${secretSourcesDdl("secret_sources")}
 
 -- External value bindings: links a policy row in \`secrets\` to an upstream item.
 -- Values are never written here — only presence, URIs, and revision metadata.
@@ -84,7 +109,11 @@ CREATE TABLE IF NOT EXISTS secret_bindings (
   secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
   source_id TEXT NOT NULL REFERENCES secret_sources(id) ON DELETE RESTRICT,
   external_ref TEXT NOT NULL,
+  -- Policy projection: what the closed secret-type vocabulary allows.
   item_type TEXT NOT NULL,
+  -- What the provider actually reported. Kept so a coercion at bind time stays
+  -- reversible; policy never reads it.
+  provider_item_type TEXT,
   presence_json TEXT NOT NULL DEFAULT '{}',
   uris_json TEXT NOT NULL DEFAULT '[]',
   revision TEXT,
@@ -287,6 +316,65 @@ function migrateOpsLogTable(db: Database): void {
   db.exec("DROP TABLE ops_log;");
 }
 
+const SECRET_SOURCES_COLUMNS =
+  "id,name,kind,base_url,config_json,credential_ref,refresh_mode,refresh_ttl_ms," +
+  "max_concurrent,enabled,decryptable,last_sync_at,last_error,created_at,updated_at";
+
+/**
+ * Rewrites `secret_sources` when it was created with the CHECK that named
+ * providers. SQLite cannot alter a constraint, so the table is rebuilt: foreign
+ * keys off (a no-op inside a transaction, hence outside `BEGIN`), rebuild and
+ * rename inside one transaction, then verify the child rows still resolve.
+ *
+ * Kinds are registered from the rows themselves before the copy, so a kind whose
+ * driver this build no longer has survives as `no_driver` instead of vanishing.
+ */
+function migrateSourceKindsTable(db: Database): void {
+  const schema = db
+    .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources'")
+    .get() as { sql: string } | null;
+  if (!schema || !schema.sql.includes("CHECK (kind IN")) return;
+
+  db.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    db.exec("BEGIN;");
+    db.exec("CREATE TABLE IF NOT EXISTS source_kinds (kind TEXT PRIMARY KEY);");
+    db.exec("INSERT OR IGNORE INTO source_kinds (kind) SELECT DISTINCT kind FROM secret_sources;");
+    // A half-finished earlier attempt can leave this name behind; recreating
+    // over it would fail on a column mismatch and brick every start.
+    db.exec("DROP TABLE IF EXISTS secret_sources_new;");
+    db.exec(secretSourcesDdl("secret_sources_new"));
+    db.exec(
+      `INSERT INTO secret_sources_new (${SECRET_SOURCES_COLUMNS})
+       SELECT ${SECRET_SOURCES_COLUMNS} FROM secret_sources;`,
+    );
+    db.exec("DROP TABLE secret_sources;");
+    db.exec("ALTER TABLE secret_sources_new RENAME TO secret_sources;");
+    db.exec("COMMIT;");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {
+      // The transaction may not have started; the original error is the useful one.
+    }
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+
+  const violations = db.query("PRAGMA foreign_key_check").all();
+  if (violations.length > 0) {
+    throw new Error("secret_sources migration left unresolved foreign keys");
+  }
+}
+
+/** Adds the raw provider item type to bindings created before it existed. */
+function migrateSecretBindingsTable(db: Database): void {
+  if (!tableNames(db).has("secret_bindings")) return;
+  if (columnNames(db, "secret_bindings").has("provider_item_type")) return;
+  db.exec("ALTER TABLE secret_bindings ADD COLUMN provider_item_type TEXT;");
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -298,8 +386,11 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA busy_timeout = 5000;");
   migrateExclavesTable(db);
   migrateOpsLogTable(db);
+  migrateSourceKindsTable(db);
   db.exec(SCHEMA);
   migrateSecretsTable(db);
+  migrateSecretBindingsTable(db);
+  db.exec("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '1');");
   return db;
 }
 

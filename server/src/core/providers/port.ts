@@ -112,3 +112,27 @@ export interface ProviderRegistry {
   invalidate(sourceId: string): void;
   dispose(): void;
 }
+
+/**
+ * What a feature may learn about a secret source without owning the table.
+ *
+ * `features/external` needs to resolve a source and walk the enabled ones; it
+ * used to import those functions straight from `features/sources`, which made
+ * one feature depend on another for a lookup. The directory is a port: the
+ * owning feature implements it, the composition root injects it, and consumers
+ * see only this shape.
+ *
+ * Deliberately narrow — id, name and whether the source may be used. A consumer
+ * that needs more (refresh policy, config, health) should get a purpose-built
+ * port instead of a wider view of the row.
+ */
+export interface SourceView {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+export interface SourceDirectory {
+  get(id: string): SourceView | undefined;
+  listEnabled(): SourceView[];
+}

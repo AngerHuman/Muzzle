@@ -19,6 +19,7 @@ import {
 import {
   defaultFieldFor,
   isProviderFieldName,
+  isSafeFieldName,
   type LoginUri,
   parseStoredData,
   SECRET_FIELD_NAMES,
@@ -108,6 +109,9 @@ const SENSITIVE_FIELDS: Record<SecretType, readonly string[]> = {
   note: ["value"],
   login: ["password", "totp"],
   card: ["number", "code"],
+  // A bound item has no local payload; its fields live upstream and every one
+  // of them is masked in the listing by the presence projections.
+  custom: [],
 };
 
 /** Assignment via these names would mutate the prototype, never the payload. */
@@ -524,8 +528,12 @@ export function authorizePolicy(
   // Bitwarden's must still be revealable, or it binds and can never be read.
   const declaredByType = (SECRET_FIELD_NAMES[type] as readonly string[]).includes(target);
   // A provider may open names the type vocabulary does not own; it may not
-  // reopen one (`totp` on a `text` secret) just because upstream lists it.
-  const declaredByProvider = presence?.[target] === true && isProviderFieldName(target);
+  // reopen one (`totp` on a `text` secret) just because upstream lists it. A
+  // `custom` item has no vocabulary of its own, so any safe name is its own —
+  // refusing `password` there would hide the field the item exists for.
+  const providerMayDeclare =
+    type === "custom" ? isSafeFieldName(target) : isProviderFieldName(target);
+  const declaredByProvider = presence?.[target] === true && providerMayDeclare;
   if (target === "uris" || !(declaredByType || declaredByProvider)) {
     return { error: "field_not_found", field: target };
   }

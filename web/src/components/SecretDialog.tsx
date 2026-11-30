@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { Icon } from "../icons";
 import {
+  CREATABLE_SECRET_TYPES,
   isBoundFieldMarker,
   isBoundSecret,
   MAX_FIELD_BYTES,
@@ -12,7 +13,6 @@ import {
   requiredFieldsFor,
   SECRET_FIELDS,
   SECRET_TYPE_LABELS,
-  SECRET_TYPES,
   type SecretDraft,
   type SecretModes,
   type SecretRecord,
@@ -308,7 +308,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
               if (error) setError(null);
             }}
           >
-            {SECRET_TYPES.map((option) => (
+            {CREATABLE_SECRET_TYPES.map((option) => (
               <option key={option} value={option}>
                 {SECRET_TYPE_LABELS[option]}
               </option>

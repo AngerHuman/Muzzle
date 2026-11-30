@@ -5,17 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/core/config";
 import { openDatabase } from "../src/core/db";
+import { httpStatusForProvider } from "../src/core/providers/http-status";
 import type {
   ProviderListResult,
   ProviderReveal,
   SecretProvider,
 } from "../src/core/providers/port";
 import { createProviderRegistry } from "../src/core/providers/registry";
+import { insertBindingRow } from "../src/features/external/repository";
 import { bindExternalItem } from "../src/features/external/service";
 import { authorizePolicy, FIELD_PRESENT } from "../src/features/secrets";
 import { insertPolicyRow } from "../src/features/secrets/repository";
+import { validateSecretCreate } from "../src/features/secrets/validation";
 import {
   codecFor,
+  createSourceDirectory,
+  describeSourceKinds,
   listSourceItems,
   loadProviderSlot,
   probeSource,
@@ -52,6 +57,9 @@ function insertLegacySourceRow(db: Database, kind: string, enabled = 1): string 
   // them may have had one). Inserted directly to bypass validation, like a
   // database restored from an older version.
   const now = new Date().toISOString();
+  // Exactly what the migration does for a restored database: keep the kind the
+  // row carries, so the foreign key accepts it and status reports `no_driver`.
+  db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES (?)").run(kind);
   db.query(
     `INSERT INTO secret_sources
       (id, name, kind, base_url, config_json, credential_ref, refresh_mode,
@@ -110,6 +118,17 @@ describe("source kinds are a table, not an if-chain", () => {
     expect(
       validateSourcePatch("vaultwarden", { config: { email: "a@b.c", masterPassword: "inline" } }),
     ).toMatchObject({ credentialRef: null });
+  });
+
+  test("a typo in a config key is refused on write", () => {
+    // Silently dropping it would mean the operator's setting is lost with no
+    // signal; the schema knows the full key set, so it can say so.
+    expect(() =>
+      validateSourceCreate({
+        ...VAULT_SOURCE,
+        config: { email: "ops@example.com", masterPasswordEnv: "PW", timeoutMS: 5000 },
+      }),
+    ).toThrow(/Unknown config field\(s\).*timeoutMS/u);
   });
 
   test("an undriven row can still be disabled, retimed and rate-limited", () => {
@@ -302,6 +321,7 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
 
       const { binding } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         {
           key: "ext_db_prod",
@@ -331,6 +351,215 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
       // The listing must not answer EMPTY for a field the reveal path serves.
       const fields = provenanceForSecrets(db, [binding.secretId]).get(binding.secretId)?.fields;
       expect(fields).toEqual({ value: FIELD_PRESENT, DB_PASSWORD: FIELD_PRESENT });
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("the console contract is data, not a second copy", () => {
+  test("every kind describes the config it expects, secrets included", () => {
+    const descriptors = describeSourceKinds();
+    expect(descriptors.map((descriptor) => descriptor.kind)).toEqual([...SOURCE_KINDS]);
+
+    const vaultwarden = descriptors.find((descriptor) => descriptor.kind === "vaultwarden");
+    expect(vaultwarden?.requiresBaseUrl).toBe(true);
+    expect(vaultwarden?.config.fields.find((field) => field.name === "masterPassword")?.type).toBe(
+      "secret",
+    );
+    expect(
+      vaultwarden?.config.fields.find((field) => field.name === "masterPasswordEnv")?.type,
+    ).toBe("env");
+    expect(vaultwarden?.config.atLeastOneOf).toEqual(["masterPassword", "masterPasswordEnv"]);
+    // The labels the console shows come from here, so it never invents its own.
+    expect(vaultwarden?.config.fields.every((field) => field.label.length > 0)).toBe(true);
+  });
+
+  test("a custom secret has no local payload", () => {
+    expect(() => validateSecretCreate({ key: "local-custom", type: "custom", data: {} })).toThrow(
+      /bound to a source/u,
+    );
+  });
+});
+
+describe("the provider's own item type survives the bind", () => {
+  test("an unknown type becomes custom and is recorded verbatim", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = insertSourceRow(db, validateSourceCreate(VAULT_SOURCE));
+      const provider: SecretProvider = {
+        async probe() {
+          return { ok: true };
+        },
+        async list(): Promise<ProviderListResult> {
+          return {
+            items: [
+              {
+                externalRef: "ssh-1",
+                type: "ssh-key",
+                fieldPresence: { privateKey: true, publicKey: true },
+                decryptable: true,
+              },
+            ],
+          };
+        },
+        async reveal(): Promise<ProviderReveal> {
+          return { fields: { privateKey: "PRIVATE", publicKey: "PUBLIC" }, freshness: "op" };
+        },
+      };
+      const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 1 }));
+
+      const { binding } = await bindExternalItem(
+        db,
+        createSourceDirectory(db),
+        source.id,
+        {
+          key: "ext_ssh",
+          externalRef: "ssh-1",
+          modes: { plain: true, inject: true, rest: true },
+        },
+        registry,
+      );
+
+      // Policy gets the `custom` projection; the provider's word is kept, so the
+      // coercion can be undone without a second trip upstream.
+      expect(binding.itemType).toBe("custom");
+      expect(binding.providerItemType).toBe("ssh-key");
+      expect(binding.presence).toEqual({ privateKey: true, publicKey: true });
+
+      const revealed = await revealFromVault(
+        db,
+        registry,
+        "ext_ssh",
+        "plain",
+        undefined,
+        "privateKey",
+      );
+      expect(revealed).toMatchObject({ value: "PRIVATE" });
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("revisions are part of the reveal contract", () => {
+  test("a cached binding carries its revision; a fresh read does not", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = insertSourceRow(
+        db,
+        validateSourceCreate({
+          ...VAULT_SOURCE,
+          // A revision guards a cached copy; an `op` read is fresh by definition.
+          refresh: { mode: "cache", ttlMs: 60_000 },
+        }),
+      );
+      const policy = insertPolicyRow(db, {
+        key: "ext_rev",
+        type: "text",
+        modes: { plain: true, inject: true, rest: true },
+        allowedDomains: [],
+        allowedBins: [],
+        note: "",
+      });
+      insertBindingRow(db, {
+        secretId: policy.id,
+        sourceId: source.id,
+        externalRef: "item-1",
+        itemType: "text",
+        providerItemType: "text",
+        presenceJson: JSON.stringify({ value: true }),
+        urisJson: "[]",
+        revision: "r1",
+        updatedAt: null,
+      });
+
+      const seen: Array<{ revision?: string }> = [];
+      const provider: SecretProvider = {
+        async probe() {
+          return { ok: true };
+        },
+        async list(): Promise<ProviderListResult> {
+          return { items: [] };
+        },
+        async reveal(ref): Promise<ProviderReveal> {
+          seen.push(ref);
+          return { fields: { value: "v1" }, freshness: "op" };
+        },
+      };
+      const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 1 }));
+
+      const result = await revealFromVault(db, registry, "ext_rev", "plain", undefined, "value");
+      expect(result).toMatchObject({ value: "v1" });
+      expect(seen.at(-1)?.revision).toBe("r1");
+      expect(httpStatusForProvider("revision_mismatch")).toBe(409);
+
+      // Same binding, an on-demand source: no token is demanded, because the
+      // value read now is not a cached copy that could be stale.
+      db.query("UPDATE secret_sources SET refresh_mode = 'op' WHERE id = ?").run(source.id);
+      await revealFromVault(db, registry, "ext_rev", "plain", undefined, "value");
+      expect(seen.at(-1)?.revision).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("a custom item uses its own field names", () => {
+  test("a provider field named like a type field is still readable and listed", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = insertSourceRow(db, validateSourceCreate(VAULT_SOURCE));
+      const provider: SecretProvider = {
+        async probe() {
+          return { ok: true };
+        },
+        async list(): Promise<ProviderListResult> {
+          return {
+            items: [
+              {
+                externalRef: "kv-1",
+                type: "kv-item",
+                fieldPresence: { value: true, password: true, DB_PASSWORD: true },
+                decryptable: true,
+              },
+            ],
+          };
+        },
+        async reveal(): Promise<ProviderReveal> {
+          return {
+            fields: { value: "v", password: "p", DB_PASSWORD: "d" },
+            freshness: "op",
+          };
+        },
+      };
+      const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 1 }));
+
+      const { binding } = await bindExternalItem(
+        db,
+        createSourceDirectory(db),
+        source.id,
+        { key: "ext_kv", externalRef: "kv-1", modes: { plain: true, inject: true, rest: true } },
+        registry,
+      );
+      expect(binding.itemType).toBe("custom");
+
+      // `password` belongs to `login`; on a custom item it is just a name.
+      expect(
+        await revealFromVault(db, registry, "ext_kv", "plain", undefined, "password"),
+      ).toMatchObject({ value: "p" });
+      expect(
+        await revealFromVault(db, registry, "ext_kv", "plain", undefined, "value"),
+      ).toMatchObject({
+        value: "v",
+      });
+
+      const fields = provenanceForSecrets(db, [binding.secretId]).get(binding.secretId)?.fields;
+      expect(fields).toEqual({
+        value: FIELD_PRESENT,
+        password: FIELD_PRESENT,
+        DB_PASSWORD: FIELD_PRESENT,
+      });
     } finally {
       cleanup();
     }

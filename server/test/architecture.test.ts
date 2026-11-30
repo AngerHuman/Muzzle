@@ -388,6 +388,23 @@ describe("architecture: feature-sliced boundaries", () => {
 });
 
 describe("architecture: server/web contract constants", () => {
+  test("web source-config field types cover the server's schema types", () => {
+    const quoted = (line: string | undefined): string[] => (line ?? "").match(/"[a-z]+"/gu) ?? [];
+    const findLine = (source: string, anchor: string): string | undefined =>
+      source.split("\n").find((line) => line.includes(anchor));
+
+    const serverSource = readFileSync(join(SRC, "features/sources/config-schema.ts"), "utf8");
+    const webSource = readFileSync(join(SRC, "../../web/src/shared/types.ts"), "utf8");
+    const serverTypes = quoted(findLine(serverSource, "export type ConfigFieldType ="));
+    const webTypes = quoted(findLine(webSource, 'type: "string" | "email"'));
+
+    expect(serverTypes.length).toBeGreaterThan(0);
+    expect(webTypes.length).toBeGreaterThan(0);
+    for (const type of serverTypes) {
+      expect(webTypes).toContain(type);
+    }
+  });
+
   // web is a separate workspace and cannot import server internals, so the
   // pairing code length lives in both places; this test keeps them in sync.
   test("web login code length matches the server pairing code length", () => {

@@ -1,9 +1,7 @@
 import type { FreshnessMode } from "../../core/providers/port";
 import { invalid, isRecord } from "../../core/validation";
-import type { VaultwardenConfig } from "./types";
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const MAX_URL_BYTES = 2048;
 
 export const DEFAULT_SOURCE_MAX_CONCURRENT = 4;
@@ -61,74 +59,4 @@ export function parseMaxConcurrent(value: unknown): number {
     invalid('"maxConcurrent" must be an integer between 1 and 32.');
   }
   return value;
-}
-
-export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
-  if (!isRecord(raw)) invalid('Field "config" must be an object.');
-  const config = raw as Record<string, unknown>;
-  if (
-    typeof config.email !== "string" ||
-    !config.email.includes("@") ||
-    config.email.length > 255
-  ) {
-    invalid('Field "config.email" must be a valid email address.');
-  }
-  const optEnv = (field: string): string | undefined => {
-    const val = config[field];
-    if (val === undefined || val === null || val === "") return undefined;
-    if (typeof val !== "string" || !ENV_NAME_RE.test(val)) {
-      invalid(`Field "config.${field}" must be an environment variable name.`);
-    }
-    return val as string;
-  };
-
-  const clientIdEnv = optEnv("clientIdEnv");
-  const clientSecretEnv = optEnv("clientSecretEnv");
-  if ((clientIdEnv && !clientSecretEnv) || (!clientIdEnv && clientSecretEnv)) {
-    invalid('Provide both "config.clientIdEnv" and "config.clientSecretEnv", or neither.');
-  }
-  const masterPasswordEnv = optEnv("masterPasswordEnv");
-  const masterPassword =
-    typeof config.masterPassword === "string" && config.masterPassword.length > 0
-      ? config.masterPassword
-      : undefined;
-  if (!masterPasswordEnv && !masterPassword) {
-    invalid('Provide either "config.masterPassword" or "config.masterPasswordEnv".');
-  }
-
-  let timeoutMs: number | undefined;
-  if (config.timeoutMs !== undefined) {
-    if (
-      typeof config.timeoutMs !== "number" ||
-      !Number.isSafeInteger(config.timeoutMs) ||
-      config.timeoutMs < 100 ||
-      config.timeoutMs > 120_000
-    ) {
-      invalid('Field "config.timeoutMs" must be an integer between 100 and 120000.');
-    }
-    timeoutMs = config.timeoutMs;
-  }
-
-  let outputCapBytes: number | undefined;
-  if (config.outputCapBytes !== undefined) {
-    if (
-      typeof config.outputCapBytes !== "number" ||
-      !Number.isSafeInteger(config.outputCapBytes) ||
-      config.outputCapBytes < 1024 ||
-      config.outputCapBytes > 16_777_216
-    ) {
-      invalid('Field "config.outputCapBytes" must be an integer between 1024 and 16777216.');
-    }
-    outputCapBytes = config.outputCapBytes;
-  }
-
-  return {
-    email: (config.email as string).trim(),
-    ...(clientIdEnv ? { clientIdEnv } : {}),
-    ...(clientSecretEnv ? { clientSecretEnv } : {}),
-    ...(masterPasswordEnv ? { masterPasswordEnv } : {}),
-    ...(masterPassword ? { masterPassword } : {}),
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    ...(outputCapBytes !== undefined ? { outputCapBytes } : {}),
-  };
 }
