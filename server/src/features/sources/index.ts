@@ -1,3 +1,4 @@
+export type { SourceKindDescriptor, SourceKindSpec } from "./driver-spec";
 export { registerSourceRoutes } from "./routes";
 export {
   createSource,
@@ -15,13 +16,7 @@ export {
   toSourceRecord,
   updateSource,
 } from "./service";
-export {
-  describeSourceKinds,
-  SOURCE_SPECS,
-  type SourceKindDescriptor,
-  type SourceKindSpec,
-  specFor,
-} from "./specs";
+export { describeSourceKinds, SOURCE_SPECS, specFor } from "./specs";
 export { createSourceSyncTimer, type SourceSyncTimer } from "./sync";
 export type {
   SourceDriverConfig,

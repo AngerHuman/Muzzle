@@ -11,6 +11,7 @@ import {
   type SourceDirectory,
 } from "../../core/providers/port";
 import { isRecord } from "../../core/validation";
+import type { SourceKindSpec } from "./driver-spec";
 import {
   deleteSourceRow,
   getSourceRow,
@@ -22,7 +23,7 @@ import {
   recordSourceHealth,
   updateSourceRow,
 } from "./repository";
-import { type SourceKindSpec, specFor } from "./specs";
+import { specFor } from "./specs";
 import type {
   SourceDriverConfig,
   SourceKind,
