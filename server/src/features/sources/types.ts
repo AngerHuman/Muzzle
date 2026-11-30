@@ -15,8 +15,8 @@ export interface BitwardenCliConfig {
 
 export interface VaultwardenConfig {
   email: string;
-  clientIdEnv: string;
-  clientSecretEnv: string;
+  clientIdEnv?: string;
+  clientSecretEnv?: string;
   masterPasswordEnv: string;
   timeoutMs?: number;
   outputCapBytes?: number;
