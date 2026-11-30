@@ -9,7 +9,9 @@ import type {
   SecretProvider,
 } from "../../../core/providers/port";
 import { sanitizeDiagnostic } from "../../../core/providers/process";
+import { defineSpec } from "../driver-spec";
 import type { VaultwardenConfig } from "../types";
+import { VAULTWARDEN_CONFIG } from "./vaultwarden-config";
 import {
   decryptCipherBytes,
   decryptCipherString,
@@ -636,3 +638,26 @@ export class VaultwardenDriver implements SecretProvider {
     this.kdfParams = null;
   }
 }
+
+/**
+ * The same driver, as data: what its config looks like, what must never cross
+ * the wire, and how to build one. Written here rather than in the registry so
+ * everything about this provider sits in one folder; the registry only maps the
+ * kind to this object.
+ */
+export const VAULTWARDEN_SPEC = defineSpec<VaultwardenConfig, typeof VAULTWARDEN_CONFIG>({
+  schema: VAULTWARDEN_CONFIG,
+  requiresBaseUrl: true,
+  build({ baseUrl, config, server, maxConcurrent }) {
+    if (!baseUrl) throw new Error("A vaultwarden source requires a base URL.");
+    return {
+      provider: new VaultwardenDriver({
+        baseUrl,
+        config,
+        timeoutMs: server.sourceTimeoutMs,
+        outputCapBytes: server.sourceOutputCapBytes,
+      }),
+      maxConcurrent,
+    };
+  },
+});
