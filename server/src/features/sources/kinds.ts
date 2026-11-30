@@ -69,8 +69,8 @@ export interface SourceCodec<C extends SourceDriverConfig = SourceDriverConfig> 
   describe(): SourceKindDescriptor;
 }
 
-interface CodecFacts<C extends SourceDriverConfig> {
-  schema: ConfigSchema;
+interface CodecFacts<C extends SourceDriverConfig, S extends ConfigSchema> {
+  schema: S;
   requiresBaseUrl: boolean;
   build(input: {
     baseUrl: string | null;
@@ -80,16 +80,30 @@ interface CodecFacts<C extends SourceDriverConfig> {
   }): ProviderSlot;
 }
 
+type ConfigDrift<C extends SourceDriverConfig, S extends ConfigSchema> =
+  | Exclude<Extract<keyof C, string>, S["fields"][number]["name"] & string>
+  | Exclude<S["fields"][number]["name"] & string, Extract<keyof C, string>>;
+
+type AssertSchemaCoversConfig<C extends SourceDriverConfig, S extends ConfigSchema> = [
+  ConfigDrift<C, S>,
+] extends [never]
+  ? unknown
+  : { readonly driftedConfigFields: ConfigDrift<C, S> };
+
 /**
  * Authoring helper: the schema validates, and the config type is the schema's
- * promise about the normalized record. The cast here is the seam between "the
- * schema knows the field types" and "TypeScript knows the interface" — it is
- * the only place that promise is asserted, so a schema that disagrees with the
- * interface fails at the first field the driver reads.
+ * promise about the normalized record. The cast in `parseConfig` is the seam
+ * between "the schema knows the field types" and "TypeScript knows the
+ * interface".
+ *
+ * The `AssertSchemaCoversConfig` intersection closes that seam for every kind,
+ * not just the first one: a schema that names a field the config type does not
+ * have, or a config field the schema forgets, fails here with the offending
+ * names instead of compiling green and dropping the field at parse time.
  */
-function defineCodec<C extends SourceDriverConfig>(
+function defineCodec<C extends SourceDriverConfig, S extends ConfigSchema>(
   kind: SourceKind,
-  facts: CodecFacts<C>,
+  facts: CodecFacts<C, S> & AssertSchemaCoversConfig<C, S>,
 ): SourceCodec<C> {
   return {
     parseConfig(raw) {
@@ -101,7 +115,9 @@ function defineCodec<C extends SourceDriverConfig>(
     credentialRef(config) {
       const key = credentialKeyOf(facts.schema);
       if (key === null) return null;
-      const value = (config as Record<string, unknown>)[key];
+      // The schema names the key, so this read is sound for any config shape;
+      // the widening is only about config types without an index signature.
+      const value = (config as unknown as Record<string, unknown>)[key];
       return typeof value === "string" && value !== "" ? value : null;
     },
     unknownKeys(raw) {
@@ -120,7 +136,7 @@ function defineCodec<C extends SourceDriverConfig>(
   };
 }
 
-const VAULTWARDEN = defineCodec<VaultwardenConfig>("vaultwarden", {
+const VAULTWARDEN = defineCodec<VaultwardenConfig, typeof VAULTWARDEN_CONFIG>("vaultwarden", {
   schema: VAULTWARDEN_CONFIG,
   requiresBaseUrl: true,
   build({ baseUrl, config, server, maxConcurrent }) {
@@ -137,7 +153,16 @@ const VAULTWARDEN = defineCodec<VaultwardenConfig>("vaultwarden", {
   },
 });
 
-export const SOURCE_CODECS = {
+/**
+ * The table is widened to `Record<SourceKind, SourceCodec>` on purpose. Indexed
+ * with a union of kinds, the literal object would yield a union of codecs with
+ * distinct config types, and a union of `credentialRef(config: A)` and
+ * `credentialRef(config: B)` demands an `A & B` argument — which no real config
+ * satisfies. That made a second provider require a cast in shared code, i.e. an
+ * edit outside the provider's own folder. Widening keeps every call site honest
+ * about the one thing it actually knows: the kind it just validated.
+ */
+export const SOURCE_CODECS: Record<SourceKind, SourceCodec> = {
   vaultwarden: VAULTWARDEN,
 } satisfies Record<SourceKind, SourceCodec>;
 

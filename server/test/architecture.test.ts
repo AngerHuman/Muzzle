@@ -10,6 +10,7 @@ type ViolationCode =
   | "core-to-composition"
   | "feature-to-composition"
   | "deep-feature-import"
+  | "source-owner-import"
   | "layer-violation";
 
 interface Violation {
@@ -114,6 +115,13 @@ function importPaths(source: string): string[] {
  *    `repository.ts`. `index.ts` is a barrel and is exempt; other files
  *    (`validation.ts`, `types.ts`, `ops.ts`, `build.ts`, transports) are exempt
  *    from the layer rule but still participate in cycle detection.
+ * 5. `features/sources` — the feature that owns password-provider drivers — is
+ *    imported by no other feature, not even through its barrel and not even for
+ *    types. Everything a consumer needs is declared in
+ *    `core/providers/port.ts` and injected from the composition root. This is
+ *    what makes a second provider a change to `features/sources` alone: without
+ *    the rule the dependency comes back silently, because a single one-way edge
+ *    from `external` to `sources` forms no cycle and no deep import.
  */
 function scanViolations(): Violation[] {
   const violations: Violation[] = [];
@@ -152,6 +160,9 @@ function scanViolations(): Violation[] {
           const allowed = `features/${targetKind.feature}`;
           if (target !== allowed) {
             violations.push({ code: "deep-feature-import", file: fileRelative, specifier, target });
+          }
+          if (targetKind.feature === "sources") {
+            violations.push({ code: "source-owner-import", file: fileRelative, specifier, target });
           }
         }
         if (ownerLayer && targetKind.kind === "feature" && targetKind.feature === owner.feature) {
@@ -376,6 +387,13 @@ describe("architecture: feature-sliced boundaries", () => {
 
   test("inside a feature, routes → service → repository only", () => {
     expect(describeViolations(violationsOf("layer-violation"))).toEqual([]);
+  });
+
+  // The provider-owning feature must reach consumers through core's port, never
+  // through its own barrel. A single one-way import is neither a deep import nor
+  // a cycle, so nothing else here would notice it coming back.
+  test("no feature other than sources imports the provider-owning feature", () => {
+    expect(describeViolations(violationsOf("source-owner-import"))).toEqual([]);
   });
 
   test("SQL lives only in features/*/repository.ts", () => {

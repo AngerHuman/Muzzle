@@ -4,10 +4,13 @@
  * Validation, the wire redaction set and the console form all read this table,
  * so adding a field here is the whole change — there is no second list to keep
  * in sync, and a field marked `secret` cannot end up unredacted by forgetting.
+ *
+ * The table must name exactly the fields of `VaultwardenConfig`; `defineCodec`
+ * asserts that when this schema is registered, so a rename here fails the build
+ * instead of silently dropping the field.
  */
 
 import type { ConfigSchema } from "../config-schema";
-import type { VaultwardenConfig } from "../types";
 
 export const VAULTWARDEN_CONFIG = {
   fields: [
@@ -62,17 +65,3 @@ export const VAULTWARDEN_CONFIG = {
   together: [["clientIdEnv", "clientSecretEnv"]],
   atLeastOneOf: ["masterPassword", "masterPasswordEnv"],
 } as const satisfies ConfigSchema;
-
-type SchemaFieldName = (typeof VAULTWARDEN_CONFIG)["fields"][number]["name"];
-
-/**
- * Compile-time: the schema names every field of the config interface and no
- * other. Without this, renaming a schema field silently dropped it from the
- * parsed config while the driver kept reading the old name.
- */
-export type VaultwardenConfigCoveredBySchema = AssertNever<
-  | Exclude<keyof VaultwardenConfig, SchemaFieldName>
-  | Exclude<SchemaFieldName, keyof VaultwardenConfig>
->;
-
-type AssertNever<T extends never> = T;
