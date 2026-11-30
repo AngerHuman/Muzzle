@@ -225,11 +225,16 @@ export async function syncSourcePresence(
     revision: meta.revision ?? null,
     updatedAt: meta.updatedAt ?? null,
     deletedAt: meta.deletedAt ?? null,
+    decryptable: meta.decryptable,
     checkedAt,
   }));
 
   const applied = updateBindingPresenceBatch(db, sourceId, updates);
   const reported = new Set(items.map((m) => m.externalRef));
+  // Reported, never applied: a binding the source stops listing has no explicit
+  // deletion behind it (permissions, an unlocked org key, a rebuild of the
+  // source's view are all indistinguishable from a purge). Callers surface it;
+  // only `deletedAt` may change what the operator is told about an item.
   const missing = listBindingsBySource(db, sourceId)
     .map((b) => b.externalRef)
     .filter((ref) => !reported.has(ref));
@@ -241,19 +246,21 @@ export async function syncAllSourcesPresence(
   db: Database,
   sources: SourceDirectory,
   registry: ProviderRegistry,
-): Promise<{ checked: number; failed: number }> {
+): Promise<{ checked: number; failed: number; missing: number }> {
   let checked = 0;
   let failed = 0;
+  let missing = 0;
   for (const source of sources.listEnabled()) {
     if (listBindingsBySource(db, source.id).length === 0) continue;
     try {
       const report = await syncSourcePresence(db, sources, source.id, registry);
       checked += report.applied;
+      missing += report.missing.length;
     } catch {
       failed += 1;
     }
   }
-  return { checked, failed };
+  return { checked, failed, missing };
 }
 
 export {

@@ -236,6 +236,8 @@ export interface PresenceUpdate {
   revision: string | null;
   updatedAt: string | null;
   deletedAt: string | null;
+  /** False when the driver could not read the item, so `deletedAt: null` proves nothing. */
+  decryptable: boolean;
   checkedAt: string;
 }
 
@@ -244,13 +246,22 @@ export function updateBindingPresenceBatch(
   sourceId: string,
   updates: PresenceUpdate[],
 ): number {
+  // `external_deleted_at` is evidence, not a mirror of the last read. A trash
+  // timestamp survives until the same item is read back *cleanly*, so an item
+  // the driver could not decrypt (`deletedAt: null` by ignorance, not by fact)
+  // cannot erase it. An item the source stopped reporting entirely is not a
+  // deletion either: it is left untouched here and counted as `missing`.
   const stmt = db.prepare(
     `UPDATE secret_bindings
         SET presence_json = ?,
             uris_json = ?,
             revision = ?,
             external_updated_at = ?,
-            external_deleted_at = ?,
+            external_deleted_at = CASE
+                WHEN ? IS NOT NULL THEN ?
+                WHEN ? = 1 THEN NULL
+                ELSE external_deleted_at
+              END,
             last_check_at = ?,
             updated_at = ?
       WHERE source_id = ? AND external_ref = ?`,
@@ -264,6 +275,8 @@ export function updateBindingPresenceBatch(
         u.revision,
         u.updatedAt,
         u.deletedAt,
+        u.deletedAt,
+        u.decryptable ? 1 : 0,
         u.checkedAt,
         u.checkedAt,
         sourceId,
