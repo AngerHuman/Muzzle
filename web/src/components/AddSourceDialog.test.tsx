@@ -1,0 +1,320 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { act, useState } from "react";
+import { cleanup, render, submitFormAsync, type } from "../../test/render";
+import type { SourceKindDescriptor } from "../shared/types";
+import { AddSourceDialog } from "./AddSourceDialog";
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = realFetch;
+});
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+const KIND: SourceKindDescriptor = {
+  kind: "vaultwarden",
+  requiresBaseUrl: true,
+  config: {
+    fields: [
+      { name: "email", type: "email", required: true, label: "Account email" },
+      { name: "masterPassword", type: "secret", required: true, label: "Master password" },
+      { name: "clientId", type: "string", required: false, label: "API client ID" },
+      { name: "clientSecret", type: "secret", required: false, label: "API client secret" },
+      {
+        name: "timeoutMs",
+        type: "int",
+        required: false,
+        min: 100,
+        max: 120_000,
+        label: "Timeout (ms)",
+      },
+    ],
+    together: [["clientId", "clientSecret"]],
+    atLeastOneOf: [],
+  },
+};
+
+const AT_LEAST_ONE: SourceKindDescriptor = {
+  kind: "either",
+  requiresBaseUrl: false,
+  config: {
+    fields: [
+      { name: "a", type: "string", required: false, label: "A" },
+      { name: "b", type: "secret", required: false, label: "B" },
+    ],
+    together: [],
+    atLeastOneOf: ["a", "b"],
+  },
+};
+
+interface Call {
+  url: string;
+  method: string;
+  body?: unknown;
+}
+
+function stubFetch(
+  options: { createStatus?: number; createBody?: unknown; probeStatus?: number } = {},
+): Call[] {
+  const calls: Call[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ url, method, body });
+    if (method === "POST" && url.endsWith("/api/sources")) {
+      return json(options.createBody ?? { id: "src_1" }, options.createStatus ?? 201);
+    }
+    if (method === "POST" && url.endsWith("/probe")) {
+      return json({}, options.probeStatus ?? 200);
+    }
+    return json({});
+  }) as typeof fetch;
+  return calls;
+}
+
+type Overrides = Partial<{
+  open: boolean;
+  kinds: SourceKindDescriptor[];
+  kindsError: string | null;
+  kindsLoading: boolean;
+  onClose: () => void;
+  onCreated: () => void;
+  onRetryKinds: () => void;
+}>;
+
+function renderDialog(overrides: Overrides = {}) {
+  const onClose = overrides.onClose ?? mock(() => {});
+  const onCreated = overrides.onCreated ?? mock(() => {});
+  const onRetryKinds = overrides.onRetryKinds ?? mock(() => {});
+  const { container } = render(
+    <AddSourceDialog
+      open
+      kinds={[KIND]}
+      kindsError={null}
+      kindsLoading={false}
+      {...overrides}
+      onClose={onClose}
+      onCreated={onCreated}
+      onRetryKinds={onRetryKinds}
+    />,
+  );
+  return { container, onClose, onCreated, onRetryKinds };
+}
+
+async function submit(): Promise<void> {
+  await submitFormAsync(document.body);
+}
+
+function errorText(): string {
+  return document.body.querySelector('[role="dialog"] .form-error')?.textContent ?? "";
+}
+
+/** Fills the minimum valid set for KIND. */
+function fillValid(): void {
+  type("#source-name", "home-vault");
+  type("#source-base-url", "https://vault.example.com");
+  type("#source-config-email", "ops@example.com");
+  type("#source-config-masterPassword", "pw");
+}
+
+function Harness() {
+  const [open, setOpen] = useState(true);
+  return (
+    <>
+      <button id="toggle" type="button" onClick={() => setOpen((value) => !value)}>
+        toggle
+      </button>
+      <AddSourceDialog
+        open={open}
+        kinds={[KIND]}
+        kindsError={null}
+        kindsLoading={false}
+        onClose={() => setOpen(false)}
+        onCreated={() => {}}
+        onRetryKinds={() => {}}
+      />
+    </>
+  );
+}
+
+describe("AddSourceDialog", () => {
+  test("posts the trimmed name, verbatim secret and coerced int", async () => {
+    const calls = stubFetch();
+    const { onCreated, onClose } = renderDialog();
+
+    fillValid();
+    type("#source-config-masterPassword", "  pw  ");
+    type("#source-config-timeoutMs", "15000");
+    await submit();
+
+    const post = calls.find((call) => call.method === "POST" && call.url.endsWith("/api/sources"));
+    expect(post?.body).toEqual({
+      name: "home-vault",
+      kind: "vaultwarden",
+      baseUrl: "https://vault.example.com",
+      config: {
+        email: "ops@example.com",
+        masterPassword: "  pw  ",
+        timeoutMs: 15_000,
+      },
+    });
+    expect(calls.some((call) => call.url.endsWith("/probe"))).toBe(true);
+    expect(onCreated).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("rejects an empty name", async () => {
+    stubFetch();
+    renderDialog();
+    type("#source-base-url", "https://vault.example.com");
+    await submit();
+    expect(errorText()).toContain("A name is required.");
+  });
+
+  test("rejects a name that violates the server's NAME_RE", async () => {
+    stubFetch();
+    renderDialog();
+    type("#source-name", "Home Vault");
+    await submit();
+    expect(errorText()).toContain("1–32 lowercase letters");
+  });
+
+  test("requires a server URL for kinds that need one", async () => {
+    stubFetch();
+    renderDialog();
+    type("#source-name", "home-vault");
+    await submit();
+    expect(errorText()).toContain("A server URL is required.");
+  });
+
+  test("rejects a non-absolute server URL", async () => {
+    stubFetch();
+    renderDialog();
+    type("#source-name", "home-vault");
+    type("#source-base-url", "vault.example.com");
+    await submit();
+    expect(errorText()).toContain("must start with http:// or https://");
+  });
+
+  test("requires required config fields", async () => {
+    stubFetch();
+    renderDialog();
+    type("#source-name", "home-vault");
+    type("#source-base-url", "https://vault.example.com");
+    await submit();
+    expect(errorText()).toContain("Account email is required.");
+  });
+
+  test("rejects a malformed email", async () => {
+    stubFetch();
+    renderDialog();
+    type("#source-name", "home-vault");
+    type("#source-base-url", "https://vault.example.com");
+    type("#source-config-email", "not-an-email");
+    await submit();
+    expect(errorText()).toContain("must be a valid email address");
+  });
+
+  test("rejects a partial together group", async () => {
+    stubFetch();
+    renderDialog();
+    fillValid();
+    type("#source-config-clientId", "only-id");
+    await submit();
+    expect(errorText()).toContain(
+      "Provide all of API client ID, API client secret or none of them.",
+    );
+  });
+
+  test("rejects Infinity and out-of-range ints instead of posting null", async () => {
+    const calls = stubFetch();
+    renderDialog();
+    fillValid();
+    type("#source-config-timeoutMs", "1e999");
+    await submit();
+    expect(errorText()).toContain("must be a whole number");
+    expect(calls.filter((call) => call.method === "POST")).toEqual([]);
+  });
+
+  test("enforces atLeastOneOf from the server schema", async () => {
+    stubFetch();
+    renderDialog({ kinds: [AT_LEAST_ONE] });
+    type("#source-name", "either-source");
+    await submit();
+    expect(errorText()).toContain("Provide one of: A, B.");
+  });
+
+  test("shows a server create error and keeps the dialog open", async () => {
+    stubFetch({ createStatus: 409, createBody: { error: "Source already exists." } });
+    const { onClose } = renderDialog();
+    fillValid();
+    await submit();
+    expect(errorText()).toContain("Source already exists.");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  test("closes and reloads even when the best-effort probe fails", async () => {
+    stubFetch({ probeStatus: 500 });
+    const { onCreated, onClose } = renderDialog();
+    fillValid();
+    await submit();
+    expect(onCreated).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("surfaces a 404 with Retry and no submit button", async () => {
+    stubFetch();
+    const { onRetryKinds } = renderDialog({ kinds: [], kindsError: "kinds 404" });
+
+    expect(errorText()).toContain("kinds 404");
+    expect(document.body.querySelector('[role="dialog"] button[type="submit"]')).toBeNull();
+    const retry = document.body.querySelector('[role="dialog"] .dialog__actions button');
+    expect(retry?.textContent).toContain("Retry");
+    await act(async () => {
+      retry?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(onRetryKinds).toHaveBeenCalledTimes(1);
+  });
+
+  test("shows a loading state with no submit button while kinds load", async () => {
+    stubFetch();
+    renderDialog({ kinds: [], kindsLoading: true });
+
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(
+      "Reading source kinds…",
+    );
+    expect(document.body.querySelector('[role="dialog"] button[type="submit"]')).toBeNull();
+  });
+
+  test("resets the form on reopen", async () => {
+    stubFetch();
+    render(<Harness />);
+    await settle();
+
+    type("#source-name", "typed-value");
+    const toggle = document.body.querySelector("#toggle") as HTMLButtonElement;
+    await act(async () => {
+      toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.body.querySelector("#source-name")).toBeNull();
+
+    await act(async () => {
+      toggle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect((document.body.querySelector("#source-name") as HTMLInputElement).value).toBe("");
+  });
+});
