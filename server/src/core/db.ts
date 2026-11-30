@@ -362,7 +362,7 @@ function migrateSourceKindsTable(db: Database): void {
     db.exec("PRAGMA foreign_keys = ON;");
   }
 
-  const violations = db.query("PRAGMA foreign_key_check").all();
+  const violations = db.query("PRAGMA foreign_key_check(secret_sources)").all();
   if (violations.length > 0) {
     throw new Error("secret_sources migration left unresolved foreign keys");
   }

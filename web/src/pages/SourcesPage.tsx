@@ -12,15 +12,12 @@ import {
 } from "../shared/types";
 
 /**
- * External secret sources, read-only.
+ * External secret sources.
  *
- * M-A has no create/edit surface: a source is configured through the API
- * (`POST /api/sources`), and this page reports what the gateway will actually
- * drive (docs/adapters.md §9). Everything here is a fact from
- * `GET /api/sources`: `decryptable` is the last known ability to read the
- * source, `lastError` is what the last failed sync or probe said, and the
- * credential column is an environment variable *name* — the value never
- * crosses the wire.
+ * Lists configured sources from `GET /api/sources` (`decryptable`, `lastError`,
+ * `status`) and lets operators add new sources using the server-described
+ * config schema (`GET /api/sources/kinds`). Secret config values never cross
+ * the wire back to the browser.
  */
 export function SourcesPage() {
   const [sources, setSources] = useState<SourceSummary[] | null>(null);
