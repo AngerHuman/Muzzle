@@ -1,16 +1,17 @@
 import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
+import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
-  type ProviderError,
   type ProviderProbe,
   type ProviderRegistry,
   type ProviderSecretMeta,
   type ProviderSlot,
   RegistryError,
+  type SourceDirectory,
 } from "../../core/providers/port";
 import { isRecord } from "../../core/validation";
-import { VaultwardenDriver } from "./drivers/vaultwarden";
+import type { SourceKindSpec } from "./driver-spec";
 import {
   deleteSourceRow,
   getSourceRow,
@@ -22,17 +23,17 @@ import {
   recordSourceHealth,
   updateSourceRow,
 } from "./repository";
+import { specFor } from "./specs";
 import type {
+  SourceDriverConfig,
   SourceKind,
   SourceRecord,
   SourceRow,
   ValidatedSourceCreate,
   ValidatedSourcePatch,
-  VaultwardenConfig,
 } from "./types";
-import { validateVaultwardenConfig } from "./validation";
 
-export function parseSourceConfig(row: SourceRow): VaultwardenConfig {
+function readConfig(spec: SourceKindSpec, row: SourceRow): SourceDriverConfig {
   let raw: unknown;
   try {
     raw = JSON.parse(row.config_json);
@@ -40,7 +41,7 @@ export function parseSourceConfig(row: SourceRow): VaultwardenConfig {
     throw new HttpError(409, `Source "${row.name}" has an unreadable config.`);
   }
   try {
-    return validateVaultwardenConfig(raw);
+    return spec.parseConfig(raw);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new HttpError(409, `Source "${row.name}" has an invalid config: ${msg}`);
@@ -54,20 +55,16 @@ export function loadProviderSlot(
 ): ProviderSlot | undefined {
   const row = getSourceRow(db, sourceId);
   if (row?.enabled !== 1) return undefined;
+  const spec = specFor(row.kind);
+  if (!spec) return undefined;
+  if (spec.requiresBaseUrl && !row.base_url) return undefined;
   try {
-    if (row.kind === "vaultwarden" && row.base_url) {
-      const vwConfig = parseSourceConfig(row);
-      return {
-        provider: new VaultwardenDriver({
-          baseUrl: row.base_url,
-          config: vwConfig,
-          timeoutMs: config.sourceTimeoutMs,
-          outputCapBytes: config.sourceOutputCapBytes,
-        }),
-        maxConcurrent: row.max_concurrent || config.sourceMaxConcurrent,
-      };
-    }
-    return undefined;
+    return spec.build({
+      baseUrl: row.base_url,
+      config: readConfig(spec, row),
+      server: config,
+      maxConcurrent: row.max_concurrent || config.sourceMaxConcurrent,
+    });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.warn(`[sources] no driver for "${row.name}": ${msg}`);
@@ -75,26 +72,9 @@ export function loadProviderSlot(
   }
 }
 
-export function httpStatusForProvider(code: ProviderError | "inflight_overflow"): number {
-  switch (code) {
-    case "not_found":
-    case "deleted":
-      return 404;
-    case "upstream_timeout":
-      return 504;
-    case "upstream_rate_limited":
-    case "inflight_overflow":
-      return 429;
-    case "not_decryptable":
-    case "disabled":
-      return 409;
-    default:
-      return 502;
-  }
-}
-
 function deriveStatus(row: SourceRow): string {
   if (row.enabled !== 1) return "disabled";
+  if (!specFor(row.kind)) return "no_driver";
   if (row.decryptable === 0) return "locked";
   if (row.last_error) return "degraded";
   if (!row.last_sync_at) return "unprobed";
@@ -109,13 +89,21 @@ function safeParse(raw: string): unknown {
   }
 }
 
+function redactedKey(name: string): string {
+  return `has${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+}
+
 export function toSourceRecord(row: SourceRow): SourceRecord {
+  const secretKeys = new Set(specFor(row.kind)?.secretConfigKeys ?? []);
   const parsed = safeParse(row.config_json);
   const safeConfig: Record<string, unknown> = {};
   if (isRecord(parsed)) {
     for (const [k, v] of Object.entries(parsed)) {
-      if (k === "masterPassword") {
-        safeConfig.hasMasterPassword = typeof v === "string" && v.length > 0;
+      // Secret config values never cross the wire; only their presence does.
+      // Which keys those are is declared by the kind's spec, so a second
+      // provider cannot leak by being added.
+      if (secretKeys.has(k)) {
+        safeConfig[redactedKey(k)] = typeof v === "string" && v.length > 0;
         continue;
       }
       safeConfig[k] = v;
@@ -140,6 +128,27 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * The `SourceDirectory` port this feature publishes: a lookup, not a read
+ * model. Consumers outside the feature get id, name and usability only.
+ */
+export function createSourceDirectory(db: Database): SourceDirectory {
+  return {
+    get(id) {
+      const row = getSourceRow(db, id);
+      if (!row) return undefined;
+      return { id: row.id, name: row.name, enabled: row.enabled === 1 };
+    },
+    listEnabled() {
+      return listEnabledSourceRows(db).map((row) => ({
+        id: row.id,
+        name: row.name,
+        enabled: true,
+      }));
+    },
   };
 }
 
@@ -189,9 +198,16 @@ export function deleteSource(
   db: Database,
   row: SourceRow,
   registry: ProviderRegistry,
-): { id: string; name: string } {
+  options?: { force?: boolean; onForceUnbind?: (sourceId: string) => number },
+): { id: string; name: string; unbound: number } {
+  let unbound = 0;
   try {
-    deleteSourceRow(db, row.id);
+    db.transaction(() => {
+      if (options?.force && options.onForceUnbind) {
+        unbound = options.onForceUnbind(row.id);
+      }
+      deleteSourceRow(db, row.id);
+    })();
   } catch (error) {
     if (error instanceof Error && error.message.includes("FOREIGN KEY constraint failed")) {
       throw new HttpError(
@@ -202,11 +218,19 @@ export function deleteSource(
     throw error;
   }
   registry.invalidate(row.id);
-  return { id: row.id, name: row.name };
+  return { id: row.id, name: row.name, unbound };
 }
 
 function truncate(text: string): string {
   return text.length <= 400 ? text : `${text.slice(0, 400)}…`;
+}
+
+function requireDriver(row: SourceRow): void {
+  if (specFor(row.kind)) return;
+  throw new HttpError(
+    409,
+    `Source "${row.name}" uses kind "${row.kind}", which this build has no driver for.`,
+  );
 }
 
 export async function probeSource(
@@ -214,6 +238,7 @@ export async function probeSource(
   row: SourceRow,
   registry: ProviderRegistry,
 ): Promise<SourceRecord> {
+  requireDriver(row);
   let probe: ProviderProbe;
   try {
     probe = await registry.withProvider(row.id, (provider) => provider.probe());
@@ -240,6 +265,7 @@ export async function listSourceItems(
   row: SourceRow,
   registry: ProviderRegistry,
 ): Promise<{ items: ProviderSecretMeta[]; total: number }> {
+  requireDriver(row);
   try {
     const res = await registry.withProvider(row.id, (provider) => provider.list());
     if ("error" in res) {
@@ -257,23 +283,30 @@ export async function listSourceItems(
 export interface SourceSyncReport {
   checked: number;
   degraded: number;
-  disabled: number;
 }
 
 export async function runSourceSyncPass(
   db: Database,
   registry: ProviderRegistry,
 ): Promise<SourceSyncReport> {
-  const report: SourceSyncReport = { checked: 0, degraded: 0, disabled: 0 };
+  const report: SourceSyncReport = { checked: 0, degraded: 0 };
   for (const row of listEnabledSourceRows(db)) {
     report.checked += 1;
+    if (!specFor(row.kind)) {
+      updateSourceRow(db, row, { last_error: `No driver for kind "${row.kind}" in this build` });
+      registry.invalidate(row.id);
+      report.degraded += 1;
+      continue;
+    }
     if (row.credential_ref && !(process.env[row.credential_ref] ?? "")) {
+      // A missing credential is a health fact, not a switch: the variable can
+      // appear later (container start order), and disabling the row here would
+      // make a PATCH the only way back.
       updateSourceRow(db, row, {
-        enabled: 0,
         last_error: `Environment variable ${row.credential_ref} is not set`,
       });
       registry.invalidate(row.id);
-      report.disabled += 1;
+      report.degraded += 1;
       continue;
     }
     try {

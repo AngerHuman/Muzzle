@@ -1,13 +1,13 @@
 /**
  * The external secret-provider port.
  *
- * Nothing here knows about Bitwarden, HTTP, or any concrete CLI. It lives in
+ * Nothing here knows about Bitwarden, HTTP, or any concrete CLI — not even by
+ * name: provider identity is a feature concern (`features/sources/specs.ts`).
+ * It lives in
  * `core/providers/` so `features/sources` (implements drivers), `features/external`
  * (manages bindings), and `features/vault` (composes policy + value stores)
  * share the contract without importing each other.
  */
-
-export type ProviderKind = "bitwarden-cli" | "http" | "vaultwarden";
 
 export type FreshnessMode = "op" | "cache" | "local";
 
@@ -25,6 +25,11 @@ export interface ProviderUri {
 export interface ProviderSecretMeta {
   externalRef: string;
   type: string;
+  /**
+   * Every field this item can serve, and nothing else. A field the provider
+   * omits is reported to the operator as EMPTY, so `list()` must declare the
+   * whole payload it is willing to reveal — `{}` means "no readable fields".
+   */
   fieldPresence: Record<string, boolean>;
   uris?: ProviderUri[];
   label?: string;
@@ -75,7 +80,6 @@ export interface ProviderProbe {
 export type ProviderListResult = { items: ProviderSecretMeta[] } | ProviderFailure;
 
 export interface SecretProvider {
-  readonly kind: ProviderKind;
   probe(): Promise<ProviderProbe>;
   list(): Promise<ProviderListResult>;
   reveal(ref: ExternalRef): Promise<ProviderReveal>;
@@ -107,4 +111,28 @@ export interface ProviderRegistry {
   withProvider<T>(sourceId: string, fn: (provider: SecretProvider) => Promise<T>): Promise<T>;
   invalidate(sourceId: string): void;
   dispose(): void;
+}
+
+/**
+ * What a feature may learn about a secret source without owning the table.
+ *
+ * `features/external` needs to resolve a source and walk the enabled ones; it
+ * used to import those functions straight from `features/sources`, which made
+ * one feature depend on another for a lookup. The directory is a port: the
+ * owning feature implements it, the composition root injects it, and consumers
+ * see only this shape.
+ *
+ * Deliberately narrow — id, name and whether the source may be used. A consumer
+ * that needs more (refresh policy, config, health) should get a purpose-built
+ * port instead of a wider view of the row.
+ */
+export interface SourceView {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+export interface SourceDirectory {
+  get(id: string): SourceView | undefined;
+  listEnabled(): SourceView[];
 }

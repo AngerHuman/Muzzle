@@ -21,7 +21,10 @@ export {
   updateSecretPolicy,
 } from "./service";
 export {
+  ALL_SECRET_FIELD_NAMES,
   defaultFieldFor,
+  isProviderFieldName,
+  isSafeFieldName,
   type LoginUri,
   SECRET_FIELD_NAMES,
   SECRET_TYPES,

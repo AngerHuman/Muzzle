@@ -176,6 +176,10 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
       };
       break;
     }
+    case "custom":
+      // A custom secret is a pointer at a provider item whose type is not in
+      // this vocabulary: the value lives upstream, never in `secret_values`.
+      return invalid("A custom secret is bound to a source and has no locally stored value.");
     default: {
       const never: never = type;
       void never;

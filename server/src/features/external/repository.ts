@@ -13,6 +13,7 @@ export interface BindingRow {
   source_id: string;
   external_ref: string;
   item_type: string;
+  provider_item_type: string | null;
   presence_json: string;
   uris_json: string;
   revision: string | null;
@@ -33,6 +34,8 @@ export interface BindingView {
   syncedAt: string | null;
   externalRef: string;
   itemType: SecretType;
+  /** What the provider called it; `itemType` may be the `custom` projection. */
+  providerItemType: string | null;
   presence: Record<string, boolean>;
   uris: LoginUri[];
   revision: string | null;
@@ -58,6 +61,7 @@ interface JoinedBindingRow {
   source_last_sync_at: string | null;
   external_ref: string;
   item_type: string;
+  provider_item_type: string | null;
   presence_json: string;
   uris_json: string;
   revision: string | null;
@@ -68,7 +72,7 @@ interface JoinedBindingRow {
 
 const BINDING_VIEW_SELECT = `
   SELECT b.secret_id, b.source_id, b.external_ref, b.item_type,
-         b.presence_json, b.uris_json, b.revision, b.external_updated_at,
+         b.provider_item_type, b.presence_json, b.uris_json, b.revision, b.external_updated_at,
          b.external_deleted_at, b.last_check_at,
          src.name AS source_name, src.enabled AS source_enabled,
          src.decryptable AS source_decryptable, src.refresh_mode AS source_refresh_mode,
@@ -126,6 +130,7 @@ function toBindingView(row: JoinedBindingRow): BindingView {
     syncedAt: row.source_last_sync_at,
     externalRef: row.external_ref,
     itemType,
+    providerItemType: row.provider_item_type,
     presence: parsePresence(row.presence_json),
     uris: parseUris(row.uris_json),
     revision: row.revision,
@@ -193,6 +198,7 @@ export interface InsertBindingInput {
   sourceId: string;
   externalRef: string;
   itemType: SecretType;
+  providerItemType: string | null;
   presenceJson: string;
   urisJson: string;
   revision: string | null;
@@ -203,14 +209,16 @@ export function insertBindingRow(db: Database, input: InsertBindingInput): void 
   const now = new Date().toISOString();
   db.query(
     `INSERT INTO secret_bindings
-      (secret_id, source_id, external_ref, item_type, presence_json, uris_json,
-       revision, external_updated_at, external_deleted_at, last_check_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      (secret_id, source_id, external_ref, item_type, provider_item_type,
+       presence_json, uris_json, revision, external_updated_at, external_deleted_at,
+       last_check_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
   ).run(
     input.secretId,
     input.sourceId,
     input.externalRef,
     input.itemType,
+    input.providerItemType,
     input.presenceJson,
     input.urisJson,
     input.revision,

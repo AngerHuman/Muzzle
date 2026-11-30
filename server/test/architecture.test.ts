@@ -10,6 +10,7 @@ type ViolationCode =
   | "core-to-composition"
   | "feature-to-composition"
   | "deep-feature-import"
+  | "source-owner-import"
   | "layer-violation";
 
 interface Violation {
@@ -114,6 +115,13 @@ function importPaths(source: string): string[] {
  *    `repository.ts`. `index.ts` is a barrel and is exempt; other files
  *    (`validation.ts`, `types.ts`, `ops.ts`, `build.ts`, transports) are exempt
  *    from the layer rule but still participate in cycle detection.
+ * 5. `features/sources` — the feature that owns password-provider drivers — is
+ *    imported by no other feature, not even through its barrel and not even for
+ *    types. Everything a consumer needs is declared in
+ *    `core/providers/port.ts` and injected from the composition root. This is
+ *    what makes a second provider a change to `features/sources` alone: without
+ *    the rule the dependency comes back silently, because a single one-way edge
+ *    from `external` to `sources` forms no cycle and no deep import.
  */
 function scanViolations(): Violation[] {
   const violations: Violation[] = [];
@@ -152,6 +160,9 @@ function scanViolations(): Violation[] {
           const allowed = `features/${targetKind.feature}`;
           if (target !== allowed) {
             violations.push({ code: "deep-feature-import", file: fileRelative, specifier, target });
+          }
+          if (targetKind.feature === "sources") {
+            violations.push({ code: "source-owner-import", file: fileRelative, specifier, target });
           }
         }
         if (ownerLayer && targetKind.kind === "feature" && targetKind.feature === owner.feature) {
@@ -334,12 +345,17 @@ function stripComments(source: string): string {
 }
 
 const SQL_CALL_RE = /\bdb\.(?:query|exec)\s*\(|\.prepare\s*\(/u;
+const ROUTE_TX_RE = /\.transaction\s*\(/u;
 
 function sqlOutsideRepositories(): string[] {
   const featuresDir = join(SRC, "features");
   return listTypeScriptFiles(featuresDir)
     .filter((file) => basename(file) !== "repository.ts" && !file.endsWith(".test.ts"))
-    .filter((file) => SQL_CALL_RE.test(stripComments(readFileSync(file, "utf8"))))
+    .filter((file) => {
+      const text = stripComments(readFileSync(file, "utf8"));
+      if (SQL_CALL_RE.test(text)) return true;
+      return basename(file) === "routes.ts" && ROUTE_TX_RE.test(text);
+    })
     .map((file) => normalize(relative(SRC, file)))
     .sort();
 }
@@ -378,6 +394,13 @@ describe("architecture: feature-sliced boundaries", () => {
     expect(describeViolations(violationsOf("layer-violation"))).toEqual([]);
   });
 
+  // The provider-owning feature must reach consumers through core's port, never
+  // through its own barrel. A single one-way import is neither a deep import nor
+  // a cycle, so nothing else here would notice it coming back.
+  test("no feature other than sources imports the provider-owning feature", () => {
+    expect(describeViolations(violationsOf("source-owner-import"))).toEqual([]);
+  });
+
   test("SQL lives only in features/*/repository.ts", () => {
     expect(sqlOutsideRepositories()).toEqual([]);
   });
@@ -388,6 +411,23 @@ describe("architecture: feature-sliced boundaries", () => {
 });
 
 describe("architecture: server/web contract constants", () => {
+  test("web source-config field types cover the server's schema types", () => {
+    const quoted = (line: string | undefined): string[] => (line ?? "").match(/"[a-z]+"/gu) ?? [];
+    const findLine = (source: string, anchor: string): string | undefined =>
+      source.split("\n").find((line) => line.includes(anchor));
+
+    const serverSource = readFileSync(join(SRC, "features/sources/config-schema.ts"), "utf8");
+    const webSource = readFileSync(join(SRC, "../../web/src/shared/types.ts"), "utf8");
+    const serverTypes = quoted(findLine(serverSource, "export type ConfigFieldType ="));
+    const webTypes = quoted(findLine(webSource, 'type: "string" | "email"'));
+
+    expect(serverTypes.length).toBeGreaterThan(0);
+    expect(webTypes.length).toBeGreaterThan(0);
+    for (const type of serverTypes) {
+      expect(webTypes).toContain(type);
+    }
+  });
+
   // web is a separate workspace and cannot import server internals, so the
   // pairing code length lives in both places; this test keeps them in sync.
   test("web login code length matches the server pairing code length", () => {

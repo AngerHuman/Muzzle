@@ -36,6 +36,7 @@ import { pruneOpLogs, registerLogRoutes } from "./features/logs";
 import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import {
+  createSourceDirectory,
   createSourceSyncTimer,
   listCredentialRefs,
   loadProviderSlot,
@@ -326,7 +327,13 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
       bindingCounts: () => bindingCountsBySource(db),
       onForceUnbind: (sourceId) => unbindAllForSource(db, sourceId),
     });
-    registerExternalRoutes(router, { db, auth, events: hub, registry: providers });
+    registerExternalRoutes(router, {
+      db,
+      auth,
+      events: hub,
+      registry: providers,
+      sources: createSourceDirectory(db),
+    });
   }
   registerSessionRoutes(router, { db, auth });
   registerLogRoutes(router, { db, auth });
@@ -411,18 +418,20 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         registry: providers,
         config,
         afterPass: () =>
-          stopFlag.stopped ? Promise.resolve() : syncAllSourcesPresence(db, providers),
+          stopFlag.stopped
+            ? Promise.resolve()
+            : syncAllSourcesPresence(db, createSourceDirectory(db), providers),
       })
     : null;
   if (providers) {
     void runSourceSyncPass(db, providers)
       .then(async (report) => {
         if (stopFlag.stopped) return;
-        const presence = await syncAllSourcesPresence(db, providers);
+        const presence = await syncAllSourcesPresence(db, createSourceDirectory(db), providers);
         if (report.checked === 0 && presence.checked === 0) return;
         console.log(
           `[muzzle-server] sources: ${report.checked} checked, ` +
-            `${report.degraded} degraded, ${report.disabled} disabled; ` +
+            `${report.degraded} degraded; ` +
             `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed`,
         );
       })

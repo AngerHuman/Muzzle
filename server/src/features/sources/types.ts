@@ -1,20 +1,11 @@
 import type { FreshnessMode } from "../../core/providers/port";
+import type { VaultwardenConfig } from "./drivers/vaultwarden-config";
 
+export type { VaultwardenConfig };
 export const SOURCE_KINDS = ["vaultwarden"] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 
 export const KNOWN_SOURCE_KINDS = ["vaultwarden", "http"] as const;
-
-export interface VaultwardenConfig {
-  email: string;
-  clientIdEnv?: string;
-  clientSecretEnv?: string;
-  masterPasswordEnv?: string;
-  /** Optional direct master password (never returned in API responses). */
-  masterPassword?: string;
-  timeoutMs?: number;
-  outputCapBytes?: number;
-}
 
 export type SourceDriverConfig = VaultwardenConfig;
 
