@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
-import { codecFor } from "./kinds";
+import { specFor } from "./specs";
 import type { SourceRow, ValidatedSourceCreate } from "./types";
 
 const SOURCE_SELECT = `
@@ -39,7 +39,7 @@ export function listCredentialRefs(db: Database): string[] {
   }>;
   for (const row of rows) {
     if (row.credential_ref) names.add(row.credential_ref);
-    const envKeys = codecFor(row.kind)?.envConfigKeys;
+    const envKeys = specFor(row.kind)?.envConfigKeys;
     if (!envKeys) continue;
     try {
       const cfg = JSON.parse(row.config_json) as Record<string, unknown>;

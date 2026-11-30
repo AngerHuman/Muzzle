@@ -2,7 +2,7 @@
  * The external secret-provider port.
  *
  * Nothing here knows about Bitwarden, HTTP, or any concrete CLI — not even by
- * name: provider identity is a feature concern (`features/sources/kinds.ts`).
+ * name: provider identity is a feature concern (`features/sources/specs.ts`).
  * It lives in
  * `core/providers/` so `features/sources` (implements drivers), `features/external`
  * (manages bindings), and `features/vault` (composes policy + value stores)

@@ -5,7 +5,7 @@
  * so adding a field here is the whole change — there is no second list to keep
  * in sync, and a field marked `secret` cannot end up unredacted by forgetting.
  *
- * The table must name exactly the fields of `VaultwardenConfig`; `defineCodec`
+ * The table must name exactly the fields of `VaultwardenConfig`; `defineSpec`
  * asserts that when this schema is registered, so a rename here fails the build
  * instead of silently dropping the field.
  */
