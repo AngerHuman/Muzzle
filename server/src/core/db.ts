@@ -165,9 +165,11 @@ function migrateSecretsTable(db: Database): void {
   // Legacy flat rows (pre-typed databases): move `value` into `secret_values`
   // as a typed text blob and drop the column.
   if (names.has("value")) {
-    const legacy = db
-      .query("SELECT id, value, updated_at FROM secrets")
-      .all() as { id: string; value: string; updated_at: string }[];
+    const legacy = db.query("SELECT id, value, updated_at FROM secrets").all() as {
+      id: string;
+      value: string;
+      updated_at: string;
+    }[];
     const insert = db.prepare(
       "INSERT OR IGNORE INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)",
     );
@@ -182,9 +184,11 @@ function migrateSecretsTable(db: Database): void {
   // Pre-v4 databases stored local payloads in `secrets.data`. Move them into
   // `secret_values` so `secrets` holds policy only, then drop `secrets.data`.
   if (names.has("data")) {
-    const existing = db
-      .query("SELECT id, data, updated_at FROM secrets")
-      .all() as { id: string; data: string; updated_at: string }[];
+    const existing = db.query("SELECT id, data, updated_at FROM secrets").all() as {
+      id: string;
+      data: string;
+      updated_at: string;
+    }[];
     const insert = db.prepare(
       "INSERT OR IGNORE INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)",
     );

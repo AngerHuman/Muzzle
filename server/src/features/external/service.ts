@@ -20,11 +20,7 @@ import {
   type UriMatch,
   validateBindPolicy,
 } from "../secrets";
-import {
-  getSource,
-  httpStatusForProvider,
-  listEnabledSourceRows,
-} from "../sources";
+import { getSource, httpStatusForProvider, listEnabledSourceRows } from "../sources";
 import {
   bindingCountsBySource,
   bindingsForSecrets,
@@ -250,4 +246,10 @@ export async function syncAllSourcesPresence(
   return { checked, failed };
 }
 
-export { bindingCountsBySource, bindingsForSecrets, getBindingView, isBound, listBindingViewsBySource };
+export {
+  bindingCountsBySource,
+  bindingsForSecrets,
+  getBindingView,
+  isBound,
+  listBindingViewsBySource,
+};

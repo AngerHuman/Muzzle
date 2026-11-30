@@ -2,12 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExclaveOpsDescriptor } from "../src/features/hub";
+import { SECRET_FIELD_NAMES, type SecretType } from "../src/features/secrets/types";
 import {
   createVaultOpsHandler as createSecretsOpsHandler,
   OPS_ERROR_CODES,
   OPS_METHOD_NAMES,
 } from "../src/features/vault/ops";
-import { SECRET_FIELD_NAMES, type SecretType } from "../src/features/secrets/types";
 import {
   closeTrackedConnections,
   connectExclave,

@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
-import type { ProviderListResult, ProviderReveal, SecretProvider } from "../src/core/providers/port";
+import type {
+  ProviderListResult,
+  ProviderReveal,
+  SecretProvider,
+} from "../src/core/providers/port";
 import { runProcess, sanitizeDiagnostic } from "../src/core/providers/process";
 import { createProviderRegistry } from "../src/core/providers/registry";
 import { createSingleFlight } from "../src/core/providers/singleflight";
@@ -119,9 +123,7 @@ describe("v4 Policy vs Value separation", () => {
       );
 
       // External secret has NO row in secret_values (never a fake '{}')
-      const extVal = db
-        .query("SELECT data FROM secret_values WHERE secret_id = ?")
-        .get(secret.id);
+      const extVal = db.query("SELECT data FROM secret_values WHERE secret_id = ?").get(secret.id);
       expect(extVal).toBeNull();
       expect(getBindingView(db, secret.id)?.externalRef).toBe("item-1");
 
@@ -182,7 +184,14 @@ describe("v4 Policy vs Value separation", () => {
       );
 
       // 1. Forbidden mode (plain=false) -> 0 provider calls
-      const plainRes = await revealFromVault(db, registry, secret.key, "plain", undefined, "password");
+      const plainRes = await revealFromVault(
+        db,
+        registry,
+        secret.key,
+        "plain",
+        undefined,
+        "password",
+      );
       expect(plainRes).toEqual({ error: "mode_forbidden", mode: "plain" });
       expect(revealCalls).toBe(0);
 

@@ -124,11 +124,7 @@ export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretR
 }
 
 /** Updates policy columns on `secrets` without touching `secret_values`. */
-export function updatePolicyRow(
-  db: Database,
-  row: SecretRow,
-  patch: PolicyPatchInput,
-): SecretRow {
+export function updatePolicyRow(db: Database, row: SecretRow, patch: PolicyPatchInput): SecretRow {
   const columns: string[] = [];
   const values: Array<string | number> = [];
 
@@ -193,9 +189,11 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
       now,
       now,
     );
-    db.query(
-      `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
-    ).run(id, JSON.stringify(input.data), now);
+    db.query(`INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`).run(
+      id,
+      JSON.stringify(input.data),
+      now,
+    );
   })();
 
   const row = getSecretRow(db, id);

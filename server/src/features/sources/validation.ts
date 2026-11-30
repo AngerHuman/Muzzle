@@ -81,16 +81,13 @@ function parseMaxConcurrent(value: unknown): number {
 export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
   if (!isRecord(raw)) invalid('Field "config" must be an object.');
   const config = raw as Record<string, unknown>;
-  if (typeof config.email !== "string" || !config.email.includes("@") || config.email.length > 255) {
+  if (
+    typeof config.email !== "string" ||
+    !config.email.includes("@") ||
+    config.email.length > 255
+  ) {
     invalid('Field "config.email" must be a valid email address.');
   }
-  const reqEnv = (field: string): string => {
-    const val = config[field];
-    if (typeof val !== "string" || !ENV_NAME_RE.test(val)) {
-      invalid(`Field "config.${field}" must be an environment variable name.`);
-    }
-    return val as string;
-  };
   const optEnv = (field: string): string | undefined => {
     const val = config[field];
     if (val === undefined || val === null || val === "") return undefined;
@@ -157,7 +154,10 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
   }
   const kindRaw = body.kind;
   if (typeof kindRaw !== "string" || !(SOURCE_KINDS as readonly string[]).includes(kindRaw)) {
-    if (typeof kindRaw === "string" && (KNOWN_SOURCE_KINDS as readonly string[]).includes(kindRaw)) {
+    if (
+      typeof kindRaw === "string" &&
+      (KNOWN_SOURCE_KINDS as readonly string[]).includes(kindRaw)
+    ) {
       invalid(`Kind "${kindRaw}" is reserved and has no driver in this build.`);
     }
     invalid(`Kind must be one of: ${SOURCE_KINDS.join(", ")}.`);

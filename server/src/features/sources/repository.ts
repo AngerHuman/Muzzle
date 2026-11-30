@@ -14,7 +14,9 @@ export function listSourceRows(db: Database): SourceRow[] {
 }
 
 export function listEnabledSourceRows(db: Database): SourceRow[] {
-  return db.query(`${SOURCE_SELECT} WHERE enabled = 1 ORDER BY created_at ASC`).all() as SourceRow[];
+  return db
+    .query(`${SOURCE_SELECT} WHERE enabled = 1 ORDER BY created_at ASC`)
+    .all() as SourceRow[];
 }
 
 export function getSourceRow(db: Database, id: string): SourceRow | undefined {
@@ -27,9 +29,10 @@ export function getSourceRowByName(db: Database, name: string): SourceRow | unde
 
 export function listCredentialRefs(db: Database): string[] {
   const names = new Set<string>();
-  const rows = db
-    .query("SELECT credential_ref, config_json FROM secret_sources")
-    .all() as Array<{ credential_ref: string | null; config_json: string }>;
+  const rows = db.query("SELECT credential_ref, config_json FROM secret_sources").all() as Array<{
+    credential_ref: string | null;
+    config_json: string;
+  }>;
   for (const row of rows) {
     if (row.credential_ref) names.add(row.credential_ref);
     try {

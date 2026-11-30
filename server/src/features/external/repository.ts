@@ -98,9 +98,9 @@ export function getBindingView(db: Database, secretId: string): BindingView | un
 }
 
 export function isBound(db: Database, secretId: string): boolean {
-  const row = db
-    .query("SELECT 1 AS ok FROM secret_bindings WHERE secret_id = ?")
-    .get(secretId) as { ok: number } | null;
+  const row = db.query("SELECT 1 AS ok FROM secret_bindings WHERE secret_id = ?").get(secretId) as {
+    ok: number;
+  } | null;
   return row !== null;
 }
 
@@ -117,7 +117,10 @@ export function bindingsForSecrets(db: Database, secretIds: string[]): Map<strin
   return map;
 }
 
-export function listBindingsBySource(db: Database, sourceId: string): Array<{ secretId: string; externalRef: string }> {
+export function listBindingsBySource(
+  db: Database,
+  sourceId: string,
+): Array<{ secretId: string; externalRef: string }> {
   const rows = db
     .query("SELECT secret_id, external_ref FROM secret_bindings WHERE source_id = ?")
     .all(sourceId) as Array<{ secret_id: string; external_ref: string }>;

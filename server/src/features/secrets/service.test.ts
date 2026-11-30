@@ -528,9 +528,7 @@ describe("typed secrets", () => {
       // Extra keys of a hand-edited blob are not revealable either.
       db.query(
         "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'login_wl')",
-      ).run(
-        JSON.stringify({ type: "login", password: "p", hint: "LEAK" }),
-      );
+      ).run(JSON.stringify({ type: "login", password: "p", hint: "LEAK" }));
       expect(revealSecret(db, "login_wl", "plain", undefined, "hint")).toEqual({
         error: "field_not_found",
         field: "hint",
@@ -624,9 +622,7 @@ describe("typed secrets", () => {
       );
       db.query(
         "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'num_pw')",
-      ).run(
-        JSON.stringify({ type: "login", password: 123 }),
-      );
+      ).run(JSON.stringify({ type: "login", password: 123 }));
       const record = toSecretRecord(getSecretRowByKey(db, "num_pw") as SecretRow);
       // Not corrupt (the `type` discriminator matches), but the REST view must
       // still never surface a sensitive field verbatim, whatever its shape.

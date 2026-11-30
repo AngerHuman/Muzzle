@@ -33,11 +33,7 @@ import {
   type SocketData,
 } from "./features/hub";
 import { pruneOpLogs, registerLogRoutes } from "./features/logs";
-import {
-  countSecrets,
-  importFlatSeedFile,
-  registerSecretRoutes,
-} from "./features/secrets";
+import { countSecrets, importFlatSeedFile, registerSecretRoutes } from "./features/secrets";
 import { closeAllOpenSessions, registerSessionRoutes } from "./features/sessions";
 import {
   createSourceSyncTimer,
