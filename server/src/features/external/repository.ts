@@ -229,21 +229,32 @@ export function insertBindingRow(db: Database, input: InsertBindingInput): void 
   );
 }
 
-export interface PresenceUpdate {
+/** One binding's columns, already serialized: written as a unit or not at all. */
+export interface BindingObservationWrite {
   externalRef: string;
   presenceJson: string;
   urisJson: string;
   revision: string | null;
   updatedAt: string | null;
   deletedAt: string | null;
-  checkedAt: string;
 }
 
-export function updateBindingPresenceBatch(
+/**
+ * Replaces what the source last said about these bindings.
+ *
+ * Callers only pass complete reads: the repository has no opinion on what an
+ * unreadable or missing item means, so it cannot invent one. Nothing here
+ * clears a column that the write does not set, which is why a binding whose
+ * item stopped being readable keeps its last known state instead of being
+ * blanked by a read that failed.
+ */
+export function writeBindingObservations(
   db: Database,
   sourceId: string,
-  updates: PresenceUpdate[],
+  writes: BindingObservationWrite[],
+  checkedAt: string,
 ): number {
+  if (writes.length === 0) return 0;
   const stmt = db.prepare(
     `UPDATE secret_bindings
         SET presence_json = ?,
@@ -251,26 +262,39 @@ export function updateBindingPresenceBatch(
             revision = ?,
             external_updated_at = ?,
             external_deleted_at = ?,
-            last_check_at = ?,
             updated_at = ?
       WHERE source_id = ? AND external_ref = ?`,
   );
   let applied = 0;
   db.transaction(() => {
-    for (const u of updates) {
+    for (const w of writes) {
       const res = stmt.run(
-        u.presenceJson,
-        u.urisJson,
-        u.revision,
-        u.updatedAt,
-        u.deletedAt,
-        u.checkedAt,
-        u.checkedAt,
+        w.presenceJson,
+        w.urisJson,
+        w.revision,
+        w.updatedAt,
+        w.deletedAt,
+        checkedAt,
         sourceId,
-        u.externalRef,
+        w.externalRef,
       );
       applied += res.changes;
     }
   })();
   return applied;
+}
+
+/**
+ * Records that the source was asked about every binding of a source, including
+ * the ones it could not read and the ones it did not report.
+ *
+ * This is the only clock that keeps running for an item the source dropped: it
+ * turns "we have not had a clean look since X" into an observable fact without
+ * claiming anything about the item's state.
+ */
+export function touchBindingChecks(db: Database, sourceId: string, checkedAt: string): number {
+  const res = db
+    .prepare("UPDATE secret_bindings SET last_check_at = ? WHERE source_id = ?")
+    .run(checkedAt, sourceId);
+  return res.changes;
 }

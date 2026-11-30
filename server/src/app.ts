@@ -7,6 +7,7 @@ import { isApiPath, requestIp } from "./core/http/body";
 import { crossOrigin } from "./core/http/origin";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
+import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
 import { ensureServerCertificate, type ServerCertificate } from "./core/tls";
@@ -412,15 +413,30 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
 
   const stopFlag = { stopped: false };
 
+  /**
+   * Presence reconcile for the periodic pass. The facts it reports are logged
+   * here, where they are assembled: a binding the source stopped reporting (or
+   * a source that failed to answer at all) leaves no other trace, and the
+   * timer only knows that the hook resolved.
+   */
+  const reconcilePresence = async (registry: ProviderRegistry): Promise<undefined> => {
+    if (stopFlag.stopped) return undefined;
+    const presence = await syncAllSourcesPresence(db, createSourceDirectory(db), registry);
+    if (presence.failed > 0 || presence.missing > 0) {
+      console.warn(
+        `[muzzle-server] presence: ${presence.checked} reconciled, ` +
+          `${presence.failed} sources failed, ${presence.missing} bindings not reported`,
+      );
+    }
+    return undefined;
+  };
+
   const sourceSync = providers
     ? createSourceSyncTimer({
         db,
         registry: providers,
         config,
-        afterPass: () =>
-          stopFlag.stopped
-            ? Promise.resolve()
-            : syncAllSourcesPresence(db, createSourceDirectory(db), providers),
+        afterPass: () => reconcilePresence(providers),
       })
     : null;
   if (providers) {
@@ -432,7 +448,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         console.log(
           `[muzzle-server] sources: ${report.checked} checked, ` +
             `${report.degraded} degraded; ` +
-            `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed`,
+            `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed` +
+            (presence.missing > 0 ? `, ${presence.missing} no longer reported` : ""),
         );
       })
       .catch((error: unknown) => {

@@ -5,7 +5,6 @@ import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
   type ProviderRegistry,
   type ProviderSecretMeta,
-  type ProviderUri,
   RegistryError,
   type SourceDirectory,
 } from "../../core/providers/port";
@@ -14,16 +13,14 @@ import {
   getSecretRow,
   getSecretRowByKey,
   insertPolicyRow,
-  isSafeFieldName,
   SECRET_TYPES,
   type SecretRecord,
   type SecretType,
   toSecretRecord,
-  URI_MATCHES,
-  type UriMatch,
   validateBindPolicy,
 } from "../secrets";
 import {
+  type BindingObservationWrite,
   type BindingView,
   bindingCountsBySource,
   bindingsForSecrets,
@@ -33,11 +30,10 @@ import {
   listBindingsBySource,
   listBindingViewsBySource,
   type PresenceSyncReport,
-  type PresenceUpdate,
-  updateBindingPresenceBatch,
+  touchBindingChecks,
+  writeBindingObservations,
 } from "./repository";
-
-const MAX_SYNC_URIS = 16;
+import { toBindingObservation } from "./state";
 
 function slugify(label: string): string {
   const slug = label
@@ -56,29 +52,6 @@ function deriveExternalKey(sourceName: string, label: string | undefined, ref: s
 function collisionTag(key: string, ref: string): string {
   const tag = createHash("sha256").update(ref).digest("hex").slice(0, 6);
   return `${key.slice(0, 57)}_${tag}`;
-}
-
-function normalizeUris(uris: ProviderUri[]): Array<{ uri: string; match: UriMatch }> {
-  const out: Array<{ uri: string; match: UriMatch }> = [];
-  for (const entry of uris) {
-    if (typeof entry.uri !== "string" || entry.uri === "") continue;
-    const match =
-      typeof entry.match === "string" && (URI_MATCHES as readonly string[]).includes(entry.match)
-        ? (entry.match as UriMatch)
-        : "default";
-    out.push({ uri: entry.uri, match });
-    if (out.length >= MAX_SYNC_URIS) break;
-  }
-  return out;
-}
-
-function normalizePresence(meta: ProviderSecretMeta): Record<string, boolean> {
-  const out: Record<string, boolean> = {};
-  for (const [k, v] of Object.entries(meta.fieldPresence ?? {})) {
-    if (!isSafeFieldName(k)) continue;
-    out[k] = v === true;
-  }
-  return out;
 }
 
 /**
@@ -124,6 +97,9 @@ export async function bindExternalItem(
     : "custom";
 
   const policy = validateBindPolicy(body);
+  // Binding records what this one read saw; an item the source could not read
+  // binds with an empty field map and fills in on the first pass that can.
+  const observation = toBindingObservation(meta);
 
   let key = policy.key ?? deriveExternalKey(source.name, meta.label, ref);
 
@@ -152,8 +128,8 @@ export async function bindExternalItem(
         externalRef: ref,
         itemType,
         providerItemType: meta.type,
-        presenceJson: JSON.stringify(normalizePresence(meta)),
-        urisJson: JSON.stringify(normalizeUris(meta.uris ?? [])),
+        presenceJson: JSON.stringify(observation?.presence ?? {}),
+        urisJson: JSON.stringify(observation?.uris ?? []),
         revision: meta.revision ?? null,
         updatedAt: meta.updatedAt ?? null,
       });
@@ -218,18 +194,32 @@ export async function syncSourcePresence(
   }
 
   const checkedAt = new Date().toISOString();
-  const updates: PresenceUpdate[] = items.map((meta) => ({
-    externalRef: meta.externalRef,
-    presenceJson: JSON.stringify(normalizePresence(meta)),
-    urisJson: JSON.stringify(normalizeUris(meta.uris ?? [])),
-    revision: meta.revision ?? null,
-    updatedAt: meta.updatedAt ?? null,
-    deletedAt: meta.deletedAt ?? null,
-    checkedAt,
-  }));
+  const writes: BindingObservationWrite[] = [];
+  for (const meta of items) {
+    const observation = toBindingObservation(meta);
+    // An item the source could not read yields no observation, so it replaces
+    // nothing — not its field map, not its revision, not its trash flag.
+    if (!observation) continue;
+    writes.push({
+      externalRef: meta.externalRef,
+      presenceJson: JSON.stringify(observation.presence),
+      urisJson: JSON.stringify(observation.uris),
+      revision: observation.revision,
+      updatedAt: observation.updatedAt,
+      deletedAt: observation.deletedAt,
+    });
+  }
 
-  const applied = updateBindingPresenceBatch(db, sourceId, updates);
+  // Every binding of the source is marked as asked about, including the ones
+  // this pass learned nothing about: that is how a dropped item's age shows.
+  touchBindingChecks(db, sourceId, checkedAt);
+  const applied = writeBindingObservations(db, sourceId, writes, checkedAt);
+
   const reported = new Set(items.map((m) => m.externalRef));
+  // Reported, never applied: a binding the source stops listing has no explicit
+  // deletion behind it (removed permissions, a locked org key and a purge are
+  // indistinguishable). Callers surface it; only `deletedAt` may change what the
+  // operator is told about an item.
   const missing = listBindingsBySource(db, sourceId)
     .map((b) => b.externalRef)
     .filter((ref) => !reported.has(ref));
@@ -241,19 +231,21 @@ export async function syncAllSourcesPresence(
   db: Database,
   sources: SourceDirectory,
   registry: ProviderRegistry,
-): Promise<{ checked: number; failed: number }> {
+): Promise<{ checked: number; failed: number; missing: number }> {
   let checked = 0;
   let failed = 0;
+  let missing = 0;
   for (const source of sources.listEnabled()) {
     if (listBindingsBySource(db, source.id).length === 0) continue;
     try {
       const report = await syncSourcePresence(db, sources, source.id, registry);
       checked += report.applied;
+      missing += report.missing.length;
     } catch {
       failed += 1;
     }
   }
-  return { checked, failed };
+  return { checked, failed, missing };
 }
 
 export {
