@@ -70,8 +70,6 @@ interface UnlockedKeys {
  * ciphers directly over HTTPS/HTTP.
  */
 export class VaultwardenDriver implements SecretProvider {
-  readonly kind = "vaultwarden" as const;
-
   private readonly baseUrl: string;
   private readonly config: VaultwardenConfig;
   private readonly timeoutMs: number;

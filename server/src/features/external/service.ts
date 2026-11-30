@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { HttpError } from "../../core/errors";
+import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
   type ProviderRegistry,
   type ProviderSecretMeta,
@@ -12,6 +13,7 @@ import {
   getSecretRow,
   getSecretRowByKey,
   insertPolicyRow,
+  isSafeFieldName,
   SECRET_TYPES,
   type SecretRecord,
   type SecretType,
@@ -20,7 +22,7 @@ import {
   type UriMatch,
   validateBindPolicy,
 } from "../secrets";
-import { getSource, httpStatusForProvider, listEnabledSourceRows } from "../sources";
+import { getSource, listEnabledSourceRows } from "../sources";
 import {
   type BindingView,
   bindingCountsBySource,
@@ -73,7 +75,7 @@ function normalizeUris(uris: ProviderUri[]): Array<{ uri: string; match: UriMatc
 function normalizePresence(meta: ProviderSecretMeta): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   for (const [k, v] of Object.entries(meta.fieldPresence ?? {})) {
-    if (k === "uris") continue;
+    if (!isSafeFieldName(k)) continue;
     out[k] = v === true;
   }
   return out;

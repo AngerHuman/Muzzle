@@ -5,6 +5,7 @@ import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ProviderRegistry } from "../../core/providers/port";
 import { type Auth, requireAdmin } from "../auth";
+import { validateSourceCreate, validateSourcePatch } from "./kinds";
 import {
   createSource,
   deleteSource,
@@ -15,7 +16,6 @@ import {
   toSourceRecord,
   updateSource,
 } from "./service";
-import { validateSourceCreate, validateSourcePatch } from "./validation";
 
 export interface SourceEvents {
   broadcast(payload: unknown): void;
@@ -66,7 +66,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
     PATCH: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
-      const patch = validateSourcePatch(await readJsonObject(req));
+      const patch = validateSourcePatch(row.kind, await readJsonObject(req));
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
       return json(record);

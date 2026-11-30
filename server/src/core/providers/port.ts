@@ -1,13 +1,13 @@
 /**
  * The external secret-provider port.
  *
- * Nothing here knows about Bitwarden, HTTP, or any concrete CLI. It lives in
+ * Nothing here knows about Bitwarden, HTTP, or any concrete CLI — not even by
+ * name: provider identity is a feature concern (`features/sources/kinds.ts`).
+ * It lives in
  * `core/providers/` so `features/sources` (implements drivers), `features/external`
  * (manages bindings), and `features/vault` (composes policy + value stores)
  * share the contract without importing each other.
  */
-
-export type ProviderKind = "bitwarden-cli" | "http" | "vaultwarden";
 
 export type FreshnessMode = "op" | "cache" | "local";
 
@@ -25,6 +25,11 @@ export interface ProviderUri {
 export interface ProviderSecretMeta {
   externalRef: string;
   type: string;
+  /**
+   * Every field this item can serve, and nothing else. A field the provider
+   * omits is reported to the operator as EMPTY, so `list()` must declare the
+   * whole payload it is willing to reveal — `{}` means "no readable fields".
+   */
   fieldPresence: Record<string, boolean>;
   uris?: ProviderUri[];
   label?: string;
@@ -75,7 +80,6 @@ export interface ProviderProbe {
 export type ProviderListResult = { items: ProviderSecretMeta[] } | ProviderFailure;
 
 export interface SecretProvider {
-  readonly kind: ProviderKind;
   probe(): Promise<ProviderProbe>;
   list(): Promise<ProviderListResult>;
   reveal(ref: ExternalRef): Promise<ProviderReveal>;

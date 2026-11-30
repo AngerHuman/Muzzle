@@ -30,18 +30,24 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
   return {
     id: "src_1",
     name: "home-vault",
-    kind: "bitwarden-cli",
+    kind: "vaultwarden",
+    baseUrl: "https://vault.example.com/",
     enabled: true,
     decryptable: true,
-    lastSyncAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+    freshness: { mode: "op", syncedAt: new Date(Date.now() - 3 * 3_600_000).toISOString() },
+    refreshTtlMs: null,
+    maxConcurrent: 4,
     lastError: null,
-    credentialRef: "BW_SESSION",
+    credentialRef: "VW_MASTER_PW",
     config: {
-      cliPath: "/usr/local/bin/bw",
-      appDataDir: "/var/lib/muzzle/bw/home-vault",
+      email: "ops@example.com",
+      hasMasterPassword: true,
       timeoutMs: 15_000,
       outputCapBytes: 4_194_304,
     },
+    status: "ready",
+    createdAt: "2026-11-29T00:00:00.000Z",
+    updatedAt: "2026-11-29T00:00:00.000Z",
     ...overrides,
   };
 }
@@ -67,17 +73,24 @@ describe("SourcesPage", () => {
     const row = container.querySelector("tbody tr");
     const text = row?.textContent ?? "";
     expect(text).toContain("home-vault");
-    expect(text).toContain("bitwarden-cli");
+    expect(text).toContain("vaultwarden");
     expect(text).toContain("3h ago");
     // The credential column is an env variable name, never its value.
-    expect(row?.querySelector(".token-badge")?.textContent).toBe("BW_SESSION");
+    expect(row?.querySelector(".token-badge")?.textContent).toBe("VW_MASTER_PW");
     // One plain read: the column is a name from the list, not a probed value.
     expect(calls).toEqual(["/api/sources"]);
   });
 
   test("a source that cannot be read and one disabled are both visible", async () => {
     stubSources([
-      source({ id: "src_2", name: "shared", enabled: false, decryptable: false, lastSyncAt: null }),
+      source({
+        id: "src_2",
+        name: "shared",
+        enabled: false,
+        decryptable: false,
+        status: "disabled",
+        freshness: { mode: "op", syncedAt: null },
+      }),
     ]);
     const { container } = await renderPage();
 
@@ -98,8 +111,9 @@ describe("SourcesPage", () => {
     stubSources([source({ lastError: "upstream_auth: BW_SESSION is not set" })]);
     const { container } = await renderPage();
 
-    // Column 6 is the error cell; the sync age sits in column 5.
-    const cell = container.querySelector("tbody tr td:nth-child(6) span");
+    // Columns: source, kind, enabled, decryptable, status, last sync, error,
+    // credential. The error cell is the seventh.
+    const cell = container.querySelector("tbody tr td:nth-child(7) span");
     expect(cell?.textContent).toBe("upstream_auth: BW_SESSION is not set");
     expect(cell?.getAttribute("title")).toBe("upstream_auth: BW_SESSION is not set");
   });

@@ -51,6 +51,33 @@ export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = {
   card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
 };
 
+/** Every field name any type may carry — the closed vocabulary. */
+export const ALL_SECRET_FIELD_NAMES: ReadonlySet<string> = new Set(
+  Object.values(SECRET_FIELD_NAMES).flat(),
+);
+
+/**
+ * A field name that may be stored in a binding's presence map at all: a plain
+ * identifier, never `uris` (listing metadata) and never an Object prototype
+ * member (an upstream must not be able to shape the ops response).
+ */
+export function isSafeFieldName(name: string): boolean {
+  if (name === "uris") return false;
+  if (!/^[A-Za-z0-9_.-]{1,64}$/u.test(name)) return false;
+  return !(name in Object.prototype);
+}
+
+/**
+ * A provider-declared field name that the type vocabulary does not own, and so
+ * the only kind of name a provider may open by itself: foreign names are
+ * allowed — a key-value item's payload keys are its own — but a name the
+ * vocabulary already governs cannot be reopened (a `totp` field on a `text`
+ * secret stays unreadable, whatever upstream claims).
+ */
+export function isProviderFieldName(name: string): boolean {
+  return isSafeFieldName(name) && !ALL_SECRET_FIELD_NAMES.has(name);
+}
+
 /**
  * The field addressed when no explicit `field` is requested. Only the
  * single-field types (text, note) have one — multi-field types (login, card)

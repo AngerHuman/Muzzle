@@ -422,7 +422,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         if (report.checked === 0 && presence.checked === 0) return;
         console.log(
           `[muzzle-server] sources: ${report.checked} checked, ` +
-            `${report.degraded} degraded, ${report.disabled} disabled; ` +
+            `${report.degraded} degraded; ` +
             `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed`,
         );
       })

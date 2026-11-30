@@ -220,6 +220,7 @@ export function SourcesPage() {
                 <th className="th-mode" title="The source could be read at the last sync or probe">
                   Decryptable
                 </th>
+                <th>Status</th>
                 <th>Last sync</th>
                 <th>Last error</th>
                 <th>Credential</th>
@@ -227,7 +228,7 @@ export function SourcesPage() {
             </thead>
             <tbody>
               {loading && !sources ? (
-                <TableLoading columns={7} rows={4} />
+                <TableLoading columns={8} rows={4} />
               ) : shown.length > 0 ? (
                 shown.map((source) => (
                   <tr key={source.id}>
@@ -238,9 +239,7 @@ export function SourcesPage() {
                         </span>
                         <span className="exclave-cell__copy">
                           <span className="exclave-cell__name">{source.name}</span>
-                          <span className="exclave-cell__id">
-                            {source.config.cliPath ?? source.id}
-                          </span>
+                          <span className="exclave-cell__id">{source.id}</span>
                         </span>
                       </div>
                     </td>
@@ -250,9 +249,15 @@ export function SourcesPage() {
                     <FlagState label="Enabled" on={source.enabled} />
                     <FlagState label="Decryptable" on={source.decryptable} />
                     <td>
-                      {source.lastSyncAt ? (
-                        <span className="date-cell date-cell--plain" title={source.lastSyncAt}>
-                          {formatRelative(source.lastSyncAt)}
+                      <span className="mono-muted">{source.status}</span>
+                    </td>
+                    <td>
+                      {source.freshness.syncedAt ? (
+                        <span
+                          className="date-cell date-cell--plain"
+                          title={source.freshness.syncedAt}
+                        >
+                          {formatRelative(source.freshness.syncedAt)}
                         </span>
                       ) : (
                         <span className="mono-muted">never</span>
