@@ -28,6 +28,7 @@ import {
   SOURCE_CODECS,
   toSourceRecord,
 } from "../src/features/sources";
+import { type ConfigSchema, validateConfig } from "../src/features/sources/config-schema";
 import { validateSourceCreate, validateSourcePatch } from "../src/features/sources/kinds";
 import { getSourceRow, insertSourceRow } from "../src/features/sources/repository";
 import { SOURCE_KINDS } from "../src/features/sources/types";
@@ -563,5 +564,22 @@ describe("a custom item uses its own field names", () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe("an enum config field", () => {
+  test("accepts a listed value and rejects anything else instead of coercing", () => {
+    const schema = {
+      fields: [
+        { name: "format", type: "enum", values: ["kv", "cli"], label: "Format" },
+        { name: "note", type: "string", maxLength: 4, label: "Note" },
+      ],
+      together: [],
+      atLeastOneOf: [],
+    } as const satisfies ConfigSchema;
+
+    expect(validateConfig(schema, { format: "cli" })).toEqual({ format: "cli" });
+    expect(() => validateConfig(schema, { format: "json" })).toThrow(/must be one of: kv, cli/u);
+    expect(() => validateConfig(schema, { note: "too long" })).toThrow(/at most 4/u);
   });
 });

@@ -67,6 +67,13 @@ function isAbsent(value: unknown): boolean {
   return value === undefined || value === null || value === "";
 }
 
+/** `maxLength` is a promise the console also renders, so the server enforces it. */
+function checkMaxLength(field: ConfigField, value: string): void {
+  if (field.maxLength !== undefined && value.length > field.maxLength) {
+    invalid(`Field "config.${field.name}" must be at most ${field.maxLength} characters.`);
+  }
+}
+
 function readField(field: ConfigField, raw: Record<string, unknown>): string | number | undefined {
   const value = raw[field.name];
   if (isAbsent(value)) {
@@ -91,6 +98,7 @@ function readField(field: ConfigField, raw: Record<string, unknown>): string | n
       if (typeof value !== "string" || value.length === 0) {
         invalid(`Field "config.${field.name}" must be a non-empty string.`);
       }
+      checkMaxLength(field, value);
       return value;
     }
     case "int": {
@@ -110,6 +118,7 @@ function readField(field: ConfigField, raw: Record<string, unknown>): string | n
     }
     case "string": {
       if (typeof value !== "string") invalid(`Field "config.${field.name}" must be a string.`);
+      checkMaxLength(field, value);
       return value;
     }
     default: {
