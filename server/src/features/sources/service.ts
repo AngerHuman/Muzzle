@@ -204,9 +204,16 @@ export function deleteSource(
   db: Database,
   row: SourceRow,
   registry: ProviderRegistry,
-): { id: string; name: string } {
+  options?: { force?: boolean; onForceUnbind?: (sourceId: string) => number },
+): { id: string; name: string; unbound: number } {
+  let unbound = 0;
   try {
-    deleteSourceRow(db, row.id);
+    db.transaction(() => {
+      if (options?.force && options.onForceUnbind) {
+        unbound = options.onForceUnbind(row.id);
+      }
+      deleteSourceRow(db, row.id);
+    })();
   } catch (error) {
     if (error instanceof Error && error.message.includes("FOREIGN KEY constraint failed")) {
       throw new HttpError(
@@ -217,7 +224,7 @@ export function deleteSource(
     throw error;
   }
   registry.invalidate(row.id);
-  return { id: row.id, name: row.name };
+  return { id: row.id, name: row.name, unbound };
 }
 
 function truncate(text: string): string {

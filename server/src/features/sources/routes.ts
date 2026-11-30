@@ -85,15 +85,12 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
       const force = ctx.url.searchParams.get("force") === "1";
-      let unbound = 0;
-      const result = deps.db.transaction(() => {
-        if (force && deps.onForceUnbind) {
-          unbound = deps.onForceUnbind(row.id);
-        }
-        return deleteSource(deps.db, row, deps.registry);
-      })();
-      deps.events.broadcast({ type: "source.deleted", source: { ...result, unbound } });
-      return json({ ...result, unbound });
+      const result = deleteSource(deps.db, row, deps.registry, {
+        force,
+        onForceUnbind: deps.onForceUnbind,
+      });
+      deps.events.broadcast({ type: "source.deleted", source: result });
+      return json(result);
     },
   });
 

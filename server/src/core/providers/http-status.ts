@@ -20,6 +20,9 @@ export function httpStatusForProvider(code: ProviderError | RegistryErrorCode): 
     case "upstream_rate_limited":
     case "inflight_overflow":
       return 429;
+    case "size":
+      return 413;
+    case "locked":
     case "not_decryptable":
     case "disabled":
     case "revision_mismatch":
