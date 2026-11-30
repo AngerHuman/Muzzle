@@ -31,7 +31,7 @@ function makeFakeProvider(options: {
   onReveal?: (ref: string) => Promise<ProviderReveal>;
 }): SecretProvider {
   return {
-    kind: "bitwarden-cli",
+    kind: "vaultwarden",
     async probe() {
       return { ok: true, status: "unlocked", syncedAt: "2026-11-29T00:00:00.000Z" };
     },
@@ -98,9 +98,9 @@ describe("v4 Policy vs Value separation", () => {
 
       const source = createSource(db, {
         name: "vw",
-        kind: "bitwarden-cli",
-        baseUrl: null,
-        config: { cliPath: "/usr/bin/bw", appDataDir: "/tmp/bw", env: {} },
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -151,9 +151,9 @@ describe("v4 Policy vs Value separation", () => {
     try {
       const source = createSource(db, {
         name: "vw",
-        kind: "bitwarden-cli",
-        baseUrl: null,
-        config: { cliPath: "/usr/bin/bw", appDataDir: "/tmp/bw", env: {} },
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -210,9 +210,9 @@ describe("v4 Policy vs Value separation", () => {
     try {
       const source = createSource(db, {
         name: "vw",
-        kind: "bitwarden-cli",
-        baseUrl: null,
-        config: { cliPath: "/usr/bin/bw", appDataDir: "/tmp/bw", env: {} },
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -342,20 +342,22 @@ describe("v4 security & validation guards", () => {
     ).toThrow(/ext_/u);
   });
 
-  test("config.env rejects LD_PRELOAD, NODE_OPTIONS, PATH, and HOME", () => {
-    for (const bad of ["LD_PRELOAD", "NODE_OPTIONS", "PATH", "HOME"]) {
-      expect(() =>
-        validateSourceCreate({
-          name: "vw",
-          kind: "bitwarden-cli",
-          config: {
-            cliPath: "/usr/bin/bw",
-            appDataDir: "/tmp/bw",
-            env: { [bad]: "evil" },
-          },
-        }),
-      ).toThrow(/reserved/u);
-    }
+  test("vaultwarden source validation requires baseUrl, email, and masterPasswordEnv", () => {
+    expect(() =>
+      validateSourceCreate({
+        name: "vw",
+        kind: "vaultwarden",
+        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+      }),
+    ).toThrow(/baseUrl/u);
+    expect(() =>
+      validateSourceCreate({
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "not-an-email", masterPasswordEnv: "VW_MASTER_PW" },
+      }),
+    ).toThrow(/email/u);
   });
 
   test("syncSourcePresence returns 404 for unknown source id", async () => {
