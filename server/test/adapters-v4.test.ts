@@ -428,7 +428,7 @@ function upstreamItem(
 }
 
 describe("v4 upstream deletion is evidence, not a mirror of the last read", () => {
-  test("trash timestamp survives an unreadable read, is not inferred from absence, clears on restore", async () => {
+  test("only a complete read replaces a binding; a failed or absent one only ages it", async () => {
     const { db, cleanup } = createTestDb();
     try {
       const source = createSource(db, {
@@ -463,24 +463,39 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
         registry,
       );
 
-      const binding = () =>
+      const row = () =>
         db
           .query(
-            "SELECT presence_json, external_deleted_at, last_check_at FROM secret_bindings WHERE external_ref = 'item-1'",
+            "SELECT presence_json, revision, external_deleted_at, last_check_at FROM secret_bindings WHERE external_ref = 'item-1'",
           )
           .get() as {
           presence_json: string;
+          revision: string | null;
           external_deleted_at: string | null;
           last_check_at: string;
         };
+      const observationOf = ({
+        presence_json,
+        revision,
+        external_deleted_at,
+      }: ReturnType<typeof row>) => ({
+        presence_json,
+        revision,
+        external_deleted_at,
+      });
 
-      expect(binding().external_deleted_at).toBeNull();
+      const healthy = observationOf(row());
+      expect(healthy).toEqual({
+        presence_json: '{"username":true,"password":true,"totp":false}',
+        revision: "rev-1",
+        external_deleted_at: null,
+      });
 
       // 1. The source moves the item to its trash and reports a timestamp.
       upstream.set([upstreamItem("item-1", { deletedAt: "2026-11-30T18:16:42.908Z" })]);
       const trashed = await syncSourcePresence(db, directory, source.id, registry);
       expect(trashed.missing).toEqual([]);
-      expect(binding().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
+      expect(row().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
       expect(
         await revealFromVault(db, registry, "ext_item_1", "plain", undefined, "password"),
       ).toEqual({
@@ -490,25 +505,32 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
         sourceId: source.id,
       });
 
-      // 2. A read that cannot decrypt the item proves nothing, so the evidence stays.
+      // 2. A read that cannot decrypt the item is not an observation at all: it
+      //    must not blank the field map, the revision or the trash flag. Only the
+      //    "we asked" clock moves.
+      const afterTrash = row();
+      await Bun.sleep(5);
       upstream.set([upstreamItem("item-1", { decryptable: false })]);
       await syncSourcePresence(db, directory, source.id, registry);
-      expect(binding().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
+      const afterUnreadable = row();
+      expect(observationOf(afterUnreadable)).toEqual(observationOf(afterTrash));
+      expect(afterUnreadable.last_check_at).not.toBe(afterTrash.last_check_at);
 
-      // 3. The source stops listing it: reported, never turned into a state.
-      const lastSeen = binding().last_check_at;
+      // 3. The source stops listing it: reported as missing, and the row keeps
+      //    its last real observation while the clock keeps aging.
+      await Bun.sleep(5);
       upstream.set([]);
       const gone = await syncSourcePresence(db, directory, source.id, registry);
       expect(gone.missing).toEqual(["item-1"]);
       expect(gone.applied).toBe(0);
-      expect(binding().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
-      // `last_check_at` going stale is the only thing an absent item may show.
-      expect(binding().last_check_at).toBe(lastSeen);
+      expect(observationOf(row())).toEqual(observationOf(afterTrash));
+      expect(row().last_check_at).not.toBe(afterUnreadable.last_check_at);
 
-      // 4. Restored upstream: present, readable, no timestamp -> the flag clears.
+      // 4. Restored upstream: a complete read replaces the observation, so the
+      //    trash flag clears on its own.
       upstream.set([upstreamItem("item-1")]);
       await syncSourcePresence(db, directory, source.id, registry);
-      expect(binding().external_deleted_at).toBeNull();
+      expect(observationOf(row())).toEqual(healthy);
     } finally {
       cleanup();
     }
