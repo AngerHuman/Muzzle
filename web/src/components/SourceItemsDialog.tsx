@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, bindSourceItem, listSourceItems } from "../api";
+import { apiErrorMessage, bindSourceItem, listSourceItems } from "../api";
 import { Icon } from "../icons";
 import { isSourceItem, type SourceItem, type SourceSummary } from "../shared/types";
 import { DialogShell } from "./Ui";
@@ -33,7 +33,7 @@ export function SourceItemsDialog({ open, source, onClose, onBound }: Props) {
       const rows = await listSourceItems(source.id);
       setItems(rows.filter(isSourceItem));
     } catch (loadError) {
-      setError(loadError instanceof ApiError ? loadError.message : "The item list is unavailable.");
+      setError(apiErrorMessage(loadError, "The item list is unavailable."));
     } finally {
       setLoading(false);
     }
@@ -51,7 +51,7 @@ export function SourceItemsDialog({ open, source, onClose, onBound }: Props) {
       await bindSourceItem(source.id, { externalRef: item.externalRef });
       onBound();
     } catch (bindError) {
-      setError(bindError instanceof ApiError ? bindError.message : "Could not bind this item.");
+      setError(apiErrorMessage(bindError, "Could not bind this item."));
     } finally {
       setBinding(null);
     }

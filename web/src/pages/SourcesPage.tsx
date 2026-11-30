@@ -28,6 +28,7 @@ export function SourcesPage() {
   const [error, setError] = useState<string | null>(null);
   const [kinds, setKinds] = useState<SourceKindDescriptor[]>([]);
   const [kindsError, setKindsError] = useState<string | null>(null);
+  const [kindsLoading, setKindsLoading] = useState(true);
   const [addOpen, setAddOpen] = useState(false);
   const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
 
@@ -46,29 +47,45 @@ export function SourcesPage() {
       }
       setSources(valid);
     } catch (loadError) {
-      setError(apiErrorMessage(loadError, "The source list is unavailable."));
+      // With MUZZLE_SOURCES off the whole route tree is unregistered, so the
+      // list 404s too. Explain the capability instead of showing "Not found."
+      setError(
+        loadError instanceof ApiError && loadError.status === 404
+          ? "The gateway does not expose the sources API (404). Enable the sources feature (MUZZLE_SOURCES) or use a newer server build."
+          : apiErrorMessage(loadError, "The source list is unavailable."),
+      );
     } finally {
       setLoading(false);
     }
   }, []);
 
   const loadKinds = useCallback(async () => {
+    setKindsLoading(true);
     try {
       const rows = await listSourceKinds();
       const valid = rows.filter(isSourceKindDescriptor);
       setKinds(valid);
-      setKindsError(
-        valid.length === 0
-          ? "The server returned no source kinds, so adding sources is unavailable here."
-          : null,
-      );
+      if (rows.length === 0) {
+        setKindsError(
+          "The gateway publishes no source kinds, so adding sources is unavailable here.",
+        );
+      } else if (valid.length === 0) {
+        // Mirror the list handler: an all-invalid reply is malformed, not empty.
+        setKindsError("The server's source kinds came back malformed.");
+      } else {
+        // Keep the usable descriptors; a partially broken reply must not hide
+        // the kinds that are still valid.
+        setKindsError(null);
+      }
     } catch (kindsFailure) {
       setKinds([]);
       setKindsError(
         kindsFailure instanceof ApiError && kindsFailure.status === 404
-          ? "Adding sources is unavailable: GET /api/sources/kinds returned 404. Enable the sources feature on the gateway (MUZZLE_SOURCES) or use a newer server build; sources can still be configured through the API."
+          ? "Adding sources is unavailable: GET /api/sources/kinds returned 404. The gateway's sources feature is disabled or the server predates the source-kinds endpoint; enable MUZZLE_SOURCES or upgrade the gateway."
           : apiErrorMessage(kindsFailure, "The source kinds could not be loaded."),
       );
+    } finally {
+      setKindsLoading(false);
     }
   }, []);
 
@@ -250,6 +267,7 @@ export function SourcesPage() {
         open={addOpen}
         kinds={kinds}
         kindsError={kindsError}
+        kindsLoading={kindsLoading}
         onClose={() => setAddOpen(false)}
         onCreated={() => void load()}
         onRetryKinds={() => void loadKinds()}

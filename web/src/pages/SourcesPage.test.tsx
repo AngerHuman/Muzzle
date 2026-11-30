@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { cleanup, render } from "../../test/render";
+import { cleanup, render, submitFormAsync } from "../../test/render";
 import type { SourceKindDescriptor, SourceSummary } from "../shared/types";
 import { SourcesPage } from "./SourcesPage";
 
@@ -15,10 +15,13 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-/**
- * Mirrors the real `describeSourceKinds()` payload: direct masterPassword,
- * clientId/clientSecret as a `together` pair, no env-var credential field.
- */
+interface Call {
+  url: string;
+  method: string;
+  body?: unknown;
+}
+
+/** Copied from server/src/features/sources/drivers/vaultwarden-config.ts. */
 const KIND: SourceKindDescriptor = {
   kind: "vaultwarden",
   requiresBaseUrl: true,
@@ -28,6 +31,7 @@ const KIND: SourceKindDescriptor = {
         name: "email",
         type: "email",
         required: true,
+        maxLength: 255,
         label: "Account email",
         hint: "The email of the Bitwarden/Vaultwarden account that owns the vault.",
       },
@@ -38,10 +42,36 @@ const KIND: SourceKindDescriptor = {
         label: "Master password",
         hint: "Master password used to unlock the vault.",
       },
-      { name: "clientId", type: "string", required: false, label: "API client ID" },
-      { name: "clientSecret", type: "secret", required: false, label: "API client secret" },
-      { name: "timeoutMs", type: "int", required: false, label: "Timeout (ms)" },
-      { name: "outputCapBytes", type: "int", required: false, label: "Response cap (bytes)" },
+      {
+        name: "clientId",
+        type: "string",
+        required: false,
+        label: "API client ID",
+        hint: "Optional personal API client_id (for accounts with 2FA).",
+      },
+      {
+        name: "clientSecret",
+        type: "secret",
+        required: false,
+        label: "API client secret",
+        hint: "Optional personal API client_secret matching clientId.",
+      },
+      {
+        name: "timeoutMs",
+        type: "int",
+        required: false,
+        min: 100,
+        max: 120_000,
+        label: "Timeout (ms)",
+      },
+      {
+        name: "outputCapBytes",
+        type: "int",
+        required: false,
+        min: 1_024,
+        max: 16_777_216,
+        label: "Response cap (bytes)",
+      },
     ],
     together: [["clientId", "clientSecret"]],
     atLeastOneOf: [],
@@ -52,12 +82,16 @@ function stubSources(
   rows: SourceSummary[] | null,
   failure?: { status: number; body: unknown },
   kindsFailure?: { status: number; body: unknown },
-) {
-  const calls: string[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+): Call[] {
+  const calls: Call[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    calls.push(url);
-    // The console renders its create form from the server's descriptors.
+    const method = init?.method ?? "GET";
+    calls.push({
+      url,
+      method,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
     if (url.endsWith("/api/sources/kinds")) {
       return kindsFailure ? json(kindsFailure.body, kindsFailure.status) : json({ kinds: [KIND] });
     }
@@ -79,7 +113,9 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
     refreshTtlMs: null,
     maxConcurrent: 4,
     lastError: null,
-    credentialRef: "VW_MASTER_PW",
+    // The current vaultwarden driver declares no credential field, so the
+    // server emits null. A legacy row is covered by a separate test.
+    credentialRef: null,
     config: {
       email: "ops@example.com",
       hasMasterPassword: true,
@@ -109,27 +145,33 @@ async function openAddDialog(container: HTMLElement): Promise<void> {
   const addButton = Array.from(container.querySelectorAll(".page-head__actions button")).find(
     (button) => button.textContent?.includes("Add source"),
   );
+  if (!addButton) throw new Error("no Add source button");
   await act(async () => {
-    addButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    addButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
 describe("SourcesPage", () => {
-  test("lists a source with its health, sync age and credential variable", async () => {
+  test("lists a source with its health and sync age", async () => {
     const calls = stubSources([source()]);
     const { container } = await renderPage();
 
-    expect(calls[0]).toBe("/api/sources");
+    expect(calls.map((call) => call.url)).toEqual(["/api/sources", "/api/sources/kinds"]);
     const row = container.querySelector("tbody tr");
     const text = row?.textContent ?? "";
     expect(text).toContain("home-vault");
     expect(text).toContain("vaultwarden");
     expect(text).toContain("3h ago");
-    // The credential column is an env variable name, never its value.
-    expect(row?.querySelector(".token-badge")?.textContent).toBe("VW_MASTER_PW");
-    // Two plain reads: the list, plus the descriptors that drive the form.
-    expect(calls).toEqual(["/api/sources", "/api/sources/kinds"]);
+    // Current vaultwarden rows have no credential reference.
+    expect(row?.querySelector(".token-badge")).toBeNull();
+  });
+
+  test("a legacy row still shows its environment-variable credential name", async () => {
+    stubSources([source({ credentialRef: "LEGACY_CRED" })]);
+    const { container } = await renderPage();
+
+    expect(container.querySelector(".token-badge")?.textContent).toBe("LEGACY_CRED");
   });
 
   test("a source that cannot be read and one disabled are both visible", async () => {
@@ -154,7 +196,6 @@ describe("SourcesPage", () => {
     expect(states[0]).toContain("Off");
     expect(states[1]).toContain("Decryptable");
     expect(states[1]).toContain("Off");
-    // Never synced is stated, not left as a blank cell.
     expect(row?.textContent).toContain("never");
   });
 
@@ -167,16 +208,19 @@ describe("SourcesPage", () => {
     expect(cell?.getAttribute("title")).toBe("upstream_auth: BW_SESSION is not set");
   });
 
-  test("an empty list offers the create action", async () => {
+  test("an empty list offers a working create action", async () => {
     stubSources([]);
     const { container } = await renderPage();
 
     const empty = container.querySelector(".empty-state");
     expect(empty?.textContent).toContain("No sources configured");
-    expect(container.querySelector(".page-head__actions button")?.textContent).toContain(
-      "Add source",
-    );
-    expect(container.querySelector(".empty-state__action")?.textContent).toContain("Add source");
+    const action = container.querySelector(".empty-state__action button");
+    expect(action?.textContent).toContain("Add source");
+    await act(async () => {
+      action?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
   });
 
   test("the create dialog renders the fields the server describes", async () => {
@@ -187,13 +231,13 @@ describe("SourcesPage", () => {
 
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog?.getAttribute("aria-modal")).toBe("true");
-    const labels = Array.from(document.body.querySelectorAll(".field__label")).map(
+    const labels = Array.from(dialog?.querySelectorAll(".field__label") ?? []).map(
       (label) => label.textContent ?? "",
     );
     expect(labels).toEqual([
-      "Name",
+      "Name *",
       "Kind",
-      "Server URL",
+      "Server URL *",
       "Account email *",
       "Master password *",
       "API client ID",
@@ -201,17 +245,23 @@ describe("SourcesPage", () => {
       "Timeout (ms)",
       "Response cap (bytes)",
     ]);
-    // The hint the server sent is the input's placeholder, not web-side copy.
-    const hintInput = Array.from(document.body.querySelectorAll(".field input")).find(
-      (input) =>
-        (input as HTMLInputElement).placeholder === "Master password used to unlock the vault.",
-    );
-    expect(hintInput).toBeDefined();
+    // Server hints are rendered as visible text, not only placeholders.
+    expect(dialog?.querySelector(".field__hint")?.textContent).toContain("1–32 lowercase letters");
+    expect(dialog?.textContent).toContain("Master password used to unlock the vault.");
+    const secret = dialog?.querySelector("#source-config-masterPassword") as HTMLInputElement;
+    expect(secret?.type).toBe("password");
+    expect(secret?.getAttribute("autocomplete")).toBe("new-password");
+    const timeout = dialog?.querySelector("#source-config-timeoutMs") as HTMLInputElement;
+    expect(timeout?.min).toBe("100");
+    expect(timeout?.max).toBe("120000");
     expect(container.querySelector(".panel__padded form")).toBeNull();
   });
 
   test("a 404 on /api/sources/kinds is reported inside the dialog", async () => {
-    const calls = stubSources([], undefined, { status: 404, body: { error: "Not found." } });
+    const calls = stubSources([source()], undefined, {
+      status: 404,
+      body: { error: "Not found." },
+    });
     const { container } = await renderPage();
 
     await openAddDialog(container);
@@ -221,29 +271,90 @@ describe("SourcesPage", () => {
     const error = dialog?.querySelector('.form-error[role="alert"]');
     expect(error?.textContent).toContain("404");
     expect(error?.textContent).toContain("/api/sources/kinds");
-    // No inline panel and no create request: the 404 is a dead end, not a
-    // silently empty form that still posts.
+    expect(dialog?.getAttribute("aria-describedby")).toBe("add-source-dialog-title-error");
+    expect(dialog?.querySelector('button[type="submit"]')).toBeNull();
     expect(container.querySelector(".panel__padded form")).toBeNull();
-    expect(calls.filter((url) => url === "/api/sources")).toHaveLength(1);
+    // The list is still usable while kinds fail.
+    expect(container.querySelector("tbody tr")?.textContent).toContain("home-vault");
+
+    // Even a programmatic submit must not post: the 404 is a dead end.
+    await submitFormAsync(document.body);
+    expect(calls.filter((call) => call.method === "POST")).toEqual([]);
   });
 
-  test("a partial kind descriptor without relations is rejected", async () => {
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+  test("a disabled sources feature explains the capability on the page too", async () => {
+    const notFound = { status: 404, body: { error: "Not found." } };
+    stubSources(null, notFound, notFound);
+    const { container } = await renderPage();
+
+    expect(container.querySelector(".inline-error")?.textContent).toContain(
+      "does not expose the sources API",
+    );
+    await openAddDialog(container);
+    expect(document.body.querySelector(".form-error")?.textContent).toContain("404");
+  });
+
+  test("a non-404 kinds failure surfaces the server message", async () => {
+    stubSources([], undefined, { status: 500, body: { error: "gateway exploded" } });
+    const { container } = await renderPage();
+
+    await openAddDialog(container);
+    expect(document.body.querySelector(".form-error")?.textContent).toContain("gateway exploded");
+  });
+
+  test("Retry recovers the dialog when kinds become available", async () => {
+    let kindsAttempt = 0;
+    const calls: Call[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
       if (url.endsWith("/api/sources/kinds")) {
-        return json({
-          kinds: [{ kind: "vaultwarden", requiresBaseUrl: true, config: { fields: [] } }],
-        });
+        kindsAttempt += 1;
+        return kindsAttempt === 1 ? json({ error: "Not found." }, 404) : json({ kinds: [KIND] });
       }
       return json({ sources: [] });
     }) as typeof fetch;
     const { container } = await renderPage();
 
     await openAddDialog(container);
+    expect(document.body.querySelector(".form-error")).not.toBeNull();
 
-    expect(document.body.querySelector('[role="dialog"] .form-error')?.textContent).toContain(
-      "no source kinds",
+    const retry = document.body.querySelector('[role="dialog"] .dialog__actions button');
+    await act(async () => {
+      retry?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(calls.filter((call) => call.url.endsWith("/api/sources/kinds"))).toHaveLength(2);
+    expect(document.body.querySelector('[role="dialog"] .form-error')).toBeNull();
+    expect(document.body.querySelector("#source-kind")).not.toBeNull();
+  });
+
+  test("malformed kinds are named as malformed while valid ones survive", async () => {
+    const broken = { kind: "broken", requiresBaseUrl: true, config: { fields: [null] } };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/sources/kinds")) return json({ kinds: [broken] });
+      return json({ sources: [] });
+    }) as typeof fetch;
+    const { container } = await renderPage();
+    await openAddDialog(container);
+    expect(document.body.querySelector(".form-error")?.textContent).toContain("malformed");
+
+    cleanup();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/sources/kinds")) return json({ kinds: [broken, KIND] });
+      return json({ sources: [] });
+    }) as typeof fetch;
+    const second = await renderPage();
+    await openAddDialog(second.container);
+    const options = Array.from(document.body.querySelectorAll("#source-kind option")).map(
+      (option) => option.textContent,
     );
+    expect(options).toEqual(["vaultwarden"]);
+    expect(document.body.querySelector(".form-error")).toBeNull();
   });
 
   test("Escape closes the create dialog", async () => {
@@ -266,8 +377,6 @@ describe("SourcesPage", () => {
 
     const error = container.querySelector(".inline-error");
     expect(error?.textContent).toContain("admin role required");
-    // The panel above already says what is wrong; it must not also claim
-    // that no sources are configured.
     expect(container.querySelector(".empty-state")).toBeNull();
   });
 

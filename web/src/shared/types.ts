@@ -605,6 +605,24 @@ export interface SourceItem {
   deletedAt?: string | null;
 }
 
+/**
+ * A descriptor is only usable if every shape the create dialog dereferences is
+ * sound — not just the two relation arrays' existence. Nested garbage would
+ * otherwise crash `relationHint()` or the enum/field renderers.
+ */
+function isConfigField(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const field = value as Record<string, unknown>;
+  return (
+    typeof field.name === "string" &&
+    typeof field.type === "string" &&
+    typeof field.label === "string" &&
+    typeof field.required === "boolean" &&
+    (field.values === undefined ||
+      (Array.isArray(field.values) && field.values.every((entry) => typeof entry === "string")))
+  );
+}
+
 export function isSourceKindDescriptor(value: unknown): value is SourceKindDescriptor {
   if (value === null || typeof value !== "object") return false;
   const row = value as Record<string, unknown>;
@@ -615,10 +633,13 @@ export function isSourceKindDescriptor(value: unknown): value is SourceKindDescr
     typeof row.kind === "string" &&
     typeof row.requiresBaseUrl === "boolean" &&
     Array.isArray(shape.fields) &&
-    // The create form dereferences both relation lists; an older/partial
-    // descriptor must be rejected rather than crashing the dialog.
+    shape.fields.every(isConfigField) &&
     Array.isArray(shape.together) &&
-    Array.isArray(shape.atLeastOneOf)
+    shape.together.every(
+      (group) => Array.isArray(group) && group.every((item) => typeof item === "string"),
+    ) &&
+    Array.isArray(shape.atLeastOneOf) &&
+    shape.atLeastOneOf.every((item) => typeof item === "string")
   );
 }
 

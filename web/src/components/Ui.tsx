@@ -184,8 +184,9 @@ export function DialogShell({
 
   if (!open) return null;
 
+  const errorId = `${titleId}-error`;
   const errorNode = error ? (
-    <div className="form-error" role="alert">
+    <div className="form-error" role="alert" id={errorId}>
       <Icon name="alert" size={16} />
       <span>{error}</span>
     </div>
@@ -239,6 +240,7 @@ export function DialogShell({
         role={role}
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={error ? errorId : undefined}
       >
         <div className="dialog__head">
           <div>
