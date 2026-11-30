@@ -22,6 +22,7 @@ import {
 } from "../secrets";
 import { getSource, httpStatusForProvider, listEnabledSourceRows } from "../sources";
 import {
+  type BindingView,
   bindingCountsBySource,
   bindingsForSecrets,
   getBindingView,
@@ -29,10 +30,10 @@ import {
   isBound,
   listBindingsBySource,
   listBindingViewsBySource,
+  type PresenceSyncReport,
   type PresenceUpdate,
   updateBindingPresenceBatch,
 } from "./repository";
-import type { BindingView, PresenceSyncReport } from "./types";
 
 const MAX_SYNC_URIS = 16;
 
