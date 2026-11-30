@@ -1,6 +1,6 @@
 import type { FreshnessMode } from "../../core/providers/port";
 
-export const SOURCE_KINDS = ["bitwarden-cli"] as const;
+export const SOURCE_KINDS = ["bitwarden-cli", "vaultwarden"] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 
 export const KNOWN_SOURCE_KINDS = ["bitwarden-cli", "http", "vaultwarden"] as const;
@@ -12,6 +12,17 @@ export interface BitwardenCliConfig {
   timeoutMs?: number;
   outputCapBytes?: number;
 }
+
+export interface VaultwardenConfig {
+  email: string;
+  clientIdEnv: string;
+  clientSecretEnv: string;
+  masterPasswordEnv: string;
+  timeoutMs?: number;
+  outputCapBytes?: number;
+}
+
+export type SourceDriverConfig = BitwardenCliConfig | VaultwardenConfig;
 
 export interface SourceRow {
   id: string;
@@ -53,7 +64,7 @@ export interface ValidatedSourceCreate {
   name: string;
   kind: SourceKind;
   baseUrl: string | null;
-  config: BitwardenCliConfig;
+  config: SourceDriverConfig;
   credentialRef: string | null;
   refreshMode: FreshnessMode;
   refreshTtlMs: number | null;
@@ -63,7 +74,7 @@ export interface ValidatedSourceCreate {
 
 export interface ValidatedSourcePatch {
   baseUrl?: string | null;
-  config?: BitwardenCliConfig;
+  config?: SourceDriverConfig;
   credentialRef?: string | null;
   refreshMode?: FreshnessMode;
   refreshTtlMs?: number | null;

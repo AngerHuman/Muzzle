@@ -66,7 +66,7 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
     PATCH: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
-      const patch = validateSourcePatch(await readJsonObject(req));
+      const patch = validateSourcePatch(await readJsonObject(req), row.kind as "bitwarden-cli" | "vaultwarden");
       const record = updateSource(deps.db, row, patch, deps.registry);
       deps.events.broadcast({ type: "source.updated", source: record });
       return json(record);

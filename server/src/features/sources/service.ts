@@ -11,6 +11,7 @@ import {
 } from "../../core/providers/port";
 import { isRecord } from "../../core/validation";
 import { BitwardenCliDriver } from "./drivers/bitwarden-cli";
+import { VaultwardenDriver } from "./drivers/vaultwarden";
 import {
   deleteSourceRow,
   getSourceRow,
@@ -30,7 +31,7 @@ import type {
   ValidatedSourceCreate,
   ValidatedSourcePatch,
 } from "./types";
-import { validateBitwardenCliConfig } from "./validation";
+import { validateBitwardenCliConfig, validateVaultwardenConfig } from "./validation";
 
 export function parseSourceConfig(row: SourceRow): BitwardenCliConfig {
   let raw: unknown;
@@ -54,18 +55,33 @@ export function loadProviderSlot(
 ): ProviderSlot | undefined {
   const row = getSourceRow(db, sourceId);
   if (row?.enabled !== 1) return undefined;
-  if (row.kind !== "bitwarden-cli") return undefined;
   try {
-    const driverConfig = parseSourceConfig(row);
-    return {
-      provider: new BitwardenCliDriver({
-        config: driverConfig,
-        credentialEnv: row.credential_ref,
-        timeoutMs: config.sourceTimeoutMs,
-        outputCapBytes: config.sourceOutputCapBytes,
-      }),
-      maxConcurrent: row.max_concurrent || config.sourceMaxConcurrent,
-    };
+    if (row.kind === "bitwarden-cli") {
+      const driverConfig = parseSourceConfig(row);
+      return {
+        provider: new BitwardenCliDriver({
+          config: driverConfig,
+          credentialEnv: row.credential_ref,
+          timeoutMs: config.sourceTimeoutMs,
+          outputCapBytes: config.sourceOutputCapBytes,
+        }),
+        maxConcurrent: row.max_concurrent || config.sourceMaxConcurrent,
+      };
+    }
+    if (row.kind === "vaultwarden" && row.base_url) {
+      const raw = JSON.parse(row.config_json) as unknown;
+      const vwConfig = validateVaultwardenConfig(raw);
+      return {
+        provider: new VaultwardenDriver({
+          baseUrl: row.base_url,
+          config: vwConfig,
+          timeoutMs: config.sourceTimeoutMs,
+          outputCapBytes: config.sourceOutputCapBytes,
+        }),
+        maxConcurrent: row.max_concurrent || config.sourceMaxConcurrent,
+      };
+    }
+    return undefined;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.warn(`[sources] no driver for "${row.name}": ${msg}`);
