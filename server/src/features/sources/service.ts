@@ -221,7 +221,11 @@ export async function probeSource(
     if (error instanceof RegistryError) {
       throw new HttpError(httpStatusForProvider(error.code), error.message);
     }
-    probe = { ok: false, status: "failed", detail: error instanceof Error ? error.message : String(error) };
+    probe = {
+      ok: false,
+      status: "failed",
+      detail: error instanceof Error ? error.message : String(error),
+    };
   }
 
   const updated = recordSourceHealth(db, row, {

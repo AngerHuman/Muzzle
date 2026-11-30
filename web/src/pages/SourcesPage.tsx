@@ -78,9 +78,7 @@ export function SourcesPage() {
       setAdding(false);
       await load();
     } catch (createError) {
-      setFormError(
-        createError instanceof ApiError ? createError.message : "Could not add source.",
-      );
+      setFormError(createError instanceof ApiError ? createError.message : "Could not add source.");
     } finally {
       setSaving(false);
     }
@@ -173,7 +171,11 @@ export function SourcesPage() {
               </label>
             </div>
             <div className="panel__actions" style={{ marginTop: 12, display: "flex", gap: 8 }}>
-              <button className="button button--primary button--small" type="submit" disabled={saving}>
+              <button
+                className="button button--primary button--small"
+                type="submit"
+                disabled={saving}
+              >
                 {saving ? "Connecting…" : "Connect"}
               </button>
               <button

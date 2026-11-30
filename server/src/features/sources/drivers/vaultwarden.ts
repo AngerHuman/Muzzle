@@ -16,8 +16,8 @@ import {
   deriveMasterKey,
   deriveMasterPasswordHash,
   type KdfParams,
-  stretchMasterKey,
   type SymmetricKey,
+  stretchMasterKey,
   unlockOrgKey,
   unlockUserKey,
   zeroSymmetricKey,
@@ -122,8 +122,15 @@ export class VaultwardenDriver implements SecretProvider {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {
-      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
-        return { ok: false, error: "upstream_timeout", detail: `timed out after ${this.timeoutMs}ms` };
+      if (
+        error instanceof Error &&
+        (error.name === "TimeoutError" || error.name === "AbortError")
+      ) {
+        return {
+          ok: false,
+          error: "upstream_timeout",
+          detail: `timed out after ${this.timeoutMs}ms`,
+        };
       }
       const msg = error instanceof Error ? error.message : String(error);
       return {
@@ -145,7 +152,12 @@ export class VaultwardenDriver implements SecretProvider {
 
     const text = buf.toString("utf8");
     if (res.status === 401 || res.status === 403) {
-      return { ok: false, error: "upstream_auth", detail: `HTTP ${res.status}`, status: res.status };
+      return {
+        ok: false,
+        error: "upstream_auth",
+        detail: `HTTP ${res.status}`,
+        status: res.status,
+      };
     }
     if (res.status === 404) {
       return { ok: false, error: "not_found", detail: "HTTP 404", status: 404 };
@@ -172,7 +184,9 @@ export class VaultwardenDriver implements SecretProvider {
   private async ensureToken(
     creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
     forceRefresh = false,
-  ): Promise<{ ok: true; accessToken: string } | { ok: false; error: ProviderError; detail: string }> {
+  ): Promise<
+    { ok: true; accessToken: string } | { ok: false; error: ProviderError; detail: string }
+  > {
     if (!forceRefresh && this.token && Date.now() < this.token.expiresAtMs) {
       return { ok: true, accessToken: this.token.accessToken };
     }
@@ -232,9 +246,11 @@ export class VaultwardenDriver implements SecretProvider {
     return { ok: true, accessToken: obj.access_token };
   }
 
-  private async ensureKdf(
-    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
-  ): Promise<{ ok: true; kdf: KdfParams } | { ok: false; error: ProviderError; detail: string }> {
+  private async ensureKdf(creds: {
+    clientId: string | null;
+    clientSecret: string | null;
+    masterPassword: string;
+  }): Promise<{ ok: true; kdf: KdfParams } | { ok: false; error: ProviderError; detail: string }> {
     if (this.kdfParams) return { ok: true, kdf: this.kdfParams };
 
     const res = await this.fetchJson(
@@ -278,11 +294,12 @@ export class VaultwardenDriver implements SecretProvider {
     // Retry once on 401 with a fresh token.
     const refreshed = await this.ensureToken(creds, true);
     if (!refreshed.ok) return refreshed;
-    return this.fetchJson(
-      path,
-      { headers: { authorization: `Bearer ${refreshed.accessToken}` } },
-      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, refreshed.accessToken],
-    );
+    return this.fetchJson(path, { headers: { authorization: `Bearer ${refreshed.accessToken}` } }, [
+      creds.clientId ?? "",
+      creds.clientSecret ?? "",
+      creds.masterPassword,
+      refreshed.accessToken,
+    ]);
   }
 
   private unlockFromProfile(
@@ -320,7 +337,8 @@ export class VaultwardenDriver implements SecretProvider {
         for (const entry of orgs) {
           if (!entry || typeof entry !== "object") continue;
           const org = entry as Record<string, unknown>;
-          const orgId = typeof org.id === "string" ? org.id : typeof org.Id === "string" ? org.Id : null;
+          const orgId =
+            typeof org.id === "string" ? org.id : typeof org.Id === "string" ? org.Id : null;
           const orgKeyStr =
             typeof org.key === "string" ? org.key : typeof org.Key === "string" ? org.Key : null;
           if (orgId && orgKeyStr) {
@@ -339,13 +357,19 @@ export class VaultwardenDriver implements SecretProvider {
       return { ok: true, keys: this.keys };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      return { ok: false, error: "upstream_auth", detail: sanitizeDiagnostic(msg, [masterPassword]) };
+      return {
+        ok: false,
+        error: "upstream_auth",
+        detail: sanitizeDiagnostic(msg, [masterPassword]),
+      };
     }
   }
 
-  private async ensureUnlocked(
-    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
-  ): Promise<
+  private async ensureUnlocked(creds: {
+    clientId: string | null;
+    clientSecret: string | null;
+    masterPassword: string;
+  }): Promise<
     | { ok: true; keys: UnlockedKeys; syncData?: Record<string, unknown> }
     | { ok: false; error: ProviderError; detail: string }
   > {
@@ -579,7 +603,10 @@ export class VaultwardenDriver implements SecretProvider {
       return { error: "not_decryptable", detail: "cipher could not be decrypted" };
     }
     if (decoded.meta.deletedAt) {
-      return { error: "deleted", detail: `item is in the upstream trash (${decoded.meta.deletedAt})` };
+      return {
+        error: "deleted",
+        detail: `item is in the upstream trash (${decoded.meta.deletedAt})`,
+      };
     }
     if (
       ref.revision !== undefined &&

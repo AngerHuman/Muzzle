@@ -37,11 +37,7 @@ function hkdfExpandSha256(prk: Buffer, info: string): Buffer {
 }
 
 /** Derives the 32-byte Master Key from email + master password. */
-export function deriveMasterKey(
-  password: string,
-  email: string,
-  params: KdfParams,
-): Buffer {
+export function deriveMasterKey(password: string, email: string, params: KdfParams): Buffer {
   if (params.kdf !== 0) {
     throw new Error(
       `Unsupported Bitwarden KDF type ${params.kdf} (only PBKDF2-SHA256 kdf=0 is supported in this build).`,
@@ -49,7 +45,13 @@ export function deriveMasterKey(
   }
   const salt = email.trim().toLowerCase();
   const iterations = Math.max(1, params.kdfIterations);
-  return pbkdf2Sync(Buffer.from(password, "utf8"), Buffer.from(salt, "utf8"), iterations, 32, "sha256");
+  return pbkdf2Sync(
+    Buffer.from(password, "utf8"),
+    Buffer.from(salt, "utf8"),
+    iterations,
+    32,
+    "sha256",
+  );
 }
 
 /** Derives the Base64 Master Password Hash used by Bitwarden's password grant. */
@@ -105,7 +107,10 @@ export function decryptCipherString(cipherString: string, key: SymmetricKey): st
 }
 
 /** Unlocks the user's 64-byte SymmetricKey from `profile.key` (`ProtectedSymmetricKey`). */
-export function unlockUserKey(protectedKey: string, stretchedMasterKey: SymmetricKey): SymmetricKey {
+export function unlockUserKey(
+  protectedKey: string,
+  stretchedMasterKey: SymmetricKey,
+): SymmetricKey {
   const raw = decryptCipherBytes(protectedKey, stretchedMasterKey);
   if (raw.length !== 64) {
     throw new Error(`Unexpected unlocked symmetric key length: ${raw.length} (expected 64).`);

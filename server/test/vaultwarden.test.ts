@@ -3,8 +3,8 @@ import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 import { VaultwardenDriver } from "../src/features/sources/drivers/vaultwarden";
 import {
   deriveMasterKey,
-  stretchMasterKey,
   type SymmetricKey,
+  stretchMasterKey,
 } from "../src/features/sources/drivers/vaultwarden-crypto";
 
 function encryptType2(plaintext: Buffer | string, key: SymmetricKey): string {
