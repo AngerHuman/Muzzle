@@ -1,7 +1,14 @@
-export { codecFor, SOURCE_CODECS, type SourceCodec } from "./kinds";
+export {
+  codecFor,
+  describeSourceKinds,
+  SOURCE_CODECS,
+  type SourceCodec,
+  type SourceKindDescriptor,
+} from "./kinds";
 export { registerSourceRoutes } from "./routes";
 export {
   createSource,
+  createSourceDirectory,
   deleteSource,
   getSource,
   listCredentialRefs,

@@ -1,9 +1,15 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
-import { ApiError, createSource, listSources, probeSource } from "../api";
+import { ApiError, createSource, listSourceKinds, listSources, probeSource } from "../api";
+import { SourceItemsDialog } from "../components/SourceItemsDialog";
 import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
 import { formatRelative } from "../format";
 import { Icon } from "../icons";
-import { isSourceSummary, type SourceSummary } from "../shared/types";
+import {
+  isSourceKindDescriptor,
+  isSourceSummary,
+  type SourceKindDescriptor,
+  type SourceSummary,
+} from "../shared/types";
 
 /**
  * External secret sources, read-only.
@@ -24,9 +30,11 @@ export function SourcesPage() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [name, setName] = useState("");
+  const [kinds, setKinds] = useState<SourceKindDescriptor[]>([]);
+  const [kind, setKind] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
-  const [email, setEmail] = useState("");
-  const [masterPassword, setMasterPassword] = useState("");
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -51,30 +59,55 @@ export function SourcesPage() {
     }
   }, []);
 
+  const loadKinds = useCallback(async () => {
+    try {
+      const rows = await listSourceKinds();
+      const valid = rows.filter(isSourceKindDescriptor);
+      setKinds(valid);
+      setKind((current) => (current === "" ? (valid[0]?.kind ?? "") : current));
+    } catch {
+      // Without descriptors the form cannot render; the page still lists sources.
+      setKinds([]);
+    }
+  }, []);
+
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadKinds();
+  }, [load, loadKinds]);
+
+  const activeKind = kinds.find((entry) => entry.kind === kind);
+
+  const resetForm = () => {
+    setName("");
+    setBaseUrl("");
+    setValues({});
+  };
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
     setSaving(true);
     setFormError(null);
     try {
+      if (!activeKind) throw new ApiError("Choose a source kind first.", 400);
+      const config: Record<string, unknown> = {};
+      for (const field of activeKind.config.fields) {
+        const raw = (values[field.name] ?? "").trim();
+        if (raw === "") continue;
+        config[field.name] = field.type === "int" ? Number(raw) : raw;
+      }
       const created = await createSource({
         name: name.trim(),
-        baseUrl: baseUrl.trim(),
-        email: email.trim(),
-        masterPassword,
+        kind: activeKind.kind,
+        baseUrl: activeKind.requiresBaseUrl ? baseUrl.trim() : null,
+        config,
       });
       try {
         await probeSource(created.id);
       } catch {
         // Probe error is recorded on the source row and shown after reload.
       }
-      setName("");
-      setBaseUrl("");
-      setEmail("");
-      setMasterPassword("");
+      resetForm();
       setAdding(false);
       await load();
     } catch (createError) {
@@ -104,7 +137,7 @@ export function SourcesPage() {
               }}
             >
               <Icon name="plus" size={14} />
-              Add Vaultwarden
+              Add source
             </button>
             <button
               className="button button--quiet button--small"
@@ -122,7 +155,7 @@ export function SourcesPage() {
       {adding ? (
         <section className="panel">
           <div className="panel__head">
-            <div className="panel__title">Connect Vaultwarden</div>
+            <div className="panel__title">Connect a source</div>
           </div>
           <form className="panel__padded" onSubmit={(e) => void handleCreate(e)}>
             {formError ? <InlineError message={formError} /> : null}
@@ -133,43 +166,106 @@ export function SourcesPage() {
                   className="input"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="vaultwarden"
+                  placeholder="home-vault"
                   required
                 />
               </label>
               <label className="field">
-                <span className="field__label">Server URL</span>
-                <input
+                <span className="field__label">Kind</span>
+                <select
                   className="input"
-                  type="url"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder="https://vault.example.com"
+                  value={kind}
+                  onChange={(e) => {
+                    setKind(e.target.value);
+                    setValues({});
+                  }}
                   required
-                />
+                >
+                  {kinds.map((entry) => (
+                    <option key={entry.kind} value={entry.kind}>
+                      {entry.kind}
+                    </option>
+                  ))}
+                </select>
               </label>
-              <label className="field">
-                <span className="field__label">Email</span>
-                <input
-                  className="input"
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  required
-                />
-              </label>
-              <label className="field">
-                <span className="field__label">Master password</span>
-                <input
-                  className="input"
-                  type="password"
-                  value={masterPassword}
-                  onChange={(e) => setMasterPassword(e.target.value)}
-                  required
-                />
-              </label>
+              {activeKind?.requiresBaseUrl ? (
+                <label className="field">
+                  <span className="field__label">Server URL</span>
+                  <input
+                    className="input"
+                    type="url"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder="https://vault.example.com"
+                    required
+                  />
+                </label>
+              ) : null}
+              {(activeKind?.config.fields ?? []).map((field) => {
+                const fieldId = `source-config-${field.name}`;
+                return (
+                  <label className="field" key={field.name} htmlFor={fieldId}>
+                    <span className="field__label">{field.label}</span>
+                    {field.type === "enum" ? (
+                      <select
+                        id={fieldId}
+                        className="input"
+                        value={values[field.name] ?? ""}
+                        onChange={(e) =>
+                          setValues((prev) => ({ ...prev, [field.name]: e.target.value }))
+                        }
+                        required={field.required}
+                      >
+                        <option value="">—</option>
+                        {(field.values ?? []).map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id={fieldId}
+                        className="input"
+                        type={
+                          field.type === "secret"
+                            ? "password"
+                            : field.type === "int"
+                              ? "number"
+                              : field.type === "email"
+                                ? "email"
+                                : "text"
+                        }
+                        value={values[field.name] ?? ""}
+                        onChange={(e) =>
+                          setValues((prev) => ({ ...prev, [field.name]: e.target.value }))
+                        }
+                        placeholder={field.hint ?? field.name}
+                        title={field.hint}
+                        required={field.required}
+                        min={field.min}
+                        max={field.max}
+                        maxLength={field.maxLength}
+                        autoComplete="off"
+                      />
+                    )}
+                  </label>
+                );
+              })}
             </div>
+            {/* The server publishes the relations; the form states them instead
+                of letting the operator discover them as a 422. */}
+            {activeKind &&
+            (activeKind.config.atLeastOneOf.length > 0 || activeKind.config.together.length > 0) ? (
+              <p className="mono-muted" style={{ marginTop: 8 }}>
+                {activeKind.config.atLeastOneOf.length > 0
+                  ? `Provide one of: ${activeKind.config.atLeastOneOf.join(", ")}. `
+                  : ""}
+                {activeKind.config.together
+                  .map((group) => `Provide all of ${group.join(", ")} or none of them.`)
+                  .join(" ")}
+              </p>
+            ) : null}
             <div className="panel__actions" style={{ marginTop: 12, display: "flex", gap: 8 }}>
               <button
                 className="button button--primary button--small"
@@ -224,11 +320,12 @@ export function SourcesPage() {
                 <th>Last sync</th>
                 <th>Last error</th>
                 <th>Credential</th>
+                <th className="th-mode">Items</th>
               </tr>
             </thead>
             <tbody>
               {loading && !sources ? (
-                <TableLoading columns={8} rows={4} />
+                <TableLoading columns={9} rows={4} />
               ) : shown.length > 0 ? (
                 shown.map((source) => (
                   <tr key={source.id}>
@@ -274,11 +371,23 @@ export function SourcesPage() {
                         <span className="mono-muted">—</span>
                       )}
                     </td>
+                    <td>
+                      <button
+                        className="button button--quiet button--small"
+                        type="button"
+                        onClick={() => setBindTarget(source)}
+                        disabled={!source.enabled || !source.decryptable}
+                        title="List this source's items and bind one"
+                      >
+                        <Icon name="key" size={12} />
+                        Bind
+                      </button>
+                    </td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan={7}>
+                  <td colSpan={9}>
                     {/* With an error the panel above already says what is wrong. */}
                     {!error ? (
                       <EmptyState
@@ -304,6 +413,16 @@ export function SourcesPage() {
           </span>
         </div>
       </section>
+
+      <SourceItemsDialog
+        open={bindTarget !== null}
+        source={bindTarget}
+        onClose={() => setBindTarget(null)}
+        onBound={() => {
+          setBindTarget(null);
+          void load();
+        }}
+      />
     </div>
   );
 }

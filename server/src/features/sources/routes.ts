@@ -5,7 +5,7 @@ import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ProviderRegistry } from "../../core/providers/port";
 import { type Auth, requireAdmin } from "../auth";
-import { validateSourceCreate, validateSourcePatch } from "./kinds";
+import { describeSourceKinds, validateSourceCreate, validateSourcePatch } from "./kinds";
 import {
   createSource,
   deleteSource,
@@ -54,6 +54,15 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
       const record = createSource(deps.db, input);
       deps.events.broadcast({ type: "source.created", source: record });
       return json(record, 201);
+    },
+  });
+
+  // The console renders a create form from these facts instead of coding
+  // provider fields into the SPA. Static path wins over `/api/sources/:id`.
+  router.add("/api/sources/kinds", {
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      return json({ kinds: describeSourceKinds() });
     },
   });
 

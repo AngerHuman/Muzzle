@@ -3,9 +3,8 @@ import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
-import type { ProviderRegistry } from "../../core/providers/port";
+import type { ProviderRegistry, SourceDirectory } from "../../core/providers/port";
 import { type Auth, requireAdmin } from "../auth";
-import { getSource } from "../sources";
 import {
   bindExternalItem,
   getBindingView,
@@ -23,6 +22,8 @@ export interface ExternalRouteDeps {
   auth: Auth;
   events: ExternalEvents;
   registry: ProviderRegistry;
+  /** Injected by the composition root; the feature never imports the owner. */
+  sources: SourceDirectory;
 }
 
 export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps): void {
@@ -31,7 +32,7 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
       await requireAdmin(req, deps.auth, ctx.ip);
       const sourceId = decodeParam(ctx.params.id);
       const body = await readJsonObject(req);
-      const result = await bindExternalItem(deps.db, sourceId, body, deps.registry);
+      const result = await bindExternalItem(deps.db, deps.sources, sourceId, body, deps.registry);
       deps.events.broadcast({ type: "secret.created", secret: result.secret });
       return json(result, 201);
     },
@@ -41,7 +42,7 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const sourceId = decodeParam(ctx.params.id);
-      if (!getSource(deps.db, sourceId)) throw new HttpError(404, "Source not found.");
+      if (!deps.sources.get(sourceId)) throw new HttpError(404, "Source not found.");
       return json({ bindings: listBindingViewsBySource(deps.db, sourceId) });
     },
   });
@@ -50,7 +51,7 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const sourceId = decodeParam(ctx.params.id);
-      const report = await syncSourcePresence(deps.db, sourceId, deps.registry);
+      const report = await syncSourcePresence(deps.db, deps.sources, sourceId, deps.registry);
       deps.events.broadcast({ type: "source.synced", report });
       return json({ report });
     },

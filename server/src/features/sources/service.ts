@@ -8,6 +8,7 @@ import {
   type ProviderSecretMeta,
   type ProviderSlot,
   RegistryError,
+  type SourceDirectory,
 } from "../../core/providers/port";
 import { isRecord } from "../../core/validation";
 import { codecFor, type SourceCodec } from "./kinds";
@@ -132,6 +133,27 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * The `SourceDirectory` port this feature publishes: a lookup, not a read
+ * model. Consumers outside the feature get id, name and usability only.
+ */
+export function createSourceDirectory(db: Database): SourceDirectory {
+  return {
+    get(id) {
+      const row = getSourceRow(db, id);
+      if (!row) return undefined;
+      return { id: row.id, name: row.name, enabled: row.enabled === 1 };
+    },
+    listEnabled() {
+      return listEnabledSourceRows(db).map((row) => ({
+        id: row.id,
+        name: row.name,
+        enabled: true,
+      }));
+    },
   };
 }
 

@@ -59,6 +59,9 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
   const now = new Date().toISOString();
   const id = `src_${randomHex(4)}`;
 
+  // The reference table keeps the foreign key honest without a schema change
+  // per provider; registering on write means no boot ordering to get wrong.
+  db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES (?)").run(input.kind);
   db.query(
     `INSERT INTO secret_sources
       (id, name, kind, base_url, config_json, credential_ref, refresh_mode,

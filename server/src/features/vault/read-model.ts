@@ -13,6 +13,7 @@ import {
   FIELD_PRESENT,
   getSecretRowByKey,
   isProviderFieldName,
+  isSafeFieldName,
   listSecretSummaries,
   revealSecret,
   SECRET_FIELD_NAMES,
@@ -88,7 +89,16 @@ export async function revealFromVault(
   try {
     const call = (): Promise<ProviderReveal> =>
       registry.withProvider(sourceId, (provider) =>
-        provider.reveal({ sourceId, ref: binding.externalRef }),
+        provider.reveal({
+          sourceId,
+          ref: binding.externalRef,
+          // A revision guards a *cached* copy against going stale. An `op` read
+          // is fresh by definition, so demanding a token there would turn every
+          // upstream edit into an unreadable secret until the next sync pass.
+          ...(binding.refreshMode === "cache" && binding.revision
+            ? { revision: binding.revision }
+            : {}),
+        }),
       );
     revealed = flight ? await flight.run(`${sourceId} ${binding.externalRef}`, call) : await call();
   } catch (error) {
@@ -118,8 +128,9 @@ function presenceProjection(
   // only the type's names would answer `value: EMPTY` for an item the reveal
   // path serves happily — the operator would see an empty secret.
   const names = new Set<string>(SECRET_FIELD_NAMES[type]);
+  const accepts = type === "custom" ? isSafeFieldName : isProviderFieldName;
   for (const name of Object.keys(presence)) {
-    if (isProviderFieldName(name)) names.add(name);
+    if (accepts(name)) names.add(name);
   }
   for (const name of names) {
     if (name === "uris") continue;

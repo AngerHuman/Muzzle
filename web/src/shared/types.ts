@@ -226,7 +226,7 @@ export interface SecretModes {
   rest: boolean;
 }
 
-export const SECRET_TYPES = ["text", "login", "card", "note"] as const;
+export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
 export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
@@ -234,7 +234,16 @@ export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
   login: "Login",
   card: "Card",
   note: "Note",
+  /** A bound item whose provider type is outside this vocabulary. */
+  custom: "Bound item",
 };
+
+/**
+ * Types a secret can be *created* as. `custom` is bind-only: the value lives in
+ * the source, so offering it in the create dialog would promise local storage
+ * the server refuses.
+ */
+export const CREATABLE_SECRET_TYPES = SECRET_TYPES.filter((type) => type !== "custom");
 
 export interface SecretFieldDef {
   name: string;
@@ -255,6 +264,7 @@ export const SECRET_FIELDS: Record<SecretType, SecretFieldDef[]> = {
     { name: "password", label: "Password", secret: true, required: true },
     { name: "totp", label: "TOTP secret", secret: true, mono: true },
   ],
+  custom: [],
   card: [
     { name: "number", label: "Card number", secret: true, required: true, mono: true },
     { name: "cardholderName", label: "Cardholder" },
@@ -552,5 +562,70 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     optionalStringOrNull("credentialRef") &&
     typeof row.config === "object" &&
     row.config !== null
+  );
+}
+
+/**
+ * One config field as the server describes it. The console renders exactly
+ * these fields instead of coding a provider's shape into the SPA, so a new
+ * provider shows up with no web change.
+ */
+export interface SourceConfigFieldDescriptor {
+  name: string;
+  type: "string" | "email" | "env" | "secret" | "int" | "enum";
+  required: boolean;
+  min?: number;
+  max?: number;
+  maxLength?: number;
+  values?: string[];
+  label: string;
+  hint?: string;
+}
+
+export interface SourceKindDescriptor {
+  kind: string;
+  requiresBaseUrl: boolean;
+  config: {
+    fields: SourceConfigFieldDescriptor[];
+    together: string[][];
+    atLeastOneOf: string[];
+  };
+}
+
+/** One item an external source reports, as `GET /api/sources/:id/items` returns it. */
+export interface SourceItem {
+  externalRef: string;
+  type: string;
+  label?: string;
+  collection?: string;
+  fieldPresence: Record<string, boolean>;
+  uris?: Array<{ uri: string; match?: string }>;
+  decryptable: boolean;
+  updatedAt?: string;
+  deletedAt?: string | null;
+}
+
+export function isSourceKindDescriptor(value: unknown): value is SourceKindDescriptor {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const config = row.config;
+  return (
+    typeof row.kind === "string" &&
+    typeof row.requiresBaseUrl === "boolean" &&
+    typeof config === "object" &&
+    config !== null &&
+    Array.isArray((config as Record<string, unknown>).fields)
+  );
+}
+
+export function isSourceItem(value: unknown): value is SourceItem {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.externalRef === "string" &&
+    typeof row.type === "string" &&
+    typeof row.decryptable === "boolean" &&
+    typeof row.fieldPresence === "object" &&
+    row.fieldPresence !== null
   );
 }

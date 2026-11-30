@@ -6,16 +6,27 @@
  * the point: the old `if (row.kind === "vaultwarden")` chain let a new kind
  * compile green and then fall through to Vaultwarden's parser and driver.
  *
- * Adding a provider means adding one entry — its config validator, its driver
- * factory, and the facts the rest of the feature used to hardcode (which
- * config keys hold secrets, which name environment variables, which one is the
- * source credential, and whether the kind is addressed by a URL).
+ * A codec also describes its config schema (`./config-schema.ts`), and the
+ * schema is the single source for validation, the redaction set and the console
+ * form. Adding a provider means one schema, one driver factory and one entry —
+ * there is no second list of "secret keys" or "env keys" to keep in sync.
  */
 
 import type { ServerConfig } from "../../core/config";
 import type { ProviderSlot } from "../../core/providers/port";
 import { invalid } from "../../core/validation";
+import {
+  type ConfigSchema,
+  credentialKeyOf,
+  describeConfig,
+  envKeysOf,
+  type SourceConfigDescriptor,
+  secretKeysOf,
+  unknownConfigKeys,
+  validateConfig,
+} from "./config-schema";
 import { VaultwardenDriver } from "./drivers/vaultwarden";
+import { VAULTWARDEN_CONFIG } from "./drivers/vaultwarden-config";
 import {
   KNOWN_SOURCE_KINDS,
   SOURCE_KINDS,
@@ -25,25 +36,28 @@ import {
   type ValidatedSourcePatch,
   type VaultwardenConfig,
 } from "./types";
-import {
-  NAME_RE,
-  parseBaseUrl,
-  parseMaxConcurrent,
-  parseRefresh,
-  validateVaultwardenConfig,
-} from "./validation";
+import { NAME_RE, parseBaseUrl, parseMaxConcurrent, parseRefresh } from "./validation";
+
+/** What the console needs to render a create form, with no provider knowledge of its own. */
+export interface SourceKindDescriptor {
+  kind: SourceKind;
+  requiresBaseUrl: boolean;
+  config: SourceConfigDescriptor;
+}
 
 export interface SourceCodec<C extends SourceDriverConfig = SourceDriverConfig> {
   /** Validate a raw `config_json` payload into this kind's config. */
   parseConfig(raw: unknown): C;
   /** Whether rows of this kind are addressed by `base_url` (a CLI one is not). */
   requiresBaseUrl: boolean;
-  /** Config keys naming environment variables; scrubbed from the build env. */
+  /** Config keys naming environment variables, derived from the schema. */
   envConfigKeys: readonly string[];
+  /** Config keys holding secret material, derived from the schema. */
+  secretConfigKeys: readonly string[];
   /** The env-var name this config declares as the source credential, if any. */
   credentialRef(config: C): string | null;
-  /** Config keys holding secret material; never echoed by the API. */
-  secretConfigKeys: readonly string[];
+  /** Config keys this codec does not know, for rejecting typos on write. */
+  unknownKeys(raw: unknown): string[];
   /** Build the provider slot for a row whose config already validated. */
   build(input: {
     baseUrl: string | null;
@@ -51,42 +65,64 @@ export interface SourceCodec<C extends SourceDriverConfig = SourceDriverConfig> 
     server: ServerConfig;
     maxConcurrent: number;
   }): ProviderSlot;
+  /** The same facts as data, for the console. */
+  describe(): SourceKindDescriptor;
 }
 
-type CodecFacts<C extends SourceDriverConfig> = {
-  parseConfig(raw: unknown): C;
+interface CodecFacts<C extends SourceDriverConfig> {
+  schema: ConfigSchema;
   requiresBaseUrl: boolean;
-  envConfigKeys: readonly (keyof C & string)[];
-  credentialRef(config: C): string | null;
-  secretConfigKeys: readonly (keyof C & string)[];
   build(input: {
     baseUrl: string | null;
     config: C;
     server: ServerConfig;
     maxConcurrent: number;
   }): ProviderSlot;
-};
-
-/**
- * Authoring helper: the fact lists are typed against the config they describe,
- * so a key that `C` does not have — or a secret key left out of
- * `secretConfigKeys` because of a typo — fails to compile. What the feature
- * consumes is the erased `SourceCodec`.
- */
-function defineCodec<C extends SourceDriverConfig>(codec: CodecFacts<C>): SourceCodec {
-  return codec;
 }
 
-const VAULTWARDEN: SourceCodec = defineCodec<VaultwardenConfig>({
-  parseConfig(raw) {
-    return validateVaultwardenConfig(raw);
-  },
+/**
+ * Authoring helper: the schema validates, and the config type is the schema's
+ * promise about the normalized record. The cast here is the seam between "the
+ * schema knows the field types" and "TypeScript knows the interface" — it is
+ * the only place that promise is asserted, so a schema that disagrees with the
+ * interface fails at the first field the driver reads.
+ */
+function defineCodec<C extends SourceDriverConfig>(
+  kind: SourceKind,
+  facts: CodecFacts<C>,
+): SourceCodec<C> {
+  return {
+    parseConfig(raw) {
+      return validateConfig(facts.schema, raw) as unknown as C;
+    },
+    requiresBaseUrl: facts.requiresBaseUrl,
+    envConfigKeys: envKeysOf(facts.schema),
+    secretConfigKeys: secretKeysOf(facts.schema),
+    credentialRef(config) {
+      const key = credentialKeyOf(facts.schema);
+      if (key === null) return null;
+      const value = (config as Record<string, unknown>)[key];
+      return typeof value === "string" && value !== "" ? value : null;
+    },
+    unknownKeys(raw) {
+      return unknownConfigKeys(facts.schema, raw);
+    },
+    build(input) {
+      return facts.build(input as { baseUrl: string | null; config: C } & typeof input);
+    },
+    describe() {
+      return {
+        kind,
+        requiresBaseUrl: facts.requiresBaseUrl,
+        config: describeConfig(facts.schema),
+      };
+    },
+  };
+}
+
+const VAULTWARDEN = defineCodec<VaultwardenConfig>("vaultwarden", {
+  schema: VAULTWARDEN_CONFIG,
   requiresBaseUrl: true,
-  envConfigKeys: ["clientIdEnv", "clientSecretEnv", "masterPasswordEnv"],
-  credentialRef(config) {
-    return config.masterPasswordEnv ?? null;
-  },
-  secretConfigKeys: ["masterPassword"],
   build({ baseUrl, config, server, maxConcurrent }) {
     if (!baseUrl) throw new Error("A vaultwarden source requires a base URL.");
     return {
@@ -113,6 +149,11 @@ export function codecFor(kind: string): SourceCodec | undefined {
   return (SOURCE_CODECS as Partial<Record<string, SourceCodec>>)[kind];
 }
 
+/** Every supported kind with the config it expects — the console's contract. */
+export function describeSourceKinds(): SourceKindDescriptor[] {
+  return SOURCE_KINDS.map((kind) => SOURCE_CODECS[kind].describe());
+}
+
 function parseKind(value: unknown): SourceKind {
   if (typeof value !== "string" || !(SOURCE_KINDS as readonly string[]).includes(value)) {
     if (typeof value === "string" && (KNOWN_SOURCE_KINDS as readonly string[]).includes(value)) {
@@ -133,6 +174,10 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
   const baseUrl = parseBaseUrl(body.baseUrl);
   if (codec.requiresBaseUrl && !baseUrl) {
     invalid(`"baseUrl" is required for a ${kind} source.`);
+  }
+  const unknown = codec.unknownKeys(body.config);
+  if (unknown.length > 0) {
+    invalid(`Unknown config field(s) for a ${kind} source: ${unknown.join(", ")}.`);
   }
   const config = codec.parseConfig(body.config);
   const refresh = parseRefresh(body.refresh);
@@ -177,6 +222,10 @@ export function validateSourcePatch(
     patch.baseUrl = baseUrl;
   }
   if ("config" in body && codec) {
+    const unknown = codec.unknownKeys(body.config);
+    if (unknown.length > 0) {
+      invalid(`Unknown config field(s) for a ${kind} source: ${unknown.join(", ")}.`);
+    }
     const config = codec.parseConfig(body.config);
     patch.config = config;
     // Derived from the parsed config, so `credential_ref` and the driver cannot

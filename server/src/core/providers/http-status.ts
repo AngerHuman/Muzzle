@@ -22,6 +22,7 @@ export function httpStatusForProvider(code: ProviderError | RegistryErrorCode): 
       return 429;
     case "not_decryptable":
     case "disabled":
+    case "revision_mismatch":
       return 409;
     default:
       return 502;

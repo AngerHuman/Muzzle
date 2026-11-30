@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { cleanup, render } from "../../test/render";
-import type { SourceSummary } from "../shared/types";
+import type { SourceKindDescriptor, SourceSummary } from "../shared/types";
 import { SourcesPage } from "./SourcesPage";
 
 const realFetch = globalThis.fetch;
@@ -16,10 +16,32 @@ function json(body: unknown, status = 200): Response {
 }
 
 /** Stubs `GET /api/sources` with the wire envelope, or with a refusal. */
+const KIND: SourceKindDescriptor = {
+  kind: "vaultwarden",
+  requiresBaseUrl: true,
+  config: {
+    fields: [
+      { name: "email", type: "email", required: true, label: "Account email" },
+      {
+        name: "masterPasswordEnv",
+        type: "env",
+        required: false,
+        label: "Master password env var",
+        hint: "Environment variable holding the master password.",
+      },
+    ],
+    together: [],
+    atLeastOneOf: ["masterPassword", "masterPasswordEnv"],
+  },
+};
+
 function stubSources(rows: SourceSummary[] | null, failure?: { status: number; body: unknown }) {
   const calls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    calls.push(String(input));
+    const url = String(input);
+    calls.push(url);
+    // The console renders its create form from the server's descriptors.
+    if (url.endsWith("/api/sources/kinds")) return json({ kinds: [KIND] });
     if (failure) return json(failure.body, failure.status);
     return json({ sources: rows ?? [] });
   }) as typeof fetch;
@@ -77,8 +99,9 @@ describe("SourcesPage", () => {
     expect(text).toContain("3h ago");
     // The credential column is an env variable name, never its value.
     expect(row?.querySelector(".token-badge")?.textContent).toBe("VW_MASTER_PW");
-    // One plain read: the column is a name from the list, not a probed value.
-    expect(calls).toEqual(["/api/sources"]);
+    // Two plain reads: the list, plus the descriptors that drive the form. The
+    // credential column stays a name from storage, never a probed value.
+    expect(calls).toEqual(["/api/sources", "/api/sources/kinds"]);
   });
 
   test("a source that cannot be read and one disabled are both visible", async () => {
@@ -126,9 +149,38 @@ describe("SourcesPage", () => {
     expect(empty?.textContent).toContain("No sources configured");
     expect(empty?.textContent).toContain("POST /api/sources");
     expect(container.querySelector(".page-head__actions button")?.textContent).toContain(
-      "Add Vaultwarden",
+      "Add source",
     );
     expect(container.querySelector(".empty-state__action")).toBeNull();
+  });
+
+  test("the create form renders the fields the server describes", async () => {
+    stubSources([]);
+    const { container } = await renderPage();
+
+    const addButton = Array.from(container.querySelectorAll(".page-head__actions button")).find(
+      (button) => button.textContent?.includes("Add source"),
+    );
+    addButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await settle();
+
+    const labels = Array.from(container.querySelectorAll(".field__label")).map(
+      (label) => label.textContent ?? "",
+    );
+    expect(labels).toEqual([
+      "Name",
+      "Kind",
+      "Server URL",
+      "Account email",
+      "Master password env var",
+    ]);
+    // The hint the server sent is the input's placeholder, not a web-side copy.
+    const envInput = Array.from(container.querySelectorAll(".field input")).find(
+      (input) =>
+        (input as HTMLInputElement).placeholder ===
+        "Environment variable holding the master password.",
+    );
+    expect(envInput).toBeDefined();
   });
 
   test("a refused read is an error, not an empty table", async () => {

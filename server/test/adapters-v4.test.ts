@@ -15,7 +15,7 @@ import { createSingleFlight } from "../src/core/providers/singleflight";
 import { bindExternalItem, getBindingView, syncSourcePresence } from "../src/features/external";
 import { createSecret } from "../src/features/secrets/service";
 import { validateSecretCreate } from "../src/features/secrets/validation";
-import { createSource } from "../src/features/sources";
+import { createSource, createSourceDirectory } from "../src/features/sources";
 import { validateSourceCreate } from "../src/features/sources/kinds";
 import { listVault, revealFromVault } from "../src/features/vault";
 
@@ -116,6 +116,7 @@ describe("v4 Policy vs Value separation", () => {
 
       const { secret } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         { externalRef: "item-1", modes: { plain: false, inject: true, rest: false } },
         registry,
@@ -173,6 +174,7 @@ describe("v4 Policy vs Value separation", () => {
 
       const { secret } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         {
           externalRef: "item-1",
@@ -244,6 +246,7 @@ describe("v4 Policy vs Value separation", () => {
 
       const { secret } = await bindExternalItem(
         db,
+        createSourceDirectory(db),
         source.id,
         { externalRef: "item-1", modes: { plain: true, inject: true, rest: false } },
         registry,
@@ -372,9 +375,9 @@ describe("v4 security & validation guards", () => {
     const { db, cleanup } = createTestDb();
     try {
       const registry = createProviderRegistry(() => undefined);
-      await expect(syncSourcePresence(db, "src_nonexistent", registry)).rejects.toThrow(
-        /Source not found/u,
-      );
+      await expect(
+        syncSourcePresence(db, createSourceDirectory(db), "src_nonexistent", registry),
+      ).rejects.toThrow(/Source not found/u);
     } finally {
       cleanup();
     }
