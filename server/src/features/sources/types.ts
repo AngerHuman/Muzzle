@@ -1,17 +1,9 @@
 import type { FreshnessMode } from "../../core/providers/port";
 
-export const SOURCE_KINDS = ["bitwarden-cli", "vaultwarden"] as const;
+export const SOURCE_KINDS = ["vaultwarden"] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 
-export const KNOWN_SOURCE_KINDS = ["bitwarden-cli", "http", "vaultwarden"] as const;
-
-export interface BitwardenCliConfig {
-  cliPath: string;
-  appDataDir: string;
-  env: Record<string, string>;
-  timeoutMs?: number;
-  outputCapBytes?: number;
-}
+export const KNOWN_SOURCE_KINDS = ["vaultwarden", "http"] as const;
 
 export interface VaultwardenConfig {
   email: string;
@@ -22,7 +14,7 @@ export interface VaultwardenConfig {
   outputCapBytes?: number;
 }
 
-export type SourceDriverConfig = BitwardenCliConfig | VaultwardenConfig;
+export type SourceDriverConfig = VaultwardenConfig;
 
 export interface SourceRow {
   id: string;

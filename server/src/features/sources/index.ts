@@ -16,4 +16,4 @@ export {
   updateSource,
 } from "./service";
 export { createSourceSyncTimer, type SourceSyncTimer } from "./sync";
-export type { BitwardenCliConfig, SourceKind, SourceRecord, SourceRow } from "./types";
+export type { SourceKind, SourceRecord, SourceRow, VaultwardenConfig } from "./types";
