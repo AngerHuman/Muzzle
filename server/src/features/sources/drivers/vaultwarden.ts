@@ -91,20 +91,16 @@ export class VaultwardenDriver implements SecretProvider {
   private resolveCreds():
     | { ok: true; clientId: string | null; clientSecret: string | null; masterPassword: string }
     | { ok: false; missing: string } {
-    const masterPassword = this.config.masterPasswordEnv
-      ? process.env[this.config.masterPasswordEnv]
-      : this.config.masterPassword;
+    const masterPassword = this.config.masterPassword;
     if (!masterPassword) {
-      return { ok: false, missing: this.config.masterPasswordEnv ?? "masterPassword" };
+      return { ok: false, missing: "masterPassword" };
     }
-    if (this.config.clientIdEnv && this.config.clientSecretEnv) {
-      const clientId = process.env[this.config.clientIdEnv];
-      if (!clientId) return { ok: false, missing: this.config.clientIdEnv };
-      const clientSecret = process.env[this.config.clientSecretEnv];
-      if (!clientSecret) return { ok: false, missing: this.config.clientSecretEnv };
-      return { ok: true, clientId, clientSecret, masterPassword };
-    }
-    return { ok: true, clientId: null, clientSecret: null, masterPassword };
+    return {
+      ok: true,
+      clientId: this.config.clientId ?? null,
+      clientSecret: this.config.clientSecret ?? null,
+      masterPassword,
+    };
   }
 
   private async fetchJson(
