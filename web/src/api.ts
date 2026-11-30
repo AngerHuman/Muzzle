@@ -220,6 +220,34 @@ export async function listSources(): Promise<SourceSummary[]> {
   return Array.isArray(payload?.sources) ? payload.sources : [];
 }
 
+export interface CreateVaultwardenSourceInput {
+  name: string;
+  baseUrl: string;
+  email: string;
+  masterPassword: string;
+}
+
+export function createSource(input: CreateVaultwardenSourceInput): Promise<SourceSummary> {
+  return request<SourceSummary>("/api/sources", {
+    method: "POST",
+    body: JSON.stringify({
+      name: input.name,
+      kind: "vaultwarden",
+      baseUrl: input.baseUrl,
+      config: {
+        email: input.email,
+        masterPassword: input.masterPassword,
+      },
+    }),
+  });
+}
+
+export function probeSource(id: string): Promise<SourceSummary> {
+  return request<SourceSummary>(`/api/sources/${encodeURIComponent(id)}/probe`, {
+    method: "POST",
+  });
+}
+
 export function deleteSecret(id: string): Promise<void> {
   return request<void>(`/api/secrets/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

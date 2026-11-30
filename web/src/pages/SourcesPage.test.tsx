@@ -111,8 +111,9 @@ describe("SourcesPage", () => {
     const empty = container.querySelector(".empty-state");
     expect(empty?.textContent).toContain("No sources configured");
     expect(empty?.textContent).toContain("POST /api/sources");
-    // No create action: M-A has no source editor.
-    expect(container.querySelector(".page-head__actions button")?.textContent).toContain("Refresh");
+    expect(container.querySelector(".page-head__actions button")?.textContent).toContain(
+      "Add Vaultwarden",
+    );
     expect(container.querySelector(".empty-state__action")).toBeNull();
   });
 

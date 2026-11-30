@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { ApiError, listSources } from "../api";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { ApiError, createSource, listSources, probeSource } from "../api";
 import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
 import { formatRelative } from "../format";
 import { Icon } from "../icons";
@@ -20,6 +20,13 @@ export function SourcesPage() {
   const [sources, setSources] = useState<SourceSummary[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [email, setEmail] = useState("");
+  const [masterPassword, setMasterPassword] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -48,6 +55,37 @@ export function SourcesPage() {
     void load();
   }, [load]);
 
+  const handleCreate = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setFormError(null);
+    try {
+      const created = await createSource({
+        name: name.trim(),
+        baseUrl: baseUrl.trim(),
+        email: email.trim(),
+        masterPassword,
+      });
+      try {
+        await probeSource(created.id);
+      } catch {
+        // Probe error is recorded on the source row and shown after reload.
+      }
+      setName("");
+      setBaseUrl("");
+      setEmail("");
+      setMasterPassword("");
+      setAdding(false);
+      await load();
+    } catch (createError) {
+      setFormError(
+        createError instanceof ApiError ? createError.message : "Could not add source.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const shown = sources ?? [];
   const enabled = shown.filter((source) => source.enabled).length;
 
@@ -56,19 +94,100 @@ export function SourcesPage() {
       <PageHeader
         eyebrow="External stores"
         title="Sources"
-        description="Where bound secrets actually live. The gateway keeps the policy, the source keeps the value. Configured through the API; this view is read-only."
+        description="Where bound secrets actually live. The gateway keeps the policy, the source keeps the value."
         actions={
-          <button
-            className="button button--quiet button--small"
-            type="button"
-            onClick={() => void load()}
-            disabled={loading}
-          >
-            <Icon name="refresh" size={14} />
-            Refresh
-          </button>
+          <>
+            <button
+              className="button button--primary button--small"
+              type="button"
+              onClick={() => {
+                setFormError(null);
+                setAdding((prev) => !prev);
+              }}
+            >
+              <Icon name="plus" size={14} />
+              Add Vaultwarden
+            </button>
+            <button
+              className="button button--quiet button--small"
+              type="button"
+              onClick={() => void load()}
+              disabled={loading}
+            >
+              <Icon name="refresh" size={14} />
+              Refresh
+            </button>
+          </>
         }
       />
+
+      {adding ? (
+        <section className="panel">
+          <div className="panel__head">
+            <div className="panel__title">Connect Vaultwarden</div>
+          </div>
+          <form className="panel__padded" onSubmit={(e) => void handleCreate(e)}>
+            {formError ? <InlineError message={formError} /> : null}
+            <div className="form-grid">
+              <label className="field">
+                <span className="field__label">Name</span>
+                <input
+                  className="input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="vaultwarden"
+                  required
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">Server URL</span>
+                <input
+                  className="input"
+                  type="url"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  placeholder="https://vault.example.com"
+                  required
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">Email</span>
+                <input
+                  className="input"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  required
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">Master password</span>
+                <input
+                  className="input"
+                  type="password"
+                  value={masterPassword}
+                  onChange={(e) => setMasterPassword(e.target.value)}
+                  required
+                />
+              </label>
+            </div>
+            <div className="panel__actions" style={{ marginTop: 12, display: "flex", gap: 8 }}>
+              <button className="button button--primary button--small" type="submit" disabled={saving}>
+                {saving ? "Connecting…" : "Connect"}
+              </button>
+              <button
+                className="button button--quiet button--small"
+                type="button"
+                onClick={() => setAdding(false)}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        </section>
+      ) : null}
 
       <section className="panel">
         <div className="panel__head">
