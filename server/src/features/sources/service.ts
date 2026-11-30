@@ -11,7 +11,6 @@ import {
   type SourceDirectory,
 } from "../../core/providers/port";
 import { isRecord } from "../../core/validation";
-import { codecFor, type SourceCodec } from "./kinds";
 import {
   deleteSourceRow,
   getSourceRow,
@@ -23,6 +22,7 @@ import {
   recordSourceHealth,
   updateSourceRow,
 } from "./repository";
+import { type SourceKindSpec, specFor } from "./specs";
 import type {
   SourceDriverConfig,
   SourceKind,
@@ -32,7 +32,7 @@ import type {
   ValidatedSourcePatch,
 } from "./types";
 
-function readConfig(codec: SourceCodec, row: SourceRow): SourceDriverConfig {
+function readConfig(spec: SourceKindSpec, row: SourceRow): SourceDriverConfig {
   let raw: unknown;
   try {
     raw = JSON.parse(row.config_json);
@@ -40,7 +40,7 @@ function readConfig(codec: SourceCodec, row: SourceRow): SourceDriverConfig {
     throw new HttpError(409, `Source "${row.name}" has an unreadable config.`);
   }
   try {
-    return codec.parseConfig(raw);
+    return spec.parseConfig(raw);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new HttpError(409, `Source "${row.name}" has an invalid config: ${msg}`);
@@ -48,9 +48,9 @@ function readConfig(codec: SourceCodec, row: SourceRow): SourceDriverConfig {
 }
 
 export function parseSourceConfig(row: SourceRow): SourceDriverConfig {
-  const codec = codecFor(row.kind);
-  if (!codec) throw new HttpError(409, `Source "${row.name}" has no driver in this build.`);
-  return readConfig(codec, row);
+  const spec = specFor(row.kind);
+  if (!spec) throw new HttpError(409, `Source "${row.name}" has no driver in this build.`);
+  return readConfig(spec, row);
 }
 
 export function loadProviderSlot(
@@ -60,13 +60,13 @@ export function loadProviderSlot(
 ): ProviderSlot | undefined {
   const row = getSourceRow(db, sourceId);
   if (row?.enabled !== 1) return undefined;
-  const codec = codecFor(row.kind);
-  if (!codec) return undefined;
-  if (codec.requiresBaseUrl && !row.base_url) return undefined;
+  const spec = specFor(row.kind);
+  if (!spec) return undefined;
+  if (spec.requiresBaseUrl && !row.base_url) return undefined;
   try {
-    return codec.build({
+    return spec.build({
       baseUrl: row.base_url,
-      config: readConfig(codec, row),
+      config: readConfig(spec, row),
       server: config,
       maxConcurrent: row.max_concurrent || config.sourceMaxConcurrent,
     });
@@ -79,7 +79,7 @@ export function loadProviderSlot(
 
 function deriveStatus(row: SourceRow): string {
   if (row.enabled !== 1) return "disabled";
-  if (!codecFor(row.kind)) return "no_driver";
+  if (!specFor(row.kind)) return "no_driver";
   if (row.decryptable === 0) return "locked";
   if (row.last_error) return "degraded";
   if (!row.last_sync_at) return "unprobed";
@@ -99,13 +99,13 @@ function redactedKey(name: string): string {
 }
 
 export function toSourceRecord(row: SourceRow): SourceRecord {
-  const secretKeys = new Set(codecFor(row.kind)?.secretConfigKeys ?? []);
+  const secretKeys = new Set(specFor(row.kind)?.secretConfigKeys ?? []);
   const parsed = safeParse(row.config_json);
   const safeConfig: Record<string, unknown> = {};
   if (isRecord(parsed)) {
     for (const [k, v] of Object.entries(parsed)) {
       // Secret config values never cross the wire; only their presence does.
-      // Which keys those are is declared by the kind's codec, so a second
+      // Which keys those are is declared by the kind's spec, so a second
       // provider cannot leak by being added.
       if (secretKeys.has(k)) {
         safeConfig[redactedKey(k)] = typeof v === "string" && v.length > 0;
@@ -224,7 +224,7 @@ function truncate(text: string): string {
 }
 
 function requireDriver(row: SourceRow): void {
-  if (codecFor(row.kind)) return;
+  if (specFor(row.kind)) return;
   throw new HttpError(
     409,
     `Source "${row.name}" uses kind "${row.kind}", which this build has no driver for.`,
@@ -290,7 +290,7 @@ export async function runSourceSyncPass(
   const report: SourceSyncReport = { checked: 0, degraded: 0 };
   for (const row of listEnabledSourceRows(db)) {
     report.checked += 1;
-    if (!codecFor(row.kind)) {
+    if (!specFor(row.kind)) {
       updateSourceRow(db, row, { last_error: `No driver for kind "${row.kind}" in this build` });
       registry.invalidate(row.id);
       report.degraded += 1;

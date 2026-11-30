@@ -5,7 +5,6 @@ import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ProviderRegistry } from "../../core/providers/port";
 import { type Auth, requireAdmin } from "../auth";
-import { describeSourceKinds, validateSourceCreate, validateSourcePatch } from "./kinds";
 import {
   createSource,
   deleteSource,
@@ -16,6 +15,8 @@ import {
   toSourceRecord,
   updateSource,
 } from "./service";
+import { describeSourceKinds } from "./specs";
+import { validateSourceCreate, validateSourcePatch } from "./validation";
 
 export interface SourceEvents {
   broadcast(payload: unknown): void;

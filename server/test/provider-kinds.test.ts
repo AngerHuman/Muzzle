@@ -18,20 +18,20 @@ import { authorizePolicy, FIELD_PRESENT } from "../src/features/secrets";
 import { insertPolicyRow } from "../src/features/secrets/repository";
 import { validateSecretCreate } from "../src/features/secrets/validation";
 import {
-  codecFor,
   createSourceDirectory,
   describeSourceKinds,
   listSourceItems,
   loadProviderSlot,
   probeSource,
   runSourceSyncPass,
-  SOURCE_CODECS,
+  SOURCE_SPECS,
+  specFor,
   toSourceRecord,
 } from "../src/features/sources";
 import { type ConfigSchema, validateConfig } from "../src/features/sources/config-schema";
-import { validateSourceCreate, validateSourcePatch } from "../src/features/sources/kinds";
 import { getSourceRow, insertSourceRow } from "../src/features/sources/repository";
 import { SOURCE_KINDS } from "../src/features/sources/types";
+import { validateSourceCreate, validateSourcePatch } from "../src/features/sources/validation";
 import { provenanceForSecrets, revealFromVault } from "../src/features/vault";
 
 function createTestDb(): { db: Database; cleanup: () => void } {
@@ -102,14 +102,14 @@ function fakeProvider(): SecretProvider {
 }
 
 describe("source kinds are a table, not an if-chain", () => {
-  test("a codec is looked up by own key, never through the prototype", () => {
-    expect(codecFor("vaultwarden")).toBeDefined();
-    expect(codecFor("toString")).toBeUndefined();
-    expect(codecFor("constructor")).toBeUndefined();
-    expect(codecFor("no-such-kind")).toBeUndefined();
+  test("a spec is looked up by own key, never through the prototype", () => {
+    expect(specFor("vaultwarden")).toBeDefined();
+    expect(specFor("toString")).toBeUndefined();
+    expect(specFor("constructor")).toBeUndefined();
+    expect(specFor("no-such-kind")).toBeUndefined();
     // Every member of the declared list is described; `satisfies` makes this
     // true at compile time, the assert catches a cast that bypassed it.
-    for (const kind of SOURCE_KINDS) expect(SOURCE_CODECS[kind]).toBeDefined();
+    for (const kind of SOURCE_KINDS) expect(SOURCE_SPECS[kind]).toBeDefined();
   });
 
   test("a patch validates against the row's kind", () => {
@@ -142,14 +142,14 @@ describe("source kinds are a table, not an if-chain", () => {
     expect(
       validateSourcePatch("bitwarden-cli", { refresh: { mode: "cache", ttlMs: 60_000 } }),
     ).toMatchObject({ refreshMode: "cache", refreshTtlMs: 60_000 });
-    // Fields that need a config schema do need the codec.
+    // Fields that need a config schema do need the spec.
     expect(() => validateSourcePatch("bitwarden-cli", { config: {} })).toThrow(/no driver/u);
     expect(() => validateSourcePatch("bitwarden-cli", { baseUrl: null })).toThrow(/no driver/u);
   });
 });
 
 describe("source records never echo provider secrets", () => {
-  test("an inline secret is replaced by a presence flag, keyed by the codec", () => {
+  test("an inline secret is replaced by a presence flag, keyed by the spec", () => {
     const { db, cleanup } = createTestDb();
     try {
       const created = validateSourceCreate({
@@ -168,7 +168,7 @@ describe("source records never echo provider secrets", () => {
 
   test("a prototype-named kind leaks no config and is not reported as ready", () => {
     // The CHECK constraint keeps such a kind out of the table, so this pins the
-    // projection itself: a truthy prototype member must not act as a codec.
+    // projection itself: a truthy prototype member must not act as a spec.
     const now = "2026-11-29T00:00:00.000Z";
     const record = toSourceRecord({
       id: "src_proto",
@@ -188,7 +188,7 @@ describe("source records never echo provider secrets", () => {
       updated_at: now,
     });
 
-    expect(codecFor("toString")).toBeUndefined();
+    expect(specFor("toString")).toBeUndefined();
     expect(record.status).toBe("no_driver");
   });
 });
@@ -219,7 +219,7 @@ describe("a kind without a driver is reported as such", () => {
     }
   });
 
-  test("a usable kind still builds its provider from the codec", () => {
+  test("a usable kind still builds its provider from the spec", () => {
     const { db, cleanup } = createTestDb();
     try {
       const created = validateSourceCreate(VAULT_SOURCE);
@@ -374,6 +374,15 @@ describe("the console contract is data, not a second copy", () => {
     expect(vaultwarden?.config.atLeastOneOf).toEqual(["masterPassword", "masterPasswordEnv"]);
     // The labels the console shows come from here, so it never invents its own.
     expect(vaultwarden?.config.fields.every((field) => field.label.length > 0)).toBe(true);
+  });
+
+  // The kind lives in the table key and nowhere else, so a copied spec entry
+  // cannot report the kind it was copied from.
+  test("a spec does not restate its own kind", () => {
+    for (const kind of SOURCE_KINDS) {
+      expect(SOURCE_SPECS[kind].describe()).not.toHaveProperty("kind");
+    }
+    expect(describeSourceKinds().map((descriptor) => descriptor.kind)).toEqual([...SOURCE_KINDS]);
   });
 
   test("a custom secret has no local payload", () => {

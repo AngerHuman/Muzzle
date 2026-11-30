@@ -1,5 +1,13 @@
 import type { FreshnessMode } from "../../core/providers/port";
 import { invalid, isRecord } from "../../core/validation";
+import { SOURCE_SPECS, specFor } from "./specs";
+import {
+  KNOWN_SOURCE_KINDS,
+  SOURCE_KINDS,
+  type SourceKind,
+  type ValidatedSourceCreate,
+  type ValidatedSourcePatch,
+} from "./types";
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MAX_URL_BYTES = 2048;
@@ -59,4 +67,95 @@ export function parseMaxConcurrent(value: unknown): number {
     invalid('"maxConcurrent" must be an integer between 1 and 32.');
   }
   return value;
+}
+
+function parseKind(value: unknown): SourceKind {
+  if (typeof value !== "string" || !(SOURCE_KINDS as readonly string[]).includes(value)) {
+    if (typeof value === "string" && (KNOWN_SOURCE_KINDS as readonly string[]).includes(value)) {
+      invalid(`Kind "${value}" is reserved and has no driver in this build.`);
+    }
+    invalid(`Kind must be one of: ${SOURCE_KINDS.join(", ")}.`);
+  }
+  return value as SourceKind;
+}
+
+export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
+  if (typeof body.name !== "string" || !NAME_RE.test(body.name)) {
+    invalid('Field "name" must be 1-32 lowercase letters, digits or dashes.');
+  }
+  const kind = parseKind(body.kind);
+  const spec = SOURCE_SPECS[kind];
+
+  const baseUrl = parseBaseUrl(body.baseUrl);
+  if (spec.requiresBaseUrl && !baseUrl) {
+    invalid(`"baseUrl" is required for a ${kind} source.`);
+  }
+  const unknown = spec.unknownKeys(body.config);
+  if (unknown.length > 0) {
+    invalid(`Unknown config field(s) for a ${kind} source: ${unknown.join(", ")}.`);
+  }
+  const config = spec.parseConfig(body.config);
+  const refresh = parseRefresh(body.refresh);
+
+  return {
+    name: body.name as string,
+    kind,
+    baseUrl,
+    config,
+    credentialRef: spec.credentialRef(config),
+    refreshMode: refresh.mode,
+    refreshTtlMs: refresh.ttlMs,
+    maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
+    enabled: body.enabled === undefined ? true : body.enabled === true,
+  };
+}
+
+export function validateSourcePatch(
+  kind: string,
+  body: Record<string, unknown>,
+): ValidatedSourcePatch {
+  const patch: ValidatedSourcePatch = {};
+  if ("name" in body) invalid('Field "name" is immutable: create a new source to rename it.');
+  if ("kind" in body) invalid('Field "kind" is immutable: create a new source instead.');
+
+  // A row whose kind this build cannot drive is still an operator's row: it can
+  // be disabled, retimed or rate-limited. Only the fields that need a config
+  // schema require a spec.
+  const spec = specFor(kind);
+  const touchesSchema = "baseUrl" in body || "config" in body;
+  if (touchesSchema && !spec) {
+    invalid(
+      `Kind "${kind}" has no driver in this build: only "enabled", "refresh" and "maxConcurrent" can be patched.`,
+    );
+  }
+
+  if ("baseUrl" in body) {
+    const baseUrl = parseBaseUrl(body.baseUrl);
+    if (spec?.requiresBaseUrl && !baseUrl) {
+      invalid(`"baseUrl" is required for a ${kind} source.`);
+    }
+    patch.baseUrl = baseUrl;
+  }
+  if ("config" in body && spec) {
+    const unknown = spec.unknownKeys(body.config);
+    if (unknown.length > 0) {
+      invalid(`Unknown config field(s) for a ${kind} source: ${unknown.join(", ")}.`);
+    }
+    const config = spec.parseConfig(body.config);
+    patch.config = config;
+    // Derived from the parsed config, so `credential_ref` and the driver cannot
+    // disagree about which variable holds the secret.
+    patch.credentialRef = spec.credentialRef(config);
+  }
+  if ("refresh" in body) {
+    const refresh = parseRefresh(body.refresh);
+    patch.refreshMode = refresh.mode;
+    patch.refreshTtlMs = refresh.ttlMs;
+  }
+  if ("maxConcurrent" in body) patch.maxConcurrent = parseMaxConcurrent(body.maxConcurrent);
+  if ("enabled" in body) {
+    if (typeof body.enabled !== "boolean") invalid('"enabled" must be a boolean.');
+    patch.enabled = body.enabled;
+  }
+  return patch;
 }

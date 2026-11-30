@@ -1,10 +1,3 @@
-export {
-  codecFor,
-  describeSourceKinds,
-  SOURCE_CODECS,
-  type SourceCodec,
-  type SourceKindDescriptor,
-} from "./kinds";
 export { registerSourceRoutes } from "./routes";
 export {
   createSource,
@@ -22,6 +15,13 @@ export {
   toSourceRecord,
   updateSource,
 } from "./service";
+export {
+  describeSourceKinds,
+  SOURCE_SPECS,
+  type SourceKindDescriptor,
+  type SourceKindSpec,
+  specFor,
+} from "./specs";
 export { createSourceSyncTimer, type SourceSyncTimer } from "./sync";
 export type {
   SourceDriverConfig,
@@ -30,3 +30,4 @@ export type {
   SourceRow,
   VaultwardenConfig,
 } from "./types";
+export { validateSourceCreate, validateSourcePatch } from "./validation";

@@ -16,7 +16,7 @@ import { bindExternalItem, getBindingView, syncSourcePresence } from "../src/fea
 import { createSecret } from "../src/features/secrets/service";
 import { validateSecretCreate } from "../src/features/secrets/validation";
 import { createSource, createSourceDirectory } from "../src/features/sources";
-import { validateSourceCreate } from "../src/features/sources/kinds";
+import { validateSourceCreate } from "../src/features/sources/validation";
 import { listVault, revealFromVault } from "../src/features/vault";
 
 function createTestDb(): { db: Database; cleanup: () => void } {
