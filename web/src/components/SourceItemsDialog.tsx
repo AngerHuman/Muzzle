@@ -93,6 +93,15 @@ export function SourceItemsDialog({ open, source, onClose, onBound }: Props) {
                   <div className="exclave-cell__copy">
                     <span className="exclave-cell__name">{item.label ?? item.externalRef}</span>
                     <span className="exclave-cell__id">{item.externalRef}</span>
+                    {item.deletedAt ? (
+                      <span
+                        className="status-pill status-pill--err"
+                        title={`The source moved this item to its trash on ${item.deletedAt}. Restore it there before binding.`}
+                      >
+                        <span className="status-dot" />
+                        In trash
+                      </span>
+                    ) : null}
                   </div>
                 </td>
                 <td>

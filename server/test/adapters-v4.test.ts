@@ -7,6 +7,7 @@ import { openDatabase } from "../src/core/db";
 import type {
   ProviderListResult,
   ProviderReveal,
+  ProviderSecretMeta,
   SecretProvider,
 } from "../src/core/providers/port";
 import { runProcess, sanitizeDiagnostic } from "../src/core/providers/process";
@@ -378,6 +379,136 @@ describe("v4 security & validation guards", () => {
       await expect(
         syncSourcePresence(db, createSourceDirectory(db), "src_nonexistent", registry),
       ).rejects.toThrow(/Source not found/u);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+/** Provider whose listing the test drives, so one pass can differ from the next. */
+function makeMutableProvider(): {
+  provider: SecretProvider;
+  set: (next: ProviderSecretMeta[]) => void;
+} {
+  let items: ProviderSecretMeta[] = [];
+  return {
+    set(next) {
+      items = next;
+    },
+    provider: {
+      async probe() {
+        return { ok: true, status: "unlocked", syncedAt: "2026-11-29T00:00:00.000Z" };
+      },
+      async list(): Promise<ProviderListResult> {
+        return { items };
+      },
+      async reveal() {
+        return { error: "not_found" };
+      },
+    },
+  };
+}
+
+function upstreamItem(
+  ref: string,
+  options: { deletedAt?: string | null; decryptable?: boolean } = {},
+): ProviderSecretMeta {
+  const decryptable = options.decryptable ?? true;
+  return {
+    externalRef: ref,
+    type: "login",
+    label: ref,
+    // A driver that cannot read an item declares no fields: `fieldPresence` is
+    // what it is willing to reveal, and it is willing to reveal nothing.
+    fieldPresence: decryptable ? { username: true, password: true, totp: false } : {},
+    ...(decryptable ? { revision: "rev-1", updatedAt: "2026-11-29T00:00:00.000Z" } : {}),
+    deletedAt: options.deletedAt ?? null,
+    decryptable,
+  };
+}
+
+describe("v4 upstream deletion is evidence, not a mirror of the last read", () => {
+  test("trash timestamp survives an unreadable read, is not inferred from absence, clears on restore", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        enabled: true,
+      });
+
+      const upstream = makeMutableProvider();
+      upstream.set([upstreamItem("item-1")]);
+      const registry = createProviderRegistry(() => ({
+        provider: upstream.provider,
+        maxConcurrent: 4,
+      }));
+      const directory = createSourceDirectory(db);
+
+      await bindExternalItem(
+        db,
+        directory,
+        source.id,
+        {
+          externalRef: "item-1",
+          key: "ext_item_1",
+          modes: { plain: true, inject: false, rest: false },
+        },
+        registry,
+      );
+
+      const binding = () =>
+        db
+          .query(
+            "SELECT presence_json, external_deleted_at, last_check_at FROM secret_bindings WHERE external_ref = 'item-1'",
+          )
+          .get() as {
+          presence_json: string;
+          external_deleted_at: string | null;
+          last_check_at: string;
+        };
+
+      expect(binding().external_deleted_at).toBeNull();
+
+      // 1. The source moves the item to its trash and reports a timestamp.
+      upstream.set([upstreamItem("item-1", { deletedAt: "2026-11-30T18:16:42.908Z" })]);
+      const trashed = await syncSourcePresence(db, directory, source.id, registry);
+      expect(trashed.missing).toEqual([]);
+      expect(binding().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
+      expect(
+        await revealFromVault(db, registry, "ext_item_1", "plain", undefined, "password"),
+      ).toEqual({
+        error: "external_error",
+        code: "deleted",
+        detail: "item is in the upstream trash",
+        sourceId: source.id,
+      });
+
+      // 2. A read that cannot decrypt the item proves nothing, so the evidence stays.
+      upstream.set([upstreamItem("item-1", { decryptable: false })]);
+      await syncSourcePresence(db, directory, source.id, registry);
+      expect(binding().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
+
+      // 3. The source stops listing it: reported, never turned into a state.
+      const lastSeen = binding().last_check_at;
+      upstream.set([]);
+      const gone = await syncSourcePresence(db, directory, source.id, registry);
+      expect(gone.missing).toEqual(["item-1"]);
+      expect(gone.applied).toBe(0);
+      expect(binding().external_deleted_at).toBe("2026-11-30T18:16:42.908Z");
+      // `last_check_at` going stale is the only thing an absent item may show.
+      expect(binding().last_check_at).toBe(lastSeen);
+
+      // 4. Restored upstream: present, readable, no timestamp -> the flag clears.
+      upstream.set([upstreamItem("item-1")]);
+      await syncSourcePresence(db, directory, source.id, registry);
+      expect(binding().external_deleted_at).toBeNull();
     } finally {
       cleanup();
     }

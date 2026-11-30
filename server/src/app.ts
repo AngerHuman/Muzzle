@@ -419,7 +419,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         config,
         afterPass: () =>
           stopFlag.stopped
-            ? Promise.resolve()
+            ? Promise.resolve(undefined)
             : syncAllSourcesPresence(db, createSourceDirectory(db), providers),
       })
     : null;
@@ -432,7 +432,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
         console.log(
           `[muzzle-server] sources: ${report.checked} checked, ` +
             `${report.degraded} degraded; ` +
-            `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed`,
+            `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed` +
+            (presence.missing > 0 ? `, ${presence.missing} no longer reported` : ""),
         );
       })
       .catch((error: unknown) => {
