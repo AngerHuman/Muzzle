@@ -609,12 +609,16 @@ export function isSourceKindDescriptor(value: unknown): value is SourceKindDescr
   if (value === null || typeof value !== "object") return false;
   const row = value as Record<string, unknown>;
   const config = row.config;
+  if (config === null || typeof config !== "object") return false;
+  const shape = config as Record<string, unknown>;
   return (
     typeof row.kind === "string" &&
     typeof row.requiresBaseUrl === "boolean" &&
-    typeof config === "object" &&
-    config !== null &&
-    Array.isArray((config as Record<string, unknown>).fields)
+    Array.isArray(shape.fields) &&
+    // The create form dereferences both relation lists; an older/partial
+    // descriptor must be rejected rather than crashing the dialog.
+    Array.isArray(shape.together) &&
+    Array.isArray(shape.atLeastOneOf)
   );
 }
 

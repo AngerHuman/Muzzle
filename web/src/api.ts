@@ -34,6 +34,11 @@ export class ApiError extends Error {
   }
 }
 
+/** One place to turn an API failure into a display message. */
+export function apiErrorMessage(cause: unknown, fallback: string): string {
+  return cause instanceof ApiError ? cause.message : fallback;
+}
+
 export interface SessionResponse {
   authenticated: true;
   user: SessionUser;

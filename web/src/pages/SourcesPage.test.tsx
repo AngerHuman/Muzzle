@@ -15,33 +15,52 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-/** Stubs `GET /api/sources` with the wire envelope, or with a refusal. */
+/**
+ * Mirrors the real `describeSourceKinds()` payload: direct masterPassword,
+ * clientId/clientSecret as a `together` pair, no env-var credential field.
+ */
 const KIND: SourceKindDescriptor = {
   kind: "vaultwarden",
   requiresBaseUrl: true,
   config: {
     fields: [
-      { name: "email", type: "email", required: true, label: "Account email" },
       {
-        name: "masterPasswordEnv",
-        type: "env",
-        required: false,
-        label: "Master password env var",
-        hint: "Environment variable holding the master password.",
+        name: "email",
+        type: "email",
+        required: true,
+        label: "Account email",
+        hint: "The email of the Bitwarden/Vaultwarden account that owns the vault.",
       },
+      {
+        name: "masterPassword",
+        type: "secret",
+        required: true,
+        label: "Master password",
+        hint: "Master password used to unlock the vault.",
+      },
+      { name: "clientId", type: "string", required: false, label: "API client ID" },
+      { name: "clientSecret", type: "secret", required: false, label: "API client secret" },
+      { name: "timeoutMs", type: "int", required: false, label: "Timeout (ms)" },
+      { name: "outputCapBytes", type: "int", required: false, label: "Response cap (bytes)" },
     ],
-    together: [],
-    atLeastOneOf: ["masterPassword", "masterPasswordEnv"],
+    together: [["clientId", "clientSecret"]],
+    atLeastOneOf: [],
   },
 };
 
-function stubSources(rows: SourceSummary[] | null, failure?: { status: number; body: unknown }) {
+function stubSources(
+  rows: SourceSummary[] | null,
+  failure?: { status: number; body: unknown },
+  kindsFailure?: { status: number; body: unknown },
+) {
   const calls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     calls.push(url);
     // The console renders its create form from the server's descriptors.
-    if (url.endsWith("/api/sources/kinds")) return json({ kinds: [KIND] });
+    if (url.endsWith("/api/sources/kinds")) {
+      return kindsFailure ? json(kindsFailure.body, kindsFailure.status) : json({ kinds: [KIND] });
+    }
     if (failure) return json(failure.body, failure.status);
     return json({ sources: rows ?? [] });
   }) as typeof fetch;
@@ -86,6 +105,16 @@ async function renderPage(): Promise<{ container: HTMLElement }> {
   return { container };
 }
 
+async function openAddDialog(container: HTMLElement): Promise<void> {
+  const addButton = Array.from(container.querySelectorAll(".page-head__actions button")).find(
+    (button) => button.textContent?.includes("Add source"),
+  );
+  await act(async () => {
+    addButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 describe("SourcesPage", () => {
   test("lists a source with its health, sync age and credential variable", async () => {
     const calls = stubSources([source()]);
@@ -99,8 +128,7 @@ describe("SourcesPage", () => {
     expect(text).toContain("3h ago");
     // The credential column is an env variable name, never its value.
     expect(row?.querySelector(".token-badge")?.textContent).toBe("VW_MASTER_PW");
-    // Two plain reads: the list, plus the descriptors that drive the form. The
-    // credential column stays a name from storage, never a probed value.
+    // Two plain reads: the list, plus the descriptors that drive the form.
     expect(calls).toEqual(["/api/sources", "/api/sources/kinds"]);
   });
 
@@ -134,53 +162,102 @@ describe("SourcesPage", () => {
     stubSources([source({ lastError: "upstream_auth: BW_SESSION is not set" })]);
     const { container } = await renderPage();
 
-    // Columns: source, kind, enabled, decryptable, status, last sync, error,
-    // credential. The error cell is the seventh.
     const cell = container.querySelector("tbody tr td:nth-child(7) span");
     expect(cell?.textContent).toBe("upstream_auth: BW_SESSION is not set");
     expect(cell?.getAttribute("title")).toBe("upstream_auth: BW_SESSION is not set");
   });
 
-  test("an empty list explains that sources are configured through the API", async () => {
+  test("an empty list offers the create action", async () => {
     stubSources([]);
     const { container } = await renderPage();
 
     const empty = container.querySelector(".empty-state");
     expect(empty?.textContent).toContain("No sources configured");
-    expect(empty?.textContent).toContain("POST /api/sources");
     expect(container.querySelector(".page-head__actions button")?.textContent).toContain(
       "Add source",
     );
-    expect(container.querySelector(".empty-state__action")).toBeNull();
+    expect(container.querySelector(".empty-state__action")?.textContent).toContain("Add source");
   });
 
-  test("the create form renders the fields the server describes", async () => {
+  test("the create dialog renders the fields the server describes", async () => {
     stubSources([]);
     const { container } = await renderPage();
 
-    const addButton = Array.from(container.querySelectorAll(".page-head__actions button")).find(
-      (button) => button.textContent?.includes("Add source"),
-    );
-    addButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    await settle();
+    await openAddDialog(container);
 
-    const labels = Array.from(container.querySelectorAll(".field__label")).map(
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute("aria-modal")).toBe("true");
+    const labels = Array.from(document.body.querySelectorAll(".field__label")).map(
       (label) => label.textContent ?? "",
     );
     expect(labels).toEqual([
       "Name",
       "Kind",
       "Server URL",
-      "Account email",
-      "Master password env var",
+      "Account email *",
+      "Master password *",
+      "API client ID",
+      "API client secret",
+      "Timeout (ms)",
+      "Response cap (bytes)",
     ]);
-    // The hint the server sent is the input's placeholder, not a web-side copy.
-    const envInput = Array.from(container.querySelectorAll(".field input")).find(
+    // The hint the server sent is the input's placeholder, not web-side copy.
+    const hintInput = Array.from(document.body.querySelectorAll(".field input")).find(
       (input) =>
-        (input as HTMLInputElement).placeholder ===
-        "Environment variable holding the master password.",
+        (input as HTMLInputElement).placeholder === "Master password used to unlock the vault.",
     );
-    expect(envInput).toBeDefined();
+    expect(hintInput).toBeDefined();
+    expect(container.querySelector(".panel__padded form")).toBeNull();
+  });
+
+  test("a 404 on /api/sources/kinds is reported inside the dialog", async () => {
+    const calls = stubSources([], undefined, { status: 404, body: { error: "Not found." } });
+    const { container } = await renderPage();
+
+    await openAddDialog(container);
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const error = dialog?.querySelector('.form-error[role="alert"]');
+    expect(error?.textContent).toContain("404");
+    expect(error?.textContent).toContain("/api/sources/kinds");
+    // No inline panel and no create request: the 404 is a dead end, not a
+    // silently empty form that still posts.
+    expect(container.querySelector(".panel__padded form")).toBeNull();
+    expect(calls.filter((url) => url === "/api/sources")).toHaveLength(1);
+  });
+
+  test("a partial kind descriptor without relations is rejected", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/sources/kinds")) {
+        return json({
+          kinds: [{ kind: "vaultwarden", requiresBaseUrl: true, config: { fields: [] } }],
+        });
+      }
+      return json({ sources: [] });
+    }) as typeof fetch;
+    const { container } = await renderPage();
+
+    await openAddDialog(container);
+
+    expect(document.body.querySelector('[role="dialog"] .form-error')?.textContent).toContain(
+      "no source kinds",
+    );
+  });
+
+  test("Escape closes the create dialog", async () => {
+    stubSources([]);
+    const { container } = await renderPage();
+
+    await openAddDialog(container);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
   test("a refused read is an error, not an empty table", async () => {

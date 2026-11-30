@@ -1,5 +1,6 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
-import { ApiError, createSource, listSourceKinds, listSources, probeSource } from "../api";
+import { useCallback, useEffect, useState } from "react";
+import { ApiError, apiErrorMessage, listSourceKinds, listSources } from "../api";
+import { AddSourceDialog } from "../components/AddSourceDialog";
 import { SourceItemsDialog } from "../components/SourceItemsDialog";
 import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
 import { formatRelative } from "../format";
@@ -15,22 +16,19 @@ import {
  * External secret sources.
  *
  * Lists configured sources from `GET /api/sources` (`decryptable`, `lastError`,
- * `status`) and lets operators add new sources using the server-described
- * config schema (`GET /api/sources/kinds`). Secret config values never cross
- * the wire back to the browser.
+ * `status`). Creating one uses the server-described config schema
+ * (`GET /api/sources/kinds`); secret config values never cross the wire back to
+ * the browser. A failure of the kinds endpoint is a known "feature unavailable"
+ * state (the sources feature is gated server-side), so it is surfaced inside
+ * the create dialog instead of degrading into an empty, unsubmittable form.
  */
 export function SourcesPage() {
   const [sources, setSources] = useState<SourceSummary[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [name, setName] = useState("");
   const [kinds, setKinds] = useState<SourceKindDescriptor[]>([]);
-  const [kind, setKind] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [kindsError, setKindsError] = useState<string | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
   const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
 
   const load = useCallback(async () => {
@@ -48,9 +46,7 @@ export function SourcesPage() {
       }
       setSources(valid);
     } catch (loadError) {
-      setError(
-        loadError instanceof ApiError ? loadError.message : "The source list is unavailable.",
-      );
+      setError(apiErrorMessage(loadError, "The source list is unavailable."));
     } finally {
       setLoading(false);
     }
@@ -61,10 +57,18 @@ export function SourcesPage() {
       const rows = await listSourceKinds();
       const valid = rows.filter(isSourceKindDescriptor);
       setKinds(valid);
-      setKind((current) => (current === "" ? (valid[0]?.kind ?? "") : current));
-    } catch {
-      // Without descriptors the form cannot render; the page still lists sources.
+      setKindsError(
+        valid.length === 0
+          ? "The server returned no source kinds, so adding sources is unavailable here."
+          : null,
+      );
+    } catch (kindsFailure) {
       setKinds([]);
+      setKindsError(
+        kindsFailure instanceof ApiError && kindsFailure.status === 404
+          ? "Adding sources is unavailable: GET /api/sources/kinds returned 404. Enable the sources feature on the gateway (MUZZLE_SOURCES) or use a newer server build; sources can still be configured through the API."
+          : apiErrorMessage(kindsFailure, "The source kinds could not be loaded."),
+      );
     }
   }, []);
 
@@ -72,47 +76,6 @@ export function SourcesPage() {
     void load();
     void loadKinds();
   }, [load, loadKinds]);
-
-  const activeKind = kinds.find((entry) => entry.kind === kind);
-
-  const resetForm = () => {
-    setName("");
-    setBaseUrl("");
-    setValues({});
-  };
-
-  const handleCreate = async (event: FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setFormError(null);
-    try {
-      if (!activeKind) throw new ApiError("Choose a source kind first.", 400);
-      const config: Record<string, unknown> = {};
-      for (const field of activeKind.config.fields) {
-        const raw = (values[field.name] ?? "").trim();
-        if (raw === "") continue;
-        config[field.name] = field.type === "int" ? Number(raw) : raw;
-      }
-      const created = await createSource({
-        name: name.trim(),
-        kind: activeKind.kind,
-        baseUrl: activeKind.requiresBaseUrl ? baseUrl.trim() : null,
-        config,
-      });
-      try {
-        await probeSource(created.id);
-      } catch {
-        // Probe error is recorded on the source row and shown after reload.
-      }
-      resetForm();
-      setAdding(false);
-      await load();
-    } catch (createError) {
-      setFormError(createError instanceof ApiError ? createError.message : "Could not add source.");
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const shown = sources ?? [];
   const enabled = shown.filter((source) => source.enabled).length;
@@ -128,10 +91,7 @@ export function SourcesPage() {
             <button
               className="button button--primary button--small"
               type="button"
-              onClick={() => {
-                setFormError(null);
-                setAdding((prev) => !prev);
-              }}
+              onClick={() => setAddOpen(true)}
             >
               <Icon name="plus" size={14} />
               Add source
@@ -148,141 +108,6 @@ export function SourcesPage() {
           </>
         }
       />
-
-      {adding ? (
-        <section className="panel">
-          <div className="panel__head">
-            <div className="panel__title">Connect a source</div>
-          </div>
-          <form className="panel__padded" onSubmit={(e) => void handleCreate(e)}>
-            {formError ? <InlineError message={formError} /> : null}
-            <div className="form-grid">
-              <label className="field">
-                <span className="field__label">Name</span>
-                <input
-                  className="input"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="home-vault"
-                  required
-                />
-              </label>
-              <label className="field">
-                <span className="field__label">Kind</span>
-                <select
-                  className="input"
-                  value={kind}
-                  onChange={(e) => {
-                    setKind(e.target.value);
-                    setValues({});
-                  }}
-                  required
-                >
-                  {kinds.map((entry) => (
-                    <option key={entry.kind} value={entry.kind}>
-                      {entry.kind}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {activeKind?.requiresBaseUrl ? (
-                <label className="field">
-                  <span className="field__label">Server URL</span>
-                  <input
-                    className="input"
-                    type="url"
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                    placeholder="https://vault.example.com"
-                    required
-                  />
-                </label>
-              ) : null}
-              {(activeKind?.config.fields ?? []).map((field) => {
-                const fieldId = `source-config-${field.name}`;
-                return (
-                  <label className="field" key={field.name} htmlFor={fieldId}>
-                    <span className="field__label">{field.label}</span>
-                    {field.type === "enum" ? (
-                      <select
-                        id={fieldId}
-                        className="input"
-                        value={values[field.name] ?? ""}
-                        onChange={(e) =>
-                          setValues((prev) => ({ ...prev, [field.name]: e.target.value }))
-                        }
-                        required={field.required}
-                      >
-                        <option value="">—</option>
-                        {(field.values ?? []).map((option) => (
-                          <option key={option} value={option}>
-                            {option}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <input
-                        id={fieldId}
-                        className="input"
-                        type={
-                          field.type === "secret"
-                            ? "password"
-                            : field.type === "int"
-                              ? "number"
-                              : field.type === "email"
-                                ? "email"
-                                : "text"
-                        }
-                        value={values[field.name] ?? ""}
-                        onChange={(e) =>
-                          setValues((prev) => ({ ...prev, [field.name]: e.target.value }))
-                        }
-                        placeholder={field.hint ?? field.name}
-                        title={field.hint}
-                        required={field.required}
-                        min={field.min}
-                        max={field.max}
-                        maxLength={field.maxLength}
-                        autoComplete="off"
-                      />
-                    )}
-                  </label>
-                );
-              })}
-            </div>
-            {/* The server publishes the relations; the form states them instead
-                of letting the operator discover them as a 422. */}
-            {activeKind &&
-            (activeKind.config.atLeastOneOf.length > 0 || activeKind.config.together.length > 0) ? (
-              <p className="mono-muted" style={{ marginTop: 8 }}>
-                {activeKind.config.atLeastOneOf.length > 0
-                  ? `Provide one of: ${activeKind.config.atLeastOneOf.join(", ")}. `
-                  : ""}
-                {activeKind.config.together
-                  .map((group) => `Provide all of ${group.join(", ")} or none of them.`)
-                  .join(" ")}
-              </p>
-            ) : null}
-            <div className="panel__actions" style={{ marginTop: 12, display: "flex", gap: 8 }}>
-              <button
-                className="button button--primary button--small"
-                type="submit"
-                disabled={saving}
-              >
-                {saving ? "Connecting…" : "Connect"}
-              </button>
-              <button
-                className="button button--quiet button--small"
-                type="button"
-                onClick={() => setAdding(false)}
-                disabled={saving}
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </section>
-      ) : null}
 
       <section className="panel">
         <div className="panel__head">
@@ -390,7 +215,17 @@ export function SourcesPage() {
                       <EmptyState
                         icon="server"
                         title="No sources configured"
-                        description="A source is added through the API (POST /api/sources) with the name of the environment variable holding its credential. This console only reads them back."
+                        description="Connect an external store to bind its items as policy rows, or configure sources through the API."
+                        action={
+                          <button
+                            className="button button--primary button--small"
+                            type="button"
+                            onClick={() => setAddOpen(true)}
+                          >
+                            <Icon name="plus" size={14} />
+                            Add source
+                          </button>
+                        }
                       />
                     ) : null}
                   </td>
@@ -410,6 +245,15 @@ export function SourcesPage() {
           </span>
         </div>
       </section>
+
+      <AddSourceDialog
+        open={addOpen}
+        kinds={kinds}
+        kindsError={kindsError}
+        onClose={() => setAddOpen(false)}
+        onCreated={() => void load()}
+        onRetryKinds={() => void loadKinds()}
+      />
 
       <SourceItemsDialog
         open={bindTarget !== null}
