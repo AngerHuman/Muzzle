@@ -1,0 +1,613 @@
+import type {
+  ExternalRef,
+  ProviderError,
+  ProviderListResult,
+  ProviderProbe,
+  ProviderReveal,
+  ProviderSecretMeta,
+  ProviderUri,
+  SecretProvider,
+} from "../../../core/providers/port";
+import { sanitizeDiagnostic } from "../../../core/providers/process";
+import type { VaultwardenConfig } from "../types";
+import {
+  decryptCipherBytes,
+  decryptCipherString,
+  deriveMasterKey,
+  deriveMasterPasswordHash,
+  type KdfParams,
+  stretchMasterKey,
+  type SymmetricKey,
+  unlockOrgKey,
+  unlockUserKey,
+  zeroSymmetricKey,
+} from "./vaultwarden-crypto";
+
+const BW_CIPHER_TYPE: Record<number, "login" | "note" | "card" | "text"> = {
+  1: "login",
+  2: "note",
+  3: "card",
+  4: "text",
+};
+
+const BW_URI_MATCH: Record<number, string> = {
+  0: "default",
+  1: "host",
+  2: "startsWith",
+  3: "exact",
+  4: "regex",
+  5: "never",
+};
+
+const TYPE_FIELDS: Record<"login" | "note" | "card" | "text", readonly string[]> = {
+  login: ["username", "password", "totp"],
+  card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
+  text: ["value"],
+  note: ["value"],
+};
+
+export interface VaultwardenDriverOptions {
+  baseUrl: string;
+  config: VaultwardenConfig;
+  timeoutMs: number;
+  outputCapBytes: number;
+}
+
+interface TokenState {
+  accessToken: string;
+  expiresAtMs: number;
+}
+
+interface UnlockedKeys {
+  userKey: SymmetricKey;
+  orgKeys: Map<string, SymmetricKey>;
+}
+
+/**
+ * Direct HTTP + E2EE driver for Bitwarden / Vaultwarden.
+ * No `bw` CLI subprocess needed: authenticates with API key (`client_credentials`),
+ * unlocks the symmetric key in memory from `masterPasswordEnv`, and decrypts
+ * ciphers directly over HTTPS/HTTP.
+ */
+export class VaultwardenDriver implements SecretProvider {
+  readonly kind = "vaultwarden" as const;
+
+  private readonly baseUrl: string;
+  private readonly config: VaultwardenConfig;
+  private readonly timeoutMs: number;
+  private readonly outputCapBytes: number;
+
+  private token: TokenState | null = null;
+  private keys: UnlockedKeys | null = null;
+  private kdfParams: KdfParams | null = null;
+
+  constructor(options: VaultwardenDriverOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/u, "");
+    this.config = options.config;
+    this.timeoutMs = options.config.timeoutMs ?? options.timeoutMs;
+    this.outputCapBytes = options.config.outputCapBytes ?? options.outputCapBytes;
+  }
+
+  private resolveCreds():
+    | { ok: true; clientId: string | null; clientSecret: string | null; masterPassword: string }
+    | { ok: false; missing: string } {
+    const masterPassword = this.config.masterPasswordEnv
+      ? process.env[this.config.masterPasswordEnv]
+      : this.config.masterPassword;
+    if (!masterPassword) {
+      return { ok: false, missing: this.config.masterPasswordEnv ?? "masterPassword" };
+    }
+    if (this.config.clientIdEnv && this.config.clientSecretEnv) {
+      const clientId = process.env[this.config.clientIdEnv];
+      if (!clientId) return { ok: false, missing: this.config.clientIdEnv };
+      const clientSecret = process.env[this.config.clientSecretEnv];
+      if (!clientSecret) return { ok: false, missing: this.config.clientSecretEnv };
+      return { ok: true, clientId, clientSecret, masterPassword };
+    }
+    return { ok: true, clientId: null, clientSecret: null, masterPassword };
+  }
+
+  private async fetchJson(
+    path: string,
+    init: RequestInit,
+    redactValues: readonly string[],
+  ): Promise<
+    | { ok: true; status: number; data: unknown }
+    | { ok: false; error: ProviderError; detail: string; status?: number }
+  > {
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        return { ok: false, error: "upstream_timeout", detail: `timed out after ${this.timeoutMs}ms` };
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        error: "upstream_unavailable",
+        detail: sanitizeDiagnostic(msg, redactValues),
+      };
+    }
+
+    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    if (contentLength > this.outputCapBytes) {
+      return { ok: false, error: "size", detail: `response exceeded ${this.outputCapBytes} bytes` };
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > this.outputCapBytes) {
+      return { ok: false, error: "size", detail: `response exceeded ${this.outputCapBytes} bytes` };
+    }
+
+    const text = buf.toString("utf8");
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: "upstream_auth", detail: `HTTP ${res.status}`, status: res.status };
+    }
+    if (res.status === 404) {
+      return { ok: false, error: "not_found", detail: "HTTP 404", status: 404 };
+    }
+    if (res.status === 429) {
+      return { ok: false, error: "upstream_rate_limited", detail: "HTTP 429", status: 429 };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: "upstream_unavailable",
+        detail: `HTTP ${res.status}`,
+        status: res.status,
+      };
+    }
+
+    try {
+      return { ok: true, status: res.status, data: JSON.parse(text) };
+    } catch {
+      return { ok: false, error: "invalid_response", detail: "upstream did not return JSON" };
+    }
+  }
+
+  private async ensureToken(
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
+    forceRefresh = false,
+  ): Promise<{ ok: true; accessToken: string } | { ok: false; error: ProviderError; detail: string }> {
+    if (!forceRefresh && this.token && Date.now() < this.token.expiresAtMs) {
+      return { ok: true, accessToken: this.token.accessToken };
+    }
+
+    let form: URLSearchParams;
+    const redacts = [creds.masterPassword];
+    if (creds.clientId && creds.clientSecret) {
+      redacts.push(creds.clientId, creds.clientSecret);
+      form = new URLSearchParams({
+        grant_type: "client_credentials",
+        scope: "api",
+        client_id: creds.clientId,
+        client_secret: creds.clientSecret,
+        device_type: "21",
+        device_identifier: "muzzle-gateway",
+        device_name: "muzzle",
+      });
+    } else {
+      const kdf = await this.ensureKdf(creds);
+      if (!kdf.ok) return kdf;
+      const masterKey = deriveMasterKey(creds.masterPassword, this.config.email, kdf.kdf);
+      const pwHash = deriveMasterPasswordHash(masterKey, creds.masterPassword);
+      masterKey.fill(0);
+      redacts.push(pwHash);
+      form = new URLSearchParams({
+        grant_type: "password",
+        scope: "api offline_access",
+        client_id: "web",
+        username: this.config.email,
+        password: pwHash,
+        deviceType: "21",
+        deviceIdentifier: "muzzle-gateway",
+        deviceName: "muzzle",
+      });
+    }
+
+    const res = await this.fetchJson(
+      "/identity/connect/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      },
+      redacts,
+    );
+    if (!res.ok) return res;
+
+    const obj = res.data as Record<string, unknown>;
+    if (typeof obj.access_token !== "string" || obj.access_token === "") {
+      return { ok: false, error: "upstream_auth", detail: "token response missing access_token" };
+    }
+    const expiresInSec = typeof obj.expires_in === "number" ? obj.expires_in : 3600;
+    this.token = {
+      accessToken: obj.access_token,
+      expiresAtMs: Date.now() + Math.max(30, expiresInSec - 60) * 1000,
+    };
+    return { ok: true, accessToken: obj.access_token };
+  }
+
+  private async ensureKdf(
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
+  ): Promise<{ ok: true; kdf: KdfParams } | { ok: false; error: ProviderError; detail: string }> {
+    if (this.kdfParams) return { ok: true, kdf: this.kdfParams };
+
+    const res = await this.fetchJson(
+      "/identity/accounts/prelogin",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: this.config.email }),
+      },
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword],
+    );
+    if (!res.ok) return res;
+
+    const obj = res.data as Record<string, unknown>;
+    const kdf = typeof obj.kdf === "number" ? obj.kdf : typeof obj.Kdf === "number" ? obj.Kdf : 0;
+    const kdfIterations =
+      typeof obj.kdfIterations === "number"
+        ? obj.kdfIterations
+        : typeof obj.KdfIterations === "number"
+          ? obj.KdfIterations
+          : 600_000;
+
+    this.kdfParams = { kdf, kdfIterations };
+    return { ok: true, kdf: this.kdfParams };
+  }
+
+  private async authedGet(
+    path: string,
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
+  ) {
+    const tok = await this.ensureToken(creds);
+    if (!tok.ok) return tok;
+
+    const first = await this.fetchJson(
+      path,
+      { headers: { authorization: `Bearer ${tok.accessToken}` } },
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, tok.accessToken],
+    );
+    if (first.ok || first.status !== 401) return first;
+
+    // Retry once on 401 with a fresh token.
+    const refreshed = await this.ensureToken(creds, true);
+    if (!refreshed.ok) return refreshed;
+    return this.fetchJson(
+      path,
+      { headers: { authorization: `Bearer ${refreshed.accessToken}` } },
+      [creds.clientId ?? "", creds.clientSecret ?? "", creds.masterPassword, refreshed.accessToken],
+    );
+  }
+
+  private unlockFromProfile(
+    profile: Record<string, unknown>,
+    masterPassword: string,
+    kdf: KdfParams,
+  ): { ok: true; keys: UnlockedKeys } | { ok: false; error: ProviderError; detail: string } {
+    const protectedKey =
+      typeof profile.key === "string"
+        ? profile.key
+        : typeof profile.Key === "string"
+          ? profile.Key
+          : null;
+    if (!protectedKey) {
+      return { ok: false, error: "invalid_response", detail: "sync profile missing protected key" };
+    }
+
+    try {
+      const masterKey = deriveMasterKey(masterPassword, this.config.email, kdf);
+      const stretched = stretchMasterKey(masterKey);
+      const userKey = unlockUserKey(protectedKey, stretched);
+      masterKey.fill(0);
+      zeroSymmetricKey(stretched);
+
+      const orgKeys = new Map<string, SymmetricKey>();
+      const encPrivKey =
+        typeof profile.privateKey === "string"
+          ? profile.privateKey
+          : typeof profile.PrivateKey === "string"
+            ? profile.PrivateKey
+            : null;
+      const orgs = (profile.organizations ?? profile.Organizations) as unknown;
+      if (encPrivKey && Array.isArray(orgs)) {
+        const privDer = decryptCipherBytes(encPrivKey, userKey);
+        for (const entry of orgs) {
+          if (!entry || typeof entry !== "object") continue;
+          const org = entry as Record<string, unknown>;
+          const orgId = typeof org.id === "string" ? org.id : typeof org.Id === "string" ? org.Id : null;
+          const orgKeyStr =
+            typeof org.key === "string" ? org.key : typeof org.Key === "string" ? org.Key : null;
+          if (orgId && orgKeyStr) {
+            try {
+              orgKeys.set(orgId, unlockOrgKey(orgKeyStr, privDer));
+            } catch {
+              // Skip unreadable org key; personal items still work.
+            }
+          }
+        }
+        privDer.fill(0);
+      }
+
+      if (this.keys) this.clearKeys();
+      this.keys = { userKey, orgKeys };
+      return { ok: true, keys: this.keys };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: "upstream_auth", detail: sanitizeDiagnostic(msg, [masterPassword]) };
+    }
+  }
+
+  private async ensureUnlocked(
+    creds: { clientId: string | null; clientSecret: string | null; masterPassword: string },
+  ): Promise<
+    | { ok: true; keys: UnlockedKeys; syncData?: Record<string, unknown> }
+    | { ok: false; error: ProviderError; detail: string }
+  > {
+    if (this.keys) return { ok: true, keys: this.keys };
+
+    const kdf = await this.ensureKdf(creds);
+    if (!kdf.ok) return kdf;
+
+    const sync = await this.authedGet("/api/sync", creds);
+    if (!sync.ok) return sync;
+
+    const data = sync.data as Record<string, unknown>;
+    const profile = (data.profile ?? data.Profile) as Record<string, unknown> | undefined;
+    if (!profile || typeof profile !== "object") {
+      return { ok: false, error: "invalid_response", detail: "sync response missing profile" };
+    }
+
+    const unlocked = this.unlockFromProfile(profile, creds.masterPassword, kdf.kdf);
+    if (!unlocked.ok) return unlocked;
+    return { ok: true, keys: unlocked.keys, syncData: data };
+  }
+
+  private decryptOpt(value: unknown, key: SymmetricKey): string | undefined {
+    if (typeof value !== "string" || value === "") return undefined;
+    try {
+      const dec = decryptCipherString(value, key);
+      return dec !== "" ? dec : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private decodeCipher(
+    raw: unknown,
+    keys: UnlockedKeys,
+  ): { meta: ProviderSecretMeta; fields: Record<string, string> } | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const item = raw as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id : typeof item.Id === "string" ? item.Id : "";
+    if (!id) return null;
+
+    const typeNum =
+      typeof item.type === "number" ? item.type : typeof item.Type === "number" ? item.Type : 0;
+    const type = BW_CIPHER_TYPE[typeNum];
+    if (!type) return null;
+
+    const orgId =
+      typeof item.organizationId === "string"
+        ? item.organizationId
+        : typeof item.OrganizationId === "string"
+          ? item.OrganizationId
+          : null;
+    const baseKey = orgId ? keys.orgKeys.get(orgId) : keys.userKey;
+    if (!baseKey) {
+      return {
+        fields: {},
+        meta: {
+          externalRef: id,
+          type,
+          fieldPresence: {},
+          deletedAt: null,
+          decryptable: false,
+        },
+      };
+    }
+
+    // Modern Bitwarden/Vaultwarden clients wrap each cipher in its own per-item
+    // 64-byte symmetric key (`cipher.key`), encrypted under `userKey` or `orgKey`.
+    let key = baseKey;
+    let ownedItemKey: SymmetricKey | null = null;
+    const cipherKeyStr =
+      typeof item.key === "string" ? item.key : typeof item.Key === "string" ? item.Key : null;
+    if (cipherKeyStr) {
+      try {
+        ownedItemKey = unlockUserKey(cipherKeyStr, baseKey);
+        key = ownedItemKey;
+      } catch {
+        return {
+          fields: {},
+          meta: {
+            externalRef: id,
+            type,
+            fieldPresence: {},
+            deletedAt: null,
+            decryptable: false,
+          },
+        };
+      }
+    }
+
+    const fields: Record<string, string> = {};
+    const put = (name: string, val: string | undefined) => {
+      if (val !== undefined && val !== "") fields[name] = val;
+    };
+
+    const uris: ProviderUri[] = [];
+    if (type === "login") {
+      const login = (item.login ?? item.Login ?? {}) as Record<string, unknown>;
+      put("username", this.decryptOpt(login.username ?? login.Username, key));
+      put("password", this.decryptOpt(login.password ?? login.Password, key));
+      put("totp", this.decryptOpt(login.totp ?? login.Totp, key));
+      const rawUris = (login.uris ?? login.Uris) as unknown;
+      if (Array.isArray(rawUris)) {
+        for (const u of rawUris) {
+          if (!u || typeof u !== "object") continue;
+          const urec = u as Record<string, unknown>;
+          const decUri = this.decryptOpt(urec.uri ?? urec.Uri, key);
+          if (!decUri) continue;
+          const m = typeof urec.match === "number" ? BW_URI_MATCH[urec.match] : undefined;
+          uris.push(m ? { uri: decUri, match: m } : { uri: decUri });
+        }
+      }
+    } else if (type === "card") {
+      const card = (item.card ?? item.Card ?? {}) as Record<string, unknown>;
+      put("cardholderName", this.decryptOpt(card.cardholderName ?? card.CardholderName, key));
+      put("brand", this.decryptOpt(card.brand ?? card.Brand, key));
+      put("number", this.decryptOpt(card.number ?? card.Number, key));
+      put("expMonth", this.decryptOpt(card.expMonth ?? card.ExpMonth, key));
+      put("expYear", this.decryptOpt(card.expYear ?? card.ExpYear, key));
+      put("code", this.decryptOpt(card.code ?? card.Code, key));
+    } else {
+      put("value", this.decryptOpt(item.notes ?? item.Notes, key));
+    }
+
+    const presence: Record<string, boolean> = {};
+    for (const name of TYPE_FIELDS[type]) {
+      presence[name] = (fields[name] ?? "") !== "";
+    }
+
+    const label = this.decryptOpt(item.name ?? item.Name, key);
+    const revision =
+      typeof item.revisionDate === "string"
+        ? item.revisionDate
+        : typeof item.RevisionDate === "string"
+          ? item.RevisionDate
+          : undefined;
+    const deletedAt =
+      typeof item.deletedDate === "string"
+        ? item.deletedDate
+        : typeof item.DeletedDate === "string"
+          ? item.DeletedDate
+          : null;
+
+    if (ownedItemKey) zeroSymmetricKey(ownedItemKey);
+
+    return {
+      fields,
+      meta: {
+        externalRef: id,
+        type,
+        fieldPresence: presence,
+        ...(uris.length > 0 ? { uris } : {}),
+        ...(label ? { label } : {}),
+        ...(revision ? { revision, updatedAt: revision } : {}),
+        deletedAt,
+        decryptable: Object.values(fields).some((v) => v !== ""),
+      },
+    };
+  }
+
+  async probe(): Promise<ProviderProbe> {
+    const creds = this.resolveCreds();
+    if (!creds.ok) {
+      return {
+        ok: false,
+        status: "upstream_auth",
+        syncedAt: null,
+        detail: `environment variable ${creds.missing} is not set`,
+      };
+    }
+
+    const unlocked = await this.ensureUnlocked(creds);
+    if (!unlocked.ok) {
+      return { ok: false, status: unlocked.error, syncedAt: null, detail: unlocked.detail };
+    }
+    return { ok: true, status: "unlocked", syncedAt: new Date().toISOString() };
+  }
+
+  async list(): Promise<ProviderListResult> {
+    const creds = this.resolveCreds();
+    if (!creds.ok) {
+      return {
+        error: "upstream_auth",
+        detail: `environment variable ${creds.missing} is not set`,
+      };
+    }
+
+    const unlocked = await this.ensureUnlocked(creds);
+    if (!unlocked.ok) return { error: unlocked.error, detail: unlocked.detail };
+
+    let syncData = unlocked.syncData;
+    if (!syncData) {
+      const sync = await this.authedGet("/api/sync", creds);
+      if (!sync.ok) return { error: sync.error, detail: sync.detail };
+      syncData = sync.data as Record<string, unknown>;
+    }
+
+    const ciphers = (syncData.ciphers ?? syncData.Ciphers) as unknown;
+    if (!Array.isArray(ciphers)) {
+      return { error: "invalid_response", detail: "sync response missing ciphers array" };
+    }
+
+    const items: ProviderSecretMeta[] = [];
+    for (const raw of ciphers) {
+      const decoded = this.decodeCipher(raw, unlocked.keys);
+      if (decoded) items.push(decoded.meta);
+    }
+    return { items };
+  }
+
+  async reveal(ref: ExternalRef): Promise<ProviderReveal> {
+    const creds = this.resolveCreds();
+    if (!creds.ok) {
+      return {
+        error: "upstream_auth",
+        detail: `environment variable ${creds.missing} is not set`,
+      };
+    }
+
+    const unlocked = await this.ensureUnlocked(creds);
+    if (!unlocked.ok) return { error: unlocked.error, detail: unlocked.detail };
+
+    const res = await this.authedGet(`/api/ciphers/${encodeURIComponent(ref.ref)}`, creds);
+    if (!res.ok) return { error: res.error, detail: res.detail };
+
+    const decoded = this.decodeCipher(res.data, unlocked.keys);
+    if (!decoded) {
+      return { error: "invalid_response", detail: "cipher response could not be decoded" };
+    }
+    if (!decoded.meta.decryptable) {
+      return { error: "not_decryptable", detail: "cipher could not be decrypted" };
+    }
+    if (decoded.meta.deletedAt) {
+      return { error: "deleted", detail: `item is in the upstream trash (${decoded.meta.deletedAt})` };
+    }
+    if (
+      ref.revision !== undefined &&
+      decoded.meta.revision !== undefined &&
+      ref.revision !== decoded.meta.revision
+    ) {
+      return { error: "revision_mismatch", detail: `item changed since ${ref.revision}` };
+    }
+
+    return {
+      fields: decoded.fields,
+      ...(decoded.meta.revision !== undefined ? { revision: decoded.meta.revision } : {}),
+      ...(decoded.meta.updatedAt !== undefined ? { updatedAt: decoded.meta.updatedAt } : {}),
+      freshness: "op",
+    };
+  }
+
+  private clearKeys(): void {
+    if (!this.keys) return;
+    zeroSymmetricKey(this.keys.userKey);
+    for (const k of this.keys.orgKeys.values()) zeroSymmetricKey(k);
+    this.keys.orgKeys.clear();
+    this.keys = null;
+  }
+
+  dispose(): void {
+    this.clearKeys();
+    this.token = null;
+    this.kdfParams = null;
+  }
+}

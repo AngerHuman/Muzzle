@@ -270,13 +270,46 @@ export function requiredFieldsFor(type: SecretType): string[] {
   return SECRET_FIELDS[type].filter((field) => field.required).map((field) => field.name);
 }
 
+/** Where the canonical value of a secret lives. */
+export type SecretOrigin = "local" | "external";
+
+/**
+ * How the value the gateway can serve was obtained. `cache` is a copy taken at
+ * the last sync, `op` means the value is read from the source on every op, and
+ * `local` is the payload in SQLite (docs/adapters.md §8).
+ */
+export type SecretFreshness =
+  | { mode: "local" }
+  | { mode: "cache"; syncedAt: string | null }
+  | { mode: "op" };
+
+/**
+ * What a bound secret sends instead of a value: presence only. The server never
+ * returns an external value to the browser, so a field is either present
+ * upstream or empty — never the secret itself.
+ */
+export const BOUND_FIELD_PRESENT = "<REDACTED>";
+export const BOUND_FIELD_ABSENT = "EMPTY";
+
+/**
+ * True for the markers above: they stand in for a value the browser must never
+ * see, so they are not content and must not be rendered or sent back as one.
+ */
+export function isBoundFieldMarker(value: string): boolean {
+  return value === BOUND_FIELD_PRESENT || value === BOUND_FIELD_ABSENT;
+}
+
 export interface SecretRecord {
   id: string;
   key: string;
   type: SecretType;
   /** Set only when the stored payload is unreadable or type-mismatched. */
   corrupt?: boolean;
-  /** Per-field view of the payload: sensitive fields masked, the rest verbatim. */
+  /**
+   * Per-field view of the payload: sensitive fields masked, the rest verbatim.
+   * For a bound secret it is derived from presence upstream, so a sensitive
+   * field holds `BOUND_FIELD_PRESENT` or `BOUND_FIELD_ABSENT`, never a value.
+   */
   maskedFields: Record<string, unknown>;
   modes: SecretModes;
   allowedDomains: string[];
@@ -284,6 +317,30 @@ export interface SecretRecord {
   /** Non-secret annotation (e.g. the host an API key belongs to), plaintext. */
   note: string;
   updatedAt: string;
+  /**
+   * Provenance, all of it optional: a server that predates external sources
+   * sends none of these fields, and such a record is local (`isBoundSecret`).
+   */
+  origin?: SecretOrigin;
+  /** Name of the owning source; null or absent for a local secret. */
+  source?: string | null;
+  /** Reference of the item inside the source (an id or path, never a value). */
+  externalRef?: string | null;
+  freshness?: SecretFreshness;
+  /** `false` when the owning source is disabled. */
+  sourceEnabled?: boolean;
+  /** `false` when the source cannot read the item right now (locked vault, auth). */
+  decryptable?: boolean;
+  /** Set when the upstream item sits in the source's trash. */
+  externalDeletedAt?: string | null;
+}
+
+/**
+ * True when the canonical value lives in an external source: the row is a
+ * policy shell, and value/type edits cannot change anything.
+ */
+export function isBoundSecret(secret: SecretRecord): boolean {
+  return secret.origin === "external";
 }
 
 export interface SecretDraft {
@@ -393,6 +450,21 @@ export function draftToPatchBody(draft: SecretDraft): SecretPatchBody {
   };
 }
 
+/**
+ * Edit payload for a secret bound to an external source: policies only. The
+ * server ignores `value`/`data`/`type` on those rows (the canonical value lives
+ * upstream), so sending them would claim an effect the request cannot have.
+ */
+export function draftToPolicyPatchBody(draft: SecretDraft): SecretPatchBody {
+  return {
+    key: draft.key,
+    modes: draft.modes,
+    allowedDomains: draft.allowedDomains,
+    allowedBins: draft.allowedBins,
+    note: draft.note,
+  };
+}
+
 export interface SessionUser {
   name: string;
   role: string;
@@ -419,4 +491,56 @@ export function getTargetLabel(target: string): string {
 
 export function isBuildTarget(value: string): value is BuildTarget {
   return BUILD_TARGETS.some((item) => item.value === value);
+}
+
+/**
+ * Driver configuration as `GET /api/sources` exposes it: paths and limits, no
+ * credential values and no extra environment.
+ */
+export interface SourceConfigSummary {
+  cliPath?: string;
+  appDataDir?: string;
+  timeoutMs?: number;
+  outputCapBytes?: number;
+}
+
+/** One external secret source, read-only in M-A (`GET /api/sources`, admin). */
+export interface SourceSummary {
+  id: string;
+  name: string;
+  /** Driver kind, e.g. `bitwarden-cli`. */
+  kind: string;
+  enabled: boolean;
+  /** `false` when the source cannot be read right now (locked vault, auth). */
+  decryptable: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  /** Name of the environment variable holding the credential, never its value. */
+  credentialRef: string | null;
+  config: SourceConfigSummary;
+}
+
+/**
+ * Runtime guard for source rows crossing the wire. Checks the fields the table
+ * dereferences, so a half-typed row is dropped instead of rendered as blanks.
+ */
+export function isSourceSummary(value: unknown): value is SourceSummary {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const optionalStringOrNull = (key: string): boolean => {
+    const field = row[key];
+    return field === undefined || field === null || typeof field === "string";
+  };
+  return (
+    typeof row.id === "string" &&
+    typeof row.name === "string" &&
+    typeof row.kind === "string" &&
+    typeof row.enabled === "boolean" &&
+    typeof row.decryptable === "boolean" &&
+    optionalStringOrNull("lastSyncAt") &&
+    optionalStringOrNull("lastError") &&
+    optionalStringOrNull("credentialRef") &&
+    typeof row.config === "object" &&
+    row.config !== null
+  );
 }

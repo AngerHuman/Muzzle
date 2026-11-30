@@ -1,0 +1,131 @@
+import type { Database } from "bun:sqlite";
+import { randomHex } from "../../core/crypto";
+import type { SourceRow, ValidatedSourceCreate } from "./types";
+
+const SOURCE_SELECT = `
+  SELECT id, name, kind, base_url, config_json, credential_ref, refresh_mode,
+         refresh_ttl_ms, max_concurrent, enabled, decryptable, last_sync_at,
+         last_error, created_at, updated_at
+  FROM secret_sources
+`;
+
+export function listSourceRows(db: Database): SourceRow[] {
+  return db.query(`${SOURCE_SELECT} ORDER BY created_at ASC`).all() as SourceRow[];
+}
+
+export function listEnabledSourceRows(db: Database): SourceRow[] {
+  return db.query(`${SOURCE_SELECT} WHERE enabled = 1 ORDER BY created_at ASC`).all() as SourceRow[];
+}
+
+export function getSourceRow(db: Database, id: string): SourceRow | undefined {
+  return (db.query(`${SOURCE_SELECT} WHERE id = ?`).get(id) as SourceRow | null) ?? undefined;
+}
+
+export function getSourceRowByName(db: Database, name: string): SourceRow | undefined {
+  return (db.query(`${SOURCE_SELECT} WHERE name = ?`).get(name) as SourceRow | null) ?? undefined;
+}
+
+export function listCredentialRefs(db: Database): string[] {
+  const names = new Set<string>();
+  const rows = db
+    .query("SELECT credential_ref, config_json FROM secret_sources")
+    .all() as Array<{ credential_ref: string | null; config_json: string }>;
+  for (const row of rows) {
+    if (row.credential_ref) names.add(row.credential_ref);
+    try {
+      const cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+      for (const field of ["clientIdEnv", "clientSecretEnv", "masterPasswordEnv"]) {
+        if (typeof cfg[field] === "string" && cfg[field] !== "") {
+          names.add(cfg[field] as string);
+        }
+      }
+    } catch {
+      // ignore unreadable config
+    }
+  }
+  return [...names];
+}
+
+export function insertSourceRow(db: Database, input: ValidatedSourceCreate): SourceRow {
+  const now = new Date().toISOString();
+  const id = `src_${randomHex(4)}`;
+
+  db.query(
+    `INSERT INTO secret_sources
+      (id, name, kind, base_url, config_json, credential_ref, refresh_mode,
+       refresh_ttl_ms, max_concurrent, enabled, decryptable, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+  ).run(
+    id,
+    input.name,
+    input.kind,
+    input.baseUrl,
+    JSON.stringify(input.config),
+    input.credentialRef,
+    input.refreshMode,
+    input.refreshTtlMs,
+    input.maxConcurrent,
+    input.enabled ? 1 : 0,
+    now,
+    now,
+  );
+
+  const row = getSourceRow(db, id);
+  if (!row) throw new Error("Source row disappeared after insert");
+  return row;
+}
+
+export interface SourceColumnUpdate {
+  base_url?: string | null;
+  config_json?: string;
+  credential_ref?: string | null;
+  refresh_mode?: string;
+  refresh_ttl_ms?: number | null;
+  max_concurrent?: number;
+  enabled?: number;
+  decryptable?: number;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+}
+
+export function updateSourceRow(
+  db: Database,
+  row: SourceRow,
+  patch: SourceColumnUpdate,
+): SourceRow {
+  const columns: string[] = [];
+  const values: Array<string | number | null> = [];
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      columns.push(`${key} = ?`);
+      values.push(value);
+    }
+  }
+
+  if (columns.length > 0) {
+    columns.push("updated_at = ?");
+    values.push(new Date().toISOString(), row.id);
+    db.query(`UPDATE secret_sources SET ${columns.join(", ")} WHERE id = ?`).run(...values);
+  }
+
+  const updated = getSourceRow(db, row.id);
+  if (!updated) throw new Error("Source row disappeared after update");
+  return updated;
+}
+
+export function recordSourceHealth(
+  db: Database,
+  row: SourceRow,
+  health: { decryptable: boolean; syncedAt: string | null; lastError: string | null },
+): SourceRow {
+  return updateSourceRow(db, row, {
+    decryptable: health.decryptable ? 1 : 0,
+    last_sync_at: health.syncedAt,
+    last_error: health.lastError,
+  });
+}
+
+export function deleteSourceRow(db: Database, id: string): void {
+  db.query("DELETE FROM secret_sources WHERE id = ?").run(id);
+}

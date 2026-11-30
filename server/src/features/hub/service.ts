@@ -258,26 +258,37 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     if (payload.type === "op" && this.ops) {
       const startedAt = performance.now();
       const ts = new Date(now).toISOString();
-      const outcome = this.ops.handle(connection, payload);
-      try {
-        const record = insertOpLog(this.db, {
-          ts,
-          exclaveId: connection.identity.exclaveId,
-          sessionId: connection.sessionId,
-          opId:
-            typeof payload.opId === "number" && Number.isSafeInteger(payload.opId)
-              ? payload.opId
-              : null,
-          method: typeof payload.method === "string" ? payload.method : null,
-          params: payload.params ?? null,
-          status: outcome.status,
-          errorCode: outcome.errorCode,
-          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-        });
-        this.broadcastLogEntry(record);
-      } catch (error) {
-        console.warn("[ops-log] failed to record op:", (error as Error).message);
-      }
+      const recordOp = (outcome: {
+        status: "ok" | "err";
+        errorCode: string | null;
+        sourceId?: string;
+      }) => {
+        try {
+          const record = insertOpLog(this.db, {
+            ts,
+            exclaveId: connection.identity.exclaveId,
+            sessionId: connection.sessionId,
+            opId:
+              typeof payload.opId === "number" && Number.isSafeInteger(payload.opId)
+                ? payload.opId
+                : null,
+            method: typeof payload.method === "string" ? payload.method : null,
+            params: payload.params ?? null,
+            status: outcome.status,
+            errorCode: outcome.errorCode,
+            durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            sourceId: outcome.sourceId ?? null,
+          });
+          this.broadcastLogEntry(record);
+        } catch (error) {
+          console.warn("[ops-log] failed to record op:", (error as Error).message);
+        }
+      };
+
+      void this.ops
+        .handle(connection, payload)
+        .then(recordOp)
+        .catch(() => recordOp({ status: "err", errorCode: "server_error" }));
       return;
     }
     // Unknown payload types are ignored (deny-by-default), and the ops path

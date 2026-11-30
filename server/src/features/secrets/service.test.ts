@@ -121,7 +121,7 @@ describe("corrupt data blobs", () => {
     const db = openDatabase(":memory:");
     try {
       const created = createSecret(db, validateSecretCreate({ key: "broken", value: "top" }));
-      db.query("UPDATE secrets SET data = 'not-json' WHERE id = ?").run(created.id);
+      db.query("UPDATE secret_values SET data = 'not-json' WHERE secret_id = ?").run(created.id);
       db.query("UPDATE secrets SET plain = 1 WHERE id = ?").run(created.id);
 
       const record = toSecretRecord(getSecretRow(db, created.id) as SecretRow);
@@ -150,7 +150,10 @@ describe("corrupt data blobs", () => {
         validateSecretCreate({ key: "blanked", type: "login", data: { password: "pw" } }),
       );
       // Direct writes: a hand-edited blob and the bare schema default.
-      db.query("UPDATE secrets SET data = '{}' WHERE id IN (?, ?)").run(login.id, blanked.id);
+      db.query("UPDATE secret_values SET data = '{}' WHERE secret_id IN (?, ?)").run(
+        login.id,
+        blanked.id,
+      );
       db.query("UPDATE secrets SET plain = 1, inject = 1 WHERE id IN (?, ?)").run(
         login.id,
         blanked.id,
@@ -176,7 +179,7 @@ describe("corrupt data blobs", () => {
     try {
       createSecret(db, validateSecretCreate({ key: "healthy", value: "fine" }));
       const broken = createSecret(db, validateSecretCreate({ key: "broken", value: "x" }));
-      db.query("UPDATE secrets SET data = 'not-json' WHERE id = ?").run(broken.id);
+      db.query("UPDATE secret_values SET data = 'not-json' WHERE secret_id = ?").run(broken.id);
 
       const listing = listSecretSummaries(db);
       expect(listing.total).toBe(2);
@@ -523,7 +526,9 @@ describe("typed secrets", () => {
       });
 
       // Extra keys of a hand-edited blob are not revealable either.
-      db.query("UPDATE secrets SET data = ? WHERE key = 'login_wl'").run(
+      db.query(
+        "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'login_wl')",
+      ).run(
         JSON.stringify({ type: "login", password: "p", hint: "LEAK" }),
       );
       expect(revealSecret(db, "login_wl", "plain", undefined, "hint")).toEqual({
@@ -555,7 +560,9 @@ describe("typed secrets", () => {
       // Prototype-chain names and extras in the payload: the admin view is
       // whitelisted to the type's known fields, and the object prototype
       // stays clean.
-      db.query("UPDATE secrets SET data = ? WHERE key = 'dirty'").run(
+      db.query(
+        "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'dirty')",
+      ).run(
         JSON.stringify({
           type: "text",
           value: "v",
@@ -581,7 +588,9 @@ describe("typed secrets", () => {
         validateSecretCreate({ key: "dirty_login", type: "login", data: { password: "p" } }),
       );
       void login;
-      db.query("UPDATE secrets SET data = ? WHERE key = 'dirty_login'").run(
+      db.query(
+        "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'dirty_login')",
+      ).run(
         JSON.stringify({
           type: "login",
           password: "p",
@@ -613,7 +622,9 @@ describe("typed secrets", () => {
           modes: { plain: true, inject: true, rest: true },
         }),
       );
-      db.query("UPDATE secrets SET data = ? WHERE key = 'num_pw'").run(
+      db.query(
+        "UPDATE secret_values SET data = ? WHERE secret_id = (SELECT id FROM secrets WHERE key = 'num_pw')",
+      ).run(
         JSON.stringify({ type: "login", password: 123 }),
       );
       const record = toSecretRecord(getSecretRowByKey(db, "num_pw") as SecretRow);

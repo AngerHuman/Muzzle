@@ -7,8 +7,11 @@ import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../
 import { formatRelative } from "../format";
 import { Icon } from "../icons";
 import {
+  isBoundFieldMarker,
+  isBoundSecret,
   SECRET_TYPE_LABELS,
   type SecretDraft,
+  type SecretFreshness,
   type SecretModes,
   type SecretRecord,
 } from "../shared/types";
@@ -77,9 +80,13 @@ export function SecretsPage({ notify }: { notify: Notify }) {
         secret.key,
         secret.type,
         secret.note,
+        // Presence markers are not content: a search for "EMPTY" must not
+        // match every bound secret.
         ...Object.values(secret.maskedFields).flatMap((value) =>
-          typeof value === "string" ? [value] : [],
+          typeof value === "string" && !isBoundFieldMarker(value) ? [value] : [],
         ),
+        secret.source ?? "",
+        secret.externalRef ?? "",
         ...secret.allowedDomains,
         ...secret.allowedBins,
       ]
@@ -97,7 +104,8 @@ export function SecretsPage({ notify }: { notify: Notify }) {
 
     if (editing) {
       // Empty fields are simply not sent: the server keeps the stored values.
-      const updated = await updateSecret(editing.id, draft);
+      // A bound secret holds no value to change, so the body is policies only.
+      const updated = await updateSecret(editing.id, draft, { bound: isBoundSecret(editing) });
 
       setSecrets((current) =>
         current
@@ -285,18 +293,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
                   filtered.map((secret) => (
                     <tr key={secret.id}>
                       <td>
-                        <div className="secret-cell">
-                          <span className="secret-cell__icon">
-                            <Icon name="key" size={16} />
-                          </span>
-                          <span className="secret-cell__copy">
-                            <span className="secret-cell__key">
-                              {secret.key}
-                              <span className="type-badge">{SECRET_TYPE_LABELS[secret.type]}</span>
-                            </span>
-                            <span className="secret-cell__value">{rowSubtitle(secret)}</span>
-                          </span>
-                        </div>
+                        <SecretIdentity secret={secret} />
                       </td>
                       <ModeState label="Plain" enabled={secret.modes.plain} />
                       <ModeState label="Inject" enabled={secret.modes.inject} />
@@ -423,6 +420,7 @@ function visibleSummary(secret: SecretRecord): string {
     .filter(([name, value]) => {
       if (name === "type") return false;
       if (Array.isArray(value)) return value.length > 0;
+      if (typeof value === "string" && isBoundFieldMarker(value)) return false;
       return typeof value === "string" && value !== "" && !value.includes("•");
     })
     .map(([name, value]) =>
@@ -447,6 +445,103 @@ function rowSubtitle(secret: SecretRecord): string {
     secret.note,
   ];
   return parts.filter((part) => part !== "").join(" · ");
+}
+
+/**
+ * Identity cell: the key and its type, and — for a bound secret — the source
+ * that owns the value with the age of the copy the gateway serves, plus any
+ * upstream state that changes what the row means. A bound row never renders a
+ * payload: the browser receives presence, not values.
+ */
+function SecretIdentity({ secret }: { secret: SecretRecord }) {
+  const bound = isBoundSecret(secret);
+
+  return (
+    <div className="secret-cell">
+      <span className="secret-cell__icon">
+        <Icon name="key" size={16} />
+      </span>
+      <span className="secret-cell__copy">
+        <span className="secret-cell__key">
+          {secret.key}
+          <span className="type-badge">{SECRET_TYPE_LABELS[secret.type]}</span>
+        </span>
+        {bound ? (
+          <BoundOrigin secret={secret} />
+        ) : (
+          <span className="secret-cell__value">{rowSubtitle(secret)}</span>
+        )}
+        {bound ? <BoundFlags secret={secret} /> : null}
+      </span>
+    </div>
+  );
+}
+
+/** `managed by <source> · <freshness>`; the title carries the upstream ref. */
+function BoundOrigin({ secret }: { secret: SecretRecord }) {
+  const owner = secret.source ? `managed by ${secret.source}` : "managed by an external source";
+  const syncedAt = secret.freshness?.mode === "cache" ? secret.freshness.syncedAt : null;
+  const detail = [
+    secret.externalRef ? `ref ${secret.externalRef}` : null,
+    syncedAt ? `synced ${new Date(syncedAt).toISOString()}` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(" · ");
+
+  return (
+    <span className="mono-muted" title={detail === "" ? undefined : detail}>
+      {`${owner} · ${freshnessText(secret.freshness)}`}
+    </span>
+  );
+}
+
+/**
+ * How old the served copy is. `op` mode reads the value from the source on
+ * every op, so there is no age to report; a missing field is an older server,
+ * which is not the same thing as a fresh sync.
+ */
+function freshnessText(freshness: SecretFreshness | undefined): string {
+  if (!freshness || freshness.mode === "local") return "freshness unknown";
+  if (freshness.mode === "op") return "read from the source per op";
+  return freshness.syncedAt ? `synced ${formatRelative(freshness.syncedAt)}` : "never synced";
+}
+
+/** Upstream state the operator has to act on, shown as pills on the row. */
+function BoundFlags({ secret }: { secret: SecretRecord }) {
+  const flags: { label: string; title: string; tone: "err" | "offline" }[] = [];
+
+  if (secret.externalDeletedAt) {
+    flags.push({
+      label: "Deleted upstream",
+      title: `The source moved this item to its trash on ${secret.externalDeletedAt}. Ops against it fail until it is restored or unbound.`,
+      tone: "err",
+    });
+  }
+
+  if (secret.sourceEnabled === false) {
+    flags.push({
+      label: "Source disabled",
+      title: "The owning source is disabled, so the value cannot be served.",
+      tone: "offline",
+    });
+  }
+
+  if (flags.length === 0) return null;
+
+  return (
+    <span className="scope-list">
+      {flags.map((flag) => (
+        <span
+          className={`status-pill status-pill--${flag.tone}`}
+          key={flag.label}
+          title={flag.title}
+        >
+          <span className="status-dot" />
+          {flag.label}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 function ModeState({ label, enabled }: { label: string; enabled: boolean }) {

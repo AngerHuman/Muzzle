@@ -174,6 +174,7 @@ describe("ops window schema guard", () => {
       "status",
       "error_code",
       "duration_ms",
+      "source_id",
     ]);
     const ddl = db
       .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ops_log'")

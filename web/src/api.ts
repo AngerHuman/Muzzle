@@ -8,8 +8,9 @@ import type {
   SecretDraft,
   SecretRecord,
   SessionUser,
+  SourceSummary,
 } from "./shared/types";
-import { draftToCreateBody, draftToPatchBody } from "./shared/types";
+import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
 
 export const UNAUTHORIZED_EVENT = "muzzle:unauthorized";
 
@@ -193,10 +194,57 @@ export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
   });
 }
 
-export function updateSecret(id: string, draft: SecretDraft): Promise<SecretRecord> {
+/**
+ * Edit a secret. `bound` marks a secret whose value lives in an external
+ * source: the body then carries policies only, because the server strips
+ * `value`/`data`/`type` on those rows anyway (docs/adapters.md §6).
+ */
+export function updateSecret(
+  id: string,
+  draft: SecretDraft,
+  options: { bound?: boolean } = {},
+): Promise<SecretRecord> {
   return request<SecretRecord>(`/api/secrets/${encodeURIComponent(id)}`, {
     method: "PATCH",
-    body: JSON.stringify(draftToPatchBody(draft)),
+    body: JSON.stringify(options.bound ? draftToPolicyPatchBody(draft) : draftToPatchBody(draft)),
+  });
+}
+
+/**
+ * External sources (`GET /api/sources`, admin). The wire is an envelope, not a
+ * bare array, so health fields can be added without a new endpoint. Read-only
+ * in M-A: sources are created and edited through the API.
+ */
+export async function listSources(): Promise<SourceSummary[]> {
+  const payload = await request<{ sources?: SourceSummary[] }>("/api/sources");
+  return Array.isArray(payload?.sources) ? payload.sources : [];
+}
+
+export interface CreateVaultwardenSourceInput {
+  name: string;
+  baseUrl: string;
+  email: string;
+  masterPassword: string;
+}
+
+export function createSource(input: CreateVaultwardenSourceInput): Promise<SourceSummary> {
+  return request<SourceSummary>("/api/sources", {
+    method: "POST",
+    body: JSON.stringify({
+      name: input.name,
+      kind: "vaultwarden",
+      baseUrl: input.baseUrl,
+      config: {
+        email: input.email,
+        masterPassword: input.masterPassword,
+      },
+    }),
+  });
+}
+
+export function probeSource(id: string): Promise<SourceSummary> {
+  return request<SourceSummary>(`/api/sources/${encodeURIComponent(id)}/probe`, {
+    method: "POST",
   });
 }
 
