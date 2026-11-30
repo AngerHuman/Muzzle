@@ -345,12 +345,17 @@ function stripComments(source: string): string {
 }
 
 const SQL_CALL_RE = /\bdb\.(?:query|exec)\s*\(|\.prepare\s*\(/u;
+const ROUTE_TX_RE = /\.transaction\s*\(/u;
 
 function sqlOutsideRepositories(): string[] {
   const featuresDir = join(SRC, "features");
   return listTypeScriptFiles(featuresDir)
     .filter((file) => basename(file) !== "repository.ts" && !file.endsWith(".test.ts"))
-    .filter((file) => SQL_CALL_RE.test(stripComments(readFileSync(file, "utf8"))))
+    .filter((file) => {
+      const text = stripComments(readFileSync(file, "utf8"));
+      if (SQL_CALL_RE.test(text)) return true;
+      return basename(file) === "routes.ts" && ROUTE_TX_RE.test(text);
+    })
     .map((file) => normalize(relative(SRC, file)))
     .sort();
 }

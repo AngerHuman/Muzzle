@@ -48,12 +48,6 @@ function readConfig(spec: SourceKindSpec, row: SourceRow): SourceDriverConfig {
   }
 }
 
-export function parseSourceConfig(row: SourceRow): SourceDriverConfig {
-  const spec = specFor(row.kind);
-  if (!spec) throw new HttpError(409, `Source "${row.name}" has no driver in this build.`);
-  return readConfig(spec, row);
-}
-
 export function loadProviderSlot(
   db: Database,
   sourceId: string,
