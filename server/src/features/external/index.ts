@@ -1,3 +1,4 @@
+export type { BindingRow, BindingView, PresenceSyncReport } from "./repository";
 export { registerExternalRoutes } from "./routes";
 export {
   bindExternalItem,
@@ -11,4 +12,3 @@ export {
   unbindAllForSource,
   unbindSecret,
 } from "./service";
-export type { BindingRow, BindingView, PresenceSyncReport } from "./types";
