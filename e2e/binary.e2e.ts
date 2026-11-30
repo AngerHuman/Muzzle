@@ -139,7 +139,7 @@ describe("compiled binary against a separate server process", () => {
           "e2e_login",
         ]),
       );
-      const allowedKeys = ["fields", "key", "modes", "type", "uris"];
+      const allowedKeys = ["fields", "freshness", "key", "modes", "origin", "type", "uris"];
       const markers = new Set(["<REDACTED>", "EMPTY"]);
       for (const entry of entries) {
         for (const key of Object.keys(entry)) expect(allowedKeys).toContain(key);
