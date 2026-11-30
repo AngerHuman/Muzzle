@@ -71,6 +71,9 @@ export function parseStoredData(row: Pick<SecretRow, "type" | "data">): {
   data: SecretData;
   corrupt: boolean;
 } {
+  if (row.data === null) {
+    return { data: { type: "text", value: "" }, corrupt: false };
+  }
   try {
     const parsed: unknown = JSON.parse(row.data);
     if (
@@ -108,11 +111,11 @@ export interface SecretRecord {
   updatedAt: string;
 }
 
-export interface SecretRow {
+/** Policy row from `secrets` — never carries a value payload. */
+export interface SecretPolicyRow {
   id: string;
   key: string;
   type: string;
-  data: string;
   plain: number;
   inject: number;
   rest: number;
@@ -121,4 +124,10 @@ export interface SecretRow {
   note: string;
   created_at: string;
   updated_at: string;
+}
+
+/** Policy row joined with its optional local payload from `secret_values`. */
+export interface SecretRow extends SecretPolicyRow {
+  /** Local JSON payload, or `null` when the value lives in an external store. */
+  data: string | null;
 }

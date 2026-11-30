@@ -20,6 +20,8 @@ export interface ArtifactBuildInput {
   serverCertPem: string;
   fileName: string;
   createdAt: string;
+  /** Gateway env var names holding external source credentials; scrubbed from build env. */
+  secretEnvNames?: readonly string[];
 }
 
 export class BuildQueue {
@@ -65,6 +67,28 @@ function redact(text: string, token: string): string {
 function tail(text: string, max = 4_000): string {
   const trimmed = text.trim();
   return trimmed.length > max ? trimmed.slice(trimmed.length - max) : trimmed;
+}
+
+/**
+ * Removes gateway-owned source credentials and `MUZZLE_SOURCE_*` vars from the
+ * build environment and returns their non-empty values so failure diagnostics
+ * can redact them too.
+ */
+export function scrubBuildEnv(
+  env: Record<string, string | undefined>,
+  secretEnvNames: readonly string[],
+): string[] {
+  const values: string[] = [];
+  const drop = (name: string) => {
+    const val = env[name];
+    if (val && val.length > 0) values.push(val);
+    delete env[name];
+  };
+  for (const name of secretEnvNames) drop(name);
+  for (const name of Object.keys(env)) {
+    if (name.startsWith("MUZZLE_SOURCE_")) drop(name);
+  }
+  return values;
 }
 
 export function removeIfPresent(path: string): void {
@@ -122,6 +146,7 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   delete env.MUZZLE_WEB_PASSWORD;
   delete env.MUZZLE_SERVER_PASSWORD;
   delete env.MUZZLE_TLS_KEY_PATH;
+  const secretValues = scrubBuildEnv(env, input.secretEnvNames ?? []);
 
   const proc = Bun.spawn(["sh", input.config.buildScript], {
     env,
@@ -133,8 +158,10 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
 
   if (exitCode !== 0) {
     removeIfPresent(outfile);
-    const scrubbed = redact(redact(stderr, input.clientKey), input.clientCert);
-    const detail = tail(redact(scrubbed, input.config.password));
+    let scrubbed = redact(redact(stderr, input.clientKey), input.clientCert);
+    scrubbed = redact(scrubbed, input.config.password);
+    for (const value of secretValues) scrubbed = redact(scrubbed, value);
+    const detail = tail(scrubbed);
     throw new HttpError(
       502,
       detail

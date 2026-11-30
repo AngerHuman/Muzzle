@@ -1,24 +1,27 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
-import type { SecretRow } from "./types";
+import type { SecretModes, SecretRow, SecretType } from "./types";
 import type { ResolvedSecretPatch, ValidatedSecretCreate } from "./validation";
 
 const SECRET_SELECT = `
-  SELECT id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, note,
-         created_at, updated_at
-  FROM secrets
+  SELECT s.id, s.key, s.type, sv.data AS data, s.plain, s.inject, s.rest,
+         s.allowed_domains, s.allowed_bins, s.note, s.created_at, s.updated_at
+  FROM secrets s
+  LEFT JOIN secret_values sv ON sv.secret_id = s.id
 `;
 
 export function listSecretRows(db: Database): SecretRow[] {
-  return db.query(`${SECRET_SELECT} ORDER BY created_at ASC`).all() as SecretRow[];
+  return db.query(`${SECRET_SELECT} ORDER BY s.created_at ASC`).all() as SecretRow[];
 }
 
 export interface SecretSummaryRow {
+  id: string;
   key: string;
   type: string;
   plain: number;
   inject: number;
   rest: number;
+  has_local_value: number;
   data_corrupt: number;
   fields_json: string;
   uris_json: string;
@@ -27,23 +30,21 @@ export interface SecretSummaryRow {
 }
 
 /**
- * Projection used by `secrets.list`: deliberately never selects `data` as
- * text — string fields collapse to a presence flag (1 = non-empty, 0 =
- * empty/absent) computed inside SQLite, and the `uris` array (not secret;
- * Bitwarden shows URIs on the item too) is the only payload projected
- * verbatim, so plaintext cannot leak into the ops response by construction.
- * Rows whose blob is unreadable or type-mismatched are flagged
- * (`data_corrupt`) instead of failing the whole listing — the predicate
- * mirrors `parseStoredData` in types.ts.
+ * Projection used by `secrets.list`: deliberately never selects `secret_values.data`
+ * as text — string fields collapse to a presence flag (1 = non-empty, 0 = empty/absent)
+ * computed inside SQLite. Rows without a `secret_values` entry (external secrets)
+ * have `has_local_value = 0` and `data_corrupt = 0` — never flagged corrupt.
  */
 export function listSecretSummaryRows(db: Database, limit: number, offset = 0): SecretSummaryRow[] {
   return db
     .query(
-      `SELECT key, type, plain, inject, rest, note,
+      `SELECT s.id, s.key, s.type, s.plain, s.inject, s.rest, s.note,
+              CASE WHEN sv.secret_id IS NOT NULL THEN 1 ELSE 0 END AS has_local_value,
               CASE
-                WHEN json_valid(secrets.data)
-                     AND json_extract(secrets.data, '$.type') = secrets.type
-                     AND secrets.type IN ('text', 'login', 'card', 'note')
+                WHEN sv.secret_id IS NULL THEN 0
+                WHEN json_valid(sv.data)
+                     AND json_extract(sv.data, '$.type') = s.type
+                     AND s.type IN ('text', 'login', 'card', 'note')
                 THEN 0 ELSE 1
               END AS data_corrupt,
               COALESCE((SELECT json_group_object(j.key,
@@ -51,23 +52,25 @@ export function listSecretSummaryRows(db: Database, limit: number, offset = 0): 
                           WHEN j.type = 'text' AND j.value <> '' THEN 1
                           ELSE 0
                         END)
-                        FROM json_each(CASE WHEN json_valid(secrets.data)
-                                            THEN secrets.data ELSE '{}' END) j
+                        FROM json_each(CASE WHEN sv.secret_id IS NOT NULL AND json_valid(sv.data)
+                                            THEN sv.data ELSE '{}' END) j
                         WHERE j.key <> 'type'), '{}') AS fields_json,
-              COALESCE((SELECT j.value FROM json_each(CASE WHEN json_valid(secrets.data)
-                                                           THEN secrets.data ELSE '{}' END) j
+              COALESCE((SELECT j.value FROM json_each(CASE WHEN sv.secret_id IS NOT NULL AND json_valid(sv.data)
+                                                           THEN sv.data ELSE '{}' END) j
                         WHERE j.key = 'uris' AND j.type = 'array'), '[]') AS uris_json
-       FROM secrets ORDER BY key LIMIT ? OFFSET ?`,
+       FROM secrets s
+       LEFT JOIN secret_values sv ON sv.secret_id = s.id
+       ORDER BY s.key LIMIT ? OFFSET ?`,
     )
     .all(limit, offset) as SecretSummaryRow[];
 }
 
 export function getSecretRow(db: Database, id: string): SecretRow | undefined {
-  return (db.query(`${SECRET_SELECT} WHERE id = ?`).get(id) as SecretRow | null) ?? undefined;
+  return (db.query(`${SECRET_SELECT} WHERE s.id = ?`).get(id) as SecretRow | null) ?? undefined;
 }
 
 export function getSecretRowByKey(db: Database, key: string): SecretRow | undefined {
-  return (db.query(`${SECRET_SELECT} WHERE key = ?`).get(key) as SecretRow | null) ?? undefined;
+  return (db.query(`${SECRET_SELECT} WHERE s.key = ?`).get(key) as SecretRow | null) ?? undefined;
 }
 
 export function countSecrets(db: Database): number {
@@ -75,19 +78,36 @@ export function countSecrets(db: Database): number {
   return row?.count ?? 0;
 }
 
-export function insertSecretRow(db: Database, input: ValidatedSecretCreate): SecretRow {
+export interface PolicyCreateInput {
+  key: string;
+  type: SecretType;
+  modes: SecretModes;
+  allowedDomains: string[];
+  allowedBins: string[];
+  note: string;
+}
+
+export interface PolicyPatchInput {
+  key?: string;
+  modes?: Partial<SecretModes>;
+  allowedDomains?: string[];
+  allowedBins?: string[];
+  note?: string;
+}
+
+/** Inserts a policy-only row into `secrets` (no local value in `secret_values`). */
+export function insertPolicyRow(db: Database, input: PolicyCreateInput): SecretRow {
   const now = new Date().toISOString();
   const id = `sec_${randomHex(4)}`;
 
   db.query(
     `INSERT INTO secrets
-      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.key,
     input.type,
-    JSON.stringify(input.data),
     input.modes.plain ? 1 : 0,
     input.modes.inject ? 1 : 0,
     input.modes.rest ? 1 : 0,
@@ -99,14 +119,15 @@ export function insertSecretRow(db: Database, input: ValidatedSecretCreate): Sec
   );
 
   const row = getSecretRow(db, id);
-  if (!row) throw new Error("Secret row disappeared after insert");
+  if (!row) throw new Error("Secret policy row disappeared after insert");
   return row;
 }
 
-export function updateSecretRow(
+/** Updates policy columns on `secrets` without touching `secret_values`. */
+export function updatePolicyRow(
   db: Database,
   row: SecretRow,
-  patch: ResolvedSecretPatch,
+  patch: PolicyPatchInput,
 ): SecretRow {
   const columns: string[] = [];
   const values: Array<string | number> = [];
@@ -115,17 +136,92 @@ export function updateSecretRow(
     columns.push("key = ?");
     values.push(patch.key);
   }
+  if (patch.modes !== undefined) {
+    const modes = {
+      plain: row.plain === 1,
+      inject: row.inject === 1,
+      rest: row.rest === 1,
+      ...patch.modes,
+    };
+    columns.push("plain = ?", "inject = ?", "rest = ?");
+    values.push(Number(modes.plain), Number(modes.inject), Number(modes.rest));
+  }
+  if (patch.allowedDomains !== undefined) {
+    columns.push("allowed_domains = ?");
+    values.push(JSON.stringify(patch.allowedDomains));
+  }
+  if (patch.allowedBins !== undefined) {
+    columns.push("allowed_bins = ?");
+    values.push(JSON.stringify(patch.allowedBins));
+  }
+  if (patch.note !== undefined) {
+    columns.push("note = ?");
+    values.push(patch.note);
+  }
 
-  // `type`/`data` arrive fully resolved (merged + validated by the service):
-  // `data` is the single source of truth for the payload.
-  columns.push("type = ?", "data = ?");
-  values.push(patch.type, JSON.stringify(patch.data));
+  if (columns.length > 0) {
+    columns.push("updated_at = ?");
+    values.push(new Date().toISOString(), row.id);
+    db.query(`UPDATE secrets SET ${columns.join(", ")} WHERE id = ?`).run(...values);
+  }
+
+  const updated = getSecretRow(db, row.id);
+  if (!updated) throw new Error("Secret row disappeared after policy update");
+  return updated;
+}
+
+/** Inserts a local secret: policy row in `secrets` + payload row in `secret_values`. */
+export function insertSecretRow(db: Database, input: ValidatedSecretCreate): SecretRow {
+  const now = new Date().toISOString();
+  const id = `sec_${randomHex(4)}`;
+
+  db.transaction(() => {
+    db.query(
+      `INSERT INTO secrets
+        (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.key,
+      input.type,
+      input.modes.plain ? 1 : 0,
+      input.modes.inject ? 1 : 0,
+      input.modes.rest ? 1 : 0,
+      JSON.stringify(input.allowedDomains),
+      JSON.stringify(input.allowedBins),
+      input.note,
+      now,
+      now,
+    );
+    db.query(
+      `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
+    ).run(id, JSON.stringify(input.data), now);
+  })();
+
+  const row = getSecretRow(db, id);
+  if (!row) throw new Error("Secret row disappeared after insert");
+  return row;
+}
+
+/** Updates a local secret's policy and local payload atomically. */
+export function updateSecretRow(
+  db: Database,
+  row: SecretRow,
+  patch: ResolvedSecretPatch,
+): SecretRow {
+  const now = new Date().toISOString();
+  const columns: string[] = [];
+  const values: Array<string | number> = [];
+
+  if (patch.key !== undefined) {
+    columns.push("key = ?");
+    values.push(patch.key);
+  }
+
+  columns.push("type = ?");
+  values.push(patch.type);
 
   if (patch.modes !== undefined) {
-    // An omitted flag keeps the stored value; an explicit one replaces it.
-    // Spreading over the stored flags is exactly that fallback (readModesPatch
-    // never emits explicit undefineds) — no ??/=== precedence questions for
-    // the reader or the formatter to trip over.
     const modes = {
       plain: row.plain === 1,
       inject: row.inject === 1,
@@ -149,9 +245,15 @@ export function updateSecretRow(
   }
 
   columns.push("updated_at = ?");
-  values.push(new Date().toISOString());
-  values.push(row.id);
-  db.query(`UPDATE secrets SET ${columns.join(", ")} WHERE id = ?`).run(...values);
+  values.push(now, row.id);
+
+  db.transaction(() => {
+    db.query(`UPDATE secrets SET ${columns.join(", ")} WHERE id = ?`).run(...values);
+    db.query(
+      `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(secret_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+    ).run(row.id, JSON.stringify(patch.data), now);
+  })();
 
   const updated = getSecretRow(db, row.id);
   if (!updated) throw new Error("Secret row disappeared after update");
@@ -168,15 +270,20 @@ export function insertSeedSecretRows(
   entries: Array<[string, string]>,
   now: string,
 ): void {
-  const insert = db.prepare(
+  const insertPolicy = db.prepare(
     `INSERT INTO secrets
-      (id, key, type, data, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
-     VALUES (?, ?, 'text', ?, 0, 1, 1, '[]', '[]', '', ?, ?)`,
+      (id, key, type, plain, inject, rest, allowed_domains, allowed_bins, note, created_at, updated_at)
+     VALUES (?, ?, 'text', 0, 1, 1, '[]', '[]', '', ?, ?)`,
+  );
+  const insertValue = db.prepare(
+    `INSERT INTO secret_values (secret_id, data, updated_at) VALUES (?, ?, ?)`,
   );
 
   db.transaction(() => {
     for (const [key, value] of entries) {
-      insert.run(`sec_${randomHex(4)}`, key, JSON.stringify({ type: "text", value }), now, now);
+      const id = `sec_${randomHex(4)}`;
+      insertPolicy.run(id, key, now, now);
+      insertValue.run(id, JSON.stringify({ type: "text", value }), now);
     }
   })();
 }
