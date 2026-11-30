@@ -7,11 +7,11 @@ export const KNOWN_SOURCE_KINDS = ["vaultwarden", "http"] as const;
 
 export interface VaultwardenConfig {
   email: string;
-  clientIdEnv?: string;
-  clientSecretEnv?: string;
-  masterPasswordEnv?: string;
-  /** Optional direct master password (never returned in API responses). */
-  masterPassword?: string;
+  /** Master password (stored in `config_json`, never returned in API responses). */
+  masterPassword: string;
+  /** Optional personal API key pair for accounts with 2FA. */
+  clientId?: string;
+  clientSecret?: string;
   timeoutMs?: number;
   outputCapBytes?: number;
 }

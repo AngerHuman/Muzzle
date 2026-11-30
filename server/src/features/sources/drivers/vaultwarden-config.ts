@@ -23,29 +23,23 @@ export const VAULTWARDEN_CONFIG = {
       hint: "The email of the Bitwarden/Vaultwarden account that owns the vault.",
     },
     {
-      name: "clientIdEnv",
-      type: "env",
-      label: "Client ID env var",
-      hint: "Environment variable holding a personal API client_id (optional).",
-    },
-    {
-      name: "clientSecretEnv",
-      type: "env",
-      label: "Client secret env var",
-      hint: "Environment variable holding the matching client_secret.",
-    },
-    {
-      name: "masterPasswordEnv",
-      type: "env",
-      credential: true,
-      label: "Master password env var",
-      hint: "Environment variable holding the master password.",
-    },
-    {
       name: "masterPassword",
       type: "secret",
+      required: true,
       label: "Master password",
-      hint: "Stored in this server's database; the env var is preferred.",
+      hint: "Master password used to unlock the vault.",
+    },
+    {
+      name: "clientId",
+      type: "string",
+      label: "API client ID",
+      hint: "Optional personal API client_id (for accounts with 2FA).",
+    },
+    {
+      name: "clientSecret",
+      type: "secret",
+      label: "API client secret",
+      hint: "Optional personal API client_secret matching clientId.",
     },
     {
       name: "timeoutMs",
@@ -62,6 +56,5 @@ export const VAULTWARDEN_CONFIG = {
       label: "Response cap (bytes)",
     },
   ],
-  together: [["clientIdEnv", "clientSecretEnv"]],
-  atLeastOneOf: ["masterPassword", "masterPasswordEnv"],
+  together: [["clientId", "clientSecret"]],
 } as const satisfies ConfigSchema;

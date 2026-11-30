@@ -103,7 +103,7 @@ describe("v4 Policy vs Value separation", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -155,7 +155,7 @@ describe("v4 Policy vs Value separation", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -222,7 +222,7 @@ describe("v4 Policy vs Value separation", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
         credentialRef: null,
         refreshMode: "cache",
         refreshTtlMs: null,
@@ -353,12 +353,12 @@ describe("v4 security & validation guards", () => {
     ).toThrow(/ext_/u);
   });
 
-  test("vaultwarden source validation requires baseUrl, email, and masterPasswordEnv", () => {
+  test("vaultwarden source validation requires baseUrl, email, and masterPassword", () => {
     expect(() =>
       validateSourceCreate({
         name: "vw",
         kind: "vaultwarden",
-        config: { email: "test@example.com", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "test@example.com", masterPassword: "test-password" },
       }),
     ).toThrow(/baseUrl/u);
     expect(() =>
@@ -366,7 +366,7 @@ describe("v4 security & validation guards", () => {
         name: "vw",
         kind: "vaultwarden",
         baseUrl: "https://vault.example.com",
-        config: { email: "not-an-email", masterPasswordEnv: "VW_MASTER_PW" },
+        config: { email: "not-an-email", masterPassword: "test-password" },
       }),
     ).toThrow(/email/u);
   });

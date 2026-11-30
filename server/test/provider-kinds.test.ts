@@ -50,7 +50,7 @@ const VAULT_SOURCE = {
   name: "vw",
   kind: "vaultwarden",
   baseUrl: "https://vault.example.com",
-  config: { email: "ops@example.com", masterPasswordEnv: "MUZZLE_TEST_VW_PW" },
+  config: { email: "ops@example.com", masterPassword: "test-master-password" },
 } as const;
 
 function insertLegacySourceRow(db: Database, kind: string, enabled = 1): string {
@@ -114,9 +114,6 @@ describe("source kinds are a table, not an if-chain", () => {
 
   test("a patch validates against the row's kind", () => {
     expect(
-      validateSourcePatch("vaultwarden", { config: { email: "a@b.c", masterPasswordEnv: "PW" } }),
-    ).toMatchObject({ credentialRef: "PW" });
-    expect(
       validateSourcePatch("vaultwarden", { config: { email: "a@b.c", masterPassword: "inline" } }),
     ).toMatchObject({ credentialRef: null });
   });
@@ -127,7 +124,7 @@ describe("source kinds are a table, not an if-chain", () => {
     expect(() =>
       validateSourceCreate({
         ...VAULT_SOURCE,
-        config: { email: "ops@example.com", masterPasswordEnv: "PW", timeoutMS: 5000 },
+        config: { email: "ops@example.com", masterPassword: "PW", timeoutMS: 5000 },
       }),
     ).toThrow(/Unknown config field\(s\).*timeoutMS/u);
   });
@@ -237,16 +234,9 @@ describe("a missing credential degrades a source instead of disabling it", () =>
     const envVar = "MUZZLE_TEST_MISSING_PW";
     delete process.env[envVar];
     try {
-      const row = insertSourceRow(
-        db,
-        validateSourceCreate({
-          ...VAULT_SOURCE,
-          config: { email: "ops@example.com", masterPasswordEnv: envVar },
-        }),
-      );
-      // The credential name a source carries is derived from its config, so the
-      // preflight gate and the driver read the same variable.
-      expect(row.credential_ref).toBe(envVar);
+      const row = insertSourceRow(db, validateSourceCreate(VAULT_SOURCE));
+      // Simulate a row with a missing credential_ref (e.g. a future env-based provider).
+      db.query("UPDATE secret_sources SET credential_ref = ? WHERE id = ?").run(envVar, row.id);
 
       const report = await runSourceSyncPass(
         db,
@@ -368,10 +358,10 @@ describe("the console contract is data, not a second copy", () => {
     expect(vaultwarden?.config.fields.find((field) => field.name === "masterPassword")?.type).toBe(
       "secret",
     );
-    expect(
-      vaultwarden?.config.fields.find((field) => field.name === "masterPasswordEnv")?.type,
-    ).toBe("env");
-    expect(vaultwarden?.config.atLeastOneOf).toEqual(["masterPassword", "masterPasswordEnv"]);
+    expect(vaultwarden?.config.fields.find((field) => field.name === "clientSecret")?.type).toBe(
+      "secret",
+    );
+    expect(vaultwarden?.config.together).toEqual([["clientId", "clientSecret"]]);
     // The labels the console shows come from here, so it never invents its own.
     expect(vaultwarden?.config.fields.every((field) => field.label.length > 0)).toBe(true);
   });

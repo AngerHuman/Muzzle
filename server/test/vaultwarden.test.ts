@@ -87,9 +87,9 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
         baseUrl: `http://127.0.0.1:${mockServer.port}`,
         config: {
           email,
-          clientIdEnv: "TEST_VW_CLIENT_ID",
-          clientSecretEnv: "TEST_VW_CLIENT_SECRET",
-          masterPasswordEnv: "TEST_VW_MASTER_PW",
+          clientId: "user.test",
+          clientSecret: "sec-123",
+          masterPassword: password,
         },
         timeoutMs: 5_000,
         outputCapBytes: 1_048_576,
