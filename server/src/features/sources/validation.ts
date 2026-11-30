@@ -4,9 +4,11 @@ import {
   type BitwardenCliConfig,
   KNOWN_SOURCE_KINDS,
   SOURCE_KINDS,
+  type SourceDriverConfig,
   type SourceKind,
   type ValidatedSourceCreate,
   type ValidatedSourcePatch,
+  type VaultwardenConfig,
 } from "./types";
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -180,6 +182,59 @@ export function validateBitwardenCliConfig(raw: unknown): BitwardenCliConfig {
   };
 }
 
+export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
+  if (!isRecord(raw)) invalid('Field "config" must be an object.');
+  const config = raw as Record<string, unknown>;
+  if (typeof config.email !== "string" || !config.email.includes("@") || config.email.length > 255) {
+    invalid('Field "config.email" must be a valid email address.');
+  }
+  const reqEnv = (field: string): string => {
+    const val = config[field];
+    if (typeof val !== "string" || !ENV_NAME_RE.test(val)) {
+      invalid(`Field "config.${field}" must be an environment variable name.`);
+    }
+    return val as string;
+  };
+  const clientIdEnv = reqEnv("clientIdEnv");
+  const clientSecretEnv = reqEnv("clientSecretEnv");
+  const masterPasswordEnv = reqEnv("masterPasswordEnv");
+
+  let timeoutMs: number | undefined;
+  if (config.timeoutMs !== undefined) {
+    if (
+      typeof config.timeoutMs !== "number" ||
+      !Number.isSafeInteger(config.timeoutMs) ||
+      config.timeoutMs < 100 ||
+      config.timeoutMs > 120_000
+    ) {
+      invalid('Field "config.timeoutMs" must be an integer between 100 and 120000.');
+    }
+    timeoutMs = config.timeoutMs;
+  }
+
+  let outputCapBytes: number | undefined;
+  if (config.outputCapBytes !== undefined) {
+    if (
+      typeof config.outputCapBytes !== "number" ||
+      !Number.isSafeInteger(config.outputCapBytes) ||
+      config.outputCapBytes < 1024 ||
+      config.outputCapBytes > 16_777_216
+    ) {
+      invalid('Field "config.outputCapBytes" must be an integer between 1024 and 16777216.');
+    }
+    outputCapBytes = config.outputCapBytes;
+  }
+
+  return {
+    email: (config.email as string).trim(),
+    clientIdEnv,
+    clientSecretEnv,
+    masterPasswordEnv,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(outputCapBytes !== undefined ? { outputCapBytes } : {}),
+  };
+}
+
 export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
   if (typeof body.name !== "string" || !NAME_RE.test(body.name)) {
     invalid('Field "name" must be 1-32 lowercase letters, digits or dashes.');
@@ -192,15 +247,29 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
     invalid(`Kind must be one of: ${SOURCE_KINDS.join(", ")}.`);
   }
 
-  const config = validateBitwardenCliConfig(body.config);
+  const kind = kindRaw as SourceKind;
+  const baseUrl = parseBaseUrl(body.baseUrl);
+  let config: SourceDriverConfig;
+  let credentialRef: string | null;
+
+  if (kind === "vaultwarden") {
+    if (!baseUrl) invalid('"baseUrl" is required for a vaultwarden source.');
+    const vw = validateVaultwardenConfig(body.config);
+    config = vw;
+    credentialRef = vw.masterPasswordEnv;
+  } else {
+    config = validateBitwardenCliConfig(body.config);
+    credentialRef = parseCredentialRef(body.credentialRef);
+  }
+
   const refresh = parseRefresh(body.refresh);
 
   return {
     name: body.name as string,
-    kind: kindRaw as SourceKind,
-    baseUrl: parseBaseUrl(body.baseUrl),
+    kind,
+    baseUrl,
     config,
-    credentialRef: parseCredentialRef(body.credentialRef),
+    credentialRef,
     refreshMode: refresh.mode,
     refreshTtlMs: refresh.ttlMs,
     maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
@@ -208,13 +277,21 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
   };
 }
 
-export function validateSourcePatch(body: Record<string, unknown>): ValidatedSourcePatch {
+export function validateSourcePatch(
+  body: Record<string, unknown>,
+  kind: SourceKind = "bitwarden-cli",
+): ValidatedSourcePatch {
   const patch: ValidatedSourcePatch = {};
   if ("name" in body) invalid('Field "name" is immutable: create a new source to rename it.');
   if ("kind" in body) invalid('Field "kind" is immutable: create a new source instead.');
 
   if ("baseUrl" in body) patch.baseUrl = parseBaseUrl(body.baseUrl);
-  if ("config" in body) patch.config = validateBitwardenCliConfig(body.config);
+  if ("config" in body) {
+    patch.config =
+      kind === "vaultwarden"
+        ? validateVaultwardenConfig(body.config)
+        : validateBitwardenCliConfig(body.config);
+  }
   if ("credentialRef" in body) patch.credentialRef = parseCredentialRef(body.credentialRef);
   if ("refresh" in body) {
     const refresh = parseRefresh(body.refresh);

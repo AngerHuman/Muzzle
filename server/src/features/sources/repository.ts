@@ -26,10 +26,24 @@ export function getSourceRowByName(db: Database, name: string): SourceRow | unde
 }
 
 export function listCredentialRefs(db: Database): string[] {
+  const names = new Set<string>();
   const rows = db
-    .query("SELECT DISTINCT credential_ref FROM secret_sources WHERE credential_ref IS NOT NULL")
-    .all() as { credential_ref: string }[];
-  return rows.map((r) => r.credential_ref);
+    .query("SELECT credential_ref, config_json FROM secret_sources")
+    .all() as Array<{ credential_ref: string | null; config_json: string }>;
+  for (const row of rows) {
+    if (row.credential_ref) names.add(row.credential_ref);
+    try {
+      const cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+      for (const field of ["clientIdEnv", "clientSecretEnv", "masterPasswordEnv"]) {
+        if (typeof cfg[field] === "string" && cfg[field] !== "") {
+          names.add(cfg[field] as string);
+        }
+      }
+    } catch {
+      // ignore unreadable config
+    }
+  }
+  return [...names];
 }
 
 export function insertSourceRow(db: Database, input: ValidatedSourceCreate): SourceRow {
