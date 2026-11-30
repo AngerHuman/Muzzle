@@ -12,6 +12,7 @@ import {
   FIELD_EMPTY,
   FIELD_PRESENT,
   getSecretRowByKey,
+  isProviderFieldName,
   listSecretSummaries,
   revealSecret,
   SECRET_FIELD_NAMES,
@@ -63,8 +64,9 @@ export async function revealFromVault(
   // Local value store path.
   if (!binding) return revealSecret(db, key, mode, command, field);
 
-  // 1. Policy gate FIRST — pure, local, zero subprocesses.
-  const auth = authorizePolicy(row, mode, command, field);
+  // 1. Policy gate FIRST — pure, local, zero subprocesses. The binding's own
+  // field map is passed in so a provider with foreign field names is readable.
+  const auth = authorizePolicy(row, mode, command, field, binding.presence);
   if ("error" in auth) return auth;
 
   const sourceId = binding.sourceId;
@@ -112,7 +114,14 @@ function presenceProjection(
   presence: Record<string, boolean>,
 ): Record<string, string> {
   const fields: Record<string, string> = Object.create(null);
-  for (const name of SECRET_FIELD_NAMES[type]) {
+  // The type vocabulary plus whatever the binding's provider declared. Listing
+  // only the type's names would answer `value: EMPTY` for an item the reveal
+  // path serves happily — the operator would see an empty secret.
+  const names = new Set<string>(SECRET_FIELD_NAMES[type]);
+  for (const name of Object.keys(presence)) {
+    if (isProviderFieldName(name)) names.add(name);
+  }
+  for (const name of names) {
     if (name === "uris") continue;
     fields[name] = presence[name] ? FIELD_PRESENT : FIELD_EMPTY;
   }

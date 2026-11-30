@@ -1,9 +1,9 @@
+export { codecFor, SOURCE_CODECS, type SourceCodec } from "./kinds";
 export { registerSourceRoutes } from "./routes";
 export {
   createSource,
   deleteSource,
   getSource,
-  httpStatusForProvider,
   listCredentialRefs,
   listEnabledSourceRows,
   listSourceItems,
@@ -16,4 +16,10 @@ export {
   updateSource,
 } from "./service";
 export { createSourceSyncTimer, type SourceSyncTimer } from "./sync";
-export type { SourceKind, SourceRecord, SourceRow, VaultwardenConfig } from "./types";
+export type {
+  SourceDriverConfig,
+  SourceKind,
+  SourceRecord,
+  SourceRow,
+  VaultwardenConfig,
+} from "./types";

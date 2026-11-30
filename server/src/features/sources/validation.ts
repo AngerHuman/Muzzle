@@ -1,15 +1,8 @@
 import type { FreshnessMode } from "../../core/providers/port";
 import { invalid, isRecord } from "../../core/validation";
-import {
-  KNOWN_SOURCE_KINDS,
-  SOURCE_KINDS,
-  type SourceKind,
-  type ValidatedSourceCreate,
-  type ValidatedSourcePatch,
-  type VaultwardenConfig,
-} from "./types";
+import type { VaultwardenConfig } from "./types";
 
-const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const MAX_URL_BYTES = 2048;
 
@@ -17,7 +10,7 @@ export const DEFAULT_SOURCE_MAX_CONCURRENT = 4;
 export const MIN_REFRESH_TTL_MS = 1_000;
 export const MAX_REFRESH_TTL_MS = 24 * 60 * 60 * 1_000;
 
-function parseBaseUrl(value: unknown): string | null {
+export function parseBaseUrl(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > MAX_URL_BYTES) {
     invalid('"baseUrl" must be a string of at most 2048 bytes.');
@@ -40,15 +33,7 @@ function parseBaseUrl(value: unknown): string | null {
   return url.toString();
 }
 
-function parseCredentialRef(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || !ENV_NAME_RE.test(value)) {
-    invalid('"credentialRef" must be an environment variable name or null.');
-  }
-  return value as string;
-}
-
-function parseRefresh(value: unknown): { mode: FreshnessMode; ttlMs: number | null } {
+export function parseRefresh(value: unknown): { mode: FreshnessMode; ttlMs: number | null } {
   if (value === undefined) return { mode: "op", ttlMs: null };
   if (!isRecord(value)) invalid('"refresh" must be an object like {"mode":"op","ttlMs":60000}.');
   const mode = value.mode;
@@ -70,7 +55,7 @@ function parseRefresh(value: unknown): { mode: FreshnessMode; ttlMs: number | nu
   return { mode, ttlMs: ttl };
 }
 
-function parseMaxConcurrent(value: unknown): number {
+export function parseMaxConcurrent(value: unknown): number {
   if (value === undefined) return DEFAULT_SOURCE_MAX_CONCURRENT;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 32) {
     invalid('"maxConcurrent" must be an integer between 1 and 32.');
@@ -146,62 +131,4 @@ export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(outputCapBytes !== undefined ? { outputCapBytes } : {}),
   };
-}
-
-export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
-  if (typeof body.name !== "string" || !NAME_RE.test(body.name)) {
-    invalid('Field "name" must be 1-32 lowercase letters, digits or dashes.');
-  }
-  const kindRaw = body.kind;
-  if (typeof kindRaw !== "string" || !(SOURCE_KINDS as readonly string[]).includes(kindRaw)) {
-    if (
-      typeof kindRaw === "string" &&
-      (KNOWN_SOURCE_KINDS as readonly string[]).includes(kindRaw)
-    ) {
-      invalid(`Kind "${kindRaw}" is reserved and has no driver in this build.`);
-    }
-    invalid(`Kind must be one of: ${SOURCE_KINDS.join(", ")}.`);
-  }
-
-  const baseUrl = parseBaseUrl(body.baseUrl);
-  if (!baseUrl) invalid('"baseUrl" is required for a vaultwarden source.');
-  const config = validateVaultwardenConfig(body.config);
-  const refresh = parseRefresh(body.refresh);
-
-  return {
-    name: body.name as string,
-    kind: kindRaw as SourceKind,
-    baseUrl,
-    config,
-    credentialRef: config.masterPasswordEnv ?? null,
-    refreshMode: refresh.mode,
-    refreshTtlMs: refresh.ttlMs,
-    maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
-    enabled: body.enabled === undefined ? true : body.enabled === true,
-  };
-}
-
-export function validateSourcePatch(body: Record<string, unknown>): ValidatedSourcePatch {
-  const patch: ValidatedSourcePatch = {};
-  if ("name" in body) invalid('Field "name" is immutable: create a new source to rename it.');
-  if ("kind" in body) invalid('Field "kind" is immutable: create a new source instead.');
-
-  if ("baseUrl" in body) patch.baseUrl = parseBaseUrl(body.baseUrl);
-  if ("config" in body) {
-    const config = validateVaultwardenConfig(body.config);
-    patch.config = config;
-    patch.credentialRef = config.masterPasswordEnv ?? null;
-  }
-  if ("credentialRef" in body) patch.credentialRef = parseCredentialRef(body.credentialRef);
-  if ("refresh" in body) {
-    const refresh = parseRefresh(body.refresh);
-    patch.refreshMode = refresh.mode;
-    patch.refreshTtlMs = refresh.ttlMs;
-  }
-  if ("maxConcurrent" in body) patch.maxConcurrent = parseMaxConcurrent(body.maxConcurrent);
-  if ("enabled" in body) {
-    if (typeof body.enabled !== "boolean") invalid('"enabled" must be a boolean.');
-    patch.enabled = body.enabled;
-  }
-  return patch;
 }

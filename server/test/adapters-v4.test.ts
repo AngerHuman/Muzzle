@@ -16,7 +16,7 @@ import { bindExternalItem, getBindingView, syncSourcePresence } from "../src/fea
 import { createSecret } from "../src/features/secrets/service";
 import { validateSecretCreate } from "../src/features/secrets/validation";
 import { createSource } from "../src/features/sources";
-import { validateSourceCreate } from "../src/features/sources/validation";
+import { validateSourceCreate } from "../src/features/sources/kinds";
 import { listVault, revealFromVault } from "../src/features/vault";
 
 function createTestDb(): { db: Database; cleanup: () => void } {
@@ -35,7 +35,6 @@ function makeFakeProvider(options: {
   onReveal?: (ref: string) => Promise<ProviderReveal>;
 }): SecretProvider {
   return {
-    kind: "vaultwarden",
     async probe() {
       return { ok: true, status: "unlocked", syncedAt: "2026-11-29T00:00:00.000Z" };
     },

@@ -18,6 +18,7 @@ import {
 } from "./repository";
 import {
   defaultFieldFor,
+  isProviderFieldName,
   type LoginUri,
   parseStoredData,
   SECRET_FIELD_NAMES,
@@ -496,6 +497,7 @@ export function authorizePolicy(
   mode: "plain" | "inject",
   command?: string,
   field?: string,
+  presence?: Record<string, boolean>,
 ): PolicyAuthResult {
   if (mode === "plain" && policy.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
   if (mode === "inject" && policy.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
@@ -516,9 +518,15 @@ export function authorizePolicy(
     : "text";
   const target = field ?? defaultFieldFor(type);
   if (target === undefined) return { error: "field_required", type };
-  // `uris` is non-secret listing metadata, never a revealable string field;
-  // other names must belong to the type's vocabulary.
-  if (target === "uris" || !(SECRET_FIELD_NAMES[type] as readonly string[]).includes(target)) {
+  // `uris` is non-secret listing metadata, never a revealable string field.
+  // Other names must belong to the type's vocabulary, or be declared present by
+  // the binding's own provider — a provider whose payload keys are not
+  // Bitwarden's must still be revealable, or it binds and can never be read.
+  const declaredByType = (SECRET_FIELD_NAMES[type] as readonly string[]).includes(target);
+  // A provider may open names the type vocabulary does not own; it may not
+  // reopen one (`totp` on a `text` secret) just because upstream lists it.
+  const declaredByProvider = presence?.[target] === true && isProviderFieldName(target);
+  if (target === "uris" || !(declaredByType || declaredByProvider)) {
     return { error: "field_not_found", field: target };
   }
 
