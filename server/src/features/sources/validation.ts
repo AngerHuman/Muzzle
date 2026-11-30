@@ -97,6 +97,12 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
   const config = spec.parseConfig(body.config);
   const refresh = parseRefresh(body.refresh);
 
+  let enabled = true;
+  if ("enabled" in body && body.enabled !== undefined) {
+    if (typeof body.enabled !== "boolean") invalid('"enabled" must be a boolean.');
+    enabled = body.enabled;
+  }
+
   return {
     name: body.name as string,
     kind,
@@ -106,7 +112,7 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
     refreshMode: refresh.mode,
     refreshTtlMs: refresh.ttlMs,
     maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
-    enabled: body.enabled === undefined ? true : body.enabled === true,
+    enabled,
   };
 }
 

@@ -333,7 +333,7 @@ function migrateSourceKindsTable(db: Database): void {
   const schema = db
     .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources'")
     .get() as { sql: string } | null;
-  if (!schema || !schema.sql.includes("CHECK (kind IN")) return;
+  if (!schema?.sql.includes("CHECK (kind IN")) return;
 
   db.exec("PRAGMA foreign_keys = OFF;");
   try {

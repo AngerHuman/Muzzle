@@ -12,6 +12,17 @@
 
 import type { ConfigSchema } from "../config-schema";
 
+export interface VaultwardenConfig {
+  email: string;
+  /** Master password (stored in `config_json`, never returned in API responses). */
+  masterPassword: string;
+  /** Optional personal API key pair for accounts with 2FA. */
+  clientId?: string;
+  clientSecret?: string;
+  timeoutMs?: number;
+  outputCapBytes?: number;
+}
+
 export const VAULTWARDEN_CONFIG = {
   fields: [
     {
