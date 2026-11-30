@@ -105,7 +105,14 @@ export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
   if ((clientIdEnv && !clientSecretEnv) || (!clientIdEnv && clientSecretEnv)) {
     invalid('Provide both "config.clientIdEnv" and "config.clientSecretEnv", or neither.');
   }
-  const masterPasswordEnv = reqEnv("masterPasswordEnv");
+  const masterPasswordEnv = optEnv("masterPasswordEnv");
+  const masterPassword =
+    typeof config.masterPassword === "string" && config.masterPassword.length > 0
+      ? config.masterPassword
+      : undefined;
+  if (!masterPasswordEnv && !masterPassword) {
+    invalid('Provide either "config.masterPassword" or "config.masterPasswordEnv".');
+  }
 
   let timeoutMs: number | undefined;
   if (config.timeoutMs !== undefined) {
@@ -137,7 +144,8 @@ export function validateVaultwardenConfig(raw: unknown): VaultwardenConfig {
     email: (config.email as string).trim(),
     ...(clientIdEnv ? { clientIdEnv } : {}),
     ...(clientSecretEnv ? { clientSecretEnv } : {}),
-    masterPasswordEnv,
+    ...(masterPasswordEnv ? { masterPasswordEnv } : {}),
+    ...(masterPassword ? { masterPassword } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(outputCapBytes !== undefined ? { outputCapBytes } : {}),
   };
@@ -165,7 +173,7 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
     kind: kindRaw as SourceKind,
     baseUrl,
     config,
-    credentialRef: config.masterPasswordEnv,
+    credentialRef: config.masterPasswordEnv ?? null,
     refreshMode: refresh.mode,
     refreshTtlMs: refresh.ttlMs,
     maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
@@ -182,7 +190,7 @@ export function validateSourcePatch(body: Record<string, unknown>): ValidatedSou
   if ("config" in body) {
     const config = validateVaultwardenConfig(body.config);
     patch.config = config;
-    patch.credentialRef = config.masterPasswordEnv;
+    patch.credentialRef = config.masterPasswordEnv ?? null;
   }
   if ("credentialRef" in body) patch.credentialRef = parseCredentialRef(body.credentialRef);
   if ("refresh" in body) {

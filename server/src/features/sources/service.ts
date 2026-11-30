@@ -111,6 +111,16 @@ function safeParse(raw: string): unknown {
 
 export function toSourceRecord(row: SourceRow): SourceRecord {
   const parsed = safeParse(row.config_json);
+  const safeConfig: Record<string, unknown> = {};
+  if (isRecord(parsed)) {
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k === "masterPassword") {
+        safeConfig.hasMasterPassword = typeof v === "string" && v.length > 0;
+        continue;
+      }
+      safeConfig[k] = v;
+    }
+  }
   return {
     id: row.id,
     name: row.name,
@@ -125,7 +135,7 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
     refreshTtlMs: row.refresh_ttl_ms,
     maxConcurrent: row.max_concurrent,
     credentialRef: row.credential_ref,
-    config: isRecord(parsed) ? parsed : {},
+    config: safeConfig,
     status: deriveStatus(row),
     lastError: row.last_error,
     createdAt: row.created_at,

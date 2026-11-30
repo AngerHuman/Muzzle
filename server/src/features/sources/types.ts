@@ -9,7 +9,9 @@ export interface VaultwardenConfig {
   email: string;
   clientIdEnv?: string;
   clientSecretEnv?: string;
-  masterPasswordEnv: string;
+  masterPasswordEnv?: string;
+  /** Optional direct master password (never returned in API responses). */
+  masterPassword?: string;
   timeoutMs?: number;
   outputCapBytes?: number;
 }
