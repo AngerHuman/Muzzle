@@ -290,10 +290,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   }
   const auth = new Auth(db, config);
   const pairing = new PairingCodes();
-  const providers = config.sourcesEnabled
-    ? createProviderRegistry((id) => loadProviderSlot(db, id, config))
-    : undefined;
-  const revealFlight = providers ? createSingleFlight() : undefined;
+  const providers = createProviderRegistry((id) => loadProviderSlot(db, id, config));
+  const revealFlight = createSingleFlight();
   const ops = createVaultOpsHandler(db, config, providers, revealFlight);
   const hub = new Hub(db, config, ops);
   const exclaveTransport = new ExclaveTcpTransport({
@@ -319,23 +317,21 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     events: hub,
     enrichRecords: (ids) => provenanceForSecrets(db, ids),
   });
-  if (providers) {
-    registerSourceRoutes(router, {
-      db,
-      auth,
-      events: hub,
-      registry: providers,
-      bindingCounts: () => bindingCountsBySource(db),
-      onForceUnbind: (sourceId) => unbindAllForSource(db, sourceId),
-    });
-    registerExternalRoutes(router, {
-      db,
-      auth,
-      events: hub,
-      registry: providers,
-      sources: createSourceDirectory(db),
-    });
-  }
+  registerSourceRoutes(router, {
+    db,
+    auth,
+    events: hub,
+    registry: providers,
+    bindingCounts: () => bindingCountsBySource(db),
+    onForceUnbind: (sourceId) => unbindAllForSource(db, sourceId),
+  });
+  registerExternalRoutes(router, {
+    db,
+    auth,
+    events: hub,
+    registry: providers,
+    sources: createSourceDirectory(db),
+  });
   registerSessionRoutes(router, { db, auth });
   registerLogRoutes(router, { db, auth });
   registerStatsRoutes(router, {
@@ -431,34 +427,30 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     return undefined;
   };
 
-  const sourceSync = providers
-    ? createSourceSyncTimer({
-        db,
-        registry: providers,
-        config,
-        afterPass: () => reconcilePresence(providers),
-      })
-    : null;
-  if (providers) {
-    void runSourceSyncPass(db, providers)
-      .then(async (report) => {
-        if (stopFlag.stopped) return;
-        const presence = await syncAllSourcesPresence(db, createSourceDirectory(db), providers);
-        if (report.checked === 0 && presence.checked === 0) return;
-        console.log(
-          `[muzzle-server] sources: ${report.checked} checked, ` +
-            `${report.degraded} degraded; ` +
-            `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed` +
-            (presence.missing > 0 ? `, ${presence.missing} no longer reported` : ""),
-        );
-      })
-      .catch((error: unknown) => {
-        if (stopFlag.stopped) return;
-        console.warn(
-          `[muzzle-server] source boot pass failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
-  }
+  const sourceSync = createSourceSyncTimer({
+    db,
+    registry: providers,
+    config,
+    afterPass: () => reconcilePresence(providers),
+  });
+  void runSourceSyncPass(db, providers)
+    .then(async (report) => {
+      if (stopFlag.stopped) return;
+      const presence = await syncAllSourcesPresence(db, createSourceDirectory(db), providers);
+      if (report.checked === 0 && presence.checked === 0) return;
+      console.log(
+        `[muzzle-server] sources: ${report.checked} checked, ` +
+          `${report.degraded} degraded; ` +
+          `bindings: ${presence.checked} reconciled, ${presence.failed} sources failed` +
+          (presence.missing > 0 ? `, ${presence.missing} no longer reported` : ""),
+      );
+    })
+    .catch((error: unknown) => {
+      if (stopFlag.stopped) return;
+      console.warn(
+        `[muzzle-server] source boot pass failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
 
   return {
     config,
@@ -479,8 +471,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
           stopSources: () => {
-            sourceSync?.stop();
-            providers?.dispose();
+            sourceSync.stop();
+            providers.dispose();
           },
         },
         stopFlag,

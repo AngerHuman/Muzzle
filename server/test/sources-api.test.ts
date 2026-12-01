@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { SourceRecord } from "../src/features/sources";
 import { useTestServer } from "./helpers";
 
-const ctx = useTestServer({ sourcesEnabled: true });
+const ctx = useTestServer();
 
 const VAULT = {
   kind: "vaultwarden",
