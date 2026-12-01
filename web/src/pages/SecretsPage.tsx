@@ -1,14 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, createSecret, deleteSecret, listSecrets, updateSecret } from "../api";
+import { useCallback, useMemo, useState } from "react";
+import {
+  apiErrorMessage,
+  createSecret,
+  deleteSecret,
+  listSecrets,
+  MalformedReply,
+  updateSecret,
+} from "../api";
+import { Button, IconButton } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { DateCell, FlagCell, RowActions } from "../components/cells";
+import { type Column, DataTable } from "../components/DataTable";
+import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
 import { SecretDialog } from "../components/SecretDialog";
 import type { Notify } from "../components/Toast";
-import { EmptyState, InlineError, PageHeader, StatCard, TableLoading } from "../components/Ui";
-import { formatRelative } from "../format";
+import { EmptyState, PageHeader, StatCard } from "../components/Ui";
+import { formatRelative, isoOf } from "../format";
+import { useAsync } from "../hooks/useAsync";
+import { useConfirmDelete } from "../hooks/useConfirmDelete";
 import { Icon } from "../icons";
 import {
   isBoundFieldMarker,
   isBoundSecret,
+  isSecretRecord,
+  SECRET_MODE_OPTIONS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
   type SecretFreshness,
@@ -19,44 +34,46 @@ import {
 type ModeKey = keyof SecretModes;
 type ModeFilter = "all" | ModeKey;
 
-const modes: { key: ModeKey; label: string; description: string }[] = [
-  { key: "plain", label: "Plain", description: "Value is returned to the agent" },
-  { key: "inject", label: "Inject", description: "Passed to a subprocess environment" },
-  { key: "rest", label: "REST", description: "Request executed by the gateway" },
-];
-
 /** `null` means the dialog is closed. */
 type DialogState = { secret: SecretRecord | null } | null;
 
 export function SecretsPage({ notify }: { notify: Notify }) {
-  const [secrets, setSecrets] = useState<SecretRecord[] | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    data: secrets,
+    error,
+    loading,
+    reload,
+    setData: setSecrets,
+  } = useAsync(
+    useCallback(async () => {
+      const rows = await listSecrets();
+      const valid = rows.filter(isSecretRecord);
+      if (rows.length > 0 && valid.length === 0) {
+        // A malformed list is not an empty vault: say so instead of inviting
+        // the operator to add a secret they may already have.
+        throw new MalformedReply("The secret list came back malformed.");
+      }
+      return valid;
+    }, []),
+    { fallback: "The secret list is unavailable.", mapError: secretListError },
+  );
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<ModeFilter>("all");
   const [dialog, setDialog] = useState<DialogState>(null);
-  const [pendingDelete, setPendingDelete] = useState<SecretRecord | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-
-    try {
-      setSecrets(await listSecrets());
-    } catch (loadError) {
-      setError(
-        loadError instanceof ApiError ? loadError.message : "The secret list is unavailable.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const deletion = useConfirmDelete({
+    remove: useCallback(
+      async (secret: SecretRecord) => {
+        await deleteSecret(secret.id);
+        setSecrets((current) =>
+          current ? current.filter((row) => row.id !== secret.id) : current,
+        );
+        notify("Secret deleted", secret.key, "success");
+      },
+      [notify, setSecrets],
+    ),
+    fallback: "The secret could not be deleted.",
+  });
 
   const counts = useMemo(() => {
     const source = secrets ?? [];
@@ -99,6 +116,78 @@ export function SecretsPage({ notify }: { notify: Notify }) {
 
   const filtering = query.trim().length > 0 || mode !== "all";
 
+  const columns: Column<SecretRecord>[] = [
+    {
+      key: "secret",
+      header: "Secret",
+      render: (secret) => <SecretIdentity secret={secret} />,
+    },
+    {
+      key: "plain",
+      header: "Plain",
+      headerClassName: "th-mode",
+      headerTitle: "Secret value can be returned to the agent",
+      className: "td-mode",
+      render: (secret) => <FlagCell label="Plain" on={secret.modes.plain} />,
+    },
+    {
+      key: "inject",
+      header: "Inject",
+      headerClassName: "th-mode",
+      headerTitle: "Secret is injected into a subprocess environment",
+      className: "td-mode",
+      render: (secret) => <FlagCell label="Inject" on={secret.modes.inject} />,
+    },
+    {
+      key: "rest",
+      header: "REST",
+      headerClassName: "th-mode",
+      headerTitle: "HTTP request is executed by the gateway",
+      className: "td-mode",
+      render: (secret) => <FlagCell label="REST" on={secret.modes.rest} />,
+    },
+    {
+      key: "scope",
+      header: "Scope",
+      headerClassName: "col-scope",
+      className: "col-scope",
+      render: (secret) => <Scope secret={secret} />,
+    },
+    {
+      key: "updated",
+      header: "Updated",
+      headerClassName: "col-updated",
+      className: "col-updated",
+      render: (secret) => <DateCell at={secret.updatedAt} plain />,
+    },
+    {
+      key: "actions",
+      header: <span className="visually-hidden">Actions</span>,
+      headerClassName: "th-actions",
+      className: "td-actions",
+      render: (secret) => (
+        <RowActions>
+          <IconButton
+            className="icon-button--bordered"
+            icon="edit"
+            size={15}
+            label={`Edit ${secret.key}`}
+            title={`Edit ${secret.key}`}
+            onClick={() => setDialog({ secret })}
+          />
+          <IconButton
+            className="icon-button--bordered icon-button--danger"
+            icon="trash"
+            size={15}
+            label={`Delete ${secret.key}`}
+            title={`Delete ${secret.key}`}
+            onClick={() => deletion.request(secret)}
+          />
+        </RowActions>
+      ),
+    },
+  ];
+
   async function saveSecret(draft: SecretDraft) {
     const editing = dialog?.secret ?? null;
 
@@ -124,28 +213,6 @@ export function SecretsPage({ notify }: { notify: Notify }) {
     setDialog(null);
   }
 
-  async function confirmDelete() {
-    if (!pendingDelete) return;
-
-    setDeleting(true);
-    setDeleteError(null);
-
-    try {
-      await deleteSecret(pendingDelete.id);
-      setSecrets((current) =>
-        current ? current.filter((secret) => secret.id !== pendingDelete.id) : current,
-      );
-      notify("Secret deleted", pendingDelete.key, "success");
-      setPendingDelete(null);
-    } catch (failure) {
-      setDeleteError(
-        failure instanceof ApiError ? failure.message : "The secret could not be deleted.",
-      );
-    } finally {
-      setDeleting(false);
-    }
-  }
-
   return (
     <div className="page">
       <PageHeader
@@ -153,14 +220,9 @@ export function SecretsPage({ notify }: { notify: Notify }) {
         title="Secrets"
         description="Every credential the gateway can broker, with the access modes it is allowed to use."
         actions={
-          <button
-            className="button button--primary"
-            type="button"
-            onClick={() => setDialog({ secret: null })}
-          >
-            <Icon name="plus" size={16} />
+          <Button icon="plus" onClick={() => setDialog({ secret: null })}>
             Add secret
-          </button>
+          </Button>
         }
       />
 
@@ -194,7 +256,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       </div>
 
       <div className="mode-legend">
-        {modes.map((item) => (
+        {SECRET_MODE_OPTIONS.map((item) => (
           <span className="mode-legend__item" key={item.key}>
             <code>{item.key}</code>
             <span>{item.description}</span>
@@ -202,13 +264,8 @@ export function SecretsPage({ notify }: { notify: Notify }) {
         ))}
       </div>
 
-      <section className="panel">
-        <div className="panel__head panel__head--toolbar">
-          <div className="panel__title">
-            Vault inventory
-            <span className="count-pill">{secrets?.length ?? "—"}</span>
-          </div>
-
+      <Panel>
+        <PanelHead title="Vault inventory" count={secrets?.length ?? "—"} toolbar>
           <div className="toolbar">
             <div className="search">
               <Icon name="search" size={16} />
@@ -243,7 +300,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
                 All
                 <span>{counts.total}</span>
               </button>
-              {modes.map((item) => (
+              {SECRET_MODE_OPTIONS.map((item) => (
                 <button
                   className={`filter-chip ${mode === item.key ? "is-active" : ""}`}
                   type="button"
@@ -258,137 +315,56 @@ export function SecretsPage({ notify }: { notify: Notify }) {
               ))}
             </fieldset>
           </div>
-        </div>
+        </PanelHead>
 
         {error ? (
-          <div className="panel__padded">
-            <InlineError message={error} onRetry={() => void load()} />
-          </div>
+          <PanelError message={error} onRetry={reload} />
         ) : (
-          <div className="table-wrap">
-            <table className="data-table secrets-table">
-              <thead>
-                <tr>
-                  <th>Secret</th>
-                  <th className="th-mode" title="Secret value can be returned to the agent">
-                    Plain
-                  </th>
-                  <th className="th-mode" title="Secret is injected into a subprocess environment">
-                    Inject
-                  </th>
-                  <th className="th-mode" title="HTTP request is executed by the gateway">
-                    REST
-                  </th>
-                  <th className="col-scope">Scope</th>
-                  <th className="col-updated">Updated</th>
-                  <th className="th-actions">
-                    <span className="visually-hidden">Actions</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading && !secrets ? (
-                  <TableLoading columns={7} rows={6} />
-                ) : filtered.length > 0 ? (
-                  filtered.map((secret) => (
-                    <tr key={secret.id}>
-                      <td>
-                        <SecretIdentity secret={secret} />
-                      </td>
-                      <ModeState label="Plain" enabled={secret.modes.plain} />
-                      <ModeState label="Inject" enabled={secret.modes.inject} />
-                      <ModeState label="REST" enabled={secret.modes.rest} />
-                      <td className="col-scope">
-                        <Scope secret={secret} />
-                      </td>
-                      <td className="col-updated">
-                        <span
-                          className="date-cell date-cell--plain"
-                          title={new Date(secret.updatedAt).toISOString()}
-                        >
-                          {formatRelative(secret.updatedAt)}
-                        </span>
-                      </td>
-                      <td className="td-actions">
-                        <span className="row-actions">
-                          <button
-                            className="icon-button icon-button--bordered"
-                            type="button"
-                            onClick={() => setDialog({ secret })}
-                            title={`Edit ${secret.key}`}
-                            aria-label={`Edit ${secret.key}`}
-                          >
-                            <Icon name="edit" size={15} />
-                          </button>
-                          <button
-                            className="icon-button icon-button--bordered icon-button--danger"
-                            type="button"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setPendingDelete(secret);
-                            }}
-                            title={`Delete ${secret.key}`}
-                            aria-label={`Delete ${secret.key}`}
-                          >
-                            <Icon name="trash" size={15} />
-                          </button>
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={7}>
-                      <EmptyState
-                        icon={filtering ? "search" : "key"}
-                        title={filtering ? "No secrets match" : "No secrets in the vault"}
-                        description={
-                          filtering
-                            ? "Try another key, domain or access mode."
-                            : "Add the first credential the gateway is allowed to broker."
-                        }
-                        action={
-                          filtering ? (
-                            <button
-                              className="button button--ghost button--small"
-                              type="button"
-                              onClick={() => {
-                                setQuery("");
-                                setMode("all");
-                              }}
-                            >
-                              Clear filters
-                            </button>
-                          ) : (
-                            <button
-                              className="button button--primary button--small"
-                              type="button"
-                              onClick={() => setDialog({ secret: null })}
-                            >
-                              <Icon name="plus" size={15} />
-                              Add secret
-                            </button>
-                          )
-                        }
-                      />
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            tableClassName="secrets-table"
+            columns={columns}
+            rows={filtered}
+            rowKey={(secret) => secret.id}
+            loading={loading && !secrets}
+            loadingRows={6}
+            empty={
+              <EmptyState
+                icon={filtering ? "search" : "key"}
+                title={filtering ? "No secrets match" : "No secrets in the vault"}
+                description={
+                  filtering
+                    ? "Try another key, domain or access mode."
+                    : "Add the first credential the gateway is allowed to broker."
+                }
+                action={
+                  filtering ? (
+                    <Button
+                      variant="ghost"
+                      size="small"
+                      onClick={() => {
+                        setQuery("");
+                        setMode("all");
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  ) : (
+                    <Button size="small" icon="plus" onClick={() => setDialog({ secret: null })}>
+                      Add secret
+                    </Button>
+                  )
+                }
+              />
+            }
+          />
         )}
 
-        <div className="panel__foot">
-          <span>
-            Showing {filtered.length} of {secrets?.length ?? 0}
-          </span>
-          <span className="panel__foot-note">
-            <Icon name="lock" size={12} />
-            Values are masked. Plain access is off unless explicitly enabled.
-          </span>
-        </div>
-      </section>
+        <PanelFoot
+          left={`Showing ${filtered.length} of ${secrets?.length ?? 0}`}
+          icon="lock"
+          note="Values are masked. Plain access is off unless explicitly enabled."
+        />
+      </Panel>
 
       <SecretDialog
         open={dialog !== null}
@@ -398,20 +374,23 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       />
 
       <ConfirmDialog
-        open={pendingDelete !== null}
+        open={deletion.target !== null}
         title="Delete secret?"
-        description={`“${pendingDelete?.key ?? ""}” will be removed from the vault. Agents holding it lose access immediately.`}
+        description={`“${deletion.target?.key ?? ""}” will be removed from the vault. Agents holding it lose access immediately.`}
         confirmLabel="Delete secret"
-        pending={deleting}
-        error={deleteError}
-        onConfirm={() => void confirmDelete()}
-        onClose={() => {
-          if (deleting) return;
-          setPendingDelete(null);
-        }}
+        pending={deletion.pending}
+        error={deletion.error}
+        onConfirm={() => void deletion.confirm()}
+        onClose={deletion.dismiss}
       />
     </div>
   );
+}
+
+/** A protocol anomaly is a message of its own, not the generic fallback. */
+function secretListError(cause: unknown): string {
+  if (cause instanceof MalformedReply) return cause.message;
+  return apiErrorMessage(cause, "The secret list is unavailable.");
 }
 
 /** Non-sensitive payload fields (username, URIs, brand…) shown next to the masked value. */
@@ -480,10 +459,10 @@ function SecretIdentity({ secret }: { secret: SecretRecord }) {
 /** `managed by <source> · <freshness>`; the title carries the upstream ref. */
 function BoundOrigin({ secret }: { secret: SecretRecord }) {
   const owner = secret.source ? `managed by ${secret.source}` : "managed by an external source";
-  const syncedAt = secret.freshness?.mode === "cache" ? secret.freshness.syncedAt : null;
+  const syncedAt = secret.freshness?.mode === "cache" ? isoOf(secret.freshness.syncedAt) : null;
   const detail = [
     secret.externalRef ? `ref ${secret.externalRef}` : null,
-    syncedAt ? `synced ${new Date(syncedAt).toISOString()}` : null,
+    syncedAt ? `synced ${syncedAt}` : null,
   ]
     .filter((part) => part !== null)
     .join(" · ");
@@ -541,18 +520,6 @@ function BoundFlags({ secret }: { secret: SecretRecord }) {
         </span>
       ))}
     </span>
-  );
-}
-
-function ModeState({ label, enabled }: { label: string; enabled: boolean }) {
-  return (
-    <td className="td-mode">
-      <span className={`mode-state ${enabled ? "mode-state--on" : "mode-state--off"}`}>
-        <span className="visually-hidden">{label}: </span>
-        {enabled ? <Icon name="check" size={13} /> : <span aria-hidden="true">—</span>}
-        <span>{enabled ? "On" : "Off"}</span>
-      </span>
-    </td>
   );
 }
 

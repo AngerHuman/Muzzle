@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, bindSourceItem, listSourceItems } from "../api";
-import { Icon } from "../icons";
 import { isSourceItem, type SourceItem, type SourceSummary } from "../shared/types";
+import { Button } from "./Button";
 import { DialogShell } from "./Ui";
 
 interface Props {
@@ -25,23 +25,52 @@ export function SourceItemsDialog({ open, source, onClose, onBound }: Props) {
   const [binding, setBinding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Every read takes a generation: an answer for a previous source must not
+  // land under the title of the current one, and neither may land after the
+  // dialog is gone.
+  const generation = useRef(0);
+
   const load = useCallback(async () => {
     if (!source) return;
+    generation.current += 1;
+    const current = generation.current;
+
+    // The rows of the previous source must not sit under the new title while
+    // this read is in flight: Bind would pair their externalRef with this
+    // source's id and bind an item from the wrong store.
+    setItems(null);
     setLoading(true);
     setError(null);
+
     try {
       const rows = await listSourceItems(source.id);
+      if (current !== generation.current) return;
       setItems(rows.filter(isSourceItem));
     } catch (loadError) {
+      if (current !== generation.current) return;
       setError(apiErrorMessage(loadError, "The item list is unavailable."));
     } finally {
-      setLoading(false);
+      if (current === generation.current) setLoading(false);
     }
   }, [source]);
 
   useEffect(() => {
-    if (open) void load();
+    if (!open) return;
+    void load();
+
+    // Closing while the read is out abandons it: a closed dialog must not go
+    // on writing rows and errors it will never show, and the next open reads
+    // for itself anyway.
+    return () => {
+      generation.current += 1;
+    };
   }, [open, load]);
+
+  useEffect(() => {
+    return () => {
+      generation.current += 1;
+    };
+  }, []);
 
   const bind = async (item: SourceItem) => {
     if (!source) return;
@@ -68,9 +97,11 @@ export function SourceItemsDialog({ open, source, onClose, onBound }: Props) {
       error={error}
       actions={
         <div className="dialog__actions">
-          <button className="button button--ghost" type="button" onClick={onClose}>
+          {/* `blocked` covers Escape, the backdrop and the head button; a
+              caller that writes its own actions has to hold this one too. */}
+          <Button variant="ghost" onClick={onClose} disabled={binding !== null}>
             Close
-          </button>
+          </Button>
         </div>
       }
     >
@@ -116,21 +147,24 @@ export function SourceItemsDialog({ open, source, onClose, onBound }: Props) {
                   </span>
                 </td>
                 <td>
-                  <button
-                    className="button button--quiet button--small"
-                    type="button"
+                  <Button
+                    variant="quiet"
+                    size="small"
+                    icon="key"
+                    loading={binding === item.externalRef}
                     onClick={() => void bind(item)}
                     disabled={binding !== null || item.deletedAt != null || !item.decryptable}
                   >
-                    <Icon name="key" size={12} />
                     {binding === item.externalRef ? "Binding…" : "Bind"}
-                  </button>
+                  </Button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-      ) : (
+      ) : error ? null : (
+        // An empty answer and a failed read are not the same claim: with an
+        // error the shell already says what went wrong.
         <p className="mono-muted">
           This source reported no items. Check its credential and probe it first.
         </p>

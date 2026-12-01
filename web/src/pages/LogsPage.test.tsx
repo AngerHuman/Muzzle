@@ -394,6 +394,18 @@ describe("LogsPage", () => {
     expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
   });
 
+  test("a malformed row in a full page does not hide the pages behind it", async () => {
+    // 201 rows: a full page plus one, and the extra row is one the shape check
+    // drops. Paging must follow what the server sent, not what survived it.
+    const rows = Array.from({ length: 201 }, (_unused, index) => entry(201 - index));
+    rows[rows.length - 1] = { ...entry(1), ts: 42 } as unknown as OpLogEntry;
+    stubLogs(rows);
+    const container = await openPage();
+
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(200);
+    expect(container.textContent).toContain("200+");
+  });
+
   test("Load older pages with the exclusive before cursor", async () => {
     const rows = Array.from({ length: 250 }, (_unused, index) => entry(250 - index));
     const stub = stubLogs(rows);
@@ -615,5 +627,79 @@ describe("LogsPage", () => {
     warn.mockRestore();
 
     expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(3);
+  });
+
+  test("a baseline rebuild keeps the tail whatever order the page arrives in", async () => {
+    stubLogs();
+    const container = await openPage();
+
+    // A tail row that no page will contain.
+    fire({ type: "logs.entry", entry: entry(99, { method: "secrets.get" }) });
+    await settle();
+
+    // The hub drops, and the read that heals the outage answers *oldest
+    // first* — the server's sort is not part of the contract, ids are.
+    act(() => {
+      lastSocket().fireClose();
+    });
+    globalThis.fetch = (async () => json([entry(10), entry(20)])) as unknown as typeof fetch;
+
+    await nextSocket();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshotFrame());
+    await settle();
+
+    // The rebuild keeps every row newer than the page — the id order, not the
+    // array order, decides what is "newer" — so the live tail survives.
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(4);
+    expect(container.textContent).toContain("#99");
+  });
+
+  test("an older page that loses the race never repaints the table", async () => {
+    const stub = stubLogs(
+      Array.from({ length: 250 }, (_, index) => entry(index + 1, { status: "ok" })),
+    );
+    const container = await openPage();
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(200);
+
+    // "Load older" goes out, then the operator changes the filter: the answer
+    // to the first read describes a table that no longer exists.
+    const held = stub.holdNext();
+    clickButton(container, "Load older");
+    await settle();
+
+    setStatusFilter(container, "err");
+    await settle();
+
+    held.release();
+    await settle();
+
+    // Nothing of the abandoned page: the filter says err, and err has no rows.
+    expect(rowMethods(container)).toEqual([]);
+    expect(container.textContent).toContain("No ops logged yet");
+  });
+
+  test("the table stops at MAX_ROWS and drops the Load older button", async () => {
+    stubLogs(Array.from({ length: 2_300 }, (_, index) => entry(index + 1)));
+    const container = await openPage();
+
+    // Keep paging until the button retires itself: 200 rows a page, 2 000 is
+    // the ceiling, so the tenth page never gets asked for.
+    for (let page = 0; page < 12; page += 1) {
+      const loadOlder = Array.from(container.querySelectorAll("button")).find((el) =>
+        el.textContent?.includes("Load older"),
+      );
+      if (!loadOlder) break;
+      clickButton(container, "Load older");
+      await settle();
+    }
+
+    expect(container.querySelectorAll(".logs-table tbody tr")).toHaveLength(2_000);
+    const loadOlder = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Load older"),
+    );
+    expect(loadOlder).toBeUndefined();
   });
 });

@@ -1,7 +1,8 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, createSource, probeSource } from "../api";
-import { Icon } from "../icons";
 import type { SourceKindDescriptor } from "../shared/types";
+import { Button } from "./Button";
+import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
 
 interface Props {
@@ -19,7 +20,6 @@ interface Props {
   onRetryKinds: () => void;
 }
 
-const FOCUS_DELAY_MS = 80;
 /** Mirrors NAME_RE in server/src/features/sources/validation.ts. */
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
@@ -67,6 +67,7 @@ export function AddSourceDialog({
   // Reset on BOTH transitions: clearing on close avoids a stale frame that
   // would briefly re-render the previous values (including secrets) on reopen.
   // Keyed on `open` only — a kinds reload must never wipe in-progress input.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `open` is the trigger, not a value the body reads.
   useEffect(() => {
     setName("");
     setKind("");
@@ -74,12 +75,6 @@ export function AddSourceDialog({
     setValues({});
     setError(null);
     setSaving(false);
-    if (!open) return;
-
-    const timer = window.setTimeout(() => {
-      (nameRef.current ?? retryRef.current ?? cancelRef.current)?.focus();
-    }, FOCUS_DELAY_MS);
-    return () => window.clearTimeout(timer);
   }, [open]);
 
   // Reconcile only the selected kind when descriptors (re)load, never the rest
@@ -204,11 +199,12 @@ export function AddSourceDialog({
       });
       // Close immediately: a slow best-effort probe must not hold the modal
       // in an uncancellable "Connecting…" state after the create succeeded.
+      // One refresh per create: the list read that follows the second
+      // `onCreated` used to land on top of the first, doubling the traffic and
+      // the work for no new information.
       onCreated();
       onClose();
-      void probeSource(created.id)
-        .catch(() => {})
-        .finally(() => onCreated());
+      void probeSource(created.id).catch(() => {});
     } catch (createError) {
       setError(apiErrorMessage(createError, "Could not add source."));
     } finally {
@@ -220,32 +216,29 @@ export function AddSourceDialog({
 
   const actions = kindsError ? (
     <div className="dialog__actions">
-      <button
-        className="button button--ghost"
-        type="button"
+      <Button
+        variant="ghost"
         ref={retryRef}
+        icon="refresh"
+        loading={kindsLoading}
         onClick={onRetryKinds}
-        disabled={kindsLoading}
-        aria-busy={kindsLoading}
       >
-        <Icon name="refresh" size={16} />
         {kindsLoading ? "Retrying…" : "Retry"}
-      </button>
-      <button className="button button--primary" type="button" onClick={onClose}>
-        Close
-      </button>
+      </Button>
+      <Button onClick={onClose}>Close</Button>
     </div>
   ) : kindsLoading ? (
     <div className="dialog__actions">
-      <button className="button button--ghost" type="button" ref={cancelRef} onClick={onClose}>
+      <Button variant="ghost" ref={cancelRef} onClick={onClose}>
         Cancel
-      </button>
+      </Button>
     </div>
   ) : undefined;
 
   return (
     <DialogShell
       open={open}
+      initialFocusRef={kindsError ? retryRef : kindsLoading ? cancelRef : nameRef}
       eyebrow="External stores"
       title="Connect a source"
       titleId="add-source-dialog-title"
@@ -299,25 +292,21 @@ export function AddSourceDialog({
             <label className="field__label" htmlFor="source-kind">
               Kind
             </label>
-            <div className="select-wrap">
-              <select
-                id="source-kind"
-                className="select"
-                value={kind}
-                onChange={(event) => {
-                  setKind(event.target.value);
-                  setValues({});
-                  if (error) setError(null);
-                }}
-              >
-                {kinds.map((entry) => (
-                  <option key={entry.kind} value={entry.kind}>
-                    {entry.kind}
-                  </option>
-                ))}
-              </select>
-              <Icon name="chevron-down" size={16} />
-            </div>
+            <SelectWrap
+              id="source-kind"
+              value={kind}
+              onChange={(event) => {
+                setKind(event.target.value);
+                setValues({});
+                if (error) setError(null);
+              }}
+            >
+              {kinds.map((entry) => (
+                <option key={entry.kind} value={entry.kind}>
+                  {entry.kind}
+                </option>
+              ))}
+            </SelectWrap>
           </div>
 
           {activeKind?.requiresBaseUrl ? (
@@ -350,23 +339,19 @@ export function AddSourceDialog({
                   {field.required ? <span aria-hidden="true"> *</span> : null}
                 </label>
                 {field.type === "enum" ? (
-                  <div className="select-wrap">
-                    <select
-                      id={fieldId}
-                      className="select"
-                      value={values[field.name] ?? ""}
-                      onChange={(event) => setField(field.name, event.target.value)}
-                      aria-required={field.required}
-                    >
-                      <option value="">—</option>
-                      {(field.values ?? []).map((option) => (
-                        <option key={option} value={option}>
-                          {option}
-                        </option>
-                      ))}
-                    </select>
-                    <Icon name="chevron-down" size={16} />
-                  </div>
+                  <SelectWrap
+                    id={fieldId}
+                    value={values[field.name] ?? ""}
+                    onChange={(event) => setField(field.name, event.target.value)}
+                    aria-required={field.required}
+                  >
+                    <option value="">—</option>
+                    {(field.values ?? []).map((option) => (
+                      <option key={option} value={option}>
+                        {option}
+                      </option>
+                    ))}
+                  </SelectWrap>
                 ) : (
                   <input
                     id={fieldId}

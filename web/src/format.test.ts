@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatBytes, formatDate, formatRelative, pluralize, tokenSuffix } from "./format";
+import { formatBytes, formatDate, formatRelative, isoOf, tokenSuffix } from "./format";
 
 describe("formatRelative", () => {
   test("invalid date renders a dash", () => {
@@ -45,10 +45,26 @@ describe("formatBytes edge cases", () => {
   });
 });
 
-describe("tokenSuffix / pluralize", () => {
+describe("formatDate / isoOf", () => {
+  test("a string the browser cannot parse is a dash, not a RangeError", () => {
+    // Intl.DateTimeFormat throws on an invalid date; a broken row must cost
+    // one cell, not the page.
+    expect(formatDate("not a date")).toBe("—");
+    expect(formatDate("")).toBe("—");
+    expect(formatDate("2026-11-28T10:00:00.000Z")).toBe("Nov 28, 2026");
+  });
+
+  test("isoOf normalises what it can and refuses the rest", () => {
+    expect(isoOf("2026-11-28T10:00:00+02:00")).toBe("2026-11-28T08:00:00.000Z");
+    expect(isoOf("not a date")).toBeNull();
+    expect(isoOf("")).toBeNull();
+    expect(isoOf(null)).toBeNull();
+    expect(isoOf(undefined)).toBeNull();
+  });
+});
+
+describe("tokenSuffix", () => {
   test("tokenSuffix keeps the last 8 chars", () => {
     expect(tokenSuffix("ex_live_0123456789abcdef")).toBe("…89abcdef");
-    expect(pluralize(1, "exclave")).toBe("1 exclave");
-    expect(pluralize(3, "exclave")).toBe("3 exclaves");
   });
 });

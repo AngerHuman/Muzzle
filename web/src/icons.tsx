@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 
 export type IconName =
   | "alert"
-  | "arrow-right"
   | "check"
   | "check-circle"
   | "chevron-down"
@@ -11,7 +10,6 @@ export type IconName =
   | "edit"
   | "exclaves"
   | "eye"
-  | "eye-off"
   | "globe"
   | "info"
   | "key"
@@ -40,7 +38,6 @@ const ICONS: Record<
   }
 > = {
   alert: { circles: [[12, 12, 9]], paths: ["M12 8v4.5", "M12 16h.01"] },
-  "arrow-right": { circles: [], paths: ["M4 12h16", "m14 6 6 6-6 6"] },
   check: { circles: [], paths: ["m5 12.5 4.5 4.5L19 7"] },
   "check-circle": { circles: [[12, 12, 9]], paths: ["m8 12.2 2.7 2.7 5.5-5.7"] },
   "chevron-down": { circles: [], paths: ["m6 9 6 6 6-6"] },
@@ -54,15 +51,6 @@ const ICONS: Record<
   eye: {
     circles: [[12, 12, 3]],
     paths: ["M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12Z"],
-  },
-  "eye-off": {
-    circles: [],
-    paths: [
-      "M3 3l18 18",
-      "M10.6 6.1A9.8 9.8 0 0 1 12 6c6 0 9.5 6 9.5 6a16 16 0 0 1-3 3.7",
-      "M6.2 7.6A16.6 16.6 0 0 0 2.5 12S6 18 12 18a9.6 9.6 0 0 0 4.2-.9",
-      "M9.9 10.1A3 3 0 0 0 12 15a3 3 0 0 0 2-.8",
-    ],
   },
   globe: {
     circles: [[12, 12, 9]],

@@ -1,19 +1,17 @@
-import { Icon, type IconName, LogoMark } from "../icons";
+import type { MouseEvent } from "react";
+import { Icon, LogoMark } from "../icons";
+import { SHELL_ROUTES } from "../shared/routes";
 import type { SessionUser } from "../shared/types";
+import { IconButton } from "./Button";
 
-interface NavItem {
-  path: string;
-  label: string;
-  icon: IconName;
-  hint: string;
+/**
+ * A plain left click is the shell's to handle; Cmd/Ctrl/Shift/Alt and a
+ * non-primary button are the browser's (new tab, new window, download). Taking
+ * those would break links that look like links.
+ */
+function isPlainClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return event.button === 0 && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
 }
-
-const navigation: NavItem[] = [
-  { path: "/exclaves", label: "Exclaves", icon: "exclaves", hint: "Build & download agents" },
-  { path: "/secrets", label: "Secrets", icon: "key", hint: "Access modes & scope" },
-  { path: "/sources", label: "Sources", icon: "server", hint: "External secret stores" },
-  { path: "/logs", label: "Logs", icon: "clock", hint: "Exclave ops activity" },
-];
 
 export function Sidebar({
   path,
@@ -34,10 +32,15 @@ export function Sidebar({
 }) {
   return (
     <>
-      <div
+      {/* A real control, not a decorative div: a mouse user could dismiss the
+          menu by clicking the scrim and a keyboard user could not. It leaves
+          the tab order while the menu is closed. */}
+      <button
+        type="button"
         className={`sidebar-scrim ${menuOpen ? "is-open" : ""}`}
         onClick={onCloseMenu}
-        aria-hidden="true"
+        tabIndex={menuOpen ? 0 : -1}
+        aria-label="Close navigation"
       />
       <aside className={`sidebar ${menuOpen ? "is-open" : ""}`}>
         <div className="sidebar__brand">
@@ -45,6 +48,7 @@ export function Sidebar({
             className="brand"
             href="/exclaves"
             onClick={(event) => {
+              if (!isPlainClick(event)) return;
               event.preventDefault();
               onNavigate("/exclaves");
               onCloseMenu();
@@ -58,19 +62,17 @@ export function Sidebar({
               <span className="brand__tag">Web console</span>
             </span>
           </a>
-          <button
-            className="icon-button sidebar__close"
-            type="button"
+          <IconButton
+            className="sidebar__close"
+            icon="x"
+            label="Close navigation"
             onClick={onCloseMenu}
-            aria-label="Close navigation"
-          >
-            <Icon name="x" size={17} />
-          </button>
+          />
         </div>
 
         <nav className="sidebar__nav" aria-label="Main navigation">
           <div className="sidebar__label">Workspace</div>
-          {navigation.map((item) => {
+          {SHELL_ROUTES.map((item) => {
             const active = path === item.path || path.startsWith(`${item.path}/`);
             return (
               <a
@@ -79,6 +81,7 @@ export function Sidebar({
                 href={item.path}
                 aria-current={active ? "page" : undefined}
                 onClick={(event) => {
+                  if (!isPlainClick(event)) return;
                   event.preventDefault();
                   onNavigate(item.path);
                   onCloseMenu();
@@ -88,7 +91,7 @@ export function Sidebar({
                   <Icon name={item.icon} size={17} />
                 </span>
                 <span className="nav-item__copy">
-                  <span className="nav-item__label">{item.label}</span>
+                  <span className="nav-item__label">{item.title}</span>
                   <span className="nav-item__hint">{item.hint}</span>
                 </span>
                 {active ? <span className="nav-item__pip" /> : null}
@@ -114,15 +117,7 @@ export function Sidebar({
               <span className="sidebar__user-name">{user.name}</span>
               <span className="sidebar__user-role">{user.role}</span>
             </span>
-            <button
-              className="icon-button"
-              type="button"
-              onClick={onLogout}
-              aria-label="Sign out"
-              title="Sign out"
-            >
-              <Icon name="logout" size={17} />
-            </button>
+            <IconButton icon="logout" label="Sign out" title="Sign out" onClick={onLogout} />
           </div>
 
           <div className="sidebar__version">

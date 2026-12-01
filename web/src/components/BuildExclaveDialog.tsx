@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../api";
+import { apiErrorMessage } from "../api";
 import { formatBytes } from "../format";
 import { Icon } from "../icons";
 import {
@@ -10,6 +10,8 @@ import {
   type ExclaveRecord,
   getTargetLabel,
 } from "../shared/types";
+import { Button } from "./Button";
+import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
 
 const BUILD_STEPS = [
@@ -23,16 +25,28 @@ type Phase = "form" | "building" | "success";
 
 interface Props {
   open: boolean;
+  /** Whether the server builds real artifacts or the JSON manifest prototype. */
+  mockApi: boolean;
   onClose: () => void;
   onBuild: (input: BuildExclaveInput) => Promise<BuildExclaveResponse>;
   onBuilt: (response: BuildExclaveResponse) => void;
   onDownload: (exclave: ExclaveRecord) => Promise<void>;
 }
 
-export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload }: Props) {
+export function BuildExclaveDialog({
+  open,
+  mockApi,
+  onClose,
+  onBuild,
+  onBuilt,
+  onDownload,
+}: Props) {
   const [phase, setPhase] = useState<Phase>("form");
   const [name, setName] = useState("");
-  const [baseUrl, setBaseUrl] = useState("http://192.0.2.100");
+  // Empty, not a sample address: this value is baked into the artifact as the
+  // server the exclave calls home to. A pre-filled literal is a build that
+  // points at someone else's LAN, one untouched field away.
+  const [baseUrl, setBaseUrl] = useState("");
   const [port, setPort] = useState("8081");
   const [target, setTarget] = useState<BuildTarget>("bun-linux-x64");
   const [error, setError] = useState<string | null>(null);
@@ -47,7 +61,7 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
 
     setPhase("form");
     setName("");
-    setBaseUrl("http://192.0.2.100");
+    setBaseUrl("");
     setPort("8081");
     setTarget("bun-linux-x64");
     setError(null);
@@ -55,9 +69,6 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
     setStep(0);
     setDownloadError(null);
     setDownloading(false);
-
-    const timer = window.setTimeout(() => nameRef.current?.focus(), 80);
-    return () => window.clearTimeout(timer);
   }, [open]);
 
   useEffect(() => {
@@ -80,11 +91,7 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
     try {
       await onDownload(exclave);
     } catch (downloadFailure) {
-      setDownloadError(
-        downloadFailure instanceof ApiError
-          ? downloadFailure.message
-          : "The artifact could not be downloaded.",
-      );
+      setDownloadError(apiErrorMessage(downloadFailure, "The artifact could not be downloaded."));
     } finally {
       setDownloading(false);
     }
@@ -128,11 +135,7 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
       onBuilt(response);
       await startDownload(response.exclave);
     } catch (buildFailure) {
-      setError(
-        buildFailure instanceof ApiError
-          ? buildFailure.message
-          : "The build failed. Check the server and try again.",
-      );
+      setError(apiErrorMessage(buildFailure, "The build failed. Check the server and try again."));
       setPhase("form");
     }
   }
@@ -147,6 +150,7 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
   return (
     <DialogShell
       open={open}
+      initialFocusRef={nameRef}
       eyebrow="MCP exclave factory"
       title={title}
       titleId="build-dialog-title"
@@ -159,18 +163,15 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
       actions={
         phase === "success" && result ? (
           <div className="dialog__actions dialog__actions--split">
-            <button
-              className="button button--ghost"
-              type="button"
+            <Button
+              variant="ghost"
+              icon="download"
               onClick={() => void startDownload(result.exclave)}
               disabled={downloading}
             >
-              <Icon name="download" size={16} />
               Download again
-            </button>
-            <button className="button button--primary" type="button" onClick={onClose}>
-              Done
-            </button>
+            </Button>
+            <Button onClick={onClose}>Done</Button>
           </div>
         ) : undefined
       }
@@ -250,9 +251,11 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
             <span style={{ width: `${((step + 1) / BUILD_STEPS.length) * 100}%` }} />
           </div>
 
-          <p className="dialog__footnote">
-            Mock build — this prototype downloads a JSON manifest instead of a compiled binary.
-          </p>
+          {mockApi ? (
+            <p className="dialog__footnote">
+              Mock build — this prototype downloads a JSON manifest instead of a compiled binary.
+            </p>
+          ) : null}
         </div>
       ) : (
         <>
@@ -297,13 +300,13 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
                   setBaseUrl(event.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="http://192.0.2.100"
+                placeholder="https://muzzle.example.com"
                 autoComplete="off"
                 spellCheck={false}
                 inputMode="url"
               />
             </div>
-            <div className="field field--port">
+            <div className="field">
               <label className="field__label" htmlFor="server-port">
                 Port
               </label>
@@ -326,21 +329,17 @@ export function BuildExclaveDialog({ open, onClose, onBuild, onBuilt, onDownload
             <label className="field__label" htmlFor="build-target">
               Target platform
             </label>
-            <div className="select-wrap">
-              <select
-                id="build-target"
-                className="select"
-                value={target}
-                onChange={(event) => setTarget(event.target.value as BuildTarget)}
-              >
-                {BUILD_TARGETS.map((item) => (
-                  <option value={item.value} key={item.value}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-              <Icon name="chevron-down" size={16} />
-            </div>
+            <SelectWrap
+              id="build-target"
+              value={target}
+              onChange={(event) => setTarget(event.target.value as BuildTarget)}
+            >
+              {BUILD_TARGETS.map((item) => (
+                <option value={item.value} key={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </SelectWrap>
           </div>
 
           <div className="callout">

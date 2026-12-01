@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../api";
+import { apiErrorMessage } from "../api";
 import { Icon } from "../icons";
 import {
   CREATABLE_SECRET_TYPES,
@@ -12,19 +12,15 @@ import {
   MAX_URIS,
   requiredFieldsFor,
   SECRET_FIELDS,
+  SECRET_MODE_OPTIONS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
   type SecretModes,
   type SecretRecord,
   type SecretType,
 } from "../shared/types";
+import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
-
-const MODE_OPTIONS: { key: keyof SecretModes; label: string; description: string }[] = [
-  { key: "plain", label: "Plain", description: "Raw value is handed to the agent" },
-  { key: "inject", label: "Inject", description: "Value goes into a subprocess env" },
-  { key: "rest", label: "REST", description: "The gateway runs the request" },
-];
 
 const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const SCOPE_SEPARATOR = /[,\n]/;
@@ -141,9 +137,6 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
     setNote(secret?.note ?? "");
     setError(null);
     setSaving(false);
-
-    const timer = window.setTimeout(() => keyRef.current?.focus(), 80);
-    return () => window.clearTimeout(timer);
   }, [open, secret, editing]);
 
   if (!open) return null;
@@ -241,9 +234,10 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       });
     } catch (saveError) {
       setError(
-        saveError instanceof ApiError
-          ? saveError.message
-          : "The secret could not be saved. Check the server and try again.",
+        apiErrorMessage(
+          saveError,
+          "The secret could not be saved. Check the server and try again.",
+        ),
       );
     } finally {
       setSaving(false);
@@ -253,6 +247,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
   return (
     <DialogShell
       open={open}
+      initialFocusRef={keyRef}
       eyebrow="Vault inventory"
       title={editing ? "Edit secret" : "Add a secret"}
       titleId="secret-dialog-title"
@@ -293,29 +288,33 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
         <label className="field__label" htmlFor="secret-type">
           Type
         </label>
-        <div className="select-wrap">
-          <select
-            id="secret-type"
-            className="select"
-            value={type}
-            disabled={editing}
-            onChange={(event) => {
-              setType(event.target.value as SecretType);
-              setFields({});
-              setInitialFields({});
-              setUris("");
-              setUriMatches({});
-              if (error) setError(null);
-            }}
-          >
-            {CREATABLE_SECRET_TYPES.map((option) => (
-              <option key={option} value={option}>
-                {SECRET_TYPE_LABELS[option]}
-              </option>
-            ))}
-          </select>
-          <Icon name="chevron-down" size={16} />
-        </div>
+        <SelectWrap
+          id="secret-type"
+          value={type}
+          disabled={editing}
+          onChange={(event) => {
+            setType(event.target.value as SecretType);
+            setFields({});
+            setInitialFields({});
+            setUris("");
+            setUriMatches({});
+            if (error) setError(null);
+          }}
+        >
+          {/*
+            A bound item's type is `custom`, which cannot be created here but is
+            what the secret actually is; without this option the disabled select
+            would render blank.
+          */}
+          {CREATABLE_SECRET_TYPES.some((creatable) => creatable === type) ? null : (
+            <option value={type}>{SECRET_TYPE_LABELS[type]}</option>
+          )}
+          {CREATABLE_SECRET_TYPES.map((option) => (
+            <option key={option} value={option}>
+              {SECRET_TYPE_LABELS[option]}
+            </option>
+          ))}
+        </SelectWrap>
         <span className="field__hint">
           {editing
             ? "The type of an existing secret cannot be changed."
@@ -410,7 +409,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       <fieldset className="field field--modes">
         <legend className="field__label">Access modes</legend>
         <div className="mode-picker">
-          {MODE_OPTIONS.map((option) => (
+          {SECRET_MODE_OPTIONS.map((option) => (
             <button
               className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
               type="button"

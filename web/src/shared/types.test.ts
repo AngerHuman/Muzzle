@@ -4,6 +4,7 @@ import {
   deriveExclavePresence,
   draftToCreateBody,
   draftToPatchBody,
+  isSecretRecord,
   requiredFieldsFor,
 } from "./types";
 
@@ -145,5 +146,61 @@ describe("deriveExclavePresence", () => {
 
   test("records without presence fields (older API) read as offline", () => {
     expect(deriveExclavePresence(base)).toBe("offline");
+  });
+});
+
+describe("isSecretRecord", () => {
+  function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: "sec_1",
+      key: "media_api_key",
+      type: "login",
+      maskedFields: { password: "••••" },
+      modes: { plain: false, inject: true, rest: true },
+      allowedDomains: ["media.example.com"],
+      allowedBins: ["curl"],
+      note: "http://media.example.com:8096",
+      updatedAt: "2026-11-28T09:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  test("a complete row passes, provenance or not", () => {
+    expect(isSecretRecord(row())).toBe(true);
+    expect(
+      isSecretRecord(
+        row({
+          origin: "external",
+          source: "home-vault",
+          externalRef: "bw-1",
+          freshness: { mode: "cache", syncedAt: null },
+          sourceEnabled: false,
+          externalDeletedAt: null,
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  test("the fields the table dereferences are required", () => {
+    // The scope cell maps over both arrays: a missing one throws on render.
+    expect(isSecretRecord(row({ allowedDomains: undefined }))).toBe(false);
+    expect(isSecretRecord(row({ allowedBins: "curl" }))).toBe(false);
+    // The search lowercases the note.
+    expect(isSecretRecord(row({ note: null }))).toBe(false);
+    // Keyed rows need a key.
+    expect(isSecretRecord(row({ id: 7 }))).toBe(false);
+    expect(isSecretRecord(row({ maskedFields: null }))).toBe(false);
+    // The label lookup needs a type it knows.
+    expect(isSecretRecord(row({ type: "banana" }))).toBe(false);
+    // The pills and the chips read all three flags.
+    expect(isSecretRecord(row({ modes: { plain: true, inject: true } }))).toBe(false);
+  });
+
+  test("a broken provenance field does not cost the row", () => {
+    // A server that predates external sources sends none of these.
+    expect(isSecretRecord(row({ source: undefined, externalRef: undefined }))).toBe(true);
+    expect(isSecretRecord(row({ externalDeletedAt: "not a date" }))).toBe(true);
+    expect(isSecretRecord(null)).toBe(false);
+    expect(isSecretRecord("row")).toBe(false);
   });
 });

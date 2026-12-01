@@ -172,10 +172,6 @@ code {
   text-transform: uppercase;
 }
 
-.mono {
-  font-family: var(--font-mono);
-}
-
 .button {
   display: inline-flex;
   align-items: center;
@@ -263,12 +259,6 @@ code {
   padding: 0 12px;
   border-radius: 8px;
   font-size: 11.5px;
-}
-
-.button--block {
-  width: 100%;
-  height: 44px;
-  border-radius: 11px;
 }
 
 .button .spinner {
@@ -782,6 +772,12 @@ code {
 
 .stats-grid--four {
   grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* Three is also the base column count; the modifier exists so the narrow-
+   viewport overrides have something to name. */
+.stats-grid--three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .stat-card {
@@ -2364,36 +2360,6 @@ code {
   margin-top: 22px;
 }
 
-.password-field {
-  position: relative;
-}
-
-.password-field .input {
-  height: 42px;
-  padding-right: 44px;
-}
-
-.password-field__toggle {
-  position: absolute;
-  top: 50%;
-  right: 5px;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--faint);
-  transform: translateY(-50%);
-}
-
-.password-field__toggle:hover {
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text-soft);
-}
-
 .login-card__hint {
   display: flex;
   align-items: flex-start;
@@ -2792,6 +2758,8 @@ code {
     inset: 0;
     z-index: 50;
     display: block;
+    padding: 0;
+    border: 0;
     background: rgba(2, 3, 4, 0.6);
     opacity: 0;
     pointer-events: none;
@@ -3193,6 +3161,25 @@ code {
   color: #ffd08a;
   font-size: 10px;
   font-weight: 550;
+}
+
+/* A cell's content as the row's real control: looks like the cell it is in. */
+.row-activate {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.row-activate:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 3px;
+  border-radius: 6px;
 }
 
 .exclave-row {

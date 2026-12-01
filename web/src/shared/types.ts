@@ -226,6 +226,20 @@ export interface SecretModes {
   rest: boolean;
 }
 
+/**
+ * The three access modes in display order, with the one sentence each surface
+ * shows for them: the picker in the secret form, and the legend and filter
+ * chips on the list page. One list because the two copies had already drifted
+ * apart — the same mode was described as "returned to the agent" in one place
+ * and "handed to the agent" in the other.
+ */
+export const SECRET_MODE_OPTIONS: { key: keyof SecretModes; label: string; description: string }[] =
+  [
+    { key: "plain", label: "Plain", description: "Value is returned to the agent" },
+    { key: "inject", label: "Inject", description: "Passed to a subprocess environment" },
+    { key: "rest", label: "REST", description: "Request is executed by the gateway" },
+  ];
+
 export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
@@ -343,6 +357,51 @@ export interface SecretRecord {
   decryptable?: boolean;
   /** Set when the upstream item sits in the source's trash. */
   externalDeletedAt?: string | null;
+}
+
+/**
+ * Runtime guard for secret rows crossing the wire. It covers what the table,
+ * the search and the form dereference: the identity a row is keyed by, the
+ * type the label lookup needs (an unknown type would render an empty badge),
+ * the two arrays the scope cell maps over, the note the search lowercases, and
+ * the mode flags the pills and the filter chips read.
+ *
+ * Deliberately not checked: `maskedFields` content (its shape belongs to the
+ * secret's type), `origin`, `source`, `externalRef`, `freshness` and the other
+ * provenance fields. A server that predates external sources sends none of
+ * them, and a row is not dropped for a field the console only passes through.
+ */
+export function isSecretRecord(value: unknown): value is SecretRecord {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  const modes = row.modes;
+  const optionalStringOrNull = (key: string): boolean => {
+    const field = row[key];
+    return field === undefined || field === null || typeof field === "string";
+  };
+  const strings = (field: unknown): boolean =>
+    Array.isArray(field) && field.every((item) => typeof item === "string");
+
+  return (
+    typeof row.id === "string" &&
+    typeof row.key === "string" &&
+    typeof row.type === "string" &&
+    SECRET_TYPES.some((type) => type === row.type) &&
+    typeof row.note === "string" &&
+    typeof row.updatedAt === "string" &&
+    typeof row.maskedFields === "object" &&
+    row.maskedFields !== null &&
+    typeof modes === "object" &&
+    modes !== null &&
+    typeof (modes as Record<string, unknown>).plain === "boolean" &&
+    typeof (modes as Record<string, unknown>).inject === "boolean" &&
+    typeof (modes as Record<string, unknown>).rest === "boolean" &&
+    strings(row.allowedDomains) &&
+    strings(row.allowedBins) &&
+    optionalStringOrNull("source") &&
+    optionalStringOrNull("externalRef") &&
+    optionalStringOrNull("externalDeletedAt")
+  );
 }
 
 /**
@@ -538,8 +597,14 @@ export interface SourceSummary {
 }
 
 /**
- * Runtime guard for source rows crossing the wire. Checks the fields the table
- * dereferences, so a half-typed row is dropped instead of rendered as blanks.
+ * Runtime guard for source rows crossing the wire. Covers what the table and
+ * the items dialog dereference — identity, the flags that become pills, the
+ * freshness pair the synced column formats, and `config`, whose shape belongs
+ * to the driver and is not narrowed here.
+ *
+ * Deliberately not checked: `baseUrl`, `createdAt`/`updatedAt`, `refreshTtlMs`
+ * and `maxConcurrent`. Nothing renders them, and a row should not be dropped
+ * for a field the console never shows.
  */
 export function isSourceSummary(value: unknown): value is SourceSummary {
   if (value === null || typeof value !== "object") return false;
@@ -548,7 +613,7 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     const field = row[key];
     return field === undefined || field === null || typeof field === "string";
   };
-  const freshness = row.freshness;
+  const freshness = row.freshness as Record<string, unknown> | null;
   return (
     typeof row.id === "string" &&
     typeof row.name === "string" &&
@@ -558,8 +623,12 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     typeof row.status === "string" &&
     typeof freshness === "object" &&
     freshness !== null &&
+    typeof freshness.mode === "string" &&
     optionalStringOrNull("lastError") &&
     optionalStringOrNull("credentialRef") &&
+    (freshness.syncedAt === undefined ||
+      freshness.syncedAt === null ||
+      typeof freshness.syncedAt === "string") &&
     typeof row.config === "object" &&
     row.config !== null
   );

@@ -167,7 +167,7 @@ describe("ExclavesPage", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
 
     expect(pillTexts(container)).toContain("Connected");
@@ -179,11 +179,30 @@ describe("ExclavesPage", () => {
     expect(container.textContent).toContain("Connecting…");
   });
 
+  test("the name in the row is a real button, so the keyboard reaches the dialog too", async () => {
+    mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
+    installStubWebSocket();
+
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
+    await tick();
+    openAndSnapshot(exclave());
+
+    const opener = container.querySelector<HTMLButtonElement>(".exclave-row .row-activate");
+    expect(opener).not.toBeNull();
+    expect(opener?.tagName).toBe("BUTTON");
+    expect(opener?.tabIndex).toBe(0);
+
+    interact(() => opener?.click());
+    await tick();
+
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
   test("clicking a row opens the detail dialog with session history", async () => {
     mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave());
 
@@ -207,7 +226,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
 
     expect(container.querySelectorAll(".exclave-row")).toHaveLength(1);
@@ -219,7 +238,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
 
     openAndSnapshot(exclave({ connected: true }));
@@ -233,7 +252,7 @@ describe("ExclavesPage phase model", () => {
     const list = deferredListFetch();
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     const ws = lastSocket();
 
     // The hub answers the subscribe with a live exclave while REST is in flight.
@@ -257,7 +276,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
 
     act(() => {
@@ -281,7 +300,7 @@ describe("ExclavesPage phase model", () => {
     const calls = mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
 
     // Hub baseline: offline.
@@ -310,7 +329,7 @@ describe("ExclavesPage phase model", () => {
     const calls = mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
     await tick();
@@ -334,7 +353,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     expect(pillTexts(container)).toContain("Connected");
@@ -370,7 +389,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     await tick();
@@ -409,7 +428,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     await tick();
@@ -433,7 +452,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     await tick();
@@ -457,7 +476,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
     await tick();
@@ -478,7 +497,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -497,7 +516,7 @@ describe("ExclavesPage phase model", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave(), exclave({ id: "ex_2", name: "drone" }));
     await tick();
@@ -521,7 +540,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
     expect(pillTexts(container)).toContain("Offline");
@@ -543,7 +562,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
 
@@ -563,7 +582,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
 
@@ -582,7 +601,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: true })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true }));
     expect(container.querySelector(".conflict-badge")).toBeNull();
@@ -608,7 +627,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -631,7 +650,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ downloads: 5 })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: true, downloads: 5 }));
 
@@ -652,7 +671,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
 
     act(() => {
@@ -674,7 +693,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -690,7 +709,7 @@ describe("ExclavesPage phase model", () => {
     mockFetch({ "/api/exclaves": [exclave({ connected: false })] });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     openAndSnapshot(exclave({ connected: false }));
 
@@ -717,7 +736,7 @@ describe("ExclavesPage phase model", () => {
     }) as typeof fetch;
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     expect(container.querySelector(".data-table")).toBeNull();
 
@@ -747,7 +766,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
 
@@ -763,7 +782,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
     expect(dialogText()).toContain("10.0.0.4");
@@ -793,7 +812,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
 
@@ -807,7 +826,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
     expect(dialogText()).toContain("live");
@@ -836,7 +855,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
     expect(dialogText()).toContain("10.0.0.2");
@@ -862,7 +881,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
     const reads = () => calls.filter((url) => url.includes("/sessions")).length;
@@ -889,7 +908,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
     expect(dialogText()).toContain("live");
@@ -910,7 +929,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await tick();
     interact(() => {
       container.querySelector<HTMLTableRowElement>(".exclave-row")?.click();
@@ -930,7 +949,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
 
@@ -946,7 +965,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     }) as typeof fetch;
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
 
@@ -958,7 +977,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": "nope" });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
 
@@ -973,7 +992,7 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     });
     installStubWebSocket();
 
-    const { container } = renderLive(<ExclavesPage notify={() => {}} />);
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
     await openDialogForFirstRow(container);
     await tick();
 

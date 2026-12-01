@@ -4,8 +4,25 @@ const dateFormatter = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
 });
 
+/**
+ * The instant as the table prints it. A string the browser cannot parse is a
+ * dash: `Intl.DateTimeFormat` throws a `RangeError` on an invalid date, and a
+ * broken row must cost one cell, not the page.
+ */
 export function formatDate(iso: string): string {
-  return dateFormatter.format(new Date(iso));
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return dateFormatter.format(date);
+}
+
+/**
+ * The instant as a normalised ISO string, or `null` for a missing or
+ * unparseable one. `new Date(bad).toISOString()` throws; a tooltip must not.
+ */
+export function isoOf(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 export function formatRelative(iso: string): string {
@@ -38,8 +55,4 @@ export function formatBytes(bytes: number): string {
 
 export function tokenSuffix(token: string): string {
   return `…${token.slice(-8)}`;
-}
-
-export function pluralize(count: number, singular: string, plural = `${singular}s`): string {
-  return `${count} ${count === 1 ? singular : plural}`;
 }
