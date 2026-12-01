@@ -7,9 +7,17 @@ import {
   MalformedReply,
 } from "../api";
 import { AddSourceDialog } from "../components/AddSourceDialog";
-import { Button } from "../components/Button";
-import { ClipText, DateCell, FlagCell, IdentityCell, TokenBadge } from "../components/cells";
+import { Button, IconButton } from "../components/Button";
+import {
+  ClipText,
+  DateCell,
+  FlagCell,
+  IdentityCell,
+  RowActions,
+  TokenBadge,
+} from "../components/cells";
 import { type Column, DataTable } from "../components/DataTable";
+import { EditSourceDialog } from "../components/EditSourceDialog";
 import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
 import { SourceItemsDialog } from "../components/SourceItemsDialog";
 import { EmptyState, PageHeader } from "../components/Ui";
@@ -25,10 +33,13 @@ import { isSourceKindDescriptor, isSourceSummary, type SourceSummary } from "../
  * the browser. A failure of the kinds endpoint is a known "feature unavailable"
  * state (the sources feature is gated server-side), so it is surfaced inside
  * the create dialog instead of degrading into an empty, unsubmittable form.
+ * Renaming is a `PATCH /api/sources/:id` with `name` and is the only field this
+ * console edits; everything else stays an API concern.
  */
 export function SourcesPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
+  const [editTarget, setEditTarget] = useState<SourceSummary | null>(null);
 
   const {
     data: sources,
@@ -167,6 +178,26 @@ export function SourcesPage() {
         </Button>
       ),
     },
+    {
+      key: "actions",
+      header: <span className="visually-hidden">Actions</span>,
+      headerClassName: "th-actions",
+      className: "td-actions",
+      render: (source) => (
+        <RowActions>
+          {/* Rename stays available on a disabled or locked row: the name is
+              what the operator needs to fix, and nothing else changes. */}
+          <IconButton
+            className="icon-button--bordered"
+            icon="edit"
+            size={15}
+            label={`Rename ${source.name}`}
+            title={`Rename ${source.name}`}
+            onClick={() => setEditTarget(source)}
+          />
+        </RowActions>
+      ),
+    },
   ];
 
   return (
@@ -238,6 +269,13 @@ export function SourcesPage() {
         onClose={() => setAddOpen(false)}
         onCreated={reloadSources}
         onRetryKinds={reloadKinds}
+      />
+
+      <EditSourceDialog
+        open={editTarget !== null}
+        source={editTarget}
+        onClose={() => setEditTarget(null)}
+        onSaved={reloadSources}
       />
 
       <SourceItemsDialog

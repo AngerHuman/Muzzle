@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { cleanup, render, submitFormAsync } from "../../test/render";
+import { cleanup, render, submitFormAsync, type } from "../../test/render";
 import type { SourceKindDescriptor, SourceSummary } from "../shared/types";
 import { SourcesPage } from "./SourcesPage";
 
@@ -399,5 +399,41 @@ describe("SourcesPage", () => {
     const { container } = await renderPage();
 
     expect(container.querySelector(".inline-error")?.textContent).toContain("malformed");
+  });
+
+  test("a row is renamed from its action, then the list is read again", async () => {
+    const calls = stubSources([source()]);
+    const { container } = await renderPage();
+
+    const rename = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Rename home-vault"]',
+    );
+    expect(rename).not.toBeNull();
+    await act(async () => {
+      rename?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // The dialog opens on the row it was invoked from.
+    expect(document.querySelector<HTMLInputElement>("#source-rename")?.value).toBe("home-vault");
+
+    type("#source-rename", "home-vault-2");
+    await submitFormAsync(container);
+
+    const patch = calls.find((call) => call.method === "PATCH");
+    expect(patch?.url).toBe("/api/sources/src_1");
+    expect(patch?.body).toEqual({ name: "home-vault-2" });
+    // Closing and re-reading keeps the table on the server's truth rather than
+    // on the name the operator typed.
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(calls.filter((call) => call.url === "/api/sources")).toHaveLength(2);
+  });
+
+  test("a rename stays available on a disabled row", async () => {
+    stubSources([source({ enabled: false, decryptable: false, status: "disabled" })]);
+    const { container } = await renderPage();
+
+    const rename = container.querySelector('button[aria-label="Rename home-vault"]');
+    expect(rename).not.toBeNull();
+    expect(rename?.hasAttribute("disabled")).toBe(false);
   });
 });

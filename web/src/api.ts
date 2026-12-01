@@ -236,8 +236,8 @@ export function updateSecret(
 
 /**
  * External sources (`GET /api/sources`, admin). The wire is an envelope, not a
- * bare array, so health fields can be added without a new endpoint. Read-only
- * in M-A: sources are created and edited through the API.
+ * bare array, so health fields can be added without a new endpoint. Created and
+ * renamed from this console; the rest of a row is edited through the API.
  */
 export async function listSources(): Promise<SourceSummary[]> {
   const payload = await request<{ sources?: SourceSummary[] }>("/api/sources");
@@ -269,6 +269,18 @@ export function createSource(input: CreateSourceInput): Promise<SourceSummary> {
       ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
       config: input.config,
     }),
+  });
+}
+
+export interface UpdateSourceInput {
+  /** The server refuses a name another row already answers to with a 409. */
+  name: string;
+}
+
+export function updateSource(id: string, input: UpdateSourceInput): Promise<SourceSummary> {
+  return request<SourceSummary>(`/api/sources/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name: input.name }),
   });
 }
 
