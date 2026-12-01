@@ -121,7 +121,12 @@ export function validateSourcePatch(
   body: Record<string, unknown>,
 ): ValidatedSourcePatch {
   const patch: ValidatedSourcePatch = {};
-  if ("name" in body) invalid('Field "name" is immutable: create a new source to rename it.');
+  if ("name" in body) {
+    if (typeof body.name !== "string" || !NAME_RE.test(body.name)) {
+      invalid('Field "name" must be 1-32 lowercase letters, digits or dashes.');
+    }
+    patch.name = body.name;
+  }
   if ("kind" in body) invalid('Field "kind" is immutable: create a new source instead.');
 
   // A row whose kind this build cannot drive is still an operator's row: it can

@@ -7,9 +7,17 @@ import {
   MalformedReply,
 } from "../api";
 import { AddSourceDialog } from "../components/AddSourceDialog";
-import { Button } from "../components/Button";
-import { ClipText, DateCell, FlagCell, IdentityCell, TokenBadge } from "../components/cells";
+import { Button, IconButton } from "../components/Button";
+import {
+  ClipText,
+  DateCell,
+  FlagCell,
+  IdentityCell,
+  RowActions,
+  TokenBadge,
+} from "../components/cells";
 import { type Column, DataTable } from "../components/DataTable";
+import { EditSourceDialog } from "../components/EditSourceDialog";
 import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
 import { SourceItemsDialog } from "../components/SourceItemsDialog";
 import { EmptyState, PageHeader } from "../components/Ui";
@@ -22,13 +30,16 @@ import { isSourceKindDescriptor, isSourceSummary, type SourceSummary } from "../
  * Lists configured sources from `GET /api/sources` (`decryptable`, `lastError`,
  * `status`). Creating one uses the server-described config schema
  * (`GET /api/sources/kinds`); secret config values never cross the wire back to
- * the browser. A failure of the kinds endpoint is a known "feature unavailable"
- * state (the sources feature is gated server-side), so it is surfaced inside
- * the create dialog instead of degrading into an empty, unsubmittable form.
+ * the browser. A failure of the kinds endpoint is a known "unavailable" state,
+ * so it is surfaced inside the create dialog instead of degrading into an
+ * empty, unsubmittable form.
+ * Renaming is a `PATCH /api/sources/:id` with `name` and is the only field this
+ * console edits; everything else stays an API concern.
  */
 export function SourcesPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
+  const [editTarget, setEditTarget] = useState<SourceSummary | null>(null);
 
   const {
     data: sources,
@@ -76,8 +87,8 @@ export function SourcesPage() {
     {
       fallback: "The source kinds could not be loaded.",
       mapError: sourceKindsError,
-      // Nothing to describe until the create form is on screen, and with
-      // MUZZLE_SOURCES off this endpoint 404s on every visit for nothing.
+      // Nothing to describe until the create form is on screen, so the read
+      // waits for it instead of running on every visit for nothing.
       enabled: addOpen,
     },
   );
@@ -167,6 +178,26 @@ export function SourcesPage() {
         </Button>
       ),
     },
+    {
+      key: "actions",
+      header: <span className="visually-hidden">Actions</span>,
+      headerClassName: "th-actions",
+      className: "td-actions",
+      render: (source) => (
+        <RowActions>
+          {/* Rename stays available on a disabled or locked row: the name is
+              what the operator needs to fix, and nothing else changes. */}
+          <IconButton
+            className="icon-button--bordered"
+            icon="edit"
+            size={15}
+            label={`Rename ${source.name}`}
+            title={`Rename ${source.name}`}
+            onClick={() => setEditTarget(source)}
+          />
+        </RowActions>
+      ),
+    },
   ];
 
   return (
@@ -240,6 +271,13 @@ export function SourcesPage() {
         onRetryKinds={reloadKinds}
       />
 
+      <EditSourceDialog
+        open={editTarget !== null}
+        source={editTarget}
+        onClose={() => setEditTarget(null)}
+        onSaved={reloadSources}
+      />
+
       <SourceItemsDialog
         open={bindTarget !== null}
         source={bindTarget}
@@ -254,13 +292,13 @@ export function SourcesPage() {
 }
 
 /**
- * With MUZZLE_SOURCES off the whole route tree is unregistered, so the list
- * 404s too: explain the capability instead of showing "Not found."
+ * The sources routes are always registered now, so a 404 means the gateway is
+ * older than this console. Say that instead of showing "Not found."
  */
 function sourceListError(cause: unknown): string {
   if (cause instanceof MalformedReply) return cause.message;
   if (apiErrorStatus(cause) === 404) {
-    return "The gateway does not expose the sources API (404). Enable the sources feature (MUZZLE_SOURCES) or use a newer server build.";
+    return "The gateway does not expose the sources API (404). This console expects a newer gateway build.";
   }
   return apiErrorMessage(cause, "The source list is unavailable.");
 }
@@ -269,7 +307,7 @@ function sourceListError(cause: unknown): string {
 function sourceKindsError(cause: unknown): string {
   if (cause instanceof MalformedReply) return cause.message;
   if (apiErrorStatus(cause) === 404) {
-    return "Adding sources is unavailable: GET /api/sources/kinds returned 404. The gateway's sources feature is disabled or the server predates the source-kinds endpoint; enable MUZZLE_SOURCES or upgrade the gateway.";
+    return "Adding sources is unavailable: GET /api/sources/kinds returned 404, so the gateway predates the source-kinds endpoint. Upgrade the gateway.";
   }
   return apiErrorMessage(cause, "The source kinds could not be loaded.");
 }
