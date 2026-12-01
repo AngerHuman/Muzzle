@@ -681,6 +681,10 @@ describe("LogsPage", () => {
     expect(container.textContent).toContain("No ops logged yet");
   });
 
+  // Ten pages of React reconciliation over a table that grows to 2 000 rows is
+  // cheap locally and slow under CI's coverage instrumentation: the run
+  // measured 5.3s against the 5s default and failed on both runners. The
+  // assertion is worth the seconds; the timeout is what was wrong.
   test("the table stops at MAX_ROWS and drops the Load older button", async () => {
     stubLogs(Array.from({ length: 2_300 }, (_, index) => entry(index + 1)));
     const container = await openPage();
@@ -701,5 +705,5 @@ describe("LogsPage", () => {
       el.textContent?.includes("Load older"),
     );
     expect(loadOlder).toBeUndefined();
-  });
+  }, 20_000);
 });
