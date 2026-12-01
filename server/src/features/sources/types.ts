@@ -58,6 +58,7 @@ export interface ValidatedSourceCreate {
 }
 
 export interface ValidatedSourcePatch {
+  name?: string;
   baseUrl?: string | null;
   config?: SourceDriverConfig;
   credentialRef?: string | null;

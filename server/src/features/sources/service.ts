@@ -181,6 +181,15 @@ export function updateSource(
   registry: ProviderRegistry,
 ): SourceRecord {
   const columns: Parameters<typeof updateSourceRow>[2] = {};
+  if (patch.name !== undefined) {
+    // The name is the handle operators script against, so a rename must not
+    // silently take a name another row already answers to.
+    const clash = getSourceRowByName(db, patch.name);
+    if (clash && clash.id !== row.id) {
+      throw new HttpError(409, `A source named "${patch.name}" already exists.`);
+    }
+    columns.name = patch.name;
+  }
   if (patch.baseUrl !== undefined) columns.base_url = patch.baseUrl;
   if (patch.config !== undefined) columns.config_json = JSON.stringify(patch.config);
   if (patch.credentialRef !== undefined) columns.credential_ref = patch.credentialRef;
@@ -189,7 +198,17 @@ export function updateSource(
   if (patch.maxConcurrent !== undefined) columns.max_concurrent = patch.maxConcurrent;
   if (patch.enabled !== undefined) columns.enabled = patch.enabled ? 1 : 0;
 
-  const updated = Object.keys(columns).length > 0 ? updateSourceRow(db, row, columns) : row;
+  let updated: SourceRow;
+  try {
+    updated = Object.keys(columns).length > 0 ? updateSourceRow(db, row, columns) : row;
+  } catch (error) {
+    // A second writer between the check above and this UPDATE still loses the
+    // race, and the operator should see the same 409 as the first one would.
+    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+      throw new HttpError(409, `A source named "${patch.name ?? row.name}" already exists.`);
+    }
+    throw error;
+  }
   registry.invalidate(row.id);
   return toSourceRecord(updated);
 }

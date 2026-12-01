@@ -88,6 +88,7 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
 }
 
 export interface SourceColumnUpdate {
+  name?: string;
   base_url?: string | null;
   config_json?: string;
   credential_ref?: string | null;

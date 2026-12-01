@@ -1,0 +1,125 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { cleanup, render, submitFormAsync, type } from "../../test/render";
+import type { SourceSummary } from "../shared/types";
+import { EditSourceDialog } from "./EditSourceDialog";
+
+const realFetch = globalThis.fetch;
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = realFetch;
+});
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+interface Call {
+  url: string;
+  method: string;
+  body?: unknown;
+}
+
+function stubFetch(response: { status?: number; body?: unknown } = {}): Call[] {
+  const calls: Call[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return json(response.body ?? source(), response.status ?? 200);
+  }) as typeof fetch;
+  return calls;
+}
+
+function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
+  return {
+    id: "src_1",
+    name: "home-vault",
+    kind: "vaultwarden",
+    baseUrl: "https://vault.example.com/",
+    enabled: true,
+    decryptable: true,
+    freshness: { mode: "op", syncedAt: null },
+    refreshTtlMs: null,
+    maxConcurrent: 4,
+    lastError: null,
+    credentialRef: null,
+    config: { email: "ops@example.com", hasMasterPassword: true },
+    status: "ready",
+    createdAt: "2026-11-29T00:00:00.000Z",
+    updatedAt: "2026-11-29T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function renderDialog(
+  options: { source?: SourceSummary; onClose?: () => void; onSaved?: () => void } = {},
+) {
+  return render(
+    <EditSourceDialog
+      open
+      source={options.source ?? source()}
+      onClose={options.onClose ?? (() => {})}
+      onSaved={options.onSaved ?? (() => {})}
+    />,
+  );
+}
+
+describe("EditSourceDialog", () => {
+  test("starts from the row's current name and patches only that name", async () => {
+    const calls = stubFetch();
+    let saved = 0;
+    const { container } = renderDialog({ onSaved: () => (saved += 1) });
+
+    expect(document.querySelector<HTMLInputElement>("#source-rename")?.value).toBe("home-vault");
+
+    type("#source-rename", "home-vault-2");
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "/api/sources/src_1",
+      method: "PATCH",
+      body: { name: "home-vault-2" },
+    });
+    expect(saved).toBe(1);
+  });
+
+  test("a name the server would refuse is caught before the request", async () => {
+    const calls = stubFetch();
+    const { container } = renderDialog();
+
+    type("#source-rename", "Not_Valid");
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(0);
+    expect(document.querySelector(".form-error")?.textContent).toContain("lowercase letters");
+  });
+
+  test("a taken name is reported with the server's own wording", async () => {
+    stubFetch({ status: 409, body: { error: 'A source named "taken" already exists.' } });
+    let saved = 0;
+    const { container } = renderDialog({ onSaved: () => (saved += 1) });
+
+    type("#source-rename", "taken");
+    await submitFormAsync(container);
+
+    expect(document.querySelector(".form-error")?.textContent).toContain(
+      'A source named "taken" already exists.',
+    );
+    expect(saved).toBe(0);
+  });
+
+  test("submitting the unchanged name just closes, with no request", async () => {
+    const calls = stubFetch();
+    let closed = 0;
+    const { container } = renderDialog({ onClose: () => (closed += 1) });
+
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(0);
+    expect(closed).toBe(1);
+  });
+});

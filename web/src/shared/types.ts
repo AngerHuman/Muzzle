@@ -569,7 +569,7 @@ export function isBuildTarget(value: string): value is BuildTarget {
  */
 export type SourceConfigSummary = Record<string, unknown>;
 
-/** One external secret source, read-only in M-A (`GET /api/sources`, admin). */
+/** One external secret source (`GET /api/sources`, admin). */
 export interface SourceSummary {
   id: string;
   name: string;
