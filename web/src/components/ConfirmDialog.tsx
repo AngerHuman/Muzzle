@@ -1,4 +1,4 @@
-import { Icon } from "../icons";
+import { Button } from "./Button";
 import { DialogShell } from "./Ui";
 
 interface Props {
@@ -35,23 +35,12 @@ export function ConfirmDialog({
       role="alertdialog"
       actions={
         <div className="dialog__actions">
-          <button
-            className="button button--ghost"
-            type="button"
-            onClick={onClose}
-            disabled={pending}
-          >
+          <Button variant="ghost" onClick={onClose} disabled={pending}>
             Cancel
-          </button>
-          <button
-            className="button button--danger"
-            type="button"
-            onClick={onConfirm}
-            disabled={pending}
-          >
-            {pending ? <span className="spinner" /> : <Icon name="trash" size={16} />}
+          </Button>
+          <Button variant="danger" icon="trash" loading={pending} onClick={onConfirm}>
             {confirmLabel}
-          </button>
+          </Button>
         </div>
       }
     >

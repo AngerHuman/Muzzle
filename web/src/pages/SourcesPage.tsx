@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
-import { ApiError, apiErrorMessage, listSourceKinds, listSources } from "../api";
-import { AddSourceDialog } from "../components/AddSourceDialog";
-import { SourceItemsDialog } from "../components/SourceItemsDialog";
-import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
-import { formatRelative } from "../format";
-import { Icon } from "../icons";
+import { useCallback, useState } from "react";
 import {
-  isSourceKindDescriptor,
-  isSourceSummary,
-  type SourceKindDescriptor,
-  type SourceSummary,
-} from "../shared/types";
+  apiErrorMessage,
+  apiErrorStatus,
+  listSourceKinds,
+  listSources,
+  MalformedReply,
+} from "../api";
+import { AddSourceDialog } from "../components/AddSourceDialog";
+import { Button } from "../components/Button";
+import { ClipText, DateCell, FlagCell, IdentityCell, TokenBadge } from "../components/cells";
+import { type Column, DataTable } from "../components/DataTable";
+import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
+import { SourceItemsDialog } from "../components/SourceItemsDialog";
+import { EmptyState, PageHeader } from "../components/Ui";
+import { useAsync } from "../hooks/useAsync";
+import { isSourceKindDescriptor, isSourceSummary, type SourceSummary } from "../shared/types";
 
 /**
  * External secret sources.
@@ -23,79 +27,147 @@ import {
  * the create dialog instead of degrading into an empty, unsubmittable form.
  */
 export function SourcesPage() {
-  const [sources, setSources] = useState<SourceSummary[] | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [kinds, setKinds] = useState<SourceKindDescriptor[]>([]);
-  const [kindsError, setKindsError] = useState<string | null>(null);
-  const [kindsLoading, setKindsLoading] = useState(true);
   const [addOpen, setAddOpen] = useState(false);
   const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-
-    try {
+  const {
+    data: sources,
+    error,
+    loading,
+    reload: reloadSources,
+  } = useAsync(
+    useCallback(async () => {
       const rows = await listSources();
       const valid = rows.filter(isSourceSummary);
       if (rows.length > 0 && valid.length === 0) {
         // A malformed list is not an empty one: say so instead of claiming
         // "no sources configured".
-        setError("The source list came back malformed.");
-        return;
+        throw new MalformedReply("The source list came back malformed.");
       }
-      setSources(valid);
-    } catch (loadError) {
-      // With MUZZLE_SOURCES off the whole route tree is unregistered, so the
-      // list 404s too. Explain the capability instead of showing "Not found."
-      setError(
-        loadError instanceof ApiError && loadError.status === 404
-          ? "The gateway does not expose the sources API (404). Enable the sources feature (MUZZLE_SOURCES) or use a newer server build."
-          : apiErrorMessage(loadError, "The source list is unavailable."),
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      return valid;
+    }, []),
+    { fallback: "The source list is unavailable.", mapError: sourceListError },
+  );
 
-  const loadKinds = useCallback(async () => {
-    setKindsLoading(true);
-    try {
+  /**
+   * The create form is built from these descriptors, so a reply that cannot be
+   * used is an error with its own text, not an empty form.
+   */
+  const {
+    data: kinds,
+    error: kindsError,
+    loading: kindsLoading,
+    reload: reloadKinds,
+  } = useAsync(
+    useCallback(async () => {
       const rows = await listSourceKinds();
       const valid = rows.filter(isSourceKindDescriptor);
-      setKinds(valid);
       if (rows.length === 0) {
-        setKindsError(
+        throw new MalformedReply(
           "The gateway publishes no source kinds, so adding sources is unavailable here.",
         );
-      } else if (valid.length === 0) {
-        // Mirror the list handler: an all-invalid reply is malformed, not empty.
-        setKindsError("The server's source kinds came back malformed.");
-      } else {
-        // Keep the usable descriptors; a partially broken reply must not hide
-        // the kinds that are still valid.
-        setKindsError(null);
       }
-    } catch (kindsFailure) {
-      setKinds([]);
-      setKindsError(
-        kindsFailure instanceof ApiError && kindsFailure.status === 404
-          ? "Adding sources is unavailable: GET /api/sources/kinds returned 404. The gateway's sources feature is disabled or the server predates the source-kinds endpoint; enable MUZZLE_SOURCES or upgrade the gateway."
-          : apiErrorMessage(kindsFailure, "The source kinds could not be loaded."),
-      );
-    } finally {
-      setKindsLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    void loadKinds();
-  }, [load, loadKinds]);
+      if (valid.length === 0) {
+        // Mirror the list handler: an all-invalid reply is malformed, not empty.
+        throw new MalformedReply("The server's source kinds came back malformed.");
+      }
+      return valid;
+    }, []),
+    {
+      fallback: "The source kinds could not be loaded.",
+      mapError: sourceKindsError,
+      // Nothing to describe until the create form is on screen, and with
+      // MUZZLE_SOURCES off this endpoint 404s on every visit for nothing.
+      enabled: addOpen,
+    },
+  );
 
   const shown = sources ?? [];
   const enabled = shown.filter((source) => source.enabled).length;
+
+  const columns: Column<SourceSummary>[] = [
+    {
+      key: "source",
+      header: "Source",
+      render: (source) => <IdentityCell icon="server" name={source.name} id={source.id} />,
+    },
+    {
+      key: "kind",
+      header: "Kind",
+      render: (source) => <span className="mono-muted">{source.kind}</span>,
+    },
+    {
+      key: "enabled",
+      header: "Enabled",
+      headerClassName: "th-mode",
+      headerTitle: "Ops may use this source",
+      className: "td-mode",
+      render: (source) => <FlagCell label="Enabled" on={source.enabled} />,
+    },
+    {
+      key: "decryptable",
+      header: "Decryptable",
+      headerClassName: "th-mode",
+      headerTitle: "The source could be read at the last sync or probe",
+      className: "td-mode",
+      render: (source) => <FlagCell label="Decryptable" on={source.decryptable} />,
+    },
+    {
+      key: "status",
+      header: "Status",
+      render: (source) => <span className="mono-muted">{source.status}</span>,
+    },
+    {
+      key: "synced",
+      header: "Last sync",
+      render: (source) =>
+        source.freshness.syncedAt ? (
+          <DateCell at={source.freshness.syncedAt} plain />
+        ) : (
+          <span className="mono-muted">never</span>
+        ),
+    },
+    {
+      key: "lastError",
+      header: "Last error",
+      render: (source) =>
+        source.lastError ? (
+          <ClipText text={source.lastError} max={80} />
+        ) : (
+          <span className="mono-muted">—</span>
+        ),
+    },
+    {
+      key: "credential",
+      header: "Credential",
+      render: (source) =>
+        source.credentialRef ? (
+          <TokenBadge icon="key" title="Environment variable name">
+            {source.credentialRef}
+          </TokenBadge>
+        ) : (
+          <span className="mono-muted">—</span>
+        ),
+    },
+    {
+      key: "bind",
+      header: "Items",
+      headerClassName: "th-mode",
+      className: "td-actions",
+      render: (source) => (
+        <Button
+          variant="quiet"
+          size="small"
+          icon="key"
+          onClick={() => setBindTarget(source)}
+          disabled={!source.enabled || !source.decryptable}
+          title="List this source's items and bind one"
+        >
+          Bind
+        </Button>
+      ),
+    },
+  ];
 
   return (
     <div className="page">
@@ -105,172 +177,67 @@ export function SourcesPage() {
         description="Where bound secrets actually live. The gateway keeps the policy, the source keeps the value."
         actions={
           <>
-            <button
-              className="button button--primary button--small"
-              type="button"
-              onClick={() => setAddOpen(true)}
-            >
-              <Icon name="plus" size={14} />
+            <Button size="small" icon="plus" onClick={() => setAddOpen(true)}>
               Add source
-            </button>
-            <button
-              className="button button--quiet button--small"
-              type="button"
-              onClick={() => void load()}
+            </Button>
+            <Button
+              variant="quiet"
+              size="small"
+              icon="refresh"
+              onClick={reloadSources}
               disabled={loading}
             >
-              <Icon name="refresh" size={14} />
               Refresh
-            </button>
+            </Button>
           </>
         }
       />
 
-      <section className="panel">
-        <div className="panel__head">
-          <div className="panel__title">
-            Configured sources
-            <span className="count-pill">{sources ? shown.length : "—"}</span>
-          </div>
-        </div>
+      <Panel>
+        <PanelHead title="Configured sources" count={sources ? shown.length : "—"} />
 
         {error ? (
-          <div className="panel__padded">
-            <InlineError
-              message={shown.length > 0 ? `${error} Showing the last successful read.` : error}
-              onRetry={() => void load()}
-            />
-          </div>
+          <PanelError message={error} onRetry={reloadSources} stale={shown.length > 0} />
         ) : null}
 
-        <div className="table-wrap">
-          <table className="data-table sources-table">
-            <thead>
-              <tr>
-                <th>Source</th>
-                <th>Kind</th>
-                <th className="th-mode" title="Ops may use this source">
-                  Enabled
-                </th>
-                <th className="th-mode" title="The source could be read at the last sync or probe">
-                  Decryptable
-                </th>
-                <th>Status</th>
-                <th>Last sync</th>
-                <th>Last error</th>
-                <th>Credential</th>
-                <th className="th-mode">Items</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading && !sources ? (
-                <TableLoading columns={9} rows={4} />
-              ) : shown.length > 0 ? (
-                shown.map((source) => (
-                  <tr key={source.id}>
-                    <td>
-                      <div className="exclave-cell">
-                        <span className="exclave-cell__icon">
-                          <Icon name="server" size={17} />
-                        </span>
-                        <span className="exclave-cell__copy">
-                          <span className="exclave-cell__name">{source.name}</span>
-                          <span className="exclave-cell__id">{source.id}</span>
-                        </span>
-                      </div>
-                    </td>
-                    <td>
-                      <span className="mono-muted">{source.kind}</span>
-                    </td>
-                    <FlagState label="Enabled" on={source.enabled} />
-                    <FlagState label="Decryptable" on={source.decryptable} />
-                    <td>
-                      <span className="mono-muted">{source.status}</span>
-                    </td>
-                    <td>
-                      {source.freshness.syncedAt ? (
-                        <span
-                          className="date-cell date-cell--plain"
-                          title={source.freshness.syncedAt}
-                        >
-                          {formatRelative(source.freshness.syncedAt)}
-                        </span>
-                      ) : (
-                        <span className="mono-muted">never</span>
-                      )}
-                    </td>
-                    <td>{errorCell(source)}</td>
-                    <td>
-                      {source.credentialRef ? (
-                        <span className="token-badge" title="Environment variable name">
-                          <Icon name="key" size={11} />
-                          {source.credentialRef}
-                        </span>
-                      ) : (
-                        <span className="mono-muted">—</span>
-                      )}
-                    </td>
-                    <td>
-                      <button
-                        className="button button--quiet button--small"
-                        type="button"
-                        onClick={() => setBindTarget(source)}
-                        disabled={!source.enabled || !source.decryptable}
-                        title="List this source's items and bind one"
-                      >
-                        <Icon name="key" size={12} />
-                        Bind
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={9}>
-                    {/* With an error the panel above already says what is wrong. */}
-                    {!error ? (
-                      <EmptyState
-                        icon="server"
-                        title="No sources configured"
-                        description="Connect an external store to bind its items as policy rows, or configure sources through the API."
-                        action={
-                          <button
-                            className="button button--primary button--small"
-                            type="button"
-                            onClick={() => setAddOpen(true)}
-                          >
-                            <Icon name="plus" size={14} />
-                            Add source
-                          </button>
-                        }
-                      />
-                    ) : null}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <DataTable
+          tableClassName="sources-table"
+          columns={columns}
+          rows={shown}
+          rowKey={(source) => source.id}
+          loading={loading && !sources}
+          empty={
+            /* With an error the panel above already says what is wrong. */
+            !error ? (
+              <EmptyState
+                icon="server"
+                title="No sources configured"
+                description="Connect an external store to bind its items as policy rows, or configure sources through the API."
+                action={
+                  <Button size="small" icon="plus" onClick={() => setAddOpen(true)}>
+                    Add source
+                  </Button>
+                }
+              />
+            ) : null
+          }
+        />
 
-        <div className="panel__foot">
-          <span>
-            {enabled} of {shown.length} enabled
-          </span>
-          <span className="panel__foot-note">
-            <Icon name="lock" size={12} />
-            Values stay in the source; the console shows presence and health only.
-          </span>
-        </div>
-      </section>
+        <PanelFoot
+          left={`${enabled} of ${shown.length} enabled`}
+          icon="lock"
+          note="Values stay in the source; the console shows presence and health only."
+        />
+      </Panel>
 
       <AddSourceDialog
         open={addOpen}
-        kinds={kinds}
+        kinds={kinds ?? []}
         kindsError={kindsError}
         kindsLoading={kindsLoading}
         onClose={() => setAddOpen(false)}
-        onCreated={() => void load()}
-        onRetryKinds={() => void loadKinds()}
+        onCreated={reloadSources}
+        onRetryKinds={reloadKinds}
       />
 
       <SourceItemsDialog
@@ -279,35 +246,30 @@ export function SourcesPage() {
         onClose={() => setBindTarget(null)}
         onBound={() => {
           setBindTarget(null);
-          void load();
+          reloadSources();
         }}
       />
     </div>
   );
 }
 
-/** Enabled/decryptable as the same tick the secrets table uses for modes. */
-function FlagState({ label, on }: { label: string; on: boolean }) {
-  return (
-    <td className="td-mode">
-      <span className={`mode-state ${on ? "mode-state--on" : "mode-state--off"}`}>
-        <span className="visually-hidden">{label}: </span>
-        {on ? <Icon name="check" size={13} /> : <span aria-hidden="true">—</span>}
-        <span>{on ? "On" : "Off"}</span>
-      </span>
-    </td>
-  );
+/**
+ * With MUZZLE_SOURCES off the whole route tree is unregistered, so the list
+ * 404s too: explain the capability instead of showing "Not found."
+ */
+function sourceListError(cause: unknown): string {
+  if (cause instanceof MalformedReply) return cause.message;
+  if (apiErrorStatus(cause) === 404) {
+    return "The gateway does not expose the sources API (404). Enable the sources feature (MUZZLE_SOURCES) or use a newer server build.";
+  }
+  return apiErrorMessage(cause, "The source list is unavailable.");
 }
 
-/** Last error verbatim (it is already sanitized upstream), clipped to the cell. */
-function errorCell(source: SourceSummary) {
-  if (!source.lastError) return <span className="mono-muted">—</span>;
-
-  const text = source.lastError;
-  const summary = text.length > 80 ? `${text.slice(0, 80)}…` : text;
-  return (
-    <span className="mono-muted" title={text}>
-      {summary}
-    </span>
-  );
+/** Same 404 story for the descriptors that build the create form. */
+function sourceKindsError(cause: unknown): string {
+  if (cause instanceof MalformedReply) return cause.message;
+  if (apiErrorStatus(cause) === 404) {
+    return "Adding sources is unavailable: GET /api/sources/kinds returned 404. The gateway's sources feature is disabled or the server predates the source-kinds endpoint; enable MUZZLE_SOURCES or upgrade the gateway.";
+  }
+  return apiErrorMessage(cause, "The source kinds could not be loaded.");
 }

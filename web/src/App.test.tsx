@@ -1,0 +1,201 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { act } from "react";
+import { cleanup, click, render } from "../test/render";
+import { installStubWebSocket, restoreStubs } from "../test/stub-websocket";
+import { App } from "./App";
+import { UNAUTHORIZED_EVENT } from "./api";
+import type { SessionUser } from "./shared/types";
+
+const realFetch = globalThis.fetch;
+const realPath = window.location.pathname;
+
+afterEach(() => {
+  cleanup();
+  restoreStubs();
+  globalThis.fetch = realFetch;
+  window.history.replaceState(null, "", realPath);
+});
+
+const USER: SessionUser = { name: "Ops", role: "owner" };
+
+interface Call {
+  path: string;
+  method: string;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+/**
+ * REST stub for the shell. `session: null` answers 401, which is how the server
+ * says "not signed in"; `logoutFails` makes POST /api/auth/logout fail with a
+ * status (a refusal, not an unreachable server).
+ */
+function stubApi({
+  session = USER as SessionUser | null,
+  logoutFails = false,
+  mock = false,
+}: {
+  session?: SessionUser | null;
+  logoutFails?: boolean;
+  mock?: boolean;
+} = {}): Call[] {
+  const calls: Call[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    const method = init?.method ?? "GET";
+    calls.push({ path: url.pathname, method });
+
+    if (url.pathname === "/api/auth/session") {
+      if (!session) return json({ error: "unauthenticated" }, 401);
+      return json({ authenticated: true, user: session, expiresAt: "2027-01-01T00:00:00.000Z" });
+    }
+    if (url.pathname === "/api/health") return json({ ok: true, mock });
+    if (url.pathname === "/api/auth/logout" && method === "POST") {
+      return logoutFails
+        ? json({ error: "The session store is unavailable." }, 500)
+        : json({ ok: true });
+    }
+    if (url.pathname === "/api/exclaves") return json([]);
+    return json({ error: "not found" }, 404);
+  }) as typeof fetch;
+
+  return calls;
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function text(): string {
+  return document.body.textContent ?? "";
+}
+
+function bootScreen(): boolean {
+  return document.querySelector(".boot") !== null;
+}
+
+function loginForm(): boolean {
+  return document.querySelector(".login-form") !== null;
+}
+
+async function mount(): Promise<void> {
+  render(<App />);
+  await settle();
+}
+
+describe("App shell", () => {
+  test("the boot screen covers the session probe, then the shell takes over", async () => {
+    stubApi();
+    installStubWebSocket();
+    render(<App />);
+
+    // Before the session answers there is no page yet, and the title is the
+    // pre-auth default rather than a page the app has not rendered.
+    expect(bootScreen()).toBe(true);
+    expect(document.title).toBe("Sign in · Muzzle");
+
+    await settle();
+
+    expect(bootScreen()).toBe(false);
+    expect(document.title).toBe("Exclaves · Muzzle");
+    expect(text()).toContain("Issued exclaves");
+  });
+
+  test("an anonymous session lands on the pairing form", async () => {
+    stubApi({ session: null });
+    installStubWebSocket();
+    await mount();
+
+    expect(loginForm()).toBe(true);
+    expect(document.title).toBe("Sign in · Muzzle");
+    expect(text()).toContain("Sign in with a pairing code");
+  });
+
+  test("the URL picks the page, the title and the active nav item", async () => {
+    stubApi();
+    installStubWebSocket();
+    window.history.replaceState(null, "", "/logs");
+    await mount();
+
+    expect(document.title).toBe("Logs · Muzzle");
+    expect(text()).toContain("Recent ops");
+    const active = document.querySelector(".nav-item.is-active");
+    expect(active?.getAttribute("href")).toBe("/logs");
+  });
+
+  test("an unknown path falls back to the exclaves page", async () => {
+    stubApi();
+    installStubWebSocket();
+    window.history.replaceState(null, "", "/nope");
+    await mount();
+
+    expect(document.title).toBe("Exclaves · Muzzle");
+    expect(window.location.pathname).toBe("/exclaves");
+  });
+
+  test("UNAUTHORIZED_EVENT drops the shell and moves the URL to /login", async () => {
+    stubApi();
+    installStubWebSocket();
+    window.history.replaceState(null, "", "/secrets");
+    await mount();
+    expect(loginForm()).toBe(false);
+
+    act(() => {
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    });
+    await settle();
+
+    expect(loginForm()).toBe(true);
+    expect(window.location.pathname).toBe("/login");
+    expect(document.title).toBe("Sign in · Muzzle");
+  });
+
+  test("signing out returns to the form and says the session ended", async () => {
+    const calls = stubApi();
+    installStubWebSocket();
+    await mount();
+
+    click("button[aria-label='Sign out']");
+    await settle();
+
+    expect(calls.some((call) => call.path === "/api/auth/logout" && call.method === "POST")).toBe(
+      true,
+    );
+    expect(loginForm()).toBe(true);
+    expect(text()).toContain("Signed out");
+    expect(text()).toContain("Your gateway session has ended.");
+  });
+
+  test("a logout the gateway refused does not claim the session ended", async () => {
+    stubApi({ logoutFails: true });
+    installStubWebSocket();
+    await mount();
+
+    click("button[aria-label='Sign out']");
+    await settle();
+
+    expect(loginForm()).toBe(true);
+    expect(text()).toContain("Sign out failed");
+    expect(text()).toContain("The gateway did not confirm it.");
+    expect(text()).not.toContain("Your gateway session has ended.");
+  });
+
+  test("the mock badge follows the health answer, not the build", async () => {
+    stubApi({ mock: true });
+    installStubWebSocket();
+    await mount();
+
+    expect(text()).toContain("Mock API");
+
+    cleanup();
+    stubApi({ mock: false });
+    installStubWebSocket();
+    await mount();
+    expect(document.querySelector(".env-pill")).toBeNull();
+  });
+});

@@ -34,9 +34,26 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The server answered, but not in a shape the page can use (a list of rows
+ * where none is a row). A page throws this from its read so the failure can be
+ * stated as its own kind of wrong instead of degrading into an empty list.
+ */
+export class MalformedReply extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MalformedReply";
+  }
+}
+
 /** One place to turn an API failure into a display message. */
 export function apiErrorMessage(cause: unknown, fallback: string): string {
   return cause instanceof ApiError ? cause.message : fallback;
+}
+
+/** The HTTP status a failure came with, or `null` when there was no answer. */
+export function apiErrorStatus(cause: unknown): number | null {
+  return cause instanceof ApiError ? cause.status : null;
 }
 
 export interface SessionResponse {

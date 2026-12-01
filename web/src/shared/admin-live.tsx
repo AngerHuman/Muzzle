@@ -78,6 +78,8 @@ export function mergeExclave(
 export function AdminLiveProvider({ children }: { children: ReactNode }) {
   const [exclaves, setExclaves] = useState<ExclaveRecord[] | null>(null);
   const [phase, setPhase] = useState<AdminPhase>("connecting");
+  /** True once a snapshot has been applied: from then on REST may not seed. */
+  const sawSnapshot = useRef(false);
   const phaseRef = useRef<AdminPhase>("connecting");
   const handleRef = useRef<AdminEventsHandle | null>(null);
   const listeners = useRef(new Set<(event: AdminEvent) => void>());
@@ -85,6 +87,17 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
 
   const notify = useCallback((event: AdminEvent): void => {
     for (const listener of listeners.current) listener(event);
+  }, []);
+
+  /**
+   * The feed is not usable. `connecting` is only the first attempt still in
+   * flight — a cold start against a dead socket would otherwise say
+   * "Connecting…" forever, long after REST painted the table.
+   */
+  const markDegraded = useCallback(() => {
+    if (phaseRef.current === "degraded") return;
+    phaseRef.current = "degraded";
+    setPhase("degraded");
   }, []);
 
   useEffect(() => {
@@ -107,6 +120,7 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
             notify(event);
             return;
           }
+          sawSnapshot.current = true;
           phaseRef.current = "live";
           setPhase("live");
           setExclaves(rows);
@@ -144,13 +158,14 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
       },
       onStatus(live) {
         // An open socket is not a baseline: only a snapshot claims `live`.
+        // A closed one is not usable, whether or not a snapshot ever arrived.
         if (live) return;
-        if (phaseRef.current === "live") {
-          phaseRef.current = "degraded";
-          setPhase("degraded");
-        }
+        markDegraded();
       },
       onReconnectAttempt(attempt) {
+        // An attempt means the previous one failed. Without this a cold start
+        // with an unreachable hub stays "connecting" until the tab is closed.
+        markDegraded();
         // A refused upgrade (expired session) and a network failure look the
         // same to a browser socket. Every third attempt, ask REST — a 401
         // there dispatches UNAUTHORIZED_EVENT and the app leaves for /login.
@@ -162,7 +177,7 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
       handleRef.current = null;
       handle.close();
     };
-  }, [notify]);
+  }, [notify, markDegraded]);
 
   const isLive = useCallback((): boolean => phaseRef.current === "live", []);
 
@@ -183,9 +198,11 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const seed = useCallback((rows: ExclaveRecord[]): void => {
-    // Apply-time guard: a REST response assembled before the first snapshot
-    // must not roll that snapshot back once the hub owns the table.
-    if (phaseRef.current === "live") return;
+    // A REST read is a cold start and nothing else: once the hub has sent a
+    // snapshot, its table is the truth. The phase is not enough of a guard —
+    // a degraded socket still owns the table, and a late REST answer arriving
+    // then would replace it with an older fleet.
+    if (sawSnapshot.current) return;
     setExclaves(rows);
   }, []);
 

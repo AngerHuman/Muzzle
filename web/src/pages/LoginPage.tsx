@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { ApiError, redeemPairCode } from "../api";
+import { apiErrorMessage, apiErrorStatus, redeemPairCode } from "../api";
+import { Button } from "../components/Button";
 import { Icon, LogoMark } from "../icons";
 import type { SessionUser } from "../shared/types";
 
@@ -58,19 +59,22 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
       const { user } = await redeemPairCode(digits);
       onAuthenticated(user);
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 429) {
+      const status = apiErrorStatus(cause);
+      if (status === 429) {
         setError("Too many attempts. Wait a minute and try a new code.");
-      } else if (cause instanceof ApiError && cause.status === 401) {
+      } else if (status === 401) {
         // A wrong guess does NOT spend the issued code (only an exact match
-        // consumes it), so a typo can simply be retried within the budget.
+        // consumes it), so a typo can simply be retried within the budget:
+        // the digits stay in the field and get corrected in place.
         setError(
           "Wrong code, or it expired. Check the digits — a fresh code is in the server banner.",
         );
-      } else if (cause instanceof ApiError) {
-        setError(cause.message);
+        return;
       } else {
-        setError("Sign-in failed. Is the server reachable?");
+        setError(apiErrorMessage(cause, "Sign-in failed. Is the server reachable?"));
       }
+      // Anything else (throttled, unreachable) is not a typo: the code is
+      // either spent for this minute or never arrived, so clear the field.
       setDigits("");
     } finally {
       setSubmitting(false);
@@ -181,13 +185,9 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               </div>
             ) : null}
 
-            <button
-              className="button button--primary login-form__submit"
-              type="submit"
-              disabled={!canSubmit}
-            >
+            <Button type="submit" className="login-form__submit" disabled={!canSubmit}>
               Sign in
-            </button>
+            </Button>
           </form>
 
           <ol className="login-steps">

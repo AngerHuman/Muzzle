@@ -157,7 +157,9 @@ describe("SourcesPage", () => {
     const calls = stubSources([source()]);
     const { container } = await renderPage();
 
-    expect(calls.map((call) => call.url)).toEqual(["/api/sources", "/api/sources/kinds"]);
+    // The descriptors for the create form are not needed to paint the table,
+    // so a plain visit asks for the list only.
+    expect(calls.map((call) => call.url)).toEqual(["/api/sources"]);
     const row = container.querySelector("tbody tr");
     const text = row?.textContent ?? "";
     expect(text).toContain("home-vault");
@@ -165,6 +167,18 @@ describe("SourcesPage", () => {
     expect(text).toContain("3h ago");
     // Current vaultwarden rows have no credential reference.
     expect(row?.querySelector(".token-badge")).toBeNull();
+  });
+
+  test("the create form's descriptors are read when it opens, not before", async () => {
+    const calls = stubSources([source()]);
+    const { container } = await renderPage();
+
+    expect(calls.map((call) => call.url)).not.toContain("/api/sources/kinds");
+
+    await openAddDialog(container);
+    expect(calls.map((call) => call.url)).toContain("/api/sources/kinds");
+    expect(document.body.textContent).toContain("home-vault");
+    expect(container.querySelector(".panel")).not.toBeNull();
   });
 
   test("a legacy row still shows its environment-variable credential name", async () => {

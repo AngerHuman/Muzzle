@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, listExclaveSessions } from "../api";
-import { formatBytes, formatDate, formatRelative, tokenSuffix } from "../format";
+import { apiErrorMessage, listExclaveSessions } from "../api";
+import { formatBytes, formatDate, formatRelative, isoOf, tokenSuffix } from "../format";
 import { Icon } from "../icons";
 import { useAdminLive } from "../shared/admin-live";
 import {
@@ -12,6 +12,7 @@ import {
   isExclaveRecord,
   isExclaveSession,
 } from "../shared/types";
+import { Button } from "./Button";
 import { DialogShell } from "./Ui";
 
 interface Props {
@@ -33,6 +34,8 @@ const PRESENCE_LABELS: Record<string, string> = {
 
 /** Same page size as the REST endpoint and the hub snapshot. */
 const SESSION_CAP = 100;
+/** Rows the detail dialog has space for; the rest are counted, not hidden. */
+const SESSION_ROWS = 10;
 
 function upsertSession(
   current: ExclaveSession[] | null,
@@ -127,9 +130,7 @@ export function ExclaveDetailDialog({
       })
       .catch((error: unknown) => {
         if (sequence !== readSeq.current) return;
-        setSessionsError(
-          error instanceof ApiError ? error.message : "The session history is unavailable.",
-        );
+        setSessionsError(apiErrorMessage(error, "The session history is unavailable."));
       });
   }, [exclaveId, live]);
 
@@ -169,27 +170,18 @@ export function ExclaveDetailDialog({
         <div className="dialog__actions dialog__actions--split">
           <span className="detail-dialog__id mono-muted">{exclave.id}</span>
           <span className="dialog__actions">
-            <button
-              className="button button--ghost"
-              type="button"
+            <Button
+              variant="ghost"
+              icon="download"
+              loading={downloading}
+              disabled={exclave.status === "revoked"}
               onClick={() => onDownload(exclave)}
-              disabled={downloading || exclave.status === "revoked"}
             >
-              {downloading ? (
-                <span className="spinner spinner--tiny" />
-              ) : (
-                <Icon name="download" size={15} />
-              )}
               Download
-            </button>
-            <button
-              className="button button--danger"
-              type="button"
-              onClick={() => onDelete(exclave)}
-            >
-              <Icon name="trash" size={15} />
+            </Button>
+            <Button variant="danger" icon="trash" onClick={() => onDelete(exclave)}>
               Delete
-            </button>
+            </Button>
           </span>
         </div>
       }
@@ -221,7 +213,7 @@ export function ExclaveDetailDialog({
           </span>
         </MetaItem>
         <MetaItem label="Created">
-          <span title={new Date(exclave.createdAt).toISOString()}>
+          <span title={isoOf(exclave.createdAt) ?? exclave.createdAt}>
             {formatDate(exclave.createdAt)} · {formatRelative(exclave.createdAt)}
           </span>
         </MetaItem>
@@ -261,7 +253,7 @@ export function ExclaveDetailDialog({
                 </tr>
               </thead>
               <tbody>
-                {sessions.slice(0, 10).map((session) => (
+                {sessions.slice(0, SESSION_ROWS).map((session) => (
                   <tr key={session.id}>
                     <td>
                       <span title={session.connectedAt}>{formatRelative(session.connectedAt)}</span>
@@ -302,6 +294,11 @@ export function ExclaveDetailDialog({
             </table>
           </div>
         )}
+        {sessions && sessions.length > SESSION_ROWS ? (
+          <p className="detail-sessions__empty">
+            Showing the {SESSION_ROWS} most recent of {sessions.length} sessions.
+          </p>
+        ) : null}
       </div>
     </DialogShell>
   );

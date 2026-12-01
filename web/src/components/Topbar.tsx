@@ -1,4 +1,5 @@
 import { Icon } from "../icons";
+import { IconButton } from "./Button";
 
 export function Topbar({
   title,
@@ -12,14 +13,13 @@ export function Topbar({
   return (
     <header className="topbar">
       <div className="topbar__left">
-        <button
-          className="icon-button topbar__menu"
-          type="button"
+        <IconButton
+          className="topbar__menu"
+          icon="menu"
+          size={19}
+          label="Open navigation"
           onClick={onOpenMenu}
-          aria-label="Open navigation"
-        >
-          <Icon name="menu" size={19} />
-        </button>
+        />
         <div className="breadcrumb" aria-current="page">
           <span className="breadcrumb__root">Console</span>
           <span className="breadcrumb__sep">/</span>
@@ -31,7 +31,7 @@ export function Topbar({
         {mockApi ? (
           <span className="env-pill" title="Mock API · in-memory data">
             <span className="status-dot status-dot--pulse" />
-            <span className="env-pill__label">Mock API</span>
+            <span>Mock API</span>
           </span>
         ) : null}
         <span className="topbar__chat">

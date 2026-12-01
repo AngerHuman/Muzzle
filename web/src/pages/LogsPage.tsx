@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, listLogs } from "../api";
-import { EmptyState, InlineError, PageHeader, TableLoading } from "../components/Ui";
-import { formatDate, formatRelative } from "../format";
-import { Icon } from "../icons";
+import { apiErrorMessage, listLogs } from "../api";
+import { Button } from "../components/Button";
+import { DateCell, IdentityCell } from "../components/cells";
+import { type Column, DataTable } from "../components/DataTable";
+import { Panel, PanelError, PanelHead, PanelPadded } from "../components/Panel";
+import { SelectWrap } from "../components/SelectWrap";
+import { EmptyState, PageHeader, PhasePill } from "../components/Ui";
 import { useAdminLive } from "../shared/admin-live";
 import { isOpLogEntry, type OpLogEntry, type OpLogStatus } from "../shared/types";
 
@@ -101,10 +104,15 @@ export function LogsPage() {
           return;
         }
         const page = valid.slice(0, PAGE_LIMIT);
-        const more = valid.length > PAGE_LIMIT;
+        // Paging is decided by what the server sent, not by what survived the
+        // shape check: one malformed row must not hide the pages behind it.
+        const more = rows.length > PAGE_LIMIT;
 
         if (mode === "baseline") {
-          const newest = page[0]?.id ?? 0;
+          // The page's own newest id, not `page[0]`: the filter below keeps
+          // tail rows *newer* than the page, and that must not depend on the
+          // order the server happened to send (ids are monotonic, not sorted).
+          const newest = page.reduce((max, entry) => Math.max(max, entry.id), 0);
           setLogs((current) => {
             const tail = (current ?? []).filter((entry) => entry.id > newest);
             return mergeEntries(tail, page);
@@ -116,9 +124,7 @@ export function LogsPage() {
         setError(null);
       } catch (readError) {
         if (sequence !== gen.current) return;
-        setError(
-          readError instanceof ApiError ? readError.message : "The log history is unavailable.",
-        );
+        setError(apiErrorMessage(readError, "The log history is unavailable."));
       } finally {
         if (sequence === gen.current) {
           setLoading(false);
@@ -220,13 +226,11 @@ export function LogsPage() {
         }
         const page = valid.slice(0, PAGE_LIMIT);
         setLogs((prev) => mergeEntries(prev ?? [], page));
-        setHasMore(valid.length > PAGE_LIMIT);
+        setHasMore(rows.length > PAGE_LIMIT);
       })
       .catch((readError: unknown) => {
         if (sequence !== gen.current) return;
-        setError(
-          readError instanceof ApiError ? readError.message : "Older entries are unavailable.",
-        );
+        setError(apiErrorMessage(readError, "Older entries are unavailable."));
       })
       .finally(() => {
         if (sequence === gen.current) setPaging(false);
@@ -254,6 +258,54 @@ export function LogsPage() {
 
   const shown = logs ?? [];
 
+  const columns: Column<OpLogEntry>[] = [
+    {
+      key: "time",
+      header: "Time",
+      render: (entry) => <DateCell at={entry.ts} />,
+    },
+    {
+      key: "exclave",
+      header: "Exclave",
+      render: (entry) => (
+        <IdentityCell
+          icon="terminal"
+          name={entry.exclaveName ?? "deleted exclave"}
+          id={entry.exclaveId}
+        />
+      ),
+    },
+    {
+      key: "method",
+      header: "Method",
+      render: (entry) => (
+        <>
+          <span className="mono-muted">{entry.method ?? "—"}</span>
+          {entry.opId !== null ? (
+            <span className="mono-muted mono-muted--dim">#{entry.opId}</span>
+          ) : null}
+        </>
+      ),
+    },
+    {
+      key: "params",
+      header: "Params",
+      className: "col-params",
+      render: (entry) => paramsCell(entry),
+    },
+    {
+      key: "result",
+      header: "Result",
+      render: (entry) => (
+        <span className={`status-pill status-pill--${entry.status}`}>
+          <span className="status-dot" />
+          {entry.status}
+          {entry.errorCode ? ` · ${entry.errorCode}` : null}
+        </span>
+      ),
+    },
+  ];
+
   return (
     <div className="page">
       <PageHeader
@@ -261,171 +313,89 @@ export function LogsPage() {
         title="Logs"
         description="Recent ops requests from exclaves — method, params and outcome. History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored; params are shown as sent, up to 4 KiB."
         actions={
-          <button
-            className="button button--quiet button--small"
-            type="button"
-            onClick={refresh}
-            disabled={loading}
-          >
-            <Icon name="refresh" size={14} />
+          <Button variant="quiet" size="small" icon="refresh" onClick={refresh} disabled={loading}>
             Refresh
-          </button>
+          </Button>
         }
       />
 
-      <section className="panel">
-        <div className="panel__head panel__head--toolbar">
-          <div className="panel__title">
-            Recent ops
-            <span className="count-pill">
-              {logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
-            </span>
-            {phase === "connecting" ? (
-              <span
-                className="status-pill status-pill--offline"
-                title="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
-              >
-                <span className="status-dot" />
-                Connecting…
-              </span>
-            ) : phase === "degraded" ? (
-              <span
-                className="status-pill status-pill--offline"
-                title="The live tail dropped; the table keeps the last read and pages still load over REST."
-              >
-                <span className="status-dot" />
-                Reconnecting…
-              </span>
-            ) : null}
-          </div>
-          <div className="logs-filters">
-            <div className="select-wrap">
-              <select
-                className="select"
-                aria-label="Filter by exclave"
-                value={exclaveFilter}
-                onChange={(event) => changeExclaveFilter(event.target.value)}
-              >
-                <option value="">All exclaves</option>
-                {(exclaves ?? []).map((exclave) => (
-                  <option key={exclave.id} value={exclave.id}>
-                    {exclave.name}
-                  </option>
-                ))}
-              </select>
-              <Icon name="chevron-down" size={14} />
-            </div>
-            <div className="select-wrap">
-              <select
-                className="select"
-                aria-label="Filter by status"
-                value={statusFilter}
-                onChange={(event) => changeStatusFilter(event.target.value as "" | OpLogStatus)}
-              >
-                <option value="">All statuses</option>
-                <option value="ok">ok</option>
-                <option value="err">err</option>
-              </select>
-              <Icon name="chevron-down" size={14} />
-            </div>
-          </div>
-        </div>
-
-        {error ? (
-          <div className="panel__padded">
-            <InlineError
-              message={shown.length > 0 ? `${error} Showing the last successful read.` : error}
-              onRetry={refresh}
+      <Panel>
+        <PanelHead
+          title="Recent ops"
+          count={logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
+          status={
+            <PhasePill
+              phase={phase}
+              connectingTitle="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
+              offlineTitle="The live tail is down; the table keeps the last read and pages still load over REST."
             />
+          }
+          toolbar
+        >
+          <div className="logs-filters">
+            <SelectWrap
+              iconSize={14}
+              aria-label="Filter by exclave"
+              value={exclaveFilter}
+              onChange={(event) => changeExclaveFilter(event.target.value)}
+            >
+              <option value="">All exclaves</option>
+              {(exclaves ?? []).map((exclave) => (
+                <option key={exclave.id} value={exclave.id}>
+                  {exclave.name}
+                </option>
+              ))}
+            </SelectWrap>
+            <SelectWrap
+              iconSize={14}
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(event) => changeStatusFilter(event.target.value as "" | OpLogStatus)}
+            >
+              <option value="">All statuses</option>
+              <option value="ok">ok</option>
+              <option value="err">err</option>
+            </SelectWrap>
           </div>
-        ) : null}
+        </PanelHead>
 
-        <div className="table-wrap">
-          <table className="data-table logs-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Exclave</th>
-                <th>Method</th>
-                <th>Params</th>
-                <th>Result</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading && !logs ? (
-                <TableLoading columns={5} rows={5} />
-              ) : shown.length > 0 ? (
-                shown.map((entry) => (
-                  <tr key={entry.id}>
-                    <td>
-                      <span className="date-cell" title={entry.ts}>
-                        {formatDate(entry.ts)}
-                        <span>{formatRelative(entry.ts)}</span>
-                      </span>
-                    </td>
-                    <td>
-                      <div className="exclave-cell">
-                        <span className="exclave-cell__icon">
-                          <Icon name="terminal" size={17} />
-                        </span>
-                        <span className="exclave-cell__copy">
-                          <span className="exclave-cell__name">
-                            {entry.exclaveName ?? "deleted exclave"}
-                          </span>
-                          <span className="exclave-cell__id">{entry.exclaveId}</span>
-                        </span>
-                      </div>
-                    </td>
-                    <td>
-                      <span className="mono-muted">{entry.method ?? "—"}</span>
-                      {entry.opId !== null ? (
-                        <span className="mono-muted mono-muted--dim">#{entry.opId}</span>
-                      ) : null}
-                    </td>
-                    <td className="col-params">{paramsCell(entry)}</td>
-                    <td>
-                      <span className={`status-pill status-pill--${entry.status}`}>
-                        <span className="status-dot" />
-                        {entry.status}
-                        {entry.errorCode ? ` · ${entry.errorCode}` : null}
-                      </span>
-                    </td>
-                  </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={5}>
-                    {/* With an error the panel above already says what is
-                        wrong; claiming "no ops logged" underneath a failure
-                        would be two stories at once. */}
-                    {!error ? (
-                      <EmptyState
-                        icon="clock"
-                        title="No ops logged yet"
-                        description="When an exclave calls the gateway (secrets.list, secrets.get, secrets.inject), the request shows up here."
-                      />
-                    ) : null}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        {error ? <PanelError message={error} onRetry={refresh} stale={shown.length > 0} /> : null}
+
+        <DataTable
+          tableClassName="logs-table"
+          columns={columns}
+          rows={shown}
+          rowKey={(entry) => String(entry.id)}
+          loading={loading && !logs}
+          loadingRows={5}
+          empty={
+            /* With an error the panel above already says what is wrong;
+               claiming "no ops logged" underneath a failure would be two
+               stories at once. */
+            !error ? (
+              <EmptyState
+                icon="clock"
+                title="No ops logged yet"
+                description="When an exclave calls the gateway (secrets.list, secrets.get, secrets.inject), the request shows up here."
+              />
+            ) : null
+          }
+        />
 
         {hasMore && shown.length < MAX_ROWS ? (
-          <div className="panel__padded">
-            <button
-              className="button button--quiet button--small"
-              type="button"
+          <PanelPadded>
+            <Button
+              variant="quiet"
+              size="small"
+              icon="chevron-down"
+              loading={paging}
               onClick={loadMore}
-              disabled={paging}
             >
-              <Icon name="chevron-down" size={14} />
               {paging ? "Loading…" : "Load older"}
-            </button>
-          </div>
+            </Button>
+          </PanelPadded>
         ) : null}
-      </section>
+      </Panel>
     </div>
   );
 }

@@ -7,7 +7,6 @@ import { Icon, type IconName } from "./icons";
 
 const ALL_NAMES: IconName[] = [
   "alert",
-  "arrow-right",
   "check",
   "check-circle",
   "chevron-down",
@@ -16,7 +15,6 @@ const ALL_NAMES: IconName[] = [
   "edit",
   "exclaves",
   "eye",
-  "eye-off",
   "globe",
   "info",
   "key",
@@ -40,7 +38,6 @@ const ALL_NAMES: IconName[] = [
  */
 const EXPECTED_SHAPES: Record<IconName, { circles: number; rects: number; paths: number }> = {
   alert: { circles: 1, rects: 0, paths: 2 },
-  "arrow-right": { circles: 0, rects: 0, paths: 2 },
   check: { circles: 0, rects: 0, paths: 1 },
   "check-circle": { circles: 1, rects: 0, paths: 1 },
   "chevron-down": { circles: 0, rects: 0, paths: 1 },
@@ -49,7 +46,6 @@ const EXPECTED_SHAPES: Record<IconName, { circles: number; rects: number; paths:
   edit: { circles: 0, rects: 0, paths: 2 },
   exclaves: { circles: 0, rects: 0, paths: 3 },
   eye: { circles: 1, rects: 0, paths: 1 },
-  "eye-off": { circles: 0, rects: 0, paths: 4 },
   globe: { circles: 1, rects: 0, paths: 2 },
   info: { circles: 1, rects: 0, paths: 2 },
   key: { circles: 1, rects: 0, paths: 3 },

@@ -6,7 +6,9 @@ import { Window } from "happy-dom";
  * unaffected (none of them branch on `typeof window`/`document`).
  */
 if (typeof globalThis.document === "undefined") {
-  const window = new Window();
+  // A real URL, not `about:blank`: the shell reads `location.pathname` to pick
+  // a page and writes it back on navigation, and an opaque origin refuses both.
+  const window = new Window({ url: "http://localhost/" });
   const g = globalThis as Record<string, unknown>;
   g.window = window;
   g.document = window.document;

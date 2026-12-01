@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApiError,
+  apiErrorStatus,
   logout as apiLogout,
   fetchHealth,
   fetchSession,
   UNAUTHORIZED_EVENT,
 } from "./api";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar } from "./components/Sidebar";
 import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
 import { Topbar } from "./components/Topbar";
@@ -16,6 +17,14 @@ import { LogsPage } from "./pages/LogsPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import { SourcesPage } from "./pages/SourcesPage";
 import { AdminLiveProvider } from "./shared/admin-live";
+import {
+  isShellRoute,
+  ROUTE_TITLES,
+  type Route,
+  readRoute,
+  type ShellRoute,
+  toAppRoute,
+} from "./shared/routes";
 import type { SessionUser } from "./shared/types";
 import "./index.css";
 
@@ -24,35 +33,6 @@ type AuthState =
   | { status: "anonymous" }
   | { status: "authenticated"; user: SessionUser };
 
-type Route = "/login" | "/exclaves" | "/secrets" | "/sources" | "/logs";
-
-const routeTitles: Record<Exclude<Route, "/login">, string> = {
-  "/exclaves": "Exclaves",
-  "/secrets": "Secrets",
-  "/sources": "Sources",
-  "/logs": "Logs",
-};
-
-function readRoute(): Route {
-  const path = (window.location.pathname.replace(/\/+$/, "") || "/").toLowerCase();
-  if (path === "/secrets") return "/secrets";
-  if (path === "/sources") return "/sources";
-  if (path === "/logs") return "/logs";
-  if (path === "/login") return "/login";
-  return "/exclaves";
-}
-
-/**
- * Maps a navigation click onto the known routes. The known set is derived from
- * `routeTitles`, so a nav item without a title cannot navigate the shell to a
- * route with no page.
- */
-const knownRoutes: readonly string[] = Object.keys(routeTitles);
-
-function toAppRoute(path: string): Route {
-  return knownRoutes.includes(path) ? (path as Route) : "/exclaves";
-}
-
 export function App() {
   const [auth, setAuth] = useState<AuthState>({ status: "checking" });
   const [route, setRoute] = useState<Route>(readRoute);
@@ -60,8 +40,15 @@ export function App() {
   const [mockApi, setMockApi] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastId = useRef(0);
+  /** Auto-dismiss timers by toast id, so a dismissal cancels its own timer. */
+  const toastTimers = useRef(new Map<number, number>());
 
   const dismissToast = useCallback((id: number) => {
+    const timer = toastTimers.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimers.current.delete(id);
+    }
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
@@ -69,10 +56,23 @@ export function App() {
     toastId.current += 1;
     const id = toastId.current;
 
-    setToasts((current) => [...current, { id, title, message, tone }]);
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimers.current.delete(id);
       setToasts((current) => current.filter((toast) => toast.id !== id));
     }, 4_200);
+    toastTimers.current.set(id, timer);
+
+    setToasts((current) => [...current, { id, title, message, tone }]);
+  }, []);
+
+  // Timers outlive a toast that was dismissed by hand, and they would outlive
+  // the app too: clear what is left when the shell goes away.
+  useEffect(() => {
+    const timers = toastTimers.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
   }, []);
 
   const navigate = useCallback((next: Route, options?: { replace?: boolean }) => {
@@ -169,51 +169,79 @@ export function App() {
 
   useEffect(() => {
     const title =
-      auth.status === "authenticated" && route !== "/login"
-        ? `${routeTitles[route]} · Muzzle`
+      auth.status === "authenticated" && isShellRoute(route)
+        ? `${ROUTE_TITLES[route]} · Muzzle`
         : "Sign in · Muzzle";
     document.title = title;
   }, [auth.status, route]);
 
   const handleLogout = useCallback(async () => {
+    let confirmed = true;
     try {
       await apiLogout();
     } catch (error) {
-      if (!(error instanceof ApiError)) {
-        notify("Sign out failed", "The local session was cleared anyway.", "error");
-      }
+      confirmed = false;
+      // Both failures leave this browser signed out, but the cookie may still
+      // be live on the server — "your session has ended" would be a claim the
+      // gateway never made.
+      notify(
+        "Sign out failed",
+        apiErrorStatus(error) === null
+          ? "The server could not be reached. You were signed out in this browser."
+          : "The gateway did not confirm it. You were signed out in this browser; check the session on the host.",
+        "error",
+      );
     }
 
     setAuth({ status: "anonymous" });
     setMenuOpen(false);
     navigate("/login", { replace: true });
-    notify("Signed out", "Your gateway session has ended.", "info");
+    if (confirmed) notify("Signed out", "Your gateway session has ended.", "info");
   }, [navigate, notify]);
 
+  // The toasts that matter most are the ones fired while the screen is
+  // changing — "signed out", "sign out failed" — so the viewport is rendered
+  // once, above whichever screen is current, not inside the shell.
+  const viewport = <ToastViewport toasts={toasts} onDismiss={dismissToast} />;
+
   if (auth.status === "checking") {
-    return <BootScreen />;
+    return (
+      <>
+        <BootScreen />
+        {viewport}
+      </>
+    );
   }
 
   if (auth.status === "anonymous") {
     return (
-      <LoginPage
-        onAuthenticated={(user) => {
-          // Switch the route in the same batch as the auth state: otherwise
-          // the first authenticated render still has route === "/login",
-          // ExclavesPage mounts once under key="/login" and remounts (double
-          // GET /api/exclaves) when the effect below navigates to /exclaves.
-          setAuth({ status: "authenticated", user });
-          if (route === "/login") navigate("/exclaves", { replace: true });
-        }}
-      />
+      <>
+        <LoginPage
+          onAuthenticated={(user) => {
+            // Switch the route in the same batch as the auth state: otherwise
+            // the first authenticated render still has route === "/login",
+            // ExclavesPage mounts once under key="/login" and remounts (double
+            // GET /api/exclaves) when the effect below navigates to /exclaves.
+            setAuth({ status: "authenticated", user });
+            if (route === "/login") navigate("/exclaves", { replace: true });
+          }}
+        />
+        {viewport}
+      </>
     );
   }
+
+  // The shell renders signed-in pages only. A `/login` route survives exactly
+  // one frame — the effect above replaces it — and both the title and the body
+  // have to read the same route, or that frame shows a title from one page and
+  // the table of another.
+  const shellRoute: ShellRoute = isShellRoute(route) ? route : "/exclaves";
 
   return (
     <AdminLiveProvider>
       <div className="app-shell">
         <Sidebar
-          path={route}
+          path={shellRoute}
           user={auth.user}
           mockApi={mockApi}
           menuOpen={menuOpen}
@@ -224,26 +252,31 @@ export function App() {
 
         <div className="app-main">
           <Topbar
-            title={route === "/login" ? "Exclaves" : routeTitles[route]}
+            title={ROUTE_TITLES[shellRoute]}
             mockApi={mockApi}
             onOpenMenu={() => setMenuOpen(true)}
           />
           <main className="app-content">
-            <div className="page-transition" key={route}>
-              {route === "/secrets" ? (
-                <SecretsPage notify={notify} />
-              ) : route === "/sources" ? (
-                <SourcesPage />
-              ) : route === "/logs" ? (
-                <LogsPage />
-              ) : (
-                <ExclavesPage notify={notify} />
-              )}
+            {/* Kept inside the shell: a page that fails to render must not
+                take the navigation with it, and following a nav item remounts
+                this subtree, which clears the failure. */}
+            <div className="page-transition" key={shellRoute}>
+              <ErrorBoundary>
+                {shellRoute === "/secrets" ? (
+                  <SecretsPage notify={notify} />
+                ) : shellRoute === "/sources" ? (
+                  <SourcesPage />
+                ) : shellRoute === "/logs" ? (
+                  <LogsPage />
+                ) : (
+                  <ExclavesPage notify={notify} mockApi={mockApi} />
+                )}
+              </ErrorBoundary>
             </div>
           </main>
         </div>
 
-        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+        {viewport}
       </div>
     </AdminLiveProvider>
   );

@@ -212,3 +212,46 @@ describe("SecretsPage bound secrets", () => {
     expect(patch?.body?.modes).toEqual({ plain: false, inject: true, rest: false });
   });
 });
+
+describe("SecretsPage access modes", () => {
+  test("the legend and the form describe a mode with the same words", async () => {
+    stubSecrets([localSecret()]);
+    const { container } = await renderPage();
+
+    const legend = Array.from(container.querySelectorAll(".mode-legend__item > span")).map(
+      (item) => item.textContent ?? "",
+    );
+
+    click(".page-head__actions button");
+    await settle();
+
+    const picker = Array.from(document.querySelectorAll(".mode-picker__copy > span")).map(
+      (item) => item.textContent ?? "",
+    );
+
+    // One list feeds both surfaces: a mode cannot be "returned to the agent"
+    // on the page and "handed to the agent" in the form.
+    expect(legend.length).toBe(3);
+    expect(picker).toEqual(legend);
+  });
+});
+
+describe("SecretsPage malformed rows", () => {
+  test("a row the table cannot render is dropped, the rest survive", async () => {
+    stubSecrets([localSecret(), { id: "sec_broken" } as unknown as SecretRecord]);
+    const { container } = await renderPage();
+
+    expect(rowTexts(container)).toHaveLength(1);
+    expect(container.textContent).toContain("emby_api_key");
+    // A half-typed row is not a reason to claim the vault is empty.
+    expect(container.textContent).not.toContain("No secrets in the vault");
+  });
+
+  test("a list where nothing survives is an error, not an empty vault", async () => {
+    stubSecrets([{ id: "sec_broken" } as unknown as SecretRecord]);
+    const { container } = await renderPage();
+
+    expect(container.textContent).toContain("The secret list came back malformed.");
+    expect(container.textContent).not.toContain("No secrets in the vault");
+  });
+});

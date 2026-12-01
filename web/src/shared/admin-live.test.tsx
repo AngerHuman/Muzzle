@@ -168,6 +168,32 @@ describe("AdminLiveProvider", () => {
     expect(live().isLive()).toBe(true);
   });
 
+  test("a degraded socket still owns the table: a late seed cannot replace it", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record({ name: "from-hub", downloads: 3 })]));
+    await tick();
+
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await tick();
+    expect(live().phase).toBe("degraded");
+
+    // A REST read that was in flight when the socket dropped: the fleet it
+    // describes is older than the snapshot and its tally would go backwards.
+    act(() => {
+      live().seed([record({ name: "stale-rest", downloads: 1 })]);
+    });
+    await tick();
+
+    expect(live().exclaves?.[0]?.name).toBe("from-hub");
+    expect(live().exclaves?.[0]?.downloads).toBe(3);
+  });
+
   test("local actions upsert, remove and bump the tally", async () => {
     installStubWebSocket();
     const { live } = mountProvider();
@@ -217,6 +243,22 @@ describe("AdminLiveProvider", () => {
       .filter((frame) => frame.type === "resync");
     expect(frames).toHaveLength(2);
     expect(frames[0]?.reqId).not.toBe(frames[1]?.reqId);
+  });
+
+  test("a socket that never opened stops claiming «connecting»", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    expect(live().phase).toBe("connecting");
+
+    // A refused upgrade or a dead port: the socket closes without ever
+    // opening. Nothing claimed `live`, but the feed is not coming either.
+    act(() => {
+      lastSocket().fireClose();
+    });
+    await tick();
+
+    expect(live().phase).toBe("degraded");
+    expect(live().isLive()).toBe(false);
   });
 
   test("a closed socket degrades the phase but keeps the fleet", async () => {
