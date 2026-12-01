@@ -296,7 +296,7 @@ describe("SourcesPage", () => {
     expect(calls.filter((call) => call.method === "POST")).toEqual([]);
   });
 
-  test("a disabled sources feature explains the capability on the page too", async () => {
+  test("a gateway older than the console explains the missing sources API", async () => {
     const notFound = { status: 404, body: { error: "Not found." } };
     stubSources(null, notFound, notFound);
     const { container } = await renderPage();
