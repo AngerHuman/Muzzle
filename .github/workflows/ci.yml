@@ -9,9 +9,15 @@ permissions:
 
 jobs:
   unit:
+  # Linux only. GitHub-hosted macOS runners are unavailable to this repo
+  # (no hosted macOS minutes), so a macOS matrix entry just queues until the
+  # job times out -- and e2e needs unit, so every run went red. macOS exclave
+  # artifacts do not need a macOS host: they are produced by
+  # `bun build --compile --target=bun-darwin-*` on Linux. To exercise macOS,
+  # add a self-hosted runner and extend the matrix.
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -35,7 +41,7 @@ jobs:
     needs: unit
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
