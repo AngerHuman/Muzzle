@@ -1155,6 +1155,17 @@ code {
   box-shadow: none;
 }
 
+.status-pill--warn {
+  border-color: rgba(255, 200, 97, 0.2);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.status-pill--warn .status-dot {
+  background: var(--warn);
+  box-shadow: none;
+}
+
 .logs-filters {
   display: flex;
   flex-wrap: wrap;

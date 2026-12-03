@@ -6,9 +6,9 @@ import type {
   OpLogEntry,
   OpLogStatus,
   SecretDraft,
+  SecretModes,
   SecretRecord,
   SessionUser,
-  SourceItem,
   SourceKindDescriptor,
   SourceSummary,
 } from "./shared/types";
@@ -258,6 +258,8 @@ export interface CreateSourceInput {
   kind: string;
   baseUrl?: string | null;
   config: Record<string, unknown>;
+  /** Modes items of this source are imported with; defaults server-side. */
+  defaultModes?: SecretModes;
 }
 
 export function createSource(input: CreateSourceInput): Promise<SourceSummary> {
@@ -268,51 +270,36 @@ export function createSource(input: CreateSourceInput): Promise<SourceSummary> {
       kind: input.kind,
       ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
       config: input.config,
+      ...(input.defaultModes ? { defaultModes: input.defaultModes } : {}),
     }),
   });
 }
 
 export interface UpdateSourceInput {
   /** The server refuses a name another row already answers to with a 409. */
-  name: string;
+  name?: string;
+  /** Applied to future imports only; existing secrets keep their modes. */
+  defaultModes?: SecretModes;
 }
 
 export function updateSource(id: string, input: UpdateSourceInput): Promise<SourceSummary> {
   return request<SourceSummary>(`/api/sources/${encodeURIComponent(id)}`, {
     method: "PATCH",
-    body: JSON.stringify({ name: input.name }),
+    body: JSON.stringify({
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.defaultModes !== undefined ? { defaultModes: input.defaultModes } : {}),
+    }),
   });
 }
 
-/** Items a source reports; each carries the fields it is willing to serve. */
-export async function listSourceItems(sourceId: string): Promise<SourceItem[]> {
-  const payload = await request<{ items?: SourceItem[] }>(
-    `/api/sources/${encodeURIComponent(sourceId)}/items`,
-  );
-  return Array.isArray(payload?.items) ? payload.items : [];
-}
-
-export interface BindSourceItemInput {
-  externalRef: string;
-  key?: string;
-  modes?: { plain: boolean; inject: boolean; rest: boolean };
-  note?: string;
-}
-
-export function bindSourceItem(
-  sourceId: string,
-  input: BindSourceItemInput,
-): Promise<{ secret: unknown; binding: unknown }> {
-  return request<{ secret: unknown; binding: unknown }>(
-    `/api/sources/${encodeURIComponent(sourceId)}/bind`,
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
-
-export function probeSource(id: string): Promise<SourceSummary> {
-  return request<SourceSummary>(`/api/sources/${encodeURIComponent(id)}/probe`, {
-    method: "POST",
-  });
+/**
+ * Imports and reconciles every item the source reports, then returns the
+ * report. This is the only path items enter the vault through: no manual bind.
+ */
+export function syncSource(
+  id: string,
+): Promise<{ report: { sourceId: string; created: number; updated: number; missing: string[] } }> {
+  return request(`/api/sources/${encodeURIComponent(id)}/sync`, { method: "POST" });
 }
 
 export function deleteSecret(id: string): Promise<void> {

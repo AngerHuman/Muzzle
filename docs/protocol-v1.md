@@ -222,11 +222,11 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 
 ### Каталог методов M2
 
-| Метод            | params                              | result                                                                                                                                                 | Гейт                        |
-| ---------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------- |
-| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields,origin,freshness,note?,uris?,source?,externalRef?,sourceEnabled?,decryptable?,externalDeletedAt?}],total,truncated}` | нет                         |
-| `secrets.get`    | `{key,field?}`                      | `{value}`                                                                                                                                              | `plain=1`                   |
-| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                                                                                                              | `inject=1` + `allowed_bins` |
+| Метод            | params                              | result                                                                                                                                                                                                                  | Гейт                        |
+| ---------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `secrets.list`   | `{limit?,offset?}`                  | `{secrets:[{key,type,modes,fields,origin,freshness,note?,uris?,source?,externalRef?,sourceEnabled?,decryptable?,pending?,pendingReason?,providerItemType?,missing?,missingSince?,externalDeletedAt?}],total,truncated}` | нет                         |
+| `secrets.get`    | `{key,field?}`                      | `{value}`                                                                                                                                                                                                               | `plain=1`                   |
+| `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                                                                                                                                                                               | `inject=1` + `allowed_bins` |
 
 - **Провенанс (аддитивно, M-A).** Каждая запись несёт `origin`:
   `"local"` для нашего ключа, `"external"` для ключа, которым владеет источник
@@ -237,6 +237,19 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
   `decryptable` и `externalDeletedAt`, когда объект лежит в корзине upstream.
   `fields` для неё строится из `presence_json` (синк метаданных), а не из
   `data`: пустой блоб — штатное состояние указателя, не повреждение.
+- **Pending/missing у внешних записей (аддитивно).** `pending` — выведенный, а
+  не хранимый флаг: импортированный предмет нельзя выдать, потому что
+  метаданных недостаточно. `pendingReason` уточняет: `not_decryptable`
+  (источник или сам предмет сейчас не читается), `unknown_type` (тип
+  провайдера вне словаря Muzzle; сам тип приходит в `providerItemType`) или
+  `empty_fields` (ни одного непустого поля). Попытка `secrets.get`/`secrets.inject`
+  по pending-записи закрывается до какого-либо вызова провайдера: причины
+  `unknown_type` и `empty_fields` — ошибкой `secret_pending`, причина
+  `not_decryptable` — ошибкой `upstream_auth` (см. таблицу кодов ниже).
+  `missing` — источник перестал сообщать предмет; момент первого
+  отсутствия приходит в `missingSince`. Политика (modes, скоупы, ключ, note)
+  сохраняется, строки не удаляются; следующий синк, который снова приносит
+  метаданные, снимает оба флага автоматически.
 - - `secrets.list` не содержит `value`, `maskedValue`, `id`, `allowedDomains`,
     `allowedBins`, `updatedAt` и никогда не раскрывает ни содержимого, ни
     размеров. Запись — `{key, type, modes, fields}` плюс опциональный
@@ -343,6 +356,7 @@ URI-записи **не обязаны** быть валидными URL (это
 | `bad_request`           | фрейм больше `MUZZLE_OPS_FRAME_BYTES`                                                        | `{reason:"too_large",maxBytes}`                             |
 | `bad_request`           | метод есть, но params невалидны для типа секрета                                             | `{reason:"field",field}` / `{reason:"field_required",type}` |
 | `not_found`             | ключа нет                                                                                    | —                                                           |
+| `not_found`             | предмет удалён/потерян upstream (`reason:"upstream_deleted"`/`upstream_missing`)             | `{reason,sourceId}`                                         |
 | `mode_forbidden`        | режим выключен для ключа                                                                     | `{reason:"mode",mode:"plain"\|"inject"}`                    |
 | `bin_not_allowed`       | `command` не в `allowed_bins`                                                                | `{reason:"scope",scope:"bins",command}`                     |
 | `busy`                  | зарезервирован под M3 async `secrets.rest`; в M2 нет                                         | —                                                           |
@@ -352,6 +366,7 @@ URI-записи **не обязаны** быть валидными URL (это
 | `server_error`          | `data` нечитаем или не совпадает с `type` строки                                             | `{reason:"data_corrupt"}`                                   |
 | `upstream_unavailable`  | источник не отвечает (сеть, 5xx, выключен); `reason:"disabled"` — источник выключен локально | `{reason,sourceId?,provider?}`                              |
 | `upstream_auth`         | источник не аутентифицирован: `reason:"locked"` (замок) или `reason:"not_decryptable"`       | `{reason,sourceId?,provider?}`                              |
+| `secret_pending`        | импортированный предмет ждёт метаданных от источника (`unknown_type`/`empty_fields`)         | `{reason,sourceId?,providerType?}`                          |
 | `upstream_timeout`      | источник не ответил за бюджет вызова                                                         | `{reason,sourceId?,provider?}`                              |
 | `upstream_rate_limited` | источник сам ограничил частоту (429)                                                         | `{reason,sourceId?,provider?}`                              |
 | `rate_limited`          | наша собственная очередь к источнику переполнена (`reason:"inflight"`)                       | `{reason:"inflight",sourceId?}`                             |

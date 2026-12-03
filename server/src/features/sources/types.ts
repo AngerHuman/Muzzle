@@ -1,4 +1,4 @@
-import type { FreshnessMode } from "../../core/providers/port";
+import type { FreshnessMode, ProviderDefaultModes } from "../../core/providers/port";
 import type { VaultwardenConfig } from "./drivers/vaultwarden-config";
 
 export type { VaultwardenConfig };
@@ -19,6 +19,9 @@ export interface SourceRow {
   refresh_mode: string;
   refresh_ttl_ms: number | null;
   max_concurrent: number;
+  default_plain: number;
+  default_inject: number;
+  default_rest: number;
   enabled: number;
   decryptable: number;
   last_sync_at: string | null;
@@ -37,6 +40,8 @@ export interface SourceRecord {
   freshness: { mode: FreshnessMode; syncedAt: string | null };
   refreshTtlMs: number | null;
   maxConcurrent: number;
+  /** Modes a newly imported item of this source receives. */
+  defaultModes: ProviderDefaultModes;
   credentialRef: string | null;
   config: Record<string, unknown>;
   status: string;
@@ -54,6 +59,7 @@ export interface ValidatedSourceCreate {
   refreshMode: FreshnessMode;
   refreshTtlMs: number | null;
   maxConcurrent: number;
+  defaultModes: ProviderDefaultModes;
   enabled: boolean;
 }
 
@@ -65,5 +71,7 @@ export interface ValidatedSourcePatch {
   refreshMode?: FreshnessMode;
   refreshTtlMs?: number | null;
   maxConcurrent?: number;
+  /** Partial default-modes update; applied to future imports only. */
+  defaultModes?: Partial<ProviderDefaultModes>;
   enabled?: boolean;
 }

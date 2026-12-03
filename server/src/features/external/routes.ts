@@ -1,12 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { HttpError } from "../../core/errors";
-import { readJsonObject } from "../../core/http/body";
 import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import type { ProviderRegistry, SourceDirectory } from "../../core/providers/port";
 import { type Auth, requireAdmin } from "../auth";
 import {
-  bindExternalItem,
   getBindingView,
   listBindingViewsBySource,
   syncSourcePresence,
@@ -27,17 +25,6 @@ export interface ExternalRouteDeps {
 }
 
 export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps): void {
-  router.add("/api/sources/:id/bind", {
-    POST: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
-      const sourceId = decodeParam(ctx.params.id);
-      const body = await readJsonObject(req);
-      const result = await bindExternalItem(deps.db, deps.sources, sourceId, body, deps.registry);
-      deps.events.broadcast({ type: "secret.created", secret: result.secret });
-      return json(result, 201);
-    },
-  });
-
   router.add("/api/sources/:id/bindings", {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);

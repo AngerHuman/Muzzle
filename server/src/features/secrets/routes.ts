@@ -71,8 +71,13 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
         row.data === null
           ? updateSecretPolicy(deps.db, row, patch)
           : updateSecret(deps.db, row, patch);
-      deps.events.broadcast({ type: "secret.updated", secret: record });
-      return json(record);
+      // Policy edits on imported rows keep their full provenance: without the
+      // enricher the response would drop origin, source and the pending/missing
+      // flags the SPA just showed for this row.
+      const extra = deps.enrichRecords?.([record.id]).get(record.id);
+      const enriched = extra ? { ...record, ...extra } : record;
+      deps.events.broadcast({ type: "secret.updated", secret: enriched });
+      return json(enriched);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);

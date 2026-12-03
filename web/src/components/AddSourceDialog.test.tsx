@@ -64,7 +64,7 @@ interface Call {
 }
 
 function stubFetch(
-  options: { createStatus?: number; createBody?: unknown; probeStatus?: number } = {},
+  options: { createStatus?: number; createBody?: unknown; syncStatus?: number } = {},
 ): Call[] {
   const calls: Call[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -75,8 +75,11 @@ function stubFetch(
     if (method === "POST" && url.endsWith("/api/sources")) {
       return json(options.createBody ?? { id: "src_1" }, options.createStatus ?? 201);
     }
-    if (method === "POST" && url.endsWith("/probe")) {
-      return json({}, options.probeStatus ?? 200);
+    if (method === "POST" && url.endsWith("/sync")) {
+      return json(
+        { report: { sourceId: "src_1", created: 0, updated: 0, missing: [] } },
+        options.syncStatus ?? 200,
+      );
     }
     return json({});
   }) as typeof fetch;
@@ -168,8 +171,13 @@ describe("AddSourceDialog", () => {
         masterPassword: "  pw  ",
         timeoutMs: 15_000,
       },
+      // Always sent: the initial import runs right after the create, so the
+      // modes must be in place before the first item lands.
+      defaultModes: { plain: false, inject: true, rest: false },
     });
-    expect(calls.some((call) => call.url.endsWith("/probe"))).toBe(true);
+    // The create is followed by the initial import, and the list is re-read
+    // after it so the imported state shows up.
+    expect(calls.some((call) => call.url.endsWith("/api/sources/src_1/sync"))).toBe(true);
     expect(onCreated).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
   });
@@ -264,13 +272,36 @@ describe("AddSourceDialog", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  test("closes and reloads even when the best-effort probe fails", async () => {
-    stubFetch({ probeStatus: 500 });
+  test("closes and reloads even when the best-effort initial sync fails", async () => {
+    stubFetch({ syncStatus: 500 });
     const { onCreated, onClose } = renderDialog();
     fillValid();
     await submit();
-    expect(onCreated).toHaveBeenCalled();
+    await settle();
+    // Once on create, once after the sync settles: the failed sync still
+    // reloads, so the health error the server recorded becomes visible.
+    expect(onCreated).toHaveBeenCalledTimes(2);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("custom default modes ride along on the create", async () => {
+    const calls = stubFetch();
+    renderDialog();
+
+    fillValid();
+    const plain = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+    ).find((button) => button.textContent?.includes("Plain"));
+    await act(async () => {
+      plain?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await submit();
+
+    const post = calls.find((call) => call.method === "POST" && call.url.endsWith("/api/sources"));
+    expect(post?.body).toMatchObject({
+      defaultModes: { plain: true, inject: true, rest: false },
+    });
   });
 
   test("surfaces a 404 with Retry and no submit button", async () => {

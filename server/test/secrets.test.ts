@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { SecretRecord } from "../src/features/secrets";
+import { insertBindingRow } from "../src/features/external/repository";
+import { insertPolicyRow, type SecretRecord } from "../src/features/secrets";
 import { useTestServer } from "./helpers";
 
 const ctx = useTestServer();
@@ -250,5 +251,64 @@ describe("secrets API", () => {
     const response = await ctx.api("/api/secrets", { method: "DELETE" });
     expect(response.status).toBe(405);
     expect(response.headers.get("allow")).toBe("GET, POST");
+  });
+
+  test("a policy patch on an external secret keeps provenance and pending/missing", async () => {
+    const created = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "vaultwarden",
+        name: "provenance-patch",
+        baseUrl: "https://vault.example.com",
+        config: { email: "ops@example.com", masterPassword: "test-master-password" },
+      }),
+    });
+    expect(created.status).toBe(201);
+    const source = (await created.json()) as { id: string; name: string };
+
+    // An imported login whose fields never arrived (pending) and which the
+    // source stopped reporting (missing): both facts must survive a policy
+    // edit, because the SPA just showed them for this row.
+    const seeded = insertPolicyRow(ctx.instance.db, {
+      key: "ext_provenance_patch_login",
+      type: "login",
+      modes: { plain: true, inject: false, rest: false },
+      allowedDomains: [],
+      allowedBins: [],
+      note: "",
+    });
+    const checkedAt = new Date().toISOString();
+    insertBindingRow(ctx.instance.db, {
+      secretId: seeded.id,
+      sourceId: source.id,
+      externalRef: "item-1",
+      itemType: "login",
+      providerItemType: "login",
+      presenceJson: JSON.stringify({ username: false, password: false }),
+      urisJson: "[]",
+      revision: null,
+      updatedAt: null,
+      checkedAt,
+    });
+    ctx.instance.db
+      .query("UPDATE secret_bindings SET missing_since = ? WHERE secret_id = ?")
+      .run(checkedAt, seeded.id);
+
+    const patched = await ctx.api(`/api/secrets/${seeded.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ note: "pinned by ops" }),
+    });
+    expect(patched.status).toBe(200);
+    const updated = (await patched.json()) as Record<string, unknown>;
+
+    // The policy edit itself landed...
+    expect(updated.note).toBe("pinned by ops");
+    expect(updated.modes).toEqual({ plain: true, inject: false, rest: false });
+    // ...and the imported provenance is still in the response.
+    expect(updated.origin).toBe("external");
+    expect(updated.source).toBe(source.name);
+    expect(updated.pending).toBe(true);
+    expect(updated.pendingReason).toBe("empty_fields");
+    expect(updated.missing).toBe(true);
   });
 });
