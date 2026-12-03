@@ -90,7 +90,7 @@ export interface ExclaveCredentials {
   token: string;
   tokenHash: string;
   tokenPrefix: string;
-  /** Self-signed client certificate (PEM) for the exclave TCP channel (Ed25519 by default). */
+  /** Self-signed client certificate (PEM) for the exclave TCP channel; ML-DSA-65 by default. */
   clientCert: string;
   /** PKCS#8 PEM private key matching `clientCert`; embedded in the binary at build time. */
   clientKey: string;
