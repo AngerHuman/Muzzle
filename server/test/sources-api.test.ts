@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { insertBindingRow } from "../src/features/external/repository";
+import { insertPolicyRow, type SecretRecord } from "../src/features/secrets";
 import type { SourceRecord } from "../src/features/sources";
 import { useTestServer } from "./helpers";
 
@@ -74,5 +76,113 @@ describe("sources API renames", () => {
     const response = await rename(created.id, "same-name");
     expect(response.status).toBe(200);
     expect(((await response.json()) as SourceRecord).name).toBe("same-name");
+  });
+});
+
+describe("sources API default modes", () => {
+  test("a new source defaults to inject-only and accepts explicit modes", async () => {
+    const created = await createSource("modes-default");
+    expect(created.defaultModes).toEqual({ plain: false, inject: true, rest: false });
+
+    const explicit = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        ...VAULT,
+        name: "modes-explicit",
+        defaultModes: { plain: true, inject: false, rest: true },
+      }),
+    });
+    expect(explicit.status).toBe(201);
+    expect(((await explicit.json()) as SourceRecord).defaultModes).toEqual({
+      plain: true,
+      inject: false,
+      rest: true,
+    });
+  });
+
+  test("malformed default modes are refused with 422", async () => {
+    const nonBoolean = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        ...VAULT,
+        name: "modes-bad-1",
+        defaultModes: { plain: "yes", inject: true, rest: false },
+      }),
+    });
+    expect(nonBoolean.status).toBe(422);
+
+    const unknownKey = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        ...VAULT,
+        name: "modes-bad-2",
+        defaultModes: { plain: true, inject: true, rest: false, write: true },
+      }),
+    });
+    expect(unknownKey.status).toBe(422);
+  });
+
+  test("a patch updates default modes partially and never touches secrets", async () => {
+    const created = await createSource("modes-patch");
+
+    // One imported secret with its own, deliberately distinct modes: if the
+    // patch were retroactive, every one of them would flip to the new default.
+    const seeded = insertPolicyRow(ctx.instance.db, {
+      key: "ext_modes_patch_item",
+      type: "login",
+      modes: { plain: false, inject: false, rest: true },
+      allowedDomains: [],
+      allowedBins: [],
+      note: "",
+    });
+    insertBindingRow(ctx.instance.db, {
+      secretId: seeded.id,
+      sourceId: created.id,
+      externalRef: "item-1",
+      itemType: "login",
+      providerItemType: "login",
+      presenceJson: JSON.stringify({ username: true, password: true }),
+      urisJson: "[]",
+      revision: null,
+      updatedAt: null,
+      checkedAt: new Date().toISOString(),
+    });
+
+    const patch = await ctx.api(`/api/sources/${created.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ defaultModes: { plain: true } }),
+    });
+    expect(patch.status).toBe(200);
+    expect(((await patch.json()) as SourceRecord).defaultModes).toEqual({
+      plain: true,
+      inject: true,
+      rest: false,
+    });
+
+    // The patch is source policy for future imports only: the bound secret's
+    // own modes are untouched.
+    const listed = (await (await ctx.api("/api/secrets")).json()) as SecretRecord[];
+    expect(listed.find((row) => row.id === seeded.id)?.modes).toEqual({
+      plain: false,
+      inject: false,
+      rest: true,
+    });
+
+    const badPatch = await ctx.api(`/api/sources/${created.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ defaultModes: { rest: 1 } }),
+    });
+    expect(badPatch.status).toBe(422);
+  });
+
+  test("the manual bind route is gone", async () => {
+    const created = await createSource("bind-gone");
+
+    const response = await ctx.api(`/api/sources/${created.id}/bind`, {
+      method: "POST",
+      body: JSON.stringify({ externalRef: "item-1" }),
+    });
+    expect(response.status).toBe(404);
+    expect(((await response.json()) as { error: string }).error).toBe("Not found.");
   });
 });

@@ -13,12 +13,22 @@ import type {
 import { runProcess, sanitizeDiagnostic } from "../src/core/providers/process";
 import { createProviderRegistry } from "../src/core/providers/registry";
 import { createSingleFlight } from "../src/core/providers/singleflight";
-import { bindExternalItem, getBindingView, syncSourcePresence } from "../src/features/external";
-import { createSecret } from "../src/features/secrets/service";
+import { getBindingView, syncSourcePresence } from "../src/features/external";
+import {
+  createSecret,
+  getSecretRowByKey,
+  toSecretRecord,
+  updateSecretPolicy,
+} from "../src/features/secrets/service";
 import { validateSecretCreate } from "../src/features/secrets/validation";
-import { createSource, createSourceDirectory } from "../src/features/sources";
+import {
+  createSource,
+  createSourceDirectory,
+  getSource,
+  updateSource,
+} from "../src/features/sources";
 import { validateSourceCreate } from "../src/features/sources/validation";
-import { listVault, revealFromVault } from "../src/features/vault";
+import { listVault, provenanceForSecrets, revealFromVault } from "../src/features/vault";
 
 function createTestDb(): { db: Database; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "muzzle-v4-"));
@@ -31,6 +41,8 @@ function createTestDb(): { db: Database; cleanup: () => void } {
     },
   };
 }
+
+const SOURCE_DEFAULT_MODES = { plain: false, inject: true, rest: false } as const;
 
 function makeFakeProvider(options: {
   onReveal?: (ref: string) => Promise<ProviderReveal>;
@@ -109,19 +121,20 @@ describe("v4 Policy vs Value separation", () => {
         refreshMode: "cache",
         refreshTtlMs: null,
         maxConcurrent: 2,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
         enabled: true,
       });
 
       const provider = makeFakeProvider({});
       const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 2 }));
 
-      const { secret } = await bindExternalItem(
-        db,
-        createSourceDirectory(db),
-        source.id,
-        { externalRef: "item-1", modes: { plain: false, inject: true, rest: false } },
-        registry,
-      );
+      // Import reconciles every reported item; item-1 becomes ext_vw_github_prod.
+      const report = await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      expect(report.created).toBe(2);
+
+      const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
+      if (!importedRow) throw new Error("item-1 was not imported");
+      const secret = toSecretRecord(importedRow);
 
       // External secret has NO row in secret_values (never a fake '{}')
       const extVal = db.query("SELECT data FROM secret_values WHERE secret_id = ?").get(secret.id);
@@ -136,6 +149,7 @@ describe("v4 Policy vs Value separation", () => {
       >;
       expect(extEntry).toBeDefined();
       expect(extEntry.origin).toBe("external");
+      expect(extEntry.pending).toBe(false);
       expect(extEntry.corrupt).toBeUndefined();
       expect(extEntry.fields).toEqual({
         username: "<REDACTED>",
@@ -161,6 +175,7 @@ describe("v4 Policy vs Value separation", () => {
         refreshMode: "cache",
         refreshTtlMs: null,
         maxConcurrent: 2,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
         enabled: true,
       });
 
@@ -173,23 +188,17 @@ describe("v4 Policy vs Value separation", () => {
       });
       const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 2 }));
 
-      const { secret } = await bindExternalItem(
-        db,
-        createSourceDirectory(db),
-        source.id,
-        {
-          externalRef: "item-1",
-          modes: { plain: false, inject: true, rest: false },
-          allowedBins: ["curl"],
-        },
-        registry,
-      );
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
+      if (!importedRow) throw new Error("item-1 was not imported");
+      // The only operator-owned field the test needs: the binary allow-list.
+      updateSecretPolicy(db, importedRow, { allowedBins: ["curl"] });
 
       // 1. Forbidden mode (plain=false) -> 0 provider calls
       const plainRes = await revealFromVault(
         db,
         registry,
-        secret.key,
+        "ext_vw_github_prod",
         "plain",
         undefined,
         "password",
@@ -198,17 +207,38 @@ describe("v4 Policy vs Value separation", () => {
       expect(revealCalls).toBe(0);
 
       // 2. Forbidden binary (cat not in ["curl"]) -> 0 provider calls
-      const binRes = await revealFromVault(db, registry, secret.key, "inject", "cat", "password");
+      const binRes = await revealFromVault(
+        db,
+        registry,
+        "ext_vw_github_prod",
+        "inject",
+        "cat",
+        "password",
+      );
       expect(binRes).toEqual({ error: "bin_not_allowed", command: "cat" });
       expect(revealCalls).toBe(0);
 
       // 2b. Requesting non-revealable "uris" field on login -> 0 provider calls
-      const urisRes = await revealFromVault(db, registry, secret.key, "inject", "curl", "uris");
+      const urisRes = await revealFromVault(
+        db,
+        registry,
+        "ext_vw_github_prod",
+        "inject",
+        "curl",
+        "uris",
+      );
       expect(urisRes).toEqual({ error: "field_not_found", field: "uris" });
       expect(revealCalls).toBe(0);
 
       // 3. Allowed binary -> 1 provider call
-      const okRes = await revealFromVault(db, registry, secret.key, "inject", "curl", "password");
+      const okRes = await revealFromVault(
+        db,
+        registry,
+        "ext_vw_github_prod",
+        "inject",
+        "curl",
+        "password",
+      );
       expect(okRes).toEqual({ value: "secret", sourceId: source.id });
       expect(revealCalls).toBe(1);
     } finally {
@@ -228,6 +258,7 @@ describe("v4 Policy vs Value separation", () => {
         refreshMode: "cache",
         refreshTtlMs: null,
         maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
         enabled: true,
       });
 
@@ -245,18 +276,15 @@ describe("v4 Policy vs Value separation", () => {
       const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 4 }));
       const flight = createSingleFlight();
 
-      const { secret } = await bindExternalItem(
-        db,
-        createSourceDirectory(db),
-        source.id,
-        { externalRef: "item-1", modes: { plain: true, inject: true, rest: false } },
-        registry,
-      );
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
+      if (!importedRow) throw new Error("item-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
 
       const results = await Promise.all([
-        revealFromVault(db, registry, secret.key, "plain", undefined, "username", flight),
-        revealFromVault(db, registry, secret.key, "plain", undefined, "password", flight),
-        revealFromVault(db, registry, secret.key, "plain", undefined, "password", flight),
+        revealFromVault(db, registry, "ext_vw_github_prod", "plain", undefined, "username", flight),
+        revealFromVault(db, registry, "ext_vw_github_prod", "plain", undefined, "password", flight),
+        revealFromVault(db, registry, "ext_vw_github_prod", "plain", undefined, "password", flight),
       ]);
 
       expect(revealCalls).toBe(1);
@@ -411,17 +439,27 @@ function makeMutableProvider(): {
 
 function upstreamItem(
   ref: string,
-  options: { deletedAt?: string | null; decryptable?: boolean } = {},
+  options: {
+    deletedAt?: string | null;
+    decryptable?: boolean;
+    revision?: string;
+    type?: string;
+    label?: string;
+    fieldPresence?: Record<string, boolean>;
+  } = {},
 ): ProviderSecretMeta {
   const decryptable = options.decryptable ?? true;
+  const revision = options.revision ?? "rev-1";
   return {
     externalRef: ref,
-    type: "login",
-    label: ref,
+    type: options.type ?? "login",
+    label: options.label ?? ref,
     // A driver that cannot read an item declares no fields: `fieldPresence` is
     // what it is willing to reveal, and it is willing to reveal nothing.
-    fieldPresence: decryptable ? { username: true, password: true, totp: false } : {},
-    ...(decryptable ? { revision: "rev-1", updatedAt: "2026-11-29T00:00:00.000Z" } : {}),
+    fieldPresence: decryptable
+      ? (options.fieldPresence ?? { username: true, password: true, totp: false })
+      : {},
+    ...(decryptable ? { revision, updatedAt: `${revision}-at` } : {}),
     deletedAt: options.deletedAt ?? null,
     decryptable,
   };
@@ -440,6 +478,7 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
         refreshMode: "op",
         refreshTtlMs: null,
         maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
         enabled: true,
       });
 
@@ -451,27 +490,25 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
       }));
       const directory = createSourceDirectory(db);
 
-      await bindExternalItem(
-        db,
-        directory,
-        source.id,
-        {
-          externalRef: "item-1",
-          key: "ext_item_1",
-          modes: { plain: true, inject: false, rest: false },
-        },
-        registry,
-      );
+      await syncSourcePresence(db, directory, source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_item_1");
+      if (!importedRow) throw new Error("item-1 was not imported");
+      // Operator-owned policy on top of the imported row.
+      updateSecretPolicy(db, importedRow, {
+        key: "ext_item_1",
+        modes: { plain: true, inject: false, rest: false },
+      });
 
       const row = () =>
         db
           .query(
-            "SELECT presence_json, revision, external_deleted_at, last_check_at FROM secret_bindings WHERE external_ref = 'item-1'",
+            "SELECT presence_json, revision, external_deleted_at, missing_since, last_check_at FROM secret_bindings WHERE external_ref = 'item-1'",
           )
           .get() as {
           presence_json: string;
           revision: string | null;
           external_deleted_at: string | null;
+          missing_since: string | null;
           last_check_at: string;
         };
       const observationOf = ({
@@ -517,20 +554,451 @@ describe("v4 upstream deletion is evidence, not a mirror of the last read", () =
       expect(afterUnreadable.last_check_at).not.toBe(afterTrash.last_check_at);
 
       // 3. The source stops listing it: reported as missing, and the row keeps
-      //    its last real observation while the clock keeps aging.
+      //    its last real observation while the clock keeps aging. The policy
+      //    row is never deleted.
       await Bun.sleep(5);
       upstream.set([]);
       const gone = await syncSourcePresence(db, directory, source.id, registry);
       expect(gone.missing).toEqual(["item-1"]);
       expect(gone.applied).toBe(0);
       expect(observationOf(row())).toEqual(observationOf(afterTrash));
+      expect(row().missing_since).not.toBeNull();
       expect(row().last_check_at).not.toBe(afterUnreadable.last_check_at);
+      expect(getSecretRowByKey(db, "ext_item_1")).toBeDefined();
+      // The trash flag outlives the item upstream, so it keeps winning over
+      // the absence: both facts are recorded, the stronger one answers.
+      expect(
+        await revealFromVault(db, registry, "ext_item_1", "plain", undefined, "password"),
+      ).toEqual({
+        error: "external_error",
+        code: "deleted",
+        detail: "item is in the upstream trash",
+        sourceId: source.id,
+      });
 
       // 4. Restored upstream: a complete read replaces the observation, so the
-      //    trash flag clears on its own.
+      //    trash flag and the missing mark clear on their own.
       upstream.set([upstreamItem("item-1")]);
       await syncSourcePresence(db, directory, source.id, registry);
       expect(observationOf(row())).toEqual(healthy);
+      expect(row().missing_since).toBeNull();
+      // The operator's policy survived the whole round trip.
+      const policy = getSecretRowByKey(db, "ext_item_1");
+      expect(policy?.plain).toBe(1);
+      expect(policy?.inject).toBe(0);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("import reconciliation", () => {
+  test("one pass reports created, updated, unchanged and missing", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
+        enabled: true,
+      });
+
+      const upstream = makeMutableProvider();
+      upstream.set([upstreamItem("item-1")]);
+      const registry = createProviderRegistry(() => ({
+        provider: upstream.provider,
+        maxConcurrent: 4,
+      }));
+      const directory = createSourceDirectory(db);
+
+      const first = await syncSourcePresence(db, directory, source.id, registry);
+      expect(first).toMatchObject({
+        checked: 1,
+        created: 1,
+        updated: 0,
+        unchanged: 0,
+        applied: 1,
+        missing: [],
+      });
+      const importedRow = getSecretRowByKey(db, "ext_vw_item_1");
+      if (!importedRow) throw new Error("item-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+
+      // Nothing changed upstream: the row is only touched by the check clock.
+      const second = await syncSourcePresence(db, directory, source.id, registry);
+      expect(second).toMatchObject({
+        checked: 1,
+        created: 0,
+        updated: 0,
+        unchanged: 1,
+        applied: 0,
+        missing: [],
+      });
+
+      // A new revision is a real update.
+      upstream.set([upstreamItem("item-1", { revision: "rev-2" })]);
+      const third = await syncSourcePresence(db, directory, source.id, registry);
+      expect(third).toMatchObject({
+        checked: 1,
+        created: 0,
+        updated: 1,
+        unchanged: 0,
+        applied: 1,
+        missing: [],
+      });
+
+      // Dropped upstream: missing, never deleted.
+      upstream.set([]);
+      const fourth = await syncSourcePresence(db, directory, source.id, registry);
+      expect(fourth.checked).toBe(0);
+      expect(fourth.missing).toEqual(["item-1"]);
+      expect(getSecretRowByKey(db, "ext_vw_item_1")).toBeDefined();
+      // Ops against the dropped item fail closed with a clear reason.
+      expect(
+        await revealFromVault(db, registry, "ext_vw_item_1", "plain", undefined, "password"),
+      ).toEqual({
+        error: "external_error",
+        code: "missing",
+        detail: "item is no longer reported by source",
+        sourceId: source.id,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("defaultModes apply to imports only, never retroactively", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
+        enabled: true,
+      });
+
+      const upstream = makeMutableProvider();
+      upstream.set([upstreamItem("item-1")]);
+      const registry = createProviderRegistry(() => ({
+        provider: upstream.provider,
+        maxConcurrent: 4,
+      }));
+      const directory = createSourceDirectory(db);
+
+      await syncSourcePresence(db, directory, source.id, registry);
+      const firstRow = getSecretRowByKey(db, "ext_vw_item_1");
+      if (!firstRow) throw new Error("item-1 was not imported");
+
+      // The operator tightens the imported row; the source default then changes.
+      updateSecretPolicy(db, firstRow, {
+        modes: { plain: true, inject: false, rest: false },
+        allowedBins: ["curl"],
+        note: "operator note",
+      });
+      const sourceRow = getSource(db, source.id);
+      if (!sourceRow) throw new Error("source row missing");
+      updateSource(db, sourceRow, { defaultModes: { plain: true, rest: true } }, registry);
+
+      upstream.set([upstreamItem("item-1"), upstreamItem("item-2")]);
+      const report = await syncSourcePresence(db, directory, source.id, registry);
+      expect(report.created).toBe(1);
+
+      const existing = getSecretRowByKey(db, "ext_vw_item_1");
+      const imported = getSecretRowByKey(db, "ext_vw_item_2");
+      expect(existing?.plain).toBe(1);
+      expect(existing?.inject).toBe(0);
+      expect(existing?.rest).toBe(0);
+      expect(existing?.allowed_bins).toBe(JSON.stringify(["curl"]));
+      expect(existing?.note).toBe("operator note");
+      // The new row arrived with the new defaults, not the old ones.
+      expect(imported?.plain).toBe(1);
+      expect(imported?.inject).toBe(1);
+      expect(imported?.rest).toBe(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("an unknown provider type imports pending, fails closed, and clears when mapped", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
+        enabled: true,
+      });
+
+      let revealCalls = 0;
+      const upstream = makeMutableProvider();
+      upstream.set([
+        upstreamItem("ssh-1", {
+          type: "ssh-key",
+          label: "ssh key",
+          fieldPresence: { privateKey: true, publicKey: true },
+        }),
+      ]);
+      const registry = createProviderRegistry(() => ({
+        provider: {
+          ...upstream.provider,
+          async reveal() {
+            revealCalls += 1;
+            return { fields: { username: "PRIVATE" }, freshness: "op" };
+          },
+        },
+        maxConcurrent: 4,
+      }));
+      const directory = createSourceDirectory(db);
+
+      await syncSourcePresence(db, directory, source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_ssh_key");
+      if (!importedRow) throw new Error("ssh-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+
+      const binding = getBindingView(db, importedRow.id);
+      expect(binding?.itemType).toBe("custom");
+      expect(binding?.providerItemType).toBe("ssh-key");
+      expect(binding?.pending).toBe(true);
+      expect(binding?.pendingReason).toBe("unknown_type");
+
+      // Fail closed with a clear reason, before any provider call.
+      expect(
+        await revealFromVault(db, registry, "ext_vw_ssh_key", "plain", undefined, "privateKey"),
+      ).toEqual({
+        error: "secret_pending",
+        reason: "unknown_type",
+        sourceId: source.id,
+        providerType: "ssh-key",
+      });
+      expect(revealCalls).toBe(0);
+
+      // The provenance surface says the same thing.
+      const provenance = provenanceForSecrets(db, [importedRow.id]).get(importedRow.id);
+      expect(provenance?.pending).toBe(true);
+      expect(provenance?.pendingReason).toBe("unknown_type");
+      expect(provenance?.providerItemType).toBe("ssh-key");
+
+      // A later sync that reports a known type clears the pending state.
+      upstream.set([upstreamItem("ssh-1", { type: "login", label: "ssh key" })]);
+      await syncSourcePresence(db, directory, source.id, registry);
+      const cleared = getBindingView(db, importedRow.id);
+      expect(cleared?.itemType).toBe("login");
+      expect(cleared?.pending).toBe(false);
+      expect(cleared?.pendingReason).toBeNull();
+      expect(
+        await revealFromVault(db, registry, "ext_vw_ssh_key", "plain", undefined, "username"),
+      ).toMatchObject({ value: "PRIVATE" });
+      expect(revealCalls).toBe(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("an item with no readable fields imports pending as empty_fields and clears on a field", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
+        enabled: true,
+      });
+
+      const upstream = makeMutableProvider();
+      upstream.set([
+        upstreamItem("empty-1", {
+          fieldPresence: { username: false, password: false, totp: false },
+        }),
+      ]);
+      const registry = createProviderRegistry(() => ({
+        provider: upstream.provider,
+        maxConcurrent: 4,
+      }));
+      const directory = createSourceDirectory(db);
+
+      await syncSourcePresence(db, directory, source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_empty_1");
+      if (!importedRow) throw new Error("empty-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+
+      const binding = getBindingView(db, importedRow.id);
+      expect(binding?.pending).toBe(true);
+      expect(binding?.pendingReason).toBe("empty_fields");
+      expect(
+        await revealFromVault(db, registry, "ext_vw_empty_1", "plain", undefined, "password"),
+      ).toEqual({
+        error: "secret_pending",
+        reason: "empty_fields",
+        sourceId: source.id,
+      });
+
+      // The next sync that sees a field clears it.
+      upstream.set([upstreamItem("empty-1")]);
+      await syncSourcePresence(db, directory, source.id, registry);
+      const cleared = getBindingView(db, importedRow.id);
+      expect(cleared?.pending).toBe(false);
+      expect(cleared?.pendingReason).toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a failed listing preserves bindings and flips the source to not decryptable", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
+        enabled: true,
+      });
+
+      const upstream = makeMutableProvider();
+      upstream.set([upstreamItem("item-1")]);
+      const registry = createProviderRegistry(() => ({
+        provider: upstream.provider,
+        maxConcurrent: 4,
+      }));
+      const directory = createSourceDirectory(db);
+
+      await syncSourcePresence(db, directory, source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_item_1");
+      if (!importedRow) throw new Error("item-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true } });
+
+      const before = db
+        .query(
+          "SELECT presence_json, revision, external_deleted_at, missing_since, last_check_at, decryptable FROM secret_bindings WHERE external_ref = 'item-1'",
+        )
+        .get();
+
+      // The source locks: no observation at all, and the health records it.
+      const locked = makeMutableProvider();
+      const lockedRegistry = createProviderRegistry(() => ({
+        provider: {
+          ...locked.provider,
+          async list(): Promise<ProviderListResult> {
+            return { error: "locked", detail: "vault is locked" };
+          },
+        },
+        maxConcurrent: 4,
+      }));
+      await expect(syncSourcePresence(db, directory, source.id, lockedRegistry)).rejects.toThrow(
+        /vault is locked/u,
+      );
+
+      const after = db
+        .query(
+          "SELECT presence_json, revision, external_deleted_at, missing_since, last_check_at, decryptable FROM secret_bindings WHERE external_ref = 'item-1'",
+        )
+        .get();
+      expect(after).toEqual(before);
+
+      // The source's own health flipped, so the binding surfaces pending.
+      const sourceRow = getSource(db, source.id);
+      expect(sourceRow?.decryptable).toBe(0);
+      expect(sourceRow?.last_error).toBe("vault is locked");
+
+      const binding = getBindingView(db, importedRow.id);
+      expect(binding?.pending).toBe(true);
+      expect(binding?.pendingReason).toBe("not_decryptable");
+
+      let revealCalls = 0;
+      const revealRegistry = createProviderRegistry(() => ({
+        provider: {
+          ...locked.provider,
+          async list(): Promise<ProviderListResult> {
+            return { error: "locked" };
+          },
+          async reveal() {
+            revealCalls += 1;
+            return { fields: { password: "x" }, freshness: "op" };
+          },
+        },
+        maxConcurrent: 4,
+      }));
+      expect(
+        await revealFromVault(db, revealRegistry, "ext_vw_item_1", "plain", undefined, "password"),
+      ).toEqual({
+        error: "external_error",
+        code: "not_decryptable",
+        detail: "source cannot decrypt items",
+        sourceId: source.id,
+      });
+      expect(revealCalls).toBe(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("two upstream items sharing a label both import with distinct keys", async () => {
+    const { db, cleanup } = createTestDb();
+    try {
+      const source = createSource(db, {
+        name: "vw",
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "test@example.com", masterPassword: "test-password" },
+        credentialRef: null,
+        refreshMode: "op",
+        refreshTtlMs: null,
+        maxConcurrent: 4,
+        defaultModes: { ...SOURCE_DEFAULT_MODES },
+        enabled: true,
+      });
+
+      const upstream = makeMutableProvider();
+      upstream.set([
+        upstreamItem("ref-a", { label: "Prod DB" }),
+        upstreamItem("ref-b", { label: "Prod DB" }),
+      ]);
+      const registry = createProviderRegistry(() => ({
+        provider: upstream.provider,
+        maxConcurrent: 4,
+      }));
+
+      const report = await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      expect(report.created).toBe(2);
+      expect(report.applied).toBe(2);
+
+      const keys = (
+        db.query("SELECT key FROM secrets WHERE key LIKE 'ext_vw_prod_db%'").all() as {
+          key: string;
+        }[]
+      ).map((row) => row.key);
+      expect(keys).toHaveLength(2);
+      expect(new Set(keys).size).toBe(2);
+      expect(keys).toContain("ext_vw_prod_db");
     } finally {
       cleanup();
     }

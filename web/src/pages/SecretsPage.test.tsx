@@ -186,6 +186,124 @@ describe("SecretsPage bound secrets", () => {
     expect(container.querySelectorAll(".secret-cell .status-pill").length).toBe(0);
   });
 
+  test("a pending imported row is badged with the reason in the tooltip", async () => {
+    stubSecrets([
+      boundSecret({
+        pending: true,
+        pendingReason: "unknown_type",
+        providerItemType: "ssh-key",
+      }),
+    ]);
+    const { container } = await renderPage();
+
+    const pill = container.querySelector(".secret-cell .status-pill--warn");
+    expect(pill?.textContent).toContain("Pending");
+    expect(pill?.getAttribute("title")).toContain("ssh-key");
+    expect(pill?.getAttribute("title")).toContain("cannot map");
+  });
+
+  test("an undecryptable or empty imported item explains itself in the tooltip", async () => {
+    stubSecrets([
+      boundSecret({
+        id: "sec_a",
+        key: "ext_locked",
+        pending: true,
+        pendingReason: "not_decryptable",
+      }),
+      boundSecret({ id: "sec_b", key: "ext_empty", pending: true, pendingReason: "empty_fields" }),
+    ]);
+    const { container } = await renderPage();
+
+    const titles = Array.from(container.querySelectorAll(".secret-cell .status-pill--warn")).map(
+      (pill) => pill.getAttribute("title") ?? "",
+    );
+    expect(titles).toHaveLength(2);
+    expect(titles[0]).toContain("cannot be decrypted");
+    expect(titles[1]).toContain("no readable fields");
+  });
+
+  test("a missing upstream item is badged, and the trash badge wins over it", async () => {
+    stubSecrets([
+      boundSecret({
+        id: "sec_a",
+        key: "ext_gone",
+        missing: true,
+        missingSince: "2026-11-29T10:00:00.000Z",
+      }),
+      boundSecret({
+        id: "sec_b",
+        key: "ext_trashed",
+        missing: true,
+        missingSince: "2026-11-29T10:00:00.000Z",
+        externalDeletedAt: "2026-11-29T09:00:00.000Z",
+      }),
+    ]);
+    const { container } = await renderPage();
+
+    const rowA = Array.from(container.querySelectorAll("tbody tr")).find((row) =>
+      (row.textContent ?? "").includes("ext_gone"),
+    );
+    const pillsA = Array.from(rowA?.querySelectorAll(".status-pill") ?? []).map(
+      (pill) => pill.textContent ?? "",
+    );
+    expect(pillsA).toEqual(["Missing upstream"]);
+    expect(rowA?.querySelector(".status-pill--err")?.getAttribute("title")).toContain(
+      "2026-11-29T10:00:00.000Z",
+    );
+
+    const rowB = Array.from(container.querySelectorAll("tbody tr")).find((row) =>
+      (row.textContent ?? "").includes("ext_trashed"),
+    );
+    const pillsB = Array.from(rowB?.querySelectorAll(".status-pill") ?? []).map(
+      (pill) => pill.textContent ?? "",
+    );
+    // The stronger fact answers: the item is trashed, not merely unreported.
+    expect(pillsB).toEqual(["Deleted upstream"]);
+  });
+
+  test("a pending or missing badge clears on the next read", async () => {
+    stubSecrets([boundSecret({ pending: true, pendingReason: "empty_fields" })]);
+    const first = await renderPage();
+    expect(first.container.querySelector(".secret-cell .status-pill--warn")).not.toBeNull();
+
+    stubSecrets([boundSecret({ missing: true, missingSince: "2026-11-29T10:00:00.000Z" })]);
+    cleanup();
+    const second = await renderPage();
+    expect(second.container.querySelector(".secret-cell .status-pill--err")).not.toBeNull();
+
+    // The flags are facts from the wire, not sticky UI state: a fresh list
+    // without them paints a clean row.
+    stubSecrets([boundSecret()]);
+    cleanup();
+    const third = await renderPage();
+    expect(third.container.querySelectorAll(".secret-cell .status-pill").length).toBe(0);
+  });
+
+  test("deleting a live imported secret warns about the re-import", async () => {
+    stubSecrets([boundSecret()]);
+    await renderPage();
+
+    click('button[aria-label="Delete ext_home_vault_api_key"]');
+    await settle();
+
+    // The confirm dialog is portaled to the body, so read it from there.
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("still exists upstream");
+    expect(text).toContain("re-imports it with the source's default access modes");
+  });
+
+  test("deleting a missing imported secret explains the policy removal", async () => {
+    stubSecrets([boundSecret({ missing: true, missingSince: "2026-11-29T10:00:00.000Z" })]);
+    await renderPage();
+
+    click('button[aria-label="Delete ext_home_vault_api_key"]');
+    await settle();
+
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("saved policy row");
+    expect(text).toContain("nothing re-imports it");
+  });
+
   test("editing a bound secret is read-only and saves policy only", async () => {
     const stub = stubSecrets([boundSecret()]);
     await renderPage();

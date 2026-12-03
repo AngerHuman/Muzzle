@@ -14,6 +14,7 @@ export function httpStatusForProvider(code: ProviderError | RegistryErrorCode): 
   switch (code) {
     case "not_found":
     case "deleted":
+    case "missing":
       return 404;
     case "upstream_timeout":
       return 504;

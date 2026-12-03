@@ -31,6 +31,12 @@ export interface SourceRouteDeps {
   bindingCounts?: () => Map<string, number>;
   /** Optional cascade-unbind hook for `?force=1` deletes. */
   onForceUnbind?: (sourceId: string) => number;
+  /**
+   * Optional best-effort hook after a successful probe: the composition root
+   * uses it to reconcile imported items immediately instead of waiting for the
+   * next periodic pass. Failures are swallowed by the route, not the probe.
+   */
+  onProbeOk?: (sourceId: string) => Promise<void>;
 }
 
 export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): void {
@@ -98,7 +104,18 @@ export function registerSourceRoutes(router: Router, deps: SourceRouteDeps): voi
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const row = requireSource(decodeParam(ctx.params.id));
-      const record = await probeSource(deps.db, row, deps.registry);
+      let record = await probeSource(deps.db, row, deps.registry);
+      // A probe that just unlocked the source also reconciles the items the
+      // pass imports; best-effort, so a sync failure never fails the probe.
+      if (deps.onProbeOk && record.decryptable) {
+        try {
+          await deps.onProbeOk(record.id);
+          const refreshed = getSource(deps.db, record.id);
+          if (refreshed) record = toSourceRecord(refreshed);
+        } catch {
+          // The probe's own answer stands; the next periodic pass reconciles.
+        }
+      }
       deps.events.broadcast({ type: "source.updated", source: record });
       return json(record);
     },

@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { HttpError } from "../../core/errors";
 import { httpStatusForProvider } from "../../core/providers/http-status";
 import {
+  type ProviderError,
   type ProviderRegistry,
   type ProviderSecretMeta,
   RegistryError,
+  type RegistryErrorCode,
   type SourceDirectory,
 } from "../../core/providers/port";
 import {
@@ -13,27 +15,27 @@ import {
   getSecretRow,
   getSecretRowByKey,
   insertPolicyRow,
-  SECRET_TYPES,
   type SecretRecord,
   type SecretType,
   toSecretRecord,
-  validateBindPolicy,
+  updatePolicyType,
 } from "../secrets";
 import {
-  type BindingObservationWrite,
-  type BindingView,
   bindingCountsBySource,
   bindingsForSecrets,
   getBindingView,
   insertBindingRow,
   isBound,
+  listBindingSnapshotsBySource,
   listBindingsBySource,
   listBindingViewsBySource,
+  markMissingBindings,
   type PresenceSyncReport,
-  touchBindingChecks,
-  writeBindingObservations,
+  touchBindingCheck,
+  writeBindingReconciliation,
+  writeBindingUndecryptable,
 } from "./repository";
-import { toBindingObservation } from "./state";
+import { KNOWN_EXTERNAL_ITEM_TYPES, toBindingObservation } from "./state";
 
 function slugify(label: string): string {
   const slug = label
@@ -49,102 +51,41 @@ function deriveExternalKey(sourceName: string, label: string | undefined, ref: s
   return base.slice(0, 64);
 }
 
-function collisionTag(key: string, ref: string): string {
-  const tag = createHash("sha256").update(ref).digest("hex").slice(0, 6);
-  return `${key.slice(0, 57)}_${tag}`;
+function refHash(ref: string): string {
+  return createHash("sha256").update(ref).digest("hex");
 }
 
 /**
- * Atomically binds an upstream item to a new Muzzle policy row in `secrets` +
- * a pointer row in `secret_bindings` (never creates a `secret_values` row).
+ * Deterministic, collision-free key for an imported item: the readable base,
+ * then hash-tagged fallbacks so two upstream items sharing a label both
+ * import cleanly in one pass instead of aborting it.
  */
-export async function bindExternalItem(
+function allocateExternalKey(
   db: Database,
-  sources: SourceDirectory,
-  sourceId: string,
-  body: Record<string, unknown>,
-  registry: ProviderRegistry,
-): Promise<{ secret: SecretRecord; binding: BindingView }> {
-  const source = sources.get(sourceId);
-  if (!source) throw new HttpError(404, "Source not found.");
-
-  const ref = typeof body.externalRef === "string" ? body.externalRef.trim() : "";
-  if (ref === "") throw new HttpError(422, 'Field "externalRef" is required.');
-
-  let items: ProviderSecretMeta[];
-  try {
-    const res = await registry.withProvider(sourceId, (provider) => provider.list());
-    if ("error" in res) {
-      throw new HttpError(httpStatusForProvider(res.error), res.detail ?? res.error);
-    }
-    items = res.items;
-  } catch (error) {
-    if (error instanceof RegistryError) {
-      throw new HttpError(httpStatusForProvider(error.code), error.message);
-    }
-    throw error;
+  sourceName: string,
+  label: string | undefined,
+  ref: string,
+): string {
+  const base = deriveExternalKey(sourceName, label, ref);
+  if (!getSecretRowByKey(db, base)) return base;
+  const hash = refHash(ref);
+  const tagged = `${base.slice(0, 57)}_${hash.slice(0, 6)}`;
+  if (!getSecretRowByKey(db, tagged)) return tagged;
+  const wide = `${base.slice(0, 51)}_${hash.slice(0, 12)}`;
+  if (!getSecretRowByKey(db, wide)) return wide;
+  for (let n = 2; ; n += 1) {
+    const numbered = `${base.slice(0, 50)}_${hash.slice(0, 8)}_${n}`;
+    if (!getSecretRowByKey(db, numbered)) return numbered;
   }
+}
 
-  const meta = items.find((item) => item.externalRef === ref);
-  if (!meta) throw new HttpError(404, `Item "${ref}" was not reported by source "${source.name}".`);
-  if (meta.deletedAt) throw new HttpError(409, `Item "${ref}" is in the source's trash.`);
+/** Failures that mean the source's key material is unavailable right now. */
+function isLockOrAuthFailure(code: ProviderError | RegistryErrorCode): boolean {
+  return code === "locked" || code === "not_decryptable" || code === "upstream_auth";
+}
 
-  // The provider's type survives in `provider_item_type`; policy gets `custom`
-  // when the type is outside this vocabulary, so the coercion stays reversible
-  // instead of destroying the only record of what the item is.
-  const itemType = (SECRET_TYPES as readonly string[]).includes(meta.type)
-    ? (meta.type as SecretType)
-    : "custom";
-
-  const policy = validateBindPolicy(body);
-  // Binding records what this one read saw; an item the source could not read
-  // binds with an empty field map and fills in on the first pass that can.
-  const observation = toBindingObservation(meta);
-
-  let key = policy.key ?? deriveExternalKey(source.name, meta.label, ref);
-
-  if (getSecretRowByKey(db, key)) {
-    key = collisionTag(key, ref);
-    if (getSecretRowByKey(db, key)) {
-      throw new HttpError(409, `A secret with key "${key}" already exists.`);
-    }
-  }
-
-  const { modes, allowedDomains, allowedBins, note } = policy;
-
-  try {
-    const created = db.transaction(() => {
-      const policyRow = insertPolicyRow(db, {
-        key,
-        type: itemType,
-        modes,
-        allowedDomains,
-        allowedBins,
-        note,
-      });
-      insertBindingRow(db, {
-        secretId: policyRow.id,
-        sourceId: source.id,
-        externalRef: ref,
-        itemType,
-        providerItemType: meta.type,
-        presenceJson: JSON.stringify(observation?.presence ?? {}),
-        urisJson: JSON.stringify(observation?.uris ?? []),
-        revision: meta.revision ?? null,
-        updatedAt: meta.updatedAt ?? null,
-      });
-      return policyRow;
-    })();
-
-    const binding = getBindingView(db, created.id);
-    if (!binding) throw new Error("Binding disappeared after insert");
-    return { secret: toSecretRecord(created), binding };
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
-      throw new HttpError(409, `Item "${ref}" or key "${key}" is already bound.`);
-    }
-    throw error;
-  }
+function truncate(text: string): string {
+  return text.length <= 400 ? text : `${text.slice(0, 400)}…`;
 }
 
 export function unbindSecret(
@@ -170,61 +111,204 @@ export function unbindAllForSource(db: Database, sourceId: string): number {
   return bindings.length;
 }
 
+/**
+ * One full reconcile pass between the source's report and Muzzle's rows.
+ *
+ * Everything the source reports is imported as a policy row (metadata and
+ * presence only — upstream values never leave the provider, and no
+ * `secret_values` row is ever created). Existing rows are reconciled, never
+ * overwritten: key, modes, scopes and note are operator-owned, so only the
+ * observation columns (type projection, presence, revision, trash, missing)
+ * move. Items the source stops reporting are marked missing and kept.
+ *
+ * A failed listing touches nothing but the source's own health: an outage or a
+ * locked vault must never mark healthy bindings missing or blank metadata.
+ */
 export async function syncSourcePresence(
   db: Database,
   sources: SourceDirectory,
   sourceId: string,
   registry: ProviderRegistry,
 ): Promise<PresenceSyncReport> {
-  if (!sources.get(sourceId)) {
-    throw new HttpError(404, "Source not found.");
-  }
-  let items: ProviderSecretMeta[];
+  const source = sources.get(sourceId);
+  if (!source) throw new HttpError(404, "Source not found.");
+
+  let items: ProviderSecretMeta[] | null = null;
+  let failure: { code: ProviderError | RegistryErrorCode; detail: string } | null = null;
   try {
     const res = await registry.withProvider(sourceId, (provider) => provider.list());
     if ("error" in res) {
-      throw new HttpError(httpStatusForProvider(res.error), res.detail ?? res.error);
+      failure = { code: res.error, detail: res.detail ?? res.error };
+    } else {
+      items = res.items;
     }
-    items = res.items;
   } catch (error) {
     if (error instanceof RegistryError) {
-      throw new HttpError(httpStatusForProvider(error.code), error.message);
+      failure = { code: error.code, detail: error.message };
+    } else {
+      throw error;
     }
-    throw error;
   }
 
-  const checkedAt = new Date().toISOString();
-  const writes: BindingObservationWrite[] = [];
+  if (items === null) {
+    const { code, detail } = failure as { code: ProviderError | RegistryErrorCode; detail: string };
+    // A disabled source's row already says so; any other failure is a health
+    // fact of the source itself. Bindings are deliberately untouched.
+    if (source.enabled && code !== "disabled") {
+      sources.recordHealth(sourceId, {
+        decryptable: isLockOrAuthFailure(code) ? false : source.decryptable,
+        syncedAt: source.syncedAt,
+        lastError: truncate(detail),
+      });
+    }
+    throw new HttpError(httpStatusForProvider(code), detail);
+  }
+
+  // First reported occurrence of a trimmed ref wins; providers should not emit
+  // duplicates, but a bulk import must not abort on one.
+  const reported: ProviderSecretMeta[] = [];
+  const seenRefs = new Set<string>();
   for (const meta of items) {
-    const observation = toBindingObservation(meta);
-    // An item the source could not read yields no observation, so it replaces
-    // nothing — not its field map, not its revision, not its trash flag.
-    if (!observation) continue;
-    writes.push({
-      externalRef: meta.externalRef,
-      presenceJson: JSON.stringify(observation.presence),
-      urisJson: JSON.stringify(observation.uris),
-      revision: observation.revision,
-      updatedAt: observation.updatedAt,
-      deletedAt: observation.deletedAt,
-    });
+    const ref = meta.externalRef.trim();
+    if (ref === "" || seenRefs.has(ref)) continue;
+    seenRefs.add(ref);
+    reported.push(ref === meta.externalRef ? meta : { ...meta, externalRef: ref });
   }
+  const checkedAt = new Date().toISOString();
 
-  // Every binding of the source is marked as asked about, including the ones
-  // this pass learned nothing about: that is how a dropped item's age shows.
-  touchBindingChecks(db, sourceId, checkedAt);
-  const applied = writeBindingObservations(db, sourceId, writes, checkedAt);
+  const report: PresenceSyncReport = {
+    sourceId,
+    checked: reported.length,
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    applied: 0,
+    missing: [],
+  };
 
-  const reported = new Set(items.map((m) => m.externalRef));
-  // Reported, never applied: a binding the source stops listing has no explicit
-  // deletion behind it (removed permissions, a locked org key and a purge are
-  // indistinguishable). Callers surface it; only `deletedAt` may change what the
-  // operator is told about an item.
-  const missing = listBindingsBySource(db, sourceId)
-    .map((b) => b.externalRef)
-    .filter((ref) => !reported.has(ref));
+  db.transaction(() => {
+    // The listing was in flight; the source may have been force-deleted since.
+    const liveSource = sources.get(sourceId);
+    if (!liveSource) throw new HttpError(404, "Source not found.");
 
-  return { sourceId, checked: items.length, applied, missing };
+    const existingByRef = listBindingSnapshotsBySource(db, sourceId);
+
+    for (const meta of reported) {
+      // The provider's type survives in `provider_item_type`; policy gets
+      // `custom` when the type is outside this vocabulary, so the coercion
+      // stays reversible instead of destroying the only record of the item.
+      const itemType: SecretType = (KNOWN_EXTERNAL_ITEM_TYPES as readonly string[]).includes(
+        meta.type,
+      )
+        ? (meta.type as SecretType)
+        : "custom";
+      const providerItemType = meta.type || null;
+      const observation = toBindingObservation(meta);
+      const existing = existingByRef.get(meta.externalRef);
+
+      if (!existing) {
+        // Connecting an old vault must not import its historical trash: only
+        // items the source still lists as live become rows on first contact.
+        if (meta.deletedAt) continue;
+        const key = allocateExternalKey(db, liveSource.name, meta.label, meta.externalRef);
+        const policyRow = insertPolicyRow(db, {
+          key,
+          type: itemType,
+          // The source's defaults, never the local-secret defaults: plain and
+          // rest stay opt-in per source or per secret.
+          modes: liveSource.defaultModes,
+          allowedDomains: [],
+          allowedBins: [],
+          note: "",
+        });
+        insertBindingRow(db, {
+          secretId: policyRow.id,
+          sourceId,
+          externalRef: meta.externalRef,
+          itemType,
+          providerItemType,
+          decryptable: meta.decryptable ? 1 : 0,
+          presenceJson: JSON.stringify(observation?.presence ?? {}),
+          urisJson: JSON.stringify(observation?.uris ?? []),
+          revision: observation?.revision ?? meta.revision ?? null,
+          updatedAt: observation?.updatedAt ?? meta.updatedAt ?? null,
+          checkedAt,
+        });
+        report.created += 1;
+        report.applied += 1;
+        continue;
+      }
+
+      if (observation) {
+        // A complete read may replace the whole observation — and clears both
+        // derived flags, because the source just reported the item as present
+        // and readable.
+        const changed =
+          itemType !== existing.itemType ||
+          providerItemType !== existing.providerItemType ||
+          JSON.stringify(observation.presence) !== existing.presenceJson ||
+          JSON.stringify(observation.uris) !== existing.urisJson ||
+          observation.revision !== existing.revision ||
+          observation.updatedAt !== existing.externalUpdatedAt ||
+          observation.deletedAt !== existing.externalDeletedAt ||
+          existing.decryptable !== 1 ||
+          existing.missingSince !== null;
+        if (changed) {
+          writeBindingReconciliation(
+            db,
+            sourceId,
+            {
+              secretId: existing.secretId,
+              externalRef: meta.externalRef,
+              itemType,
+              providerItemType,
+              presenceJson: JSON.stringify(observation.presence),
+              urisJson: JSON.stringify(observation.uris),
+              revision: observation.revision,
+              updatedAt: observation.updatedAt,
+              deletedAt: observation.deletedAt,
+            },
+            checkedAt,
+          );
+          if (itemType !== existing.itemType) {
+            updatePolicyType(db, existing.secretId, itemType, checkedAt);
+          }
+          report.updated += 1;
+          report.applied += 1;
+        } else {
+          touchBindingCheck(db, sourceId, meta.externalRef, checkedAt);
+          report.unchanged += 1;
+        }
+      } else {
+        // An unreadable item is not an observation of anything: its field map,
+        // revision and trash flag must survive this pass untouched. Only the
+        // readability flag and the clocks move.
+        const bump = existing.decryptable !== 0 || existing.missingSince !== null;
+        writeBindingUndecryptable(db, sourceId, meta.externalRef, checkedAt, bump);
+        if (bump) {
+          report.updated += 1;
+          report.applied += 1;
+        } else {
+          report.unchanged += 1;
+        }
+      }
+    }
+
+    // Bindings the source no longer reports are marked and kept — never
+    // auto-deleted, because the operator's policy outlives an upstream purge.
+    const missingRefs = [...existingByRef.keys()].filter((ref) => !seenRefs.has(ref));
+    if (missingRefs.length > 0) {
+      markMissingBindings(db, sourceId, missingRefs, checkedAt);
+      report.missing = missingRefs;
+    }
+
+    // Health moves with the bindings, inside the same transaction: a reader
+    // must never observe the import applied while the source still reports
+    // the previous sync (or the reverse).
+    sources.recordHealth(sourceId, { decryptable: true, syncedAt: checkedAt, lastError: null });
+  })();
+
+  return report;
 }
 
 export async function syncAllSourcesPresence(
@@ -236,7 +320,10 @@ export async function syncAllSourcesPresence(
   let failed = 0;
   let missing = 0;
   for (const source of sources.listEnabled()) {
-    if (listBindingsBySource(db, source.id).length === 0) continue;
+    // The periodic pass runs right after a probe set `decryptable`; a source
+    // that just answered "locked" gets no second timeout on the same tick. The
+    // next pass reconciles as soon as a probe succeeds again.
+    if (!source.decryptable) continue;
     try {
       const report = await syncSourcePresence(db, sources, source.id, registry);
       checked += report.applied;

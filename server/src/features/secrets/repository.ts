@@ -166,6 +166,20 @@ export function updatePolicyRow(db: Database, row: SecretRow, patch: PolicyPatch
   return updated;
 }
 
+/**
+ * Updates only the declared type of a policy row. Used by import
+ * reconciliation when the upstream type became mappable; key, modes, scopes
+ * and note are operator-owned and are never touched here.
+ */
+export function updatePolicyType(
+  db: Database,
+  id: string,
+  type: SecretType,
+  updatedAt: string,
+): void {
+  db.query("UPDATE secrets SET type = ?, updated_at = ? WHERE id = ?").run(type, updatedAt, id);
+}
+
 /** Inserts a local secret: policy row in `secrets` + payload row in `secret_values`. */
 export function insertSecretRow(db: Database, input: ValidatedSecretCreate): SecretRow {
   const now = new Date().toISOString();

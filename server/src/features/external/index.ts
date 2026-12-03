@@ -1,7 +1,11 @@
-export type { BindingRow, BindingView, PresenceSyncReport } from "./repository";
+export type {
+  BindingRow,
+  BindingSnapshot,
+  BindingView,
+  PresenceSyncReport,
+} from "./repository";
 export { registerExternalRoutes } from "./routes";
 export {
-  bindExternalItem,
   bindingCountsBySource,
   bindingsForSecrets,
   getBindingView,

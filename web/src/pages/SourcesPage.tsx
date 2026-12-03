@@ -5,6 +5,7 @@ import {
   listSourceKinds,
   listSources,
   MalformedReply,
+  syncSource,
 } from "../api";
 import { AddSourceDialog } from "../components/AddSourceDialog";
 import { Button, IconButton } from "../components/Button";
@@ -19,10 +20,16 @@ import {
 import { type Column, DataTable } from "../components/DataTable";
 import { EditSourceDialog } from "../components/EditSourceDialog";
 import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
-import { SourceItemsDialog } from "../components/SourceItemsDialog";
 import { EmptyState, PageHeader } from "../components/Ui";
 import { useAsync } from "../hooks/useAsync";
-import { isSourceKindDescriptor, isSourceSummary, type SourceSummary } from "../shared/types";
+import {
+  isSourceKindDescriptor,
+  isSourceSummary,
+  SECRET_MODE_OPTIONS,
+  type SecretModes,
+  type SourceSummary,
+  sourceDefaultModes,
+} from "../shared/types";
 
 /**
  * External secret sources.
@@ -30,16 +37,14 @@ import { isSourceKindDescriptor, isSourceSummary, type SourceSummary } from "../
  * Lists configured sources from `GET /api/sources` (`decryptable`, `lastError`,
  * `status`). Creating one uses the server-described config schema
  * (`GET /api/sources/kinds`); secret config values never cross the wire back to
- * the browser. A failure of the kinds endpoint is a known "unavailable" state,
- * so it is surfaced inside the create dialog instead of degrading into an
- * empty, unsubmittable form.
- * Renaming is a `PATCH /api/sources/:id` with `name` and is the only field this
- * console edits; everything else stays an API concern.
+ * the browser. Every sync imports and reconciles the items the source reports —
+ * there is no manual bind; the console only edits what the API exposes (name,
+ * default access modes).
  */
 export function SourcesPage() {
   const [addOpen, setAddOpen] = useState(false);
-  const [bindTarget, setBindTarget] = useState<SourceSummary | null>(null);
   const [editTarget, setEditTarget] = useState<SourceSummary | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
 
   const {
     data: sources,
@@ -95,6 +100,25 @@ export function SourcesPage() {
 
   const shown = sources ?? [];
   const enabled = shown.filter((source) => source.enabled).length;
+
+  /** Manual reconcile: import/reconcile everything the source reports now. */
+  const syncOne = async (source: SourceSummary) => {
+    if (syncingId !== null) return;
+    setSyncingId(source.id);
+    try {
+      await syncSource(source.id);
+      await reloadSources();
+    } catch {
+      // A failed sync already shows up in the row's health columns after the
+      // reload; there is nothing else to surface here.
+      await reloadSources();
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const defaultModesBadges = (modes: SecretModes): string[] =>
+    SECRET_MODE_OPTIONS.filter((option) => modes[option.key]).map((option) => option.key);
 
   const columns: Column<SourceSummary>[] = [
     {
@@ -161,22 +185,22 @@ export function SourcesPage() {
         ),
     },
     {
-      key: "bind",
-      header: "Items",
-      headerClassName: "th-mode",
-      className: "td-actions",
-      render: (source) => (
-        <Button
-          variant="quiet"
-          size="small"
-          icon="key"
-          onClick={() => setBindTarget(source)}
-          disabled={!source.enabled || !source.decryptable}
-          title="List this source's items and bind one"
-        >
-          Bind
-        </Button>
-      ),
+      key: "defaultModes",
+      header: "Default modes",
+      headerTitle: "Access modes newly imported items receive",
+      render: (source) => {
+        const active = defaultModesBadges(sourceDefaultModes(source));
+        if (active.length === 0) return <span className="mono-muted">none</span>;
+        return (
+          <span className="scope-list" title="Applied to newly imported items only">
+            {active.map((mode) => (
+              <span className="scope-chip" key={mode}>
+                {mode}
+              </span>
+            ))}
+          </span>
+        );
+      },
     },
     {
       key: "actions",
@@ -185,14 +209,24 @@ export function SourcesPage() {
       className: "td-actions",
       render: (source) => (
         <RowActions>
-          {/* Rename stays available on a disabled or locked row: the name is
-              what the operator needs to fix, and nothing else changes. */}
+          <IconButton
+            className="icon-button--bordered"
+            icon="refresh"
+            size={15}
+            label={`Sync ${source.name}`}
+            title={`Sync ${source.name}`}
+            disabled={!source.enabled || syncingId === source.id}
+            onClick={() => void syncOne(source)}
+          />
+          {/* Edit stays available on a disabled or locked row: the name and the
+              default modes are what the operator needs to fix, and neither
+              requires the source to answer. */}
           <IconButton
             className="icon-button--bordered"
             icon="edit"
             size={15}
-            label={`Rename ${source.name}`}
-            title={`Rename ${source.name}`}
+            label={`Edit ${source.name}`}
+            title={`Edit ${source.name}`}
             onClick={() => setEditTarget(source)}
           />
         </RowActions>
@@ -243,7 +277,7 @@ export function SourcesPage() {
               <EmptyState
                 icon="server"
                 title="No sources configured"
-                description="Connect an external store to bind its items as policy rows, or configure sources through the API."
+                description="Connect an external store and every item it reports is imported automatically, or configure sources through the API."
                 action={
                   <Button size="small" icon="plus" onClick={() => setAddOpen(true)}>
                     Add source
@@ -276,16 +310,6 @@ export function SourcesPage() {
         source={editTarget}
         onClose={() => setEditTarget(null)}
         onSaved={reloadSources}
-      />
-
-      <SourceItemsDialog
-        open={bindTarget !== null}
-        source={bindTarget}
-        onClose={() => setBindTarget(null)}
-        onBound={() => {
-          setBindTarget(null);
-          reloadSources();
-        }}
       />
     </div>
   );

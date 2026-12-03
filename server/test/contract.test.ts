@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { insertBindingRow } from "../src/features/external/repository";
 import type { ExclaveOpsDescriptor } from "../src/features/hub";
+import { insertPolicyRow } from "../src/features/secrets";
 import { SECRET_FIELD_NAMES, type SecretType } from "../src/features/secrets/types";
 import {
   createVaultOpsHandler as createSecretsOpsHandler,
@@ -15,6 +17,7 @@ import {
   isType,
   type OkFrame,
   opResponse,
+  sendOp,
   type TcpConnection,
   trackConnection,
   useTestServer,
@@ -282,6 +285,148 @@ describe("Ops v1 contract matrix", () => {
   }
 });
 
+/**
+ * Wire mappings for the imported-failure paths. The vectors above only carry
+ * local-secret fixtures; these failures are all decided before any provider
+ * call, so each case seeds a source plus one hand-written binding and asserts
+ * the exact `{code, details}` frame the exclave receives.
+ */
+describe("Ops v1 imported-failure wire mappings", () => {
+  interface SeedOptions {
+    name: string;
+    key: string;
+    itemType: SecretType;
+    providerItemType?: string | null;
+    /** Defaults to 1: readable item, readable source. */
+    bindingDecryptable?: number;
+    presence: Record<string, boolean>;
+    /** Marks the binding as no longer reported by the source. */
+    missing?: boolean;
+  }
+
+  /** Creates a source and one imported secret+binding, as a sync would leave it. */
+  async function seedImportedBinding(options: SeedOptions): Promise<string> {
+    const created = await ctx.api("/api/sources", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "vaultwarden",
+        baseUrl: "https://vault.example.com",
+        config: { email: "ops@example.com", masterPassword: "test-master-password" },
+        name: options.name,
+      }),
+    });
+    expect(created.status, `seed source ${options.name}`).toBe(201);
+    const source = (await created.json()) as { id: string };
+
+    const policy = insertPolicyRow(ctx.instance.db, {
+      key: options.key,
+      type: options.itemType,
+      modes: { plain: true, inject: true, rest: false },
+      allowedDomains: [],
+      allowedBins: ["curl"],
+      note: "",
+    });
+    const checkedAt = new Date().toISOString();
+    insertBindingRow(ctx.instance.db, {
+      secretId: policy.id,
+      sourceId: source.id,
+      externalRef: "wire-1",
+      itemType: options.itemType,
+      providerItemType: options.providerItemType ?? null,
+      decryptable: options.bindingDecryptable ?? 1,
+      presenceJson: JSON.stringify(options.presence),
+      urisJson: "[]",
+      revision: null,
+      updatedAt: null,
+      checkedAt,
+    });
+    if (options.missing) {
+      ctx.instance.db
+        .query("UPDATE secret_bindings SET missing_since = ? WHERE secret_id = ?")
+        .run(checkedAt, policy.id);
+    }
+    return source.id;
+  }
+
+  /** Sends `secrets.get` and `secrets.inject` for one key on a fresh exclave. */
+  async function revealBoth(key: string, field: string): Promise<ErrFrame[]> {
+    const { connection } = await connectExclave(ctx);
+    trackConnection(connection);
+    sendOp(connection, 1, "secrets.get", { key, field });
+    sendOp(connection, 2, "secrets.inject", { key, envVar: "SECRET", command: "curl", field });
+    const first = await opResponse<ErrFrame>(connection, 1);
+    const second = await opResponse<ErrFrame>(connection, 2);
+    return [first, second];
+  }
+
+  test("unknown_type maps to secret_pending with providerType", async () => {
+    const sourceId = await seedImportedBinding({
+      name: "wire-unknown-type",
+      key: "wire_unknown_type",
+      itemType: "custom",
+      providerItemType: "ssh-key",
+      presence: { privateKey: true, publicKey: true },
+    });
+
+    for (const frame of await revealBoth("wire_unknown_type", "privateKey")) {
+      expect(frame.code).toBe("secret_pending");
+      expect(frame.details).toEqual({
+        reason: "unknown_type",
+        sourceId,
+        providerType: "ssh-key",
+      });
+    }
+  });
+
+  test("empty_fields maps to secret_pending without providerType", async () => {
+    const sourceId = await seedImportedBinding({
+      name: "wire-empty-fields",
+      key: "wire_empty_fields",
+      itemType: "login",
+      presence: { username: false, password: false },
+    });
+
+    for (const frame of await revealBoth("wire_empty_fields", "password")) {
+      expect(frame.code).toBe("secret_pending");
+      expect(frame.details).toEqual({ reason: "empty_fields", sourceId });
+    }
+  });
+
+  test("not_decryptable maps to upstream_auth", async () => {
+    const sourceId = await seedImportedBinding({
+      name: "wire-undecryptable",
+      key: "wire_undecryptable",
+      itemType: "login",
+      bindingDecryptable: 0,
+      presence: { username: true, password: true },
+    });
+
+    for (const frame of await revealBoth("wire_undecryptable", "password")) {
+      expect(frame.code).toBe("upstream_auth");
+      expect(frame.details).toEqual({
+        reason: "not_decryptable",
+        sourceId,
+        provider: "source cannot decrypt items",
+      });
+    }
+  });
+
+  test("missing maps to not_found with upstream_missing", async () => {
+    const sourceId = await seedImportedBinding({
+      name: "wire-missing",
+      key: "wire_missing",
+      itemType: "login",
+      presence: { username: true, password: true },
+      missing: true,
+    });
+
+    for (const frame of await revealBoth("wire_missing", "password")) {
+      expect(frame.code).toBe("not_found");
+      expect(frame.details).toEqual({ reason: "upstream_missing", sourceId });
+    }
+  });
+});
+
 describe("Ops v1 contract completeness", () => {
   const DEDICATED = new Set<string>([
     // Reserved for M3 async `secrets.rest`; M2 never answers it.
@@ -290,9 +435,14 @@ describe("Ops v1 contract completeness", () => {
     "server_error",
     // Covered by dedicated external source adapter tests.
     "upstream_unavailable",
-    "upstream_auth",
     "upstream_timeout",
     "upstream_rate_limited",
+    // Covered by dedicated external source adapter tests and by the
+    // imported-failure wire tests above.
+    "upstream_auth",
+    // Covered by dedicated imported-pending adapter tests (adapters-v4) and
+    // by the imported-failure wire tests above.
+    "secret_pending",
   ]);
 
   function descriptor(): ExclaveOpsDescriptor {

@@ -23,6 +23,7 @@ import {
   bindingCountsBySource,
   registerExternalRoutes,
   syncAllSourcesPresence,
+  syncSourcePresence,
   unbindAllForSource,
 } from "./features/external";
 import { registerHealthRoutes } from "./features/health";
@@ -324,6 +325,11 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     registry: providers,
     bindingCounts: () => bindingCountsBySource(db),
     onForceUnbind: (sourceId) => unbindAllForSource(db, sourceId),
+    // A probe that unlocks a source also reconciles its items immediately,
+    // instead of waiting for the next periodic pass.
+    onProbeOk: async (sourceId) => {
+      await syncSourcePresence(db, createSourceDirectory(db), sourceId, providers);
+    },
   });
   registerExternalRoutes(router, {
     db,
