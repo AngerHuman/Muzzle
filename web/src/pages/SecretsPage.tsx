@@ -106,6 +106,8 @@ export function SecretsPage({ notify }: { notify: Notify }) {
         secret.externalRef ?? "",
         ...secret.allowedDomains,
         ...secret.allowedBins,
+        ...(secret.pending ? ["pending"] : []),
+        ...(secret.missing ? ["missing"] : []),
       ]
         .join(" ")
         .toLowerCase();
@@ -376,7 +378,7 @@ export function SecretsPage({ notify }: { notify: Notify }) {
       <ConfirmDialog
         open={deletion.target !== null}
         title="Delete secret?"
-        description={`“${deletion.target?.key ?? ""}” will be removed from the vault. Agents holding it lose access immediately.`}
+        description={deleteDescription(deletion.target)}
         confirmLabel="Delete secret"
         pending={deletion.pending}
         error={deletion.error}
@@ -487,13 +489,29 @@ function freshnessText(freshness: SecretFreshness | undefined): string {
 
 /** Upstream state the operator has to act on, shown as pills on the row. */
 function BoundFlags({ secret }: { secret: SecretRecord }) {
-  const flags: { label: string; title: string; tone: "err" | "offline" }[] = [];
+  const flags: { label: string; title: string; tone: "err" | "warn" | "offline" }[] = [];
 
   if (secret.externalDeletedAt) {
     flags.push({
       label: "Deleted upstream",
       title: `The source moved this item to its trash on ${secret.externalDeletedAt}. Ops against it fail until it is restored or unbound.`,
       tone: "err",
+    });
+  }
+
+  if (secret.missing && !secret.externalDeletedAt) {
+    flags.push({
+      label: "Missing upstream",
+      title: `The source stopped reporting this item${secret.missingSince ? ` on ${secret.missingSince}` : ""}. The saved policy is preserved; ops fail until the item returns.`,
+      tone: "err",
+    });
+  }
+
+  if (secret.pending && !secret.missing && !secret.externalDeletedAt) {
+    flags.push({
+      label: "Pending",
+      title: pendingReasonText(secret),
+      tone: "warn",
     });
   }
 
@@ -521,6 +539,32 @@ function BoundFlags({ secret }: { secret: SecretRecord }) {
       ))}
     </span>
   );
+}
+
+/** One human sentence per pending reason; the pill's tooltip carries it. */
+function pendingReasonText(secret: SecretRecord): string {
+  switch (secret.pendingReason) {
+    case "not_decryptable":
+      return "The source (or this item) cannot be decrypted right now. The next successful sync clears this automatically.";
+    case "unknown_type":
+      return `The provider reports a type Muzzle cannot map${secret.providerItemType ? ` (${secret.providerItemType})` : ""}, so the item imports as custom and stays unrevealable until a type mapping exists.`;
+    case "empty_fields":
+      return "The item has no readable fields upstream. The next sync that sees at least one field clears this automatically.";
+    default:
+      return "The item's metadata is insufficient to serve it. The next successful sync clears this automatically.";
+  }
+}
+
+/** Deleting an imported row means different things depending on upstream state. */
+function deleteDescription(secret: SecretRecord | null): string {
+  const key = secret?.key ?? "";
+  if (secret && isBoundSecret(secret) && !secret.missing && !secret.externalDeletedAt) {
+    return `“${key}” will be removed from the vault, but the item still exists upstream: the next sync re-imports it with the source's default access modes, resetting any policy you set on it.`;
+  }
+  if (secret && isBoundSecret(secret)) {
+    return `“${key}” will be removed together with its saved policy row. The item no longer exists upstream, so nothing re-imports it.`;
+  }
+  return `“${key}” will be removed from the vault. Agents holding it lose access immediately.`;
 }
 
 function Scope({ secret }: { secret: SecretRecord }) {

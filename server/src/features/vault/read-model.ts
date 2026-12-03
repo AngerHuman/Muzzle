@@ -8,7 +8,8 @@ import {
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { bindingsForSecrets, getBindingView } from "../external";
 import {
-  authorizePolicy,
+  authorizePolicyAccess,
+  authorizePolicyField,
   FIELD_EMPTY,
   FIELD_PRESENT,
   getSecretRowByKey,
@@ -45,7 +46,18 @@ export interface ExternalFailure {
   sourceId: string;
 }
 
-export type VaultFailure = Exclude<SecretRevealResult, { value: string }> | ExternalFailure;
+/** An imported item whose metadata is insufficient to serve a value. */
+export interface PendingFailure {
+  error: "secret_pending";
+  reason: "unknown_type" | "empty_fields";
+  sourceId: string;
+  providerType?: string;
+}
+
+export type VaultFailure =
+  | Exclude<SecretRevealResult, { value: string }>
+  | ExternalFailure
+  | PendingFailure;
 export type VaultRevealResult = VaultValue | VaultFailure;
 
 export async function revealFromVault(
@@ -65,10 +77,10 @@ export async function revealFromVault(
   // Local value store path.
   if (!binding) return revealSecret(db, key, mode, command, field);
 
-  // 1. Policy gate FIRST — pure, local, zero subprocesses. The binding's own
-  // field map is passed in so a provider with foreign field names is readable.
-  const auth = authorizePolicy(row, mode, command, field, binding.presence);
-  if ("error" in auth) return auth;
+  // 1. Policy access gate FIRST — pure, local, zero subprocesses. Mode and
+  // binary allow-list run before anything about the source is even read.
+  const access = authorizePolicyAccess(row, mode, command);
+  if ("error" in access) return access;
 
   const sourceId = binding.sourceId;
   const fail = (code: ProviderError | "inflight_overflow", detail?: string): ExternalFailure => ({
@@ -81,10 +93,30 @@ export async function revealFromVault(
   // 2. Cheap binding/source checks — still zero subprocesses.
   if (!binding.sourceEnabled) return fail("disabled", "source is disabled");
   if (binding.deletedAt) return fail("deleted", "item is in the upstream trash");
+  if (binding.missing) return fail("missing", "item is no longer reported by source");
   if (!binding.decryptable) return fail("not_decryptable", "source cannot decrypt items");
+  if (binding.pendingReason && binding.pendingReason !== "not_decryptable") {
+    // Unknown provider type or zero revealable fields: there is nothing to
+    // ask the provider for, so the request fails closed with the reason.
+    return {
+      error: "secret_pending",
+      reason: binding.pendingReason,
+      sourceId,
+      ...(binding.itemType === "custom" && binding.providerItemType
+        ? { providerType: binding.providerItemType }
+        : {}),
+    };
+  }
   if (!registry) return fail("disabled", "sources are disabled");
 
-  // 3. External value resolution (single-flight deduped + registry concurrency gated).
+  // 3. Field resolution — local, against the binding's own presence map.
+  const resolved = authorizePolicyField(row, field, binding.presence);
+  if ("error" in resolved) return resolved;
+  if (binding.presence[resolved.target] !== true) {
+    return { error: "field_not_found", field: resolved.target };
+  }
+
+  // 4. External value resolution (single-flight deduped + registry concurrency gated).
   let revealed: ProviderReveal;
   try {
     const call = (): Promise<ProviderReveal> =>
@@ -107,13 +139,14 @@ export async function revealFromVault(
   }
 
   if ("error" in revealed) {
-    if (revealed.error === "field_missing") return { error: "field_not_found", field: auth.target };
+    if (revealed.error === "field_missing")
+      return { error: "field_not_found", field: resolved.target };
     return fail(revealed.error, revealed.detail);
   }
 
-  const value = revealed.fields[auth.target];
+  const value = revealed.fields[resolved.target];
   if (typeof value !== "string" || value === "") {
-    return { error: "field_not_found", field: auth.target };
+    return { error: "field_not_found", field: resolved.target };
   }
 
   return { value, sourceId };
@@ -160,6 +193,13 @@ export function provenanceForSecrets(
       freshness: { mode: binding.refreshMode, syncedAt: binding.syncedAt },
       sourceEnabled: binding.sourceEnabled,
       decryptable: binding.decryptable,
+      pending: binding.pending,
+      ...(binding.pendingReason ? { pendingReason: binding.pendingReason } : {}),
+      ...(binding.itemType === "custom" && binding.providerItemType
+        ? { providerItemType: binding.providerItemType }
+        : {}),
+      missing: binding.missing,
+      ...(binding.missingSince ? { missingSince: binding.missingSince } : {}),
       ...(binding.deletedAt ? { externalDeletedAt: binding.deletedAt } : {}),
       fields,
       ...(uris.length > 0 ? { uris } : {}),

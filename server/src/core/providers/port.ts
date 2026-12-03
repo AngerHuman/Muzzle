@@ -43,6 +43,7 @@ export interface ProviderSecretMeta {
 export type ProviderError =
   | "not_found"
   | "deleted"
+  | "missing"
   | "field_missing"
   | "revision_mismatch"
   | "not_decryptable"
@@ -122,17 +123,33 @@ export interface ProviderRegistry {
  * owning feature implements it, the composition root injects it, and consumers
  * see only this shape.
  *
- * Deliberately narrow — id, name and whether the source may be used. A consumer
- * that needs more (refresh policy, config, health) should get a purpose-built
- * port instead of a wider view of the row.
+ * Deliberately narrow — identity, health, and the default modes the import path
+ * applies to newly created rows. A consumer that needs more (refresh policy,
+ * config) should get a purpose-built port instead of a wider view of the row.
  */
+export interface ProviderDefaultModes {
+  plain: boolean;
+  inject: boolean;
+  rest: boolean;
+}
+
 export interface SourceView {
   id: string;
   name: string;
   enabled: boolean;
+  decryptable: boolean;
+  syncedAt: string | null;
+  defaultModes: ProviderDefaultModes;
+}
+
+export interface SourceHealthUpdate {
+  decryptable: boolean;
+  syncedAt: string | null;
+  lastError: string | null;
 }
 
 export interface SourceDirectory {
   get(id: string): SourceView | undefined;
   listEnabled(): SourceView[];
+  recordHealth(id: string, health: SourceHealthUpdate): void;
 }

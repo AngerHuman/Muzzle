@@ -5,8 +5,9 @@ import type { SourceRow, ValidatedSourceCreate } from "./types";
 
 const SOURCE_SELECT = `
   SELECT id, name, kind, base_url, config_json, credential_ref, refresh_mode,
-         refresh_ttl_ms, max_concurrent, enabled, decryptable, last_sync_at,
-         last_error, created_at, updated_at
+         refresh_ttl_ms, max_concurrent, default_plain, default_inject,
+         default_rest, enabled, decryptable, last_sync_at, last_error,
+         created_at, updated_at
   FROM secret_sources
 `;
 
@@ -65,8 +66,9 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
   db.query(
     `INSERT INTO secret_sources
       (id, name, kind, base_url, config_json, credential_ref, refresh_mode,
-       refresh_ttl_ms, max_concurrent, enabled, decryptable, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+       refresh_ttl_ms, max_concurrent, default_plain, default_inject,
+       default_rest, enabled, decryptable, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
   ).run(
     id,
     input.name,
@@ -77,6 +79,9 @@ export function insertSourceRow(db: Database, input: ValidatedSourceCreate): Sou
     input.refreshMode,
     input.refreshTtlMs,
     input.maxConcurrent,
+    input.defaultModes.plain ? 1 : 0,
+    input.defaultModes.inject ? 1 : 0,
+    input.defaultModes.rest ? 1 : 0,
     input.enabled ? 1 : 0,
     now,
     now,
@@ -95,6 +100,9 @@ export interface SourceColumnUpdate {
   refresh_mode?: string;
   refresh_ttl_ms?: number | null;
   max_concurrent?: number;
+  default_plain?: number;
+  default_inject?: number;
+  default_rest?: number;
   enabled?: number;
   decryptable?: number;
   last_sync_at?: string | null;

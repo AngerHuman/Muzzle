@@ -355,10 +355,35 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       </div>
 
       {bound ? (
-        <p className="field__hint">
-          The value of this secret lives in {secret?.source ?? "an external source"}; it is read
-          from there and cannot be edited here. Saving updates policy only.
-        </p>
+        <>
+          <p className="field__hint">
+            The value of this secret lives in {secret?.source ?? "an external source"}; it is read
+            from there and cannot be edited here. Saving updates policy only.
+          </p>
+          {secret?.pending ? (
+            <div className="callout">
+              <Icon name="alert" size={17} />
+              <p>
+                <strong>This item is pending.</strong>{" "}
+                {secret.pendingReason === "unknown_type"
+                  ? `The source reports a type Muzzle cannot map${secret.providerItemType ? ` (“${secret.providerItemType}”)` : ""}, so no field can be served until a mapping exists.`
+                  : secret.pendingReason === "empty_fields"
+                    ? "The item has no readable fields upstream, so there is nothing to serve yet."
+                    : "The source (or this item) cannot be decrypted right now, so no field can be served."}
+              </p>
+            </div>
+          ) : null}
+          {secret?.missing ? (
+            <div className="callout">
+              <Icon name="alert" size={17} />
+              <p>
+                <strong>The source stopped reporting this item</strong>
+                {secret.missingSince ? ` on ${secret.missingSince}` : ""}. The saved policy is kept;
+                ops against it fail until the item returns upstream.
+              </p>
+            </div>
+          ) : null}
+        </>
       ) : null}
 
       <div className="field">

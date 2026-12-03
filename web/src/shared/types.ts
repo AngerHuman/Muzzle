@@ -248,8 +248,8 @@ export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
   login: "Login",
   card: "Card",
   note: "Note",
-  /** A bound item whose provider type is outside this vocabulary. */
-  custom: "Bound item",
+  /** An imported item whose provider type is outside this vocabulary. */
+  custom: "Custom",
 };
 
 /**
@@ -357,6 +357,19 @@ export interface SecretRecord {
   decryptable?: boolean;
   /** Set when the upstream item sits in the source's trash. */
   externalDeletedAt?: string | null;
+  /**
+   * Imported but not servable: the item's metadata is insufficient. A later
+   * sync that brings the metadata clears it; the value is never the reason.
+   */
+  pending?: boolean;
+  /** Why the item is pending; present only when `pending` is true. */
+  pendingReason?: "not_decryptable" | "unknown_type" | "empty_fields";
+  /** The provider's own type name for a `custom` item. */
+  providerItemType?: string | null;
+  /** Set when the source stopped reporting the item; policy is preserved. */
+  missing?: boolean;
+  /** When the item was first observed missing upstream. */
+  missingSince?: string | null;
 }
 
 /**
@@ -569,6 +582,18 @@ export function isBuildTarget(value: string): value is BuildTarget {
  */
 export type SourceConfigSummary = Record<string, unknown>;
 
+/**
+ * Modes a newly imported item of a source receives (server:
+ * `DEFAULT_SOURCE_MODES` in features/sources/validation.ts). Inject only —
+ * plain and rest are opt-in per source or per secret.
+ */
+export const DEFAULT_SOURCE_MODES: SecretModes = { plain: false, inject: true, rest: false };
+
+/** A source's default modes, falling back for older-gateway replies. */
+export function sourceDefaultModes(source: SourceSummary | null): SecretModes {
+  return source?.defaultModes ?? DEFAULT_SOURCE_MODES;
+}
+
 /** One external secret source (`GET /api/sources`, admin). */
 export interface SourceSummary {
   id: string;
@@ -583,10 +608,14 @@ export interface SourceSummary {
   freshness: { mode: string; syncedAt: string | null };
   refreshTtlMs: number | null;
   maxConcurrent: number;
+  /** Modes applied to items imported after this point; never retroactive. */
+  defaultModes?: SecretModes;
   lastError: string | null;
   /** Name of the environment variable holding the credential, never its value. */
   credentialRef: string | null;
   config: SourceConfigSummary;
+  /** Number of items imported from this source; absent in older replies. */
+  bindingCount?: number;
   /**
    * Derived server-side: `no_driver` (the build has no driver for `kind`),
    * `disabled`, `locked`, `degraded`, `unprobed` or `ready`.
@@ -613,6 +642,14 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     const field = row[key];
     return field === undefined || field === null || typeof field === "string";
   };
+  const modes = row.defaultModes as Record<string, unknown> | null | undefined;
+  const modesValid =
+    modes === undefined ||
+    (modes !== null &&
+      typeof modes === "object" &&
+      typeof modes.plain === "boolean" &&
+      typeof modes.inject === "boolean" &&
+      typeof modes.rest === "boolean");
   const freshness = row.freshness as Record<string, unknown> | null;
   return (
     typeof row.id === "string" &&
@@ -621,6 +658,7 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     typeof row.enabled === "boolean" &&
     typeof row.decryptable === "boolean" &&
     typeof row.status === "string" &&
+    modesValid &&
     typeof freshness === "object" &&
     freshness !== null &&
     typeof freshness.mode === "string" &&
@@ -661,19 +699,6 @@ export interface SourceKindDescriptor {
   };
 }
 
-/** One item an external source reports, as `GET /api/sources/:id/items` returns it. */
-export interface SourceItem {
-  externalRef: string;
-  type: string;
-  label?: string;
-  collection?: string;
-  fieldPresence: Record<string, boolean>;
-  uris?: Array<{ uri: string; match?: string }>;
-  decryptable: boolean;
-  updatedAt?: string;
-  deletedAt?: string | null;
-}
-
 /**
  * A descriptor is only usable if every shape the create dialog dereferences is
  * sound — not just the two relation arrays' existence. Nested garbage would
@@ -709,17 +734,5 @@ export function isSourceKindDescriptor(value: unknown): value is SourceKindDescr
     ) &&
     Array.isArray(shape.atLeastOneOf) &&
     shape.atLeastOneOf.every((item) => typeof item === "string")
-  );
-}
-
-export function isSourceItem(value: unknown): value is SourceItem {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Record<string, unknown>;
-  return (
-    typeof row.externalRef === "string" &&
-    typeof row.type === "string" &&
-    typeof row.decryptable === "boolean" &&
-    typeof row.fieldPresence === "object" &&
-    row.fieldPresence !== null
   );
 }

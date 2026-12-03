@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { act } from "react";
 import { cleanup, render, submitFormAsync, type } from "../../test/render";
 import type { SourceSummary } from "../shared/types";
 import { EditSourceDialog } from "./EditSourceDialog";
@@ -117,6 +118,93 @@ describe("EditSourceDialog", () => {
     let closed = 0;
     const { container } = renderDialog({ onClose: () => (closed += 1) });
 
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(0);
+    expect(closed).toBe(1);
+  });
+
+  test("default modes alone can be patched, without touching the name", async () => {
+    const calls = stubFetch();
+    const { container } = renderDialog();
+
+    // Toggle `plain` on; the name stays as it is.
+    const plain = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+    ).find((button) => button.textContent?.includes("Plain"));
+    await act(async () => {
+      plain?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "/api/sources/src_1",
+      method: "PATCH",
+      body: { defaultModes: { plain: true, inject: true, rest: false } },
+    });
+  });
+
+  test("name and default modes are patched together when both changed", async () => {
+    const calls = stubFetch();
+    const { container } = renderDialog();
+
+    type("#source-rename", "home-vault-2");
+    const rest = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+    ).find((button) => button.textContent?.includes("REST"));
+    await act(async () => {
+      rest?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await submitFormAsync(container);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "/api/sources/src_1",
+      method: "PATCH",
+      body: {
+        name: "home-vault-2",
+        defaultModes: { plain: false, inject: true, rest: true },
+      },
+    });
+  });
+
+  test("enabling plain access shows the danger callout", async () => {
+    stubFetch();
+    renderDialog();
+
+    expect(document.querySelector(".callout")).toBeNull();
+
+    const plain = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+    ).find((button) => button.textContent?.includes("Plain"));
+    await act(async () => {
+      plain?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(document.querySelector(".callout")?.textContent).toContain("Plain access is dangerous");
+  });
+
+  test("an unchanged name with unchanged modes closes with no request", async () => {
+    const calls = stubFetch();
+    let closed = 0;
+    const { container } = renderDialog({ onClose: () => (closed += 1) });
+
+    // Toggle a mode twice: back to the stored state, so nothing changed.
+    const plain = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".mode-picker__option"),
+    ).find((button) => button.textContent?.includes("Plain"));
+    await act(async () => {
+      plain?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      plain?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     await submitFormAsync(container);
 
     expect(calls).toHaveLength(0);

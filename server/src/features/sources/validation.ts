@@ -1,4 +1,4 @@
-import type { FreshnessMode } from "../../core/providers/port";
+import type { FreshnessMode, ProviderDefaultModes } from "../../core/providers/port";
 import { invalid, isRecord } from "../../core/validation";
 import { SOURCE_SPECS, specFor } from "./specs";
 import {
@@ -15,6 +15,61 @@ const MAX_URL_BYTES = 2048;
 export const DEFAULT_SOURCE_MAX_CONCURRENT = 4;
 export const MIN_REFRESH_TTL_MS = 1_000;
 export const MAX_REFRESH_TTL_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Modes a newly imported item receives. Mirrors the pre-import bind default:
+ * inject only, plain and rest stay opt-in per source or per secret.
+ */
+export const DEFAULT_SOURCE_MODES: ProviderDefaultModes = {
+  plain: false,
+  inject: true,
+  rest: false,
+};
+
+const MODE_KEYS = ["plain", "inject", "rest"] as const;
+
+function readModeValue(value: unknown): boolean {
+  if (typeof value !== "boolean") {
+    invalid('"defaultModes" must be an object with boolean plain, inject and rest values.');
+  }
+  return value;
+}
+
+/** Full default-modes object for create; absent keys inherit the defaults. */
+export function parseDefaultModes(value: unknown): ProviderDefaultModes {
+  if (value === undefined) return { ...DEFAULT_SOURCE_MODES };
+  if (!isRecord(value)) {
+    invalid('"defaultModes" must be an object with boolean plain, inject and rest values.');
+  }
+  for (const key of Object.keys(value)) {
+    if (!(MODE_KEYS as readonly string[]).includes(key)) {
+      invalid(`Unknown "defaultModes" key "${key}".`);
+    }
+  }
+  return {
+    plain: value.plain === undefined ? DEFAULT_SOURCE_MODES.plain : readModeValue(value.plain),
+    inject: value.inject === undefined ? DEFAULT_SOURCE_MODES.inject : readModeValue(value.inject),
+    rest: value.rest === undefined ? DEFAULT_SOURCE_MODES.rest : readModeValue(value.rest),
+  };
+}
+/** Partial default-modes object for patch; absent keys keep their stored value. */
+export function parseDefaultModesPatch(value: unknown): Partial<ProviderDefaultModes> {
+  if (!isRecord(value)) {
+    invalid('"defaultModes" must be an object with boolean plain, inject and rest values.');
+  }
+  for (const key of Object.keys(value)) {
+    if (!(MODE_KEYS as readonly string[]).includes(key)) {
+      invalid(`Unknown "defaultModes" key "${key}".`);
+    }
+  }
+  const modes: Partial<ProviderDefaultModes> = {};
+  for (const key of MODE_KEYS) {
+    const candidate = value[key];
+    if (candidate === undefined) continue;
+    modes[key] = readModeValue(candidate);
+  }
+  return modes;
+}
 
 export function parseBaseUrl(value: unknown): string | null {
   if (value === undefined || value === null) return null;
@@ -112,6 +167,7 @@ export function validateSourceCreate(body: Record<string, unknown>): ValidatedSo
     refreshMode: refresh.mode,
     refreshTtlMs: refresh.ttlMs,
     maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
+    defaultModes: parseDefaultModes(body.defaultModes),
     enabled,
   };
 }
@@ -164,6 +220,9 @@ export function validateSourcePatch(
     patch.refreshTtlMs = refresh.ttlMs;
   }
   if ("maxConcurrent" in body) patch.maxConcurrent = parseMaxConcurrent(body.maxConcurrent);
+  // Like `name` and `enabled`: a default-modes update needs no config schema,
+  // so a row whose kind this build cannot drive stays patchable.
+  if ("defaultModes" in body) patch.defaultModes = parseDefaultModesPatch(body.defaultModes);
   if ("enabled" in body) {
     if (typeof body.enabled !== "boolean") invalid('"enabled" must be a boolean.');
     patch.enabled = body.enabled;

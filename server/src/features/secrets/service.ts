@@ -14,6 +14,7 @@ import {
   listSecretRows,
   listSecretSummaryRows,
   updatePolicyRow,
+  updatePolicyType,
   updateSecretRow,
 } from "./repository";
 import {
@@ -491,18 +492,14 @@ export type SecretRevealResult =
   | PolicyAuthFailure;
 
 /**
- * Pure policy gate — runs BEFORE any value store (local or external) is touched.
- *
- * Checks mode (`plain`/`inject`), binary allow-list (`allowed_bins` for `inject`),
- * and field resolution/whitelisting against the declared secret type.
+ * Policy gate, access half: mode (`plain`/`inject`) and binary allow-list
+ * (`allowed_bins` for `inject`). Runs before any value store is touched.
  */
-export function authorizePolicy(
-  policy: SecretPolicyRow,
+export function authorizePolicyAccess(
+  policy: Pick<SecretPolicyRow, "plain" | "inject" | "allowed_bins">,
   mode: "plain" | "inject",
   command?: string,
-  field?: string,
-  presence?: Record<string, boolean>,
-): PolicyAuthResult {
+): { ok: true } | PolicyAuthFailure {
   if (mode === "plain" && policy.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
   if (mode === "inject" && policy.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
 
@@ -516,7 +513,20 @@ export function authorizePolicy(
       if (!allowed.bins.includes(binary)) return { error: "bin_not_allowed", command: binary };
     }
   }
+  return { ok: true };
+}
 
+/**
+ * Policy gate, field half: resolves the target field against the declared type
+ * and the binding's own presence map. Pure and local; a provider whose payload
+ * keys are not Bitwarden's must still be revealable, or it binds and can never
+ * be read.
+ */
+export function authorizePolicyField(
+  policy: Pick<SecretPolicyRow, "type">,
+  field: string | undefined,
+  presence: Record<string, boolean> | undefined,
+): { ok: true; target: string } | PolicyAuthFailure {
   const type = (SECRET_TYPES as readonly string[]).includes(policy.type)
     ? (policy.type as SecretType)
     : "text";
@@ -524,21 +534,37 @@ export function authorizePolicy(
   if (target === undefined) return { error: "field_required", type };
   // `uris` is non-secret listing metadata, never a revealable string field.
   // Other names must belong to the type's vocabulary, or be declared present by
-  // the binding's own provider — a provider whose payload keys are not
-  // Bitwarden's must still be revealable, or it binds and can never be read.
+  // the binding's own provider — a provider may open names the type vocabulary
+  // does not own; it may not reopen one (`totp` on a `text` secret) just
+  // because upstream lists it. A `custom` item has no vocabulary of its own,
+  // so any safe name is its own — refusing `password` there would hide the
+  // field the item exists for.
   const declaredByType = (SECRET_FIELD_NAMES[type] as readonly string[]).includes(target);
-  // A provider may open names the type vocabulary does not own; it may not
-  // reopen one (`totp` on a `text` secret) just because upstream lists it. A
-  // `custom` item has no vocabulary of its own, so any safe name is its own —
-  // refusing `password` there would hide the field the item exists for.
   const providerMayDeclare =
     type === "custom" ? isSafeFieldName(target) : isProviderFieldName(target);
   const declaredByProvider = presence?.[target] === true && providerMayDeclare;
   if (target === "uris" || !(declaredByType || declaredByProvider)) {
     return { error: "field_not_found", field: target };
   }
-
   return { ok: true, target };
+}
+
+/**
+ * Pure policy gate — runs BEFORE any value store (local or external) is touched.
+ *
+ * Checks mode (`plain`/`inject`), binary allow-list (`allowed_bins` for `inject`),
+ * and field resolution/whitelisting against the declared secret type.
+ */
+export function authorizePolicy(
+  policy: SecretPolicyRow,
+  mode: "plain" | "inject",
+  command?: string,
+  field?: string,
+  presence?: Record<string, boolean>,
+): PolicyAuthResult {
+  const access = authorizePolicyAccess(policy, mode, command);
+  if ("error" in access) return access;
+  return authorizePolicyField(policy, field, presence);
 }
 
 /**
@@ -601,4 +627,5 @@ export {
   getSecretRowByKey,
   insertPolicyRow,
   stripUriForAgents,
+  updatePolicyType,
 };

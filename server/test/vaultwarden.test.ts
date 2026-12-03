@@ -34,6 +34,14 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
     };
     const protectedKey = encryptType2(userKeyBytes, stretched);
 
+    // A per-item key (`cipher.key`) as modern clients write it: the unknown
+    // cipher below must decrypt its label through this key, not the user key.
+    const itemKeyBytes = randomBytes(64);
+    const itemKey: SymmetricKey = {
+      encKey: itemKeyBytes.subarray(0, 32),
+      macKey: itemKeyBytes.subarray(32, 64),
+    };
+
     const encryptedCipher = {
       id: "cipher-123",
       type: 1,
@@ -46,6 +54,30 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
         totp: null,
         uris: [{ uri: encryptType2("https://github.com/login", userKey), match: 1 }],
       },
+    };
+
+    // A cipher type this build cannot map (Bitwarden SSH key, type 5): the
+    // listing must still report it, so it imports as a pending custom item
+    // instead of being silently dropped from the vault.
+    const unknownTypeCipher = {
+      id: "cipher-ssh",
+      type: 5,
+      name: encryptType2("Prod SSH key", itemKey),
+      key: encryptType2(itemKeyBytes, userKey),
+      revisionDate: "2026-11-30T00:00:00.000Z",
+      deletedDate: null,
+    };
+
+    // An org cipher whose key this account cannot unlock (no organizations in
+    // the profile): reported as present but undecryptable, never dropped.
+    const undecryptableOrgCipher = {
+      id: "cipher-org",
+      type: 1,
+      organizationId: "org-missing-key",
+      name: "2.xxx|yyy|zzz",
+      revisionDate: "2026-11-30T00:00:00.000Z",
+      deletedDate: null,
+      login: { username: null, password: null, totp: null, uris: null },
     };
 
     const mockServer = Bun.serve({
@@ -68,7 +100,7 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
         if (url.pathname === "/api/sync") {
           return Response.json({
             profile: { key: protectedKey },
-            ciphers: [encryptedCipher],
+            ciphers: [encryptedCipher, unknownTypeCipher, undecryptableOrgCipher],
           });
         }
         if (url.pathname === "/api/ciphers/cipher-123") {
@@ -102,7 +134,7 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
       const listed = await driver.list();
       expect("items" in listed).toBe(true);
       if ("items" in listed) {
-        expect(listed.items).toHaveLength(1);
+        expect(listed.items).toHaveLength(3);
         expect(listed.items[0]?.externalRef).toBe("cipher-123");
         expect(listed.items[0]?.label).toBe("Prod GitHub");
         expect(listed.items[0]?.fieldPresence).toEqual({
@@ -111,6 +143,25 @@ describe("VaultwardenDriver (direct HTTP + E2EE)", () => {
           totp: false,
         });
         expect(listed.items[0]?.uris).toEqual([{ uri: "https://github.com/login", match: "host" }]);
+
+        // The unmapped cipher type is reported with its own name, so the import
+        // can record it verbatim as a pending custom item.
+        expect(listed.items[1]).toMatchObject({
+          externalRef: "cipher-ssh",
+          type: "cipher_5",
+          label: "Prod SSH key",
+          fieldPresence: {},
+          decryptable: true,
+        });
+
+        // The unreadable org cipher is reported as undecryptable, not dropped:
+        // a binding created from it stays pending instead of never existing.
+        expect(listed.items[2]).toMatchObject({
+          externalRef: "cipher-org",
+          type: "login",
+          fieldPresence: {},
+          decryptable: false,
+        });
       }
 
       const revealed = await driver.reveal({ sourceId: "src_1", ref: "cipher-123" });

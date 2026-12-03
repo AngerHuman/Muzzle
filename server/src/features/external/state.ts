@@ -1,7 +1,40 @@
 import type { ProviderSecretMeta, ProviderUri } from "../../core/providers/port";
-import { isSafeFieldName, type LoginUri, URI_MATCHES, type UriMatch } from "../secrets";
+import {
+  isSafeFieldName,
+  type LoginUri,
+  type SecretType,
+  URI_MATCHES,
+  type UriMatch,
+} from "../secrets";
 
 const MAX_SYNC_URIS = 16;
+
+/**
+ * The canonical external vocabulary: item types Muzzle can map fields for.
+ * Anything else imports as `custom` and is pending until a type mapping
+ * exists (the provider's own name survives in `provider_item_type`).
+ */
+export const KNOWN_EXTERNAL_ITEM_TYPES = ["text", "login", "card", "note"] as const;
+
+/** Why an imported item cannot be served yet; `null` means it can. */
+export type PendingReason = "not_decryptable" | "unknown_type" | "empty_fields";
+
+/**
+ * Pure derivation of the pending state from the facts a sync maintains.
+ * There is no `pending` column on purpose: the state can never go stale, and
+ * it clears itself the moment a later sync brings the missing fact.
+ */
+export function derivePendingReason(input: {
+  /** True only when both the source and this item were readable. */
+  decryptable: boolean;
+  itemType: SecretType;
+  presence: Record<string, boolean>;
+}): PendingReason | null {
+  if (!input.decryptable) return "not_decryptable";
+  if (input.itemType === "custom") return "unknown_type";
+  if (!Object.values(input.presence).some(Boolean)) return "empty_fields";
+  return null;
+}
 
 function normalizeUris(uris: ProviderUri[]): LoginUri[] {
   const out: LoginUri[] = [];
