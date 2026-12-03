@@ -3,6 +3,7 @@ import type { ServerConfig } from "../../core/config";
 import { cookieName, readCookie, serializeCookie } from "../../core/cookies";
 import { constantTimeEqual, randomToken, sha256Hex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
+import { recentInWindow, retryAfterSeconds } from "../../core/ratelimit";
 import {
   deleteAdminSession,
   deleteExpiredAdminSessions,
@@ -104,7 +105,7 @@ export class Auth {
     const attempts = this.recentFailures(ip, now);
     if (attempts.length < MAX_ATTEMPTS) return undefined;
     const oldest = attempts[0] ?? now;
-    return Math.max(1, Math.ceil((oldest + ATTEMPT_WINDOW_MS - now) / 1000));
+    return retryAfterSeconds(oldest, ATTEMPT_WINDOW_MS, now);
   }
 
   recordFailure(ip: string, now = Date.now()): void {
@@ -117,16 +118,7 @@ export class Auth {
   }
 
   private recentFailures(ip: string, now: number): number[] {
-    const attempts = this.failedAttempts.get(ip) ?? [];
-    const recent = attempts.filter((timestamp) => now - timestamp < ATTEMPT_WINDOW_MS);
-
-    if (recent.length === 0) {
-      this.failedAttempts.delete(ip);
-    } else {
-      this.failedAttempts.set(ip, recent);
-    }
-
-    return recent;
+    return recentInWindow(this.failedAttempts, ip, now, ATTEMPT_WINDOW_MS);
   }
 
   hashToken(token: string): Promise<string> {

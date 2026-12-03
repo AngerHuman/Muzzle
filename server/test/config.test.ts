@@ -2,6 +2,54 @@ import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config";
 
 describe("configuration", () => {
+  test("cert algorithms default to ML-DSA-65 and ed25519 stays a valid explicit value", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.tlsCertAlg).toBe("ml-dsa-65");
+    expect(defaults.tlsCertDays).toBe(3650);
+    expect(defaults.exclaveCertAlg).toBe("ml-dsa-65");
+    const ed = loadConfig(
+      {},
+      {
+        MUZZLE_TLS_CERT_ALG: "ed25519",
+        MUZZLE_EXCLAVE_CERT_ALG: "ed25519",
+        MUZZLE_TLS_CERT_DAYS: "30",
+      },
+    );
+    expect(ed.tlsCertAlg).toBe("ed25519");
+    expect(ed.exclaveCertAlg).toBe("ed25519");
+    expect(ed.tlsCertDays).toBe(30);
+  });
+
+  test("an unknown cert algorithm env value falls back to the default with a warning", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const config = loadConfig(
+        {},
+        { MUZZLE_TLS_CERT_ALG: "rsa-2048", MUZZLE_EXCLAVE_CERT_ALG: "bogus" },
+      );
+      expect(config.tlsCertAlg).toBe("ml-dsa-65");
+      expect(config.exclaveCertAlg).toBe("ml-dsa-65");
+    } finally {
+      console.warn = originalWarn;
+    }
+    const tlsWarn = warnings.find((line) => line.includes("MUZZLE_TLS_CERT_ALG"));
+    expect(tlsWarn).toBeDefined();
+    expect(tlsWarn).toContain('"rsa-2048"');
+    expect(tlsWarn).toContain('"ml-dsa-65"');
+    const exclaveWarn = warnings.find((line) => line.includes("MUZZLE_EXCLAVE_CERT_ALG"));
+    expect(exclaveWarn).toBeDefined();
+    expect(exclaveWarn).toContain('"bogus"');
+  });
+
+  test("MUZZLE_EXCLAVE_CERT_ALG=ml-dsa-65 is accepted (server advertises mldsa65 sigalgs)", () => {
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_CERT_ALG: "ml-dsa-65" }).exclaveCertAlg).toBe(
+      "ml-dsa-65",
+    );
+    expect(loadConfig({ exclaveCertAlg: "ml-dsa-65" }, {}).exclaveCertAlg).toBe("ml-dsa-65");
+  });
+
   test("development without a password uses the demo password", () => {
     const config = loadConfig({}, {});
     expect(config.password).toBe("muzzle");

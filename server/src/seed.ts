@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { sha256Hex } from "./core/crypto";
 import { isDatabaseEmpty } from "./core/db";
-import { generateSelfSignedCert } from "./core/tls";
 
 interface DemoSecret {
   id: string;
@@ -67,7 +66,9 @@ export async function seedDemo(
     DEMO_EXCLAVES.map(async (exclave) => ({
       ...exclave,
       tokenHash: await sha256Hex(exclave.token),
-      certFingerprint: generateSelfSignedCert({ cn: exclave.id, days: 3650 }).fingerprint,
+      // The demo fingerprint only has to be unique (cert_fingerprint is UNIQUE);
+      // hashing the id avoids a full ML-DSA keygen + cert build per demo exclave.
+      certFingerprint: await sha256Hex(exclave.id),
     })),
   );
 

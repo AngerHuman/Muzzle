@@ -1,8 +1,47 @@
 import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { parseServerCertPins } from "@muzzle/protocol/x509";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
 import type { BuildTarget } from "./types";
+
+/** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
+export interface EmbeddedServerCertsResult {
+  certs?: string[];
+  problem?: string;
+}
+
+/**
+ * Multi-pin list of trusted server certs for exclave binaries (JSON array of PEMs,
+ * from `MUZZLE_EMBED_SERVER_CERTS`). Shares one parser with the exclave side, so a
+ * pin that is not a real certificate is reported here and not only at handshake time.
+ */
+export function parseEmbeddedServerCerts(raw: string | undefined): EmbeddedServerCertsResult {
+  return parseServerCertPins(raw);
+}
+
+export function readEmbeddedServerCerts(
+  env: Record<string, string | undefined>,
+  label = "build",
+): string[] | undefined {
+  const { certs, problem } = parseEmbeddedServerCerts(env.MUZZLE_EMBED_SERVER_CERTS);
+  if (problem) {
+    console.warn(
+      `[muzzle-server] MUZZLE_EMBED_SERVER_CERTS ${problem} (${label}); the built binary ` +
+        `gets the single server pin instead. An extra pin meant for rotation is lost — ` +
+        `those exclaves fail with 4402 once the server certificate changes.`,
+    );
+  }
+  return certs;
+}
+
+/** Validates the multi-pin list a real build forwards verbatim via `MUZZLE_EMBED_*`. */
+export function checkForwardedServerCerts(
+  env: Record<string, string | undefined>,
+  exclaveName: string,
+): void {
+  readEmbeddedServerCerts(env, exclaveName);
+}
 
 export interface ArtifactBuildInput {
   config: ServerConfig;
@@ -108,6 +147,7 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   const outfile = join(input.config.artifactDir, input.fileName);
 
   if (input.config.buildMock) {
+    const serverCerts = readEmbeddedServerCerts(process.env, input.exclaveId);
     const manifest = {
       $schema: "https://muzzle.local/schemas/exclave-artifact/v0",
       mock: true,
@@ -123,6 +163,8 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
         clientCert: input.clientCert,
         clientKey: input.clientKey,
         serverCert: input.serverCertPem,
+        // Additive: present only when MUZZLE_EMBED_SERVER_CERTS is configured.
+        ...(serverCerts ? { serverCerts } : {}),
         protocol: "muzzle-tcp-v1",
       },
       generatedAt: new Date().toISOString(),
@@ -147,6 +189,7 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
   delete env.MUZZLE_SERVER_PASSWORD;
   delete env.MUZZLE_TLS_KEY_PATH;
   const secretValues = scrubBuildEnv(env, input.secretEnvNames ?? []);
+  checkForwardedServerCerts(env, input.name);
 
   const proc = Bun.spawn(["sh", input.config.buildScript], {
     env,

@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { FreshnessMode } from "../../core/providers/port";
 import {
+  asSecretType,
   type LoginUri,
-  SECRET_TYPES,
   type SecretType,
   URI_MATCHES,
   type UriMatch,
@@ -159,9 +159,7 @@ function parseUris(raw: string): Array<{ uri: string; match: UriMatch }> {
 }
 
 function toBindingView(row: JoinedBindingRow): BindingView {
-  const itemType = (SECRET_TYPES as readonly string[]).includes(row.item_type)
-    ? (row.item_type as SecretType)
-    : "text";
+  const itemType = asSecretType(row.item_type, "text");
   const presence = parsePresence(row.presence_json);
   const decryptable = row.source_decryptable === 1 && row.binding_decryptable === 1;
   const pendingReason = derivePendingReason({ decryptable, itemType, presence });
@@ -260,9 +258,7 @@ export function listBindingSnapshotsBySource(
     out.set(row.external_ref, {
       secretId: row.secret_id,
       externalRef: row.external_ref,
-      itemType: (SECRET_TYPES as readonly string[]).includes(row.item_type)
-        ? (row.item_type as SecretType)
-        : "text",
+      itemType: asSecretType(row.item_type, "text"),
       providerItemType: row.provider_item_type,
       decryptable: row.decryptable,
       presenceJson: row.presence_json,

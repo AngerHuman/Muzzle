@@ -54,6 +54,7 @@ function getState() {
       clientCert: config.clientCert,
       clientKey: config.clientKey,
       serverCert: config.serverCert,
+      serverCerts: config.serverCerts,
       log,
     });
     const api = new TcpApi(config, session);

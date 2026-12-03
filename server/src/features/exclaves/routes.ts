@@ -17,6 +17,7 @@ import {
   getExclaveRowByName,
   incrementDownloads,
   insertExclave,
+  listExclaveRows,
   listExclaves,
   revokeExclave as revokeExclaveRow,
   toExclaveRecord,
@@ -55,6 +56,48 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       return json(listExclaves(deps.db, deps.runtime));
+    },
+  });
+
+  router.add("/api/exclaves/rotation-status", {
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      // `pinsHash` = pinsHashOfCerts of the server-pin set embedded in the NEW
+      // binaries. With it, safeToRotate requires every exclave to be both fresh
+      // AND attested to run a binary carrying that pin set — liveness alone
+      // cannot prove the fleet was upgraded (docs/cert-rotation.md).
+      const expectPinsHash = ctx.url.searchParams.get("pinsHash");
+      if (expectPinsHash !== null && !/^[0-9a-f]{64}$/.test(expectPinsHash)) {
+        return errorJson("pinsHash must be a sha256 hex digest (64 chars)", 400);
+      }
+      const now = Date.now();
+      const windowMs = deps.config.rotationWindowMs;
+      const exclaves = listExclaveRows(deps.db)
+        .filter((row) => !row.revoked_at)
+        .map((row) => {
+          const seenMs = row.last_seen_at ? Date.parse(row.last_seen_at) : null;
+          const stale = seenMs === null || now - seenMs > windowMs;
+          // null = no pinsHash requested (liveness-only mode); false = the last
+          // attested binary does not carry the expected pin set (old binary).
+          const upgraded = expectPinsHash === null ? null : row.last_pins_hash === expectPinsHash;
+          return {
+            id: row.id,
+            name: row.name,
+            lastSeenAt: row.last_seen_at,
+            lastPinsHash: row.last_pins_hash,
+            stale,
+            upgraded,
+          };
+        });
+      const safeToRotate = exclaves.every(
+        (entry) => !entry.stale && (entry.upgraded === null || entry.upgraded),
+      );
+      return json({
+        rotationWindowMs: windowMs,
+        expectPinsHash,
+        safeToRotate,
+        exclaves,
+      });
     },
   });
 
@@ -112,7 +155,12 @@ async function buildExclave(req: Request, deps: ExclaveRouteDeps): Promise<Respo
     return errorJson(`An exclave named "${input.name}" already exists.`, 409);
   }
 
-  const credentials = await createExclaveCredentials(input.name, input.target);
+  const credentials = await createExclaveCredentials(
+    input.name,
+    input.target,
+    deps.config.exclaveCertAlg,
+    deps.config.tlsCertDays,
+  );
   const createdAt = new Date().toISOString();
   const artifactPath = join(deps.config.artifactDir, credentials.fileName);
 

@@ -18,6 +18,7 @@ class MockApi extends Api {
       clientCert: "mock-cert",
       clientKey: "mock-key",
       serverCert: "mock-server-cert",
+      serverCerts: ["mock-server-cert"],
     });
   }
 

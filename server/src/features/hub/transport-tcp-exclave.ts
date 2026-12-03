@@ -2,23 +2,26 @@ import type { Database } from "bun:sqlite";
 import {
   encodeFrame,
   FRAME_BYE,
+  FRAME_PINS,
   FrameParser,
   FrameTooLarge,
   frameTypeForPayload,
 } from "@muzzle/protocol/frame";
+import { type BunTlsOptionsWithSigalgs, TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import { type AppContext, appContext, newRequestId } from "../../core/context";
 import { normalizeFingerprint } from "../../core/tls";
 import { parseWsPayload } from "../../core/ws";
 import type { Auth } from "../auth";
-import { getExclaveRowByCertFingerprint } from "../exclaves";
+import { getExclaveRowByCertFingerprint, touchExclaveSeen } from "../exclaves";
 import type { ExclaveConnection, ExclaveIdentity, ExclaveTransportEvents } from "./ports";
 import type { CloseReason } from "./types";
 
 /**
  * Exclave transport (`muzzle-tcp-v1`): a dedicated TCP listener with mutual
  * TLS. The server certificate is pinned inside every exclave binary; the
- * client certificate is a per-exclave self-signed Ed25519 cert whose sha256
- * fingerprint is stored in `exclaves.cert_fingerprint`.
+ * client certificate is a per-exclave self-signed cert (ML-DSA-65 by
+ * default, Ed25519 when explicitly configured) whose sha256 fingerprint is
+ * stored in `exclaves.cert_fingerprint`.
  *
  * Authentication happens entirely in the TLS handshake + a fingerprint
  * lookup in `open` — BEFORE `events.admit()` runs, so unknown or revoked
@@ -122,10 +125,21 @@ export interface ExclaveTcpTransportDeps {
    * client that never received `welcome` can pace its retry.
    */
   sessionStaleMs: number;
+  /** Global cap on open sockets (pre-auth DoS guard; ML-DSA server flight is ~7-10 KB). */
+  maxConnections: number;
+  /** Per-IP cap on open sockets; keep generous behind NAT. */
+  maxPerIp: number;
 }
 
 export class ExclaveTcpTransport {
   private readonly connections = new Map<TcpSocket, TcpExclaveConnection>();
+  /** Every open socket, admitted or not — the pre-auth caps count these. */
+  private readonly openSockets = new Set<TcpSocket>();
+  private readonly perIpCounts = new Map<string, number>();
+  /** Cap rejections, monotonic and in-memory; read by tests via {@link capRefusals}. */
+  private readonly refusedByCap = { maxConnections: 0, maxPerIp: 0 };
+  /** Last warn timestamp per refusal class, for the 10 s throttle. */
+  private readonly lastCapWarnAt = { maxConnections: 0, maxPerIp: 0 };
   private listener: Bun.TCPSocketListener<TcpSocketState> | undefined;
 
   constructor(private readonly deps: ExclaveTcpTransportDeps) {}
@@ -134,17 +148,23 @@ export class ExclaveTcpTransport {
   start(): number {
     const wireCap = Math.max(MIN_WIRE_FRAME_CAP, this.deps.maxOpFrameBytes * 3);
 
+    // Bun 1.4.5 omits ML-DSA from BoringSSL's verify list on every SSL_CTX, so without
+    // this the CertificateRequest never advertises mldsa65 and ML-DSA clients stay
+    // silent. Bun honours `sigalgs` at runtime; its TLSOptions type lacks it.
+    const tls: BunTlsOptionsWithSigalgs = {
+      cert: this.deps.serverCertPem,
+      key: this.deps.serverKeyPem,
+      requestCert: true,
+      sigalgs: TLS_SIGALGS_WITH_MLDSA,
+      // Client certs are self-signed per exclave, so chain verification is
+      // off; identity is enforced by the fingerprint lookup below instead.
+      rejectUnauthorized: false,
+    };
+
     this.listener = Bun.listen<TcpSocketState>({
       hostname: this.deps.host,
       port: this.deps.port,
-      tls: {
-        cert: this.deps.serverCertPem,
-        key: this.deps.serverKeyPem,
-        requestCert: true,
-        // Client certs are self-signed per exclave, so chain verification is
-        // off; identity is enforced by the fingerprint lookup below instead.
-        rejectUnauthorized: false,
-      },
+      tls,
       socket: {
         open: (socket) => this.onOpen(socket, wireCap),
         data: (socket, chunk) => this.onData(socket, chunk),
@@ -162,8 +182,65 @@ export class ExclaveTcpTransport {
     return this.listener?.port;
   }
 
+  /** Snapshot of pre-auth cap rejections, by limit (`maxConnections` / `maxPerIp`). */
+  get capRefusals(): { maxConnections: number; maxPerIp: number } {
+    return { ...this.refusedByCap };
+  }
+
+  /**
+   * Terminates a socket refused by a pre-auth cap. The refusal is counted
+   * (see {@link capRefusals}) and logged at most once per 10 s per class, so
+   * a flooded log cannot mask anything else.
+   */
+  private refuseByCap(
+    socket: TcpSocket,
+    kind: "maxConnections" | "maxPerIp",
+    current: number,
+    limit: number,
+    envName: string,
+  ): void {
+    this.refusedByCap[kind] += 1;
+    const now = Date.now();
+    if (now - this.lastCapWarnAt[kind] >= 10_000) {
+      this.lastCapWarnAt[kind] = now;
+      console.warn(
+        `[muzzle-server] exclave tcp: connection refused, ${envName}=${limit} reached ` +
+          `(${kind}: current=${current})`,
+      );
+    }
+    try {
+      socket.terminate();
+    } catch {
+      // Already gone.
+    }
+  }
+
   private onOpen(socket: TcpSocket, wireCap: number): void {
     const ip = socket.remoteAddress ?? "unknown";
+
+    // Pre-auth resource caps. Bun fires `open` only AFTER the TLS handshake
+    // completes, so these caps count sockets with a completed handshake —
+    // each of which already cost the server an ML-DSA signature flight
+    // (~7-10 KB) — and close the gap between handshake and admit(). They do
+    // NOT see half-open handshakes and therefore do NOT protect against
+    // slowloris; a slowloris needs a handshake timeout at the TLS layer.
+    const perIp = this.perIpCounts.get(ip) ?? 0;
+    if (this.openSockets.size >= this.deps.maxConnections) {
+      this.refuseByCap(
+        socket,
+        "maxConnections",
+        this.openSockets.size,
+        this.deps.maxConnections,
+        "MUZZLE_EXCLAVE_MAX_CONNECTIONS",
+      );
+      return;
+    }
+    if (perIp >= this.deps.maxPerIp) {
+      this.refuseByCap(socket, "maxPerIp", perIp, this.deps.maxPerIp, "MUZZLE_EXCLAVE_MAX_PER_IP");
+      return;
+    }
+    this.openSockets.add(socket);
+    this.perIpCounts.set(ip, perIp + 1);
 
     // Per-IP credential budget, same as the HTTP admin path: once an IP has
     // burned its failures, even a valid certificate is dropped at open.
@@ -200,6 +277,10 @@ export class ExclaveTcpTransport {
       socket.end();
       return;
     }
+    // Stamped only after the revoked check: a revoked exclave must not
+    // update last_seen_at (the rotation gate filters revoked rows anyway,
+    // but last_seen_at must not lie about liveness).
+    touchExclaveSeen(this.deps.db, exclave.id);
 
     const ctx: AppContext = {
       kind: "ws",
@@ -261,6 +342,22 @@ export class ExclaveTcpTransport {
       const payload = parseWsPayload(frame.payloadText);
       if (!payload) continue; // deny-by-default: ignore non-JSON frames
 
+      if (frame.type === FRAME_PINS) {
+        // Rotation-gate attestation: the client reports the hash of the
+        // server-pin set baked into its binary. Binaries predating this frame
+        // never send it, so a null last_pins_hash means "not upgraded".
+        const pinsHash =
+          payload.type === "pins" &&
+          typeof payload.pinsHash === "string" &&
+          /^[0-9a-f]{64}$/.test(payload.pinsHash)
+            ? payload.pinsHash
+            : undefined;
+        if (state.exclaveId && pinsHash) {
+          touchExclaveSeen(this.deps.db, state.exclaveId, undefined, pinsHash);
+        }
+        continue;
+      }
+
       const innerBytes = Buffer.byteLength(frame.payloadText, "utf8");
       if (innerBytes > this.deps.maxOpFrameBytes) {
         appContext.run(state.ctx, () => this.deps.events.oversize(connection, innerBytes));
@@ -272,6 +369,15 @@ export class ExclaveTcpTransport {
   }
 
   private onClose(socket: TcpSocket): void {
+    // Bun fires `close` even for a socket terminated inside `onOpen`, so a
+    // cap-rejected socket reaches this handler without ever being counted.
+    // Only admitted sockets (present in openSockets) may release a slot.
+    if (!this.openSockets.delete(socket)) return;
+    const ip = socket.remoteAddress ?? "unknown";
+    const perIp = this.perIpCounts.get(ip) ?? 0;
+    if (perIp <= 1) this.perIpCounts.delete(ip);
+    else this.perIpCounts.set(ip, perIp - 1);
+
     const connection = this.connections.get(socket);
     if (!connection) return;
     this.connections.delete(socket);
@@ -292,6 +398,8 @@ export class ExclaveTcpTransport {
       }
     }
     this.connections.clear();
+    this.openSockets.clear();
+    this.perIpCounts.clear();
     this.listener?.stop();
     this.listener = undefined;
   }

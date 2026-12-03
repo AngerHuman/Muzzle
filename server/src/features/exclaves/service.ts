@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
+import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import { randomHex, sha256Hex } from "../../core/crypto";
-import { generateSelfSignedCert } from "../../core/tls";
+import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS, generateSelfSignedCert } from "../../core/tls";
 import {
   getExclaveRow,
   latestHeartbeatFor,
@@ -30,14 +31,16 @@ export function artifactFileName(name: string, tokenPrefix: string, target: Buil
 export async function createExclaveCredentials(
   name: string,
   target: BuildTarget,
+  algorithm: SelfSignedCertAlgorithm = DEFAULT_CERT_ALG,
+  days: number = DEFAULT_CERT_DAYS,
 ): Promise<ExclaveCredentials> {
   const token = `ex_live_${randomHex(24)}`;
   const tokenPrefix = token.slice(-8);
   const id = `ex_${randomHex(4)}`;
-  // mTLS identity: a self-signed Ed25519 client certificate per exclave. Only
-  // its fingerprint is stored server-side; the private key is embedded in the
-  // built binary and never leaves this process otherwise.
-  const client = generateSelfSignedCert({ cn: id, days: 3650 });
+  // mTLS identity: self-signed client cert per exclave (algorithm + days from
+  // config). Only the fingerprint is stored server-side; the key is embedded in
+  // the built binary and never leaves this process otherwise.
+  const client = generateSelfSignedCert({ cn: id, days, algorithm });
 
   return {
     id,
@@ -112,6 +115,8 @@ export {
   getExclaveRowByTokenHash,
   incrementDownloads,
   insertExclave,
+  listExclaveRows,
   recordConflict,
   revokeExclave,
+  touchExclaveSeen,
 } from "./repository";

@@ -17,6 +17,7 @@ export const FRAME_OK = 0x03;
 export const FRAME_ERR = 0x04;
 export const FRAME_PING = 0x05;
 export const FRAME_PONG = 0x06;
+export const FRAME_PINS = 0x07;
 export const FRAME_BYE = 0x7f;
 
 const PAYLOAD_TYPE_TO_FRAME: Record<string, number> = {
@@ -26,6 +27,7 @@ const PAYLOAD_TYPE_TO_FRAME: Record<string, number> = {
   err: FRAME_ERR,
   ping: FRAME_PING,
   pong: FRAME_PONG,
+  pins: FRAME_PINS,
 };
 
 export function frameTypeForPayload(payload: unknown): number {

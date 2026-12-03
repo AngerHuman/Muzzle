@@ -28,10 +28,23 @@ E2EE поверх WS не нужно (сервер сам хранит секр�
 не давало выигрыша в threat model).
 
 1. **Сертификаты (Zero CA, pin по fingerprint):**
-   - Сервер: self-signed Ed25519 сертификат из `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`;
-     если не задан — генерируется через `openssl` при старте (dev), fingerprint
-     логируется. Тот же сертификат обслуживает и HTTPS/WSS на HTTP-порту.
-   - Клиент (эксклав): self-signed Ed25519 сертификат с `CN=<exclaveId>`,
+   - Сервер: self-signed сертификат из `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`;
+     если не задан — генерируется in-process при старте (dev) рядом с БД
+     (`server-cert.pem`/`server-key.pem`), fingerprint логируется. Авто-сгенерированный
+     сертификат обслуживает **только TCP-порт эксклава**; HTTPS/WSS на HTTP-порту —
+     лишь при явном `MUZZLE_TLS_CERT_PATH`/`KEY_PATH`.
+   - **Алгоритм сертификатов — транспортный параметр** (на формат фреймов он не влияет;
+     сам wire-контракт расширен аддитивно фреймом `pins 0x07`, см. ниже).
+     По умолчанию серверный и клиентские сертификаты — **ML-DSA-65** (PQC, RFC 9881;
+     `MUZZLE_TLS_CERT_ALG`/`MUZZLE_EXCLAVE_CERT_ALG`, срок — `MUZZLE_TLS_CERT_DAYS`); `ed25519` —
+     откат. **Breaking:** старые Ed25519-бинарники без `sigalgs` к ML-DSA-65 серверу не подключатся;
+     на Bun 1.4.5 обе стороны передают явный `sigalgs` со списком `mldsa65`. Multi-pin
+     `MUZZLE_EMBED_SERVER_CERTS` (любой fingerprint256; склейка в `ca` переводом строки, иначе
+     `Invalid CA`; невалидный список — `console.warn` + одиночный пин). Неизвестный env-алгоритм и
+     дрейф на диске — `console.warn`; неразбираемые cert/key рвут старт, как и заданный
+     только один из пары; cert и key сверяются по SPKI; validity — по RFC 5280,
+     `subjectAltName` non-critical при непустом subject (§4.2.1.6).
+   - Клиент (эксклав): self-signed ML-DSA-65 (дефолт) или Ed25519 сертификат с `CN=<exclaveId>`,
      генерируется при `POST /api/exclaves/build`. В SQLite (`exclaves.cert_fingerprint`)
      сохраняется **только sha256-fingerprint** сертификата; `clientCert`/`clientKey`
      и `serverCert` (pin) вшиваются в бинарник через `--env="MUZZLE_EMBED_*"`
@@ -59,7 +72,11 @@ E2EE поверх WS не нужно (сервер сам хранит секр�
 3. **Бинарный фрейминг поверх TLS:**
    - Каждый фрейм: `uint32BE bodyLen | uint8 type | body`, где `body` — UTF-8 JSON,
      `bodyLen = 1 + jsonBytes`. Типы: `welcome 0x01`, `op 0x02`, `ok 0x03`,
-     `err 0x04`, `ping 0x05`, `pong 0x06`, `bye 0x7F`.
+     `err 0x04`, `ping 0x05`, `pong 0x06`, `pins 0x07`, `bye 0x7F`.
+     Контракт расширен **аддитивно**: `pins 0x07` — единственный новый тип, все
+     остальные фреймы и close-коды не менялись. Старые серверы молча игнорируют
+     неизвестный тип фрейма, старые клиенты `pins` не шлют — обратная совместимость
+     сохраняется в обе стороны.
    - Сервер закрывает соединение фреймом `bye {"code":4409,"reason":"session_conflict;stale_ms=<n>"}`
      и `end()`; клиент читает code/reason из bye, иначе видит `1006`.
    - Cap на размер фрейма: `max(512 KiB, 3 × MUZZLE_OPS_FRAME_BYTES)`; больше →
@@ -84,6 +101,23 @@ E2EE поверх WS не нужно (сервер сам хранит секр�
 ```json
 { "type": "ping", "ts": 1730000000000 }
 ```
+
+Сразу после каждого `welcome` клиент (начиная с этой версии) шлёт
+attestation вшитого набора пинов сервера — `pinsHash` = sha256 от
+отсортированных по возрастанию normalized fingerprints всех
+вшитых сертификатов, по одному на строку (`pinsHashOfCerts` в
+`@muzzle/protocol/x509`):
+
+```json
+{ "type": "pins", "pinsHash": "<64 hex chars>" }
+```
+
+Сервер записывает его в `exclaves.last_pins_hash` вместе с
+`last_seen_at` и использует в rotation gate
+(`GET /api/exclaves/rotation-status?pinsHash=…`, см.
+`docs/cert-rotation.md`). Старые серверы просто игнорируют незнакомый
+тип (deny-by-default), старым клиентам не шлётся ничего — фрейм
+аддитивный и не ломает совместимость в окно ротации.
 
 Ответ:
 

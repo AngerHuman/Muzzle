@@ -1,5 +1,52 @@
 # CHANGELOG
 
+## Unreleased — PQC mTLS: ML-DSA-65 по умолчанию (`pqc-mldsa-mtls`)
+
+**Breaking change:** дефолтный алгоритм self-signed сертификатов — `ml-dsa-65` (PQC, RFC 9881)
+вместо `ed25519`, и для сервера (`MUZZLE_TLS_CERT_ALG`), и для клиентских сертификатов
+(`MUZZLE_EXCLAVE_CERT_ALG`); `ed25519` — валидное явное значение (откат). Wire-контракт
+`muzzle-tcp-v1` расширен **аддитивно**: добавлен клиентский фрейм `pins 0x07` (все
+остальные типы фреймов и close-коды без изменений). Ранее собранные Ed25519-бинарики без
+явного `sigalgs` к ML-DSA-65 серверу не подключатся — **требуется пересборка клиентов**.
+
+- SPKI-пины (RFC 7469, `sha256/<base64>` от DER SPKI) рядом с fingerprint256: сертификат,
+  перевыпущенный **тем же ключом**, принимается клиентом по SPKI-пину — ротация без
+  пересборки бинариков. Встроенный генератор всегда создаёт новый ключ, поэтому same-key
+  reissue — только через внешние сертификаты (`MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`
+  или `keyPem` в `createSelfSignedCert`).
+- Аддитивный клиентский фрейм `pins 0x07` (`{type:"pins", pinsHash}` — sha256 от
+  нормализованных fingerprint пин-сета бинарника): клиент шлёт после каждого `welcome`.
+  Старые серверы молча игнорируют неизвестный тип фрейма; старые клиенты фрейм не шлют.
+- `exclaves.last_seen_at` / `exclaves.last_pins_hash` (+ миграция): `last_seen_at` пишется
+  при успешном mTLS handshake, `last_pins_hash` — из attestation фрейма `pins`.
+- `GET /api/exclaves/rotation-status` (admin auth): по каждому не-revoked эксклаву
+  `lastSeenAt`/`lastPinsHash`/`stale`, плюс `?pinsHash=<hex>` → `upgraded` и
+  `safeToRotate` (gating ротации серверного сертификата).
+- Pre-auth caps на TCP-листенере эксклава: `MUZZLE_EXCLAVE_MAX_CONNECTIONS` (дефолт 256) и
+  `MUZZLE_EXCLAVE_MAX_PER_IP` (дефолт 128 — все эксклавы за одним NAT имеют один
+  remoteAddress). Cap стоит в `open`, то есть ПОСЛЕ завершённого handshake: он ограничивает
+  число одновременно открытых сокетов и закрывает промежуток между handshake и admit(), но
+  незавершённые handshake НЕ считает — **от slowloris не защищает**. Отказ — terminate()
+  без bye + throttled `console.warn` с именем env + счётчик отказов в памяти.
+
+- На Bun 1.4.5 обе стороны обязаны передать явный `sigalgs` со списком `mldsa65`
+  (TCP-листенер — всегда, сессия эксклава — когда ML-DSA среди пинов или в клиентском сертификате).
+- `MUZZLE_EMBED_SERVER_CERTS` — multi-pin `[current, next]`: принимается любой fingerprint256;
+  невалидный список — `console.warn` с причиной + одиночный пин (fail-loud). Пины склеиваются
+  в `ca` переводом строки: склеенные внапрямую PEM-блоки BoringSSL отвергает целиком (`Invalid CA`).
+- Fail-loud на конфиге: неизвестный env-алгоритм и дрейф алгоритма `server-cert.pem` на диске —
+  `console.warn`; неразбираемые cert/key прерывают старт до `Bun.listen`.
+- Авто-сгенерированный сертификат (`server-cert.pem`/`server-key.pem` рядом с БД) обслуживает
+  только TCP-порт эксклавов; HTTPS/WSS — лишь при явном `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
+- RFC 5280: validity как UTCTime для 1950–2049 и GeneralizedTime для >= 2050; IPv6 в `IP:` SAN —
+  16 байт, `::`, IPv4-mapped (`::ffff:127.0.0.1`), `%zone`. `MUZZLE_TLS_CERT_DAYS` действует и на
+  серверный, и на клиентские сертификаты.
+- Проверено live на Bun 1.4.5: все 4 комбинации Ed/ML-DSA перевозят данные; клиент без `sigalgs`
+  против ML-DSA-сервера рвёт handshake без байта данных.
+- `subjectAltName` больше не `critical` при непустом subject (RFC 5280 §4.2.1.6), поэтому у
+  перегенерированных сертификатов другой fingerprint256; пины к уже лежащим на диске
+  сертификатам это не затрагивает.
+
 ## Unreleased — источники всегда включены, `MUZZLE_SOURCES` больше нет (`sources-imrpove-ui`)
 
 - Выключатель `MUZZLE_SOURCES` убран: `sourcesEnabled` исчез из `ServerConfig` и

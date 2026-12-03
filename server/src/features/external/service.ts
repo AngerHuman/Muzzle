@@ -10,6 +10,7 @@ import {
   type RegistryErrorCode,
   type SourceDirectory,
 } from "../../core/providers/port";
+import { truncate } from "../../core/text";
 import {
   deleteSecretRow,
   getSecretRow,
@@ -82,10 +83,6 @@ function allocateExternalKey(
 /** Failures that mean the source's key material is unavailable right now. */
 function isLockOrAuthFailure(code: ProviderError | RegistryErrorCode): boolean {
   return code === "locked" || code === "not_decryptable" || code === "upstream_auth";
-}
-
-function truncate(text: string): string {
-  return text.length <= 400 ? text : `${text.slice(0, 400)}…`;
 }
 
 export function unbindSecret(
@@ -243,11 +240,13 @@ export async function syncSourcePresence(
         // A complete read may replace the whole observation — and clears both
         // derived flags, because the source just reported the item as present
         // and readable.
+        const presenceJson = JSON.stringify(observation.presence);
+        const urisJson = JSON.stringify(observation.uris);
         const changed =
           itemType !== existing.itemType ||
           providerItemType !== existing.providerItemType ||
-          JSON.stringify(observation.presence) !== existing.presenceJson ||
-          JSON.stringify(observation.uris) !== existing.urisJson ||
+          presenceJson !== existing.presenceJson ||
+          urisJson !== existing.urisJson ||
           observation.revision !== existing.revision ||
           observation.updatedAt !== existing.externalUpdatedAt ||
           observation.deletedAt !== existing.externalDeletedAt ||
@@ -262,8 +261,8 @@ export async function syncSourcePresence(
               externalRef: meta.externalRef,
               itemType,
               providerItemType,
-              presenceJson: JSON.stringify(observation.presence),
-              urisJson: JSON.stringify(observation.uris),
+              presenceJson,
+              urisJson,
               revision: observation.revision,
               updatedAt: observation.updatedAt,
               deletedAt: observation.deletedAt,

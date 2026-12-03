@@ -60,6 +60,8 @@ export interface MuzzleServer {
   serverCertificate: ServerCertificate;
   /** Bound exclave TCP (mTLS) port. */
   exclaveTcpPort: number;
+  /** The exclave TCP transport; exposes `capRefusals` for tests. */
+  exclaveTransport: ExclaveTcpTransport;
   server: Bun.Server<SocketData>;
   stop(): Promise<void>;
 }
@@ -305,6 +307,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     port: config.exclaveTcpPort,
     maxOpFrameBytes: config.opsFrameBytes,
     sessionStaleMs: config.sessionStaleMs,
+    maxConnections: config.exclaveMaxConnections,
+    maxPerIp: config.exclaveMaxPerIp,
   });
   const adminTransport = new AdminWsTransport({ auth, notifications: hub });
   const buildQueue = new BuildQueue(2);
@@ -354,9 +358,11 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     router,
     adminTransport,
   });
+  // ensureServerCertificate already read both files (readKeyPair); passing the
+  // contents avoids Bun re-reading them from disk.
   const tls =
     config.tlsCertPath && config.tlsKeyPath
-      ? { cert: Bun.file(config.tlsCertPath), key: Bun.file(config.tlsKeyPath) }
+      ? { cert: serverCertificate.certPem, key: serverCertificate.keyPem }
       : undefined;
 
   let server: Bun.Server<SocketData>;
@@ -466,6 +472,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     buildQueue,
     serverCertificate,
     exclaveTcpPort,
+    exclaveTransport,
     server,
     stop: () =>
       stopMuzzleServer(

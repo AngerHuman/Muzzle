@@ -25,6 +25,7 @@ export {
 } from "./service";
 export {
   ALL_SECRET_FIELD_NAMES,
+  asSecretType,
   defaultFieldFor,
   isProviderFieldName,
   isSafeFieldName,

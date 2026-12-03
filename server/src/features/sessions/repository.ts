@@ -103,3 +103,13 @@ export function countSessionRows(db: Database, activeOnly: boolean): number {
   const row = db.query(sql).get() as { count: number } | null;
   return row?.count ?? 0;
 }
+
+/** Active and total session counts in one scan instead of two COUNT queries. */
+export function countSessionRowsSummary(db: Database): { active: number; total: number } {
+  const row = db
+    .query(
+      "SELECT COUNT(*) AS total, COALESCE(SUM(disconnected_at IS NULL), 0) AS active FROM sessions",
+    )
+    .get() as { total: number; active: number } | null;
+  return { active: row?.active ?? 0, total: row?.total ?? 0 };
+}

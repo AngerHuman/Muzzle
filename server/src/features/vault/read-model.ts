@@ -74,8 +74,8 @@ export async function revealFromVault(
 
   const binding = getBindingView(db, row.id);
 
-  // Local value store path.
-  if (!binding) return revealSecret(db, key, mode, command, field);
+  // Local value store path — pass the row we already fetched.
+  if (!binding) return revealSecret(db, key, mode, command, field, row);
 
   // 1. Policy access gate FIRST — pure, local, zero subprocesses. Mode and
   // binary allow-list run before anything about the source is even read.
