@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+
 /**
  * External contract bench for the Muzzle server: starts the server from its
  * public entrypoint on a temp SQLite DB and verifies the HTTP/WS contract
@@ -16,6 +17,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "@muzzle/protocol/frame";
+import {
+  type BunTlsOptionsWithSigalgs,
+  TLS_SIGALGS_WITH_MLDSA,
+  tlsSigalgsForCerts,
+} from "@muzzle/protocol/x509";
 
 type Check = { name: string; ok: boolean; detail?: string };
 type Metrics = {
@@ -199,18 +205,28 @@ class TcpWsAdapter {
 
   static async connect(creds: ExclaveBenchCreds | undefined): Promise<TcpWsAdapter> {
     const adapter = new TcpWsAdapter();
+    // `sigalgs` is honoured at runtime but missing from bun-types, same as in
+    // the exclave client and the server listener.
+    const tls: BunTlsOptionsWithSigalgs = creds
+      ? {
+          cert: creds.clientCert,
+          key: creds.clientKey,
+          ca: creds.serverCert,
+          serverName: "127.0.0.1",
+          rejectUnauthorized: true,
+          // Bun 1.4.5 omits mldsa65 from the default list; this adapter is a
+          // second muzzle-tcp-v1 client, so it must ask like the real one.
+          sigalgs: tlsSigalgsForCerts([creds.serverCert, creds.clientCert]),
+        }
+      : {
+          // No client cert, but the server may still present ML-DSA-65.
+          rejectUnauthorized: false,
+          sigalgs: TLS_SIGALGS_WITH_MLDSA,
+        };
     const socket = await Bun.connect({
       hostname: "127.0.0.1",
       port: creds?.tcpPort ?? args.port + 1,
-      tls: creds
-        ? {
-            cert: creds.clientCert,
-            key: creds.clientKey,
-            ca: creds.serverCert,
-            serverName: "127.0.0.1",
-            rejectUnauthorized: true,
-          }
-        : { rejectUnauthorized: false },
+      tls,
       socket: {
         open(s) {
           adapter.socket = s;

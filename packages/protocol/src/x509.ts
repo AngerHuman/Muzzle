@@ -332,6 +332,27 @@ export const TLS_SIGALGS_WITH_MLDSA =
   "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:" +
   "rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
 
+/** Explicit `sigalgs` when any participant uses ML-DSA-65; undefined keeps Bun's default. */
+export function tlsSigalgsForKeyTypes(
+  keyTypes: Array<string | null | undefined>,
+): string | undefined {
+  return keyTypes.includes("ml-dsa-65") ? TLS_SIGALGS_WITH_MLDSA : undefined;
+}
+
+/** `tlsSigalgsForKeyTypes` for PEMs, for callers that have not parsed them yet. */
+export function tlsSigalgsForCerts(certPems: Array<string | null | undefined>): string | undefined {
+  const keyTypes: Array<string | null> = [];
+  for (const pem of certPems) {
+    if (!pem) continue;
+    try {
+      keyTypes.push(new X509Certificate(pem).publicKey.asymmetricKeyType ?? null);
+    } catch {
+      keyTypes.push(null);
+    }
+  }
+  return tlsSigalgsForKeyTypes(keyTypes);
+}
+
 /**
  * Parses a multi-pin list (JSON array of PEM certificates) into pins; never reads env,
  * so each side keeps its own variable names. An entry that only looks like PEM is a
