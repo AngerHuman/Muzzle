@@ -1,3 +1,5 @@
+import { parseServerCertPins } from "@muzzle/protocol/x509";
+
 /**
  * Exclave binary configuration. In production every value is embedded at
  * build time via `MUZZLE_EMBED_*` (see clients/basic/build.sh); the plain
@@ -11,8 +13,10 @@ export interface Config {
   clientCert: string;
   /** Private key (PEM) matching `clientCert`, embedded at build time. */
   clientKey: string;
-  /** Server TLS certificate (PEM) pinned as the only trust anchor. */
+  /** Primary server TLS certificate (PEM), pinned as a trust anchor. */
   serverCert: string;
+  /** All trusted server certs (PEM); any fingerprint256 match is accepted (rotation: [current, next]). */
+  serverCerts: string[];
 }
 
 export interface ConfigInput {
@@ -21,6 +25,24 @@ export interface ConfigInput {
   clientCert?: string;
   clientKey?: string;
   serverCert?: string;
+  serverCerts?: string[];
+}
+
+/** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
+export interface ServerCertsEnvResult {
+  certs?: string[];
+  problem?: string;
+}
+
+/**
+ * Inspects the multi-pin env var (`MUZZLE_EMBED_SERVER_CERTS` / `SERVER_CERTS`,
+ * JSON array of PEMs). An unusable value is reported, not swallowed — the
+ * single-pin fallback is what later turns a rotation into a mass 4402. The shared
+ * parser also has to parse every entry: a PEM that is not a certificate would
+ * otherwise throw only when the session starts.
+ */
+export function inspectServerCertsEnv(raw: string | undefined): ServerCertsEnvResult {
+  return parseServerCertPins(raw);
 }
 
 export function getConfig(input: ConfigInput = {}): Config {
@@ -36,8 +58,22 @@ export function getConfig(input: ConfigInput = {}): Config {
     input.clientCert ?? process.env.MUZZLE_EMBED_CLIENT_CERT ?? process.env.CLIENT_CERT;
   const clientKey =
     input.clientKey ?? process.env.MUZZLE_EMBED_CLIENT_KEY ?? process.env.CLIENT_KEY;
+  const pinsEnv = inspectServerCertsEnv(
+    process.env.MUZZLE_EMBED_SERVER_CERTS ?? process.env.SERVER_CERTS,
+  );
+  if (pinsEnv.problem) {
+    console.warn(
+      `[muzzle-exclave] MUZZLE_EMBED_SERVER_CERTS/SERVER_CERTS ${pinsEnv.problem}; ` +
+        `trusting only MUZZLE_EMBED_SERVER_CERT. During a certificate rotation this ` +
+        `binary rejects the other certificate with 4402.`,
+    );
+  }
+  const serverCertsInput = input.serverCerts ?? pinsEnv.certs;
   const serverCert =
-    input.serverCert ?? process.env.MUZZLE_EMBED_SERVER_CERT ?? process.env.SERVER_CERT;
+    input.serverCert ??
+    process.env.MUZZLE_EMBED_SERVER_CERT ??
+    process.env.SERVER_CERT ??
+    serverCertsInput?.[0];
 
   if (!clientCert || !clientKey || !serverCert) {
     throw new Error(
@@ -45,5 +81,13 @@ export function getConfig(input: ConfigInput = {}): Config {
     );
   }
 
-  return { baseUrl, tcpPort, clientCert, clientKey, serverCert };
+  // With both set, the single pin stays authoritative as `serverCert` and is always trusted too.
+  const serverCerts =
+    serverCertsInput === undefined
+      ? [serverCert]
+      : serverCertsInput.includes(serverCert)
+        ? serverCertsInput
+        : [serverCert, ...serverCertsInput];
+
+  return { baseUrl, tcpPort, clientCert, clientKey, serverCert, serverCerts };
 }

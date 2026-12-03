@@ -58,6 +58,14 @@ export interface ExclaveRow {
   last_conflict_at: string | null;
   created_at: string;
   revoked_at: string | null;
+  /** ISO timestamp of the last successful mTLS handshake (rotation gate liveness). */
+  last_seen_at: string | null;
+  /**
+   * sha256 over the sorted fingerprints of the server-pin set the connected
+   * binary attested in a `pins` frame; null when the binary predates the
+   * frame (rotation gate upgrade check).
+   */
+  last_pins_hash: string | null;
 }
 
 export interface PresenceSource {
@@ -82,7 +90,7 @@ export interface ExclaveCredentials {
   token: string;
   tokenHash: string;
   tokenPrefix: string;
-  /** Self-signed Ed25519 client certificate (PEM) for the exclave TCP channel. */
+  /** Self-signed client certificate (PEM) for the exclave TCP channel (Ed25519 by default). */
   clientCert: string;
   /** PKCS#8 PEM private key matching `clientCert`; embedded in the binary at build time. */
   clientKey: string;

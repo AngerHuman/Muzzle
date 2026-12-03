@@ -6,11 +6,13 @@ import {
   FrameTooLarge,
   frameTypeForPayload,
 } from "@muzzle/protocol/frame";
-
-/** `AA:BB:…` → `aabb…` so fingerprints compare as plain strings. */
-function normalizeFingerprint(fingerprint: string): string {
-  return fingerprint.replace(/:/g, "").toLowerCase();
-}
+import {
+  normalizeFingerprint,
+  pinsHashOfFingerprints,
+  pinsOfPem,
+  spkiPinOfCertificate,
+  TLS_SIGALGS_WITH_MLDSA,
+} from "@muzzle/protocol/x509";
 
 /**
  * Exclave session over the Muzzle TCP contract (`docs/protocol-v1.md`,
@@ -71,6 +73,8 @@ export interface ExclaveSession {
   hasSecretsProtocol(): boolean;
   /** Sends a JSON payload as one binary frame; false when the socket is gone. */
   send(payload: unknown): boolean;
+  /** Writes an already-encoded frame (encodeFrame output); false when the socket is gone. */
+  sendWire(wire: Buffer): boolean;
   /** Calls `callback` for every parsed JSON message from the server. */
   onMessage(callback: (payload: Record<string, unknown>) => void): void;
   /** Calls `callback` on every state transition. */
@@ -87,8 +91,10 @@ export interface ExclaveSessionOptions {
   clientCert: string;
   /** Private key (PEM) matching `clientCert`. */
   clientKey: string;
-  /** Server TLS certificate (PEM), pinned as the only trust anchor. */
+  /** Primary server TLS certificate (PEM), pinned as a trust anchor. */
   serverCert: string;
+  /** All trusted server certs (PEM); any fingerprint256 match is accepted. Defaults to `[serverCert]`. */
+  serverCerts?: string[];
   /** Called before every reconnect; defaults to 1 s doubling, capped at 30 s. */
   backoff?: () => number;
   /**
@@ -106,6 +112,26 @@ export interface ExclaveSessionOptions {
   welcomeTimeoutMs?: number;
   /** Diagnostics sink; defaults to stderr. */
   log?: (message: string) => void;
+}
+
+/**
+ * sigalgs override when ML-DSA-65 is used on either side; else undefined. Bun 1.4.5
+ * omits `mldsa65` from its default `signature_algorithms`, so an ML-DSA pin or client
+ * cert requires the explicit list.
+ */
+function tlsSigalgsForPins(
+  serverKeyTypes: Array<string | null>,
+  clientCert: string,
+): string | undefined {
+  let clientType: string | null = null;
+  try {
+    clientType = new X509Certificate(clientCert).publicKey.asymmetricKeyType ?? null;
+  } catch {
+    clientType = null;
+  }
+  return serverKeyTypes.some((type) => type === "ml-dsa-65") || clientType === "ml-dsa-65"
+    ? TLS_SIGALGS_WITH_MLDSA
+    : undefined;
 }
 
 const TERMINAL_MESSAGE = "exclave rejected: client certificate invalid or revoked";
@@ -192,9 +218,22 @@ interface SessionRuntime {
   tcpPort: number;
   clientCert: string;
   clientKey: string;
-  serverCert: string;
-  /** sha256 fingerprint of the pinned server certificate (hex, normalized). */
-  serverCertFingerprint: string;
+  /** All trusted server certs (PEM); used as the `ca` bundle for the handshake. */
+  serverCerts: string[];
+  /** The `ca` bundle built once from `serverCerts` (rebuilt per connect otherwise). */
+  caBundle: string;
+  /** sha256 fingerprints of every pinned server certificate (hex, normalized). */
+  serverCertFingerprints: Set<string>;
+  /** RFC 7469 SPKI pins (`sha256/<base64>`) of every pinned server cert. */
+  serverSpkiPins: Set<string>;
+  /**
+   * sha256 over the sorted fingerprints of every pinned server cert, reported
+   * in a `pins` frame after each `welcome` — the rotation-gate attestation
+   * that this binary embeds the expected server certificates.
+   */
+  pinsHash: string;
+  /** TLS sigalgs when an ML-DSA-65 pin is present; undefined = Bun default. */
+  sigalgs: string | undefined;
   backoff: () => number;
   log: (message: string) => void;
   staleDelayMs?: number;
@@ -332,10 +371,15 @@ function clearWelcomeTimer(state: SessionState): void {
 }
 
 function sendFrame(state: SessionState, payload: unknown): boolean {
+  return sendWire(state, encodeFrame(frameTypeForPayload(payload), payload));
+}
+
+/** Writes an already-encoded frame without re-serializing it. */
+function sendWire(state: SessionState, wire: Buffer): boolean {
   const socket = state.socket;
   if (!socket) return false;
   try {
-    socket.write(encodeFrame(frameTypeForPayload(payload), payload));
+    socket.write(wire);
     return true;
   } catch {
     return false;
@@ -415,6 +459,9 @@ function handleWelcome(
   state.duplicateCount = 0;
   setState(state, "ready");
   startPingTimer(state, payload.heartbeatIntervalMs as number);
+  // Attest the embedded server-pin set on every (re)connect: the rotation
+  // gate uses it to tell an upgraded binary from one that merely stays online.
+  sendFrame(state, { type: "pins", pinsHash: runtime.pinsHash });
   runtime.log(`exclave session ready (sessionId ${state.sessionId})`);
   return true;
 }
@@ -588,11 +635,21 @@ function isUntrustedServerError(error: unknown): boolean {
   return /pin mismatch|certificate|self-signed/i.test(message);
 }
 
-/** Server identity is pinned by certificate fingerprint, checked on every open. */
-function serverCertMatches(socket: TcpSocket, expectedFingerprint: string): boolean {
+/**
+ * Server identity is pinned on every open by certificate fingerprint AND by
+ * SPKI pin (RFC 7469): a certificate reissued with the same key still matches
+ * its SPKI pin, so that rotation does not require rebuilding every binary.
+ */
+function serverCertMatches(
+  socket: TcpSocket,
+  trustedFingerprints: Set<string>,
+  trustedSpkiPins: Set<string>,
+): boolean {
   try {
     const peer = socket.getPeerX509Certificate();
-    return peer !== undefined && normalizeFingerprint(peer.fingerprint256) === expectedFingerprint;
+    if (!peer) return false;
+    if (trustedFingerprints.has(normalizeFingerprint(peer.fingerprint256))) return true;
+    return trustedSpkiPins.has(spkiPinOfCertificate(peer));
   } catch {
     return false;
   }
@@ -621,8 +678,12 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
         key: runtime.clientKey,
         // Kept for handshake compatibility: BoringSSL only completes the
         // handshake against a known anchor when the embedded cert is offered.
-        ca: runtime.serverCert,
+        // All pinned certs go into the bundle joined with a newline plus a
+        // trailing newline — fused PEM blocks parse as a single anchor.
+        ca: runtime.caBundle,
         serverName: runtime.host,
+        // Bun 1.4.5 does not offer mldsa65 unless asked — see tlsSigalgsForPins.
+        ...(runtime.sigalgs !== undefined ? { sigalgs: runtime.sigalgs } : {}),
         // Identity is the embedded server certificate, verified by the
         // fingerprint pin in `open` below — deliberately NOT by X.509 chain
         // and hostname validation. On Linux, Bun's `rejectUnauthorized`
@@ -642,7 +703,7 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
           // so the pinned server certificate is verified by fingerprint here.
           // terminate() (SO_LINGER=0) kills the socket immediately: end() would
           // only send FIN and let a rogue server slip a forged bye frame in.
-          if (!serverCertMatches(socket, runtime.serverCertFingerprint)) {
+          if (!serverCertMatches(socket, runtime.serverCertFingerprints, runtime.serverSpkiPins)) {
             state.pinMismatch = true;
             state.lastError = "TLS certificate pin mismatch (certificate verify failed)";
             try {
@@ -654,6 +715,10 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
         },
         data: (_socket, chunk) => {
           if (state.stopped || gen !== state.connectGen) return;
+          // Defense-in-depth: terminate() in `open` does not currently let data
+          // through, but a frame from a peer that failed the pin check must never
+          // be parsed — a forged bye could otherwise drive the close policy.
+          if (state.pinMismatch) return;
           onData(state, runtime, chunk);
         },
         close: () => {
@@ -700,14 +765,24 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
 
 export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession {
   const url = new URL(options.baseUrl);
+  const serverCerts = options.serverCerts ?? [options.serverCert];
+  // One X509Certificate parse per pinned cert; fingerprint, SPKI pin, key
+  // type and the pinsHash all derive from it.
+  const parsedPins = serverCerts.map((pem) => pinsOfPem(pem));
+  const fingerprints = parsedPins.map((pins) => pins.fingerprint);
   const runtime: SessionRuntime = {
     host: url.hostname,
     tcpPort: options.tcpPort,
     clientCert: options.clientCert,
     clientKey: options.clientKey,
-    serverCert: options.serverCert,
-    serverCertFingerprint: normalizeFingerprint(
-      new X509Certificate(options.serverCert).fingerprint256,
+    serverCerts,
+    caBundle: `${serverCerts.map((pem) => pem.trim()).join("\n")}\n`,
+    serverCertFingerprints: new Set(fingerprints),
+    serverSpkiPins: new Set(parsedPins.map((pins) => pins.spkiPin)),
+    pinsHash: pinsHashOfFingerprints(fingerprints),
+    sigalgs: tlsSigalgsForPins(
+      parsedPins.map((pins) => pins.keyType),
+      options.clientCert,
     ),
     backoff: options.backoff ?? createDefaultBackoff(),
     log: options.log ?? ((message: string) => console.error(message)),
@@ -750,6 +825,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     hasSecretsProtocol: () => state.protocolVersion !== null && state.protocolVersion >= 1,
     send(payload) {
       return sendFrame(state, payload);
+    },
+    sendWire(wire) {
+      return sendWire(state, wire);
     },
     onMessage(callback) {
       state.messageCallbacks.push(callback);

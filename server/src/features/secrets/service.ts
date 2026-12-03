@@ -18,13 +18,13 @@ import {
   updateSecretRow,
 } from "./repository";
 import {
+  asSecretType,
   defaultFieldFor,
   isProviderFieldName,
   isSafeFieldName,
   type LoginUri,
   parseStoredData,
   SECRET_FIELD_NAMES,
-  SECRET_TYPES,
   type SecretData,
   type SecretModes,
   type SecretPolicyRow,
@@ -148,9 +148,7 @@ export function toSecretRecord(row: SecretRow): SecretRecord {
   const { data, corrupt } = parseStoredData(row);
   // The declared column type is kept (when known) even for corrupt rows: the
   // operator should see what the row claims to be, next to the corrupt flag.
-  const type = (SECRET_TYPES as readonly string[]).includes(row.type)
-    ? (row.type as SecretType)
-    : "text";
+  const type = asSecretType(row.type, "text");
 
   return {
     id: row.id,
@@ -320,9 +318,7 @@ export function listSecretSummaries(
 }
 
 function buildSummaryEntry(row: SecretSummaryRow): SecretSummary {
-  const type = (SECRET_TYPES as readonly string[]).includes(row.type)
-    ? (row.type as SecretType)
-    : "text";
+  const type = asSecretType(row.type, "text");
   const corrupt = row.data_corrupt === 1;
   if (corrupt) {
     console.warn(`[secrets] unreadable data blob for "${row.key}"; listing it as corrupt`);
@@ -527,9 +523,7 @@ export function authorizePolicyField(
   field: string | undefined,
   presence: Record<string, boolean> | undefined,
 ): { ok: true; target: string } | PolicyAuthFailure {
-  const type = (SECRET_TYPES as readonly string[]).includes(policy.type)
-    ? (policy.type as SecretType)
-    : "text";
+  const type = asSecretType(policy.type, "text");
   const target = field ?? defaultFieldFor(type);
   if (target === undefined) return { error: "field_required", type };
   // `uris` is non-secret listing metadata, never a revealable string field.
@@ -576,8 +570,11 @@ export function revealSecret(
   mode: "plain" | "inject",
   command?: string,
   field?: string,
+  existingRow?: SecretRow,
 ): SecretRevealResult {
-  const row = getSecretRowByKey(db, key);
+  // Callers that already fetched the row (e.g. the vault read model) pass it
+  // in, so the hot reveal path does not run the same SELECT twice.
+  const row = existingRow ?? getSecretRowByKey(db, key);
   if (!row) return { error: "not_found" };
 
   // Mode check precedes corruption check (existing contract).

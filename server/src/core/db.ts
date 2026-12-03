@@ -151,7 +151,9 @@ CREATE TABLE IF NOT EXISTS exclaves (
   conflict_count INTEGER NOT NULL DEFAULT 0,
   last_conflict_at TEXT,
   created_at TEXT NOT NULL,
-  revoked_at TEXT
+  revoked_at TEXT,
+  last_seen_at TEXT,
+  last_pins_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -287,7 +289,8 @@ function migrateExclavesTable(db: Database): void {
     if (hasLegacyTable) {
       db.exec("ALTER TABLE enclaves RENAME TO exclaves");
     }
-    if (columnNames(db, "sessions").has("enclave_id")) {
+    // Reuse hasLegacyColumn: renaming `enclaves` cannot change the sessions columns.
+    if (hasLegacyColumn) {
       db.exec("ALTER TABLE sessions RENAME COLUMN enclave_id TO exclave_id");
     }
     // The old index name is dropped; SCHEMA recreates it as idx_sessions_exclave.
@@ -428,6 +431,23 @@ function migrateSecretBindingsTable(db: Database): void {
   })();
 }
 
+/**
+ * Adds the rotation-gate columns `exclaves.last_seen_at` (set on every
+ * successful mTLS handshake) and `exclaves.last_pins_hash` (set when the
+ * client attests its embedded server-pin set in a `pins` frame) to databases
+ * created before the columns existed. Fresh databases get them from SCHEMA.
+ */
+function migrateExclavesRotationColumns(db: Database): void {
+  if (!tableNames(db).has("exclaves")) return;
+  const cols = columnNames(db, "exclaves");
+  if (!cols.has("last_seen_at")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN last_seen_at TEXT;");
+  }
+  if (!cols.has("last_pins_hash")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN last_pins_hash TEXT;");
+  }
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -438,6 +458,7 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   migrateExclavesTable(db);
+  migrateExclavesRotationColumns(db);
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);

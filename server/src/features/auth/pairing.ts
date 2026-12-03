@@ -1,3 +1,5 @@
+import { pruneWindow, recentInWindow, retryAfterSeconds } from "../../core/ratelimit";
+
 export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const PAIRING_TTL_SECONDS = PAIRING_TTL_MS / 1000;
 
@@ -86,7 +88,7 @@ export class PairingCodes {
     const attempts = this.recentFailures(ip, now);
     if (attempts.length < MAX_FAILURES_PER_IP) return undefined;
     const oldest = attempts[0] ?? now;
-    return Math.max(1, Math.ceil((oldest + FAILURE_WINDOW_MS - now) / 1000));
+    return retryAfterSeconds(oldest, FAILURE_WINDOW_MS, now);
   }
 
   recordFailure(ip: string, now = Date.now()): void {
@@ -125,20 +127,11 @@ export class PairingCodes {
   }
 
   private recentGlobalFailures(now: number): number[] {
-    return this.globalFailures.filter((timestamp) => now - timestamp < FAILURE_WINDOW_MS);
+    return pruneWindow(this.globalFailures, now, FAILURE_WINDOW_MS);
   }
 
   private recentFailures(ip: string, now: number): number[] {
-    const attempts = this.failuresByIp.get(ip) ?? [];
-    const recent = attempts.filter((timestamp) => now - timestamp < FAILURE_WINDOW_MS);
-
-    if (recent.length === 0) {
-      this.failuresByIp.delete(ip);
-    } else {
-      this.failuresByIp.set(ip, recent);
-    }
-
-    return recent;
+    return recentInWindow(this.failuresByIp, ip, now, FAILURE_WINDOW_MS);
   }
 
   private prune(now: number): void {

@@ -4,6 +4,7 @@ export {
   closeOpenExclaveSessions,
   closeSession,
   countSessions,
+  countSessionsSummary,
   createSession,
   getSessionRow,
   listSessions,

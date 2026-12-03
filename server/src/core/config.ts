@@ -1,6 +1,9 @@
 import { fileURLToPath } from "node:url";
+import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 
 type PasswordSource = "env" | "demo" | "generated";
+
+const CERT_ALGORITHMS: readonly SelfSignedCertAlgorithm[] = ["ed25519", "ml-dsa-65"];
 
 export interface ServerConfig {
   port: number;
@@ -29,9 +32,27 @@ export interface ServerConfig {
   exclaveTcpPort: number;
   /** Bind host for the exclave TCP listener. */
   exclaveTcpHost: string;
+  /** Global cap on simultaneously open exclave TCP sockets (pre-auth DoS guard). */
+  exclaveMaxConnections: number;
+  /**
+   * Per-IP cap on simultaneously open exclave TCP sockets. Default 128: every
+   * exclave behind one NAT/proxy shares a single remoteAddress, so the cap
+   * must cover a whole fleet on one egress IP; the global
+   * `exclaveMaxConnections` (256) still bounds the listener. Raise only when
+   * one egress IP legitimately holds more than 128 concurrent sessions.
+   */
+  exclaveMaxPerIp: number;
+  /** Rotation gate window: an exclave not seen for this long counts as stale. */
+  rotationWindowMs: number;
   /** Optional PEM certificate & private key for TLS (HTTP `https://`/`wss://` and the exclave TCP port). */
   tlsCertPath?: string;
   tlsKeyPath?: string;
+  /** Algorithm of the generated self-signed server cert; ignored when tlsCertPath is set. Default `ml-dsa-65`. */
+  tlsCertAlg: SelfSignedCertAlgorithm;
+  /** Validity of the generated self-signed server certificate, in days. */
+  tlsCertDays: number;
+  /** Algorithm of the self-signed exclave client certificate. Default `ml-dsa-65`; `ed25519` = rollback. */
+  exclaveCertAlg: SelfSignedCertAlgorithm;
   seedFilePath?: string;
   seedDemo: boolean;
   /** Interval of the background health + presence sync timer for enabled sources. */
@@ -65,7 +86,29 @@ function nonNegativeInt(raw: string | undefined, fallback: number): number {
 
 function boolEnv(raw: string | undefined): boolean {
   if (!raw) return false;
-  return raw === "1" || raw.toLowerCase() === "true" || raw.toLowerCase() === "yes";
+  const lower = raw.toLowerCase();
+  return raw === "1" || lower === "true" || lower === "yes";
+}
+
+/**
+ * Reads a cert-algorithm env var; unknown values fall back to the default with
+ * a loud one-shot `console.warn` naming variable, value and fallback.
+ */
+function certAlgEnv(
+  envName: string,
+  raw: string | undefined,
+  fallback: SelfSignedCertAlgorithm,
+): SelfSignedCertAlgorithm {
+  const value = raw?.trim().toLowerCase();
+  if (value === undefined || value === "") return fallback;
+  if ((CERT_ALGORITHMS as readonly string[]).includes(value)) {
+    return value as SelfSignedCertAlgorithm;
+  }
+  console.warn(
+    `[config] ${envName}: unknown certificate algorithm ${JSON.stringify(raw)}; ` +
+      `falling back to "${fallback}". Valid values: ${CERT_ALGORITHMS.join(", ")}.`,
+  );
+  return fallback;
 }
 
 /**
@@ -116,6 +159,9 @@ export function loadConfig(
   overrides: ConfigOverrides = {},
   env: Record<string, string | undefined> = process.env,
 ): ServerConfig {
+  const exclaveCertAlg =
+    overrides.exclaveCertAlg ??
+    certAlgEnv("MUZZLE_EXCLAVE_CERT_ALG", env.MUZZLE_EXCLAVE_CERT_ALG, "ml-dsa-65");
   const { password, passwordSource } = resolvePassword(env, overrides);
   const isProd = (env.NODE_ENV ?? "development") === "production";
   const corsRaw =
@@ -162,8 +208,18 @@ export function loadConfig(
     exclaveTcpHost:
       overrides.exclaveTcpHost ??
       (renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")?.trim() || "0.0.0.0"),
+    exclaveMaxConnections:
+      overrides.exclaveMaxConnections ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_CONNECTIONS, 256),
+    exclaveMaxPerIp: overrides.exclaveMaxPerIp ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_PER_IP, 128),
+    rotationWindowMs:
+      overrides.rotationWindowMs ?? positiveInt(env.MUZZLE_ROTATION_WINDOW_MS, 86_400_000),
     tlsCertPath: overrides.tlsCertPath ?? env.MUZZLE_TLS_CERT_PATH?.trim(),
     tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
+    tlsCertAlg:
+      overrides.tlsCertAlg ??
+      certAlgEnv("MUZZLE_TLS_CERT_ALG", env.MUZZLE_TLS_CERT_ALG, "ml-dsa-65"),
+    tlsCertDays: overrides.tlsCertDays ?? positiveInt(env.MUZZLE_TLS_CERT_DAYS, 3650),
+    exclaveCertAlg,
     seedFilePath: overrides.seedFilePath ?? env.VAULT_SEED_FILE_PATH,
     seedDemo: overrides.seedDemo ?? boolEnv(env.MUZZLE_SEED_DEMO),
     sourceSyncMs: overrides.sourceSyncMs ?? positiveInt(env.MUZZLE_SOURCE_SYNC_MS, 60_000),

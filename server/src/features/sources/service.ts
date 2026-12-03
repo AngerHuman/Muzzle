@@ -10,6 +10,7 @@ import {
   RegistryError,
   type SourceDirectory,
 } from "../../core/providers/port";
+import { truncate } from "../../core/text";
 import { isRecord } from "../../core/validation";
 import type { SourceKindSpec } from "./driver-spec";
 import {
@@ -288,10 +289,6 @@ export function deleteSource(
   }
   registry.invalidate(row.id);
   return { id: row.id, name: row.name, unbound };
-}
-
-function truncate(text: string): string {
-  return text.length <= 400 ? text : `${text.slice(0, 400)}…`;
 }
 
 function requireDriver(row: SourceRow): void {

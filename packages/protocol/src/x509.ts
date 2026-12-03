@@ -1,12 +1,18 @@
-import { sign as cryptoSign, generateKeyPairSync, randomBytes } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  sign as cryptoSign,
+  generateKeyPairSync,
+  type KeyObject,
+  randomBytes,
+  X509Certificate,
+} from "node:crypto";
 
 /**
- * Minimal self-signed X.509 (v3) Ed25519 certificate generation in pure TS.
- *
- * Replaces the `openssl req -x509 -newkey ed25519` CLI call: the stock macOS
- * /usr/bin/openssl is LibreSSL (no Ed25519), and slim Docker images may have no
- * openssl at all. Only what mTLS pinning needs is encoded: CN, validity, SAN
- * (DNS/IP), self-signature. No CA, no CRL, no OCSP.
+ * Minimal self-signed X.509 (v3) generation in pure TS — replaces the `openssl
+ * req -x509` CLI call. Encodes only what mTLS pinning needs: CN, validity, SAN
+ * (DNS/IP), self-signature. Algorithm (Ed25519/ML-DSA-65, RFC 9881) is explicit.
  */
 
 // --- DER primitives -------------------------------------------------------
@@ -55,12 +61,17 @@ const integer = (value: Buffer): Buffer => {
 const bitString = (value: Buffer): Buffer => tlv(0x03, Buffer.concat([Buffer.from([0]), value]));
 const octetString = (value: Buffer): Buffer => tlv(0x04, value);
 const booleanTrue = (): Buffer => Buffer.from([0x01, 0x01, 0xff]);
-const utcTime = (date: Date): Buffer => {
+/** RFC 5280 §4.1.2.5.1: UTCTime for 1950–2049, GeneralizedTime (4-digit year) for >= 2050. */
+const rfc5280Time = (date: Date): Buffer => {
   const pad = (n: number) => String(n).padStart(2, "0");
-  const text = `${String(date.getUTCFullYear()).slice(2)}${pad(date.getUTCMonth() + 1)}${pad(
-    date.getUTCDate(),
-  )}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
-  return tlv(0x17, Buffer.from(text, "ascii"));
+  const year = date.getUTCFullYear();
+  const month = pad(date.getUTCMonth() + 1);
+  const day = pad(date.getUTCDate());
+  const time = `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
+  if (year >= 1950 && year <= 2049) {
+    return tlv(0x17, Buffer.from(`${String(year).slice(2)}${month}${day}${time}`, "ascii"));
+  }
+  return tlv(0x18, Buffer.from(`${year}${month}${day}${time}`, "ascii"));
 };
 /** [n] EXPLICIT (constructed) */
 const ctxConstructed = (n: number, content: Buffer): Buffer => tlv(0xa0 | n, content);
@@ -70,6 +81,8 @@ const ctxPrimitive = (n: number, content: Buffer): Buffer => tlv(0x80 | n, conte
 // --- OIDs -----------------------------------------------------------------
 
 const OID_ED25519 = "1.3.101.112";
+/** id-ML-DSA-65, RFC 9881 — AlgorithmIdentifier carries no parameters. */
+const OID_ML_DSA_65 = "2.16.840.1.101.3.4.3.18";
 const OID_COMMON_NAME = "2.5.4.3";
 const OID_SUBJECT_ALT_NAME = "2.5.29.17";
 
@@ -79,35 +92,109 @@ function name(cn: string): Buffer {
   return seq(setOf(seq(oid(OID_COMMON_NAME), utf8(cn))));
 }
 
-function subjectAltName(sans: string[]): Buffer {
+/** Dotted-quad IPv4 → 4 bytes; anything that is not four octets is rejected. */
+function ipv4Bytes(text: string): Buffer {
+  const parts = text.split(".");
+  if (parts.length !== 4) throw new Error(`Invalid IP SAN: IP:${text}`);
+  for (const part of parts) {
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255 || String(n) !== part) {
+      throw new Error(`Invalid IP SAN: IP:${text}`);
+    }
+  }
+  return Buffer.from(parts.map(Number));
+}
+
+/**
+ * IPv6 → 16 bytes: `::` compression, 1–4 hex digit groups, IPv4-mapped tail, `%zone`.
+ * An embedded IPv4 is legal only as the last element (`x:x:…:d.d.d.d`, `::d.d.d.d`) and
+ * `::` must cover at least one group — otherwise the encoded address is not the input.
+ */
+function ipv6Bytes(text: string): Buffer {
+  const addr = (text.split("%")[0] ?? text).toLowerCase();
+  const halves = addr.split("::");
+  const compressed = halves.length === 2;
+  if (halves.length > 2) throw new Error(`Invalid IP SAN: IP:${text}`);
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = compressed ? (halves[1] ? halves[1].split(":") : []) : [];
+
+  const groups: number[] = [];
+  const push = (piece: string, isLast: boolean) => {
+    if (piece.includes(".")) {
+      if (!isLast) throw new Error(`Invalid IP SAN: IP:${text}`);
+      const v4 = ipv4Bytes(piece);
+      groups.push(((v4[0] ?? 0) << 8) | (v4[1] ?? 0), ((v4[2] ?? 0) << 8) | (v4[3] ?? 0));
+      return;
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(piece)) throw new Error(`Invalid IP SAN: IP:${text}`);
+    groups.push(Number.parseInt(piece, 16));
+  };
+  const pushAll = (pieces: string[], trailingBlock: boolean) => {
+    pieces.forEach((piece, index) => {
+      push(piece, trailingBlock && index === pieces.length - 1);
+    });
+  };
+  // With `::` present the head is never the last block of the address.
+  pushAll(head, !compressed);
+  const headGroups = groups.length;
+  pushAll(tail, true);
+
+  if (compressed) {
+    const fill = 8 - groups.length;
+    if (fill < 1) throw new Error(`Invalid IP SAN: IP:${text}`);
+    groups.splice(headGroups, 0, ...new Array<number>(fill).fill(0));
+  }
+  if (groups.length !== 8) throw new Error(`Invalid IP SAN: IP:${text}`);
+
+  const bytes = Buffer.alloc(16);
+  groups.forEach((group, index) => {
+    bytes.writeUInt16BE(group, index * 2);
+  });
+  return bytes;
+}
+
+/** Printable ASCII without spaces: a DNS name that cannot be typed is a config bug, not a SAN. */
+function dnsBytes(text: string): Buffer {
+  if (!/^[\x21-\x7e]+$/.test(text)) throw new Error(`Invalid IP/DNS SAN: DNS:${text}`);
+  return Buffer.from(text, "ascii");
+}
+
+function subjectAltName(sans: string[], subjectEmpty: boolean): Buffer {
   const generalNames = sans.map((san) => {
-    if (san.startsWith("DNS:")) return ctxPrimitive(2, Buffer.from(san.slice(4), "ascii"));
+    if (san.startsWith("DNS:")) return ctxPrimitive(2, dnsBytes(san.slice(4)));
     if (san.startsWith("IP:")) {
-      const ip = san.slice(3);
-      const bytes = ip.includes(":")
-        ? Buffer.from(
-            ip
-              .split(":")
-              .flatMap((part) => [
-                Number.parseInt(part.slice(0, 2), 16),
-                Number.parseInt(part.slice(2, 4), 16),
-              ]),
-          )
-        : Buffer.from(ip.split(".").map(Number));
-      return ctxPrimitive(7, bytes);
+      const ip = san.slice(3).trim();
+      return ctxPrimitive(7, ip.includes(":") ? ipv6Bytes(ip) : ipv4Bytes(ip));
     }
     throw new Error(`Unsupported SAN: ${san}`);
   });
   const extensionValue = octetString(seq(...generalNames));
-  return seq(oid(OID_SUBJECT_ALT_NAME), booleanTrue(), extensionValue);
+  // RFC 5280 §4.2.1.6: critical only when the subject is empty — every certificate
+  // built here carries a CN, so the SAN is an alternative, not the identity.
+  return subjectEmpty
+    ? seq(oid(OID_SUBJECT_ALT_NAME), booleanTrue(), extensionValue)
+    : seq(oid(OID_SUBJECT_ALT_NAME), extensionValue);
 }
 
 // --- Certificate ----------------------------------------------------------
+
+/** Signature/public-key algorithm of a self-signed certificate. */
+export type SelfSignedCertAlgorithm = "ed25519" | "ml-dsa-65";
 
 export interface SelfSignedCertParams {
   cn: string;
   days: number;
   sans?: string[];
+  /** Key algorithm, required — no policy here; product default lives in `server/src/core/tls.ts`. */
+  algorithm: SelfSignedCertAlgorithm;
+  /**
+   * Optional PEM private key to reissue the certificate WITH (same-key
+   * reissue): when set, the key pair is not generated but loaded from this
+   * PEM, so the SPKI pin of existing pins keeps matching and rotation needs
+   * no client redeploy. No policy here — a mismatched key/algorithm is the
+   * caller's problem, exactly like `algorithm` itself.
+   */
+  keyPem?: string;
 }
 
 export interface SelfSignedCertResult {
@@ -117,8 +204,6 @@ export interface SelfSignedCertResult {
   certDer: Buffer;
 }
 
-const SPKI_ED25519_PREFIX_LEN = 12; // 302a300506032b6570032100
-
 /** base64 → 64-char lines, exactly one trailing newline (a blank line breaks strict PEM parsers). */
 function toPemBody(base64: string): string {
   const lines: string[] = [];
@@ -126,30 +211,55 @@ function toPemBody(base64: string): string {
   return lines.join("\n");
 }
 
-export function createSelfSignedEd25519Cert(params: SelfSignedCertParams): SelfSignedCertResult {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
-  const rawPublic = spkiDer.subarray(SPKI_ED25519_PREFIX_LEN);
-  if (rawPublic.length !== 32) throw new Error("Unexpected Ed25519 SPKI layout");
+// --- Algorithm registry ---------------------------------------------------
 
+interface CertAlgorithmSpec {
+  oid: string;
+  generateKeyPair(): { publicKey: KeyObject; privateKey: KeyObject };
+}
+
+const ALGORITHMS: Record<SelfSignedCertAlgorithm, CertAlgorithmSpec> = {
+  ed25519: {
+    oid: OID_ED25519,
+    generateKeyPair: () => generateKeyPairSync("ed25519"),
+  },
+  "ml-dsa-65": {
+    oid: OID_ML_DSA_65,
+    generateKeyPair: () => generateKeyPairSync("ml-dsa-65"),
+  },
+};
+
+/**
+ * Shared self-signed v3 builder; the signature AlgorithmIdentifier is encoded without
+ * parameters (correct for Ed25519 and ML-DSA-*). The SubjectPublicKeyInfo is the
+ * key's exported SPKI DER for both algorithms (Ed25519's is the fixed
+ * `302a300506032b6570032100` prefix plus the raw 32-byte key).
+ */
+function buildSelfSignedCert(
+  params: SelfSignedCertParams,
+  signatureAlgorithmOid: string,
+  subjectPublicKeyInfo: Buffer,
+  privateKey: KeyObject,
+): SelfSignedCertResult {
   const serial = randomBytes(16);
   serial[0] = (serial[0] ?? 0) & 0x7f;
 
   const notBefore = new Date(Date.now() - 60_000);
   const notAfter = new Date(notBefore.getTime() + params.days * 86_400_000);
 
-  const signatureAlgorithm = seq(oid(OID_ED25519));
-  const subjectPublicKeyInfo = seq(seq(oid(OID_ED25519)), bitString(rawPublic));
+  const signatureAlgorithm = seq(oid(signatureAlgorithmOid));
 
   const extensions: Buffer[] = [];
-  if (params.sans && params.sans.length > 0) extensions.push(subjectAltName(params.sans));
+  if (params.sans && params.sans.length > 0) {
+    extensions.push(subjectAltName(params.sans, params.cn.trim() === ""));
+  }
 
   const tbsCertificate = seq(
     ctxConstructed(0, integer(Buffer.from([2]))), // version v3
     integer(serial),
     signatureAlgorithm,
     name(params.cn), // issuer
-    seq(utcTime(notBefore), utcTime(notAfter)),
+    seq(rfc5280Time(notBefore), rfc5280Time(notAfter)),
     name(params.cn), // subject
     subjectPublicKeyInfo,
     ...(extensions.length > 0 ? [ctxConstructed(3, seq(...extensions))] : []),
@@ -159,9 +269,178 @@ export function createSelfSignedEd25519Cert(params: SelfSignedCertParams): SelfS
   const certDer = seq(tbsCertificate, signatureAlgorithm, bitString(signature));
 
   const certPem = `-----BEGIN CERTIFICATE-----\n${toPemBody(certDer.toString("base64"))}\n-----END CERTIFICATE-----\n`;
-  const keyPem = `-----BEGIN PRIVATE KEY-----\n${toPemBody(
-    Buffer.from(privateKey.export({ type: "pkcs8", format: "der" })).toString("base64"),
-  )}\n-----END PRIVATE KEY-----\n`;
+  // ML-DSA keys export as a seed-only PKCS#8 — the only form BoringSSL accepts.
+  // The PEM export is byte-identical to wrapping the DER export by hand.
+  const keyPem = privateKey.export({ type: "pkcs8", format: "pem" });
 
   return { certPem, keyPem, certDer };
 }
+
+/** Self-signed certificate with the explicitly requested algorithm. */
+export function createSelfSignedCert(params: SelfSignedCertParams): SelfSignedCertResult {
+  // The registry keys are the union members, so an unknown algorithm is a type error.
+  const spec = ALGORITHMS[params.algorithm];
+  let publicKey: KeyObject;
+  let privateKey: KeyObject;
+  if (params.keyPem !== undefined) {
+    // Same-key reissue: reuse the given private key instead of generating one.
+    // `!== undefined` (not truthiness) so an empty string is an error, not a
+    // silent new key that would rotate the SPKI pin behind the caller's back.
+    try {
+      privateKey = createPrivateKey({ key: params.keyPem, format: "pem" });
+    } catch (error) {
+      throw new Error(`keyPem is not a parseable private key (${(error as Error).message})`);
+    }
+    // A key of the wrong type still signs, but with the wrong signatureAlgorithm
+    // OID: the result parses and fails verify(). Refuse instead of emitting it.
+    const keyType = privateKey.asymmetricKeyType;
+    if (keyType !== params.algorithm) {
+      throw new Error(
+        `keyPem is a "${keyType ?? "unknown"}" key but algorithm is "${params.algorithm}": ` +
+          `a self-signed certificate must be signed by its own key of the declared algorithm`,
+      );
+    }
+    publicKey = createPublicKey(privateKey);
+  } else {
+    ({ publicKey, privateKey } = spec.generateKeyPair());
+  }
+  const subjectPublicKeyInfo = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+  return buildSelfSignedCert(params, spec.oid, subjectPublicKeyInfo, privateKey);
+}
+
+/** Self-signed Ed25519 certificate — the classic scheme, named explicitly. */
+export function createSelfSignedEd25519Cert(
+  params: Omit<SelfSignedCertParams, "algorithm">,
+): SelfSignedCertResult {
+  return createSelfSignedCert({ ...params, algorithm: "ed25519" });
+}
+
+/** Self-signed ML-DSA-65 certificate (PQC, RFC 9881) — named explicitly. */
+export function createSelfSignedMlDsa65Cert(
+  params: Omit<SelfSignedCertParams, "algorithm">,
+): SelfSignedCertResult {
+  return createSelfSignedCert({ ...params, algorithm: "ml-dsa-65" });
+}
+
+/**
+ * TLS 1.3 `signature_algorithms` list including ML-DSA-65 (`mldsa65`). Bun 1.4.5 omits
+ * ML-DSA from its default verify list on every `SSL_CTX`, so both mTLS sides must
+ * pass this explicitly to offer/verify ML-DSA certificates.
+ */
+export const TLS_SIGALGS_WITH_MLDSA =
+  "mldsa65:ed25519:ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:" +
+  "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:" +
+  "rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
+
+/**
+ * Parses a multi-pin list (JSON array of PEM certificates) into pins; never reads env,
+ * so each side keeps its own variable names. An entry that only looks like PEM is a
+ * `problem`: stored as-is it fails later, inside the TLS session, as an ASN.1 error.
+ */
+export function parseServerCertPins(raw: string | undefined): {
+  certs?: string[];
+  problem?: string;
+} {
+  const trimmed = raw?.trim();
+  if (!trimmed) return {};
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (error) {
+    return { problem: `is not valid JSON (${(error as Error).message})` };
+  }
+  if (!Array.isArray(parsed)) return { problem: "is not a JSON array" };
+  if (parsed.length === 0) return { problem: "is an empty array" };
+  const badIndex = parsed.findIndex(
+    (item) => typeof item !== "string" || !item.includes("BEGIN CERTIFICATE"),
+  );
+  if (badIndex >= 0) return { problem: `entry ${badIndex + 1} is not a PEM certificate` };
+
+  const certs = parsed as string[];
+  for (const [index, cert] of certs.entries()) {
+    try {
+      void new X509Certificate(cert);
+    } catch (error) {
+      const message = (error as Error).message;
+      return { problem: `entry ${index + 1} is not a parseable X.509 certificate (${message})` };
+    }
+  }
+  return { certs };
+}
+
+// --- Fingerprint / SPKI-pin helpers (shared by server and client) ---------
+
+/** `AA:BB:…` → `aabb…` so fingerprints compare as plain strings. */
+export function normalizeFingerprint(fingerprint: string): string {
+  return fingerprint.replace(/:/g, "").toLowerCase();
+}
+
+/** Normalized sha256 fingerprint (lowercase hex, no colons) of a DER certificate. */
+export function fingerprintOfDer(certDer: Buffer): string {
+  return createHash("sha256").update(certDer).digest("hex");
+}
+
+/** Normalized sha256 fingerprint256 of a PEM certificate. */
+export function fingerprintOfPem(certPem: string): string {
+  return normalizeFingerprint(new X509Certificate(certPem).fingerprint256);
+}
+
+/**
+ * RFC 7469-style SPKI pin: `sha256/<base64>` of the DER SubjectPublicKeyInfo.
+ * Unlike a certificate fingerprint it survives reissuing the certificate with
+ * the same key, so rotation does not require rebuilding every exclave binary.
+ */
+export function spkiPinOfCertificate(cert: X509Certificate): string {
+  const spki = cert.publicKey.export({ type: "spki", format: "der" });
+  return `sha256/${createHash("sha256").update(spki).digest("base64")}`;
+}
+
+/** SPKI pin of a PEM certificate. */
+export function spkiPinOfPem(certPem: string): string {
+  return spkiPinOfCertificate(new X509Certificate(certPem));
+}
+
+/** Everything a session needs from one pinned cert — parsed once, not per helper. */
+export interface CertPins {
+  /** Normalized sha256 fingerprint (lowercase hex, no colons). */
+  fingerprint: string;
+  /** RFC 7469 SPKI pin (`sha256/<base64>`). */
+  spkiPin: string;
+  /** `publicKey.asymmetricKeyType` as the parser reports it (e.g. "ed25519", "ml-dsa-65"). */
+  keyType: string | null;
+}
+
+export function pinsOfPem(certPem: string): CertPins {
+  const cert = new X509Certificate(certPem);
+  return {
+    fingerprint: normalizeFingerprint(cert.fingerprint256),
+    spkiPin: spkiPinOfCertificate(cert),
+    keyType: cert.publicKey.asymmetricKeyType ?? null,
+  };
+}
+
+/**
+ * Stable digest of a pinned-cert set: sha256 over the sorted normalized
+ * fingerprints, one per line. The client reports it in a `pins` frame after
+ * every `welcome`; the rotation gate (`rotation-status?pinsHash=…`) compares it
+ * against the pin set embedded in the newly built binaries, which lets the
+ * server tell an upgraded binary from an old one that merely stays online.
+ * Order-independent, so `[old, new]` and `[new, old]` hash identically.
+ */
+export function pinsHashOfFingerprints(fingerprints: string[]): string {
+  return createHash("sha256")
+    .update([...fingerprints].sort().join("\n"))
+    .digest("hex");
+}
+
+/** `pinsHashOfFingerprints` for callers that hold PEMs rather than fingerprints. */
+export function pinsHashOfCerts(certPems: string[]): string {
+  return pinsHashOfFingerprints(certPems.map((pem) => fingerprintOfPem(pem)));
+}
+
+/**
+ * Bun's runtime honours `sigalgs` (SSL_CTX_set1_sigalgs_list) but bun-types omits
+ * it from TLSOptions — one shared intersection instead of a local copy per file.
+ */
+export type BunTlsOptionsWithSigalgs = Bun.TLSOptions & { sigalgs?: string };

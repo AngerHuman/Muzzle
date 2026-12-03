@@ -14,6 +14,11 @@ export interface SecretModes {
 export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
 export type SecretType = (typeof SECRET_TYPES)[number];
 
+/** Row values may predate the enum or come from outside: keep known types, fall back otherwise. */
+export function asSecretType(value: string, fallback: SecretType): SecretType {
+  return (SECRET_TYPES as readonly string[]).includes(value) ? (value as SecretType) : fallback;
+}
+
 /** Bitwarden UriMatchType strategies for login entries (0=default … 5=never). */
 export const URI_MATCHES = ["default", "host", "startsWith", "exact", "regex", "never"] as const;
 export type UriMatch = (typeof URI_MATCHES)[number];

@@ -4,7 +4,7 @@ import type { ExclaveRow, NewExclaveRow } from "./types";
 const EXCLAVE_SELECT = `
   SELECT id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
          artifact_path, artifact_size, downloads, conflict_count, last_conflict_at,
-         created_at, revoked_at
+         created_at, revoked_at, last_seen_at, last_pins_hash
   FROM exclaves
 `;
 
@@ -103,6 +103,29 @@ export function deleteExclaveRow(db: Database, id: string): boolean {
 
 export function incrementDownloads(db: Database, id: string): void {
   db.query("UPDATE exclaves SET downloads = downloads + 1 WHERE id = ?").run(id);
+}
+
+/**
+ * Stamps the last successful mTLS handshake — the liveness input to the
+ * rotation gate. When the client also attested its embedded server-pin set
+ * (`pins` frame), the hash is recorded too: it proves which binary generation
+ * is running, which `last_seen_at` alone cannot.
+ */
+export function touchExclaveSeen(
+  db: Database,
+  id: string,
+  now = new Date().toISOString(),
+  pinsHash?: string,
+): void {
+  if (pinsHash === undefined) {
+    db.query("UPDATE exclaves SET last_seen_at = ? WHERE id = ?").run(now, id);
+  } else {
+    db.query("UPDATE exclaves SET last_seen_at = ?, last_pins_hash = ? WHERE id = ?").run(
+      now,
+      pinsHash,
+      id,
+    );
+  }
 }
 
 /** Counts a rejected duplicate connection: the detectable "copied binary" event. */

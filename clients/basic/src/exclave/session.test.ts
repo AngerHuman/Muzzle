@@ -423,6 +423,32 @@ describe("exclave session", () => {
     expect(hub.handshakes()).toBeLessThanOrEqual(1);
   });
 
+  test("multi-pin: any certificate in serverCerts is accepted ([current, next])", async () => {
+    const next = makeCert("muzzle-server-next", ["IP:127.0.0.1"]);
+    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+
+    // [next, current] and [current, next] both accept the live server cert.
+    for (const serverCerts of [
+      [next.certPem, SERVER_CERT.certPem],
+      [SERVER_CERT.certPem, next.certPem],
+    ]) {
+      const session = track(connect(hub, { serverCerts }));
+      await waitFor(() => session.isReady());
+      expect(session.isReady()).toBe(true);
+    }
+  });
+
+  test("multi-pin: a list without the live server cert is terminal 4402", async () => {
+    const rogue = makeCert("rogue-server", ["IP:127.0.0.1"]);
+    const next = makeCert("muzzle-server-next", ["IP:127.0.0.1"]);
+    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const session = track(
+      connect(hub, { serverCerts: [rogue.certPem, next.certPem], backoff: () => 5 }),
+    );
+    await waitFor(() => session.state() === "terminal");
+    expect(session.state()).toBe("terminal");
+  });
+
   test("sends app-level ping frames on the welcome heartbeat interval", async () => {
     const hub = startFakeHub({ heartbeatIntervalMs: 15 });
     track(connect(hub));
@@ -671,6 +697,7 @@ describe("TcpApi over the exclave session", () => {
         clientCert: CLIENT_CERT.certPem,
         clientKey: CLIENT_CERT.keyPem,
         serverCert: SERVER_CERT.certPem,
+        serverCerts: [SERVER_CERT.certPem],
       },
       session,
       options,

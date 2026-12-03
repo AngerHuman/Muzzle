@@ -3,6 +3,7 @@ import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
+import { recentInWindow } from "../../core/ratelimit";
 import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFromVault, type VaultFailure } from "./read-model";
@@ -73,11 +74,7 @@ function recentOps(
   exclaveId: string,
   now: number,
 ): number[] {
-  const timestamps = opWindows.get(exclaveId) ?? [];
-  const recent = timestamps.filter((ts) => now - ts < windowMs);
-  if (recent.length === 0) opWindows.delete(exclaveId);
-  else opWindows.set(exclaveId, recent);
-  return recent;
+  return recentInWindow(opWindows, exclaveId, now, windowMs);
 }
 
 function rateGate(

@@ -4,6 +4,7 @@ import {
   closeOpenExclaveSessionRows,
   closeSessionRow,
   countSessionRows,
+  countSessionRowsSummary,
   findSessionRow,
   insertSessionRow,
   listSessionRows,
@@ -87,4 +88,8 @@ export function closeOpenExclaveSessions(
 
 export function countSessions(db: Database, activeOnly = false): number {
   return countSessionRows(db, activeOnly);
+}
+
+export function countSessionsSummary(db: Database): { active: number; total: number } {
+  return countSessionRowsSummary(db);
 }

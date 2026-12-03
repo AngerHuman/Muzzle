@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { getConfig } from "./config";
+import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
+import { getConfig, inspectServerCertsEnv } from "./config";
 
 const ENV_KEYS = [
   "BASE_URL",
@@ -12,6 +13,8 @@ const ENV_KEYS = [
   "MUZZLE_EMBED_CLIENT_CERT",
   "MUZZLE_EMBED_CLIENT_KEY",
   "MUZZLE_EMBED_SERVER_CERT",
+  "MUZZLE_EMBED_SERVER_CERTS",
+  "SERVER_CERTS",
 ] as const;
 
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -24,10 +27,14 @@ afterEach(() => {
   }
 });
 
+// Real pins: the list is validated by parsing each entry, not by the PEM substring.
+const PIN_A = createSelfSignedEd25519Cert({ cn: "pin-a", days: 1 }).certPem;
+const PIN_B = createSelfSignedEd25519Cert({ cn: "pin-b", days: 1 }).certPem;
+
 const CREDS = {
   clientCert: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
   clientKey: "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
-  serverCert: "-----BEGIN CERTIFICATE-----\nCCCC\n-----END CERTIFICATE-----\n",
+  serverCert: PIN_A,
 };
 
 describe("getConfig", () => {
@@ -36,6 +43,7 @@ describe("getConfig", () => {
       baseUrl: "http://explicit:8081",
       tcpPort: 9443,
       ...CREDS,
+      serverCerts: [CREDS.serverCert],
     });
   });
 
@@ -50,6 +58,7 @@ describe("getConfig", () => {
       baseUrl: "http://gateway.example.com:8081",
       tcpPort: 8443,
       ...CREDS,
+      serverCerts: [CREDS.serverCert],
     });
   });
 
@@ -63,6 +72,7 @@ describe("getConfig", () => {
       baseUrl: "http://env.example",
       tcpPort: 8443,
       ...CREDS,
+      serverCerts: [CREDS.serverCert],
     });
   });
 
@@ -81,5 +91,121 @@ describe("getConfig", () => {
     process.env.SERVER_CERT = CREDS.serverCert;
 
     expect(() => getConfig()).toThrow("BASE_URL is required");
+  });
+
+  test("reads the multi-pin list from MUZZLE_EMBED_SERVER_CERTS (JSON array)", () => {
+    const next = PIN_B;
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.MUZZLE_EMBED_SERVER_CERTS = JSON.stringify([CREDS.serverCert, next]);
+
+    const config = getConfig();
+    expect(config.serverCert).toBe(CREDS.serverCert);
+    expect(config.serverCerts).toEqual([CREDS.serverCert, next]);
+  });
+
+  test("a single MUZZLE_EMBED_SERVER_CERT stays a one-element pin list (backward compatible)", () => {
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.MUZZLE_EMBED_SERVER_CERT = CREDS.serverCert;
+
+    expect(getConfig().serverCerts).toEqual([CREDS.serverCert]);
+  });
+
+  test("the single pin is trusted alongside the list when both are set", () => {
+    const next = PIN_B;
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.MUZZLE_EMBED_SERVER_CERT = CREDS.serverCert;
+    process.env.MUZZLE_EMBED_SERVER_CERTS = JSON.stringify([next]);
+
+    const config = getConfig();
+    expect(config.serverCert).toBe(CREDS.serverCert);
+    expect(config.serverCerts).toEqual([CREDS.serverCert, next]);
+  });
+
+  test("a malformed MUZZLE_EMBED_SERVER_CERTS falls back to the single pin", () => {
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.MUZZLE_EMBED_SERVER_CERT = CREDS.serverCert;
+    process.env.MUZZLE_EMBED_SERVER_CERTS = "not-json";
+
+    expect(getConfig().serverCerts).toEqual([CREDS.serverCert]);
+  });
+
+  test("a malformed pin list is reported, not swallowed", () => {
+    const original = console.warn;
+    const warnings: string[] = [];
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      process.env.BASE_URL = "http://env.example";
+      process.env.CLIENT_CERT = CREDS.clientCert;
+      process.env.CLIENT_KEY = CREDS.clientKey;
+      process.env.MUZZLE_EMBED_SERVER_CERT = CREDS.serverCert;
+      process.env.MUZZLE_EMBED_SERVER_CERTS = "[]";
+
+      expect(getConfig().serverCerts).toEqual([CREDS.serverCert]);
+    } finally {
+      console.warn = original;
+    }
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("is an empty array");
+    expect(warnings[0]).toContain("4402");
+  });
+
+  test("a well-formed pin list is silent", () => {
+    const original = console.warn;
+    const warnings: string[] = [];
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      process.env.BASE_URL = "http://env.example";
+      process.env.CLIENT_CERT = CREDS.clientCert;
+      process.env.CLIENT_KEY = CREDS.clientKey;
+      process.env.MUZZLE_EMBED_SERVER_CERT = CREDS.serverCert;
+      process.env.MUZZLE_EMBED_SERVER_CERTS = JSON.stringify([CREDS.serverCert]);
+      getConfig();
+    } finally {
+      console.warn = original;
+    }
+
+    expect(warnings).toEqual([]);
+  });
+});
+
+describe("inspectServerCertsEnv", () => {
+  test("an absent value is not a problem", () => {
+    expect(inspectServerCertsEnv(undefined)).toEqual({});
+    expect(inspectServerCertsEnv("  ")).toEqual({});
+  });
+
+  test("a valid list is returned as certs", () => {
+    const list = [CREDS.serverCert, PIN_B];
+    expect(inspectServerCertsEnv(JSON.stringify(list))).toEqual({ certs: list });
+  });
+
+  test("each failure mode names itself", () => {
+    expect(inspectServerCertsEnv("{oops").problem).toContain("is not valid JSON");
+    expect(inspectServerCertsEnv('{"a":[]}').problem).toContain("is not a JSON array");
+    expect(inspectServerCertsEnv("[]").problem).toContain("is an empty array");
+
+    const badEntry = inspectServerCertsEnv(JSON.stringify([CREDS.serverCert, "not a certificate"]));
+    expect(badEntry.problem).toContain("entry 2 is not a PEM");
+  });
+
+  test("a PEM that is not a certificate is a problem, naming the entry", () => {
+    // Otherwise it is stored as a pin and the session throws ASN.1 DECODE_ERROR on start.
+    const raw = JSON.stringify([
+      CREDS.serverCert,
+      "-----BEGIN CERTIFICATE-----\nQUJDRAo=\n-----END CERTIFICATE-----",
+    ]);
+    expect(inspectServerCertsEnv(raw).problem).toContain(
+      "entry 2 is not a parseable X.509 certificate",
+    );
+    expect(inspectServerCertsEnv(raw).certs).toBeUndefined();
   });
 });

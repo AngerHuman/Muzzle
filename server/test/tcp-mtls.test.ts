@@ -11,7 +11,9 @@ import {
   waitFor,
 } from "./helpers";
 
-const ctx = useTestServer();
+// Classic Ed25519/Ed25519 path, pinned explicitly (default is now ml-dsa-65, see
+// tcp-mtls-pqc.test.ts): this suite must keep proving plain Ed25519 works on Bun's defaults.
+const ctx = useTestServer({ tlsCertAlg: "ed25519", exclaveCertAlg: "ed25519" });
 const sessions: ExclaveSession[] = [];
 
 afterEach(async () => {
@@ -147,6 +149,7 @@ describe("exclave mTLS TCP channel (muzzle-tcp-v1)", () => {
         clientCert: built.credentials.clientCert,
         clientKey: built.credentials.clientKey,
         serverCert: built.credentials.serverCert,
+        serverCerts: [built.credentials.serverCert],
       },
       session,
     );

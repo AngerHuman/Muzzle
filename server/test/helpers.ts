@@ -9,6 +9,7 @@ import {
   FrameTooLarge,
   frameTypeForPayload,
 } from "@muzzle/protocol/frame";
+import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import type { ServerConfig } from "../src/core/config";
 import type { BuildExclaveResponse, ExclaveRecord } from "../src/features/exclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
@@ -279,6 +280,13 @@ interface ConnectOpts {
   serverCert?: string;
   /** Present no client certificate at all. */
   noClientCert?: boolean;
+  /**
+   * TLS signature_algorithms. Defaults to TLS_SIGALGS_WITH_MLDSA (the default
+   * cert algorithm is ml-dsa-65 and Bun 1.4.5 omits mldsa65 from its default
+   * list); pass `null` to connect WITHOUT sigalgs (negative tests), or an
+   * explicit list to override.
+   */
+  sigalgs?: string | null;
 }
 
 /**
@@ -334,6 +342,12 @@ export function connectExclaveTcp(
       ca: opts.serverCert ?? credentials.serverCert,
       serverName: "127.0.0.1",
       rejectUnauthorized: true,
+      // undefined → default list (ML-DSA-capable); null → omit sigalgs entirely.
+      ...(opts.sigalgs === undefined
+        ? { sigalgs: TLS_SIGALGS_WITH_MLDSA }
+        : opts.sigalgs !== null
+          ? { sigalgs: opts.sigalgs }
+          : {}),
     },
     socket: {
       open(socket) {
@@ -590,6 +604,20 @@ export async function waitFor(
     await Bun.sleep(5);
   }
   throw new Error("Timed out waiting for a condition");
+}
+
+/** Runs `fn` with `console.warn` captured; restores it in `finally`. */
+export async function captureWarnings<T>(
+  fn: () => T | Promise<T>,
+): Promise<{ result: T; warnings: string[] }> {
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (message?: unknown) => warnings.push(String(message));
+  try {
+    return { result: await fn(), warnings };
+  } finally {
+    console.warn = original;
+  }
 }
 
 export { TEST_PASSWORD };

@@ -1,3 +1,4 @@
+import { encodeFrame, FRAME_HEADER_BYTES, frameTypeForPayload } from "@muzzle/protocol/frame";
 import type { Config } from "../config";
 import type { ExclaveSession } from "../exclave/session";
 import {
@@ -124,7 +125,10 @@ export class TcpApi extends Api {
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
 
     const frame = { type: "op", opId, method, params };
-    const frameBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
+    // Encode once: the wire bytes serve both the size check and the send,
+    // instead of JSON.stringify-ing the same frame twice.
+    const wire = encodeFrame(frameTypeForPayload(frame), frame);
+    const frameBytes = wire.length - FRAME_HEADER_BYTES;
     if (frameBytes > limits.maxOpFrameBytes) {
       return Promise.reject(
         new Error(`muzzle: op ${method} exceeds ${limits.maxOpFrameBytes} bytes`),
@@ -139,7 +143,7 @@ export class TcpApi extends Api {
 
       this.pending.set(opId, { resolve, reject, timer });
 
-      if (!this.session.send(frame)) {
+      if (!this.session.sendWire(wire)) {
         clearTimeout(timer);
         this.pending.delete(opId);
         reject(new Error("muzzle: exclave session lost (send failed)"));

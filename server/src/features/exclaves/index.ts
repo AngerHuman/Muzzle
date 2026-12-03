@@ -8,5 +8,6 @@ export {
   getExclaveRowByTokenHash,
   listExclaves,
   recordConflict,
+  touchExclaveSeen,
 } from "./service";
 export type { BuildExclaveResponse, ExclavePresence, ExclaveRecord, PresenceSource } from "./types";
