@@ -258,6 +258,7 @@ describe("SourcesPage", () => {
       "API client secret",
       "Timeout (ms)",
       "Response cap (bytes)",
+      "Default access modes",
     ]);
     // Server hints are rendered as visible text, not only placeholders.
     expect(dialog?.querySelector(".field__hint")?.textContent).toContain("1–32 lowercase letters");
@@ -401,16 +402,14 @@ describe("SourcesPage", () => {
     expect(container.querySelector(".inline-error")?.textContent).toContain("malformed");
   });
 
-  test("a row is renamed from its action, then the list is read again", async () => {
+  test("a row is edited from its action, then the list is read again", async () => {
     const calls = stubSources([source()]);
     const { container } = await renderPage();
 
-    const rename = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Rename home-vault"]',
-    );
-    expect(rename).not.toBeNull();
+    const edit = container.querySelector<HTMLButtonElement>('button[aria-label="Edit home-vault"]');
+    expect(edit).not.toBeNull();
     await act(async () => {
-      rename?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      edit?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     // The dialog opens on the row it was invoked from.
@@ -428,12 +427,61 @@ describe("SourcesPage", () => {
     expect(calls.filter((call) => call.url === "/api/sources")).toHaveLength(2);
   });
 
-  test("a rename stays available on a disabled row", async () => {
+  test("editing stays available on a disabled row, syncing does not", async () => {
     stubSources([source({ enabled: false, decryptable: false, status: "disabled" })]);
     const { container } = await renderPage();
 
-    const rename = container.querySelector('button[aria-label="Rename home-vault"]');
-    expect(rename).not.toBeNull();
-    expect(rename?.hasAttribute("disabled")).toBe(false);
+    const edit = container.querySelector<HTMLButtonElement>('button[aria-label="Edit home-vault"]');
+    expect(edit).not.toBeNull();
+    expect(edit?.hasAttribute("disabled")).toBe(false);
+
+    const sync = container.querySelector<HTMLButtonElement>('button[aria-label="Sync home-vault"]');
+    expect(sync).not.toBeNull();
+    expect(sync?.hasAttribute("disabled")).toBe(true);
+  });
+
+  test("the manual bind flow is gone; the table shows default modes instead", async () => {
+    stubSources([source()]);
+    const { container } = await renderPage();
+
+    const buttons = Array.from(container.querySelectorAll("tbody button")).map(
+      (button) => button.textContent ?? "",
+    );
+    expect(buttons).not.toContain("Bind");
+
+    // The default-modes column shows the source's active modes.
+    const header = Array.from(container.querySelectorAll("thead th")).map(
+      (cell) => cell.textContent ?? "",
+    );
+    expect(header).toContain("Default modes");
+    const chips = Array.from(container.querySelectorAll("tbody tr .scope-chip")).map(
+      (chip) => chip.textContent,
+    );
+    expect(chips).toEqual(["inject"]);
+  });
+
+  test("a row with no default modes renders none instead of an empty cell", async () => {
+    stubSources([source({ defaultModes: { plain: false, inject: false, rest: false } })]);
+    const { container } = await renderPage();
+
+    const cell = container.querySelector("tbody tr td:nth-child(9)");
+    expect(cell?.textContent).toContain("none");
+  });
+
+  test("Sync reconciles the source and reads the list again", async () => {
+    const calls = stubSources([source()]);
+    const { container } = await renderPage();
+
+    const sync = container.querySelector<HTMLButtonElement>('button[aria-label="Sync home-vault"]');
+    expect(sync).not.toBeNull();
+    await act(async () => {
+      sync?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const syncCall = calls.find((call) => call.method === "POST" && call.url.endsWith("/sync"));
+    expect(syncCall?.url).toBe("/api/sources/src_1/sync");
+    // The row is re-read after the reconcile, so imported items show up.
+    expect(calls.filter((call) => call.url === "/api/sources")).toHaveLength(2);
   });
 });

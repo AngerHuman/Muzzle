@@ -300,6 +300,16 @@ describe("source kinds migration", () => {
       );
       expect(kinds).toContain("bitwarden-cli");
 
+      // The rebuild's new table carries the default-mode columns with their
+      // fresh-table defaults, filled without the legacy rows knowing about them.
+      expect(
+        db.query("SELECT default_plain, default_inject, default_rest FROM secret_sources").get(),
+      ).toEqual({
+        default_plain: 0,
+        default_inject: 1,
+        default_rest: 0,
+      });
+
       // A raw insert with an unregistered kind is refused by the foreign key.
       expect(() =>
         db
@@ -364,6 +374,117 @@ describe("source kinds migration", () => {
       });
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("default modes and binding bookkeeping migration", () => {
+  /**
+   * A post-`source_kinds` database from before default modes and per-item
+   * bookkeeping existed: the kind references the table, but neither the
+   * `default_*` columns nor the binding's `decryptable`/`missing_since` are
+   * there. Built with raw SQL because the current build's fresh schema already
+   * carries the columns and they cannot all be dropped in place.
+   */
+  function createPreDefaultsLayoutDatabase(path: string): void {
+    const db = openDatabase(path);
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec("INSERT OR IGNORE INTO source_kinds (kind) VALUES ('vaultwarden');");
+    db.exec(`
+      DROP TABLE secret_bindings;
+      DROP TABLE secret_sources;
+      CREATE TABLE secret_sources (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        kind TEXT NOT NULL REFERENCES source_kinds(kind),
+        base_url TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        credential_ref TEXT,
+        refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
+        refresh_ttl_ms INTEGER,
+        max_concurrent INTEGER NOT NULL DEFAULT 4,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+        decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
+        last_sync_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO secret_sources (id, name, kind, base_url, config_json, created_at, updated_at)
+      VALUES ('src_old', 'legacy', 'vaultwarden', 'https://legacy.example.com/', '{}',
+              '2026-01-01', '2026-01-01');
+
+      CREATE TABLE secret_bindings (
+        secret_id TEXT PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES secret_sources(id) ON DELETE RESTRICT,
+        external_ref TEXT NOT NULL,
+        item_type TEXT NOT NULL,
+        provider_item_type TEXT,
+        presence_json TEXT NOT NULL DEFAULT '{}',
+        uris_json TEXT NOT NULL DEFAULT '[]',
+        revision TEXT,
+        external_updated_at TEXT,
+        external_deleted_at TEXT,
+        last_check_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (source_id, external_ref)
+      );
+      INSERT INTO secret_bindings (secret_id, source_id, external_ref, item_type, presence_json,
+                                    uris_json, revision, created_at, updated_at)
+      VALUES ('sec_1', 'src_old', 'item-1', 'text', '{"value":true}', '[]', 'rev-1',
+              '2026-01-01', '2026-01-01');
+    `);
+    db.close();
+  }
+
+  test("older sources gain inject-only defaults and bindings gain readable/present bookkeeping", () => {
+    const path = tempDbPath();
+    // The source row needs a live secrets row to satisfy the binding's FK.
+    const seeded = openDatabase(path);
+    seeded.exec(`
+      INSERT INTO secrets (id, key, type, plain, inject, rest, allowed_domains, allowed_bins,
+                           note, created_at, updated_at)
+      VALUES ('sec_1', 'ext_legacy', 'text', 1, 1, 0, '[]', '[]', '', '2026-01-01', '2026-01-01');
+    `);
+    seeded.close();
+    createPreDefaultsLayoutDatabase(path);
+
+    const db = openDatabase(path);
+    try {
+      // The source kept its identity and gained the fresh-table defaults.
+      expect(
+        db
+          .query("SELECT id, default_plain, default_inject, default_rest FROM secret_sources")
+          .get(),
+      ).toEqual({ id: "src_old", default_plain: 0, default_inject: 1, default_rest: 0 });
+
+      // The binding kept its observation and gained the new bookkeeping.
+      expect(
+        db
+          .query(
+            "SELECT external_ref, decryptable, missing_since, presence_json FROM secret_bindings",
+          )
+          .get(),
+      ).toEqual({
+        external_ref: "item-1",
+        decryptable: 1,
+        missing_since: null,
+        presence_json: '{"value":true}',
+      });
+      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+
+    // Second start: idempotent.
+    const again = openDatabase(path);
+    try {
+      expect(
+        again.query("SELECT default_inject FROM secret_sources WHERE id = 'src_old'").get(),
+      ).toEqual({ default_inject: 1 });
+    } finally {
+      again.close();
     }
   });
 });

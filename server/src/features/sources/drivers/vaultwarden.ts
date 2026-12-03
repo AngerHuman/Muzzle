@@ -417,8 +417,12 @@ export class VaultwardenDriver implements SecretProvider {
 
     const typeNum =
       typeof item.type === "number" ? item.type : typeof item.Type === "number" ? item.Type : 0;
-    const type = BW_CIPHER_TYPE[typeNum];
-    if (!type) return null;
+    const knownType = BW_CIPHER_TYPE[typeNum];
+    // An unrecognized cipher type (e.g. Bitwarden's SSH key, type 5) is still
+    // an item the source reports: it imports as a `custom` policy row with the
+    // provider's own type name, pending until a sync can say more. Dropping it
+    // would make it invisible instead.
+    const type = knownType ?? `cipher_${typeNum}`;
 
     const orgId =
       typeof item.organizationId === "string"
@@ -427,6 +431,7 @@ export class VaultwardenDriver implements SecretProvider {
           ? item.OrganizationId
           : null;
     const baseKey = orgId ? keys.orgKeys.get(orgId) : keys.userKey;
+
     if (!baseKey) {
       return {
         fields: {},
@@ -464,13 +469,46 @@ export class VaultwardenDriver implements SecretProvider {
       }
     }
 
+    // Unknown cipher types carry no field mapping (type/field mapping is out of
+    // scope): report metadata only, with an empty field map, so the item
+    // imports as a pending `custom` row instead of vanishing. The label is
+    // decrypted with the item key, exactly like a known type.
+    if (!knownType) {
+      const label = this.decryptOpt(item.name ?? item.Name, key);
+      const revision =
+        typeof item.revisionDate === "string"
+          ? item.revisionDate
+          : typeof item.RevisionDate === "string"
+            ? item.RevisionDate
+            : undefined;
+      const deletedAt =
+        typeof item.deletedDate === "string"
+          ? item.deletedDate
+          : typeof item.DeletedDate === "string"
+            ? item.DeletedDate
+            : null;
+      if (ownedItemKey) zeroSymmetricKey(ownedItemKey);
+      return {
+        fields: {},
+        meta: {
+          externalRef: id,
+          type,
+          fieldPresence: {},
+          ...(label ? { label } : {}),
+          ...(revision ? { revision, updatedAt: revision } : {}),
+          deletedAt,
+          decryptable: true,
+        },
+      };
+    }
+
     const fields: Record<string, string> = {};
     const put = (name: string, val: string | undefined) => {
       if (val !== undefined && val !== "") fields[name] = val;
     };
 
     const uris: ProviderUri[] = [];
-    if (type === "login") {
+    if (knownType === "login") {
       const login = (item.login ?? item.Login ?? {}) as Record<string, unknown>;
       put("username", this.decryptOpt(login.username ?? login.Username, key));
       put("password", this.decryptOpt(login.password ?? login.Password, key));
@@ -486,7 +524,7 @@ export class VaultwardenDriver implements SecretProvider {
           uris.push(m ? { uri: decUri, match: m } : { uri: decUri });
         }
       }
-    } else if (type === "card") {
+    } else if (knownType === "card") {
       const card = (item.card ?? item.Card ?? {}) as Record<string, unknown>;
       put("cardholderName", this.decryptOpt(card.cardholderName ?? card.CardholderName, key));
       put("brand", this.decryptOpt(card.brand ?? card.Brand, key));
@@ -499,7 +537,7 @@ export class VaultwardenDriver implements SecretProvider {
     }
 
     const presence: Record<string, boolean> = {};
-    for (const name of TYPE_FIELDS[type]) {
+    for (const name of TYPE_FIELDS[knownType]) {
       presence[name] = (fields[name] ?? "") !== "";
     }
 
@@ -602,6 +640,11 @@ export class VaultwardenDriver implements SecretProvider {
     const decoded = this.decodeCipher(res.data, unlocked.keys);
     if (!decoded) {
       return { error: "invalid_response", detail: "cipher response could not be decoded" };
+    }
+    // Defence in depth behind the pending gate: a cipher type with no field
+    // mapping has nothing to reveal even when the pending state was bypassed.
+    if (!Object.values(BW_CIPHER_TYPE).includes(decoded.meta.type as never)) {
+      return { error: "invalid_response", detail: "unsupported cipher type" };
     }
     if (!decoded.meta.decryptable) {
       return { error: "not_decryptable", detail: "cipher could not be decrypted" };

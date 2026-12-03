@@ -1,6 +1,12 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { apiErrorMessage, createSource, probeSource } from "../api";
-import type { SourceKindDescriptor } from "../shared/types";
+import { apiErrorMessage, createSource, syncSource } from "../api";
+import { Icon } from "../icons";
+import {
+  DEFAULT_SOURCE_MODES,
+  SECRET_MODE_OPTIONS,
+  type SecretModes,
+  type SourceKindDescriptor,
+} from "../shared/types";
 import { Button } from "./Button";
 import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
@@ -58,6 +64,7 @@ export function AddSourceDialog({
   const [kind, setKind] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
+  const [modes, setModes] = useState<SecretModes>({ ...DEFAULT_SOURCE_MODES });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -73,6 +80,7 @@ export function AddSourceDialog({
     setKind("");
     setBaseUrl("");
     setValues({});
+    setModes({ ...DEFAULT_SOURCE_MODES });
     setError(null);
     setSaving(false);
   }, [open]);
@@ -196,15 +204,22 @@ export function AddSourceDialog({
         kind: chosen.kind,
         baseUrl: chosen.requiresBaseUrl ? baseUrl.trim() : null,
         config,
+        // Sent always, not only when customized: the initial import runs right
+        // after the create, so the modes must be in place before it starts.
+        defaultModes: modes,
       });
-      // Close immediately: a slow best-effort probe must not hold the modal
-      // in an uncancellable "Connecting…" state after the create succeeded.
-      // One refresh per create: the list read that follows the second
-      // `onCreated` used to land on top of the first, doubling the traffic and
-      // the work for no new information.
+      // Close immediately: a slow best-effort sync must not hold the modal in
+      // an uncancellable "Connecting…" state after the create succeeded.
       onCreated();
       onClose();
-      void probeSource(created.id).catch(() => {});
+      // The initial import: every item the new source reports becomes a
+      // policy row (with the modes chosen above) instead of waiting for the
+      // periodic pass. The second `onCreated` after it shows the imported
+      // state — also when the sync fails, so the health error the server
+      // recorded on the row is not left hidden behind the first reload.
+      void syncSource(created.id)
+        .catch(() => {})
+        .finally(() => onCreated());
     } catch (createError) {
       setError(apiErrorMessage(createError, "Could not add source."));
     } finally {
@@ -381,6 +396,45 @@ export function AddSourceDialog({
           })}
 
           {hint ? <span className="field__hint">{hint}</span> : null}
+
+          <fieldset className="field field--modes">
+            <legend className="field__label">Default access modes</legend>
+            <div className="mode-picker">
+              {SECRET_MODE_OPTIONS.map((option) => (
+                <button
+                  className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
+                  type="button"
+                  key={option.key}
+                  onClick={() => {
+                    setModes((current) => ({ ...current, [option.key]: !current[option.key] }));
+                    if (error) setError(null);
+                  }}
+                  aria-pressed={modes[option.key]}
+                >
+                  <span className="mode-picker__mark">
+                    {modes[option.key] ? <Icon name="check" size={12} /> : null}
+                  </span>
+                  <span className="mode-picker__copy">
+                    <strong>{option.label}</strong>
+                    <span>{option.description}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+            <span className="field__hint">
+              Applied to the items imported from this source. Set before the first import runs.
+            </span>
+          </fieldset>
+
+          {modes.plain ? (
+            <div className="callout">
+              <Icon name="alert" size={17} />
+              <p>
+                <strong>Plain access is dangerous.</strong> Items imported from this source will be
+                readable in the clear by any agent holding their key. Prefer <code>inject</code>.
+              </p>
+            </div>
+          ) : null}
         </>
       )}
     </DialogShell>

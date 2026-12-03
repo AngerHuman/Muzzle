@@ -122,6 +122,11 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
     },
     refreshTtlMs: row.refresh_ttl_ms,
     maxConcurrent: row.max_concurrent,
+    defaultModes: {
+      plain: row.default_plain === 1,
+      inject: row.default_inject === 1,
+      rest: row.default_rest === 1,
+    },
     credentialRef: row.credential_ref,
     config: safeConfig,
     status: deriveStatus(row),
@@ -132,22 +137,46 @@ export function toSourceRecord(row: SourceRow): SourceRecord {
 }
 
 /**
- * The `SourceDirectory` port this feature publishes: a lookup, not a read
- * model. Consumers outside the feature get id, name and usability only.
+ * The `SourceDirectory` port this feature publishes: a lookup and a health
+ * recorder, not a read model. Consumers outside the feature get identity,
+ * health and the default modes the import path applies to new rows.
  */
 export function createSourceDirectory(db: Database): SourceDirectory {
   return {
     get(id) {
       const row = getSourceRow(db, id);
       if (!row) return undefined;
-      return { id: row.id, name: row.name, enabled: row.enabled === 1 };
+      return {
+        id: row.id,
+        name: row.name,
+        enabled: row.enabled === 1,
+        decryptable: row.decryptable === 1,
+        syncedAt: row.last_sync_at,
+        defaultModes: {
+          plain: row.default_plain === 1,
+          inject: row.default_inject === 1,
+          rest: row.default_rest === 1,
+        },
+      };
     },
     listEnabled() {
       return listEnabledSourceRows(db).map((row) => ({
         id: row.id,
         name: row.name,
         enabled: true,
+        decryptable: row.decryptable === 1,
+        syncedAt: row.last_sync_at,
+        defaultModes: {
+          plain: row.default_plain === 1,
+          inject: row.default_inject === 1,
+          rest: row.default_rest === 1,
+        },
       }));
+    },
+    recordHealth(id, health) {
+      const row = getSourceRow(db, id);
+      if (!row) return;
+      recordSourceHealth(db, row, health);
     },
   };
 }
@@ -196,6 +225,17 @@ export function updateSource(
   if (patch.refreshMode !== undefined) columns.refresh_mode = patch.refreshMode;
   if (patch.refreshTtlMs !== undefined) columns.refresh_ttl_ms = patch.refreshTtlMs;
   if (patch.maxConcurrent !== undefined) columns.max_concurrent = patch.maxConcurrent;
+  if (patch.defaultModes !== undefined) {
+    const modes = {
+      plain: row.default_plain === 1,
+      inject: row.default_inject === 1,
+      rest: row.default_rest === 1,
+      ...patch.defaultModes,
+    };
+    columns.default_plain = modes.plain ? 1 : 0;
+    columns.default_inject = modes.inject ? 1 : 0;
+    columns.default_rest = modes.rest ? 1 : 0;
+  }
   if (patch.enabled !== undefined) columns.enabled = patch.enabled ? 1 : 0;
 
   let updated: SourceRow;
@@ -209,7 +249,17 @@ export function updateSource(
     }
     throw error;
   }
-  registry.invalidate(row.id);
+  // A rename or a default-modes change is pure policy: it needs no new driver
+  // and would throw away an unlocked Vaultwarden key for nothing.
+  const touchesDriver =
+    patch.baseUrl !== undefined ||
+    patch.config !== undefined ||
+    patch.credentialRef !== undefined ||
+    patch.refreshMode !== undefined ||
+    patch.refreshTtlMs !== undefined ||
+    patch.maxConcurrent !== undefined ||
+    patch.enabled !== undefined;
+  if (touchesDriver) registry.invalidate(row.id);
   return toSourceRecord(updated);
 }
 

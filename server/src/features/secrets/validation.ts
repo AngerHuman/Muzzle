@@ -366,27 +366,3 @@ export function validateSecretPatch(
 
   return patch;
 }
-
-/** Validates policy fields for an externally bound secret. */
-export function validateBindPolicy(body: Record<string, unknown>): {
-  key?: string;
-  modes: SecretModes;
-  allowedDomains: string[];
-  allowedBins: string[];
-  note: string;
-} {
-  let key: string | undefined;
-  if (body.key !== undefined && body.key !== null && body.key !== "") {
-    key = validateSecretKey(body.key);
-    if (!key.startsWith("ext_")) {
-      invalid('Externally bound secret keys must start with "ext_".');
-    }
-  }
-  return {
-    ...(key !== undefined ? { key } : {}),
-    modes: readModes(body.modes, { plain: false, inject: true, rest: false }),
-    allowedDomains: readScope(body.allowedDomains, "Allowed domains"),
-    allowedBins: readScope(body.allowedBins, "Allowed binaries"),
-    note: readNote(body.note, false),
-  };
-}

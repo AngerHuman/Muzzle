@@ -1,6 +1,8 @@
 export { registerSecretRoutes } from "./routes";
 export {
   authorizePolicy,
+  authorizePolicyAccess,
+  authorizePolicyField,
   countSecrets,
   deleteSecretRow,
   FIELD_EMPTY,
@@ -18,6 +20,7 @@ export {
   type SecretSummaryList,
   stripUriForAgents,
   toSecretRecord,
+  updatePolicyType,
   updateSecretPolicy,
 } from "./service";
 export {
@@ -36,4 +39,4 @@ export {
   URI_MATCHES,
   type UriMatch,
 } from "./types";
-export { parseSecretKey, validateBindPolicy } from "./validation";
+export { parseSecretKey } from "./validation";

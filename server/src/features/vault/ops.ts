@@ -24,6 +24,7 @@ export const OPS_ERROR_CODES = [
   "not_found",
   "mode_forbidden",
   "bin_not_allowed",
+  "secret_pending",
   "busy",
   "rate_limited",
   "server_error",
@@ -40,6 +41,7 @@ const CODE_MESSAGES: Record<OpErrorCode, string> = {
   not_found: "Secret not found.",
   mode_forbidden: "Secret mode is disabled for this key.",
   bin_not_allowed: "Command is not allowed for this secret.",
+  secret_pending: "Secret is pending metadata from its external source.",
   busy: "Too many concurrent operations.",
   rate_limited: "Operation rate limit exceeded.",
   server_error: "Internal server error.",
@@ -136,7 +138,10 @@ function sendProviderError(
       return sendOpErr(conn, opId, "not_found", { reason: "upstream_deleted", sourceId }, sourceId);
     case "revision_mismatch":
       return sendOpErr(conn, opId, "not_found", { reason: "revision_changed", sourceId }, sourceId);
+    case "missing":
+      return sendOpErr(conn, opId, "not_found", { reason: "upstream_missing", sourceId }, sourceId);
     case "locked":
+    case "not_decryptable":
       return sendOpErr(conn, opId, "upstream_auth", base, sourceId);
     case "disabled":
       return sendOpErr(
@@ -174,6 +179,18 @@ function sendRevealFailure(conn: OpsPeer, opId: number, failure: VaultFailure): 
       return sendOpErr(conn, opId, "bad_request", { reason: "field", field: failure.field });
     case "field_required":
       return sendOpErr(conn, opId, "bad_request", { reason: "field_required", type: failure.type });
+    case "secret_pending":
+      return sendOpErr(
+        conn,
+        opId,
+        "secret_pending",
+        {
+          reason: failure.reason,
+          sourceId: failure.sourceId,
+          ...(failure.providerType ? { providerType: failure.providerType } : {}),
+        },
+        failure.sourceId,
+      );
     case "scope_corrupt":
       console.warn("[secrets] unreadable allowed_bins; treating as deny-all");
       return sendOpErr(conn, opId, "server_error", { reason: "scope_corrupt", scope: "bins" });

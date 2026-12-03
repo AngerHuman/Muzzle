@@ -50,6 +50,11 @@ function secretSourcesDdl(table: string): string {
   refresh_mode TEXT NOT NULL DEFAULT 'cache' CHECK (refresh_mode IN ('op','cache')),
   refresh_ttl_ms INTEGER,
   max_concurrent INTEGER NOT NULL DEFAULT 4,
+  -- Modes a newly imported item receives. Existing rows keep their operator-set
+  -- modes; these columns are read by the import path only.
+  default_plain INTEGER NOT NULL DEFAULT 0 CHECK (default_plain IN (0,1)),
+  default_inject INTEGER NOT NULL DEFAULT 1 CHECK (default_inject IN (0,1)),
+  default_rest INTEGER NOT NULL DEFAULT 0 CHECK (default_rest IN (0,1)),
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
   last_sync_at TEXT,
@@ -114,11 +119,17 @@ CREATE TABLE IF NOT EXISTS secret_bindings (
   -- What the provider actually reported. Kept so a coercion at bind time stays
   -- reversible; policy never reads it.
   provider_item_type TEXT,
+  -- The provider's own last read of this item; 0 with a healthy source means
+  -- this one item could not be decrypted (e.g. a missing org key).
+  decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1)),
   presence_json TEXT NOT NULL DEFAULT '{}',
   uris_json TEXT NOT NULL DEFAULT '[]',
   revision TEXT,
   external_updated_at TEXT,
   external_deleted_at TEXT,
+  -- When the source stopped reporting the item (NULL = present). The row and
+  -- its policy are never auto-deleted; this only marks and dates the absence.
+  missing_since TEXT,
   last_check_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -368,11 +379,53 @@ function migrateSourceKindsTable(db: Database): void {
   }
 }
 
-/** Adds the raw provider item type to bindings created before it existed. */
+/**
+ * Adds the per-source default access modes to databases created before they
+ * existed. Defaults match the fresh-table DDL (inject only), so a migrated
+ * source imports exactly like a new one. `migrateSourceKindsTable`'s rebuild
+ * never sees these columns: it copies `SECRET_SOURCES_COLUMNS` (the 15 legacy
+ * columns) into a table built by `secretSourcesDdl`, whose defaults fill the
+ * rest — this migration is what covers a post-`source_kinds` database.
+ */
+function migrateSecretSourcesTable(db: Database): void {
+  if (!tableNames(db).has("secret_sources")) return;
+  const cols = columnNames(db, "secret_sources");
+  db.transaction(() => {
+    if (!cols.has("default_plain")) {
+      db.exec(
+        "ALTER TABLE secret_sources ADD COLUMN default_plain INTEGER NOT NULL DEFAULT 0 CHECK (default_plain IN (0,1));",
+      );
+    }
+    if (!cols.has("default_inject")) {
+      db.exec(
+        "ALTER TABLE secret_sources ADD COLUMN default_inject INTEGER NOT NULL DEFAULT 1 CHECK (default_inject IN (0,1));",
+      );
+    }
+    if (!cols.has("default_rest")) {
+      db.exec(
+        "ALTER TABLE secret_sources ADD COLUMN default_rest INTEGER NOT NULL DEFAULT 0 CHECK (default_rest IN (0,1));",
+      );
+    }
+  })();
+}
+
+/** Brings `secret_bindings` up to the current column set, one column at a time. */
 function migrateSecretBindingsTable(db: Database): void {
   if (!tableNames(db).has("secret_bindings")) return;
-  if (columnNames(db, "secret_bindings").has("provider_item_type")) return;
-  db.exec("ALTER TABLE secret_bindings ADD COLUMN provider_item_type TEXT;");
+  const cols = columnNames(db, "secret_bindings");
+  db.transaction(() => {
+    if (!cols.has("provider_item_type")) {
+      db.exec("ALTER TABLE secret_bindings ADD COLUMN provider_item_type TEXT;");
+    }
+    if (!cols.has("decryptable")) {
+      db.exec(
+        "ALTER TABLE secret_bindings ADD COLUMN decryptable INTEGER NOT NULL DEFAULT 1 CHECK (decryptable IN (0,1));",
+      );
+    }
+    if (!cols.has("missing_since")) {
+      db.exec("ALTER TABLE secret_bindings ADD COLUMN missing_since TEXT;");
+    }
+  })();
 }
 
 export function openDatabase(path: string): Database {
@@ -389,6 +442,7 @@ export function openDatabase(path: string): Database {
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);
   migrateSecretsTable(db);
+  migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);
   db.exec("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('version', '1');");
   return db;

@@ -9,12 +9,18 @@ import { httpStatusForProvider } from "../src/core/providers/http-status";
 import type {
   ProviderListResult,
   ProviderReveal,
+  ProviderSecretMeta,
   SecretProvider,
 } from "../src/core/providers/port";
 import { createProviderRegistry } from "../src/core/providers/registry";
+import { getBindingView, syncSourcePresence } from "../src/features/external";
 import { insertBindingRow } from "../src/features/external/repository";
-import { bindExternalItem } from "../src/features/external/service";
-import { authorizePolicy, FIELD_PRESENT } from "../src/features/secrets";
+import {
+  authorizePolicy,
+  FIELD_PRESENT,
+  getSecretRowByKey,
+  updateSecretPolicy,
+} from "../src/features/secrets";
 import { insertPolicyRow } from "../src/features/secrets/repository";
 import { validateSecretCreate } from "../src/features/secrets/validation";
 import {
@@ -177,6 +183,9 @@ describe("source records never echo provider secrets", () => {
       refresh_mode: "op",
       refresh_ttl_ms: null,
       max_concurrent: 4,
+      default_plain: 0,
+      default_inject: 1,
+      default_rest: 0,
       enabled: 1,
       decryptable: 1,
       last_sync_at: null,
@@ -301,7 +310,7 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
     }
   });
 
-  test("bind sanitizes the upstream map, and reveal agrees with the listing", async () => {
+  test("import sanitizes the upstream map, and reveal agrees with the listing", async () => {
     const { db, cleanup } = createTestDb();
     try {
       const source = insertSourceRow(db, validateSourceCreate(VAULT_SOURCE));
@@ -310,17 +319,14 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
         maxConcurrent: 1,
       }));
 
-      const { binding } = await bindExternalItem(
-        db,
-        createSourceDirectory(db),
-        source.id,
-        {
-          key: "ext_db_prod",
-          externalRef: "db-prod",
-          modes: { plain: true, inject: true, rest: true },
-        },
-        registry,
-      );
+      // The pass imports every reported item; the operator then loosens the
+      // imported row's modes (the only policy the old bind form carried).
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_db_prod");
+      if (!importedRow) throw new Error("db-prod was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, rest: true } });
+      const binding = getBindingView(db, importedRow.id);
+      if (!binding) throw new Error("binding missing after import");
 
       // Stored as the provider reported it — its own `totp` claim is honest for
       // its items — but prototype members and `uris` never reach the binding.
@@ -329,14 +335,21 @@ describe("provider-declared fields are bounded by the type vocabulary", () => {
       const revealed = await revealFromVault(
         db,
         registry,
-        "ext_db_prod",
+        "ext_vw_db_prod",
         "plain",
         undefined,
         "DB_PASSWORD",
       );
       expect(revealed).toMatchObject({ value: "hunter2" });
 
-      const totp = await revealFromVault(db, registry, "ext_db_prod", "plain", undefined, "totp");
+      const totp = await revealFromVault(
+        db,
+        registry,
+        "ext_vw_db_prod",
+        "plain",
+        undefined,
+        "totp",
+      );
       expect(totp).toEqual({ error: "field_not_found", field: "totp" });
 
       // The listing must not answer EMPTY for a field the reveal path serves.
@@ -382,60 +395,95 @@ describe("the console contract is data, not a second copy", () => {
   });
 });
 
-describe("the provider's own item type survives the bind", () => {
-  test("an unknown type becomes custom and is recorded verbatim", async () => {
+describe("the provider's own item type survives the import", () => {
+  test("an unknown type becomes custom, is recorded verbatim, and stays pending", async () => {
     const { db, cleanup } = createTestDb();
     try {
       const source = insertSourceRow(db, validateSourceCreate(VAULT_SOURCE));
+      let items: ProviderSecretMeta[] = [
+        {
+          externalRef: "ssh-1",
+          type: "ssh-key",
+          fieldPresence: { privateKey: true, publicKey: true },
+          decryptable: true,
+        },
+      ];
+      let revealCalls = 0;
       const provider: SecretProvider = {
         async probe() {
           return { ok: true };
         },
         async list(): Promise<ProviderListResult> {
-          return {
-            items: [
-              {
-                externalRef: "ssh-1",
-                type: "ssh-key",
-                fieldPresence: { privateKey: true, publicKey: true },
-                decryptable: true,
-              },
-            ],
-          };
+          return { items };
         },
         async reveal(): Promise<ProviderReveal> {
-          return { fields: { privateKey: "PRIVATE", publicKey: "PUBLIC" }, freshness: "op" };
+          revealCalls += 1;
+          // Serves whatever shape the current listing claims, as a real
+          // provider would after its item changed type.
+          return items[0]?.type === "text"
+            ? { fields: { value: "PRIVATE" }, freshness: "op" }
+            : { fields: { privateKey: "PRIVATE", publicKey: "PUBLIC" }, freshness: "op" };
         },
       };
       const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 1 }));
 
-      const { binding } = await bindExternalItem(
-        db,
-        createSourceDirectory(db),
-        source.id,
-        {
-          key: "ext_ssh",
-          externalRef: "ssh-1",
-          modes: { plain: true, inject: true, rest: true },
-        },
-        registry,
-      );
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_ssh_1");
+      if (!importedRow) throw new Error("ssh-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, rest: true } });
 
       // Policy gets the `custom` projection; the provider's word is kept, so the
-      // coercion can be undone without a second trip upstream.
-      expect(binding.itemType).toBe("custom");
-      expect(binding.providerItemType).toBe("ssh-key");
-      expect(binding.presence).toEqual({ privateKey: true, publicKey: true });
+      // coercion can be undone without a second trip upstream. Until a mapping
+      // exists the row is pending and fails closed — no reveal ever leaves.
+      const binding = getBindingView(db, importedRow.id);
+      expect(binding?.itemType).toBe("custom");
+      expect(binding?.providerItemType).toBe("ssh-key");
+      expect(binding?.presence).toEqual({ privateKey: true, publicKey: true });
+      expect(binding?.pending).toBe(true);
+      expect(binding?.pendingReason).toBe("unknown_type");
 
-      const revealed = await revealFromVault(
+      const pending = await revealFromVault(
         db,
         registry,
-        "ext_ssh",
+        "ext_vw_ssh_1",
         "plain",
         undefined,
         "privateKey",
       );
+      expect(pending).toEqual({
+        error: "secret_pending",
+        reason: "unknown_type",
+        sourceId: source.id,
+        providerType: "ssh-key",
+      });
+      expect(revealCalls).toBe(0);
+
+      // A later sync that reports a known type maps the policy row and clears
+      // the pending state; the coercion is reversible in both directions.
+      items = [
+        {
+          externalRef: "ssh-1",
+          type: "text",
+          fieldPresence: { value: true },
+          decryptable: true,
+        },
+      ];
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const cleared = getBindingView(db, importedRow.id);
+      expect(cleared?.itemType).toBe("text");
+      expect(cleared?.pending).toBe(false);
+      expect(cleared?.pendingReason).toBeNull();
+
+      const revealed = await revealFromVault(
+        db,
+        registry,
+        "ext_vw_ssh_1",
+        "plain",
+        undefined,
+        "value",
+      );
       expect(revealed).toMatchObject({ value: "PRIVATE" });
+      expect(revealCalls).toBe(1);
     } finally {
       cleanup();
     }
@@ -505,28 +553,29 @@ describe("revisions are part of the reveal contract", () => {
   });
 });
 
-describe("a custom item uses its own field names", () => {
-  test("a provider field named like a type field is still readable and listed", async () => {
+describe("a custom item keeps its own field names until a type maps them", () => {
+  test("the provider fields are listed, but reveal fails closed while pending", async () => {
     const { db, cleanup } = createTestDb();
     try {
       const source = insertSourceRow(db, validateSourceCreate(VAULT_SOURCE));
+      let items: ProviderSecretMeta[] = [
+        {
+          externalRef: "kv-1",
+          type: "kv-item",
+          fieldPresence: { value: true, password: true, DB_PASSWORD: true },
+          decryptable: true,
+        },
+      ];
+      let revealCalls = 0;
       const provider: SecretProvider = {
         async probe() {
           return { ok: true };
         },
         async list(): Promise<ProviderListResult> {
-          return {
-            items: [
-              {
-                externalRef: "kv-1",
-                type: "kv-item",
-                fieldPresence: { value: true, password: true, DB_PASSWORD: true },
-                decryptable: true,
-              },
-            ],
-          };
+          return { items };
         },
         async reveal(): Promise<ProviderReveal> {
+          revealCalls += 1;
           return {
             fields: { value: "v", password: "p", DB_PASSWORD: "d" },
             freshness: "op",
@@ -535,31 +584,59 @@ describe("a custom item uses its own field names", () => {
       };
       const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 1 }));
 
-      const { binding } = await bindExternalItem(
-        db,
-        createSourceDirectory(db),
-        source.id,
-        { key: "ext_kv", externalRef: "kv-1", modes: { plain: true, inject: true, rest: true } },
-        registry,
-      );
-      expect(binding.itemType).toBe("custom");
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const importedRow = getSecretRowByKey(db, "ext_vw_kv_1");
+      if (!importedRow) throw new Error("kv-1 was not imported");
+      updateSecretPolicy(db, importedRow, { modes: { plain: true, inject: true, rest: true } });
 
-      // `password` belongs to `login`; on a custom item it is just a name.
+      const binding = getBindingView(db, importedRow.id);
+      expect(binding?.itemType).toBe("custom");
+      expect(binding?.pending).toBe(true);
+      expect(binding?.pendingReason).toBe("unknown_type");
+
+      // Fail closed before any provider call: the type mapping is out of scope,
+      // so a custom item serves nothing, not even its own field names.
       expect(
-        await revealFromVault(db, registry, "ext_kv", "plain", undefined, "password"),
-      ).toMatchObject({ value: "p" });
-      expect(
-        await revealFromVault(db, registry, "ext_kv", "plain", undefined, "value"),
-      ).toMatchObject({
-        value: "v",
+        await revealFromVault(db, registry, "ext_vw_kv_1", "plain", undefined, "password"),
+      ).toEqual({
+        error: "secret_pending",
+        reason: "unknown_type",
+        sourceId: source.id,
+        providerType: "kv-item",
       });
+      expect(revealCalls).toBe(0);
 
-      const fields = provenanceForSecrets(db, [binding.secretId]).get(binding.secretId)?.fields;
+      const fields = provenanceForSecrets(db, [importedRow.id]).get(importedRow.id)?.fields;
       expect(fields).toEqual({
         value: FIELD_PRESENT,
         password: FIELD_PRESENT,
         DB_PASSWORD: FIELD_PRESENT,
       });
+
+      // Once the source reports a type Muzzle can map, the row stops being
+      // custom and its fields become readable under the mapped vocabulary.
+      items = [
+        {
+          externalRef: "kv-1",
+          type: "login",
+          fieldPresence: { username: false, password: true, totp: false, DB_PASSWORD: true },
+          decryptable: true,
+        },
+      ];
+      await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+      const cleared = getBindingView(db, importedRow.id);
+      expect(cleared?.itemType).toBe("login");
+      expect(cleared?.pending).toBe(false);
+
+      // `password` belongs to `login`; the provider's own `DB_PASSWORD` keeps
+      // its provider-declared readability under the mapped type.
+      expect(
+        await revealFromVault(db, registry, "ext_vw_kv_1", "plain", undefined, "password"),
+      ).toMatchObject({ value: "p" });
+      expect(
+        await revealFromVault(db, registry, "ext_vw_kv_1", "plain", undefined, "DB_PASSWORD"),
+      ).toMatchObject({ value: "d" });
+      expect(revealCalls).toBe(2);
     } finally {
       cleanup();
     }
