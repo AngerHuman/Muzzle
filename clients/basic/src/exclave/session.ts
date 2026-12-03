@@ -11,7 +11,7 @@ import {
   pinsHashOfFingerprints,
   pinsOfPem,
   spkiPinOfCertificate,
-  TLS_SIGALGS_WITH_MLDSA,
+  tlsSigalgsForCerts,
 } from "@muzzle/protocol/x509";
 
 /**
@@ -119,21 +119,6 @@ export interface ExclaveSessionOptions {
  * omits `mldsa65` from its default `signature_algorithms`, so an ML-DSA pin or client
  * cert requires the explicit list.
  */
-function tlsSigalgsForPins(
-  serverKeyTypes: Array<string | null>,
-  clientCert: string,
-): string | undefined {
-  let clientType: string | null = null;
-  try {
-    clientType = new X509Certificate(clientCert).publicKey.asymmetricKeyType ?? null;
-  } catch {
-    clientType = null;
-  }
-  return serverKeyTypes.some((type) => type === "ml-dsa-65") || clientType === "ml-dsa-65"
-    ? TLS_SIGALGS_WITH_MLDSA
-    : undefined;
-}
-
 const TERMINAL_MESSAGE = "exclave rejected: client certificate invalid or revoked";
 const UNTRUSTED_SERVER_CODE = 4402;
 const UNTRUSTED_SERVER_MESSAGE =
@@ -682,7 +667,7 @@ async function connect(state: SessionState, runtime: SessionRuntime): Promise<vo
         // trailing newline — fused PEM blocks parse as a single anchor.
         ca: runtime.caBundle,
         serverName: runtime.host,
-        // Bun 1.4.5 does not offer mldsa65 unless asked — see tlsSigalgsForPins.
+        // Bun 1.4.5 does not offer mldsa65 unless asked — see tlsSigalgsForCerts.
         ...(runtime.sigalgs !== undefined ? { sigalgs: runtime.sigalgs } : {}),
         // Identity is the embedded server certificate, verified by the
         // fingerprint pin in `open` below — deliberately NOT by X.509 chain
@@ -780,10 +765,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     serverCertFingerprints: new Set(fingerprints),
     serverSpkiPins: new Set(parsedPins.map((pins) => pins.spkiPin)),
     pinsHash: pinsHashOfFingerprints(fingerprints),
-    sigalgs: tlsSigalgsForPins(
-      parsedPins.map((pins) => pins.keyType),
-      options.clientCert,
-    ),
+    sigalgs: tlsSigalgsForCerts([...serverCerts, options.clientCert]),
     backoff: options.backoff ?? createDefaultBackoff(),
     log: options.log ?? ((message: string) => console.error(message)),
     staleDelayMs: options.staleDelayMs,
