@@ -181,7 +181,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       }
     }
 
-    if (type === "login") {
+    // A bound secret's URIs are synced from the source; an upstream sync with
+    // too many/too long URIs must not block saving unrelated policy edits.
+    if (type === "login" && !bound) {
       const uriLines = uris
         .split("\n")
         .map((line) => line.trim())
@@ -422,12 +424,18 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
               setUris(event.target.value);
               if (error) setError(null);
             }}
-            placeholder={"https://example.com/login\nhttps://app.example.com"}
+            placeholder={
+              bound ? "stored in the source" : "https://example.com/login\nhttps://app.example.com"
+            }
             autoComplete="off"
             spellCheck={false}
             rows={3}
           />
-          <span className="field__hint">One per line; used for autofill matching.</span>{" "}
+          <span className="field__hint">
+            {bound
+              ? `Synced from ${secret?.source ?? "the external source"}; edit URIs in the source.`
+              : "One per line; used for autofill matching."}
+          </span>{" "}
         </div>
       ) : null}
 
