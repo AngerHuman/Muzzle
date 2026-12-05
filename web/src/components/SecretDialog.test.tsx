@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
-import {
-  BOUND_FIELD_PRESENT,
-  MAX_URIS,
-  type SecretDraft,
-  type SecretRecord,
-} from "../shared/types";
+import { MAX_URIS, type SecretDraft, type SecretRecord } from "../shared/types";
 import { SecretDialog } from "./SecretDialog";
 
 afterEach(cleanup);
@@ -87,20 +82,28 @@ describe("SecretDialog edit mode", () => {
       "http://emby.local:8096",
     );
   });
+
+  test("local login secret prefills URIs from maskedFields and stays editable", () => {
+    renderDialog({ secret: existing });
+    const uris = document.querySelector<HTMLTextAreaElement>("#secret-uris");
+    expect(uris?.value).toBe("https://emby.local");
+    expect(uris?.readOnly).toBe(false);
+    const hint = uris?.closest(".field")?.querySelector(".field__hint");
+    expect(hint?.textContent).toContain("One per line; used for autofill matching.");
+  });
 });
 
 describe("SecretDialog bound secret", () => {
+  // Real wire shape of a bound row: maskedFields is empty (no local payload)
+  // and the synced URIs arrive at the top level via the read-model enricher.
   const bound: SecretRecord = {
     id: "sec_ext",
     key: "vault_login",
     type: "login",
     origin: "external",
     source: "vaultwarden",
-    maskedFields: {
-      username: BOUND_FIELD_PRESENT,
-      password: BOUND_FIELD_PRESENT,
-      uris: [{ uri: "https://app.vaultwarden.example", match: "host" }],
-    },
+    maskedFields: {},
+    uris: [{ uri: "https://app.vaultwarden.example", match: "host" }],
     modes: { plain: false, inject: true, rest: true },
     allowedDomains: [],
     allowedBins: [],
@@ -159,7 +162,7 @@ describe("SecretDialog bound secret", () => {
       match: "host",
     }));
     const { submitted } = renderDialog({
-      secret: { ...bound, maskedFields: { ...bound.maskedFields, uris: manyUris } },
+      secret: { ...bound, uris: manyUris },
     });
     await submitFormAsync(document.body as unknown as HTMLElement);
     expect(submitted.length).toBe(1);
