@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "../api";
-import { isoOf } from "../format";
 import { Icon } from "../icons";
 import {
-  BOUND_FIELD_ABSENT,
+  boundPresenceOf,
+  boundUrisOf,
   SECRET_FIELDS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
@@ -11,35 +11,8 @@ import {
   type SecretRecord,
 } from "../shared/types";
 import { KEY_RE, SecretPolicyFields, scopeText, validatePolicyFields } from "./SecretPolicyFields";
-import { BoundFlags, BoundUpstreamCallouts, freshnessText } from "./secretProvenance";
+import { BoundUpstreamCallouts, freshnessText, syncedAtIsoOf } from "./secretProvenance";
 import { DialogShell } from "./Ui";
-
-interface BoundUriEntry {
-  uri: string;
-  match: string;
-}
-
-/**
- * Bound secrets carry synced URIs at the top level (`secret.uris`) because
- * `maskedFields` is empty; fall back to `maskedFields.uris` defensively.
- */
-function syncedUrisOf(secret: SecretRecord): BoundUriEntry[] {
-  const raw = secret.uris ?? secret.maskedFields.uris;
-  if (!Array.isArray(raw)) return [];
-  const entries: BoundUriEntry[] = [];
-  for (const item of raw) {
-    if (typeof item === "object" && item !== null && "uri" in item) {
-      const uri = String(item.uri);
-      if (uri !== "") {
-        entries.push({
-          uri,
-          match: "match" in item && typeof item.match === "string" ? item.match : "default",
-        });
-      }
-    }
-  }
-  return entries;
-}
 
 interface Props {
   open: boolean;
@@ -79,17 +52,13 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
 
   const sourceName = secret.source ?? "External source";
   const sourceRefLabel = secret.source ?? "the external source";
-  const syncedAtIso = secret.freshness?.mode === "cache" ? isoOf(secret.freshness.syncedAt) : null;
+  const syncedAtIso = syncedAtIsoOf(secret.freshness);
   const typeBadge =
     secret.type === "custom" && secret.providerItemType
       ? `${SECRET_TYPE_LABELS[secret.type]} · ${secret.providerItemType}`
       : SECRET_TYPE_LABELS[secret.type];
   const fieldDefs = SECRET_FIELDS[secret.type];
-  const uris = secret.type === "login" ? syncedUrisOf(secret) : [];
-  // The wire sends a bound secret's presence markers in `fields` (its
-  // `maskedFields` stays empty); fixtures and older servers put them in
-  // `maskedFields`, so read either.
-  const presence: Record<string, unknown> = secret.fields ?? secret.maskedFields;
+  const uris = secret.type === "login" ? boundUrisOf(secret) : [];
 
   function clearError() {
     if (error) setError(null);
@@ -186,8 +155,6 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
             </dd>
           </div>
         </dl>
-
-        <BoundFlags secret={secret} className="bound-origin__flags" />
       </section>
 
       <BoundUpstreamCallouts secret={secret} />
@@ -201,21 +168,22 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
         {fieldDefs.length > 0 ? (
           <ul className="bound-preview__list">
             {fieldDefs.map((field) => {
-              const marker = presence[field.name];
-              const empty = marker === BOUND_FIELD_ABSENT;
+              const presence = boundPresenceOf(secret, field.name);
               return (
                 <li className="bound-preview__row" key={field.name}>
                   <span className="bound-preview__label">{field.label}</span>
                   <span
-                    className={`bound-preview__state ${empty ? "bound-preview__state--empty" : ""}`}
+                    className={`bound-preview__state ${presence !== "present" ? "bound-preview__state--empty" : ""}`}
                   >
-                    {empty ? (
-                      "Empty"
-                    ) : (
+                    {presence === "present" ? (
                       <>
                         <Icon name="lock" size={11} />
                         Stored in source
                       </>
+                    ) : presence === "absent" ? (
+                      "Empty"
+                    ) : (
+                      "Unknown"
                     )}
                   </span>
                 </li>
@@ -231,8 +199,9 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
             <span className="bound-preview__sublabel">URIs</span>
             {uris.length > 0 ? (
               <ul className="bound-preview__uris">
-                {uris.map((entry) => (
-                  <li className="bound-preview__uri" key={`${entry.uri}:${entry.match}`}>
+                {uris.map((entry, index) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: provider may return duplicate URI+match pairs
+                  <li className="bound-preview__uri" key={`${entry.uri}:${entry.match}:${index}`}>
                     <span>{entry.uri}</span>
                     {entry.match !== "default" ? (
                       <span className="bound-preview__match">{entry.match}</span>

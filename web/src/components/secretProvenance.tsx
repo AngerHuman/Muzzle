@@ -1,11 +1,16 @@
-import { formatRelative } from "../format";
+import { formatRelative, isoOf } from "../format";
 import { Icon } from "../icons";
 import type { SecretFreshness, SecretRecord } from "../shared/types";
 
-export interface BoundFlag {
+interface BoundFlag {
   label: string;
   title: string;
   tone: "err" | "warn" | "offline";
+}
+
+/** ISO timestamp of the last cache sync, or `null` when not in `cache` mode. */
+export function syncedAtIsoOf(freshness: SecretFreshness | undefined): string | null {
+  return freshness?.mode === "cache" ? isoOf(freshness.syncedAt) : null;
 }
 
 /**
@@ -20,7 +25,7 @@ export function freshnessText(freshness: SecretFreshness | undefined): string {
 }
 
 /** One human sentence per pending reason; used by both the table pill and the dialog. */
-export function pendingReasonText(secret: SecretRecord): string {
+function pendingReasonText(secret: SecretRecord): string {
   switch (secret.pendingReason) {
     case "not_decryptable":
       return "The source (or this item) cannot be decrypted right now. The next successful sync clears this automatically.";
@@ -34,7 +39,7 @@ export function pendingReasonText(secret: SecretRecord): string {
 }
 
 /** Upstream state flags shared between the secrets table row and the bound edit dialog. */
-export function boundFlagsOf(secret: SecretRecord): BoundFlag[] {
+function boundFlagsOf(secret: SecretRecord): BoundFlag[] {
   const flags: BoundFlag[] = [];
 
   if (secret.externalDeletedAt) {
@@ -73,12 +78,12 @@ export function boundFlagsOf(secret: SecretRecord): BoundFlag[] {
 }
 
 /** Upstream state the operator has to act on, shown as status pills. */
-export function BoundFlags({ secret, className }: { secret: SecretRecord; className?: string }) {
+export function BoundFlags({ secret }: { secret: SecretRecord }) {
   const flags = boundFlagsOf(secret);
   if (flags.length === 0) return null;
 
   return (
-    <span className={className ? `scope-list ${className}` : "scope-list"}>
+    <span className="scope-list">
       {flags.map((flag) => (
         <span
           className={`status-pill status-pill--${flag.tone}`}

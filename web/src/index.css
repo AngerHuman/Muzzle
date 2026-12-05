@@ -1979,6 +1979,13 @@ code {
   flex: none;
 }
 
+.bound-origin__source strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .bound-origin__meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2005,10 +2012,6 @@ code {
   font-family: var(--font-mono);
   font-size: 11px;
   user-select: all;
-}
-
-.bound-origin__flags {
-  padding-top: 2px;
 }
 
 .bound-preview {
@@ -3284,6 +3287,10 @@ code {
 
   .field-row {
     grid-template-columns: minmax(0, 1fr) 92px;
+  }
+
+  .bound-origin__meta {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .dialog__actions--split {

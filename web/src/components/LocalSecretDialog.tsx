@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "../api";
+import { Icon } from "../icons";
 import {
   CREATABLE_SECRET_TYPES,
   isBoundFieldMarker,
@@ -222,6 +223,16 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
       <p className="dialog__intro">
         The value is stored server-side and only leaves the gateway through the modes enabled below.
       </p>
+
+      {secret?.corrupt ? (
+        <div className="callout callout--danger">
+          <Icon name="alert" size={17} />
+          <p>
+            <strong>The stored payload is unreadable.</strong> Entering new values below will
+            replace it; saving without changes keeps the existing record as-is.
+          </p>
+        </div>
+      ) : null}
 
       <div className="field">
         <label className="field__label" htmlFor="secret-key">
