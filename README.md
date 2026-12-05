@@ -95,6 +95,28 @@ prefix no longer exists.
 the server-side `rest` proxy (M3); see `server/README.md` and
 `docs/protocol-v1.md`.
 
+### Registering the artifact in OpenCode
+
+The artifact speaks both revisions (`server/discover` for `2026-07-28`,
+`initialize` for `2024-11-05`), so a modern client is served without a pin:
+
+```json
+"muzzle": {
+  "type": "local",
+  "command": ["/path/to/muzzle-<exclave>-<tokenPrefix>"],
+  "cwd": "~",
+  "pool": true
+}
+```
+
+- Keep `"protocol"` absent (or `"auto"`). `"protocol": "legacy"` disables the
+  pool, so every directory spawns its own `muzzle` and the second connection is
+  rejected with `4409`.
+- Pin `"cwd"`. The pool key includes the resolved working directory; without it
+  each directory gets its own key — and its own process.
+- Keep `"pool": true` so the directories share one process, and therefore one
+  exclave session.
+
 ## License
 
 No license file is present in this repository yet.

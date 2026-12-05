@@ -377,4 +377,36 @@ describe("compiled binary against a separate server process", () => {
     },
     TEST_TIMEOUT,
   );
+
+  test(
+    "8. protocol 2026-07-28: discover → tools without initialize, results carry resultType + cache fields",
+    async () => {
+      const exclave = await server.buildExclave("modern");
+      const client = spawn(exclave.binaryPath);
+
+      // No initialize / notifications/initialized: the stateless modern
+      // handshake is server/discover alone.
+      const discovered = await client.discover();
+      expect(discovered.capabilities).toEqual({ tools: {} });
+      expect(discovered._meta).toEqual({
+        "io.modelcontextprotocol/serverInfo": { name: "muzzle", version: "1.0.0" },
+      });
+
+      const tools = await client.toolsList(true);
+      expect(tools.map((tool) => tool.name).sort()).toEqual([
+        "get_plain_secret",
+        "inject_secret",
+        "list_secrets",
+      ]);
+
+      await server.waitForConnected(exclave.exclaveId);
+      const text = await client.callTool("get_plain_secret", { key: "e2e_plain" }, true);
+      expect(text).toBe(values.plain);
+      await client.ping(true);
+
+      expect(client.alive()).toBe(true);
+      await client.stop();
+    },
+    TEST_TIMEOUT,
+  );
 });

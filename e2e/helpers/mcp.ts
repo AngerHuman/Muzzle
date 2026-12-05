@@ -12,6 +12,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Revision 2026-07-28 servers MUST stamp every successful result. */
+function assertComplete(result: Record<string, unknown>): void {
+  if (result.resultType !== "complete") {
+    throw new Error(`expected resultType "complete" in result: ${JSON.stringify(result)}`);
+  }
+}
+
+/** Modern list results are cacheable (SEP-2549): both fields are required. */
+function assertCacheFields(result: Record<string, unknown>): void {
+  const ttlMs = result.ttlMs;
+  if (typeof ttlMs !== "number" || !Number.isInteger(ttlMs) || ttlMs < 0) {
+    throw new Error(`expected ttlMs to be a non-negative integer: ${JSON.stringify(result)}`);
+  }
+  if (result.cacheScope !== "public" && result.cacheScope !== "private") {
+    throw new Error(
+      `expected cacheScope "public" or "private": ${JSON.stringify(result.cacheScope)}`,
+    );
+  }
+}
+
+function assertNoCacheFields(result: Record<string, unknown>): void {
+  if ("ttlMs" in result || "cacheScope" in result) {
+    throw new Error(`legacy result must not carry cache fields: ${JSON.stringify(result)}`);
+  }
+}
+
 /**
  * Minimal MCP client over the compiled binary's stdio: newline-delimited JSON,
  * one in-flight request at a time, a 10 s deadline, and both pipes drained
@@ -138,16 +164,50 @@ export class McpProcess {
     this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   }
 
-  async toolsList(): Promise<Array<{ name: string }>> {
+  /**
+   * Protocol 2026-07-28 handshake: `server/discover` replaces
+   * `initialize` + `notifications/initialized`. Verifies the modern contract
+   * (`resultType: "complete"`, supportedVersions) and returns the raw result.
+   */
+  async discover(): Promise<Record<string, unknown>> {
+    const result = await this.request("server/discover", {
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { name: "muzzle-e2e", version: "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+      },
+    });
+    assertComplete(result);
+    const versions = result.supportedVersions;
+    if (!Array.isArray(versions) || !versions.includes("2026-07-28")) {
+      throw new Error(
+        `server/discover supportedVersions missing 2026-07-28: ${JSON.stringify(result)}`,
+      );
+    }
+    return result;
+  }
+
+  async toolsList(modern = false): Promise<Array<{ name: string }>> {
     const result = await this.request("tools/list");
+    if (modern) {
+      assertComplete(result);
+      assertCacheFields(result);
+    } else {
+      assertNoCacheFields(result);
+    }
     const tools = result.tools;
     if (!Array.isArray(tools)) throw new Error("tools/list returned no tools array");
     return tools as Array<{ name: string }>;
   }
 
   /** Calls a tool and returns its text content (the MCP `text` block). */
-  async callTool(name: string, args: Record<string, unknown> = {}): Promise<string> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown> = {},
+    modern = false,
+  ): Promise<string> {
     const result = await this.request("tools/call", { name, arguments: args });
+    if (modern) assertComplete(result);
     const content = result.content;
     if (!Array.isArray(content)) throw new Error(`tools/call ${name} returned no content`);
 
@@ -159,8 +219,9 @@ export class McpProcess {
     return block.text;
   }
 
-  async ping(): Promise<void> {
-    await this.request("ping");
+  async ping(modern = false): Promise<void> {
+    const result = await this.request("ping");
+    if (modern) assertComplete(result);
   }
 
   alive(): boolean {
