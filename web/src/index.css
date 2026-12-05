@@ -1811,7 +1811,7 @@ code {
     background 150ms ease;
 }
 
-.input:hover {
+.input:hover:not(:disabled):not(:read-only) {
   background: rgba(255, 255, 255, 0.033);
 }
 
@@ -1827,6 +1827,21 @@ code {
 
 .input:disabled {
   opacity: 0.55;
+}
+
+/* Read-only inputs (e.g. synced URIs of a bound secret) stay selectable and
+   copyable, but must not look editable: dimmed, no hover/focus edit glow.
+   :not(:disabled) keeps .input:disabled (opacity 0.55) winning for controls
+   that are both read-only and disabled. */
+.input:read-only:not(:disabled) {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.input:read-only:not(:disabled):focus {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.024);
+  box-shadow: none;
 }
 
 .input--mono {
