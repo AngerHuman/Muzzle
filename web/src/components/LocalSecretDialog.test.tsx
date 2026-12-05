@@ -1,0 +1,113 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
+import { MAX_URIS, type SecretDraft, type SecretRecord } from "../shared/types";
+import { LocalSecretDialog } from "./LocalSecretDialog";
+
+afterEach(cleanup);
+
+function renderDialog(props: Partial<Parameters<typeof LocalSecretDialog>[0]> = {}): {
+  submitted: SecretDraft[];
+} {
+  const submitted: SecretDraft[] = [];
+  render(
+    <LocalSecretDialog
+      open
+      secret={null}
+      onClose={() => {}}
+      onSubmit={async (draft) => {
+        submitted.push(draft);
+      }}
+      {...props}
+    />,
+  );
+  return { submitted };
+}
+
+describe("LocalSecretDialog validation", () => {
+  test("invalid key blocks submit and shows an error", () => {
+    const { submitted } = renderDialog();
+    type("#secret-key", "bad key!");
+    type("#secret-field-value", "sk-proj-abc123");
+    submitForm(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(0);
+    expect(document.querySelector(".form-error")?.textContent).toContain("Key must be");
+  });
+
+  test("create without the required value blocks submit", () => {
+    const { submitted } = renderDialog();
+    type("#secret-key", "media_key");
+    submitForm(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(0);
+    expect(document.querySelector(".form-error")?.textContent).toContain("needs a value");
+  });
+
+  test("valid create submits a trimmed draft with note", async () => {
+    const { submitted } = renderDialog();
+    type("#secret-key", "  media_key  ");
+    type("#secret-field-value", "sk-proj-abc123");
+    type("#secret-note", "  http://media.example.com:8096 ");
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(1);
+    expect(submitted[0]?.key).toBe("media_key");
+    expect(submitted[0]?.note).toBe("http://media.example.com:8096");
+    expect(submitted[0]?.fields.value).toBe("sk-proj-abc123");
+  });
+});
+
+describe("LocalSecretDialog edit mode", () => {
+  const existing: SecretRecord = {
+    id: "sec_1",
+    key: "media_key",
+    type: "login",
+    maskedFields: {
+      username: "alice@example.com",
+      password: "sk-proj-••••••••",
+      uris: [{ uri: "https://media.example.com", match: "host" }],
+    },
+    modes: { plain: false, inject: true, rest: true },
+    allowedDomains: [],
+    allowedBins: ["curl"],
+    note: "http://media.example.com:8096",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+
+  test("prefills only visible fields; masked password stays blank", () => {
+    renderDialog({ secret: existing });
+    const username = document.querySelector<HTMLInputElement>("#secret-field-username");
+    const password = document.querySelector<HTMLInputElement>("#secret-field-password");
+    expect(username?.value).toBe("alice@example.com");
+    expect(password?.value).toBe("");
+    expect(document.querySelector<HTMLTextAreaElement>("#secret-note")?.value).toBe(
+      "http://media.example.com:8096",
+    );
+  });
+
+  test("local login secret prefills URIs from maskedFields and stays editable", () => {
+    renderDialog({ secret: existing });
+    const uris = document.querySelector<HTMLTextAreaElement>("#secret-uris");
+    expect(uris?.value).toBe("https://media.example.com");
+    expect(uris?.readOnly).toBe(false);
+    const hint = uris?.closest(".field")?.querySelector(".field__hint");
+    expect(hint?.textContent).toContain("One per line; used for autofill matching.");
+  });
+
+  test("erasing a prefilled visible field keeps it in initialFields so patch deletes it", async () => {
+    const { submitted } = renderDialog({ secret: existing });
+    type("#secret-field-username", "");
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(1);
+    expect(submitted[0]?.fields.username).toBe("");
+    expect(submitted[0]?.initialFields.username).toBe("alice@example.com");
+  });
+
+  test("too many URIs on a local login blocks submit", () => {
+    const { submitted } = renderDialog({ secret: existing });
+    const manyUris = Array.from({ length: MAX_URIS + 1 }, (_, i) => `https://h${i}.example`).join(
+      "\n",
+    );
+    type("#secret-uris", manyUris);
+    submitForm(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(0);
+    expect(document.querySelector(".form-error")?.textContent).toContain(`at most ${MAX_URIS}`);
+  });
+});
