@@ -3,7 +3,7 @@ import { apiErrorMessage } from "../api";
 import { Icon } from "../icons";
 import {
   CREATABLE_SECRET_TYPES,
-  isBoundFieldMarker,
+  isVisibleFieldValue,
   MAX_FIELD_BYTES,
   MAX_URI_BYTES,
   MAX_URIS,
@@ -14,13 +14,14 @@ import {
   type SecretModes,
   type SecretRecord,
   type SecretType,
+  urisOf,
 } from "../shared/types";
 import {
   byteLength,
-  KEY_RE,
   SecretPolicyFields,
   scopeText,
   validatePolicyFields,
+  validateSecretKey,
 } from "./SecretPolicyFields";
 import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
@@ -31,35 +32,22 @@ function visibleFieldsOf(secret: SecretRecord | null): Record<string, string> {
   const visible: Record<string, string> = {};
   for (const [name, value] of Object.entries(secret.maskedFields)) {
     if (name === "type" || name === "uris") continue;
-    if (typeof value === "string" && !isBoundFieldMarker(value) && !value.includes("•")) {
-      visible[name] = value;
-    }
+    if (isVisibleFieldValue(value)) visible[name] = value;
   }
   return visible;
 }
 
 function urisTextOf(secret: SecretRecord | null): string {
-  const uris = secret?.maskedFields.uris;
-  if (!Array.isArray(uris)) return "";
-  return uris
-    .map((entry) =>
-      typeof entry === "object" && entry !== null && "uri" in entry ? String(entry.uri) : "",
-    )
-    .filter((uri) => uri !== "")
+  if (!secret) return "";
+  return urisOf(secret)
+    .map((entry) => entry.uri)
     .join("\n");
 }
 
 /** Stored match strategy per URI, so an unchanged URI keeps its strategy. */
 function uriMatchesOf(secret: SecretRecord | null): Record<string, string> {
-  const uris = secret?.maskedFields.uris;
-  if (!Array.isArray(uris)) return {};
-  const matches: Record<string, string> = {};
-  for (const entry of uris) {
-    if (typeof entry === "object" && entry !== null && "uri" in entry && "match" in entry) {
-      matches[String(entry.uri)] = String(entry.match);
-    }
-  }
-  return matches;
+  if (!secret) return {};
+  return Object.fromEntries(urisOf(secret).map((entry) => [entry.uri, entry.match]));
 }
 
 interface Props {
@@ -131,11 +119,9 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
     event.preventDefault();
     if (saving) return;
 
-    const cleanKey = key.trim();
-    if (!KEY_RE.test(cleanKey)) {
-      setError(
-        "Key must be 1–128 characters and use only letters, numbers, dots, dashes or underscores.",
-      );
+    const validatedKey = validateSecretKey(key);
+    if ("error" in validatedKey) {
+      setError(validatedKey.error);
       keyRef.current?.focus();
       return;
     }
@@ -182,7 +168,7 @@ export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
 
     try {
       await onSubmit({
-        key: cleanKey,
+        key: validatedKey.key,
         type,
         fields,
         initialFields,
