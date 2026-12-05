@@ -63,9 +63,18 @@ function visibleFieldsOf(secret: SecretRecord | null): Record<string, string> {
   return visible;
 }
 
+/**
+ * Where a record's URIs live on the wire: bound secrets carry them at the top
+ * level (their maskedFields is empty), local secrets inside maskedFields.
+ */
+function urisArrayOf(secret: SecretRecord | null): unknown {
+  if (!secret) return undefined;
+  return secret.uris ?? secret.maskedFields.uris;
+}
+
 function urisTextOf(secret: SecretRecord | null): string {
   if (!secret) return "";
-  const uris = secret.maskedFields.uris;
+  const uris = urisArrayOf(secret);
   if (!Array.isArray(uris)) return "";
   return uris
     .map((entry) =>
@@ -78,7 +87,7 @@ function urisTextOf(secret: SecretRecord | null): string {
 /** Stored match strategy per URI, so an unchanged URI keeps its strategy. */
 function uriMatchesOf(secret: SecretRecord | null): Record<string, string> {
   if (!secret) return {};
-  const uris = secret.maskedFields.uris;
+  const uris = urisArrayOf(secret);
   if (!Array.isArray(uris)) return {};
   const matches: Record<string, string> = {};
   for (const entry of uris) {

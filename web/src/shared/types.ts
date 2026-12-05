@@ -335,6 +335,13 @@ export interface SecretRecord {
    * field holds `BOUND_FIELD_PRESENT` or `BOUND_FIELD_ABSENT`, never a value.
    */
   maskedFields: Record<string, unknown>;
+  /**
+   * URIs at the wire top level, projected by the vault read-model enricher.
+   * Only bound secrets carry this field: their `maskedFields` is empty (the
+   * payload lives in the external source), so their synced URIs arrive here.
+   * Local secrets keep URIs inside `maskedFields.uris` instead.
+   */
+  uris?: Array<{ uri: string; match: string }>;
   modes: SecretModes;
   allowedDomains: string[];
   allowedBins: string[];
