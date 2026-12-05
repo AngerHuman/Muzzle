@@ -463,10 +463,21 @@ export function boundPresenceOf(secret: SecretRecord, fieldName: string): BoundF
 }
 
 /**
- * Synced URIs of a bound secret: top-level `secret.uris` on current servers,
- * falling back to `maskedFields.uris` defensively.
+ * True for a stored payload value the console may show verbatim: a non-empty
+ * string that is neither a bound presence marker nor a masked-value bullet.
+ * Used by the table subtitle and the local dialog's prefill.
  */
-export function boundUrisOf(secret: SecretRecord): { uri: string; match: string }[] {
+export function isVisibleFieldValue(value: unknown): value is string {
+  return (
+    typeof value === "string" && value !== "" && !isBoundFieldMarker(value) && !value.includes("•")
+  );
+}
+
+/**
+ * Synced URIs of a secret: top-level `secret.uris` for bound rows,
+ * `maskedFields.uris` for local ones.
+ */
+export function urisOf(secret: SecretRecord): { uri: string; match: string }[] {
   const raw = secret.uris ?? secret.maskedFields.uris;
   if (!Array.isArray(raw)) return [];
   const entries: { uri: string; match: string }[] = [];

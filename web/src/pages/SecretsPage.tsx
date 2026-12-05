@@ -24,6 +24,7 @@ import {
   isBoundFieldMarker,
   isBoundSecret,
   isSecretRecord,
+  isVisibleFieldValue,
   SECRET_MODE_OPTIONS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
@@ -410,8 +411,7 @@ function visibleSummary(secret: SecretRecord): string {
     .filter(([name, value]) => {
       if (name === "type") return false;
       if (Array.isArray(value)) return value.length > 0;
-      if (typeof value === "string" && isBoundFieldMarker(value)) return false;
-      return typeof value === "string" && value !== "" && !value.includes("•");
+      return isVisibleFieldValue(value);
     })
     .map(([name, value]) =>
       Array.isArray(value) ? `${name}: ${value.length}` : `${name}: ${value}`,

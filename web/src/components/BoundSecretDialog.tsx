@@ -3,14 +3,19 @@ import { apiErrorMessage } from "../api";
 import { Icon } from "../icons";
 import {
   boundPresenceOf,
-  boundUrisOf,
   SECRET_FIELDS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
   type SecretModes,
   type SecretRecord,
+  urisOf,
 } from "../shared/types";
-import { KEY_RE, SecretPolicyFields, scopeText, validatePolicyFields } from "./SecretPolicyFields";
+import {
+  SecretPolicyFields,
+  scopeText,
+  validatePolicyFields,
+  validateSecretKey,
+} from "./SecretPolicyFields";
 import { BoundUpstreamCallouts, freshnessText, syncedAtIsoOf } from "./secretProvenance";
 import { DialogShell } from "./Ui";
 
@@ -58,7 +63,7 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
       ? `${SECRET_TYPE_LABELS[secret.type]} · ${secret.providerItemType}`
       : SECRET_TYPE_LABELS[secret.type];
   const fieldDefs = SECRET_FIELDS[secret.type];
-  const uris = secret.type === "login" ? boundUrisOf(secret) : [];
+  const uris = secret.type === "login" ? urisOf(secret) : [];
 
   function clearError() {
     if (error) setError(null);
@@ -73,11 +78,9 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
     event.preventDefault();
     if (saving) return;
 
-    const cleanKey = key.trim();
-    if (!KEY_RE.test(cleanKey)) {
-      setError(
-        "Key must be 1–128 characters and use only letters, numbers, dots, dashes or underscores.",
-      );
+    const validatedKey = validateSecretKey(key);
+    if ("error" in validatedKey) {
+      setError(validatedKey.error);
       keyRef.current?.focus();
       return;
     }
@@ -93,7 +96,7 @@ export function BoundSecretDialog({ open, secret, onClose, onSubmit }: Props) {
 
     try {
       await onSubmit({
-        key: cleanKey,
+        key: validatedKey.key,
         type: secret.type,
         fields: {},
         initialFields: {},
