@@ -251,6 +251,7 @@ export interface DialogShellProps {
   /** Custom footer; overrides the default Cancel/Submit pair. */
   actions?: ReactNode;
   compact?: boolean;
+  className?: string;
   role?: "dialog" | "alertdialog";
   /** Opened with this element focused instead of the first control in the body. */
   initialFocusRef?: RefObject<HTMLElement | null>;
@@ -277,6 +278,7 @@ export function DialogShell({
   cancelLabel = "Cancel",
   actions,
   compact = false,
+  className,
   role = "dialog",
   initialFocusRef,
 }: DialogShellProps) {
@@ -406,7 +408,9 @@ export function DialogShell({
       {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: role is "dialog" | "alertdialog", both support aria-modal */}
       <div
         ref={dialogRef}
-        className={compact ? "dialog dialog--compact" : "dialog"}
+        className={["dialog", compact ? "dialog--compact" : null, className]
+          .filter(Boolean)
+          .join(" ")}
         role={role}
         aria-modal="true"
         aria-labelledby={titleId}

@@ -1,0 +1,189 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { cleanup, click, render, submitForm, submitFormAsync, type } from "../../test/render";
+import {
+  BOUND_FIELD_ABSENT,
+  BOUND_FIELD_PRESENT,
+  MAX_URIS,
+  type SecretDraft,
+  type SecretRecord,
+} from "../shared/types";
+import { BoundSecretDialog } from "./BoundSecretDialog";
+
+afterEach(cleanup);
+
+const baseBound: SecretRecord = {
+  id: "sec_ext",
+  key: "vault_login",
+  type: "login",
+  origin: "external",
+  source: "vaultwarden",
+  externalRef: "item-42",
+  freshness: { mode: "op" },
+  maskedFields: {},
+  uris: [{ uri: "https://app.vaultwarden.example", match: "host" }],
+  modes: { plain: false, inject: true, rest: true },
+  allowedDomains: [],
+  allowedBins: [],
+  note: "",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+};
+
+function renderDialog(secret: SecretRecord = baseBound): { submitted: SecretDraft[] } {
+  const submitted: SecretDraft[] = [];
+  render(
+    <BoundSecretDialog
+      open
+      secret={secret}
+      onClose={() => {}}
+      onSubmit={async (draft) => {
+        submitted.push(draft);
+      }}
+    />,
+  );
+  return { submitted };
+}
+
+describe("BoundSecretDialog provenance and preview", () => {
+  test("renders external dialog chrome, provenance, and read-only payload preview without inputs", () => {
+    renderDialog();
+    expect(document.querySelector(".dialog--external")).not.toBeNull();
+    expect(document.querySelector(".dialog__eyebrow")?.textContent).toBe("External secret");
+    expect(document.querySelector("#bound-secret-dialog-title")?.textContent).toBe(
+      "Edit bound secret",
+    );
+
+    const origin = document.querySelector(".bound-origin");
+    expect(origin?.textContent).toContain("vaultwarden");
+    expect(origin?.textContent).toContain("item-42");
+    expect(origin?.textContent).toContain("read from the source per op");
+
+    // No fake disabled/readOnly inputs for payload or URIs.
+    expect(document.querySelector("#secret-field-username")).toBeNull();
+    expect(document.querySelector("#secret-field-password")).toBeNull();
+    expect(document.querySelector("#secret-uris")).toBeNull();
+
+    const preview = document.querySelector(".bound-preview");
+    expect(preview?.textContent).toContain("Synced from vaultwarden");
+    expect(preview?.textContent).toContain("Username");
+    expect(preview?.textContent).toContain("Password");
+    expect(preview?.textContent).toContain("https://app.vaultwarden.example");
+    expect(preview?.textContent).toContain("host");
+  });
+
+  test("falls back to 'the external source' when source is absent", () => {
+    const { source: _source, ...withoutSource } = baseBound;
+    renderDialog(withoutSource);
+    expect(document.querySelector(".bound-preview")?.textContent).toContain(
+      "Synced from the external source",
+    );
+  });
+
+  test("never renders raw presence markers and distinguishes Empty from Stored in source", () => {
+    renderDialog({
+      ...baseBound,
+      maskedFields: {
+        username: BOUND_FIELD_PRESENT,
+        password: BOUND_FIELD_PRESENT,
+        totp: BOUND_FIELD_ABSENT,
+      },
+    });
+    const text = document.querySelector(".bound-preview")?.textContent ?? "";
+    expect(text).not.toContain(BOUND_FIELD_PRESENT);
+    expect(text).not.toContain(BOUND_FIELD_ABSENT);
+    expect(text).toContain("Stored in source");
+    expect(text).toContain("Empty");
+  });
+
+  test("reads presence markers from the wire `fields` projection, not maskedFields", () => {
+    renderDialog({
+      ...baseBound,
+      maskedFields: {},
+      fields: {
+        username: BOUND_FIELD_PRESENT,
+        password: BOUND_FIELD_PRESENT,
+        totp: BOUND_FIELD_ABSENT,
+      },
+    });
+    const text = document.querySelector(".bound-preview")?.textContent ?? "";
+    expect(text).not.toContain(BOUND_FIELD_PRESENT);
+    expect(text).not.toContain(BOUND_FIELD_ABSENT);
+    expect(text).toContain("Stored in source");
+    expect(text).toContain("Empty");
+  });
+
+  test("custom type shows providerItemType and muted fallback instead of an empty list", () => {
+    renderDialog({
+      ...baseBound,
+      type: "custom",
+      providerItemType: "SSH Key",
+      uris: undefined,
+    });
+    expect(document.querySelector(".bound-origin .type-badge")?.textContent).toBe(
+      "Custom · SSH Key",
+    );
+    expect(document.querySelector(".bound-preview__list")).toBeNull();
+    expect(document.querySelector(".bound-preview__empty")?.textContent).toContain(
+      "Fields are managed by vaultwarden",
+    );
+  });
+
+  test("shows upstream status pills and callouts for deleted, missing, pending, and disabled source", () => {
+    renderDialog({
+      ...baseBound,
+      pending: true,
+      pendingReason: "unknown_type",
+      providerItemType: "Identity",
+      sourceEnabled: false,
+    });
+    const bodyText = document.body.textContent ?? "";
+    expect(bodyText).toContain("Pending");
+    expect(bodyText).toContain("Identity");
+    expect(bodyText).toContain("Source disabled");
+  });
+
+  test("shows deleted upstream callout when externalDeletedAt is set", () => {
+    renderDialog({
+      ...baseBound,
+      externalDeletedAt: "2026-04-01T12:00:00Z",
+    });
+    expect(document.querySelector(".callout--danger")?.textContent).toContain("Deleted upstream");
+  });
+});
+
+describe("BoundSecretDialog policy editing", () => {
+  test("vault key and policy fields stay editable and submit cleanly", async () => {
+    const { submitted } = renderDialog();
+    type("#secret-key", "vault_login_renamed");
+    type("#secret-note", "synced from Vaultwarden");
+    type("#secret-domains", "app.vaultwarden.example");
+    type("#secret-bins", "curl");
+    click(".mode-picker__option");
+    await submitFormAsync(document.body as unknown as HTMLElement);
+
+    expect(submitted.length).toBe(1);
+    expect(submitted[0]?.key).toBe("vault_login_renamed");
+    expect(submitted[0]?.note).toBe("synced from Vaultwarden");
+    expect(submitted[0]?.allowedDomains).toEqual(["app.vaultwarden.example"]);
+    expect(submitted[0]?.allowedBins).toEqual(["curl"]);
+    expect(submitted[0]?.modes.plain).toBe(true);
+  });
+
+  test("invalid vault key blocks submit", () => {
+    const { submitted } = renderDialog();
+    type("#secret-key", "bad key!");
+    submitForm(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(0);
+    expect(document.querySelector(".form-error")?.textContent).toContain("Key must be");
+  });
+
+  test("submitting succeeds even when upstream synced more URIs than MAX_URIS", async () => {
+    const manyUris = Array.from({ length: MAX_URIS + 1 }, (_, index) => ({
+      uri: `https://host-${index}.example`,
+      match: "host",
+    }));
+    const { submitted } = renderDialog({ ...baseBound, uris: manyUris });
+    await submitFormAsync(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(1);
+    expect(document.querySelector(".form-error")?.textContent ?? "").not.toContain("URIs");
+  });
+});

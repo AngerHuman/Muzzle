@@ -7,15 +7,17 @@ import {
   MalformedReply,
   updateSecret,
 } from "../api";
+import { BoundSecretDialog } from "../components/BoundSecretDialog";
 import { Button, IconButton } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DateCell, FlagCell, RowActions } from "../components/cells";
 import { type Column, DataTable } from "../components/DataTable";
+import { LocalSecretDialog } from "../components/LocalSecretDialog";
 import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
-import { SecretDialog } from "../components/SecretDialog";
+import { BoundFlags, freshnessText } from "../components/secretProvenance";
 import type { Notify } from "../components/Toast";
 import { EmptyState, PageHeader, StatCard } from "../components/Ui";
-import { formatRelative, isoOf } from "../format";
+import { isoOf } from "../format";
 import { useAsync } from "../hooks/useAsync";
 import { useConfirmDelete } from "../hooks/useConfirmDelete";
 import { Icon } from "../icons";
@@ -26,7 +28,6 @@ import {
   SECRET_MODE_OPTIONS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
-  type SecretFreshness,
   type SecretModes,
   type SecretRecord,
 } from "../shared/types";
@@ -368,12 +369,21 @@ export function SecretsPage({ notify }: { notify: Notify }) {
         />
       </Panel>
 
-      <SecretDialog
-        open={dialog !== null}
-        secret={dialog?.secret ?? null}
-        onClose={() => setDialog(null)}
-        onSubmit={saveSecret}
-      />
+      {dialog !== null && dialog.secret !== null && isBoundSecret(dialog.secret) ? (
+        <BoundSecretDialog
+          open
+          secret={dialog.secret}
+          onClose={() => setDialog(null)}
+          onSubmit={saveSecret}
+        />
+      ) : (
+        <LocalSecretDialog
+          open={dialog !== null}
+          secret={dialog?.secret ?? null}
+          onClose={() => setDialog(null)}
+          onSubmit={saveSecret}
+        />
+      )}
 
       <ConfirmDialog
         open={deletion.target !== null}
@@ -474,85 +484,6 @@ function BoundOrigin({ secret }: { secret: SecretRecord }) {
       {`${owner} · ${freshnessText(secret.freshness)}`}
     </span>
   );
-}
-
-/**
- * How old the served copy is. `op` mode reads the value from the source on
- * every op, so there is no age to report; a missing field is an older server,
- * which is not the same thing as a fresh sync.
- */
-function freshnessText(freshness: SecretFreshness | undefined): string {
-  if (!freshness || freshness.mode === "local") return "freshness unknown";
-  if (freshness.mode === "op") return "read from the source per op";
-  return freshness.syncedAt ? `synced ${formatRelative(freshness.syncedAt)}` : "never synced";
-}
-
-/** Upstream state the operator has to act on, shown as pills on the row. */
-function BoundFlags({ secret }: { secret: SecretRecord }) {
-  const flags: { label: string; title: string; tone: "err" | "warn" | "offline" }[] = [];
-
-  if (secret.externalDeletedAt) {
-    flags.push({
-      label: "Deleted upstream",
-      title: `The source moved this item to its trash on ${secret.externalDeletedAt}. Ops against it fail until it is restored or unbound.`,
-      tone: "err",
-    });
-  }
-
-  if (secret.missing && !secret.externalDeletedAt) {
-    flags.push({
-      label: "Missing upstream",
-      title: `The source stopped reporting this item${secret.missingSince ? ` on ${secret.missingSince}` : ""}. The saved policy is preserved; ops fail until the item returns.`,
-      tone: "err",
-    });
-  }
-
-  if (secret.pending && !secret.missing && !secret.externalDeletedAt) {
-    flags.push({
-      label: "Pending",
-      title: pendingReasonText(secret),
-      tone: "warn",
-    });
-  }
-
-  if (secret.sourceEnabled === false) {
-    flags.push({
-      label: "Source disabled",
-      title: "The owning source is disabled, so the value cannot be served.",
-      tone: "offline",
-    });
-  }
-
-  if (flags.length === 0) return null;
-
-  return (
-    <span className="scope-list">
-      {flags.map((flag) => (
-        <span
-          className={`status-pill status-pill--${flag.tone}`}
-          key={flag.label}
-          title={flag.title}
-        >
-          <span className="status-dot" />
-          {flag.label}
-        </span>
-      ))}
-    </span>
-  );
-}
-
-/** One human sentence per pending reason; the pill's tooltip carries it. */
-function pendingReasonText(secret: SecretRecord): string {
-  switch (secret.pendingReason) {
-    case "not_decryptable":
-      return "The source (or this item) cannot be decrypted right now. The next successful sync clears this automatically.";
-    case "unknown_type":
-      return `The provider reports a type Muzzle cannot map${secret.providerItemType ? ` (${secret.providerItemType})` : ""}, so the item imports as custom and stays unrevealable until a type mapping exists.`;
-    case "empty_fields":
-      return "The item has no readable fields upstream. The next sync that sees at least one field clears this automatically.";
-    default:
-      return "The item's metadata is insufficient to serve it. The next successful sync clears this automatically.";
-  }
 }
 
 /** Deleting an imported row means different things depending on upstream state. */

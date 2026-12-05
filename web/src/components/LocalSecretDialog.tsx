@@ -1,56 +1,30 @@
 import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "../api";
-import { Icon } from "../icons";
 import {
   CREATABLE_SECRET_TYPES,
   isBoundFieldMarker,
-  isBoundSecret,
   MAX_FIELD_BYTES,
-  MAX_NOTE_BYTES,
-  MAX_SCOPE_ITEM_LENGTH,
   MAX_URI_BYTES,
   MAX_URIS,
   requiredFieldsFor,
   SECRET_FIELDS,
-  SECRET_MODE_OPTIONS,
   SECRET_TYPE_LABELS,
   type SecretDraft,
   type SecretModes,
   type SecretRecord,
   type SecretType,
 } from "../shared/types";
+import {
+  byteLength,
+  KEY_RE,
+  SecretPolicyFields,
+  scopeText,
+  validatePolicyFields,
+} from "./SecretPolicyFields";
 import { SelectWrap } from "./SelectWrap";
 import { DialogShell } from "./Ui";
 
-const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-const SCOPE_SEPARATOR = /[,\n]/;
-const MAX_SCOPE_ITEMS = 32;
-const textEncoder = new TextEncoder();
-
-function byteLength(value: string): number {
-  return textEncoder.encode(value).length;
-}
-
-/** Comma- or newline-separated list, trimmed and de-duplicated in place. */
-function parseScope(raw: string): string[] {
-  const items = raw
-    .split(SCOPE_SEPARATOR)
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-
-  return [...new Set(items)];
-}
-
-function scopeText(items: string[]): string {
-  return items.join(", ");
-}
-
-/**
- * Visible (unmasked) string fields of a stored record, keyed by field name.
- * Presence markers of a bound secret are not values, so they are never
- * prefilled: the form would otherwise show "<REDACTED>" as if it were the
- * secret and send it back as an edit.
- */
+/** Visible (unmasked) string fields of a stored local record, keyed by field name. */
 function visibleFieldsOf(secret: SecretRecord | null): Record<string, string> {
   if (!secret) return {};
   const visible: Record<string, string> = {};
@@ -63,18 +37,8 @@ function visibleFieldsOf(secret: SecretRecord | null): Record<string, string> {
   return visible;
 }
 
-/**
- * Where a record's URIs live on the wire: bound secrets carry them at the top
- * level (their maskedFields is empty), local secrets inside maskedFields.
- */
-function urisArrayOf(secret: SecretRecord | null): unknown {
-  if (!secret) return undefined;
-  return secret.uris ?? secret.maskedFields.uris;
-}
-
 function urisTextOf(secret: SecretRecord | null): string {
-  if (!secret) return "";
-  const uris = urisArrayOf(secret);
+  const uris = secret?.maskedFields.uris;
   if (!Array.isArray(uris)) return "";
   return uris
     .map((entry) =>
@@ -86,8 +50,7 @@ function urisTextOf(secret: SecretRecord | null): string {
 
 /** Stored match strategy per URI, so an unchanged URI keeps its strategy. */
 function uriMatchesOf(secret: SecretRecord | null): Record<string, string> {
-  if (!secret) return {};
-  const uris = urisArrayOf(secret);
+  const uris = secret?.maskedFields.uris;
   if (!Array.isArray(uris)) return {};
   const matches: Record<string, string> = {};
   for (const entry of uris) {
@@ -100,17 +63,14 @@ function uriMatchesOf(secret: SecretRecord | null): Record<string, string> {
 
 interface Props {
   open: boolean;
-  /** `null` creates a new secret; a record edits it. */
+  /** `null` creates a new local secret; a record edits it. */
   secret: SecretRecord | null;
   onClose: () => void;
   onSubmit: (draft: SecretDraft) => Promise<void>;
 }
 
-export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
+export function LocalSecretDialog({ open, secret, onClose, onSubmit }: Props) {
   const editing = secret !== null;
-  // A bound secret keeps its value in an external source: the dialog can edit
-  // policy, never payload (docs/adapters.md §6).
-  const bound = secret !== null && isBoundSecret(secret);
   const [key, setKey] = useState("");
   const [type, setType] = useState<SecretType>("text");
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -152,14 +112,18 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
 
   const fieldDefs = SECRET_FIELDS[type];
 
+  function clearError() {
+    if (error) setError(null);
+  }
+
   function setField(name: string, value: string) {
     setFields((current) => ({ ...current, [name]: value }));
-    if (error) setError(null);
+    clearError();
   }
 
   function toggleMode(mode: keyof SecretModes) {
     setModes((current) => ({ ...current, [mode]: !current[mode] }));
-    if (error) setError(null);
+    clearError();
   }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -190,9 +154,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       }
     }
 
-    // A bound secret's URIs are synced from the source; an upstream sync with
-    // too many/too long URIs must not block saving unrelated policy edits.
-    if (type === "login" && !bound) {
+    if (type === "login") {
       const uriLines = uris
         .split("\n")
         .map((line) => line.trim())
@@ -208,22 +170,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       }
     }
 
-    const parsedDomains = parseScope(domains);
-    const parsedBins = parseScope(bins);
-    if (parsedDomains.length > MAX_SCOPE_ITEMS || parsedBins.length > MAX_SCOPE_ITEMS) {
-      setError(`Each scope list holds at most ${MAX_SCOPE_ITEMS} entries.`);
-      return;
-    }
-    const tooLongScope = [...parsedDomains, ...parsedBins].find(
-      (item) => item.length > MAX_SCOPE_ITEM_LENGTH,
-    );
-    if (tooLongScope !== undefined) {
-      setError(`Scope items must be at most ${MAX_SCOPE_ITEM_LENGTH} characters.`);
-      return;
-    }
-
-    if (byteLength(note) > MAX_NOTE_BYTES) {
-      setError(`Note must be at most ${Math.floor(MAX_NOTE_BYTES / 1024)} KiB.`);
+    const policy = validatePolicyFields({ domains, bins, note });
+    if ("error" in policy) {
+      setError(policy.error);
       return;
     }
 
@@ -239,9 +188,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
         uris,
         uriMatches,
         modes,
-        allowedDomains: parsedDomains,
-        allowedBins: parsedBins,
-        note: note.trim(),
+        allowedDomains: policy.allowedDomains,
+        allowedBins: policy.allowedBins,
+        note: policy.note,
       });
     } catch (saveError) {
       setError(
@@ -261,7 +210,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
       initialFocusRef={keyRef}
       eyebrow="Vault inventory"
       title={editing ? "Edit secret" : "Add a secret"}
-      titleId="secret-dialog-title"
+      titleId="local-secret-dialog-title"
       onClose={onClose}
       blocked={saving}
       error={error}
@@ -285,7 +234,7 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
           value={key}
           onChange={(event) => {
             setKey(event.target.value);
-            if (error) setError(null);
+            clearError();
           }}
           placeholder="openai_api_key"
           autoComplete="off"
@@ -309,17 +258,9 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
             setInitialFields({});
             setUris("");
             setUriMatches({});
-            if (error) setError(null);
+            clearError();
           }}
         >
-          {/*
-            A bound item's type is `custom`, which cannot be created here but is
-            what the secret actually is; without this option the disabled select
-            would render blank.
-          */}
-          {CREATABLE_SECRET_TYPES.some((creatable) => creatable === type) ? null : (
-            <option value={type}>{SECRET_TYPE_LABELS[type]}</option>
-          )}
           {CREATABLE_SECRET_TYPES.map((option) => (
             <option key={option} value={option}>
               {SECRET_TYPE_LABELS[option]}
@@ -346,77 +287,20 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
               type={field.secret ? "password" : "text"}
               value={fields[field.name] ?? ""}
               onChange={(event) => setField(field.name, event.target.value)}
-              readOnly={bound}
               placeholder={
-                bound
-                  ? "stored in the source"
-                  : editing
-                    ? field.secret
-                      ? "unchanged"
-                      : field.name in initialFields
-                        ? "erase to delete"
-                        : (field.placeholder ?? "")
-                    : (field.placeholder ?? "")
+                editing
+                  ? field.secret
+                    ? "unchanged"
+                    : field.name in initialFields
+                      ? "erase to delete"
+                      : (field.placeholder ?? "")
+                  : (field.placeholder ?? "")
               }
               autoComplete="off"
               spellCheck={false}
             />
           </div>
         ))}
-      </div>
-
-      {bound ? (
-        <>
-          <p className="field__hint">
-            The value of this secret lives in {secret?.source ?? "an external source"}; it is read
-            from there and cannot be edited here. Saving updates policy only.
-          </p>
-          {secret?.pending ? (
-            <div className="callout">
-              <Icon name="alert" size={17} />
-              <p>
-                <strong>This item is pending.</strong>{" "}
-                {secret.pendingReason === "unknown_type"
-                  ? `The source reports a type Muzzle cannot map${secret.providerItemType ? ` (“${secret.providerItemType}”)` : ""}, so no field can be served until a mapping exists.`
-                  : secret.pendingReason === "empty_fields"
-                    ? "The item has no readable fields upstream, so there is nothing to serve yet."
-                    : "The source (or this item) cannot be decrypted right now, so no field can be served."}
-              </p>
-            </div>
-          ) : null}
-          {secret?.missing ? (
-            <div className="callout">
-              <Icon name="alert" size={17} />
-              <p>
-                <strong>The source stopped reporting this item</strong>
-                {secret.missingSince ? ` on ${secret.missingSince}` : ""}. The saved policy is kept;
-                ops against it fail until the item returns upstream.
-              </p>
-            </div>
-          ) : null}
-        </>
-      ) : null}
-
-      <div className="field">
-        <label className="field__label" htmlFor="secret-note">
-          Note
-        </label>
-        <textarea
-          id="secret-note"
-          className="input input--area"
-          value={note}
-          onChange={(event) => {
-            setNote(event.target.value);
-            if (error) setError(null);
-          }}
-          placeholder="http://192.0.2.10:8096 — Emby on the media host"
-          autoComplete="off"
-          spellCheck={false}
-          rows={2}
-        />
-        <span className="field__hint">
-          Not secret: stored in plaintext and shown to agents in list_secrets.
-        </span>
       </div>
 
       {type === "login" ? (
@@ -428,100 +312,38 @@ export function SecretDialog({ open, secret, onClose, onSubmit }: Props) {
             id="secret-uris"
             className="input input--mono input--area"
             value={uris}
-            readOnly={bound}
             onChange={(event) => {
               setUris(event.target.value);
-              if (error) setError(null);
+              clearError();
             }}
-            placeholder={
-              bound ? "stored in the source" : "https://example.com/login\nhttps://app.example.com"
-            }
+            placeholder={"https://example.com/login\nhttps://app.example.com"}
             autoComplete="off"
             spellCheck={false}
             rows={3}
           />
-          <span className="field__hint">
-            {bound
-              ? `Synced from ${secret?.source ?? "the external source"}; edit URIs in the source.`
-              : "One per line; used for autofill matching."}
-          </span>{" "}
+          <span className="field__hint">One per line; used for autofill matching.</span>
         </div>
       ) : null}
 
-      <fieldset className="field field--modes">
-        <legend className="field__label">Access modes</legend>
-        <div className="mode-picker">
-          {SECRET_MODE_OPTIONS.map((option) => (
-            <button
-              className={`mode-picker__option ${modes[option.key] ? "is-on" : ""}`}
-              type="button"
-              key={option.key}
-              onClick={() => toggleMode(option.key)}
-              aria-pressed={modes[option.key]}
-            >
-              <span className="mode-picker__mark">
-                {modes[option.key] ? <Icon name="check" size={12} /> : null}
-              </span>
-              <span className="mode-picker__copy">
-                <strong>{option.label}</strong>
-                <span>{option.description}</span>
-              </span>
-            </button>
-          ))}
-        </div>
-      </fieldset>
-
-      {modes.plain ? (
-        <div className="callout">
-          <Icon name="alert" size={17} />
-          <p>
-            <strong>Plain access is dangerous.</strong> Any agent holding this key can read the raw
-            value. Prefer <code>inject</code> or <code>rest</code>.
-          </p>
-        </div>
-      ) : null}
-
-      <div className="field-row field-row--stacked">
-        <div className="field">
-          <label className="field__label" htmlFor="secret-domains">
-            Allowed domains
-          </label>
-          <input
-            id="secret-domains"
-            className="input input--mono"
-            value={domains}
-            onChange={(event) => {
-              setDomains(event.target.value);
-              if (error) setError(null);
-            }}
-            placeholder="api.openai.com, grafana.home.arpa"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <span className="field__hint">Comma-separated, used by REST mode.</span>
-        </div>
-
-        <div className="field">
-          <label className="field__label" htmlFor="secret-bins">
-            Allowed binaries
-          </label>
-          <input
-            id="secret-bins"
-            className="input input--mono"
-            value={bins}
-            onChange={(event) => {
-              setBins(event.target.value);
-              if (error) setError(null);
-            }}
-            placeholder="git, psql"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <span className="field__hint">
-            Empty means allow-all. Values containing a path are rejected.
-          </span>
-        </div>
-      </div>
+      <SecretPolicyFields
+        modes={modes}
+        onToggleMode={toggleMode}
+        domains={domains}
+        onDomainsChange={(value) => {
+          setDomains(value);
+          clearError();
+        }}
+        bins={bins}
+        onBinsChange={(value) => {
+          setBins(value);
+          clearError();
+        }}
+        note={note}
+        onNoteChange={(value) => {
+          setNote(value);
+          clearError();
+        }}
+      />
     </DialogShell>
   );
 }

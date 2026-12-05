@@ -310,13 +310,17 @@ describe("SecretsPage bound secrets", () => {
 
     click('button[aria-label="Edit ext_home_vault_api_key"]');
 
-    const value = document.querySelector<HTMLInputElement>("#secret-field-value");
-    const typeSelect = document.querySelector<HTMLSelectElement>("#secret-type");
-    // No value can be edited here, and none is faked as a placeholder.
-    expect(value?.readOnly).toBe(true);
-    expect(value?.value).toBe("");
-    expect(value?.placeholder).not.toContain(BOUND_FIELD_PRESENT);
-    expect(typeSelect?.disabled).toBe(true);
+    // Opens the dedicated BoundSecretDialog: no payload inputs or type select,
+    // and presence markers never leak into the read-only preview.
+    expect(document.querySelector(".dialog--external")).not.toBeNull();
+    expect(document.querySelector("#bound-secret-dialog-title")?.textContent).toBe(
+      "Edit bound secret",
+    );
+    expect(document.querySelector("#secret-field-value")).toBeNull();
+    expect(document.querySelector("#secret-type")).toBeNull();
+    expect(document.querySelector(".bound-preview")?.textContent ?? "").not.toContain(
+      BOUND_FIELD_PRESENT,
+    );
 
     type("#secret-note", "rotated by ops");
     await submitFormAsync(document.body);

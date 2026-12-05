@@ -336,6 +336,14 @@ export interface SecretRecord {
    */
   maskedFields: Record<string, unknown>;
   /**
+   * Live presence projection of a bound secret: field name →
+   * `BOUND_FIELD_PRESENT` or `BOUND_FIELD_ABSENT`, sent by the vault
+   * read-model enricher next to an empty `maskedFields` (the payload lives
+   * upstream). Local records omit it and keep markers, if any, in
+   * `maskedFields`; readers should fall back to `maskedFields`.
+   */
+  fields?: Record<string, string>;
+  /**
    * URIs at the wire top level, projected by the vault read-model enricher.
    * Only bound secrets carry this field: their `maskedFields` is empty (the
    * payload lives in the external source), so their synced URIs arrive here.
@@ -401,6 +409,16 @@ export function isSecretRecord(value: unknown): value is SecretRecord {
   };
   const strings = (field: unknown): boolean =>
     Array.isArray(field) && field.every((item) => typeof item === "string");
+  const optionalStringMap = (key: string): boolean => {
+    const field = row[key];
+    if (field === undefined) return true;
+    return (
+      typeof field === "object" &&
+      field !== null &&
+      !Array.isArray(field) &&
+      Object.values(field).every((value) => typeof value === "string")
+    );
+  };
 
   return (
     typeof row.id === "string" &&
@@ -418,6 +436,7 @@ export function isSecretRecord(value: unknown): value is SecretRecord {
     typeof (modes as Record<string, unknown>).rest === "boolean" &&
     strings(row.allowedDomains) &&
     strings(row.allowedBins) &&
+    optionalStringMap("fields") &&
     optionalStringOrNull("source") &&
     optionalStringOrNull("externalRef") &&
     optionalStringOrNull("externalDeletedAt")

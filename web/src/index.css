@@ -1695,6 +1695,15 @@ code {
   width: min(452px, 100%);
 }
 
+.dialog--external {
+  background:
+    radial-gradient(120% 100% at 100% 0%, rgba(132, 182, 255, 0.055), transparent 48%), #0d1013;
+}
+
+.dialog--external .dialog__eyebrow {
+  color: var(--blue);
+}
+
 .dialog__head {
   display: flex;
   align-items: flex-start;
@@ -1917,6 +1926,219 @@ code {
   background: rgba(0, 0, 0, 0.22);
   color: #c6d6e8;
   font-size: 9.5px;
+}
+
+.callout--danger {
+  border-color: rgba(255, 114, 114, 0.22);
+  background: var(--danger-soft);
+  color: #ffb2b2;
+}
+
+.callout--danger > svg {
+  color: var(--danger);
+}
+
+.callout--warn {
+  border-color: rgba(255, 200, 97, 0.22);
+  background: var(--warn-soft);
+  color: #f3d28e;
+}
+
+.callout--warn > svg {
+  color: var(--warn);
+}
+
+.bound-origin {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.bound-origin__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bound-origin__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.bound-origin__source > svg {
+  color: var(--blue);
+  flex: none;
+}
+
+.bound-origin__meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+}
+
+.bound-origin__meta dt {
+  color: var(--faint);
+  font-size: 9.5px;
+  font-weight: 550;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.bound-origin__meta dd {
+  margin: 3px 0 0;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.bound-origin__ref {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  user-select: all;
+}
+
+.bound-origin__flags {
+  padding-top: 2px;
+}
+
+.bound-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.bound-preview__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bound-preview__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.bound-preview__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.bound-preview__label {
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.bound-preview__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.bound-preview__state--empty {
+  color: var(--faint);
+}
+
+.bound-preview__empty {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.bound-preview__uris-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.bound-preview__sublabel {
+  color: var(--faint);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.bound-preview__uris {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.bound-preview__uri {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+  user-select: all;
+}
+
+.bound-preview__match {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  white-space: nowrap;
+  flex: none;
+  user-select: none;
+}
+
+.dialog-section-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--faint);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.dialog-section-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
 }
 
 .form-error {
