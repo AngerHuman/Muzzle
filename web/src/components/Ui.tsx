@@ -309,7 +309,7 @@ export function DialogShell({
       const body = dialogRef.current?.querySelector<HTMLElement>(".dialog__body") ?? null;
       const target =
         wantedFocus.current?.current ?? focusableIn(body)[0] ?? focusableIn(dialogRef.current)[0];
-      target?.focus();
+      target?.focus({ preventScroll: true });
     }, 0);
 
     return () => {

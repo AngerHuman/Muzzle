@@ -127,7 +127,29 @@ describe("BoundSecretDialog provenance and preview", () => {
     );
   });
 
-  test("shows upstream status pills and callouts for deleted, missing, pending, and disabled source", () => {
+  test("empty or missing presence markers show Unknown without a lock icon", () => {
+    renderDialog({ ...baseBound, fields: undefined, maskedFields: {} });
+    const states = Array.from(document.querySelectorAll(".bound-preview__state"));
+    expect(states.length).toBeGreaterThan(0);
+    for (const state of states) {
+      expect(state.textContent).toBe("Unknown");
+      expect(state.querySelector("svg")).toBeNull();
+    }
+    expect(document.querySelector(".bound-preview")?.textContent).not.toContain("Stored in source");
+  });
+
+  test("shows cache freshness with ISO timestamp in title", () => {
+    renderDialog({
+      ...baseBound,
+      freshness: { mode: "cache", syncedAt: "2026-04-01T12:00:00.000Z" },
+    });
+    const dd = Array.from(document.querySelectorAll(".bound-origin__meta dd")).find((el) =>
+      (el.getAttribute("title") ?? "").includes("2026-04-01T12:00:00.000Z"),
+    );
+    expect(dd).toBeDefined();
+  });
+
+  test("shows upstream callouts without duplicate status pills for pending and disabled source", () => {
     renderDialog({
       ...baseBound,
       pending: true,
@@ -135,10 +157,22 @@ describe("BoundSecretDialog provenance and preview", () => {
       providerItemType: "Identity",
       sourceEnabled: false,
     });
+    expect(document.querySelector(".bound-origin .status-pill")).toBeNull();
     const bodyText = document.body.textContent ?? "";
     expect(bodyText).toContain("Pending");
     expect(bodyText).toContain("Identity");
     expect(bodyText).toContain("Source disabled");
+  });
+
+  test("shows missing upstream callout with missingSince date", () => {
+    renderDialog({
+      ...baseBound,
+      missing: true,
+      missingSince: "2026-04-02T08:30:00Z",
+    });
+    const callout = document.querySelector(".callout--danger")?.textContent ?? "";
+    expect(callout).toContain("Missing upstream");
+    expect(callout).toContain("2026-04-02T08:30:00Z");
   });
 
   test("shows deleted upstream callout when externalDeletedAt is set", () => {
@@ -174,6 +208,16 @@ describe("BoundSecretDialog policy editing", () => {
     submitForm(document.body as unknown as HTMLElement);
     expect(submitted.length).toBe(0);
     expect(document.querySelector(".form-error")?.textContent).toContain("Key must be");
+  });
+
+  test("allowed binaries containing a path slash block submit", () => {
+    const { submitted } = renderDialog();
+    type("#secret-bins", "/usr/bin/curl");
+    submitForm(document.body as unknown as HTMLElement);
+    expect(submitted.length).toBe(0);
+    expect(document.querySelector(".form-error")?.textContent).toContain(
+      "Allowed binaries must be bare names",
+    );
   });
 
   test("submitting succeeds even when upstream synced more URIs than MAX_URIS", async () => {

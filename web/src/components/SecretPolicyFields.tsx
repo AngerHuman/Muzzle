@@ -16,7 +16,7 @@ export function byteLength(value: string): number {
 }
 
 /** Comma- or newline-separated list, trimmed and de-duplicated in place. */
-export function parseScope(raw: string): string[] {
+function parseScope(raw: string): string[] {
   const items = raw
     .split(SCOPE_SEPARATOR)
     .map((item) => item.trim())
@@ -48,6 +48,9 @@ export function validatePolicyFields(input: {
   );
   if (tooLongScope !== undefined) {
     return { error: `Scope items must be at most ${MAX_SCOPE_ITEM_LENGTH} characters.` };
+  }
+  if (allowedBins.some((bin) => bin.includes("/"))) {
+    return { error: "Allowed binaries must be bare names — no paths." };
   }
   if (byteLength(input.note) > MAX_NOTE_BYTES) {
     return { error: `Note must be at most ${Math.floor(MAX_NOTE_BYTES / 1024)} KiB.` };

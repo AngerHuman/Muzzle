@@ -333,6 +333,17 @@ describe("SecretsPage bound secrets", () => {
     expect(patch?.body?.note).toBe("rotated by ops");
     expect(patch?.body?.modes).toEqual({ plain: false, inject: true, rest: false });
   });
+
+  test("editing a local secret opens LocalSecretDialog", async () => {
+    stubSecrets([localSecret()]);
+    await renderPage();
+
+    click('button[aria-label="Edit emby_api_key"]');
+
+    expect(document.querySelector(".dialog--external")).toBeNull();
+    expect(document.querySelector("#local-secret-dialog-title")?.textContent).toBe("Edit secret");
+    expect(document.querySelector("#secret-field-username")).not.toBeNull();
+  });
 });
 
 describe("SecretsPage access modes", () => {

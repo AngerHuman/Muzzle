@@ -100,6 +100,13 @@ describe("LocalSecretDialog edit mode", () => {
     expect(submitted[0]?.initialFields.username).toBe("alice@example.com");
   });
 
+  test("corrupt local secret shows a danger callout", () => {
+    renderDialog({ secret: { ...existing, corrupt: true } });
+    expect(document.querySelector(".callout--danger")?.textContent).toContain(
+      "The stored payload is unreadable.",
+    );
+  });
+
   test("too many URIs on a local login blocks submit", () => {
     const { submitted } = renderDialog({ secret: existing });
     const manyUris = Array.from({ length: MAX_URIS + 1 }, (_, i) => `https://h${i}.example`).join(

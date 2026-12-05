@@ -451,6 +451,39 @@ export function isBoundSecret(secret: SecretRecord): boolean {
   return secret.origin === "external";
 }
 
+export type BoundFieldPresence = "present" | "absent" | "unknown";
+
+/** Presence state of a single field on a bound secret (never a value). */
+export function boundPresenceOf(secret: SecretRecord, fieldName: string): BoundFieldPresence {
+  const markers: Record<string, unknown> = secret.fields ?? secret.maskedFields;
+  const marker = markers[fieldName];
+  if (marker === BOUND_FIELD_PRESENT) return "present";
+  if (marker === BOUND_FIELD_ABSENT) return "absent";
+  return "unknown";
+}
+
+/**
+ * Synced URIs of a bound secret: top-level `secret.uris` on current servers,
+ * falling back to `maskedFields.uris` defensively.
+ */
+export function boundUrisOf(secret: SecretRecord): { uri: string; match: string }[] {
+  const raw = secret.uris ?? secret.maskedFields.uris;
+  if (!Array.isArray(raw)) return [];
+  const entries: { uri: string; match: string }[] = [];
+  for (const item of raw) {
+    if (typeof item === "object" && item !== null && "uri" in item) {
+      const uri = String(item.uri);
+      if (uri !== "") {
+        entries.push({
+          uri,
+          match: "match" in item && typeof item.match === "string" ? item.match : "default",
+        });
+      }
+    }
+  }
+  return entries;
+}
+
 export interface SecretDraft {
   key: string;
   type: SecretType;

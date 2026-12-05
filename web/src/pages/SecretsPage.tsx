@@ -14,10 +14,9 @@ import { DateCell, FlagCell, RowActions } from "../components/cells";
 import { type Column, DataTable } from "../components/DataTable";
 import { LocalSecretDialog } from "../components/LocalSecretDialog";
 import { Panel, PanelError, PanelFoot, PanelHead } from "../components/Panel";
-import { BoundFlags, freshnessText } from "../components/secretProvenance";
+import { BoundFlags, freshnessText, syncedAtIsoOf } from "../components/secretProvenance";
 import type { Notify } from "../components/Toast";
 import { EmptyState, PageHeader, StatCard } from "../components/Ui";
-import { isoOf } from "../format";
 import { useAsync } from "../hooks/useAsync";
 import { useConfirmDelete } from "../hooks/useConfirmDelete";
 import { Icon } from "../icons";
@@ -471,7 +470,7 @@ function SecretIdentity({ secret }: { secret: SecretRecord }) {
 /** `managed by <source> · <freshness>`; the title carries the upstream ref. */
 function BoundOrigin({ secret }: { secret: SecretRecord }) {
   const owner = secret.source ? `managed by ${secret.source}` : "managed by an external source";
-  const syncedAt = secret.freshness?.mode === "cache" ? isoOf(secret.freshness.syncedAt) : null;
+  const syncedAt = syncedAtIsoOf(secret.freshness);
   const detail = [
     secret.externalRef ? `ref ${secret.externalRef}` : null,
     syncedAt ? `synced ${syncedAt}` : null,
