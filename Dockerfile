@@ -17,6 +17,8 @@ COPY web/package.json web/tsconfig.json ./web/
 # Production deps suffice: react/react-dom are runtime deps of the workspace.
 RUN bun install --frozen-lockfile --production
 
+# web/src imports @muzzle/protocol (workspace, exports ./src/index.ts).
+COPY packages/protocol ./packages/protocol
 COPY web/src ./web/src
 RUN bun --cwd web build
 
