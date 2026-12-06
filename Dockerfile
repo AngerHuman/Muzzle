@@ -10,6 +10,7 @@ COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
+COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY e2e/package.json ./e2e/
 COPY web/package.json web/tsconfig.json ./web/
 
@@ -29,6 +30,7 @@ COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
+COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY e2e/package.json ./e2e/
 
 RUN bun install --frozen-lockfile --production
@@ -38,6 +40,8 @@ COPY server/fixtures ./server/fixtures
 COPY clients/basic ./clients/basic
 # The server and the exclave build both import @muzzle/protocol at runtime.
 COPY packages/protocol ./packages/protocol
+# The server imports @muzzle/validator at runtime.
+COPY packages/validator ./packages/validator
 COPY --from=web /app/web/dist ./web/dist
 
 ENV NODE_ENV=production
