@@ -1,15 +1,7 @@
-export interface SessionRecord {
-  id: string;
-  exclaveId: string;
-  exclaveName: string;
-  connectedAt: string;
-  disconnectedAt: string | null;
-  lastHeartbeatAt: string;
-  remoteAddr: string | null;
-  userAgent: string | null;
-  closeReason: string | null;
-  durationSeconds: number | null;
-}
+import type { ExclaveSession } from "@muzzle/protocol";
+
+/** The wire session record; the console calls the same shape `ExclaveSession`. */
+export type SessionRecord = ExclaveSession;
 
 export interface SessionRow {
   id: string;

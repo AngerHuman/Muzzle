@@ -263,8 +263,8 @@ no secrets protocol»). M3 добавит `"secrets.rest"` в welcome и нов�
 | `secrets.inject` | `{key,envVar,command,args?,field?}` | `{value}`                                                                                                                                                                                                               | `inject=1` + `allowed_bins` |
 
 - **Провенанс (аддитивно, M-A).** Каждая запись несёт `origin`:
-  `"local"` для нашего ключа, `"external"` для ключа, которым владеет источник
-  (`docs/adapters.md`). `freshness` есть у обеих веток — `{mode:"local"}` у
+  `"local"` для нашего ключа, `"external"` для ключа, которым владеет источник.
+  `freshness` есть у обеих веток — `{mode:"local"}` у
   локальной записи, `{mode:"cache", syncedAt}` у внешней (значение отдаёт
   локальная копия источника, и возраст виден агенту). У внешней записи также
   приходят `source` (имя источника), `externalRef`, `sourceEnabled`,

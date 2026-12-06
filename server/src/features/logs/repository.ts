@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
-import type { OpOutcome } from "../../core/ops";
+import type { OpLogEntry, OpLogStatus } from "@muzzle/protocol";
 
-export type OpLogStatus = OpOutcome["status"];
+export type { OpLogStatus };
 
 interface OpLogRow {
   id: number;
@@ -20,21 +20,7 @@ interface OpLogRow {
 }
 
 /** API record shape (camelCase; `params` is the stored text, not a parsed object). */
-export interface OpLogRecord {
-  id: number;
-  ts: string;
-  exclaveId: string;
-  exclaveName: string | null;
-  sessionId: string | null;
-  opId: number | null;
-  method: string | null;
-  params: string | null;
-  paramsTruncated: boolean;
-  status: OpLogStatus;
-  errorCode: string | null;
-  durationMs: number;
-  sourceId: string | null;
-}
+export type OpLogRecord = OpLogEntry;
 
 export interface OpLogFilter {
   exclaveId?: string;

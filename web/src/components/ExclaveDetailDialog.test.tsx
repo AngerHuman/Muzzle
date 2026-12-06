@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { exclave, exclaveSession, json } from "../../test/fixtures";
 import { renderLive } from "../../test/live";
 import { cleanup } from "../../test/render";
 import { installStubWebSocket, lastSocket, restoreStubs } from "../../test/stub-websocket";
@@ -14,45 +15,18 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-function record(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
-  return {
-    id: "ex_1",
-    name: "laptop",
-    token: "ex_live_abcdef1234567890",
-    baseUrl: "http://127.0.0.1:8081",
-    target: "bun-linux-x64",
-    createdAt: "2026-11-20T10:00:00.000Z",
-    status: "active",
-    sizeBytes: 1024,
-    downloads: 0,
-    connected: true,
-    activeSessions: 1,
-    lastSeenAt: "2026-11-27T09:00:00.000Z",
-    conflictCount: 0,
-    lastConflictAt: null,
-    ...overrides,
-  };
-}
+const record = (overrides: Partial<ExclaveRecord> = {}): ExclaveRecord =>
+  exclave({ downloads: 0, ...overrides });
 
-function session(overrides: Partial<ExclaveSession> = {}): ExclaveSession {
-  return {
+const session = (overrides: Partial<ExclaveSession> = {}): ExclaveSession =>
+  exclaveSession({
     id: "se_1",
-    exclaveId: "ex_1",
-    exclaveName: "laptop",
     connectedAt: "2026-11-27T08:00:00.000Z",
-    disconnectedAt: null,
     lastHeartbeatAt: "2026-11-27T09:00:00.000Z",
     remoteAddr: "10.0.0.4",
     userAgent: null,
-    closeReason: null,
-    durationSeconds: null,
     ...overrides,
-  };
-}
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
+  });
 
 /** Holds the sessions read so an event can arrive while it is in flight. */
 function stubSessions(rows: ExclaveSession[]): { release: () => void } {

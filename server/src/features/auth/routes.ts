@@ -1,7 +1,9 @@
+import { type CompiledValidator, IsNotEmpty, IsString } from "@muzzle/validator";
 import { readJsonObject } from "../../core/http/body";
 import { crossOrigin } from "../../core/http/origin";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
+import { compileDto } from "../../core/validation";
 import { normalizePairingCode, type PairingCodes } from "./pairing";
 import { type Auth, requireAdmin } from "./service";
 import type { AdminIdentity, LoginResponse, PairingResponse, SessionResponse } from "./types";
@@ -11,6 +13,39 @@ export interface AuthRouteDeps {
   pairing: PairingCodes;
   /** Origins allowed to POST cross-origin (MUZZLE_CORS_ORIGIN, e.g. the Vite dev server). */
   corsOrigins: readonly string[];
+}
+
+/** Both public credential bodies: one non-empty string field, else a 400. */
+class PairingCodeBodyDto {
+  @IsNotEmpty("Pairing code is required.")
+  @IsString("Pairing code is required.")
+  code: string;
+
+  static readonly validator = compileDto(PairingCodeBodyDto);
+}
+
+class PasswordBodyDto {
+  @IsNotEmpty("Password is required.")
+  @IsString("Password is required.")
+  password: string;
+
+  static readonly validator = compileDto(PasswordBodyDto);
+}
+
+/** Longer passwords are not hashed at all — the 401 is immediate. */
+const MAX_PASSWORD_CHARS = 512;
+
+/**
+ * A rejected credential body is a 400 with the field's own message, not the
+ * 422 the REST resources answer: the caller has not selected a resource yet.
+ */
+function readCredentialBody<T>(
+  validator: CompiledValidator<T>,
+  body: Record<string, unknown>,
+): T | Response {
+  const result = validator.validate(body);
+  if (result.ok) return result.value;
+  return errorJson(result.issues[0]?.message ?? "Invalid request body.", 400);
 }
 
 export function registerAuthRoutes(router: Router, deps: AuthRouteDeps): void {
@@ -111,12 +146,10 @@ async function redeemPairingCode(
   }
 
   const body = await readJsonObject(req);
-  const raw = body.code;
-  if (typeof raw !== "string" || raw.length === 0) {
-    return errorJson("Pairing code is required.", 400);
-  }
+  const parsed = readCredentialBody(PairingCodeBodyDto.validator, body);
+  if (parsed instanceof Response) return parsed;
 
-  const code = normalizePairingCode(raw);
+  const code = normalizePairingCode(parsed.code);
   if (code === undefined) {
     // Wrong shape, not a guess: rejected without spending the guess budget.
     return errorJson("Pairing code is invalid or expired.", 401);
@@ -146,13 +179,12 @@ async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   }
 
   const body = await readJsonObject(req);
-  const candidate = body.password;
+  const parsed = readCredentialBody(PasswordBodyDto.validator, body);
+  if (parsed instanceof Response) return parsed;
 
-  if (typeof candidate !== "string" || candidate.length === 0) {
-    return errorJson("Password is required.", 400);
-  }
+  const candidate = parsed.password;
 
-  if (candidate.length > 512 || !(await auth.verifyPassword(candidate))) {
+  if (candidate.length > MAX_PASSWORD_CHARS || !(await auth.verifyPassword(candidate))) {
     auth.recordFailure(ip);
     return errorJson("Incorrect password.", 401);
   }

@@ -1,5 +1,32 @@
-import type { FreshnessMode, ProviderDefaultModes } from "../../core/providers/port";
-import { invalid, isRecord } from "../../core/validation";
+import {
+  DEFAULT_MAX_CONCURRENT,
+  DEFAULT_SOURCE_MODES,
+  MAX_CONCURRENT,
+  MAX_REFRESH_TTL_MS,
+  MAX_URL_BYTES,
+  MIN_CONCURRENT,
+  MIN_REFRESH_TTL_MS,
+  REFRESH_MODES,
+  type RefreshMode,
+  SOURCE_NAME_MAX_LENGTH,
+  SOURCE_NAME_MIN_LENGTH,
+  SOURCE_NAME_RE,
+} from "@muzzle/protocol";
+import {
+  Default,
+  IsBoolean,
+  IsEnum,
+  IsInt,
+  IsNullable,
+  IsOptional,
+  Matches,
+  Max,
+  Min,
+  Type,
+  ValidateNested,
+} from "@muzzle/validator";
+import { compileDto, compilePartialDto, invalid, parseDto } from "../../core/validation";
+import type { SourceKindSpec } from "./driver-spec";
 import { SOURCE_SPECS, specFor } from "./specs";
 import {
   KNOWN_SOURCE_KINDS,
@@ -9,72 +36,79 @@ import {
   type ValidatedSourcePatch,
 } from "./types";
 
-export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const MAX_URL_BYTES = 2048;
+const NAME_MESSAGE = `Field "name" must be ${SOURCE_NAME_MIN_LENGTH}-${SOURCE_NAME_MAX_LENGTH} lowercase letters, digits or dashes.`;
+const MAX_CONCURRENT_MESSAGE = `"maxConcurrent" must be an integer between ${MIN_CONCURRENT} and ${MAX_CONCURRENT}.`;
+const ENABLED_MESSAGE = '"enabled" must be a boolean.';
+const REFRESH_MESSAGE = '"refresh" must be an object like {"mode":"op","ttlMs":60000}.';
+const REFRESH_MODE_MESSAGE = '"refresh.mode" must be "cache" or "op".';
+const REFRESH_TTL_MESSAGE = `"refresh.ttlMs" must be an integer between ${MIN_REFRESH_TTL_MS} and ${MAX_REFRESH_TTL_MS}.`;
+const MODES_MESSAGE =
+  '"defaultModes" must be an object with boolean plain, inject and rest values.';
+const unknownModesKey = (key: string) => `Unknown "defaultModes" key "${key}".`;
 
-export const DEFAULT_SOURCE_MAX_CONCURRENT = 4;
-export const MIN_REFRESH_TTL_MS = 1_000;
-export const MAX_REFRESH_TTL_MS = 24 * 60 * 60 * 1_000;
+const REJECT_MODES = { unknownKeys: "reject", unknownKeyMessage: unknownModesKey } as const;
 
-/**
- * Modes a newly imported item receives. Mirrors the pre-import bind default:
- * inject only, plain and rest stay opt-in per source or per secret.
- */
-export const DEFAULT_SOURCE_MODES: ProviderDefaultModes = {
-  plain: false,
-  inject: true,
-  rest: false,
-};
+class DefaultModesDto {
+  @IsBoolean(MODES_MESSAGE)
+  @Default(DEFAULT_SOURCE_MODES.plain)
+  plain: boolean;
 
-const MODE_KEYS = ["plain", "inject", "rest"] as const;
+  @IsBoolean(MODES_MESSAGE)
+  @Default(DEFAULT_SOURCE_MODES.inject)
+  inject: boolean;
 
-function readModeValue(value: unknown): boolean {
-  if (typeof value !== "boolean") {
-    invalid('"defaultModes" must be an object with boolean plain, inject and rest values.');
-  }
-  return value;
+  @IsBoolean(MODES_MESSAGE)
+  @Default(DEFAULT_SOURCE_MODES.rest)
+  rest: boolean;
 }
 
-/** Full default-modes object for create; absent keys inherit the defaults. */
-export function parseDefaultModes(value: unknown): ProviderDefaultModes {
-  if (value === undefined) return { ...DEFAULT_SOURCE_MODES };
-  if (!isRecord(value)) {
-    invalid('"defaultModes" must be an object with boolean plain, inject and rest values.');
-  }
-  for (const key of Object.keys(value)) {
-    if (!(MODE_KEYS as readonly string[]).includes(key)) {
-      invalid(`Unknown "defaultModes" key "${key}".`);
-    }
-  }
-  return {
-    plain: value.plain === undefined ? DEFAULT_SOURCE_MODES.plain : readModeValue(value.plain),
-    inject: value.inject === undefined ? DEFAULT_SOURCE_MODES.inject : readModeValue(value.inject),
-    rest: value.rest === undefined ? DEFAULT_SOURCE_MODES.rest : readModeValue(value.rest),
-  };
-}
-/** Partial default-modes object for patch; absent keys keep their stored value. */
-export function parseDefaultModesPatch(value: unknown): Partial<ProviderDefaultModes> {
-  if (!isRecord(value)) {
-    invalid('"defaultModes" must be an object with boolean plain, inject and rest values.');
-  }
-  for (const key of Object.keys(value)) {
-    if (!(MODE_KEYS as readonly string[]).includes(key)) {
-      invalid(`Unknown "defaultModes" key "${key}".`);
-    }
-  }
-  const modes: Partial<ProviderDefaultModes> = {};
-  for (const key of MODE_KEYS) {
-    const candidate = value[key];
-    if (candidate === undefined) continue;
-    modes[key] = readModeValue(candidate);
-  }
-  return modes;
+class RefreshDto {
+  @IsEnum(REFRESH_MODES, REFRESH_MODE_MESSAGE)
+  mode: RefreshMode;
+
+  @Max(MAX_REFRESH_TTL_MS, REFRESH_TTL_MESSAGE)
+  @Min(MIN_REFRESH_TTL_MS, REFRESH_TTL_MESSAGE)
+  @IsInt(REFRESH_TTL_MESSAGE)
+  @IsNullable()
+  @IsOptional()
+  ttlMs?: number | null;
 }
 
-export function parseBaseUrl(value: unknown): string | null {
+class SourceCreateBaseDto {
+  // Matches already rejects non-strings with the same message; a leading
+  // IsString would only duplicate the check.
+  @Matches(SOURCE_NAME_RE, NAME_MESSAGE)
+  name: string;
+
+  @Max(MAX_CONCURRENT, MAX_CONCURRENT_MESSAGE)
+  @Min(MIN_CONCURRENT, MAX_CONCURRENT_MESSAGE)
+  @IsInt(MAX_CONCURRENT_MESSAGE)
+  @Default(DEFAULT_MAX_CONCURRENT)
+  maxConcurrent: number;
+
+  @IsBoolean(ENABLED_MESSAGE)
+  @Default(true)
+  enabled: boolean;
+
+  @ValidateNested({ message: REFRESH_MESSAGE, strict: true })
+  @Type(() => RefreshDto)
+  @Default(() => ({ mode: "op", ttlMs: null }))
+  refresh: RefreshDto;
+
+  @ValidateNested({ message: MODES_MESSAGE, ...REJECT_MODES })
+  @Type(() => DefaultModesDto)
+  @Default(() => ({ ...DEFAULT_SOURCE_MODES }))
+  defaultModes: DefaultModesDto;
+
+  // TODO: consider one validator/factory with a partial flag instead of two compiled statics.
+  static readonly validator = compileDto(SourceCreateBaseDto);
+  static readonly patchValidator = compilePartialDto(SourceCreateBaseDto);
+}
+
+function parseBaseUrl(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > MAX_URL_BYTES) {
-    invalid('"baseUrl" must be a string of at most 2048 bytes.');
+    invalid(`"baseUrl" must be a string of at most ${MAX_URL_BYTES} bytes.`);
   }
   let url: URL;
   try {
@@ -94,36 +128,6 @@ export function parseBaseUrl(value: unknown): string | null {
   return url.toString();
 }
 
-export function parseRefresh(value: unknown): { mode: FreshnessMode; ttlMs: number | null } {
-  if (value === undefined) return { mode: "op", ttlMs: null };
-  if (!isRecord(value)) invalid('"refresh" must be an object like {"mode":"op","ttlMs":60000}.');
-  const mode = value.mode;
-  if (mode !== "cache" && mode !== "op") {
-    invalid('"refresh.mode" must be "cache" or "op".');
-  }
-  const ttl = value.ttlMs;
-  if (ttl === undefined || ttl === null) return { mode, ttlMs: null };
-  if (
-    typeof ttl !== "number" ||
-    !Number.isSafeInteger(ttl) ||
-    ttl < MIN_REFRESH_TTL_MS ||
-    ttl > MAX_REFRESH_TTL_MS
-  ) {
-    invalid(
-      `"refresh.ttlMs" must be an integer between ${MIN_REFRESH_TTL_MS} and ${MAX_REFRESH_TTL_MS}.`,
-    );
-  }
-  return { mode, ttlMs: ttl };
-}
-
-export function parseMaxConcurrent(value: unknown): number {
-  if (value === undefined) return DEFAULT_SOURCE_MAX_CONCURRENT;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 32) {
-    invalid('"maxConcurrent" must be an integer between 1 and 32.');
-  }
-  return value;
-}
-
 function parseKind(value: unknown): SourceKind {
   if (typeof value !== "string" || !(SOURCE_KINDS as readonly string[]).includes(value)) {
     if (typeof value === "string" && (KNOWN_SOURCE_KINDS as readonly string[]).includes(value)) {
@@ -134,41 +138,53 @@ function parseKind(value: unknown): SourceKind {
   return value as SourceKind;
 }
 
-export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
-  if (typeof body.name !== "string" || !NAME_RE.test(body.name)) {
-    invalid('Field "name" must be 1-32 lowercase letters, digits or dashes.');
-  }
-  const kind = parseKind(body.kind);
-  const spec = SOURCE_SPECS[kind];
-
-  const baseUrl = parseBaseUrl(body.baseUrl);
-  if (spec.requiresBaseUrl && !baseUrl) {
+/** Parse `baseUrl` and enforce the driver's base-URL requirement. */
+function parseBaseUrlFor(
+  spec: SourceKindSpec | undefined,
+  kind: string,
+  value: unknown,
+): string | null {
+  const baseUrl = parseBaseUrl(value);
+  if (spec?.requiresBaseUrl && !baseUrl) {
     invalid(`"baseUrl" is required for a ${kind} source.`);
   }
-  const unknown = spec.unknownKeys(body.config);
+  return baseUrl;
+}
+
+/**
+ * Validate `config` against the driver schema. The credential ref is derived
+ * from the parsed config, so `credential_ref` and the driver cannot disagree
+ * about which variable holds the secret.
+ */
+function parseConfigFor(spec: SourceKindSpec, kind: string, value: unknown) {
+  const unknown = spec.unknownKeys(value);
   if (unknown.length > 0) {
     invalid(`Unknown config field(s) for a ${kind} source: ${unknown.join(", ")}.`);
   }
-  const config = spec.parseConfig(body.config);
-  const refresh = parseRefresh(body.refresh);
+  const config = spec.parseConfig(value);
+  return { config, credentialRef: spec.credentialRef(config) };
+}
 
-  let enabled = true;
-  if ("enabled" in body && body.enabled !== undefined) {
-    if (typeof body.enabled !== "boolean") invalid('"enabled" must be a boolean.');
-    enabled = body.enabled;
-  }
+export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
+  const dto = parseDto(SourceCreateBaseDto.validator, body);
+  const kind = parseKind(body.kind);
+  const spec = SOURCE_SPECS[kind];
+
+  const baseUrl = parseBaseUrlFor(spec, kind, body.baseUrl);
+  const { config, credentialRef } = parseConfigFor(spec, kind, body.config);
+  const refresh = { mode: dto.refresh.mode, ttlMs: dto.refresh.ttlMs ?? null };
 
   return {
-    name: body.name as string,
+    name: dto.name,
     kind,
     baseUrl,
     config,
-    credentialRef: spec.credentialRef(config),
+    credentialRef,
     refreshMode: refresh.mode,
     refreshTtlMs: refresh.ttlMs,
-    maxConcurrent: parseMaxConcurrent(body.maxConcurrent),
-    defaultModes: parseDefaultModes(body.defaultModes),
-    enabled,
+    maxConcurrent: dto.maxConcurrent,
+    defaultModes: dto.defaultModes,
+    enabled: dto.enabled,
   };
 }
 
@@ -176,13 +192,6 @@ export function validateSourcePatch(
   kind: string,
   body: Record<string, unknown>,
 ): ValidatedSourcePatch {
-  const patch: ValidatedSourcePatch = {};
-  if ("name" in body) {
-    if (typeof body.name !== "string" || !NAME_RE.test(body.name)) {
-      invalid('Field "name" must be 1-32 lowercase letters, digits or dashes.');
-    }
-    patch.name = body.name;
-  }
   if ("kind" in body) invalid('Field "kind" is immutable: create a new source instead.');
 
   // A row whose kind this build cannot drive is still an operator's row: it can
@@ -196,36 +205,26 @@ export function validateSourcePatch(
     );
   }
 
+  const dto = parseDto(SourceCreateBaseDto.patchValidator, body);
+  const patch: ValidatedSourcePatch = {};
+  if (dto.name !== undefined) patch.name = dto.name;
+
   if ("baseUrl" in body) {
-    const baseUrl = parseBaseUrl(body.baseUrl);
-    if (spec?.requiresBaseUrl && !baseUrl) {
-      invalid(`"baseUrl" is required for a ${kind} source.`);
-    }
-    patch.baseUrl = baseUrl;
+    patch.baseUrl = parseBaseUrlFor(spec, kind, body.baseUrl);
   }
   if ("config" in body && spec) {
-    const unknown = spec.unknownKeys(body.config);
-    if (unknown.length > 0) {
-      invalid(`Unknown config field(s) for a ${kind} source: ${unknown.join(", ")}.`);
-    }
-    const config = spec.parseConfig(body.config);
+    const { config, credentialRef } = parseConfigFor(spec, kind, body.config);
     patch.config = config;
-    // Derived from the parsed config, so `credential_ref` and the driver cannot
-    // disagree about which variable holds the secret.
-    patch.credentialRef = spec.credentialRef(config);
+    patch.credentialRef = credentialRef;
   }
-  if ("refresh" in body) {
-    const refresh = parseRefresh(body.refresh);
-    patch.refreshMode = refresh.mode;
-    patch.refreshTtlMs = refresh.ttlMs;
+  if (dto.refresh !== undefined) {
+    patch.refreshMode = dto.refresh.mode;
+    patch.refreshTtlMs = dto.refresh.ttlMs ?? null;
   }
-  if ("maxConcurrent" in body) patch.maxConcurrent = parseMaxConcurrent(body.maxConcurrent);
+  if (dto.maxConcurrent !== undefined) patch.maxConcurrent = dto.maxConcurrent;
   // Like `name` and `enabled`: a default-modes update needs no config schema,
   // so a row whose kind this build cannot drive stays patchable.
-  if ("defaultModes" in body) patch.defaultModes = parseDefaultModesPatch(body.defaultModes);
-  if ("enabled" in body) {
-    if (typeof body.enabled !== "boolean") invalid('"enabled" must be a boolean.');
-    patch.enabled = body.enabled;
-  }
+  if (dto.defaultModes !== undefined) patch.defaultModes = dto.defaultModes;
+  if (dto.enabled !== undefined) patch.enabled = dto.enabled;
   return patch;
 }

@@ -9,7 +9,9 @@
  * share the contract without importing each other.
  */
 
-export type FreshnessMode = "op" | "cache" | "local";
+import type { FreshnessMode, SecretModes } from "@muzzle/protocol";
+
+export type { FreshnessMode };
 
 export interface ExternalRef {
   sourceId: string;
@@ -127,11 +129,8 @@ export interface ProviderRegistry {
  * applies to newly created rows. A consumer that needs more (refresh policy,
  * config) should get a purpose-built port instead of a wider view of the row.
  */
-export interface ProviderDefaultModes {
-  plain: boolean;
-  inject: boolean;
-  rest: boolean;
-}
+/** The wire `SecretModes` shape, named by the role it plays on the provider port. */
+export type ProviderDefaultModes = SecretModes;
 
 export interface SourceView {
   id: string;

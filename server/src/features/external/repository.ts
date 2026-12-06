@@ -1,5 +1,9 @@
 import type { Database } from "bun:sqlite";
+import type { PresenceSyncReport } from "@muzzle/protocol";
 import type { FreshnessMode } from "../../core/providers/port";
+
+export type { PresenceSyncReport };
+
 import {
   asSecretType,
   type LoginUri,
@@ -53,22 +57,6 @@ export interface BindingView {
   pending: boolean;
   pendingReason: PendingReason | null;
   lastCheckAt: string | null;
-}
-
-export interface PresenceSyncReport {
-  sourceId: string;
-  /**
-   * Items the provider reported this pass. Includes pre-existing trashed
-   * items, which a first import skips, so it may exceed
-   * created + updated + unchanged.
-   */
-  checked: number;
-  created: number;
-  updated: number;
-  unchanged: number;
-  /** Back-compat count of reported items written (created + updated). */
-  applied: number;
-  missing: string[];
 }
 
 /**

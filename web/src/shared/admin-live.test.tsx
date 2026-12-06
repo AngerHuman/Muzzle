@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act } from "react";
+import { exclave } from "../../test/fixtures";
 import { cleanup, render } from "../../test/render";
 import {
   installStubWebSocket,
@@ -15,25 +16,8 @@ afterEach(() => {
   restoreStubs();
 });
 
-function record(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
-  return {
-    id: "ex_1",
-    name: "laptop",
-    token: "ex_live_abcdef1234567890",
-    baseUrl: "http://127.0.0.1:8081",
-    target: "bun-linux-x64",
-    createdAt: "2026-11-20T10:00:00.000Z",
-    status: "active",
-    sizeBytes: 1024,
-    downloads: 0,
-    connected: false,
-    activeSessions: 0,
-    lastSeenAt: null,
-    conflictCount: 0,
-    lastConflictAt: null,
-    ...overrides,
-  };
-}
+const record = (overrides: Partial<ExclaveRecord> = {}): ExclaveRecord =>
+  exclave({ downloads: 0, connected: false, activeSessions: 0, lastSeenAt: null, ...overrides });
 
 function snapshot(exclaves: unknown[]): unknown {
   return { type: "snapshot", stats: {}, exclaves, sessions: [] };

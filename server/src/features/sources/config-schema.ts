@@ -8,9 +8,14 @@
  * shared templates belong to the driver that declares the schema.
  */
 
+import type {
+  ConfigFieldType,
+  SourceConfigDescriptor,
+  SourceConfigFieldDescriptor,
+} from "@muzzle/protocol";
 import { invalid, isRecord } from "../../core/validation";
 
-export type ConfigFieldType = "string" | "email" | "env" | "secret" | "int" | "enum";
+export type { ConfigFieldType, SourceConfigDescriptor, SourceConfigFieldDescriptor };
 
 export interface ConfigField {
   name: string;
@@ -40,25 +45,6 @@ export interface ConfigSchema {
   together?: readonly (readonly string[])[];
   /** At least one of these fields must be present. */
   atLeastOneOf?: readonly string[];
-}
-
-/** The schema as the console receives it — data, not code. */
-export interface SourceConfigFieldDescriptor {
-  name: string;
-  type: ConfigFieldType;
-  required: boolean;
-  min?: number;
-  max?: number;
-  maxLength?: number;
-  values?: readonly string[];
-  label: string;
-  hint?: string;
-}
-
-export interface SourceConfigDescriptor {
-  fields: readonly SourceConfigFieldDescriptor[];
-  together: readonly (readonly string[])[];
-  atLeastOneOf: readonly string[];
 }
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;

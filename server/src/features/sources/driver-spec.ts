@@ -12,6 +12,7 @@
  * the registry a plain table.
  */
 
+import type { SourceKindDescriptor as WireSourceKindDescriptor } from "@muzzle/protocol";
 import type { ServerConfig } from "../../core/config";
 import type { ProviderSlot } from "../../core/providers/port";
 import {
@@ -19,18 +20,19 @@ import {
   credentialKeyOf,
   describeConfig,
   envKeysOf,
-  type SourceConfigDescriptor,
   secretKeysOf,
   unknownConfigKeys,
   validateConfig,
 } from "./config-schema";
 import type { SourceDriverConfig, SourceKind } from "./types";
 
-/** What the console needs to render a create form, with no provider knowledge of its own. */
-export interface SourceKindDescriptor {
+/**
+ * What the console needs to render a create form, with no provider knowledge
+ * of its own. The wire shape lives in `@muzzle/protocol`; the server narrows
+ * `kind` to its own vocabulary.
+ */
+export interface SourceKindDescriptor extends Omit<WireSourceKindDescriptor, "kind"> {
   kind: SourceKind;
-  requiresBaseUrl: boolean;
-  config: SourceConfigDescriptor;
 }
 
 /** The same facts without the kind, which the registry's key supplies. */

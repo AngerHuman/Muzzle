@@ -1,3 +1,4 @@
+import type { AdminEvent } from "@muzzle/protocol";
 import type { AppContext } from "../../core/context";
 import type { ExclaveOpsHandler as CoreExclaveOpsHandler, OpsPeer } from "../../core/ops";
 import type { CloseReason } from "./types";
@@ -81,6 +82,6 @@ export interface AdminNotifications {
    * here.
    */
   request(channel: AdminChannel, payload: Record<string, unknown>): void;
-  broadcast(payload: unknown): void;
+  broadcast(payload: AdminEvent): void;
   shutdown(): void;
 }

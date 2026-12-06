@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { json, settle } from "../test/fixtures";
 import { cleanup, click, render } from "../test/render";
 import { installStubWebSocket, restoreStubs } from "../test/stub-websocket";
 import { App } from "./App";
@@ -21,10 +22,6 @@ const USER: SessionUser = { name: "Ops", role: "owner" };
 interface Call {
   path: string;
   method: string;
-}
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
 }
 
 /**
@@ -63,12 +60,6 @@ function stubApi({
   }) as typeof fetch;
 
   return calls;
-}
-
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
 }
 
 function text(): string {

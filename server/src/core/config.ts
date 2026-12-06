@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 
 type PasswordSource = "env" | "demo" | "generated";
@@ -204,7 +205,10 @@ export function loadConfig(
     opsMaxConcurrent: overrides.opsMaxConcurrent ?? positiveInt(env.MUZZLE_OPS_MAX_CONCURRENT, 4),
     exclaveTcpPort:
       overrides.exclaveTcpPort ??
-      nonNegativeInt(renamedEnv(env, "MUZZLE_EXCLAVE_TCP_PORT", "MUZZLE_ENCLAVE_TCP_PORT"), 8443),
+      nonNegativeInt(
+        renamedEnv(env, "MUZZLE_EXCLAVE_TCP_PORT", "MUZZLE_ENCLAVE_TCP_PORT"),
+        DEFAULT_EXCLAVE_TCP_PORT,
+      ),
     exclaveTcpHost:
       overrides.exclaveTcpHost ??
       (renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")?.trim() || "0.0.0.0"),

@@ -7,6 +7,8 @@
  * secrets → hub import would close a feature cycle.
  */
 
+import type { OpLogStatus } from "@muzzle/protocol";
+
 /** The slice of a live connection an ops handler is allowed to touch. */
 export interface OpsPeer {
   readonly identity: { readonly exclaveId: string };
@@ -36,7 +38,7 @@ export interface ExclaveOpsDescriptor {
 
 /** Outcome of dispatching one `op` frame, used for audit logging. */
 export interface OpOutcome {
-  status: "ok" | "err";
+  status: OpLogStatus;
   errorCode: string | null;
   /** Set when the op touched an external source; absent for local ops. */
   sourceId?: string;

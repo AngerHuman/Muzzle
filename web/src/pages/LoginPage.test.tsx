@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { json } from "../../test/fixtures";
 import { cleanup, render, submitFormAsync, type } from "../../test/render";
 import type { SessionUser } from "../shared/types";
 import { LoginPage } from "./LoginPage";
@@ -11,10 +12,6 @@ afterEach(() => {
 });
 
 const USER: SessionUser = { name: "Ops", role: "owner" };
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
 
 /** Records the redeem call and answers with whatever `reply` returns. */
 function stubRedeem(reply: () => Response | Promise<Response>): { codes: string[] } {

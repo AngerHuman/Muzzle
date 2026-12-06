@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { act } from "react";
+import { settle } from "../../test/fixtures";
 import { cleanup, click, render, submitFormAsync, type } from "../../test/render";
 import { BOUND_FIELD_ABSENT, BOUND_FIELD_PRESENT, type SecretRecord } from "../shared/types";
 import { SecretsPage } from "./SecretsPage";
@@ -104,12 +104,6 @@ function boundSecret(overrides: Partial<SecretRecord> = {}): SecretRecord {
     externalDeletedAt: null,
     ...overrides,
   };
-}
-
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
 }
 
 /** Mounts the page; `stubSecrets` must already answer `GET /api/secrets`. */

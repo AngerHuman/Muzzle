@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FIELD_MARKERS } from "@muzzle/protocol";
 import { openDatabase } from "../src/core/db";
 import type { ExclaveRecord } from "../src/features/exclaves";
 import { CLOSE_CODES } from "../src/features/hub/transport-tcp-exclave";
@@ -491,7 +492,7 @@ describe("exclave ops", () => {
       expect(payload).not.toContain(forbidden);
     }
     const allowedKeys = ["fields", "freshness", "key", "modes", "origin", "type", "uris"];
-    const markers = new Set(["<REDACTED>", "EMPTY"]);
+    const markers = new Set(FIELD_MARKERS);
     for (const entry of result.secrets) {
       for (const key of Object.keys(entry)) expect(allowedKeys).toContain(key);
       expect(Object.keys(entry)).toEqual(

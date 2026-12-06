@@ -1,4 +1,42 @@
-import { invalid, isRecord } from "../../core/validation";
+import {
+  DEFAULT_SECRET_MODES,
+  KEY_RE,
+  MAX_DATA_BYTES,
+  MAX_FIELD_BYTES,
+  MAX_KEY_LENGTH,
+  MAX_NOTE_BYTES,
+  MAX_SCOPE_ITEMS,
+  MAX_SCOPE_LENGTH,
+  MAX_URI_BYTES,
+  MAX_URIS,
+} from "@muzzle/protocol";
+
+/**
+ * The key-mismatch message: every other validation message lives in the
+ * feature, so this one does too — the vocabulary carries the bound, not
+ * the prose.
+ */
+const KEY_MESSAGE = `Key must be 1–${MAX_KEY_LENGTH} characters and use only letters, numbers, dots, dashes or underscores.`;
+
+import {
+  type ArrayOfOptions,
+  Custom,
+  Default,
+  IsArrayOf,
+  IsBoolean,
+  IsDefined,
+  IsEnum,
+  IsNotEmpty,
+  IsNullable,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxBytes,
+  Trim,
+  Type,
+  ValidateNested,
+} from "@muzzle/validator";
+import { compileDto, compilePartialDto, invalid, isRecord, parseDto } from "../../core/validation";
 import type { SecretModes } from "./types";
 import {
   SECRET_TYPES,
@@ -46,18 +84,190 @@ export interface ResolvedSecretPatch {
   note?: string;
 }
 
-const KEY_RE = /^[A-Za-z0-9_.-]{1,128}$/;
-const MAX_VALUE_BYTES = 64 * 1024;
-const MAX_FIELD_BYTES = 64 * 1024;
-const MAX_DATA_BYTES = 256 * 1024;
-const MAX_URIS = 16;
-const MAX_URI_BYTES = 2048;
-const MAX_SCOPE_ITEMS = 32;
-const MAX_SCOPE_LENGTH = 255;
-/** Cap for the non-secret `note` annotation (host, URL, a short remark). */
-export const MAX_NOTE_BYTES = 4 * 1024;
+const TYPE_MESSAGE = `Type must be one of: ${SECRET_TYPES.join(", ")}.`;
+const MODES_MESSAGE = "Modes must be an object with boolean plain, inject and rest values.";
+const DATA_OBJECT_MESSAGE = "Secret data must be an object.";
+const URIS_MESSAGE = `Field "uris" must be an array of at most ${MAX_URIS} entries.`;
+const URIS_OBJECT_MESSAGE = 'Each "uris" entry must be an object with "uri".';
+const URI_ENTRY_MESSAGE = `Each "uris" entry must have a "uri" of at most ${MAX_URI_BYTES} bytes.`;
+const URI_MATCH_MESSAGE = `"uris" match must be one of: ${URI_MATCHES.join(", ")}.`;
+const NOTE_STRING_MESSAGE = 'Field "note" must be a string or null.';
+const NOTE_BYTES_MESSAGE = `Field "note" must be at most ${MAX_NOTE_BYTES} bytes.`;
+const CREATE_NOTE_MESSAGE = 'Field "note" must be a string.';
+const SECRET_VALUE_REQUIRED = "Secret value is required.";
+const VALUE_OR_DATA_MESSAGE = 'Provide either "value" or "data", not both.';
 
-export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, rest: true };
+const REQUIRED_FIELD_MESSAGE = 'Field "$property" is required for this secret type.';
+const NON_EMPTY_FIELD_MESSAGE = 'Field "$property" must be a non-empty string.';
+const TOO_BIG_FIELD_MESSAGE = `Field "$property" must be at most ${MAX_FIELD_BYTES / 1024} KiB.`;
+
+/** Manual PATCH check: the property name is known only as a loop variable. */
+const nonEmptyField = (name: string) => `Field "${name}" must be a non-empty string.`;
+const tooBigField = (name: string) =>
+  `Field "${name}" must be at most ${MAX_FIELD_BYTES / 1024} KiB.`;
+
+/** Type, non-empty and UTF-8 cap for one `data` string field; `$property` comes from the path. */
+const secretField = (value: unknown): true | string => {
+  if (typeof value !== "string" || value.length === 0) return NON_EMPTY_FIELD_MESSAGE;
+  if (Buffer.byteLength(value, "utf8") > MAX_FIELD_BYTES) return TOO_BIG_FIELD_MESSAGE;
+  return true;
+};
+
+/** Scope arrays (`allowedDomains` / `allowedBins`): trimmed, non-empty, capped items. */
+const scopeArray = (label: string): ArrayOfOptions => ({
+  message: `${label} must be an array of non-empty strings.`,
+  maxSize: MAX_SCOPE_ITEMS,
+  maxSizeMessage: `${label} must contain at most ${MAX_SCOPE_ITEMS} items.`,
+  itemTrim: true,
+  itemNonEmpty: true,
+  itemMaxLength: MAX_SCOPE_LENGTH,
+  itemMaxLengthMessage: `${label} items must be at most ${MAX_SCOPE_LENGTH} characters.`,
+});
+const DOMAINS_SCOPE = scopeArray("Allowed domains");
+const BINS_SCOPE = scopeArray("Allowed binaries");
+
+const urisArray = {
+  message: URIS_MESSAGE,
+  maxSize: MAX_URIS,
+  nonObjectMessage: URIS_OBJECT_MESSAGE,
+} satisfies ArrayOfOptions;
+
+class SecretUriDto {
+  @MaxBytes(MAX_URI_BYTES, URI_ENTRY_MESSAGE)
+  @IsNotEmpty(URI_ENTRY_MESSAGE)
+  uri: string;
+
+  // Only an absent `match` defaults; an explicit `null` is rejected, not
+  // silently read as "default".
+  @IsEnum(URI_MATCHES, URI_MATCH_MESSAGE)
+  @Default("default")
+  match: UriMatch;
+}
+
+class UrisFieldDto {
+  @IsArrayOf(() => SecretUriDto, urisArray)
+  uris: SecretUriDto[];
+
+  static readonly validator = compileDto(UrisFieldDto);
+}
+
+/**
+ * `modes` keeps the default "strip" policy for unknown keys (the wire shape
+ * predates the vocabulary and stays tolerant), unlike sources' `defaultModes`,
+ * which rejects them.
+ */
+class SecretModesDto {
+  @IsBoolean(MODES_MESSAGE)
+  @Default(DEFAULT_SECRET_MODES.plain)
+  plain: boolean;
+
+  @IsBoolean(MODES_MESSAGE)
+  @Default(DEFAULT_SECRET_MODES.inject)
+  inject: boolean;
+
+  @IsBoolean(MODES_MESSAGE)
+  @Default(DEFAULT_SECRET_MODES.rest)
+  rest: boolean;
+}
+
+class TextSecretDataDto {
+  @Custom(secretField)
+  @IsDefined(REQUIRED_FIELD_MESSAGE)
+  value: string;
+
+  static readonly validator = compileDto(TextSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+}
+
+class LoginSecretDataDto {
+  @Custom(secretField)
+  @IsDefined(REQUIRED_FIELD_MESSAGE)
+  password: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  username?: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  totp?: string;
+
+  @IsArrayOf(() => SecretUriDto, urisArray)
+  @IsOptional()
+  uris?: SecretUriDto[];
+
+  static readonly validator = compileDto(LoginSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+}
+
+class CardSecretDataDto {
+  @Custom(secretField)
+  @IsDefined(REQUIRED_FIELD_MESSAGE)
+  number: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  cardholderName?: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  brand?: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  expMonth?: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  expYear?: string;
+
+  @Custom(secretField)
+  @IsOptional()
+  code?: string;
+
+  static readonly validator = compileDto(CardSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+}
+
+class SecretValueDto {
+  @MaxBytes(MAX_FIELD_BYTES, `Secret value must be at most ${MAX_FIELD_BYTES / 1024} KiB.`)
+  @IsNotEmpty(SECRET_VALUE_REQUIRED)
+  @IsString(SECRET_VALUE_REQUIRED)
+  value: string;
+
+  static readonly validator = compileDto(SecretValueDto);
+}
+
+class SecretCreateEnvelopeDto {
+  @Matches(KEY_RE, KEY_MESSAGE)
+  @Trim()
+  key: string;
+
+  @IsEnum(SECRET_TYPES, TYPE_MESSAGE)
+  @Default("text")
+  type: SecretType;
+
+  @ValidateNested(MODES_MESSAGE)
+  @Type(() => SecretModesDto)
+  @Default(() => ({ ...DEFAULT_SECRET_MODES }))
+  modes: SecretModes;
+
+  @IsArrayOf("string", DOMAINS_SCOPE)
+  @Default(() => [])
+  allowedDomains: string[];
+
+  @IsArrayOf("string", BINS_SCOPE)
+  @Default(() => [])
+  allowedBins: string[];
+
+  @MaxBytes(MAX_NOTE_BYTES, NOTE_BYTES_MESSAGE)
+  @IsString(NOTE_STRING_MESSAGE)
+  @Trim()
+  @IsNullable()
+  @IsOptional()
+  note?: string | null;
+
+  // TODO: consider one validator/factory with a partial flag instead of two compiled statics.
+  static readonly validator = compileDto(SecretCreateEnvelopeDto);
+  static readonly patchValidator = compilePartialDto(SecretCreateEnvelopeDto);
+}
 
 /**
  * Trimmed key used by both the REST validator and the ops envelope; null means
@@ -69,113 +279,31 @@ export function parseSecretKey(value: unknown): string | null {
   return KEY_RE.test(key) ? key : null;
 }
 
-export function validateSecretKey(value: unknown): string {
-  const key = parseSecretKey(value);
-  if (key === null) {
-    invalid(
-      "Key must be 1–128 characters and use only letters, numbers, dots, dashes or underscores.",
-    );
-  }
-  return key;
-}
-
 export function validateSecretValue(value: unknown): string {
-  if (typeof value !== "string" || value.length === 0) {
-    invalid("Secret value is required.");
-  }
-
-  if (Buffer.byteLength(value, "utf8") > MAX_VALUE_BYTES) {
-    invalid("Secret value must be at most 64 KiB.");
-  }
-
-  return value;
-}
-
-export function parseSecretType(value: unknown): SecretType | null {
-  return typeof value === "string" && (SECRET_TYPES as readonly string[]).includes(value)
-    ? (value as SecretType)
-    : null;
-}
-
-function readStringField(
-  record: Record<string, unknown>,
-  name: string,
-  required: boolean,
-): string | undefined {
-  const value = record[name];
-  if (value === undefined) {
-    if (required) invalid(`Field "${name}" is required for this secret type.`);
-    return undefined;
-  }
-  if (typeof value !== "string" || value.length === 0) {
-    invalid(`Field "${name}" must be a non-empty string.`);
-  }
-  if (Buffer.byteLength(value, "utf8") > MAX_FIELD_BYTES) {
-    invalid(`Field "${name}" must be at most 64 KiB.`);
-  }
-  return value;
+  return parseDto(SecretValueDto.validator, { value }).value;
 }
 
 function readUris(value: unknown): { uri: string; match: UriMatch }[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > MAX_URIS) {
-    invalid(`Field "uris" must be an array of at most ${MAX_URIS} entries.`);
-  }
-  return value.map((entry) => {
-    if (!isRecord(entry)) invalid('Each "uris" entry must be an object with "uri".');
-    const uri = entry.uri;
-    if (
-      typeof uri !== "string" ||
-      uri.length === 0 ||
-      Buffer.byteLength(uri, "utf8") > MAX_URI_BYTES
-    ) {
-      invalid(`Each "uris" entry must have a "uri" of at most ${MAX_URI_BYTES} bytes.`);
-    }
-    // Only an absent `match` defaults; an explicit `null` is rejected, not
-    // silently read as "default".
-    const match = entry.match === undefined ? "default" : entry.match;
-    if (typeof match !== "string" || !(URI_MATCHES as readonly string[]).includes(match)) {
-      invalid(`"uris" match must be one of: ${URI_MATCHES.join(", ")}.`);
-    }
-    return { uri, match: match as UriMatch };
-  });
+  return parseDto(UrisFieldDto.validator, { uris: value }).uris;
 }
 
 /** Validates a `data` payload against its secret type; throws 422 on any violation. */
 export function validateSecretData(type: SecretType, raw: unknown): SecretData {
-  if (!isRecord(raw)) invalid("Secret data must be an object.");
-
   let data: SecretData;
   switch (type) {
     case "text":
-    case "note": {
-      const value = readStringField(raw, "value", true);
-      data = { type, value: value as string };
+    case "note":
+      data = { type, ...parseDto(TextSecretDataDto.validator, raw) };
       break;
-    }
     case "login": {
-      const uris = readUris(raw.uris);
-      data = {
-        type,
-        password: readStringField(raw, "password", true) as string,
-        username: readStringField(raw, "username", false),
-        totp: readStringField(raw, "totp", false),
-        ...(uris.length > 0 ? { uris } : {}),
-      };
+      const { uris, ...rest } = parseDto(LoginSecretDataDto.validator, raw);
+      data = { type, ...rest, ...(uris !== undefined && uris.length > 0 ? { uris } : {}) };
       break;
     }
-    case "card": {
-      data = {
-        type,
-        number: readStringField(raw, "number", true) as string,
-        cardholderName: readStringField(raw, "cardholderName", false),
-        brand: readStringField(raw, "brand", false),
-        expMonth: readStringField(raw, "expMonth", false),
-        expYear: readStringField(raw, "expYear", false),
-        code: readStringField(raw, "code", false),
-      };
+    case "card":
+      data = { type, ...parseDto(CardSecretDataDto.validator, raw) };
       break;
-    }
     case "custom":
       // A custom secret is a pointer at a provider item whose type is not in
       // this vocabulary: the value lives upstream, never in `secret_values`.
@@ -188,7 +316,7 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
   }
 
   if (Buffer.byteLength(JSON.stringify(data), "utf8") > MAX_DATA_BYTES) {
-    invalid("Secret data must be at most 256 KiB in total.");
+    invalid(`Secret data must be at most ${MAX_DATA_BYTES / 1024} KiB in total.`);
   }
   return data;
 }
@@ -200,7 +328,7 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
  * required fields may be absent: they are inherited from the stored payload.
  */
 export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
-  if (!isRecord(raw)) invalid("Secret data must be an object.");
+  if (!isRecord(raw)) invalid(DATA_OBJECT_MESSAGE);
 
   for (const [name, value] of Object.entries(raw)) {
     if (value === null) continue;
@@ -209,108 +337,44 @@ export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
       continue;
     }
     if (typeof value !== "string" || value.length === 0) {
-      invalid(`Field "${name}" must be a non-empty string or null.`);
+      invalid(`${nonEmptyField(name)} or null.`);
     }
     if (Buffer.byteLength(value, "utf8") > MAX_FIELD_BYTES) {
-      invalid(`Field "${name}" must be at most 64 KiB.`);
+      invalid(tooBigField(name));
     }
   }
   return raw;
 }
 
-function readModes(value: unknown, defaults: SecretModes): SecretModes {
-  if (value === undefined) return { ...defaults };
-  return { ...defaults, ...readModesPatch(value) };
-}
-
-function readModesPatch(value: unknown): Partial<SecretModes> {
-  if (!isRecord(value)) {
-    invalid("Modes must be an object with boolean plain, inject and rest values.");
-  }
-
-  const modes: Partial<SecretModes> = {};
-
-  for (const key of ["plain", "inject", "rest"] as const) {
-    const candidate = value[key];
-    if (candidate === undefined) continue;
-    if (typeof candidate !== "boolean") {
-      invalid("Modes must be an object with boolean plain, inject and rest values.");
-    }
-    modes[key] = candidate;
-  }
-
-  return modes;
-}
-
-/**
- * The `note` annotation: a non-secret, plaintext remark (e.g. the host an API
- * key belongs to). Absent = "" on create; on patch an explicit `null` also
- * clears it. Trimmed like keys and scopes — it is human metadata, not a payload.
- */
-function readNote(value: unknown, allowNull: boolean): string {
-  if (value === undefined) return "";
-  if (value === null) {
-    if (!allowNull) invalid('Field "note" must be a string.');
-    return "";
-  }
-  if (typeof value !== "string") invalid('Field "note" must be a string or null.');
-  const trimmed = value.trim();
-  if (Buffer.byteLength(trimmed, "utf8") > MAX_NOTE_BYTES) {
-    invalid(`Field "note" must be at most ${MAX_NOTE_BYTES} bytes.`);
-  }
-  return trimmed;
-}
-
-function readScope(value: unknown, label: string): string[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) {
-    invalid(`${label} must be an array of non-empty strings.`);
-  }
-  if (value.length > MAX_SCOPE_ITEMS) {
-    invalid(`${label} must contain at most ${MAX_SCOPE_ITEMS} items.`);
-  }
-
-  return value.map((item) => {
-    if (typeof item !== "string" || item.trim() === "") {
-      invalid(`${label} must be an array of non-empty strings.`);
-    }
-    const trimmed = item.trim();
-    if (trimmed.length > MAX_SCOPE_LENGTH) {
-      invalid(`${label} items must be at most ${MAX_SCOPE_LENGTH} characters.`);
-    }
-    return trimmed;
-  });
-}
-
 export function validateSecretCreate(body: Record<string, unknown>): ValidatedSecretCreate {
-  const key = validateSecretKey(body.key);
-  if (key.startsWith("ext_")) {
+  const dto = parseDto(SecretCreateEnvelopeDto.validator, body);
+  if (dto.key.startsWith("ext_")) {
     invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
   }
-  const type = body.type === undefined ? "text" : parseSecretType(body.type);
-  if (type === null) invalid(`Type must be one of: ${SECRET_TYPES.join(", ")}.`);
-
+  // `note` is nullable in the envelope so PATCH can clear it; on create an
+  // explicit `null` is rejected instead of silently becoming "".
+  if (dto.note === null) invalid(CREATE_NOTE_MESSAGE);
   let data: SecretData;
   if (body.data !== undefined) {
     if (body.value !== undefined) {
-      invalid('Provide either "value" or "data", not both.');
+      invalid(VALUE_OR_DATA_MESSAGE);
     }
-    data = validateSecretData(type, body.data);
+    data = validateSecretData(dto.type, body.data);
   } else {
     // Legacy shorthand: a flat value is the single `value` field — only
     // text/note have one; login/card answer with their missing required field.
     const value = validateSecretValue(body.value);
-    data = validateSecretData(type, { type, value });
+    data = validateSecretData(dto.type, { type: dto.type, value });
   }
 
   return {
-    key,
-    type,
+    key: dto.key,
+    type: dto.type,
     data,
-    modes: readModes(body.modes, DEFAULT_SECRET_MODES),
-    allowedDomains: readScope(body.allowedDomains, "Allowed domains"),
-    allowedBins: readScope(body.allowedBins, "Allowed binaries"),
-    note: readNote(body.note, false),
+    modes: dto.modes,
+    allowedDomains: dto.allowedDomains,
+    allowedBins: dto.allowedBins,
+    note: dto.note ?? "",
   };
 }
 
@@ -322,22 +386,22 @@ export function validateSecretPatch(
   currentType: SecretType,
   options: { external?: boolean } = {},
 ): ValidatedSecretPatch {
-  const patch: ValidatedSecretPatch = {};
-
-  if ("key" in body) {
-    const key = validateSecretKey(body.key);
-    if (!options.external && key.startsWith("ext_")) {
-      invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
-    }
-    if (options.external && !key.startsWith("ext_")) {
-      invalid('Externally bound secret keys must keep the "ext_" prefix.');
-    }
-    patch.key = key;
-  }
   // Same rule as create: the shorthand and a `data` payload are mutually
   // exclusive, so the merge has a single unambiguous source per field.
   if ("value" in body && "data" in body) {
-    invalid('Provide either "value" or "data", not both.');
+    invalid(VALUE_OR_DATA_MESSAGE);
+  }
+  const dto = parseDto(SecretCreateEnvelopeDto.patchValidator, body);
+  const patch: ValidatedSecretPatch = {};
+
+  if (dto.key !== undefined) {
+    if (!options.external && dto.key.startsWith("ext_")) {
+      invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
+    }
+    if (options.external && !dto.key.startsWith("ext_")) {
+      invalid('Externally bound secret keys must keep the "ext_" prefix.');
+    }
+    patch.key = dto.key;
   }
   if ("value" in body) {
     if (currentType === "login" || currentType === "card") {
@@ -345,18 +409,14 @@ export function validateSecretPatch(
     }
     patch.value = validateSecretValue(body.value);
   }
-  if ("modes" in body) patch.modes = readModesPatch(body.modes);
-  if ("allowedDomains" in body) {
-    patch.allowedDomains = readScope(body.allowedDomains, "Allowed domains");
-  }
-  if ("allowedBins" in body) patch.allowedBins = readScope(body.allowedBins, "Allowed binaries");
-  if ("note" in body) patch.note = readNote(body.note, true);
+  if (dto.modes !== undefined) patch.modes = dto.modes;
+  if (dto.allowedDomains !== undefined) patch.allowedDomains = dto.allowedDomains;
+  if (dto.allowedBins !== undefined) patch.allowedBins = dto.allowedBins;
+  if (dto.note !== undefined) patch.note = dto.note ?? "";
 
-  if ("type" in body) {
-    const type = parseSecretType(body.type);
-    if (type === null) invalid(`Type must be one of: ${SECRET_TYPES.join(", ")}.`);
-    patch.type = type;
-    if (type !== currentType && body.data === undefined) {
+  if (dto.type !== undefined) {
+    patch.type = dto.type;
+    if (dto.type !== currentType && body.data === undefined) {
       invalid('Changing the secret type requires a matching "data" payload.');
     }
   }

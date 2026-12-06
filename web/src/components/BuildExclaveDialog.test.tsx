@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { exclave } from "../../test/fixtures";
 import { cleanup, render, submitForm, submitFormAsync, type } from "../../test/render";
 import type { BuildExclaveInput, BuildExclaveResponse } from "../shared/types";
 import { BuildExclaveDialog } from "./BuildExclaveDialog";
@@ -32,17 +33,15 @@ function renderDialog({
         built.push(input);
         if (hold) await gate;
         return {
-          exclave: {
-            id: "ex_1",
+          exclave: exclave({
             name: input.name,
             token: "ex_live_abc",
             baseUrl: input.baseUrl,
             target: input.target,
             createdAt: "2026-01-01T00:00:00.000Z",
-            status: "active",
             sizeBytes: 100,
             downloads: 0,
-          },
+          }),
           fileName: `muzzle-${input.name}.bin`,
         } satisfies BuildExclaveResponse;
       }}

@@ -112,7 +112,6 @@ export {
   getExclaveRow,
   getExclaveRowByCertFingerprint,
   getExclaveRowByName,
-  getExclaveRowByTokenHash,
   incrementDownloads,
   insertExclave,
   listExclaveRows,

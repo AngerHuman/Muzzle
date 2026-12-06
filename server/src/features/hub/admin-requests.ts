@@ -18,23 +18,37 @@
  * integer). Answers that cannot be told apart by type alone — a `snapshot`
  * and an `admin.error` — echo it, so the caller correlates by id instead of
  * guessing from payload identity. A malformed `reqId` is itself a
- * `bad_request`, answered without an echo.
+ * `bad_request`, answered without an echo. That is why the id is validated on
+ * its own, before the rest of the frame: a rejected filter still needs the
+ * usable id to echo.
  */
 
-/** `ops_log.id` is a SQLite rowid; the cursor is a positive safe integer. */
-export const EXCLAVE_ID_MAX_CHARS = 128;
-export const REQ_ID_MAX_CHARS = 64;
+import {
+  ADMIN_RESYNC_MIN_INTERVAL_MS,
+  type AdminReqId,
+  EXCLAVE_ID_MAX_CHARS,
+  OP_STATUSES,
+  type OpLogStatus,
+  REQ_ID_MAX_CHARS,
+} from "@muzzle/protocol";
+import {
+  Custom,
+  IsBlankAsAbsent,
+  IsEnum,
+  IsOptional,
+  MaxLength,
+  OmitWhen,
+} from "@muzzle/validator";
+import { compileDto } from "../../core/validation";
 
-/** Floor for `resync`: a snapshot read must not become a UI-driven SQL loop. */
-export const ADMIN_RESYNC_MIN_INTERVAL_MS = 1_000;
+export type { AdminReqId };
+export { ADMIN_RESYNC_MIN_INTERVAL_MS, EXCLAVE_ID_MAX_CHARS, REQ_ID_MAX_CHARS };
 
 /** Ops-log filter as the admin tail accepts it (`""`/`null` = all). */
 export interface AdminLogFilter {
   exclaveId?: string;
-  status?: "ok" | "err";
+  status?: OpLogStatus;
 }
-
-export type AdminReqId = string | number;
 
 export type AdminRequest =
   | { kind: "resync"; reqId?: AdminReqId }
@@ -53,23 +67,54 @@ export interface AdminRequestError {
 
 export type ParsedAdminRequest = { ok: true; request: AdminRequest } | AdminRequestError;
 
-const INVALID = Symbol("invalid");
-
-function isId(value: unknown): value is string {
-  return typeof value === "string" && value.length >= 1 && value.length <= EXCLAVE_ID_MAX_CHARS;
-}
+const REQ_ID_MESSAGE = `reqId must be a string of 1..${REQ_ID_MAX_CHARS} chars or a non-negative integer.`;
+const EXCLAVE_ID_MESSAGE = `logs.watch exclaveId must be a string of 1..${EXCLAVE_ID_MAX_CHARS} chars.`;
+const STATUS_MESSAGE = 'logs.watch status must be "ok" or "err".';
 
 /**
  * A correlation id is caller-chosen; both JSON scalars that survive a
- * round-trip are accepted, anything else is a client bug.
+ * round-trip are accepted, anything else is a client bug. `null` means "not
+ * set", an empty string does not.
  */
-function parseReqId(value: unknown): AdminReqId | undefined | typeof INVALID {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value === "string" && value.length >= 1 && value.length <= REQ_ID_MAX_CHARS) {
-    return value;
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
-  return INVALID;
+function isReqId(value: unknown): boolean {
+  if (typeof value === "string") return value.length >= 1 && value.length <= REQ_ID_MAX_CHARS;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+class ReqIdFrameDto {
+  @Custom(isReqId, REQ_ID_MESSAGE)
+  @OmitWhen((value) => value === null)
+  @IsOptional()
+  reqId?: AdminReqId;
+
+  static readonly validator = compileDto(ReqIdFrameDto);
+}
+
+/**
+ * `null` and `""` are the client's honest "all", not a filter, so the keys are
+ * simply absent from the parsed filter. A non-blank value must still match.
+ */
+class WatchFilterDto {
+  // IsBlankAsAbsent drops ""/null before the steps; a non-blank value then
+  // only needs the type and the length cap, both enforced by MaxLength.
+  @MaxLength(EXCLAVE_ID_MAX_CHARS, EXCLAVE_ID_MESSAGE)
+  @IsBlankAsAbsent()
+  exclaveId?: string;
+
+  @IsEnum(OP_STATUSES, STATUS_MESSAGE)
+  @IsBlankAsAbsent()
+  status?: OpLogStatus;
+
+  static readonly validator = compileDto(WatchFilterDto);
+}
+
+type ReadReqId = { ok: true; value?: AdminReqId } | { ok: false; message: string };
+
+/** The `reqId` half of a frame: a malformed id must never be echoed back. */
+function readReqId(payload: Record<string, unknown>): ReadReqId {
+  const result = ReqIdFrameDto.validator.validate(payload);
+  if (!result.ok) return { ok: false, message: result.issues[0]?.message ?? REQ_ID_MESSAGE };
+  return { ok: true, value: result.value.reqId };
 }
 
 /**
@@ -80,43 +125,30 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
   const type = payload.type;
 
   if (type === "resync") {
-    const reqId = parseReqId(payload.reqId);
-    if (reqId === INVALID) return badRequest("resync", badReqIdMessage());
+    const reqId = readReqId(payload);
+    if (!reqId.ok) return badRequest("resync", reqId.message);
     return {
       ok: true,
-      request: reqId === undefined ? { kind: "resync" } : { kind: "resync", reqId },
+      request: { kind: "resync", ...(reqId.value === undefined ? {} : { reqId: reqId.value }) },
     };
   }
 
   if (type === "logs.watch") {
-    const reqId = parseReqId(payload.reqId);
-    if (reqId === INVALID) return badRequest("logs.watch", badReqIdMessage());
+    const reqId = readReqId(payload);
+    if (!reqId.ok) return badRequest("logs.watch", reqId.message);
 
-    const filter: AdminLogFilter = {};
-
-    const exclaveId = payload.exclaveId;
-    // `null` and `""` are the client's honest "all exclaves", not a filter.
-    if (exclaveId !== undefined && exclaveId !== null && exclaveId !== "") {
-      if (!isId(exclaveId)) {
-        return badRequest("logs.watch", "logs.watch exclaveId must be a short string.", reqId);
-      }
-      filter.exclaveId = exclaveId;
-    }
-
-    const status = payload.status;
-    if (status !== undefined && status !== null && status !== "") {
-      if (status !== "ok" && status !== "err") {
-        return badRequest("logs.watch", 'logs.watch status must be "ok" or "err".', reqId);
-      }
-      filter.status = status;
+    const filter = WatchFilterDto.validator.validate(payload);
+    if (!filter.ok) {
+      return badRequest("logs.watch", filter.issues[0]?.message ?? EXCLAVE_ID_MESSAGE, reqId.value);
     }
 
     return {
       ok: true,
-      request:
-        reqId === undefined
-          ? { kind: "logs.watch", filter }
-          : { kind: "logs.watch", filter, reqId },
+      request: {
+        kind: "logs.watch",
+        filter: filter.value,
+        ...(reqId.value === undefined ? {} : { reqId: reqId.value }),
+      },
     };
   }
 
@@ -125,10 +157,6 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
   }
 
   return null;
-}
-
-function badReqIdMessage(): string {
-  return `reqId must be a string of 1..${REQ_ID_MAX_CHARS} chars or a non-negative integer.`;
 }
 
 function badRequest(forType: string, message: string, reqId?: AdminReqId): AdminRequestError {

@@ -1,0 +1,178 @@
+/**
+ * The wire vocabulary: enums, bounds, regexes and defaults shared by the
+ * server, the web console, the exclave client and the e2e harness. Every
+ * surface imports from here, so a bound or a value list cannot drift
+ * silently between the producer and its consumers.
+ */
+
+// --- enums -------------------------------------------------------------------
+
+export const BUILD_TARGETS = [
+  "bun-linux-x64",
+  "bun-linux-arm64",
+  "bun-darwin-arm64",
+  "bun-darwin-x64",
+  "bun-windows-x64",
+] as const;
+export type BuildTarget = (typeof BUILD_TARGETS)[number];
+
+export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
+export type SecretType = (typeof SECRET_TYPES)[number];
+
+/** Bitwarden UriMatchType strategies for login entries (0=default … 5=never). */
+export const URI_MATCHES = ["default", "host", "startsWith", "exact", "regex", "never"] as const;
+export type UriMatch = (typeof URI_MATCHES)[number];
+
+/** The freshness modes a source's `refresh` can request. */
+export const REFRESH_MODES = ["cache", "op"] as const;
+export type RefreshMode = (typeof REFRESH_MODES)[number];
+
+/**
+ * The server-side freshness union: `local` is the payload in SQLite, not a
+ * source mode, so the ops/REST vocabulary is the strict subset.
+ */
+export type FreshnessMode = RefreshMode | "local";
+
+/** Ops-log row statuses. */
+export const OP_STATUSES = ["ok", "err"] as const;
+export type OpLogStatus = (typeof OP_STATUSES)[number];
+
+// --- the secret field dictionary ----------------------------------------------
+
+export interface SecretFieldSpec {
+  name: string;
+  /** The server requires a non-empty value on create. */
+  required: boolean;
+  /** Masked in list responses; upstream rows carry `FIELD_PRESENT`/`FIELD_EMPTY`. */
+  sensitive: boolean;
+}
+
+/**
+ * The per-type field vocabulary in stable order — the single source of truth
+ * for `secrets.list` metadata, response masking and the console's create
+ * form. A new field is added here once; the server derives its name and
+ * sensitive lists, the web derives its form fields.
+ */
+export const SECRET_FIELDS_BY_TYPE: Record<SecretType, readonly SecretFieldSpec[]> = {
+  text: [{ name: "value", required: true, sensitive: true }],
+  note: [{ name: "value", required: true, sensitive: true }],
+  // A bound item whose provider type is not in this vocabulary: its readable
+  // fields come from the binding's presence map, never from a local list.
+  custom: [],
+  login: [
+    { name: "username", required: false, sensitive: false },
+    { name: "password", required: true, sensitive: true },
+    { name: "totp", required: false, sensitive: true },
+    { name: "uris", required: false, sensitive: false },
+  ],
+  card: [
+    { name: "cardholderName", required: false, sensitive: false },
+    { name: "brand", required: false, sensitive: false },
+    { name: "number", required: true, sensitive: true },
+    { name: "expMonth", required: false, sensitive: false },
+    { name: "expYear", required: false, sensitive: false },
+    { name: "code", required: false, sensitive: true },
+  ],
+};
+
+function byType(
+  transform: (specs: readonly SecretFieldSpec[]) => readonly string[],
+): Record<SecretType, readonly string[]> {
+  const out = {} as Record<SecretType, readonly string[]>;
+  for (const type of SECRET_TYPES) out[type] = transform(SECRET_FIELDS_BY_TYPE[type]);
+  return out;
+}
+
+/** Per-type field names, in stable order — the `secrets.list` metadata view. */
+export const SECRET_FIELD_NAMES_BY_TYPE: Record<SecretType, readonly string[]> = byType((specs) =>
+  specs.map((field) => field.name),
+);
+
+/** Per-type masked field names — the response-masking view. */
+export const SENSITIVE_FIELD_NAMES_BY_TYPE: Record<SecretType, readonly string[]> = byType(
+  (specs) => specs.filter((field) => field.sensitive).map((field) => field.name),
+);
+
+/** Every field name any type may carry — the closed vocabulary. */
+export const ALL_SECRET_FIELD_NAMES: ReadonlySet<string> = new Set(
+  SECRET_TYPES.flatMap((type) => SECRET_FIELDS_BY_TYPE[type].map((field) => field.name)),
+);
+
+// --- modes ---------------------------------------------------------------------
+
+export interface SecretModes {
+  plain: boolean;
+  inject: boolean;
+  rest: boolean;
+}
+
+/** The `modes` defaults a create payload receives. */
+export const DEFAULT_SECRET_MODES: SecretModes = { plain: false, inject: true, rest: true };
+
+/**
+ * Modes a newly imported source item receives. Mirrors the pre-import bind
+ * default: inject only, plain and rest stay opt-in per source or per secret.
+ */
+export const DEFAULT_SOURCE_MODES: SecretModes = { plain: false, inject: true, rest: false };
+
+// --- key and field names ---------------------------------------------------------
+
+export const MAX_KEY_LENGTH = 128;
+export const KEY_RE = new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_KEY_LENGTH}}$`);
+
+export const FIELD_MAX_LENGTH = 64;
+export const FIELD_RE = new RegExp(`^[A-Za-z0-9_.-]{1,${FIELD_MAX_LENGTH}}$`);
+
+// --- source names and limits -------------------------------------------------------
+
+export const SOURCE_NAME_MIN_LENGTH = 1;
+export const SOURCE_NAME_MAX_LENGTH = 32;
+export const SOURCE_NAME_RE = new RegExp(
+  `^[a-z0-9][a-z0-9-]{${SOURCE_NAME_MIN_LENGTH - 1},${SOURCE_NAME_MAX_LENGTH - 1}}$`,
+);
+
+export const EXCLAVE_NAME_MIN_LENGTH = 2;
+export const EXCLAVE_NAME_MAX_LENGTH = 32;
+export const EXCLAVE_NAME_RE = new RegExp(
+  `^[a-zA-Z0-9][a-zA-Z0-9_-]{${EXCLAVE_NAME_MIN_LENGTH - 1},${EXCLAVE_NAME_MAX_LENGTH - 1}}$`,
+);
+
+export const MAX_URL_BYTES = 2048;
+export const MIN_CONCURRENT = 1;
+export const MAX_CONCURRENT = 32;
+export const DEFAULT_MAX_CONCURRENT = 4;
+export const MIN_REFRESH_TTL_MS = 1_000;
+export const MAX_REFRESH_TTL_MS = 24 * 60 * 60 * 1_000;
+export const MAX_PORT = 65_535;
+
+// --- secret payload caps ---------------------------------------------------------------
+
+export const MAX_FIELD_BYTES = 64 * 1024;
+export const MAX_DATA_BYTES = 256 * 1024;
+/** Cap for the non-secret `note` annotation (host, URL, a short remark). */
+export const MAX_NOTE_BYTES = 4 * 1024;
+export const MAX_URIS = 16;
+export const MAX_URI_BYTES = 2048;
+export const MAX_SCOPE_ITEMS = 32;
+export const MAX_SCOPE_LENGTH = 255;
+
+// --- ops frame limits ----------------------------------------------------------------------
+
+/** The 2^31-1 integer window both op ids and paging offsets live in. */
+export const MAX_INT31 = 2 ** 31 - 1;
+export const MAX_OP_ID = MAX_INT31;
+/** The `secrets.list` entry cap: the frozen protocol-v1.md contract is 1..512. */
+export const MAX_LIST_ENTRIES = 512;
+export const MAX_COMMAND_LENGTH = 1024;
+export const MAX_ARGS = 128;
+
+/** The default exclave mTLS TCP port (server and embedded client agree). */
+export const DEFAULT_EXCLAVE_TCP_PORT = 8443;
+
+// --- presence markers ----------------------------------------------------------------------------
+
+/** A field is present upstream; the value itself never crosses the wire. */
+export const FIELD_PRESENT = "<REDACTED>";
+/** A field is absent or empty upstream. */
+export const FIELD_EMPTY = "EMPTY";
+export const FIELD_MARKERS: readonly string[] = [FIELD_PRESENT, FIELD_EMPTY];

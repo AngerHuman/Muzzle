@@ -11,7 +11,8 @@
     "scripts",
     "e2e",
     "web",
-    "packages/protocol"
+    "packages/protocol",
+    "packages/validator"
   ],
   "scripts": {
     "dev:server": "bun --watch server/src/index.ts",

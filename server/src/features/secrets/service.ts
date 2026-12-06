@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { basename } from "node:path";
+import {
+  FIELD_EMPTY,
+  FIELD_PRESENT,
+  MAX_LIST_ENTRIES,
+  SENSITIVE_FIELD_NAMES_BY_TYPE,
+} from "@muzzle/protocol";
 import { HttpError } from "../../core/errors";
 import { isRecord } from "../../core/validation";
 import type { PolicyPatchInput, SecretSummaryRow } from "./repository";
@@ -103,17 +109,10 @@ function parseAllowedBins(raw: string): AllowedBins {
 
 /**
  * Fields masked in the public record per type; everything else (usernames,
- * URIs, card brand, names) is shown verbatim.
+ * URIs, card brand, names) is shown verbatim. Derived from the protocol's
+ * field dictionary — one source for masking, listing metadata and the UI form.
  */
-const SENSITIVE_FIELDS: Record<SecretType, readonly string[]> = {
-  text: ["value"],
-  note: ["value"],
-  login: ["password", "totp"],
-  card: ["number", "code"],
-  // A bound item has no local payload; its fields live upstream and every one
-  // of them is masked in the listing by the presence projections.
-  custom: [],
-};
+const SENSITIVE_FIELDS: Record<SecretType, readonly string[]> = SENSITIVE_FIELD_NAMES_BY_TYPE;
 
 /** Assignment via these names would mutate the prototype, never the payload. */
 const UNSAFE_FIELD_NAMES = new Set(["__proto__", "constructor", "prototype"]);
@@ -219,16 +218,8 @@ function stripUriForAgents(raw: string): string {
   return scheme + host + path;
 }
 
-/** `secrets.list` returns at most this many entries per op frame. */
-export const MAX_LIST_ENTRIES = 512;
-
-/**
- * Wire markers for the `fields` map of a `secrets.list` entry. The server
- * never discloses sizes or contents: a non-empty string field is
- * `<REDACTED>`, an absent or empty one is `EMPTY` (docs/protocol-v1.md).
- */
-export const FIELD_PRESENT = "<REDACTED>";
-export const FIELD_EMPTY = "EMPTY";
+/** Wire markers re-exported for the feature's consumers (docs/protocol-v1.md). */
+export { FIELD_EMPTY, FIELD_PRESENT };
 export type FieldMarker = typeof FIELD_PRESENT | typeof FIELD_EMPTY;
 
 export interface SecretSummary {

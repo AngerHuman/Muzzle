@@ -1,0 +1,347 @@
+/**
+ * The admin wire contract: the record shapes the server produces over REST and
+ * the admin WS, plus the admin event union. The web console and the tests pin
+ * both sides to these shapes; the runtime guards live in the web (a record
+ * crossing the wire is checked before it may touch page state).
+ */
+import {
+  type BuildTarget,
+  type OpLogStatus,
+  type RefreshMode,
+  type SecretModes,
+  type SecretType,
+} from "./vocabulary";
+
+// --- admin request frames ---------------------------------------------------------
+
+export type AdminReqId = string | number;
+
+export const REQ_ID_MAX_CHARS = 64;
+export const EXCLAVE_ID_MAX_CHARS = 128;
+
+/** Floor for `resync`: a snapshot read must not become a UI-driven SQL loop. */
+export const ADMIN_RESYNC_MIN_INTERVAL_MS = 1_000;
+
+// --- exclaves and sessions -----------------------------------------------------------
+
+export type ExclaveStatus = "active" | "revoked";
+
+export interface ExclaveRecord {
+  id: string;
+  name: string;
+  token: string;
+  baseUrl: string;
+  target: BuildTarget;
+  createdAt: string;
+  status: ExclaveStatus;
+  sizeBytes: number;
+  downloads: number;
+  revokedAt?: string;
+  /** Live presence reported by the hub. */
+  connected: boolean;
+  activeSessions: number;
+  lastSeenAt: string | null;
+  conflictCount: number;
+  lastConflictAt: string | null;
+}
+
+export interface BuildExclaveResponse {
+  exclave: ExclaveRecord;
+  fileName: string;
+}
+
+/** The build form the console POSTs; the server validates and consumes `port`. */
+export interface BuildExclaveInput {
+  name: string;
+  baseUrl: string;
+  port: number;
+  target: BuildTarget;
+}
+
+/** One session of an exclave (`GET /api/exclaves/:id/sessions`). */
+export interface ExclaveSession {
+  id: string;
+  exclaveId: string;
+  exclaveName: string;
+  connectedAt: string;
+  disconnectedAt: string | null;
+  lastHeartbeatAt: string;
+  remoteAddr: string | null;
+  userAgent: string | null;
+  closeReason: string | null;
+  durationSeconds: number | null;
+}
+
+// --- ops log ----------------------------------------------------------------------------
+
+/**
+ * One row of the server's `ops_log`: an ops request an exclave made (request
+ * side only). History is kept for 30 days (up to 1 GB) per exclave.
+ */
+export interface OpLogEntry {
+  id: number;
+  ts: string;
+  exclaveId: string;
+  exclaveName: string | null;
+  sessionId: string | null;
+  /** `opId` exactly as the exclave sent it (`null` when absent). */
+  opId: number | null;
+  method: string | null;
+  /** `params` exactly as the exclave sent them, as stored text (may be clipped). */
+  params: string | null;
+  /** `true` when the gateway cut `params` to 4 KiB bytes; only its head is kept. */
+  paramsTruncated: boolean;
+  status: OpLogStatus;
+  errorCode: string | null;
+  durationMs: number;
+  /** The source an op touched, when the op came from an external secret. */
+  sourceId: string | null;
+}
+
+// --- secrets -------------------------------------------------------------------------------
+
+/** Where the canonical value of a secret lives. */
+export type SecretOrigin = "local" | "external";
+
+/**
+ * How the value the gateway can serve was obtained: `cache` is a copy taken at
+ * the last sync, `op` means the value is read from the source on every op,
+ * `local` is the payload in SQLite.
+ */
+export type SecretFreshness =
+  | { mode: "local" }
+  | { mode: "cache"; syncedAt: string | null }
+  | { mode: "op" };
+
+export interface SecretRecord {
+  id: string;
+  key: string;
+  type: SecretType;
+  /** Set only when the stored payload is unreadable or type-mismatched. */
+  corrupt?: boolean;
+  /**
+   * Per-field view of the payload: sensitive fields masked, the rest verbatim.
+   * For a bound secret it is derived from presence upstream, so a sensitive
+   * field holds `FIELD_PRESENT` or `FIELD_EMPTY`, never a value.
+   */
+  maskedFields: Record<string, unknown>;
+  /**
+   * Live presence projection of a bound secret: field name →
+   * `FIELD_PRESENT` or `FIELD_EMPTY`, sent by the vault read-model enricher
+   * next to an empty `maskedFields` (the payload lives upstream). Local
+   * records omit it and keep markers, if any, in `maskedFields`.
+   */
+  fields?: Record<string, string>;
+  /**
+   * URIs at the wire top level, projected by the vault read-model enricher.
+   * Only bound secrets carry this field: their `maskedFields` is empty (the
+   * payload lives in the external source), so their synced URIs arrive here.
+   * Local secrets keep URIs inside `maskedFields.uris` instead.
+   */
+  uris?: Array<{ uri: string; match: string }>;
+  modes: SecretModes;
+  allowedDomains: string[];
+  allowedBins: string[];
+  /** Non-secret annotation (e.g. the host an API key belongs to), plaintext. */
+  note: string;
+  updatedAt: string;
+  /**
+   * Provenance, all of it optional: a server that predates external sources
+   * sends none of these fields, and such a record is local.
+   */
+  origin?: SecretOrigin;
+  /** Name of the owning source; null or absent for a local secret. */
+  source?: string | null;
+  /** Reference of the item inside the source (an id or path, never a value). */
+  externalRef?: string | null;
+  freshness?: SecretFreshness;
+  /** `false` when the owning source is disabled. */
+  sourceEnabled?: boolean;
+  /** `false` when the source cannot read the item right now (locked vault, auth). */
+  decryptable?: boolean;
+  /** Set when the upstream item sits in the source's trash. */
+  externalDeletedAt?: string | null;
+  /**
+   * Imported but not servable: the item's metadata is insufficient. A later
+   * sync that brings the metadata clears it; the value is never the reason.
+   */
+  pending?: boolean;
+  /** Why the item is pending; present only when `pending` is true. */
+  pendingReason?: "not_decryptable" | "unknown_type" | "empty_fields";
+  /** The provider's own type name for a `custom` item. */
+  providerItemType?: string | null;
+  /** Set when the source stopped reporting the item; policy is preserved. */
+  missing?: boolean;
+  /** When the item was first observed missing upstream. */
+  missingSince?: string | null;
+}
+
+// --- auth ------------------------------------------------------------------------------------
+
+export interface SessionUser {
+  name: string;
+  role: string;
+}
+
+/**
+ * What `POST /api/auth/login` returns. The token is the server session bearer;
+ * only the caller decides how to carry it (the console uses the cookie, a CLI
+ * sends it back as `Authorization: Bearer`).
+ */
+export interface LoginResponse {
+  token: string;
+  user: SessionUser;
+  expiresAt: string;
+}
+
+export interface SessionResponse {
+  authenticated: true;
+  user: SessionUser;
+  expiresAt: string;
+}
+
+// --- source descriptors ---------------------------------------------------------------------------
+
+export type ConfigFieldType = "string" | "email" | "env" | "secret" | "int" | "enum";
+
+/**
+ * One config field as the server describes it. The console renders exactly
+ * these fields instead of coding a provider's shape into the SPA, so a new
+ * provider shows up with no web change.
+ */
+export interface SourceConfigFieldDescriptor {
+  name: string;
+  type: ConfigFieldType;
+  required: boolean;
+  min?: number;
+  max?: number;
+  maxLength?: number;
+  values?: readonly string[];
+  label: string;
+  hint?: string;
+}
+
+export interface SourceConfigDescriptor {
+  fields: readonly SourceConfigFieldDescriptor[];
+  together: readonly (readonly string[])[];
+  atLeastOneOf: readonly string[];
+}
+
+export interface SourceKindDescriptor {
+  kind: string;
+  requiresBaseUrl: boolean;
+  config: SourceConfigDescriptor;
+}
+
+// --- sources ------------------------------------------------------------------------------------------
+
+/** The health/lifecycle status the server derives for a source. */
+export type SourceStatus = "no_driver" | "disabled" | "locked" | "degraded" | "unprobed" | "ready";
+
+/** The source record the server produces (`GET /api/sources` and mutation events). */
+export interface SourceRecord {
+  id: string;
+  name: string;
+  /** Driver kind; the server narrows this to its own vocabulary. */
+  kind: string;
+  baseUrl: string | null;
+  enabled: boolean;
+  decryptable: boolean;
+  freshness: { mode: RefreshMode; syncedAt: string | null };
+  refreshTtlMs: number | null;
+  maxConcurrent: number;
+  /** Modes applied to items imported after this point; never retroactive. */
+  defaultModes: SecretModes;
+  credentialRef: string | null;
+  config: Record<string, unknown>;
+  /** Items imported from this source; the list route attaches the count. */
+  bindingCount?: number;
+  status: SourceStatus;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SourceDeleteResult {
+  id: string;
+  name: string;
+  /** Items the delete unbound from the source. */
+  unbound: number;
+}
+
+export interface SourceSyncReport {
+  checked: number;
+  degraded: number;
+}
+
+/** The per-source presence sync pass report (`POST /api/sources/:id/sync`). */
+export interface PresenceSyncReport {
+  sourceId: string;
+  /**
+   * Items the provider reported this pass. Includes pre-existing trashed
+   * items, which a first import skips, so it may exceed
+   * created + updated + unchanged.
+   */
+  checked: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  /** Back-compat count of reported items written (created + updated). */
+  applied: number;
+  missing: string[];
+}
+
+// --- admin events ---------------------------------------------------------------------------------
+
+/** The dashboard counters assembled by the server's stats read model. */
+export interface AdminStats {
+  exclaves: { total: number; active: number; revoked: number; connected: number };
+  secrets: { total: number };
+  sessions: { active: number; total: number };
+}
+
+/** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
+export type AdminEvent =
+  | {
+      type: "snapshot";
+      stats: AdminStats;
+      exclaves: ExclaveRecord[];
+      sessions: ExclaveSession[];
+      /** Present when this snapshot answers a `resync`. */
+      reqId?: AdminReqId;
+    }
+  | { type: "exclave.created"; exclave: ExclaveRecord }
+  | { type: "exclave.connected"; exclave: ExclaveRecord; session: ExclaveSession }
+  | { type: "exclave.disconnected"; exclave: ExclaveRecord; session: ExclaveSession }
+  | { type: "exclave.deleted"; exclaveId: string }
+  /** Live tail row delivered to channels whose `logs.watch` filter matches. */
+  | { type: "logs.entry"; entry: OpLogEntry }
+  | {
+      type: "session.conflict";
+      exclave: ExclaveRecord;
+      remoteAddr: string | null;
+      occurredAt: string;
+    }
+  | { type: "exclave.revoked"; exclave: ExclaveRecord }
+  // Secret mutations: the exclaves page ignores them, but they are part of
+  // the frozen admin contract (docs/protocol-v1.md, "Admin") — the union
+  // must stay complete so exhaustiveness checks keep meaning something.
+  | { type: "secret.created"; secret: SecretRecord }
+  | { type: "secret.updated"; secret: SecretRecord }
+  | { type: "secret.deleted"; secret: SecretRecord }
+  // Source mutations: the console refetches the list instead of patching
+  // state from these, but they are part of the same frozen contract.
+  | { type: "source.created"; source: SourceRecord }
+  | { type: "source.updated"; source: SourceRecord }
+  | { type: "source.deleted"; source: SourceDeleteResult }
+  | { type: "source.synced"; report: SourceSyncReport | PresenceSyncReport }
+  /** Answers to admin request frames; errors never close the socket. */
+  | {
+      type: "admin.error";
+      for: string;
+      code: "bad_request" | "rate_limited";
+      message: string;
+      /** Echo of the request's reqId, when it carried a usable one. */
+      reqId?: AdminReqId;
+    }
+  | { type: "pong"; ts: number | null; serverTime: string };

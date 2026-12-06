@@ -1,3 +1,5 @@
+import { isRecord } from "./validation";
+
 type MuzzleSocket<T> = Bun.ServerWebSocket<T>;
 
 /**
@@ -41,6 +43,6 @@ export function parseWsPayload(message: string | Buffer): Record<string, unknown
     return undefined;
   }
 
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  if (!isRecord(parsed)) return undefined;
   return parsed as Record<string, unknown>;
 }

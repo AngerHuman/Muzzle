@@ -1,41 +1,12 @@
-export type ExclaveStatus = "active" | "revoked";
+import type { BuildTarget } from "@muzzle/protocol";
 
-export const BUILD_TARGETS = [
-  "bun-linux-x64",
-  "bun-linux-arm64",
-  "bun-darwin-arm64",
-  "bun-darwin-x64",
-  "bun-windows-x64",
-] as const;
+export type { BuildExclaveResponse, ExclaveRecord, ExclaveStatus } from "@muzzle/protocol";
+export { BUILD_TARGETS } from "@muzzle/protocol";
+export type { BuildTarget };
 
-export type BuildTarget = (typeof BUILD_TARGETS)[number];
-
-export function isBuildTarget(value: unknown): value is BuildTarget {
-  return typeof value === "string" && (BUILD_TARGETS as readonly string[]).includes(value);
-}
-
-export interface ExclaveRecord {
-  id: string;
-  name: string;
-  token: string;
-  baseUrl: string;
-  target: BuildTarget;
-  createdAt: string;
-  status: ExclaveStatus;
-  sizeBytes: number;
-  downloads: number;
-  revokedAt?: string;
-  connected: boolean;
-  activeSessions: number;
-  lastSeenAt: string | null;
-  conflictCount: number;
-  lastConflictAt: string | null;
-}
-
-export interface BuildExclaveResponse {
-  exclave: ExclaveRecord;
-  fileName: string;
-}
+/** A sha256 hex digest, as stored and compared for certificates and pins. */
+export const SHA256_HEX_LENGTH = 64;
+export const SHA256_HEX_RE = new RegExp(`^[0-9a-f]{${SHA256_HEX_LENGTH}}$`);
 
 export interface ExclavePresence {
   connected: boolean;

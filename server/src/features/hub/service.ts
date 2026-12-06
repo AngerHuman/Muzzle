@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { AdminEvent } from "@muzzle/protocol";
 import type { ServerConfig } from "../../core/config";
 import { currentContext } from "../../core/context";
 import {
@@ -137,7 +138,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     this.broadcast({ type: "exclave.deleted", exclaveId });
   }
 
-  broadcast(payload: unknown): void {
+  broadcast(payload: AdminEvent): void {
     for (const [channel] of Array.from(this.adminChannels)) {
       if (!channel.send(payload)) this.evictChannel(channel);
     }

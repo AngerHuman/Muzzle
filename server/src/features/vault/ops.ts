@@ -1,20 +1,43 @@
 import type { Database } from "bun:sqlite";
+import {
+  FIELD_RE,
+  MAX_ARGS,
+  MAX_COMMAND_LENGTH,
+  MAX_INT31,
+  MAX_LIST_ENTRIES,
+  MAX_OP_ID,
+} from "@muzzle/protocol";
+import {
+  Custom,
+  IsArrayOf,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+  Transform,
+} from "@muzzle/validator";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { recentInWindow } from "../../core/ratelimit";
-import { isRecord } from "../../core/validation";
+import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFromVault, type VaultFailure } from "./read-model";
 
 const EXCLAVE_PROTOCOL_VERSION = 1;
-const MAX_OP_ID = 2 ** 31 - 1;
-const MAX_LIST_ENTRIES = 100;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
-const FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/;
-const MAX_COMMAND_LENGTH = 1024;
-const MAX_ARGS = 128;
+/** Paging offset cap — the same 2^31-1 window as op ids. */
+
+/**
+ * Ops answer a malformed frame with a fixed `bad_request` and no field detail
+ * (the exclave is not trusted with a schema oracle), so these messages exist
+ * only to make a unit-test failure readable.
+ */
 
 export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
@@ -62,6 +85,13 @@ interface OpContext {
 
 type OpWindows = Map<string, number[]>;
 
+/**
+ * Frame admission stays hand-written, unlike the per-method params: an error
+ * frame echoes `opId` as `null` when it is unusable but echoes the valid id
+ * when only `method`/`params` are malformed, so admission has to report *which
+ * half was usable*. A DTO plus `compile()` returns nothing on failure, so it
+ * cannot express that split without a second validating pass per frame.
+ */
 function parseOpId(raw: unknown): number | null {
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
     ? raw
@@ -199,38 +229,59 @@ function sendRevealFailure(conn: OpsPeer, opId: number, failure: VaultFailure): 
   }
 }
 
-function parsePagingParam(value: unknown, min: number, max: number): number | undefined | null {
-  if (value === undefined) return undefined;
-  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
-    ? value
-    : null;
+/** `secrets.list` params: absent means default, anything else must be in range. */
+class ListParamsDto {
+  @Max(MAX_LIST_ENTRIES)
+  @Min(1)
+  @IsInt()
+  @IsOptional()
+  limit?: number;
+
+  @Max(MAX_INT31)
+  @Min(0)
+  @IsInt()
+  @IsOptional()
+  offset?: number;
+
+  static readonly validator = compileDto(ListParamsDto);
 }
 
-function parseFieldParam(value: unknown): string | undefined | null {
-  if (value === undefined) return undefined;
-  return typeof value === "string" && FIELD_RE.test(value) ? value : null;
+/**
+ * The envelope `secrets.get` and `secrets.inject` share. `key` goes through
+ * `parseSecretKey` — the same rule REST uses, including its trim — and the
+ * transform output (`string | null`) is what `@IsString` rejects, so ops and
+ * REST cannot drift apart.
+ */
+class SecretParamsDto {
+  @IsString()
+  @Transform(parseSecretKey)
+  key: string;
+
+  @Matches(FIELD_RE)
+  @IsOptional()
+  field?: string;
+
+  static readonly validator = compileDto(SecretParamsDto);
 }
 
-function isValidEnvVar(value: unknown): value is string {
-  return typeof value === "string" && ENV_VAR_RE.test(value);
-}
+const isUnpadded = (value: unknown): boolean => typeof value === "string" && value.trim() === value;
 
-function isValidCommand(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= MAX_COMMAND_LENGTH &&
-    value.trim() === value
-  );
-}
+/** `secrets.inject` adds the exec envelope the hub gates on. */
+class InjectParamsDto extends SecretParamsDto {
+  @Matches(ENV_VAR_RE)
+  envVar: string;
 
-function isValidArgs(value: unknown): value is string[] | undefined {
-  if (value === undefined) return true;
-  return (
-    Array.isArray(value) &&
-    value.length <= MAX_ARGS &&
-    value.every((entry) => typeof entry === "string")
-  );
+  // A command is executed as-is, so padding is a client bug, not a path to trim.
+  @Custom(isUnpadded)
+  @MaxLength(MAX_COMMAND_LENGTH)
+  @IsNotEmpty()
+  command: string;
+
+  @IsArrayOf("string", { maxSize: MAX_ARGS })
+  @IsOptional()
+  args?: string[];
+
+  static override readonly validator = compileDto(InjectParamsDto);
 }
 
 async function opSecretsList(
@@ -238,20 +289,15 @@ async function opSecretsList(
   ctx: OpContext,
   config: ServerConfig,
 ): Promise<OpOutcome> {
-  const limit = parsePagingParam(ctx.params.limit, 1, MAX_LIST_ENTRIES);
-  const offset = parsePagingParam(ctx.params.offset, 0, MAX_OP_ID);
-  if (limit === null || offset === null) {
-    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
-  }
-  return sendOpOk(ctx.conn, ctx.opId, listVault(db, { limit, offset }, config.opsFrameBytes));
+  const params = ListParamsDto.validator.validate(ctx.params);
+  if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
+  return sendOpOk(ctx.conn, ctx.opId, listVault(db, params.value, config.opsFrameBytes));
 }
 
 async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
-  const key = parseSecretKey(ctx.params.key);
-  const field = parseFieldParam(ctx.params.field);
-  if (key === null || field === null) {
-    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
-  }
+  const params = SecretParamsDto.validator.validate(ctx.params);
+  if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
+  const { key, field } = params.value;
   const revealed = await revealFromVault(
     db,
     ctx.registry,
@@ -266,25 +312,18 @@ async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
 }
 
 async function opSecretsInject(db: Database, ctx: OpContext): Promise<OpOutcome> {
-  const { key, envVar, command, args, field } = ctx.params;
-  const parsedKey = parseSecretKey(key);
-  const parsedField = parseFieldParam(field);
-  if (
-    parsedKey === null ||
-    parsedField === null ||
-    !isValidEnvVar(envVar) ||
-    !isValidCommand(command) ||
-    !isValidArgs(args)
-  ) {
-    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
-  }
+  const params = InjectParamsDto.validator.validate(ctx.params);
+  if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
+  // `args` is validated but not forwarded: the hub gates on the command, the
+  // exclave builds the argv.
+  const { key, command, field } = params.value;
   const revealed = await revealFromVault(
     db,
     ctx.registry,
-    parsedKey,
+    key,
     "inject",
     command,
-    parsedField,
+    field,
     ctx.flight,
   );
   if ("error" in revealed) return sendRevealFailure(ctx.conn, ctx.opId, revealed);

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { AdminEvent } from "@muzzle/protocol";
 import { HttpError } from "../../core/errors";
 import { json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
@@ -12,7 +13,7 @@ import {
 } from "./service";
 
 export interface ExternalEvents {
-  broadcast(payload: unknown): void;
+  broadcast(payload: AdminEvent): void;
 }
 
 export interface ExternalRouteDeps {

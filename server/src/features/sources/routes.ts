@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { AdminEvent } from "@muzzle/protocol";
 import { HttpError } from "../../core/errors";
 import { readJsonObject } from "../../core/http/body";
 import { json } from "../../core/http/response";
@@ -19,7 +20,7 @@ import { describeSourceKinds } from "./specs";
 import { validateSourceCreate, validateSourcePatch } from "./validation";
 
 export interface SourceEvents {
-  broadcast(payload: unknown): void;
+  broadcast(payload: AdminEvent): void;
 }
 
 export interface SourceRouteDeps {

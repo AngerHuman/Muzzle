@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { act, useState } from "react";
+import { json, settle } from "../../test/fixtures";
 import { cleanup, render, submitFormAsync, type } from "../../test/render";
 import type { SourceKindDescriptor } from "../shared/types";
 import { AddSourceDialog } from "./AddSourceDialog";
@@ -10,16 +11,6 @@ afterEach(() => {
   cleanup();
   globalThis.fetch = realFetch;
 });
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
-
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
 
 const KIND: SourceKindDescriptor = {
   kind: "vaultwarden",
