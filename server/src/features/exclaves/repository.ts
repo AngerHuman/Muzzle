@@ -23,13 +23,6 @@ export function getExclaveRowByName(db: Database, name: string): ExclaveRow | un
   );
 }
 
-export function getExclaveRowByTokenHash(db: Database, tokenHash: string): ExclaveRow | undefined {
-  return (
-    (db.query(`${EXCLAVE_SELECT} WHERE token_hash = ?`).get(tokenHash) as ExclaveRow | null) ??
-    undefined
-  );
-}
-
 /** mTLS lookup: the exclave TCP transport identifies peers by certificate fingerprint. */
 export function getExclaveRowByCertFingerprint(
   db: Database,

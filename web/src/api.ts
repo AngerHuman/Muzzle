@@ -221,7 +221,7 @@ export function createSecret(draft: SecretDraft): Promise<SecretRecord> {
 /**
  * Edit a secret. `bound` marks a secret whose value lives in an external
  * source: the body then carries policies only, because the server strips
- * `value`/`data`/`type` on those rows anyway (docs/adapters.md §6).
+ * `value`/`data`/`type` on those rows anyway (docs/protocol-v1.md, Ops v1).
  */
 export function updateSecret(
   id: string,

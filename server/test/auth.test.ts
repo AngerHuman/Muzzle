@@ -153,6 +153,18 @@ describe("health and authentication", () => {
     expect(await response.json()).toEqual({ error: "Password is required." });
   });
 
+  test("a non-string or empty password returns 400, never 401", async () => {
+    for (const password of ["", 0, null, true, ["test"], { value: "test" }]) {
+      const response = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Password is required." });
+    }
+  });
+
   test("malformed JSON returns 400", async () => {
     const response = await fetch(`${ctx.baseUrl}/api/auth/login`, {
       method: "POST",
@@ -282,6 +294,18 @@ describe("pairing codes", () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: "Pairing code is required." });
+  });
+
+  test("a non-string or empty pairing code returns 400, never 401", async () => {
+    for (const code of ["", 0, null, true, ["000000"], { code: "000000" }]) {
+      const response = await fetch(`${ctx.baseUrl}/api/auth/pair/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Pairing code is required." });
+    }
   });
 
   test("a cross-origin redeem is blocked (login CSRF)", async () => {

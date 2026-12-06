@@ -6,6 +6,8 @@
     "lib": ["ESNext"],
 
     "strict": true,
+    // DTO classes are populated by @muzzle/validator at validation time, not in constructors.
+    "strictPropertyInitialization": false,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,

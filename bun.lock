@@ -19,9 +19,16 @@
     },
     "e2e": {
       "name": "@muzzle/e2e",
+      "dependencies": {
+        "@muzzle/protocol": "workspace:*",
+      },
     },
     "packages/protocol": {
       "name": "@muzzle/protocol",
+      "version": "0.0.0",
+    },
+    "packages/validator": {
+      "name": "@muzzle/validator",
       "version": "0.0.0",
     },
     "scripts": {
@@ -34,12 +41,14 @@
       "name": "@muzzle/server",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
+        "@muzzle/validator": "workspace:*",
       },
     },
     "web": {
       "name": "@muzzle/web",
       "version": "0.1.0",
       "dependencies": {
+        "@muzzle/protocol": "workspace:*",
         "react": "^19",
         "react-dom": "^19",
       },
@@ -94,6 +103,8 @@
     "@muzzle/scripts": ["@muzzle/scripts@workspace:scripts"],
 
     "@muzzle/server": ["@muzzle/server@workspace:server"],
+
+    "@muzzle/validator": ["@muzzle/validator@workspace:packages/validator"],
 
     "@muzzle/web": ["@muzzle/web@workspace:web"],
 

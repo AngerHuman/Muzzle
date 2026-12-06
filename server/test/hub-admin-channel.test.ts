@@ -58,7 +58,7 @@ describe("hub admin channel failures", () => {
       expect(channel.types()).toEqual(["snapshot"]);
 
       channel.sendOk = false;
-      hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
+      hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
 
       // Honest death: closed with a code, not silently dropped from the map
       // while the socket keeps answering keepalives.
@@ -74,7 +74,7 @@ describe("hub admin channel failures", () => {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
       channel.sendOk = false;
-      hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
+      hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
       expect(channel.closed).not.toBeNull();
 
       // Client survived the close race and asks anyway: the re-armed state
@@ -96,7 +96,7 @@ describe("hub admin channel failures", () => {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
       channel.sendOk = false;
-      hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
+      hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
 
       channel.frames = [];
       channel.sendOk = true;
@@ -218,7 +218,7 @@ describe("hub admin channel failures", () => {
       const channel = new FakeAdminChannel();
       hub.subscribe(channel);
       channel.sendOk = false;
-      hub.broadcast({ type: "exclave.connected", exclaveId: "ex_1" });
+      hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
       expect(channel.closed).not.toBeNull();
 
       channel.frames = [];

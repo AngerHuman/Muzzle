@@ -1,27 +1,19 @@
-export interface SecretModes {
-  plain: boolean;
-  inject: boolean;
-  rest: boolean;
-}
+import {
+  ALL_SECRET_FIELD_NAMES,
+  FIELD_RE,
+  SECRET_FIELD_NAMES_BY_TYPE,
+  SECRET_TYPES,
+  type SecretType,
+  type UriMatch,
+} from "@muzzle/protocol";
 
-/**
- * Vaultwarden-style typed payloads (Bitwarden cipher types). Every secret
- * carries exactly one `type` and one `data` object shaped by that type — the
- * single source of truth for the payload. There is no "primary" field: only
- * the single-field types (text, note) have an implicit `value` field; multi-
- * field types (login, card) require the caller to name the field explicitly.
- */
-export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
-export type SecretType = (typeof SECRET_TYPES)[number];
+export type { SecretModes, SecretRecord, SecretType, UriMatch } from "@muzzle/protocol";
+export { ALL_SECRET_FIELD_NAMES, SECRET_TYPES, URI_MATCHES } from "@muzzle/protocol";
 
 /** Row values may predate the enum or come from outside: keep known types, fall back otherwise. */
 export function asSecretType(value: string, fallback: SecretType): SecretType {
   return (SECRET_TYPES as readonly string[]).includes(value) ? (value as SecretType) : fallback;
 }
-
-/** Bitwarden UriMatchType strategies for login entries (0=default … 5=never). */
-export const URI_MATCHES = ["default", "host", "startsWith", "exact", "regex", "never"] as const;
-export type UriMatch = (typeof URI_MATCHES)[number];
 
 export interface LoginUri {
   uri: string;
@@ -49,20 +41,7 @@ export type SecretData =
     };
 
 /** Every field a type can carry, in stable order — drives `secrets.list` metadata. */
-export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = {
-  text: ["value"],
-  note: ["value"],
-  // A bound item whose provider type is not in this vocabulary: its readable
-  // fields come from the binding's presence map, never from a local list.
-  custom: [],
-  login: ["username", "password", "totp", "uris"],
-  card: ["cardholderName", "brand", "number", "expMonth", "expYear", "code"],
-};
-
-/** Every field name any type may carry — the closed vocabulary. */
-export const ALL_SECRET_FIELD_NAMES: ReadonlySet<string> = new Set(
-  Object.values(SECRET_FIELD_NAMES).flat(),
-);
+export const SECRET_FIELD_NAMES: Record<SecretType, readonly string[]> = SECRET_FIELD_NAMES_BY_TYPE;
 
 /**
  * A field name that may be stored in a binding's presence map at all: a plain
@@ -71,7 +50,7 @@ export const ALL_SECRET_FIELD_NAMES: ReadonlySet<string> = new Set(
  */
 export function isSafeFieldName(name: string): boolean {
   if (name === "uris") return false;
-  if (!/^[A-Za-z0-9_.-]{1,64}$/u.test(name)) return false;
+  if (!FIELD_RE.test(name)) return false;
   return !(name in Object.prototype);
 }
 
@@ -124,26 +103,6 @@ export function parseStoredData(row: Pick<SecretRow, "type" | "data">): {
     // fall through to the corrupt branch
   }
   return { data: { type: "text", value: "" }, corrupt: true };
-}
-
-export interface SecretRecord {
-  id: string;
-  key: string;
-  type: SecretType;
-  /** Set only when the stored `data` blob is unreadable or type-mismatched. */
-  corrupt?: boolean;
-  /** Per-field view of `data`: sensitive fields masked, the rest verbatim. */
-  maskedFields: Record<string, unknown>;
-  modes: SecretModes;
-  allowedDomains: string[];
-  allowedBins: string[];
-  /**
-   * Non-secret annotation stored in plaintext (e.g. the host an API key
-   * belongs to, `http://192.0.2.10:8096`). Never masked, shown in REST
-   * records and in `secrets.list` summaries when non-empty.
-   */
-  note: string;
-  updatedAt: string;
 }
 
 /** Policy row from `secrets` — never carries a value payload. */

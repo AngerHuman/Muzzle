@@ -1,37 +1,61 @@
-export type ExclaveStatus = "active" | "revoked";
+import {
+  type BuildTarget,
+  DEFAULT_SOURCE_MODES,
+  type ExclaveRecord,
+  type ExclaveSession,
+  FIELD_EMPTY,
+  FIELD_PRESENT,
+  type OpLogEntry,
+  BUILD_TARGETS as PROTOCOL_BUILD_TARGETS,
+  SECRET_FIELDS_BY_TYPE,
+  SECRET_TYPES,
+  type SecretModes,
+  type SecretRecord,
+  type SecretType,
+  type SourceKindDescriptor,
+  type SourceRecord,
+} from "@muzzle/protocol";
 
-export interface ExclaveRecord {
-  id: string;
-  name: string;
-  token: string;
-  baseUrl: string;
-  target: BuildTarget;
-  createdAt: string;
-  status: ExclaveStatus;
-  sizeBytes: number;
-  downloads: number;
-  revokedAt?: string;
-  /** Live presence reported by the hub; absent only in older API responses. */
-  connected?: boolean;
-  activeSessions?: number;
-  lastSeenAt?: string | null;
-  conflictCount?: number;
-  lastConflictAt?: string | null;
-}
+// Types and values that are only passed through: re-export straight from the
+// protocol package instead of importing them into this module.
+export type {
+  AdminEvent,
+  AdminReqId,
+  BuildExclaveInput,
+  BuildExclaveResponse,
+  ExclaveStatus,
+  LoginResponse,
+  OpLogStatus,
+  SecretFreshness,
+  SecretOrigin,
+  SessionUser,
+  SourceConfigFieldDescriptor,
+} from "@muzzle/protocol";
+export {
+  MAX_FIELD_BYTES,
+  MAX_NOTE_BYTES,
+  MAX_PORT,
+  MAX_SCOPE_LENGTH as MAX_SCOPE_ITEM_LENGTH,
+  MAX_URI_BYTES,
+  MAX_URIS,
+} from "@muzzle/protocol";
 
-/** One session of an exclave (`GET /api/exclaves/:id/sessions`). */
-export interface ExclaveSession {
-  id: string;
-  exclaveId: string;
-  exclaveName: string;
-  connectedAt: string;
-  disconnectedAt: string | null;
-  lastHeartbeatAt: string;
-  remoteAddr: string | null;
-  userAgent: string | null;
-  closeReason: string | null;
-  durationSeconds: number | null;
-}
+// Imported above and re-exported for consumers of `web/src/shared/types`.
+export {
+  type BuildTarget,
+  DEFAULT_SOURCE_MODES,
+  type ExclaveRecord,
+  type ExclaveSession,
+  FIELD_EMPTY,
+  FIELD_PRESENT,
+  type OpLogEntry,
+  SECRET_TYPES,
+  type SecretModes,
+  type SecretRecord,
+  type SecretType,
+  type SourceKindDescriptor,
+  type SourceRecord,
+};
 
 /** The presence vocabulary the UI derives from a record's live fields. */
 export type ExclavePresenceState = "connected" | "offline" | "revoked";
@@ -71,6 +95,7 @@ export function isExclaveRecord(value: unknown): value is ExclaveRecord {
     typeof row.name === "string" &&
     typeof row.baseUrl === "string" &&
     typeof row.target === "string" &&
+    isBuildTarget(row.target) &&
     typeof row.token === "string" &&
     (row.status === "active" || row.status === "revoked") &&
     typeof row.createdAt === "string" &&
@@ -111,85 +136,6 @@ export function isExclaveSession(value: unknown): value is ExclaveSession {
   );
 }
 
-/** Client-chosen correlation id, echoed by the answering frame. */
-export type AdminReqId = string | number;
-
-/** Events pushed by the admin hub over `GET /ws/admin` (cookie-authenticated). */
-export type AdminEvent =
-  | {
-      type: "snapshot";
-      stats: unknown;
-      exclaves: ExclaveRecord[];
-      sessions: unknown[];
-      /** Present when this snapshot answers a `resync`. */
-      reqId?: AdminReqId;
-    }
-  | { type: "exclave.created"; exclave: ExclaveRecord }
-  | { type: "exclave.connected"; exclave: ExclaveRecord; session: ExclaveSession }
-  | { type: "exclave.disconnected"; exclave: ExclaveRecord; session: ExclaveSession }
-  | { type: "exclave.deleted"; exclaveId: string }
-  /** Live tail row delivered to channels whose `logs.watch` filter matches. */
-  | { type: "logs.entry"; entry: OpLogEntry }
-  | {
-      type: "session.conflict";
-      exclave: ExclaveRecord;
-      remoteAddr: string | null;
-      occurredAt: string;
-    }
-  | { type: "exclave.revoked"; exclave: ExclaveRecord }
-  // Secret mutations: the exclaves page ignores them, but they are part of
-  // the frozen admin contract (docs/protocol-v1.md, "Admin") — the union
-  // must stay complete so exhaustiveness checks keep meaning something.
-  | { type: "secret.created"; secret: unknown }
-  | { type: "secret.updated"; secret: unknown }
-  | { type: "secret.deleted"; secret: unknown }
-  /** Answers to admin request frames; errors never close the socket. */
-  | {
-      type: "admin.error";
-      for: string;
-      code: "bad_request" | "rate_limited";
-      message: string;
-      /** Echo of the request's reqId, when it carried a usable one. */
-      reqId?: AdminReqId;
-    }
-  | { type: "pong"; ts: number | null; serverTime: string };
-
-export interface BuildExclaveInput {
-  name: string;
-  baseUrl: string;
-  port: number;
-  target: BuildTarget;
-}
-
-export interface BuildExclaveResponse {
-  exclave: ExclaveRecord;
-  fileName: string;
-}
-
-export type OpLogStatus = "ok" | "err";
-
-/**
- * One row of the server's `ops_log`: an ops request an exclave made (request side
- * only). History is kept for 30 days (up to 1 GB) per exclave.
- */
-export interface OpLogEntry {
-  id: number;
-  ts: string;
-  exclaveId: string;
-  exclaveName: string | null;
-  sessionId: string | null;
-  /** `opId` exactly as the exclave sent it (`null` when absent). */
-  opId: number | null;
-  method: string | null;
-  /** `params` exactly as the exclave sent them, as stored text (may be clipped). */
-  params: string | null;
-  /** `true` when the gateway cut `params` to 4 KiB bytes; only its head is kept. */
-  paramsTruncated: boolean;
-  status: OpLogStatus;
-  errorCode: string | null;
-  durationMs: number;
-}
-
 /**
  * Runtime guard for ops-log rows crossing the wire (REST pages and the
  * `logs.entry` tail). Checks every field the logs table dereferences; a row
@@ -220,12 +166,6 @@ export function isOpLogEntry(value: unknown): value is OpLogEntry {
   );
 }
 
-export interface SecretModes {
-  plain: boolean;
-  inject: boolean;
-  rest: boolean;
-}
-
 /**
  * The three access modes in display order, with the one sentence each surface
  * shows for them: the picker in the secret form, and the legend and filter
@@ -239,9 +179,6 @@ export const SECRET_MODE_OPTIONS: { key: keyof SecretModes; label: string; descr
     { key: "inject", label: "Inject", description: "Passed to a subprocess environment" },
     { key: "rest", label: "REST", description: "Request is executed by the gateway" },
   ];
-
-export const SECRET_TYPES = ["text", "login", "card", "note", "custom"] as const;
-export type SecretType = (typeof SECRET_TYPES)[number];
 
 export const SECRET_TYPE_LABELS: Record<SecretType, string> = {
   text: "Text",
@@ -270,50 +207,57 @@ export interface SecretFieldDef {
   mono?: boolean;
 }
 
-export const SECRET_FIELDS: Record<SecretType, SecretFieldDef[]> = {
-  text: [{ name: "value", label: "Value", secret: true, required: true, placeholder: "sk-…" }],
-  note: [{ name: "value", label: "Note", secret: true, required: true }],
+/** Console presentation per form field: labels, placeholders and mono rendering. */
+const FIELD_UI: Record<
+  SecretType,
+  readonly { name: string; label: string; placeholder?: string; mono?: boolean }[]
+> = {
+  text: [{ name: "value", label: "Value", placeholder: "sk-…" }],
+  note: [{ name: "value", label: "Note" }],
   login: [
     { name: "username", label: "Username", placeholder: "alice@example.com", mono: true },
-    { name: "password", label: "Password", secret: true, required: true },
-    { name: "totp", label: "TOTP secret", secret: true, mono: true },
+    { name: "password", label: "Password" },
+    { name: "totp", label: "TOTP secret", mono: true },
   ],
   custom: [],
   card: [
-    { name: "number", label: "Card number", secret: true, required: true, mono: true },
+    { name: "number", label: "Card number", mono: true },
     { name: "cardholderName", label: "Cardholder" },
     { name: "brand", label: "Brand", placeholder: "visa" },
     { name: "expMonth", label: "Exp. month", placeholder: "08" },
     { name: "expYear", label: "Exp. year", placeholder: "2030" },
-    { name: "code", label: "Security code", secret: true, mono: true },
+    { name: "code", label: "Security code", mono: true },
   ],
 };
+
+/**
+ * The form fields per secret type: names, masking and requiredness come from
+ * the protocol's field dictionary; labels, placeholders and mono rendering are
+ * console presentation. `uris` is not an input — the dialog edits it apart.
+ */
+export const SECRET_FIELDS: Record<SecretType, SecretFieldDef[]> = (() => {
+  const out = {} as Record<SecretType, SecretFieldDef[]>;
+  for (const type of SECRET_TYPES) {
+    out[type] = FIELD_UI[type].map((ui) => {
+      const spec = SECRET_FIELDS_BY_TYPE[type].find((field) => field.name === ui.name);
+      return { ...ui, secret: spec?.sensitive, required: spec?.required };
+    });
+  }
+  return out;
+})();
 
 /** Fields the server requires to be non-empty on create (validation parity). */
 export function requiredFieldsFor(type: SecretType): string[] {
   return SECRET_FIELDS[type].filter((field) => field.required).map((field) => field.name);
 }
 
-/** Where the canonical value of a secret lives. */
-export type SecretOrigin = "local" | "external";
-
-/**
- * How the value the gateway can serve was obtained. `cache` is a copy taken at
- * the last sync, `op` means the value is read from the source on every op, and
- * `local` is the payload in SQLite (docs/adapters.md §8).
- */
-export type SecretFreshness =
-  | { mode: "local" }
-  | { mode: "cache"; syncedAt: string | null }
-  | { mode: "op" };
-
 /**
  * What a bound secret sends instead of a value: presence only. The server never
  * returns an external value to the browser, so a field is either present
  * upstream or empty — never the secret itself.
  */
-export const BOUND_FIELD_PRESENT = "<REDACTED>";
-export const BOUND_FIELD_ABSENT = "EMPTY";
+export const BOUND_FIELD_PRESENT = FIELD_PRESENT;
+export const BOUND_FIELD_ABSENT = FIELD_EMPTY;
 
 /**
  * True for the markers above: they stand in for a value the browser must never
@@ -321,70 +265,6 @@ export const BOUND_FIELD_ABSENT = "EMPTY";
  */
 export function isBoundFieldMarker(value: string): boolean {
   return value === BOUND_FIELD_PRESENT || value === BOUND_FIELD_ABSENT;
-}
-
-export interface SecretRecord {
-  id: string;
-  key: string;
-  type: SecretType;
-  /** Set only when the stored payload is unreadable or type-mismatched. */
-  corrupt?: boolean;
-  /**
-   * Per-field view of the payload: sensitive fields masked, the rest verbatim.
-   * For a bound secret it is derived from presence upstream, so a sensitive
-   * field holds `BOUND_FIELD_PRESENT` or `BOUND_FIELD_ABSENT`, never a value.
-   */
-  maskedFields: Record<string, unknown>;
-  /**
-   * Live presence projection of a bound secret: field name →
-   * `BOUND_FIELD_PRESENT` or `BOUND_FIELD_ABSENT`, sent by the vault
-   * read-model enricher next to an empty `maskedFields` (the payload lives
-   * upstream). Local records omit it and keep markers, if any, in
-   * `maskedFields`; readers should fall back to `maskedFields`.
-   */
-  fields?: Record<string, string>;
-  /**
-   * URIs at the wire top level, projected by the vault read-model enricher.
-   * Only bound secrets carry this field: their `maskedFields` is empty (the
-   * payload lives in the external source), so their synced URIs arrive here.
-   * Local secrets keep URIs inside `maskedFields.uris` instead.
-   */
-  uris?: Array<{ uri: string; match: string }>;
-  modes: SecretModes;
-  allowedDomains: string[];
-  allowedBins: string[];
-  /** Non-secret annotation (e.g. the host an API key belongs to), plaintext. */
-  note: string;
-  updatedAt: string;
-  /**
-   * Provenance, all of it optional: a server that predates external sources
-   * sends none of these fields, and such a record is local (`isBoundSecret`).
-   */
-  origin?: SecretOrigin;
-  /** Name of the owning source; null or absent for a local secret. */
-  source?: string | null;
-  /** Reference of the item inside the source (an id or path, never a value). */
-  externalRef?: string | null;
-  freshness?: SecretFreshness;
-  /** `false` when the owning source is disabled. */
-  sourceEnabled?: boolean;
-  /** `false` when the source cannot read the item right now (locked vault, auth). */
-  decryptable?: boolean;
-  /** Set when the upstream item sits in the source's trash. */
-  externalDeletedAt?: string | null;
-  /**
-   * Imported but not servable: the item's metadata is insufficient. A later
-   * sync that brings the metadata clears it; the value is never the reason.
-   */
-  pending?: boolean;
-  /** Why the item is pending; present only when `pending` is true. */
-  pendingReason?: "not_decryptable" | "unknown_type" | "empty_fields";
-  /** The provider's own type name for a `custom` item. */
-  providerItemType?: string | null;
-  /** Set when the source stopped reporting the item; policy is preserved. */
-  missing?: boolean;
-  /** When the item was first observed missing upstream. */
-  missingSince?: string | null;
 }
 
 /**
@@ -533,13 +413,6 @@ export interface SecretPatchBody {
   note?: string;
 }
 
-/** Mirror of the server caps for `uris`/`note` (features/secrets/validation.ts). */
-export const MAX_URIS = 16;
-export const MAX_URI_BYTES = 2048;
-export const MAX_FIELD_BYTES = 64 * 1024;
-export const MAX_SCOPE_ITEM_LENGTH = 255;
-export const MAX_NOTE_BYTES = 4 * 1024;
-
 /**
  * One URI per line (a URI may legitimately contain a comma); a URI that is
  * unchanged from the stored record keeps its stored match strategy.
@@ -617,25 +490,24 @@ export function draftToPolicyPatchBody(draft: SecretDraft): SecretPatchBody {
   };
 }
 
-export interface SessionUser {
-  name: string;
-  role: string;
-}
+/**
+ * Console labels per wire target. `Record<BuildTarget, …>` is exhaustive:
+ * a target the protocol gains without a label here fails the typecheck
+ * instead of silently missing from the build dialog.
+ */
+const TARGET_LABELS: Record<BuildTarget, string> = {
+  "bun-linux-x64": "Linux x64",
+  "bun-linux-arm64": "Linux arm64",
+  "bun-darwin-arm64": "macOS arm64",
+  "bun-darwin-x64": "macOS x64",
+  "bun-windows-x64": "Windows x64",
+};
 
-export interface LoginResponse {
-  user: SessionUser;
-  expiresAt: string;
-}
-
-export const BUILD_TARGETS = [
-  { value: "bun-linux-x64", label: "Linux x64", os: "Linux" },
-  { value: "bun-linux-arm64", label: "Linux arm64", os: "Linux" },
-  { value: "bun-darwin-arm64", label: "macOS arm64", os: "macOS" },
-  { value: "bun-darwin-x64", label: "macOS x64", os: "macOS" },
-  { value: "bun-windows-x64", label: "Windows x64", os: "Windows" },
-] as const;
-
-export type BuildTarget = (typeof BUILD_TARGETS)[number]["value"];
+/** The wire targets with their console labels — driven by the protocol list. */
+export const BUILD_TARGETS = PROTOCOL_BUILD_TARGETS.map((value) => ({
+  value,
+  label: TARGET_LABELS[value],
+}));
 
 export function getTargetLabel(target: string): string {
   return BUILD_TARGETS.find((item) => item.value === target)?.label ?? target;
@@ -646,54 +518,19 @@ export function isBuildTarget(value: string): value is BuildTarget {
 }
 
 /**
- * Driver configuration as `GET /api/sources` exposes it: whatever keys the
- * driver declares, with secret values replaced by `has<Key>` presence flags.
- * The shape belongs to the driver, so the web does not interpret it.
+ * A source's default modes, falling back for older-gateway replies
+ * (the server's `DEFAULT_SOURCE_MODES` lives in `@muzzle/protocol`).
  */
-export type SourceConfigSummary = Record<string, unknown>;
-
-/**
- * Modes a newly imported item of a source receives (server:
- * `DEFAULT_SOURCE_MODES` in features/sources/validation.ts). Inject only —
- * plain and rest are opt-in per source or per secret.
- */
-export const DEFAULT_SOURCE_MODES: SecretModes = { plain: false, inject: true, rest: false };
-
-/** A source's default modes, falling back for older-gateway replies. */
 export function sourceDefaultModes(source: SourceSummary | null): SecretModes {
   return source?.defaultModes ?? DEFAULT_SOURCE_MODES;
 }
 
-/** One external secret source (`GET /api/sources`, admin). */
-export interface SourceSummary {
-  id: string;
-  name: string;
-  /** Driver kind, e.g. `vaultwarden`. */
-  kind: string;
-  baseUrl: string | null;
-  enabled: boolean;
-  /** `false` when the source cannot be read right now (locked vault, auth). */
-  decryptable: boolean;
-  /** Refresh policy of the source: `op` reads on demand, `cache` honours a TTL. */
-  freshness: { mode: string; syncedAt: string | null };
-  refreshTtlMs: number | null;
-  maxConcurrent: number;
-  /** Modes applied to items imported after this point; never retroactive. */
-  defaultModes?: SecretModes;
-  lastError: string | null;
-  /** Name of the environment variable holding the credential, never its value. */
-  credentialRef: string | null;
-  config: SourceConfigSummary;
-  /** Number of items imported from this source; absent in older replies. */
-  bindingCount?: number;
-  /**
-   * Derived server-side: `no_driver` (the build has no driver for `kind`),
-   * `disabled`, `locked`, `degraded`, `unprobed` or `ready`.
-   */
-  status: string;
-  createdAt: string;
-  updatedAt: string;
-}
+/**
+ * One external secret source (`GET /api/sources`, admin) — the protocol wire
+ * record. Older-gateway replies may lack `defaultModes`; `isSourceSummary`
+ * narrows those at runtime and `sourceDefaultModes` falls back.
+ */
+export type SourceSummary = SourceRecord;
 
 /**
  * Runtime guard for source rows crossing the wire. Covers what the table and
@@ -740,33 +577,6 @@ export function isSourceSummary(value: unknown): value is SourceSummary {
     typeof row.config === "object" &&
     row.config !== null
   );
-}
-
-/**
- * One config field as the server describes it. The console renders exactly
- * these fields instead of coding a provider's shape into the SPA, so a new
- * provider shows up with no web change.
- */
-export interface SourceConfigFieldDescriptor {
-  name: string;
-  type: "string" | "email" | "env" | "secret" | "int" | "enum";
-  required: boolean;
-  min?: number;
-  max?: number;
-  maxLength?: number;
-  values?: string[];
-  label: string;
-  hint?: string;
-}
-
-export interface SourceKindDescriptor {
-  kind: string;
-  requiresBaseUrl: boolean;
-  config: {
-    fields: SourceConfigFieldDescriptor[];
-    together: string[][];
-    atLeastOneOf: string[];
-  };
 }
 
 /**

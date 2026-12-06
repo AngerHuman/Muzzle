@@ -12,7 +12,7 @@ import { type AppContext, appContext, newRequestId } from "../../core/context";
 import { normalizeFingerprint } from "../../core/tls";
 import { parseWsPayload } from "../../core/ws";
 import type { Auth } from "../auth";
-import { getExclaveRowByCertFingerprint, touchExclaveSeen } from "../exclaves";
+import { getExclaveRowByCertFingerprint, SHA256_HEX_RE, touchExclaveSeen } from "../exclaves";
 import type { ExclaveConnection, ExclaveIdentity, ExclaveTransportEvents } from "./ports";
 import type { CloseReason } from "./types";
 
@@ -349,7 +349,7 @@ export class ExclaveTcpTransport {
         const pinsHash =
           payload.type === "pins" &&
           typeof payload.pinsHash === "string" &&
-          /^[0-9a-f]{64}$/.test(payload.pinsHash)
+          SHA256_HEX_RE.test(payload.pinsHash)
             ? payload.pinsHash
             : undefined;
         if (state.exclaveId && pinsHash) {

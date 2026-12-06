@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { FIELD_MARKERS } from "@muzzle/protocol";
 import { insertBindingRow } from "../src/features/external/repository";
 import type { ExclaveOpsDescriptor } from "../src/features/hub";
 import { insertPolicyRow } from "../src/features/secrets";
@@ -196,7 +197,7 @@ function checkResponse(vector: ContractVector, response: unknown, path: string):
       // The list shape: fields carry presence markers only (and only known
       // field names of the type), uris entries carry exactly {uri, match} -
       // a hand-edited blob can not smuggle keys into the response.
-      const markers = new Set(["<REDACTED>", "EMPTY"]);
+      const markers = new Set(FIELD_MARKERS);
       const listing = result as {
         secrets?: Array<{
           type?: string;

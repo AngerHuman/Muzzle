@@ -1,10 +1,10 @@
-import { X509Certificate } from "node:crypto";
 import {
   encodeFrame,
   FRAME_BYE,
   FrameParser,
   FrameTooLarge,
   frameTypeForPayload,
+  WIRE_FRAME_CAP,
 } from "@muzzle/protocol/frame";
 import {
   normalizeFingerprint,
@@ -183,8 +183,6 @@ function classifyClose(
 const STALE_MS_IN_REASON = /(?:^|;)stale_ms=(\d+)(?:;|$)/;
 /** Upper bound for a close-reason stale window; anything larger falls back. */
 const MAX_CLOSE_REASON_STALE_MS = 86_400_000;
-/** Wire-frame cap: inner cap + TLS/frame overhead headroom. */
-const WIRE_FRAME_CAP = 524_288;
 const DEFAULT_LIMITS: ExclaveLimits = {
   maxOpFrameBytes: 131_072,
   maxConcurrentOps: 4,

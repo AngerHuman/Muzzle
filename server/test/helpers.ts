@@ -11,8 +11,10 @@ import {
 } from "@muzzle/protocol/frame";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import type { ServerConfig } from "../src/core/config";
-import type { BuildExclaveResponse, ExclaveRecord } from "../src/features/exclaves";
+import { SESSION_COOKIE } from "../src/features/auth";
+import type { ExclaveRecord } from "../src/features/exclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
+import { buildExclaveWithArtifact } from "./build-exclave";
 
 export interface MockExclaveCredentials {
   exclaveId: string;
@@ -110,7 +112,7 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
       }
       const body = (await response.json()) as { token: string };
       ctx.token = body.token;
-      ctx.cookie = `muzzle_session=${body.token}`;
+      ctx.cookie = `${SESSION_COOKIE}=${body.token}`;
       return ctx.token;
     },
     loginAttempt(password) {
@@ -121,24 +123,10 @@ export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Pro
       });
     },
     async buildMockExclave(name = `exclave-${crypto.randomUUID().slice(0, 8)}`) {
-      const response = await ctx.api("/api/exclaves/build", {
-        method: "POST",
-        body: JSON.stringify({
-          name,
-          baseUrl: "http://127.0.0.1",
-          port,
-          target: "bun-linux-x64",
-        }),
-      });
-      if (response.status !== 201) {
-        throw new Error(`Build failed: ${response.status} ${await response.text()}`);
-      }
-
-      const body = (await response.json()) as BuildExclaveResponse;
-      const artifactResponse = await ctx.api(`/api/exclaves/${body.exclave.id}/download`);
-      if (artifactResponse.status !== 200) {
-        throw new Error(`Download failed: ${artifactResponse.status}`);
-      }
+      const { response: body, artifact: artifactResponse } = await buildExclaveWithArtifact(
+        ctx.api,
+        { name, baseUrl: "http://127.0.0.1", port, target: "bun-linux-x64" },
+      );
 
       const artifact = (await artifactResponse.json()) as {
         runtime: {

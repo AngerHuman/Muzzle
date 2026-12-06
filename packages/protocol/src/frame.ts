@@ -11,6 +11,12 @@
 
 export const FRAME_HEADER_BYTES = 5;
 
+/**
+ * The frame parser cap before the `welcome` limits arrive: the client falls
+ * back to it, the server floors the negotiated cap with it.
+ */
+export const WIRE_FRAME_CAP = 524_288;
+
 export const FRAME_WELCOME = 0x01;
 export const FRAME_OP = 0x02;
 export const FRAME_OK = 0x03;

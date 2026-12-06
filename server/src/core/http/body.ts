@@ -1,4 +1,5 @@
 import { HttpError } from "../errors";
+import { isRecord } from "../validation";
 
 const MAX_BODY_BYTES = 1_000_000;
 
@@ -26,7 +27,7 @@ export async function readJsonObject(req: Request): Promise<Record<string, unkno
     throw new HttpError(400, "Expected a JSON request body.");
   }
 
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new HttpError(400, "Expected a JSON request body.");
   }
 

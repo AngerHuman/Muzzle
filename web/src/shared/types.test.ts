@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { SecretDraft } from "./types";
+import { exclave } from "../../test/fixtures";
+import type { ExclaveRecord, SecretDraft } from "./types";
 import {
   deriveExclavePresence,
   draftToCreateBody,
@@ -123,17 +124,7 @@ describe("build target helpers", () => {
 });
 
 describe("deriveExclavePresence", () => {
-  const base = {
-    id: "ex_1",
-    name: "laptop",
-    token: "ex_live_abcdef1234567890",
-    baseUrl: "http://127.0.0.1:8081",
-    target: "bun-linux-x64" as const,
-    createdAt: "2026-11-20T10:00:00.000Z",
-    status: "active" as const,
-    sizeBytes: 1024,
-    downloads: 0,
-  };
+  const base = exclave({ downloads: 0 });
 
   test("revoked wins over a live connection", () => {
     expect(deriveExclavePresence({ ...base, status: "revoked", connected: true })).toBe("revoked");
@@ -145,7 +136,8 @@ describe("deriveExclavePresence", () => {
   });
 
   test("records without presence fields (older API) read as offline", () => {
-    expect(deriveExclavePresence(base)).toBe("offline");
+    const { connected: _connected, ...olderApi } = base;
+    expect(deriveExclavePresence(olderApi as ExclaveRecord)).toBe("offline");
   });
 });
 

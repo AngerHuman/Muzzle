@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act, useState } from "react";
+import { exclave, json, opLogEntry, settle } from "../../test/fixtures";
 import { renderLive } from "../../test/live";
 import { cleanup, interact } from "../../test/render";
 import {
@@ -20,96 +21,57 @@ afterEach(() => {
 });
 
 const EXCLAVES: ExclaveRecord[] = [
-  {
-    id: "ex_1",
-    name: "laptop",
-    token: "ex_live_abcdef1234567890",
-    baseUrl: "http://127.0.0.1:8081",
-    target: "bun-linux-x64",
-    createdAt: "2026-11-20T10:00:00.000Z",
-    status: "active",
-    sizeBytes: 1024,
-    downloads: 1,
-  },
-  {
+  exclave(),
+  exclave({
     id: "ex_2",
     name: "drone",
     token: "ex_live_ffff000011112222",
     baseUrl: "http://127.0.0.1:8082",
     target: "bun-linux-arm64",
     createdAt: "2026-11-21T10:00:00.000Z",
-    status: "active",
     sizeBytes: 2048,
     downloads: 0,
-  },
+  }),
 ];
 
 const LOGS: OpLogEntry[] = [
-  {
+  opLogEntry({
     id: 30,
-    ts: "2026-11-28T10:01:00.000Z",
-    exclaveId: "ex_1",
-    exclaveName: "laptop",
-    sessionId: "sess-1",
     opId: 42,
     method: "secrets.inject",
     params: '{"key":"worker_pass","command":"worker-daemon","envVar":"WORKER_PASS"}',
-    paramsTruncated: false,
     status: "err",
     errorCode: "mode_forbidden",
-    durationMs: 4,
-  },
-  {
+  }),
+  opLogEntry({
     id: 20,
     ts: "2026-11-28T10:00:45.000Z",
-    exclaveId: "ex_1",
-    exclaveName: "laptop",
-    sessionId: "sess-1",
     opId: 41,
-    method: "secrets.get",
     // Cut by the gateway mid-string, so it is not parseable JSON anymore.
     params: '{"key":"very_long_key_that_makes_the_serialized_payload_run_on',
     paramsTruncated: true,
-    status: "ok",
-    errorCode: null,
     durationMs: 7,
-  },
-  {
+  }),
+  opLogEntry({
     id: 10,
     ts: "2026-11-28T10:00:30.000Z",
-    exclaveId: "ex_1",
     exclaveName: null,
     sessionId: "sess-0",
     opId: 7,
     method: "secrets.list",
-    params: "{}",
-    paramsTruncated: false,
-    status: "ok",
-    errorCode: null,
     durationMs: 2,
-  },
+  }),
 ];
 
 function entry(id: number, overrides: Partial<OpLogEntry> = {}): OpLogEntry {
-  return {
+  return opLogEntry({
     id,
     ts: new Date(Date.parse("2026-11-28T10:00:00.000Z") + id * 1000).toISOString(),
-    exclaveId: "ex_1",
-    exclaveName: "laptop",
-    sessionId: "sess-1",
     opId: id,
     method: "secrets.list",
-    params: "{}",
-    paramsTruncated: false,
-    status: "ok",
-    errorCode: null,
     durationMs: 1,
     ...overrides,
-  };
-}
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
+  });
 }
 
 interface LogsStub {
@@ -174,12 +136,6 @@ function stubLogs(initial: OpLogEntry[] = LOGS): LogsStub {
       return { release: () => release?.() };
     },
   };
-}
-
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
 }
 
 /** Waits for the transport's jittered backoff to open a replacement socket. */

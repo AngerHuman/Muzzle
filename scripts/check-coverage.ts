@@ -4,8 +4,8 @@
  *
  * lcov records are only produced for modules the test run loaded, so the gate
  * asserts something stronger and more stable than a number: every product file
- * under `server/src/**`, `clients/basic/src/**` and `packages/protocol/src/**`
- * has an `SF` record. Files
+ * under `server/src/**`, `clients/basic/src/**`, `packages/protocol/src/**` and
+ * `packages/validator/src/**` has an `SF` record. Files
  * that exist but were never loaded (dead code, missing tests) fail the gate by
  * name. Percentages are printed as advisory output only.
  *
@@ -26,7 +26,12 @@ interface RecordStats {
 const repoRoot = resolve(import.meta.dir, "..");
 const lcovPath = resolve(process.cwd(), process.argv[2] ?? "coverage/lcov.info");
 
-const PRODUCT_ROOTS = ["server/src", "clients/basic/src", "packages/protocol/src"] as const;
+const PRODUCT_ROOTS = [
+  "server/src",
+  "clients/basic/src",
+  "packages/protocol/src",
+  "packages/validator/src",
+] as const;
 const E2E_ONLY = new Set(["clients/basic/src/index.ts"]);
 
 function toPosix(path: string): string {

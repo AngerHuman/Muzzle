@@ -1,4 +1,5 @@
 import { encodeFrame, FRAME_HEADER_BYTES, frameTypeForPayload } from "@muzzle/protocol/frame";
+import { MAX_OP_ID } from "@muzzle/protocol/vocabulary";
 import type { Config } from "../config";
 import type { ExclaveSession } from "../exclave/session";
 import {
@@ -18,7 +19,6 @@ import {
  */
 
 const DEFAULT_OP_TIMEOUT_MS = 10_000;
-const MAX_OP_ID = 2 ** 31 - 1;
 
 interface PendingOp {
   resolve(result: Record<string, unknown>): void;

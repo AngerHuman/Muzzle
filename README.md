@@ -38,23 +38,28 @@ server (HMR) that talks to the real server directly over CORS — see
 | `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)                   |
 | `docs/protocol-v1.md` | HTTP API + admin WS + exclave TCP contract, shared by server, exclave binary and e2e |
 | `web/`                | React SPA console (Vite dev server; built bundles served by server)                  |
+| `packages/protocol/`  | `@muzzle/protocol` — wire vocabulary shared by server, client and e2e (frames, x509) |
+| `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class              |
 
-Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`.
+Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`, `packages/protocol`, `packages/validator`.
 
 ## Commands
 
-| Command                                            | What it does                                     |
-| -------------------------------------------------- | ------------------------------------------------ |
-| `bun run dev:server`                               | server with `--watch`                            |
-| `bun run dev:web`                                  | Vite dev server for the console (with HMR)       |
-| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions      |
-| `bun test`                                         | unit + integration suite (300 tests)             |
-| `bun run test:e2e`                                 | 8 scenarios: compiled binary ↔ real server, ~3 s |
-| `bun run typecheck`                                | all five workspaces                              |
-| `bun run check`                                    | Biome                                            |
-| `bun run bench:server`                             | 22-check black-box contract bench                |
-| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)   |
-| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e  |
+| Command                                            | What it does                                    |
+| -------------------------------------------------- | ----------------------------------------------- |
+| `bun run dev:server`                               | server with `--watch`                           |
+| `bun run dev:web`                                  | Vite dev server for the console (with HMR)      |
+| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions     |
+| `bun test`                                         | unit + integration suite                        |
+| `bun run test:e2e`                                 | compiled binary ↔ real server                   |
+| `bun run typecheck`                                | all seven workspaces                            |
+| `bun run check`                                    | Biome                                           |
+| `bun run bench:server`                             | 30-check black-box contract bench               |
+| `bun run pair`                                     | issue a one-time web console pairing code       |
+| `bun run build:client`                             | compile the exclave binary (`clients/basic`)    |
+| `bun run build:web`                                | build the SPA production bundles                |
+| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)  |
+| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e |
 
 ## Terminology
 

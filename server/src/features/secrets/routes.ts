@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { AdminEvent } from "@muzzle/protocol";
 import { readJsonObject } from "../../core/http/body";
 import { empty, errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
@@ -11,12 +12,12 @@ import {
   updateSecret,
   updateSecretPolicy,
 } from "./service";
-import type { SecretType } from "./types";
+import { asSecretType } from "./types";
 import { validateSecretCreate, validateSecretPatch } from "./validation";
 
 export interface SecretEvents {
   /** Admin broadcast; the route names the event, the hub fans it out. */
-  broadcast(payload: unknown): void;
+  broadcast(payload: AdminEvent): void;
 }
 
 export interface SecretRouteDeps {
@@ -64,7 +65,7 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
           422,
         );
       }
-      const patch = validateSecretPatch(body, row.type as SecretType, {
+      const patch = validateSecretPatch(body, asSecretType(row.type, "text"), {
         external: row.data === null,
       });
       const record =

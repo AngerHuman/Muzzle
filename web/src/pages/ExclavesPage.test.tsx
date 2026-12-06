@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act } from "react";
+import { exclave, exclaveSession } from "../../test/fixtures";
 import { renderLive } from "../../test/live";
 import { cleanup, interact } from "../../test/render";
 import {
@@ -13,39 +14,14 @@ import { ExclavesPage } from "./ExclavesPage";
 
 const realFetch = globalThis.fetch;
 
-function exclave(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
-  return {
-    id: "ex_1",
-    name: "laptop",
-    token: "ex_live_abcdef1234567890",
-    baseUrl: "http://127.0.0.1:8081",
-    target: "bun-linux-x64",
-    createdAt: "2026-11-20T10:00:00.000Z",
-    status: "active",
-    sizeBytes: 1024,
-    downloads: 1,
-    connected: true,
-    activeSessions: 1,
-    lastSeenAt: "2026-11-27T09:00:00.000Z",
-    conflictCount: 0,
-    lastConflictAt: null,
-    ...overrides,
-  };
-}
-
 const SESSIONS: ExclaveSession[] = [
-  {
+  exclaveSession({
     id: "se_1",
-    exclaveId: "ex_1",
-    exclaveName: "laptop",
     connectedAt: "2026-11-27T08:00:00.000Z",
-    disconnectedAt: null,
     lastHeartbeatAt: "2026-11-27T09:00:00.000Z",
     remoteAddr: "10.0.0.4",
     userAgent: null,
-    closeReason: null,
-    durationSeconds: null,
-  },
+  }),
 ];
 
 function mockFetch(payloads: Record<string, unknown>): string[] {

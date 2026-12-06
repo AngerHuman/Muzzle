@@ -103,4 +103,66 @@ describe("op request forms", () => {
     expect(frame.details?.maxBytes).toBe(max);
     expect(frame.opId).toBeNull();
   });
+
+  test("list paging is limit 1..512 and offset 0..2^31-1, absent means default", async () => {
+    const connection = await connect();
+
+    for (const [opId, params] of [
+      [1, { limit: 100 }],
+      [2, { limit: 512 }],
+      [3, { offset: 0 }],
+      [4, { offset: 2 ** 31 - 1 }],
+    ] as const) {
+      sendOp(connection, opId, "secrets.list", params);
+      expect((await opResponse<OkFrame>(connection, opId)).type).toBe("ok");
+    }
+
+    for (const [opId, params] of [
+      [5, { limit: 513 }],
+      [6, { limit: 0 }],
+      [7, { limit: 1.5 }],
+      [8, { limit: null }],
+      [9, { offset: 2 ** 31 }],
+      [10, { offset: -1 }],
+    ] as const) {
+      sendOp(connection, opId, "secrets.list", params);
+      expect((await opResponse<ErrFrame>(connection, opId)).code).toBe("bad_request");
+    }
+  });
+
+  test("field, envVar, command and args shapes are checked before any lookup", async () => {
+    const connection = await connect();
+
+    // A well-shaped field reaches the reveal, so the answer is about the key.
+    sendOp(connection, 1, "secrets.get", { key: "definitely_absent", field: "a.b-c_1" });
+    expect((await opResponse<ErrFrame>(connection, 1)).code).toBe("not_found");
+
+    for (const [opId, field] of [
+      [2, "no spaces"],
+      [3, "x".repeat(65)],
+    ] as const) {
+      sendOp(connection, opId, "secrets.get", { key: "definitely_absent", field });
+      expect((await opResponse<ErrFrame>(connection, opId)).code).toBe("bad_request");
+    }
+
+    for (const [opId, params] of [
+      [4, { key: "k", envVar: "", command: "sh" }],
+      [5, { key: "k", envVar: "A".repeat(257), command: "sh" }],
+      [6, { key: "k", envVar: "OK", command: " sh" }],
+      [7, { key: "k", envVar: "OK", command: "sh", args: "sh" }],
+      [8, { key: "k", envVar: "OK", command: "sh", args: ["a", 1] }],
+    ] as const) {
+      sendOp(connection, opId, "secrets.inject", params);
+      expect((await opResponse<ErrFrame>(connection, opId)).code).toBe("bad_request");
+    }
+
+    // 128 args is the cap: validation passes, the missing key decides.
+    sendOp(connection, 9, "secrets.inject", {
+      key: "definitely_absent",
+      envVar: "OK",
+      command: "sh",
+      args: Array.from({ length: 128 }, () => "a"),
+    });
+    expect((await opResponse<ErrFrame>(connection, 9)).code).toBe("not_found");
+  });
 });

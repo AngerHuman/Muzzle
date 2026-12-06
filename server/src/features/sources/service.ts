@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { SourceStatus, SourceSyncReport } from "@muzzle/protocol";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
 import { httpStatusForProvider } from "../../core/providers/http-status";
@@ -73,7 +74,7 @@ export function loadProviderSlot(
   }
 }
 
-function deriveStatus(row: SourceRow): string {
+function deriveStatus(row: SourceRow): SourceStatus {
   if (row.enabled !== 1) return "disabled";
   if (!specFor(row.kind)) return "no_driver";
   if (row.decryptable === 0) return "locked";
@@ -346,10 +347,7 @@ export async function listSourceItems(
   }
 }
 
-export interface SourceSyncReport {
-  checked: number;
-  degraded: number;
-}
+export type { SourceSyncReport };
 
 export async function runSourceSyncPass(
   db: Database,

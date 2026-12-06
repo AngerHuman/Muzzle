@@ -9,6 +9,7 @@ import {
   type BuildTarget,
   type ExclaveRecord,
   getTargetLabel,
+  MAX_PORT,
 } from "../shared/types";
 import { Button } from "./Button";
 import { SelectWrap } from "./SelectWrap";
@@ -114,8 +115,8 @@ export function BuildExclaveDialog({
     }
 
     const portNumber = Number(port);
-    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65_535) {
-      setError("Port must be a whole number between 1 and 65535.");
+    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > MAX_PORT) {
+      setError(`Port must be a whole number between 1 and ${MAX_PORT}.`);
       return;
     }
 

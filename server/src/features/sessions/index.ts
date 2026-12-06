@@ -3,7 +3,6 @@ export {
   closeAllOpenSessions,
   closeOpenExclaveSessions,
   closeSession,
-  countSessions,
   countSessionsSummary,
   createSession,
   getSessionRow,

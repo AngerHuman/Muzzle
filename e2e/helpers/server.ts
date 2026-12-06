@@ -1,7 +1,9 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { BuildTarget } from "@muzzle/protocol";
 import type { ExclaveRecord } from "../../server/src/features/exclaves";
+import { buildExclaveWithArtifact } from "../../server/test/build-exclave";
 import { drainStream, OutputTail } from "./io";
 
 const STARTUP_TIMEOUT_MS = 20_000;
@@ -16,7 +18,7 @@ export interface BuiltExclave {
   binaryPath: string;
 }
 
-function hostTarget(): string {
+function hostTarget(): BuildTarget {
   const platform = process.platform;
   const arch = process.arch;
   if (platform === "linux" && arch === "x64") return "bun-linux-x64";
@@ -205,25 +207,11 @@ export class E2eServer {
   /** Real `POST /api/exclaves/build` + download of the token-baked binary. */
   async buildExclave(label: string): Promise<BuiltExclave> {
     const name = `e2e_${label}_${crypto.randomUUID().slice(0, 6)}`;
-    const response = await this.api("/api/exclaves/build", {
-      method: "POST",
-      body: JSON.stringify({
-        name,
-        baseUrl: this.baseUrl,
-        port: this.port,
-        target: hostTarget(),
-      }),
-      signal: AbortSignal.timeout(BUILD_TIMEOUT_MS),
-    });
-    if (response.status !== 201) {
-      throw new Error(`build failed: ${response.status} ${await response.text()}`);
-    }
-
-    const body = (await response.json()) as { exclave: ExclaveRecord };
-    const download = await this.api(`/api/exclaves/${body.exclave.id}/download`);
-    if (download.status !== 200) {
-      throw new Error(`download failed: ${download.status} ${await download.text()}`);
-    }
+    const { response: body, artifact: download } = await buildExclaveWithArtifact(
+      (path, init) => this.api(path, init),
+      { name, baseUrl: this.baseUrl, port: this.port, target: hostTarget() },
+      { signal: AbortSignal.timeout(BUILD_TIMEOUT_MS) },
+    );
 
     const bytes = new Uint8Array(await download.arrayBuffer());
     if (bytes.byteLength < 1_000_000) {

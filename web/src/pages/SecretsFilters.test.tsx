@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { json, settle } from "../../test/fixtures";
 import { cleanup, click, render, type } from "../../test/render";
 import { type SecretRecord } from "../shared/types";
 import { SecretsPage } from "./SecretsPage";
@@ -10,10 +11,6 @@ afterEach(() => {
   cleanup();
   globalThis.fetch = realFetch;
 });
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
 
 function stubSecrets(rows: SecretRecord[]): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -56,12 +53,6 @@ const ROWS: SecretRecord[] = [
     allowedBins: ["curl"],
   }),
 ];
-
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
 
 async function renderPage(): Promise<HTMLElement> {
   const { container } = render(<SecretsPage notify={() => {}} />);

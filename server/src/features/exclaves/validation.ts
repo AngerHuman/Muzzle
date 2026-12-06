@@ -1,5 +1,22 @@
-import { invalid, isNonEmptyString } from "../../core/validation";
-import { type BuildTarget, isBuildTarget } from "./types";
+import {
+  EXCLAVE_NAME_MAX_LENGTH,
+  EXCLAVE_NAME_MIN_LENGTH,
+  EXCLAVE_NAME_RE,
+  MAX_PORT,
+} from "@muzzle/protocol";
+import {
+  CoerceNumber,
+  IsEnum,
+  IsInt,
+  IsNotEmpty,
+  IsString,
+  Matches,
+  Max,
+  Min,
+  Trim,
+} from "@muzzle/validator";
+import { compileDto, invalid, parseDto } from "../../core/validation";
+import { BUILD_TARGETS, type BuildTarget } from "./types";
 
 export interface ValidatedBuildInput {
   name: string;
@@ -7,32 +24,37 @@ export interface ValidatedBuildInput {
   target: BuildTarget;
 }
 
-const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,31}$/;
+const NAME_MESSAGE = `Name must be ${EXCLAVE_NAME_MIN_LENGTH}–${EXCLAVE_NAME_MAX_LENGTH} characters and use only letters, numbers, dashes or underscores.`;
+const PORT_MESSAGE = `Port must be a whole number between 1 and ${MAX_PORT}.`;
+
+class BuildInputDto {
+  @Matches(EXCLAVE_NAME_RE, NAME_MESSAGE)
+  @Trim()
+  name: string;
+
+  @Max(MAX_PORT, PORT_MESSAGE)
+  @Min(1, PORT_MESSAGE)
+  @IsInt(PORT_MESSAGE)
+  @CoerceNumber()
+  port: number;
+
+  @IsNotEmpty("Server URL is required.")
+  @IsString("Server URL is required.")
+  @Trim()
+  baseUrl: string;
+
+  @IsEnum(BUILD_TARGETS, "Choose a supported build target.")
+  target: BuildTarget;
+
+  static readonly validator = compileDto(BuildInputDto);
+}
 
 export function validateBuildInput(body: Record<string, unknown>): ValidatedBuildInput {
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-
-  if (!NAME_RE.test(name)) {
-    invalid("Name must be 2–32 characters and use only letters, numbers, dashes or underscores.");
-  }
-
-  const port = Number(body.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    invalid("Port must be a whole number between 1 and 65535.");
-  }
-
-  if (!isNonEmptyString(body.baseUrl)) {
-    invalid("Server URL is required.");
-  }
-
-  if (!isBuildTarget(body.target)) {
-    invalid("Choose a supported build target.");
-  }
-
+  const dto = parseDto(BuildInputDto.validator, body);
   return {
-    name,
-    baseUrl: normalizeBaseUrl(body.baseUrl.trim(), port),
-    target: body.target,
+    name: dto.name,
+    baseUrl: normalizeBaseUrl(dto.baseUrl, dto.port),
+    target: dto.target,
   };
 }
 

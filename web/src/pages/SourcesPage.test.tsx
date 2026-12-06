@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { json, settle } from "../../test/fixtures";
 import { cleanup, render, submitFormAsync, type } from "../../test/render";
 import type { SourceKindDescriptor, SourceSummary } from "../shared/types";
 import { SourcesPage } from "./SourcesPage";
@@ -10,10 +11,6 @@ afterEach(() => {
   cleanup();
   globalThis.fetch = realFetch;
 });
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
 
 interface Call {
   url: string;
@@ -112,6 +109,7 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
     freshness: { mode: "op", syncedAt: new Date(Date.now() - 3 * 3_600_000).toISOString() },
     refreshTtlMs: null,
     maxConcurrent: 4,
+    defaultModes: { plain: false, inject: true, rest: false },
     lastError: null,
     // The current vaultwarden driver declares no credential field, so the
     // server emits null. A legacy row is covered by a separate test.
@@ -127,12 +125,6 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
     updatedAt: "2026-11-29T00:00:00.000Z",
     ...overrides,
   };
-}
-
-async function settle(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
 }
 
 async function renderPage(): Promise<{ container: HTMLElement }> {

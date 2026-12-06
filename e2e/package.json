@@ -4,5 +4,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@muzzle/protocol": "workspace:*"
   }
 }

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { FIELD_MARKERS } from "@muzzle/protocol";
 import { McpProcess } from "./helpers/mcp";
 import { type BuiltExclave, E2eServer } from "./helpers/server";
 
@@ -140,7 +141,7 @@ describe("compiled binary against a separate server process", () => {
         ]),
       );
       const allowedKeys = ["fields", "freshness", "key", "modes", "origin", "type", "uris"];
-      const markers = new Set(["<REDACTED>", "EMPTY"]);
+      const markers = new Set(FIELD_MARKERS);
       for (const entry of entries) {
         for (const key of Object.keys(entry)) expect(allowedKeys).toContain(key);
         expect(Object.keys(entry)).toEqual(

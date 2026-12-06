@@ -1,3 +1,4 @@
+import type { SourceRecord as WireSourceRecord } from "@muzzle/protocol";
 import type { FreshnessMode, ProviderDefaultModes } from "../../core/providers/port";
 import type { VaultwardenConfig } from "./drivers/vaultwarden-config";
 
@@ -30,24 +31,9 @@ export interface SourceRow {
   updated_at: string;
 }
 
-export interface SourceRecord {
-  id: string;
-  name: string;
+/** The wire source record, narrowed to the server's kind vocabulary. */
+export interface SourceRecord extends Omit<WireSourceRecord, "kind"> {
   kind: SourceKind;
-  baseUrl: string | null;
-  enabled: boolean;
-  decryptable: boolean;
-  freshness: { mode: FreshnessMode; syncedAt: string | null };
-  refreshTtlMs: number | null;
-  maxConcurrent: number;
-  /** Modes a newly imported item of this source receives. */
-  defaultModes: ProviderDefaultModes;
-  credentialRef: string | null;
-  config: Record<string, unknown>;
-  status: string;
-  lastError: string | null;
-  createdAt: string;
-  updatedAt: string;
 }
 
 export interface ValidatedSourceCreate {

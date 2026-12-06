@@ -17,11 +17,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "@muzzle/protocol/frame";
+import { FIELD_MARKERS } from "@muzzle/protocol/vocabulary";
 import {
   type BunTlsOptionsWithSigalgs,
   TLS_SIGALGS_WITH_MLDSA,
   tlsSigalgsForCerts,
 } from "@muzzle/protocol/x509";
+import { buildExclaveWithArtifact } from "../server/test/build-exclave";
 
 type Check = { name: string; ok: boolean; detail?: string };
 type Metrics = {
@@ -415,20 +417,12 @@ interface BuiltExclave {
 }
 
 async function buildMockExclave(name: string): Promise<BuiltExclave> {
-  const response = await api("/api/exclaves/build", {
-    method: "POST",
-    body: JSON.stringify({
-      name,
-      baseUrl: "http://127.0.0.1",
-      port: args.port,
-      target: "bun-linux-x64",
-    }),
+  const { response: payload, artifact: download } = await buildExclaveWithArtifact(api, {
+    name,
+    baseUrl: "http://127.0.0.1",
+    port: args.port,
+    target: "bun-linux-x64",
   });
-  const text = await response.text();
-  assert(response.status === 201, `build -> ${response.status}: ${text}`);
-  const payload = JSON.parse(text) as { exclave: BuiltExclave["exclave"]; fileName: string };
-  const download = await api(`/api/exclaves/${payload.exclave.id}/download`);
-  assert(download.ok, `download -> ${download.status}`);
   const body = await download.text();
   try {
     const artifact = JSON.parse(body) as {
@@ -977,7 +971,7 @@ async function main(): Promise<Metrics> {
     }
     // Marker whitelist: a list entry only ever carries presence markers, so
     // neither a value nor its size can slip through the shape.
-    const markers = new Set(["<REDACTED>", "EMPTY"]);
+    const markers = new Set(FIELD_MARKERS);
     for (const entry of listed.secrets) {
       for (const [name, marker] of Object.entries(entry.fields ?? {})) {
         assert(

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   ADMIN_RESYNC_MIN_INTERVAL_MS,
+  EXCLAVE_ID_MAX_CHARS,
   parseAdminRequest,
   REQ_ID_MAX_CHARS,
 } from "./admin-requests";
@@ -108,5 +109,107 @@ describe("parseAdminRequest", () => {
 
   test("resync throttle is a positive window", () => {
     expect(ADMIN_RESYNC_MIN_INTERVAL_MS).toBeGreaterThan(0);
+  });
+});
+
+describe("parseAdminRequest field edges", () => {
+  test("only the filter keys that were set survive, unknown keys are stripped", () => {
+    expect(parseAdminRequest({ type: "logs.watch", status: "ok" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { status: "ok" } },
+    });
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: "ex_1" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { exclaveId: "ex_1" } },
+    });
+    expect(parseAdminRequest({ type: "logs.watch", junk: [1], status: "err" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { status: "err" } },
+    });
+    // `toEqual` ignores undefined values, so assert the key set explicitly:
+    // "absent" must mean "no key", not "a key holding undefined".
+    const noReqId = parseAdminRequest({ type: "resync" });
+    if (!noReqId?.ok) throw new Error("resync must parse");
+    expect(Object.keys(noReqId.request)).toEqual(["kind"]);
+  });
+
+  test("exclaveId is 1..EXCLAVE_ID_MAX_CHARS characters; only the empty string is blank", () => {
+    const oneChar = parseAdminRequest({ type: "logs.watch", exclaveId: " " });
+    expect(oneChar).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { exclaveId: " " } },
+    });
+
+    const longest = "x".repeat(EXCLAVE_ID_MAX_CHARS);
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: longest })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { exclaveId: longest } },
+    });
+
+    const tooLong = "x".repeat(EXCLAVE_ID_MAX_CHARS + 1);
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: tooLong })).toEqual({
+      ok: false,
+      for: "logs.watch",
+      code: "bad_request",
+      message: "logs.watch exclaveId must be a string of 1..128 chars.",
+    });
+  });
+
+  test("a whitespace status is not blank, so it is rejected", () => {
+    expect(parseAdminRequest({ type: "logs.watch", status: " " })).toEqual({
+      ok: false,
+      for: "logs.watch",
+      code: "bad_request",
+      message: 'logs.watch status must be "ok" or "err".',
+    });
+  });
+
+  test("reqId 0 and MAX_SAFE_INTEGER are usable; fractions, NaN and overflow are not", () => {
+    expect(parseAdminRequest({ type: "resync", reqId: 0 })).toEqual({
+      ok: true,
+      request: { kind: "resync", reqId: 0 },
+    });
+    expect(parseAdminRequest({ type: "resync", reqId: Number.MAX_SAFE_INTEGER })).toEqual({
+      ok: true,
+      request: { kind: "resync", reqId: Number.MAX_SAFE_INTEGER },
+    });
+    // "-1" is a *string* id and therefore valid; -1 the number is not.
+    for (const reqId of [Number.NaN, Number.MAX_SAFE_INTEGER + 1, 0.5, -1]) {
+      expect(parseAdminRequest({ type: "resync", reqId })).toMatchObject({
+        ok: false,
+        for: "resync",
+        code: "bad_request",
+      });
+    }
+  });
+
+  test("a broken reqId is rejected before the filter, so it never echoes one", () => {
+    // Both are wrong; the id decides, because an unmatched error frame would
+    // leave the caller unable to tell which request it answers.
+    expect(parseAdminRequest({ type: "logs.watch", reqId: "", status: "nope" })).toMatchObject({
+      ok: false,
+      for: "logs.watch",
+      code: "bad_request",
+      message: `reqId must be a string of 1..${REQ_ID_MAX_CHARS} chars or a non-negative integer.`,
+    });
+  });
+
+  test("a rejected filter echoes a usable reqId, a null one is not echoed", () => {
+    expect(parseAdminRequest({ type: "logs.watch", exclaveId: 42, reqId: "w2" })).toEqual({
+      ok: false,
+      for: "logs.watch",
+      code: "bad_request",
+      message: "logs.watch exclaveId must be a string of 1..128 chars.",
+      reqId: "w2",
+    });
+    const nullId = parseAdminRequest({ type: "logs.watch", reqId: null, status: "nope" });
+    expect(nullId).toMatchObject({ ok: false, for: "logs.watch", code: "bad_request" });
+    expect(nullId && "reqId" in nullId ? nullId.reqId : undefined).toBeUndefined();
+  });
+
+  test("a non-string type is not an admin request", () => {
+    for (const type of [null, 1, true, ["resync"], { type: "resync" }]) {
+      expect(parseAdminRequest({ type })).toBeNull();
+    }
   });
 });

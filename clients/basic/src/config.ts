@@ -1,3 +1,4 @@
+import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 
 /**
@@ -51,8 +52,13 @@ export function getConfig(input: ConfigInput = {}): Config {
 
   const tcpPortRaw =
     input.tcpPort ??
-    Number(process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ?? process.env.EXCLAVE_TCP_PORT ?? "8443");
-  const tcpPort = Number.isInteger(tcpPortRaw) && tcpPortRaw > 0 ? tcpPortRaw : 8443;
+    Number(
+      process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ??
+        process.env.EXCLAVE_TCP_PORT ??
+        String(DEFAULT_EXCLAVE_TCP_PORT),
+    );
+  const tcpPort =
+    Number.isInteger(tcpPortRaw) && tcpPortRaw > 0 ? tcpPortRaw : DEFAULT_EXCLAVE_TCP_PORT;
 
   const clientCert =
     input.clientCert ?? process.env.MUZZLE_EMBED_CLIENT_CERT ?? process.env.CLIENT_CERT;

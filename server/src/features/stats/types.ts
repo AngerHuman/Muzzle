@@ -1,5 +1,4 @@
-export interface Stats {
-  exclaves: { total: number; active: number; revoked: number; connected: number };
-  secrets: { total: number };
-  sessions: { active: number; total: number };
-}
+import type { AdminStats } from "@muzzle/protocol";
+
+/** The wire shape is the protocol's; the feature keeps its local name. */
+export type Stats = AdminStats;

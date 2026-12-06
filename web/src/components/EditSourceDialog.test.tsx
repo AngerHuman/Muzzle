@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
+import { json } from "../../test/fixtures";
 import { cleanup, render, submitFormAsync, type } from "../../test/render";
 import type { SourceSummary } from "../shared/types";
 import { EditSourceDialog } from "./EditSourceDialog";
@@ -10,10 +11,6 @@ afterEach(() => {
   cleanup();
   globalThis.fetch = realFetch;
 });
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
 
 interface Call {
   url: string;
@@ -45,6 +42,7 @@ function source(overrides: Partial<SourceSummary> = {}): SourceSummary {
     freshness: { mode: "op", syncedAt: null },
     refreshTtlMs: null,
     maxConcurrent: 4,
+    defaultModes: { plain: false, inject: true, rest: false },
     lastError: null,
     credentialRef: null,
     config: { email: "ops@example.com", hasMasterPassword: true },
