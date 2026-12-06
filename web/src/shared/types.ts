@@ -1,23 +1,26 @@
+import type {
+  ExclaveRecord,
+  ExclaveSession,
+  OpLogEntry,
+  SecretRecord,
+  SourceKindDescriptor,
+  SourceRecord,
+} from "@muzzle/protocol/admin";
 import {
   type BuildTarget,
   DEFAULT_SOURCE_MODES,
-  type ExclaveRecord,
-  type ExclaveSession,
   FIELD_EMPTY,
   FIELD_PRESENT,
-  type OpLogEntry,
   BUILD_TARGETS as PROTOCOL_BUILD_TARGETS,
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
   type SecretModes,
-  type SecretRecord,
   type SecretType,
-  type SourceKindDescriptor,
-  type SourceRecord,
-} from "@muzzle/protocol";
+} from "@muzzle/protocol/vocabulary";
 
 // Types and values that are only passed through: re-export straight from the
-// protocol package instead of importing them into this module.
+// protocol package instead of importing them into this module. The browser
+// entry points are admin/vocabulary — the root also exports x509 (node:crypto).
 export type {
   AdminEvent,
   AdminReqId,
@@ -25,12 +28,12 @@ export type {
   BuildExclaveResponse,
   ExclaveStatus,
   LoginResponse,
-  OpLogStatus,
   SecretFreshness,
   SecretOrigin,
   SessionUser,
   SourceConfigFieldDescriptor,
-} from "@muzzle/protocol";
+} from "@muzzle/protocol/admin";
+export type { OpLogStatus } from "@muzzle/protocol/vocabulary";
 export {
   MAX_FIELD_BYTES,
   MAX_NOTE_BYTES,
@@ -38,7 +41,7 @@ export {
   MAX_SCOPE_LENGTH as MAX_SCOPE_ITEM_LENGTH,
   MAX_URI_BYTES,
   MAX_URIS,
-} from "@muzzle/protocol";
+} from "@muzzle/protocol/vocabulary";
 
 // Imported above and re-exported for consumers of `web/src/shared/types`.
 export {
