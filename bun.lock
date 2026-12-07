@@ -27,6 +27,10 @@
       "name": "@muzzle/protocol",
       "version": "0.0.0",
     },
+    "packages/tunnel": {
+      "name": "@muzzle/tunnel",
+      "version": "0.0.0",
+    },
     "packages/validator": {
       "name": "@muzzle/validator",
       "version": "0.0.0",
@@ -103,6 +107,8 @@
     "@muzzle/scripts": ["@muzzle/scripts@workspace:scripts"],
 
     "@muzzle/server": ["@muzzle/server@workspace:server"],
+
+    "@muzzle/tunnel": ["@muzzle/tunnel@workspace:packages/tunnel"],
 
     "@muzzle/validator": ["@muzzle/validator@workspace:packages/validator"],
 
