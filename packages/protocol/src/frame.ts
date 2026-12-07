@@ -81,8 +81,26 @@ export class FrameTooLarge extends Error {
 
 export class FrameParser {
   private buffer: Buffer = Buffer.alloc(0);
+  private maxFrameBytes: number;
 
-  constructor(private readonly maxFrameBytes: number) {}
+  constructor(maxFrameBytes: number) {
+    this.maxFrameBytes = maxFrameBytes;
+  }
+
+  /**
+   * Raises the parser cap from a server-advertised limit. Raise-only: a value
+   * at or below the current cap is a no-op, so a peer can never shrink the
+   * window the parser already accepted. Invalid values (non-integers,
+   * non-finite, or smaller than a frame header) are a programming error.
+   */
+  setMaxFrameBytes(maxFrameBytes: number): void {
+    if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < FRAME_HEADER_BYTES) {
+      throw new RangeError(
+        `FrameParser maxFrameBytes must be an integer >= ${FRAME_HEADER_BYTES}, got ${maxFrameBytes}`,
+      );
+    }
+    if (maxFrameBytes > this.maxFrameBytes) this.maxFrameBytes = maxFrameBytes;
+  }
 
   push(chunk: Buffer): ParsedFrame[] {
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
