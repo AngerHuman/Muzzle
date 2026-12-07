@@ -12,6 +12,7 @@
     "e2e",
     "web",
     "packages/protocol",
+    "packages/tunnel",
     "packages/validator"
   ],
   "scripts": {
