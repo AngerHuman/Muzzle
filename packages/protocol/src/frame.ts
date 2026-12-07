@@ -92,6 +92,11 @@ export class FrameParser {
    * at or below the current cap is a no-op, so a peer can never shrink the
    * window the parser already accepted. Invalid values (non-integers,
    * non-finite, or smaller than a frame header) are a programming error.
+   *
+   * Seam for the v2 channel (M3, P1.5): nothing calls this in production
+   * yet — the client parser is constructed with a static cap. Wire it in the
+   * welcome handler when the frame cap is raised from server-advertised
+   * limits; do not call it from v1.
    */
   setMaxFrameBytes(maxFrameBytes: number): void {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < FRAME_HEADER_BYTES) {

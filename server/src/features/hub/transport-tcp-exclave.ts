@@ -6,6 +6,7 @@ import {
   FrameParser,
   FrameTooLarge,
   frameTypeForPayload,
+  WIRE_FRAME_CAP,
 } from "@muzzle/protocol/frame";
 import { type BunTlsOptionsWithSigalgs, TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
 import { type AppContext, appContext, newRequestId } from "../../core/context";
@@ -41,8 +42,6 @@ export const CLOSE_CODES: Record<CloseReason, { code: number; reason: string }> 
   server_shutdown: { code: 1001, reason: "server_shutdown" },
   superseded: { code: 4410, reason: "superseded" },
 };
-
-const MIN_WIRE_FRAME_CAP = 524_288;
 
 interface TcpSocketState {
   ctx?: AppContext;
@@ -146,7 +145,7 @@ export class ExclaveTcpTransport {
 
   /** Starts the listener; returns the bound port. */
   start(): number {
-    const wireCap = Math.max(MIN_WIRE_FRAME_CAP, this.deps.maxOpFrameBytes * 3);
+    const wireCap = Math.max(WIRE_FRAME_CAP, this.deps.maxOpFrameBytes * 3);
 
     // Bun 1.4.5 omits ML-DSA from BoringSSL's verify list on every SSL_CTX, so without
     // this the CertificateRequest never advertises mldsa65 and ML-DSA clients stay

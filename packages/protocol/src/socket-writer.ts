@@ -1,6 +1,7 @@
 /**
- * Bounded outbound writer for one Bun socket, shared by both ends of the
- * exclave channel so they enforce the same frame-atomicity rule:
+ * Bounded outbound writer for one Bun socket on the client side of the
+ * exclave channel. It enforces the frame-atomicity rule (the server keeps
+ * its own write path for now, see transport-tcp-exclave.ts):
  *
  * a frame is either handed to the kernel whole, or its unwritten tail is kept
  * and flushed from the socket's `drain` handler; when the bounded queue
