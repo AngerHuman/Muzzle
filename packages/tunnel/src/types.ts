@@ -121,14 +121,15 @@ export type TunnelCloseCode =
   | 4409
   | 4410;
 
-/** Kernel-owned lifecycle states; transitions belong to the kernel alone. */
-export type TunnelState =
-  | "connecting"
-  | "handshaking"
-  | "ready"
-  | "draining"
-  | "closing"
-  | "closed";
+/**
+ * Kernel-owned lifecycle states of a single connection; transitions belong to
+ * the kernel alone.
+ *
+ * There is no `"connecting"`: the socket is already established by the host
+ * before the factory runs. Session-level connect/reconnect states live in
+ * `ClientSession.state` (`@muzzle/tunnel/client`), not here.
+ */
+export type TunnelState = "idle" | "handshaking" | "ready" | "draining" | "closing" | "closed";
 
 export interface TunnelCloseInfo {
   code: TunnelCloseCode;
@@ -158,6 +159,14 @@ export interface WriterOptions {
 // Shared kernel interface
 // ---------------------------------------------------------------------------
 
+/**
+ * One connection, from an already-established socket to its terminal close.
+ *
+ * A tunnel is single-use: it never reconnects, never owns slots and never
+ * dials or listens. Those are host concerns (`ClientSession` in
+ * `@muzzle/tunnel/client`, `TunnelServer` in `@muzzle/tunnel/server`); hosts
+ * create a fresh tunnel per connection attempt.
+ */
 export interface Tunnel {
   readonly role: "client" | "server";
   readonly state: TunnelState;
@@ -167,10 +176,28 @@ export interface Tunnel {
   readonly outSeq: number;
   /** Inbound sequence counter; strict, gaps and regressions close with 1002. */
   readonly inSeq: number;
+  /**
+   * Starts the handshake and the kernel timers.
+   *
+   * The host must attach `hooks` to the socket first (see `TunnelHandle`) and
+   * call `start()` afterwards, so no inbound byte can arrive before the
+   * handlers are wired. Calling it more than once is a no-op; a tunnel that is
+   * never started stays `"idle"` until `close()`.
+   */
+  start(): void;
   send(type: number, body: unknown, opts?: { corr?: number; flags?: number }): boolean;
   sendPing(): boolean;
   close(code: TunnelCloseCode, reason: string, opts?: { retryAfterMs?: number }): void;
   hardClose(code: TunnelCloseCode, reason: string): void;
+}
+
+/**
+ * Result of a kernel factory: the tunnel plus the hooks the host must attach to
+ * the socket before calling `tunnel.start()`.
+ */
+export interface TunnelHandle<T extends Tunnel> {
+  readonly tunnel: T;
+  readonly hooks: SocketHooks;
 }
 
 export interface TunnelEvents {
@@ -223,30 +250,35 @@ export interface ClientTunnel extends Tunnel {
 }
 
 // Step 0 declares the factories ambiently: no runtime code exists yet.
-export declare function createClientTunnel(options: ClientTunnelOptions): {
-  tunnel: ClientTunnel;
-  hooks: SocketHooks;
-};
+export declare function createClientTunnel(
+  options: ClientTunnelOptions,
+): TunnelHandle<ClientTunnel>;
 
 // ---------------------------------------------------------------------------
 // Server adapter
 // ---------------------------------------------------------------------------
 
+export type HelloDecision =
+  | { ok: true; welcome: Welcome }
+  | {
+      ok: false;
+      code: TunnelCloseCode;
+      errorCode: string;
+      reason: string;
+      retryAfterMs?: number;
+    };
+
+export type AttestDecision =
+  | { ok: true; ready: Ready }
+  | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number };
+
+/**
+ * Handshake decisions may be async: auth and admission can consult stores or
+ * the network before answering.
+ */
 export interface ServerTunnelHandlers extends TunnelEvents {
-  onHello(hello: Hello):
-    | { ok: true; welcome: Welcome }
-    | {
-        ok: false;
-        code: TunnelCloseCode;
-        errorCode: string;
-        reason: string;
-        retryAfterMs?: number;
-      };
-  onAttest(
-    attest: Attest,
-  ):
-    | { ok: true; ready: Ready }
-    | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number };
+  onHello(hello: Hello): HelloDecision | Promise<HelloDecision>;
+  onAttest(attest: Attest): AttestDecision | Promise<AttestDecision>;
   onEnroll?(
     enroll: Enroll,
   ): Promise<{ ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }>;
@@ -275,7 +307,6 @@ export interface ServerTunnel extends Tunnel {
   sendDrain(body: Drain): boolean;
 }
 
-export declare function createServerTunnel(options: ServerTunnelOptions): {
-  tunnel: ServerTunnel;
-  hooks: SocketHooks;
-};
+export declare function createServerTunnel(
+  options: ServerTunnelOptions,
+): TunnelHandle<ServerTunnel>;
