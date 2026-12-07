@@ -4,29 +4,36 @@
  * Hub-side exclave TCP channel only; the admin WS transport lives in the host
  * (`server/features/hub/transport-ws-admin.ts`).
  *
- * Step 0: types only. A `HubTunnelServer` owns listening (via `HubListener`),
+ * Step 0: types only. A `HubServer` owns listening (via `HubListener`),
  * certificate/identity authentication (via `HubAuthPort`), the registry
- * `Map<ExclaveId, HubTunnel>` with slot arbitration (at most one live tunnel
- * per exclave) and hub notifications (via `HubNotifyPort`). It knows nothing
- * about Bun, SQLite or the admin bus: everything external is a port.
+ * `Map<ExclaveId, Tunnel>` with slot arbitration (at most one admitted tunnel
+ * per exclave) and hub notifications (via `HubNotifyPort`). It drives the hub
+ * half of the protocol — it answers the handshake and dispatches inbound
+ * messages to its ports — while every `Tunnel` it holds stays symmetric and
+ * role-blind.
+ *
+ * It knows nothing about Bun, SQLite or the admin bus: everything external is
+ * a port.
  */
 
 import type {
-  Attest,
+  AttestMessage,
   ByteSocket,
-  CertNext,
-  DrainAck,
-  Enroll,
-  EnrollResult,
-  Hello,
-  HubTunnel,
-  OpBody,
-  Ready,
-  Renew,
+  CertNextMessage,
+  DrainAckMessage,
+  EnrollMessage,
+  EnrollResultMessage,
+  EventAckMessage,
+  HelloMessage,
+  OpMessage,
+  ReadyMessage,
+  RenewMessage,
   SocketHooks,
+  Tunnel,
   TunnelCloseCode,
   TunnelCloseInfo,
-  Welcome,
+  TunnelTimingOptions,
+  WelcomeMessage,
   WriterOptions,
 } from "./types";
 
@@ -39,7 +46,7 @@ export interface PeerIdentity {
 }
 
 /** One accepted connection: the socket plus the host-side way to attach kernel hooks. */
-export interface HubConnection {
+export interface AcceptedSocket {
   socket: ByteSocket;
   peer: PeerIdentity;
   attach(hooks: SocketHooks): void;
@@ -47,7 +54,7 @@ export interface HubConnection {
 
 /** Transport listener port (Bun.listen adapter lands in Step 3). */
 export interface HubListener {
-  listen(onConnection: (conn: HubConnection) => void): Promise<{ close(): Promise<void> }>;
+  listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
 }
 
 /** Auth/admission port: identity resolution plus handshake decisions. */
@@ -59,33 +66,37 @@ export interface HubAuthPort {
   >;
   onHello(
     exclaveId: ExclaveId,
-    hello: Hello,
+    hello: HelloMessage,
   ): Promise<
-    | { ok: true; welcome: Welcome }
+    | { ok: true; welcome: WelcomeMessage }
     | { ok: false; code: TunnelCloseCode; errorCode: string; reason: string; retryAfterMs?: number }
   >;
   onAttest(
     exclaveId: ExclaveId,
-    attest: Attest,
+    attest: AttestMessage,
   ): Promise<
-    | { ok: true; ready: Ready }
+    | { ok: true; ready: ReadyMessage }
     | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number }
   >;
   onEnroll?(
     peer: PeerIdentity,
-    enroll: Enroll,
-  ): Promise<{ ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }>;
+    enroll: EnrollMessage,
+  ): Promise<
+    { ok: true; result: EnrollResultMessage } | { ok: false; errorCode: string; reason: string }
+  >;
   onRenew?(
     exclaveId: ExclaveId,
-    renew: Renew,
-  ): Promise<{ ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }>;
+    renew: RenewMessage,
+  ): Promise<
+    { ok: true; certNext: CertNextMessage } | { ok: false; errorCode: string; reason: string }
+  >;
 }
 
 /** Domain port for admitted tunnels: operations, event acks, drain acks. */
 export interface HubOpsPort {
-  onOp(exclaveId: ExclaveId, tunnel: HubTunnel, op: OpBody, corr: number): void;
-  onEventAck?(exclaveId: ExclaveId, eventId: number): void;
-  onDrainAck?(exclaveId: ExclaveId, body: DrainAck): void;
+  onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: OpMessage): void;
+  onEventAck?(exclaveId: ExclaveId, ack: EventAckMessage): void;
+  onDrainAck?(exclaveId: ExclaveId, ack: DrainAckMessage): void;
 }
 
 /**
@@ -94,31 +105,28 @@ export interface HubOpsPort {
  * (`server/features/hub/transport-ws-admin.ts`).
  */
 export interface HubNotifyPort {
-  onAdmitted?(exclaveId: ExclaveId, tunnel: HubTunnel, ready: Ready): void;
-  onEvicted?(exclaveId: ExclaveId, oldTunnel: HubTunnel, newTunnel: HubTunnel): void;
-  onClosed?(exclaveId: ExclaveId, tunnel: HubTunnel, info: TunnelCloseInfo): void;
+  onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: ReadyMessage): void;
+  onEvicted?(exclaveId: ExclaveId, oldTunnel: Tunnel, newTunnel: Tunnel): void;
+  onClosed?(exclaveId: ExclaveId, tunnel: Tunnel, info: TunnelCloseInfo): void;
 }
 
-export interface HubTunnelServerOptions {
+export interface HubServerOptions extends TunnelTimingOptions {
   listener: HubListener;
   auth: HubAuthPort;
   ops: HubOpsPort;
   notify?: HubNotifyPort;
   /** What to do when a new tunnel competes with a live one for the same exclave. */
   slotPolicy?: "evict-old" | "reject-new";
-  handshakeTimeoutMs?: number;
-  closeTimeoutMs?: number;
-  deadWindowMs?: number;
   writer?: WriterOptions;
 }
 
 /** One hub-side host: N concurrent tunnels, at most one admitted per exclave. */
-export interface HubTunnelServer {
-  readonly tunnels: ReadonlyMap<ExclaveId, HubTunnel>;
-  getTunnel(exclaveId: ExclaveId): HubTunnel | undefined;
+export interface HubServer {
+  readonly tunnels: ReadonlyMap<ExclaveId, Tunnel>;
+  getTunnel(exclaveId: ExclaveId): Tunnel | undefined;
   listen(): Promise<void>;
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
 
 // Step 0 declares the factory ambiently: no runtime code exists yet.
-export declare function createHubTunnelServer(options: HubTunnelServerOptions): HubTunnelServer;
+export declare function createHubServer(options: HubServerOptions): HubServer;

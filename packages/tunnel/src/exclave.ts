@@ -3,29 +3,34 @@
  *
  * Step 0: types only. An `ExclaveSession` is the long-lived exclave-side host
  * of the kernel: it owns dial, TLS pin, connectGen, reconnect/backoff and
- * auto-renew, and creates a fresh single-use `ExclaveTunnel` per connection
- * attempt. It knows nothing about Bun: dialling goes through `ExclaveDialer`.
+ * auto-renew, creates a fresh single-use `Tunnel` per connection attempt and
+ * drives the exclave half of the protocol — it initiates the handshake and
+ * dispatches inbound messages to typed handlers. The tunnel itself stays
+ * symmetric and role-blind; everything protocol-shaped lives here.
+ *
+ * It knows nothing about Bun: dialling goes through `ExclaveDialer`.
  */
 
 import type {
-  Attest,
+  AttestMessage,
   ByteSocket,
-  CertNext,
-  Drain,
-  Enroll,
-  EnrollResult,
-  ErrorBody,
-  EventBody,
-  ExclaveTunnel,
-  Hello,
-  OpBody,
-  Ready,
-  Renew,
-  ResultBody,
+  CertNextMessage,
+  DrainMessage,
+  EnrollMessage,
+  EnrollResultMessage,
+  ErrorMessage,
+  EventMessage,
+  HelloMessage,
+  ReadyMessage,
+  RenewMessage,
+  ResultMessage,
   SocketHooks,
+  Tunnel,
   TunnelCloseCode,
   TunnelCloseInfo,
-  Welcome,
+  TunnelTimingOptions,
+  WelcomeMessage,
+  WireMessage,
   WriterOptions,
 } from "./types";
 
@@ -34,39 +39,51 @@ export interface ExclaveDialer {
   dial(hooks: SocketHooks, signal: AbortSignal): Promise<{ socket: ByteSocket }>;
 }
 
-/** Session-level reconnect policy; the kernel tunnel never reconnects on its own. */
+/** Session-level reconnect policy; the tunnel never reconnects on its own. */
 export interface ReconnectPolicy {
   /** Delay in ms before the next attempt, or null when reconnect is forbidden (e.g. 4401/4403). */
   nextDelayMs(attempt: number, lastClose: TunnelCloseInfo): number | null;
 }
 
+/**
+ * Session state, distinct from the transport state of a single tunnel: between
+ * two attempts the tunnel is gone while the session keeps living.
+ */
+export type ExclaveSessionState = "idle" | "connecting" | "connected" | "backoff" | "stopped";
+
 export interface ExclaveSessionHandlers {
-  /** `gen` in the callbacks below is `ExclaveSession.connectGen` at the time of the event. */
-  onStateChange?(state: "idle" | "connecting" | "connected" | "backoff" | "stopped"): void;
-  onConnected?(tunnel: ExclaveTunnel, ready: Ready, gen: number): void;
+  /**
+   * Fires on every session transition. `gen` in the callbacks below is
+   * `ExclaveSession.connectGen` at the time of the event, so the host can drop
+   * events that belong to a superseded attempt.
+   */
+  onStateChange?(state: ExclaveSessionState): void;
+  /** Admission succeeded: welcome and attest were exchanged and the hub sent ready. */
+  onConnected?(tunnel: Tunnel, ready: ReadyMessage, gen: number): void;
   onDisconnected?(info: TunnelCloseInfo, gen: number): void;
-  onResult?(result: ResultBody, corr: number): void;
-  onOpError?(error: ErrorBody, corr: number): void;
-  onEvent?(event: EventBody, corr: number): void | Promise<void>;
-  onDrain?(body: Drain): void;
-  onEnrollResult?(body: EnrollResult): void;
+  /** The hub's welcome; the session answers with attest right after this returns. */
+  onWelcome?(welcome: WelcomeMessage, gen: number): void;
+  onReady?(ready: ReadyMessage, gen: number): void;
+  onResult?(result: ResultMessage): void;
+  onOpError?(error: ErrorMessage): void;
+  /** Resolve (or return) → the session sends `eventAck` for this event. */
+  onEvent?(event: EventMessage): void | Promise<void>;
+  onDrain?(drain: DrainMessage): void;
+  onEnrollResult?(result: EnrollResultMessage): void;
 }
 
-export interface ExclaveSessionOptions {
+export interface ExclaveSessionOptions extends TunnelTimingOptions {
   dialer: ExclaveDialer;
-  buildHello: () => Hello | Promise<Hello>;
-  buildAttest: (welcome: Welcome) => Attest | Promise<Attest>;
-  enroll?: () => Enroll | Promise<Enroll>;
+  /** Handshake initiator: the session sends this hello as soon as the tunnel opens. */
+  buildHello: () => HelloMessage | Promise<HelloMessage>;
+  buildAttest: (welcome: WelcomeMessage) => AttestMessage | Promise<AttestMessage>;
+  enroll?: () => EnrollMessage | Promise<EnrollMessage>;
   reconnect?: ReconnectPolicy;
   autoRenew?: {
-    shouldRenew: (ready: Ready) => boolean;
-    buildRenew: () => Renew | Promise<Renew>;
-    onCertNext: (certNext: CertNext) => Promise<void>;
+    shouldRenew: (ready: ReadyMessage) => boolean;
+    buildRenew: () => RenewMessage | Promise<RenewMessage>;
+    onCertNext: (certNext: CertNextMessage) => Promise<void>;
   };
-  handshakeTimeoutMs?: number;
-  closeTimeoutMs?: number;
-  heartbeatMs?: number;
-  deadWindowMs?: number;
   writer?: WriterOptions;
   handlers: ExclaveSessionHandlers;
 }
@@ -74,18 +91,24 @@ export interface ExclaveSessionOptions {
 /**
  * One logical session: at most one live tunnel, but many over time.
  *
+ * Per attempt the session dials, creates a tunnel, starts it and reads it with
+ * `for await (const message of tunnel.listen())`, then dispatches each message
+ * to the matching handler. Ordering, phase whitelist and the handshake
+ * sequence are this layer's responsibility — the kernel only moves bytes.
+ *
  * NOTE: the name intentionally matches the façade
  * `clients/basic/src/exclave/session.ts` — on adoption the host will
  * re-export this type from there.
  */
 export interface ExclaveSession {
-  readonly state: "idle" | "connecting" | "connected" | "backoff" | "stopped";
-  /** Increases on every connection attempt; identifies the current `ExclaveTunnel`. */
+  readonly state: ExclaveSessionState;
+  /** Increases on every connection attempt; identifies the current tunnel. */
   readonly connectGen: number;
-  readonly currentTunnel: ExclaveTunnel | null;
+  readonly currentTunnel: Tunnel | null;
   start(): void;
   stop(code?: TunnelCloseCode, reason?: string): Promise<void>;
-  sendOp(body: OpBody): number | null;
+  /** Sends one encoded message on the current tunnel; false when there is no live tunnel. */
+  send(message: WireMessage): boolean;
 }
 
 // Step 0 declares the factory ambiently: no runtime code exists yet.
