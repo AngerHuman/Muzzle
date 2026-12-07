@@ -1,77 +1,159 @@
 /**
- * Public API types of the shared transport kernel ("exclave <-> hub" tunnel).
+ * Public API types of the shared transport kernel (the "exclave <-> hub" tunnel).
  *
- * Step 0 of @muzzle/tunnel: types and design only, no runtime logic. The wire
- * message shapes below are local placeholders — Step 2 replaces them with the
- * real types from `@muzzle/protocol/wire`.
+ * Step 0 of @muzzle/tunnel: types and design only, no runtime logic.
+ *
+ * The tunnel is symmetric, like a WebSocket: both sides hold the same `Tunnel`
+ * type and use the same surface — `send`, `listen`, `state`, `close` — and the
+ * kernel never learns which side it is on. Protocol operations are message
+ * *types*, not methods: there is no `sendOp`/`sendResult`/`sendEvent`, the host
+ * encodes the message it means and calls `send`. The role lives in the host
+ * (`ExclaveSession` in `@muzzle/tunnel/exclave`, `HubServer` in
+ * `@muzzle/tunnel/hub`), which also owns the protocol phase and the set of
+ * messages allowed in it.
+ *
+ * The wire message shapes below are local placeholders — Step 2 replaces them
+ * with the real types from `@muzzle/protocol/wire`.
  */
 
 // ---------------------------------------------------------------------------
-// Wire placeholders (Step 2: replace with the real types from @muzzle/protocol/wire)
+// Wire messages (step 2: replace with @muzzle/protocol/wire)
 // ---------------------------------------------------------------------------
+//
+// Framing is kernel-owned: the outbound sequence counter, the atomic frame
+// write, keepalive (ping/pong/ack/window) and close handling never surface
+// here. A message carries only what its sender and receiver care about.
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export interface WireFrame {
-  type: number;
-  seq: number;
-  corr: number;
-  body: unknown;
-}
-
-/** step 2: replace with the real type from @muzzle/protocol/wire */
-export interface Hello {
+export interface HelloMessage {
+  type: "hello";
   version: number;
   identity: unknown;
   nonce: unknown;
 }
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export interface Welcome {
+export interface WelcomeMessage {
+  type: "welcome";
   sessionId: string;
   limits: TunnelLimits;
   heartbeatMs: number;
 }
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export interface Attest {
+export interface AttestMessage {
+  type: "attest";
   posture: unknown;
 }
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export interface Ready {
+export interface ReadyMessage {
+  type: "ready";
   sudoEnabled: boolean;
   capabilities: unknown;
 }
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type OpBody = unknown;
+export interface OpMessage {
+  type: "op";
+  /** Correlation id echoed by the peer's `result`/`error`. */
+  corr: number;
+  body: unknown;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type ResultBody = unknown;
+export interface ResultMessage {
+  type: "result";
+  corr: number;
+  body: unknown;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type ErrorBody = unknown;
+export interface ErrorMessage {
+  type: "error";
+  corr: number;
+  code: string;
+  reason: string;
+  details?: Record<string, unknown>;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type EventBody = unknown;
+export interface EventMessage {
+  type: "event";
+  eventId: number;
+  body: unknown;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type Drain = unknown;
+export interface EventAckMessage {
+  type: "eventAck";
+  eventId: number;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type DrainAck = unknown;
+export interface DrainMessage {
+  type: "drain";
+  reason?: string;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type Enroll = unknown;
+export interface DrainAckMessage {
+  type: "drainAck";
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type EnrollResult = unknown;
+export interface EnrollMessage {
+  type: "enroll";
+  csr: unknown;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type Renew = unknown;
+export interface EnrollResultMessage {
+  type: "enrollResult";
+  cert?: unknown;
+  errorCode?: string;
+  reason?: string;
+}
 
 /** step 2: replace with the real type from @muzzle/protocol/wire */
-export type CertNext = unknown;
+export interface RenewMessage {
+  type: "renew";
+  csr: unknown;
+}
+
+/** step 2: replace with the real type from @muzzle/protocol/wire */
+export interface CertNextMessage {
+  type: "certNext";
+  cert: unknown;
+  notAfterMs: number;
+}
+
+/**
+ * Everything that may cross the tunnel, from either side. The kernel treats
+ * this union as opaque payload: it encodes it, frames it and delivers it.
+ */
+export type WireMessage =
+  | HelloMessage
+  | WelcomeMessage
+  | AttestMessage
+  | ReadyMessage
+  | OpMessage
+  | ResultMessage
+  | ErrorMessage
+  | EventMessage
+  | EventAckMessage
+  | DrainMessage
+  | DrainAckMessage
+  | EnrollMessage
+  | EnrollResultMessage
+  | RenewMessage
+  | CertNextMessage;
+
+/**
+ * Discriminant of `WireMessage`. Hosts build their per-phase whitelists from
+ * it; the kernel never filters by message type.
+ */
+export type WireMessageType = WireMessage["type"];
 
 // ---------------------------------------------------------------------------
 // Byte socket seam (dependency injection point for tests and real transports)
@@ -122,14 +204,16 @@ export type TunnelCloseCode =
   | 4410;
 
 /**
- * Kernel-owned lifecycle states of a single connection; transitions belong to
- * the kernel alone.
+ * Transport-only lifecycle of a single connection. The kernel knows nothing
+ * about the protocol phase: `"open"` means the socket is usable, not that the
+ * handshake finished. Phase (`handshaking`/`ready`/`draining`) and the
+ * connect/reconnect states belong to the hosts — `ExclaveSession.state` in
+ * `@muzzle/tunnel/exclave`, the hub's own bookkeeping in `@muzzle/tunnel/hub`.
  *
  * There is no `"connecting"`: the socket is already established by the host
- * before the factory runs. Session-level connect/reconnect states live in
- * `ExclaveSession.state` (`@muzzle/tunnel/exclave`), not here.
+ * before the factory runs.
  */
-export type TunnelState = "idle" | "handshaking" | "ready" | "draining" | "closing" | "closed";
+export type TunnelState = "idle" | "open" | "closing" | "closed";
 
 export interface TunnelCloseInfo {
   code: TunnelCloseCode;
@@ -155,156 +239,79 @@ export interface WriterOptions {
   flushTimeoutMs?: number;
 }
 
+/**
+ * Kernel timeouts, shared by the hosts' options so that both entrypoints can
+ * forward them to `createTunnel` unchanged.
+ */
+export interface TunnelTimingOptions {
+  /** Deadline for the protocol handshake to reach its ready point; expiry closes the tunnel. */
+  handshakeTimeoutMs?: number;
+  /** How long a graceful close waits for the peer and for the backlog to drain. */
+  closeTimeoutMs?: number;
+  /** No inbound byte for this long → the peer is considered gone. */
+  deadWindowMs?: number;
+}
+
 // ---------------------------------------------------------------------------
-// Shared kernel interface
+// Kernel interface
 // ---------------------------------------------------------------------------
 
 /**
  * One connection, from an already-established socket to its terminal close.
  *
- * A tunnel is single-use: it never reconnects, never owns slots and never
- * dials or listens. Those are host concerns (`ExclaveSession` in
- * `@muzzle/tunnel/exclave`, `HubTunnelServer` in `@muzzle/tunnel/hub`); hosts
- * create a fresh tunnel per connection attempt.
+ * A tunnel is single-use and symmetric: it never reconnects, never owns slots,
+ * never dials or listens, and never dispatches protocol messages. Those are
+ * host concerns — hosts create a fresh tunnel per connection attempt and read
+ * it with `listen()`.
  */
 export interface Tunnel {
-  readonly role: "exclave" | "hub";
+  /** Transport state only; protocol phase is not tracked here. */
   readonly state: TunnelState;
-  /** Aborted exactly once, on the terminal transition into "closed". */
-  readonly signal: AbortSignal;
-  /** Outbound sequence counter; wraps with `(seq + 1) >>> 0`. */
-  readonly outSeq: number;
-  /** Inbound sequence counter; strict, gaps and regressions close with 1002. */
-  readonly inSeq: number;
+  /** Resolves exactly once, on the terminal transition into "closed". */
+  readonly closed: Promise<TunnelCloseInfo>;
   /**
-   * Starts the handshake and the kernel timers.
+   * Starts the kernel after the host attached `hooks` to the socket.
    *
-   * The host must attach `hooks` to the socket first (see `TunnelHandle`) and
-   * call `start()` afterwards, so no inbound byte can arrive before the
-   * handlers are wired. Calling it more than once is a no-op; a tunnel that is
-   * never started stays `"idle"` until `close()`.
+   * The host must attach `hooks` (see `TunnelHandle`) before calling `start()`,
+   * so no inbound byte can arrive before the handlers are wired. Calling it
+   * more than once is a no-op; a tunnel that is never started stays `"idle"`
+   * until `close()`.
    */
   start(): void;
-  send(type: number, body: unknown, opts?: { corr?: number; flags?: number }): boolean;
-  sendPing(): boolean;
-  close(code: TunnelCloseCode, reason: string, opts?: { retryAfterMs?: number }): void;
-  hardClose(code: TunnelCloseCode, reason: string): void;
+  /**
+   * Encodes one message and writes it atomically; false when the socket is
+   * gone or the backlog overflowed. Framing, sequencing and partial-write
+   * handling stay inside the kernel.
+   */
+  send(message: WireMessage): boolean;
+  /**
+   * Single-consumer inbound stream of decoded messages; ends when the tunnel
+   * closes. Consuming it twice is a programming error. Inbound is a bounded
+   * queue: a consumer slower than the peer eventually overflows it and the
+   * kernel closes with 1009 instead of growing without limit.
+   */
+  listen(): AsyncIterable<WireMessage>;
+  /** Graceful by default (CLOSE + FIN after the backlog); `opts.hard` terminates immediately. */
+  close(
+    code: TunnelCloseCode,
+    reason: string,
+    opts?: { hard?: boolean; retryAfterMs?: number },
+  ): void;
+}
+
+export interface TunnelOptions extends TunnelTimingOptions {
+  socket: ByteSocket;
+  writer?: WriterOptions;
 }
 
 /**
- * Result of a kernel factory: the tunnel plus the hooks the host must attach to
- * the socket before calling `tunnel.start()`.
+ * Result of the kernel factory: the tunnel plus the hooks the host must attach
+ * to the socket before calling `tunnel.start()`.
  */
-export interface TunnelHandle<T extends Tunnel> {
-  readonly tunnel: T;
+export interface TunnelHandle {
+  readonly tunnel: Tunnel;
   readonly hooks: SocketHooks;
 }
 
-export interface TunnelEvents {
-  onFrame?(frame: WireFrame): void;
-  onStateChange?(next: TunnelState, prev: TunnelState): void;
-  /** Fires exactly once, on the terminal transition into "closed". */
-  onClose?(info: TunnelCloseInfo): void;
-  onError?(err: Error): void;
-  /** Socket writable again after backpressure (transport-level, no payload). */
-  onWritable?(): void;
-  onActivity?(atMs: number): void;
-}
-
-// ---------------------------------------------------------------------------
-// Exclave adapter (client side of the connection)
-// ---------------------------------------------------------------------------
-
-export interface ExclaveTunnelHandlers extends TunnelEvents {
-  onWelcome?(welcome: Welcome): void;
-  onReady?(ready: Ready): void;
-  onResult?(result: ResultBody, corr: number): void;
-  onOpError?(error: ErrorBody, corr: number): void;
-  /** Resolve (or return) → the kernel sends EVENT_ACK for this corr. */
-  onEvent?(event: EventBody, corr: number): void | Promise<void>;
-  onDrain?(body: Drain): void;
-  onEnrollResult?(body: EnrollResult): void;
-  onCertNext?(body: CertNext): void;
-}
-
-export interface ExclaveTunnelOptions {
-  socket: ByteSocket;
-  hello: Hello;
-  buildAttest: (welcome: Welcome) => Attest | Promise<Attest>;
-  enroll?: Enroll;
-  handshakeTimeoutMs?: number;
-  closeTimeoutMs?: number;
-  heartbeatMs?: number;
-  deadWindowMs?: number;
-  writer?: WriterOptions;
-  handlers: ExclaveTunnelHandlers;
-}
-
-export interface ExclaveTunnel extends Tunnel {
-  role: "exclave";
-  welcome?: Welcome;
-  ready?: Ready;
-  sendOp(body: OpBody): number | null;
-  sendRenew(body: Renew): boolean;
-  sendDrainAck(body: DrainAck): boolean;
-}
-
-// Step 0 declares the factories ambiently: no runtime code exists yet.
-export declare function createExclaveTunnel(
-  options: ExclaveTunnelOptions,
-): TunnelHandle<ExclaveTunnel>;
-
-// ---------------------------------------------------------------------------
-// Hub adapter (server side of the connection)
-// ---------------------------------------------------------------------------
-
-export type HelloDecision =
-  | { ok: true; welcome: Welcome }
-  | {
-      ok: false;
-      code: TunnelCloseCode;
-      errorCode: string;
-      reason: string;
-      retryAfterMs?: number;
-    };
-
-export type AttestDecision =
-  | { ok: true; ready: Ready }
-  | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number };
-
-/**
- * Handshake decisions may be async: auth and admission can consult stores or
- * the network before answering.
- */
-export interface HubTunnelHandlers extends TunnelEvents {
-  onHello(hello: Hello): HelloDecision | Promise<HelloDecision>;
-  onAttest(attest: Attest): AttestDecision | Promise<AttestDecision>;
-  onEnroll?(
-    enroll: Enroll,
-  ): Promise<{ ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }>;
-  onOp(op: OpBody, corr: number): void;
-  onEventAck?(eventId: number): void;
-  onDrainAck?(body: DrainAck): void;
-  onRenew?(
-    renew: Renew,
-  ): Promise<{ ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }>;
-}
-
-export interface HubTunnelOptions {
-  socket: ByteSocket;
-  handshakeTimeoutMs?: number;
-  closeTimeoutMs?: number;
-  deadWindowMs?: number;
-  writer?: WriterOptions;
-  handlers: HubTunnelHandlers;
-}
-
-export interface HubTunnel extends Tunnel {
-  role: "hub";
-  sendResult(corr: number, body: ResultBody): boolean;
-  sendOpError(corr: number, body: ErrorBody): boolean;
-  sendEvent(eventId: number, body: EventBody): boolean;
-  sendDrain(body: Drain): boolean;
-}
-
-export declare function createHubTunnel(options: HubTunnelOptions): TunnelHandle<HubTunnel>;
+// Step 0 declares the factory ambiently: no runtime code exists yet.
+export declare function createTunnel(options: TunnelOptions): TunnelHandle;
