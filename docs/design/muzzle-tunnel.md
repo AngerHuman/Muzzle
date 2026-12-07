@@ -84,7 +84,7 @@ declare function createServerTunnel(options: ServerTunnelOptions): {
 };
 ```
 
-Wire-сообщения (`Hello`, `Welcome`, `Attest`, `Ready`, `OpBody`, `ResultBody`, `ErrorBody`, `EventBody`, `Drain`, `DrainAck`, `Enroll`, `EnrollResult`, `Renew`, `CertNext`, `V2Frame`, `WireFrame`) на Step 0 объявлены локальными placeholder-типами в `types.ts` с пометкой `// step 2: replace with the real type from @muzzle/protocol/wire` — `@muzzle/protocol/wire` пока не существует.
+Wire-сообщения (`Hello`, `Welcome`, `Attest`, `Ready`, `OpBody`, `ResultBody`, `ErrorBody`, `EventBody`, `Drain`, `DrainAck`, `Enroll`, `EnrollResult`, `Renew`, `CertNext`, `WireFrame`) на Step 0 объявлены локальными placeholder-типами в `types.ts` с пометкой `// step 2: replace with the real type from @muzzle/protocol/wire` — `@muzzle/protocol/wire` пока не существует.
 
 ## Shared vs asymmetric
 

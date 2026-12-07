@@ -73,9 +73,6 @@ export type Renew = unknown;
 /** step 2: replace with the real type from @muzzle/protocol/wire */
 export type CertNext = unknown;
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
-export type V2Frame = unknown;
-
 // ---------------------------------------------------------------------------
 // Byte socket seam (dependency injection point for tests and real transports)
 // ---------------------------------------------------------------------------
@@ -182,8 +179,8 @@ export interface TunnelEvents {
   /** Fires exactly once, on the terminal transition into "closed". */
   onClose?(info: TunnelCloseInfo): void;
   onError?(err: Error): void;
-  /** Transport-level drain (socket writable again); role handlers may narrow the payload. */
-  onDrain?(body?: unknown): void;
+  /** Socket writable again after backpressure (transport-level, no payload). */
+  onWritable?(): void;
   onActivity?(atMs: number): void;
 }
 
@@ -194,9 +191,10 @@ export interface TunnelEvents {
 export interface ClientTunnelHandlers extends TunnelEvents {
   onWelcome?(welcome: Welcome): void;
   onReady?(ready: Ready): void;
-  onResult?(corr: number, body: ResultBody): void;
-  onOpError?(corr: number, body: ErrorBody): void;
-  onEvent?(eventId: number, body: EventBody): void;
+  onResult?(result: ResultBody, corr: number): void;
+  onOpError?(error: ErrorBody, corr: number): void;
+  /** Resolve (or return) → the kernel sends EVENT_ACK for this corr. */
+  onEvent?(event: EventBody, corr: number): void | Promise<void>;
   onDrain?(body: Drain): void;
   onEnrollResult?(body: EnrollResult): void;
   onCertNext?(body: CertNext): void;
@@ -249,11 +247,15 @@ export interface ServerTunnelHandlers extends TunnelEvents {
   ):
     | { ok: true; ready: Ready }
     | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number };
-  onEnroll?(enroll: Enroll): void;
-  onOp?(op: OpBody, corr: number): void;
+  onEnroll?(
+    enroll: Enroll,
+  ): Promise<{ ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }>;
+  onOp(op: OpBody, corr: number): void;
   onEventAck?(eventId: number): void;
   onDrainAck?(body: DrainAck): void;
-  onRenew?(renew: Renew): void;
+  onRenew?(
+    renew: Renew,
+  ): Promise<{ ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }>;
 }
 
 export interface ServerTunnelOptions {
