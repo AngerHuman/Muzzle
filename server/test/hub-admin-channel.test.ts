@@ -263,7 +263,9 @@ describe("hub admin channel failures", () => {
 
       // No bookkeeping left behind by the eviction: the late `closed()`
       // never reaches `lastTouch` cleanup for a connection already gone.
-      const touch = (hub as unknown as { lastTouch: Map<unknown, number> }).lastTouch;
+      // The throttle map lives in the presence module now.
+      const touch = (hub as unknown as { presence: { lastTouch: Map<unknown, number> } }).presence
+        .lastTouch;
       expect(touch.has(first)).toBe(false);
     } finally {
       hub.shutdown();
