@@ -1,11 +1,14 @@
 /**
- * Server listener/hub layer of `@muzzle/tunnel` (entrypoint `@muzzle/tunnel/server`).
+ * Hub listener layer of `@muzzle/tunnel` (entrypoint `@muzzle/tunnel/hub`).
  *
- * Step 0: types only. A `TunnelServer` owns listening (via `ServerListener`),
- * certificate/identity authentication (via `ServerAuthPort`), the registry
- * `Map<ExclaveId, ServerTunnel>` with slot arbitration (at most one live tunnel
- * per exclave) and the admin-bus notifications. It knows nothing about Bun,
- * SQLite or the admin bus itself: everything external is a port.
+ * Hub-side exclave TCP channel only; the admin WS transport lives in the host
+ * (`server/features/hub/transport-ws-admin.ts`).
+ *
+ * Step 0: types only. A `HubTunnelServer` owns listening (via `HubListener`),
+ * certificate/identity authentication (via `HubAuthPort`), the registry
+ * `Map<ExclaveId, HubTunnel>` with slot arbitration (at most one live tunnel
+ * per exclave) and hub notifications (via `HubNotifyPort`). It knows nothing
+ * about Bun, SQLite or the admin bus: everything external is a port.
  */
 
 import type {
@@ -16,10 +19,10 @@ import type {
   Enroll,
   EnrollResult,
   Hello,
+  HubTunnel,
   OpBody,
   Ready,
   Renew,
-  ServerTunnel,
   SocketHooks,
   TunnelCloseCode,
   TunnelCloseInfo,
@@ -36,19 +39,19 @@ export interface PeerIdentity {
 }
 
 /** One accepted connection: the socket plus the host-side way to attach kernel hooks. */
-export interface ServerConnection {
+export interface HubConnection {
   socket: ByteSocket;
   peer: PeerIdentity;
   attach(hooks: SocketHooks): void;
 }
 
 /** Transport listener port (Bun.listen adapter lands in Step 3). */
-export interface ServerListener {
-  listen(onConnection: (conn: ServerConnection) => void): Promise<{ close(): Promise<void> }>;
+export interface HubListener {
+  listen(onConnection: (conn: HubConnection) => void): Promise<{ close(): Promise<void> }>;
 }
 
 /** Auth/admission port: identity resolution plus handshake decisions. */
-export interface ServerAuthPort {
+export interface HubAuthPort {
   resolvePeer(
     peer: PeerIdentity,
   ): Promise<
@@ -79,24 +82,28 @@ export interface ServerAuthPort {
 }
 
 /** Domain port for admitted tunnels: operations, event acks, drain acks. */
-export interface ServerOpsPort {
-  onOp(exclaveId: ExclaveId, tunnel: ServerTunnel, op: OpBody, corr: number): void;
+export interface HubOpsPort {
+  onOp(exclaveId: ExclaveId, tunnel: HubTunnel, op: OpBody, corr: number): void;
   onEventAck?(exclaveId: ExclaveId, eventId: number): void;
   onDrainAck?(exclaveId: ExclaveId, body: DrainAck): void;
 }
 
-/** Admin-bus port: admission, slot eviction and close notifications. */
-export interface ServerAdminPort {
-  onAdmitted?(exclaveId: ExclaveId, tunnel: ServerTunnel, ready: Ready): void;
-  onEvicted?(exclaveId: ExclaveId, oldTunnel: ServerTunnel, newTunnel: ServerTunnel): void;
-  onClosed?(exclaveId: ExclaveId, tunnel: ServerTunnel, info: TunnelCloseInfo): void;
+/**
+ * Hub notification port (NOT the admin WS): admission, slot eviction and close
+ * notifications only. The admin WS transport lives in the host
+ * (`server/features/hub/transport-ws-admin.ts`).
+ */
+export interface HubNotifyPort {
+  onAdmitted?(exclaveId: ExclaveId, tunnel: HubTunnel, ready: Ready): void;
+  onEvicted?(exclaveId: ExclaveId, oldTunnel: HubTunnel, newTunnel: HubTunnel): void;
+  onClosed?(exclaveId: ExclaveId, tunnel: HubTunnel, info: TunnelCloseInfo): void;
 }
 
-export interface TunnelServerOptions {
-  listener: ServerListener;
-  auth: ServerAuthPort;
-  ops: ServerOpsPort;
-  admin?: ServerAdminPort;
+export interface HubTunnelServerOptions {
+  listener: HubListener;
+  auth: HubAuthPort;
+  ops: HubOpsPort;
+  notify?: HubNotifyPort;
   /** What to do when a new tunnel competes with a live one for the same exclave. */
   slotPolicy?: "evict-old" | "reject-new";
   handshakeTimeoutMs?: number;
@@ -105,13 +112,13 @@ export interface TunnelServerOptions {
   writer?: WriterOptions;
 }
 
-/** One server-side host: N concurrent tunnels, at most one admitted per exclave. */
-export interface TunnelServer {
-  readonly tunnels: ReadonlyMap<ExclaveId, ServerTunnel>;
-  getTunnel(exclaveId: ExclaveId): ServerTunnel | undefined;
+/** One hub-side host: N concurrent tunnels, at most one admitted per exclave. */
+export interface HubTunnelServer {
+  readonly tunnels: ReadonlyMap<ExclaveId, HubTunnel>;
+  getTunnel(exclaveId: ExclaveId): HubTunnel | undefined;
   listen(): Promise<void>;
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
 
 // Step 0 declares the factory ambiently: no runtime code exists yet.
-export declare function createTunnelServer(options: TunnelServerOptions): TunnelServer;
+export declare function createHubTunnelServer(options: HubTunnelServerOptions): HubTunnelServer;

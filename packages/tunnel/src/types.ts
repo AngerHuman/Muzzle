@@ -1,5 +1,5 @@
 /**
- * Public API types of the shared transport kernel ("exclave <-> server" tunnel).
+ * Public API types of the shared transport kernel ("exclave <-> hub" tunnel).
  *
  * Step 0 of @muzzle/tunnel: types and design only, no runtime logic. The wire
  * message shapes below are local placeholders — Step 2 replaces them with the
@@ -127,7 +127,7 @@ export type TunnelCloseCode =
  *
  * There is no `"connecting"`: the socket is already established by the host
  * before the factory runs. Session-level connect/reconnect states live in
- * `ClientSession.state` (`@muzzle/tunnel/client`), not here.
+ * `ExclaveSession.state` (`@muzzle/tunnel/exclave`), not here.
  */
 export type TunnelState = "idle" | "handshaking" | "ready" | "draining" | "closing" | "closed";
 
@@ -163,12 +163,12 @@ export interface WriterOptions {
  * One connection, from an already-established socket to its terminal close.
  *
  * A tunnel is single-use: it never reconnects, never owns slots and never
- * dials or listens. Those are host concerns (`ClientSession` in
- * `@muzzle/tunnel/client`, `TunnelServer` in `@muzzle/tunnel/server`); hosts
+ * dials or listens. Those are host concerns (`ExclaveSession` in
+ * `@muzzle/tunnel/exclave`, `HubTunnelServer` in `@muzzle/tunnel/hub`); hosts
  * create a fresh tunnel per connection attempt.
  */
 export interface Tunnel {
-  readonly role: "client" | "server";
+  readonly role: "exclave" | "hub";
   readonly state: TunnelState;
   /** Aborted exactly once, on the terminal transition into "closed". */
   readonly signal: AbortSignal;
@@ -212,10 +212,10 @@ export interface TunnelEvents {
 }
 
 // ---------------------------------------------------------------------------
-// Client adapter
+// Exclave adapter (client side of the connection)
 // ---------------------------------------------------------------------------
 
-export interface ClientTunnelHandlers extends TunnelEvents {
+export interface ExclaveTunnelHandlers extends TunnelEvents {
   onWelcome?(welcome: Welcome): void;
   onReady?(ready: Ready): void;
   onResult?(result: ResultBody, corr: number): void;
@@ -227,7 +227,7 @@ export interface ClientTunnelHandlers extends TunnelEvents {
   onCertNext?(body: CertNext): void;
 }
 
-export interface ClientTunnelOptions {
+export interface ExclaveTunnelOptions {
   socket: ByteSocket;
   hello: Hello;
   buildAttest: (welcome: Welcome) => Attest | Promise<Attest>;
@@ -237,11 +237,11 @@ export interface ClientTunnelOptions {
   heartbeatMs?: number;
   deadWindowMs?: number;
   writer?: WriterOptions;
-  handlers: ClientTunnelHandlers;
+  handlers: ExclaveTunnelHandlers;
 }
 
-export interface ClientTunnel extends Tunnel {
-  role: "client";
+export interface ExclaveTunnel extends Tunnel {
+  role: "exclave";
   welcome?: Welcome;
   ready?: Ready;
   sendOp(body: OpBody): number | null;
@@ -250,12 +250,12 @@ export interface ClientTunnel extends Tunnel {
 }
 
 // Step 0 declares the factories ambiently: no runtime code exists yet.
-export declare function createClientTunnel(
-  options: ClientTunnelOptions,
-): TunnelHandle<ClientTunnel>;
+export declare function createExclaveTunnel(
+  options: ExclaveTunnelOptions,
+): TunnelHandle<ExclaveTunnel>;
 
 // ---------------------------------------------------------------------------
-// Server adapter
+// Hub adapter (server side of the connection)
 // ---------------------------------------------------------------------------
 
 export type HelloDecision =
@@ -276,7 +276,7 @@ export type AttestDecision =
  * Handshake decisions may be async: auth and admission can consult stores or
  * the network before answering.
  */
-export interface ServerTunnelHandlers extends TunnelEvents {
+export interface HubTunnelHandlers extends TunnelEvents {
   onHello(hello: Hello): HelloDecision | Promise<HelloDecision>;
   onAttest(attest: Attest): AttestDecision | Promise<AttestDecision>;
   onEnroll?(
@@ -290,23 +290,21 @@ export interface ServerTunnelHandlers extends TunnelEvents {
   ): Promise<{ ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }>;
 }
 
-export interface ServerTunnelOptions {
+export interface HubTunnelOptions {
   socket: ByteSocket;
   handshakeTimeoutMs?: number;
   closeTimeoutMs?: number;
   deadWindowMs?: number;
   writer?: WriterOptions;
-  handlers: ServerTunnelHandlers;
+  handlers: HubTunnelHandlers;
 }
 
-export interface ServerTunnel extends Tunnel {
-  role: "server";
+export interface HubTunnel extends Tunnel {
+  role: "hub";
   sendResult(corr: number, body: ResultBody): boolean;
   sendOpError(corr: number, body: ErrorBody): boolean;
   sendEvent(eventId: number, body: EventBody): boolean;
   sendDrain(body: Drain): boolean;
 }
 
-export declare function createServerTunnel(
-  options: ServerTunnelOptions,
-): TunnelHandle<ServerTunnel>;
+export declare function createHubTunnel(options: HubTunnelOptions): TunnelHandle<HubTunnel>;

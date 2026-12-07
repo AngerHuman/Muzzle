@@ -1,22 +1,22 @@
 /**
- * Client session layer of `@muzzle/tunnel` (entrypoint `@muzzle/tunnel/client`).
+ * Exclave session layer of `@muzzle/tunnel` (entrypoint `@muzzle/tunnel/exclave`).
  *
- * Step 0: types only. A `ClientSession` is the long-lived client-side host of
- * the kernel: it owns dial, TLS pin, connectGen, reconnect/backoff and
- * auto-renew, and creates a fresh single-use `ClientTunnel` per connection
- * attempt. It knows nothing about Bun: dialling goes through `ClientDialer`.
+ * Step 0: types only. An `ExclaveSession` is the long-lived exclave-side host
+ * of the kernel: it owns dial, TLS pin, connectGen, reconnect/backoff and
+ * auto-renew, and creates a fresh single-use `ExclaveTunnel` per connection
+ * attempt. It knows nothing about Bun: dialling goes through `ExclaveDialer`.
  */
 
 import type {
   Attest,
   ByteSocket,
   CertNext,
-  ClientTunnel,
   Drain,
   Enroll,
   EnrollResult,
   ErrorBody,
   EventBody,
+  ExclaveTunnel,
   Hello,
   OpBody,
   Ready,
@@ -30,7 +30,7 @@ import type {
 } from "./types";
 
 /** Opens one transport connection. The host attaches the returned hooks and starts the tunnel. */
-export interface ClientDialer {
+export interface ExclaveDialer {
   dial(hooks: SocketHooks, signal: AbortSignal): Promise<{ socket: ByteSocket }>;
 }
 
@@ -40,10 +40,10 @@ export interface ReconnectPolicy {
   nextDelayMs(attempt: number, lastClose: TunnelCloseInfo): number | null;
 }
 
-export interface ClientSessionHandlers {
-  /** `gen` in the callbacks below is `ClientSession.connectGen` at the time of the event. */
+export interface ExclaveSessionHandlers {
+  /** `gen` in the callbacks below is `ExclaveSession.connectGen` at the time of the event. */
   onStateChange?(state: "idle" | "connecting" | "connected" | "backoff" | "stopped"): void;
-  onConnected?(tunnel: ClientTunnel, ready: Ready, gen: number): void;
+  onConnected?(tunnel: ExclaveTunnel, ready: Ready, gen: number): void;
   onDisconnected?(info: TunnelCloseInfo, gen: number): void;
   onResult?(result: ResultBody, corr: number): void;
   onOpError?(error: ErrorBody, corr: number): void;
@@ -52,8 +52,8 @@ export interface ClientSessionHandlers {
   onEnrollResult?(body: EnrollResult): void;
 }
 
-export interface ClientSessionOptions {
-  dialer: ClientDialer;
+export interface ExclaveSessionOptions {
+  dialer: ExclaveDialer;
   buildHello: () => Hello | Promise<Hello>;
   buildAttest: (welcome: Welcome) => Attest | Promise<Attest>;
   enroll?: () => Enroll | Promise<Enroll>;
@@ -68,19 +68,25 @@ export interface ClientSessionOptions {
   heartbeatMs?: number;
   deadWindowMs?: number;
   writer?: WriterOptions;
-  handlers: ClientSessionHandlers;
+  handlers: ExclaveSessionHandlers;
 }
 
-/** One logical session: at most one live tunnel, but many over time. */
-export interface ClientSession {
+/**
+ * One logical session: at most one live tunnel, but many over time.
+ *
+ * NOTE: the name intentionally matches the façade
+ * `clients/basic/src/exclave/session.ts` — on adoption the host will
+ * re-export this type from there.
+ */
+export interface ExclaveSession {
   readonly state: "idle" | "connecting" | "connected" | "backoff" | "stopped";
-  /** Increases on every connection attempt; identifies the current `ClientTunnel`. */
+  /** Increases on every connection attempt; identifies the current `ExclaveTunnel`. */
   readonly connectGen: number;
-  readonly currentTunnel: ClientTunnel | null;
+  readonly currentTunnel: ExclaveTunnel | null;
   start(): void;
   stop(code?: TunnelCloseCode, reason?: string): Promise<void>;
   sendOp(body: OpBody): number | null;
 }
 
 // Step 0 declares the factory ambiently: no runtime code exists yet.
-export declare function createClientSession(options: ClientSessionOptions): ClientSession;
+export declare function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession;
