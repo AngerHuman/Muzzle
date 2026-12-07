@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
  * still fails on a real product file nobody loads, without exempting whole
  * categories of files.
  */
+import "../../clients/basic/src/channel/types";
 import "../src/core/ops";
 import "../src/features/auth/types";
 import "../src/features/hub/ports";
