@@ -1,3 +1,3 @@
-// Kernel entrypoint: per-connection transport only. Sessions live in
-// `@muzzle/tunnel/client`, the listener/hub in `@muzzle/tunnel/server`.
+// Kernel entrypoint: per-connection transport only. The exclave session lives
+// in `@muzzle/tunnel/exclave`, the hub listener in `@muzzle/tunnel/hub`.
 export type * from "./types";
