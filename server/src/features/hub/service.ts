@@ -4,14 +4,16 @@ import type { ServerConfig } from "../../core/config";
 import type { ExclavePresence, ExclaveRecord, PresenceSource } from "../exclaves";
 import { closeAllOpenSessions } from "../sessions";
 import { AdminBus } from "./admin-bus";
+import type { AdminReqId } from "./admin-requests";
 import { Heartbeat } from "./heartbeat";
-import type {
-  AdminChannel,
-  AdminNotifications,
-  AdmitDecision,
-  ExclaveConnection,
-  ExclaveOpsHandler,
-  ExclaveTransportEvents,
+import {
+  type AdminChannel,
+  type AdminNotifications,
+  type AdmitDecision,
+  type ExclaveConnection,
+  type ExclaveOpsHandler,
+  type ExclaveTransportEvents,
+  isExclaveConnection,
 } from "./ports";
 import { Presence } from "./presence";
 import { SessionLifecycle } from "./session-lifecycle";
@@ -111,7 +113,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
   /** Any sign of life keeps the slot (and its session row) fresh. */
   heartbeat(peer: ExclaveConnection | AdminChannel): void {
-    if (!("identity" in peer)) {
+    if (!isExclaveConnection(peer)) {
       this.adminBus.heartbeat(peer);
       return;
     }
@@ -127,7 +129,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     this.lifecycle.closed(conn, reason);
   }
 
-  subscribe(channel: AdminChannel, reqId?: Parameters<AdminBus["subscribe"]>[1]): void {
+  subscribe(channel: AdminChannel, reqId?: AdminReqId): void {
     this.adminBus.subscribe(channel, reqId);
   }
 

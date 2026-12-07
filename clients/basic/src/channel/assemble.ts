@@ -1,12 +1,12 @@
 import { encodeFrame, FRAME_BYE } from "@muzzle/protocol/frame";
 import { pinsOfPem } from "@muzzle/protocol/x509";
-import { clearPingTimer, clearWelcomeTimer, DEFAULT_WELCOME_TIMEOUT_MS } from "./heartbeat";
+import { clearPingTimer } from "./heartbeat";
 import { caBundle, pinsHash, serverCertFingerprints, serverSpkiPins, sigalgs } from "./identity";
-import { endSocket, sendFrame, sendWire, writeWire } from "./mailbox";
 import { clearReconnectTimer, createDefaultBackoff } from "./reconnect";
-import { connect } from "./socket";
-import { clearWriter, createSessionState, setState } from "./state";
+import { clearWelcomeTimer, connect, DEFAULT_WELCOME_TIMEOUT_MS } from "./socket";
+import { createSessionState, setState } from "./state";
 import type { ExclaveSession, ExclaveSessionOptions, SessionRuntime, SessionState } from "./types";
+import { clearWriter, endSocket, sendFrame, sendWire, writeWire } from "./wire";
 
 /**
  * Assembles one session from the channel modules: the immutable runtime is

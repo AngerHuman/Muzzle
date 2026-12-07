@@ -85,3 +85,13 @@ export interface AdminNotifications {
   broadcast(payload: AdminEvent): void;
   shutdown(): void;
 }
+
+/**
+ * Type guard for the hub's dual-sided heartbeat/subscribe surface: an exclave
+ * connection carries `identity`, an admin channel does not.
+ */
+export function isExclaveConnection(
+  peer: ExclaveConnection | AdminChannel,
+): peer is ExclaveConnection {
+  return "identity" in peer;
+}

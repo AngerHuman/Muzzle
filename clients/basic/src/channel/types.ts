@@ -16,7 +16,7 @@ import type { BoundedSocketWriter } from "@muzzle/protocol/socket-writer";
  *
  * This module holds the contract types and the mutable session shape only; the
  * implementation is split into limits/state/identity/close/heartbeat/
- * reconnect/mailbox/socket and assembled by `client.ts`.
+ * reconnect/wire/socket and assembled by `assemble.ts`.
  */
 
 export type ExclaveSessionState = "connecting" | "ready" | "backoff" | "terminal" | "closed";
