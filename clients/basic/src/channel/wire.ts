@@ -55,17 +55,9 @@ export function drainSocket(state: SessionState): void {
   if (state.endPending && state.writer?.busy !== true) endSocket(state);
 }
 
-/**
- * Fans one parsed message out to the subscribers. A throwing subscriber must
- * not take the session down: the api owns its own errors, and ops fail by
- * timeout instead of by exception here.
- */
-export function deliverMessage(state: SessionState, payload: Record<string, unknown>): void {
-  for (const callback of state.messageCallbacks) {
-    try {
-      callback(payload);
-    } catch {
-      // Subscribers (the api) own their errors; ops fail by timeout.
-    }
-  }
+/** Drops the writer and any deferred FIN belonging to the dead socket. */
+export function clearWriter(state: SessionState): void {
+  state.writer?.reset();
+  state.writer = undefined;
+  state.endPending = false;
 }

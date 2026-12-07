@@ -6,6 +6,11 @@ import { expect, test } from "bun:test";
  * manifest gate would fail. Loading each one here keeps the gate honest: it
  * still fails on a real product file nobody loads, without exempting whole
  * categories of files.
+ *
+ * The channel/types import crosses packages (server test → client module) on
+ * purpose: the manifest gate covers every product root, and this is the one
+ * mechanism that records a declaration-only client module. It is not an
+ * accidental side effect.
  */
 import "../../clients/basic/src/channel/types";
 import "../src/core/ops";

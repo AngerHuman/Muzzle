@@ -47,10 +47,3 @@ export function setState(state: SessionState, next: ExclaveSessionState, closeCo
     }
   }
 }
-
-/** Drops the writer and any deferred FIN belonging to the dead socket. */
-export function clearWriter(state: SessionState): void {
-  state.writer?.reset();
-  state.writer = undefined;
-  state.endPending = false;
-}
