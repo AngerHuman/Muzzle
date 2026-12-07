@@ -1,5 +1,4 @@
 import type { FrameParser } from "@muzzle/protocol/frame";
-import type { BoundedSocketWriter } from "@muzzle/protocol/socket-writer";
 
 /**
  * Exclave session over the Muzzle TCP contract (`docs/protocol-v1.md`,
@@ -124,6 +123,18 @@ export interface SessionRuntime {
 }
 
 /** Mutable session state; every handler below takes it explicitly. */
+/**
+ * The outbound writer surface the session state depends on; the concrete
+ * bounded writer lives in `socket.ts`. Declared here so this declaration-only
+ * module never imports an implementation module.
+ */
+export interface OutboundWriter {
+  readonly busy: boolean;
+  write(bytes: Uint8Array): boolean;
+  drain(): void;
+  reset(): void;
+}
+
 export interface SessionState {
   state: ExclaveSessionState;
   sessionId: string | null;
@@ -140,7 +151,7 @@ export interface SessionState {
    * flushed from the socket's `drain` handler instead of being dropped — a
    * truncated frame would desynchronise the server's parser for good.
    */
-  writer: BoundedSocketWriter | undefined;
+  writer: OutboundWriter | undefined;
   /** A FIN that must wait for the writer's backlog to reach the kernel. */
   endPending: boolean;
   /**

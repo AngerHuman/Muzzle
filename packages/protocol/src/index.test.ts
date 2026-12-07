@@ -9,11 +9,6 @@ describe("@muzzle/protocol barrel", () => {
     expect(typeof protocol.createSelfSignedEd25519Cert).toBe("function");
     expect(protocol.FRAME_WELCOME).toBe(0x01);
   });
-
-  test("re-exports the bounded socket writer", () => {
-    expect(typeof protocol.BoundedSocketWriter).toBe("function");
-    expect(protocol.MAX_OUTBOUND_BYTES).toBeGreaterThan(0);
-  });
 });
 
 describe("FrameParser.setMaxFrameBytes", () => {

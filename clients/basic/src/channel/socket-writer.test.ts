@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { encodeFrame, FRAME_OK } from "./frame";
-import { type BoundedSocket, BoundedSocketWriter } from "./socket-writer";
+import { encodeFrame, FRAME_OK } from "@muzzle/protocol/frame";
+import { type BoundedSocket, BoundedSocketWriter } from "./socket";
 
 const dir = mkdtempSync(join(tmpdir(), "muzzle-socket-writer-"));
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
