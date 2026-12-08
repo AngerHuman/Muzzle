@@ -73,6 +73,8 @@ export interface ExclaveSessionHandlers {
 }
 
 export interface ExclaveSessionOptions extends TunnelTimingOptions {
+  /** Host-owned handshake deadline: the kernel has no protocol-phase knowledge. */
+  handshakeTimeoutMs?: number;
   dialer: ExclaveDialer;
   /** Handshake initiator: the session sends this hello as soon as the tunnel opens. */
   buildHello: () => HelloMessage | Promise<HelloMessage>;

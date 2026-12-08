@@ -111,6 +111,8 @@ export interface HubNotifyPort {
 }
 
 export interface HubServerOptions extends TunnelTimingOptions {
+  /** Host-owned handshake deadline: the kernel has no protocol-phase knowledge. */
+  handshakeTimeoutMs?: number;
   listener: HubListener;
   auth: HubAuthPort;
   ops: HubOpsPort;
