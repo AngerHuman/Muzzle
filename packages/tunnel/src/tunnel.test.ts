@@ -522,4 +522,97 @@ describe("createTunnel", () => {
 
     teardown(a, b);
   });
+  test("a hard close escalates an in-flight graceful close immediately", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, closeTimeoutMs: 2000 });
+    // No peer hooks: the BYE goes nowhere and no FIN comes back.
+    a.tunnel.start();
+    a.tunnel.close(1000, "shutdown");
+    expect(a.tunnel.state).toBe("closing");
+
+    const started = Date.now();
+    a.tunnel.close(1002, "protocol error", { hard: true });
+    const info = await a.tunnel.closed;
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(info.code).toBe(1000); // the first close wins
+    expect(a.tunnel.state).toBe("closed");
+  });
+
+  test("a full backlog does not trap close in the grace period", async () => {
+    const socket = {
+      write: (): number | boolean => 0, // accepts nothing: everything queues
+      end: (): void => {},
+      terminate: (): void => {},
+    };
+    // One OP fits; the BYE that follows does not.
+    const a = createTunnel({ socket, writer: { maxBacklogBytes: 120 }, closeTimeoutMs: 2000 });
+    a.tunnel.start();
+    expect(a.tunnel.send(makeOp(1))).toBe(true);
+
+    const started = Date.now();
+    a.tunnel.close(1000, "shutdown");
+    const info = await a.tunnel.closed;
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(info.code).toBe(1000);
+    expect(a.tunnel.state).toBe("closed");
+  });
+
+  test("a socket error closes with 1006 from the transport", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA });
+    a.tunnel.start();
+
+    a.hooks.onError(new Error("boom"));
+    const info = await a.tunnel.closed;
+    expect(info.code).toBe(1006);
+    expect(info.initiatedBy).toBe("transport");
+    expect(info.details).toEqual({ message: "boom" });
+  });
+
+  test("close(1006) is a hard close and never writes a BYE", async () => {
+    const written: Uint8Array[] = [];
+    const socket = {
+      write: (chunk: Uint8Array): number | boolean => {
+        written.push(chunk.slice());
+        return true;
+      },
+      end: (): void => {},
+      terminate: (): void => {},
+    };
+    const a = createTunnel({ socket });
+    a.tunnel.start();
+    a.tunnel.close(1006, "transport died");
+
+    const info = await a.tunnel.closed;
+    expect(written.length).toBe(0);
+    expect(info.code).toBe(1006);
+  });
+
+  test("an abandoned listener closes with consumer_gone, not inbound_overflow", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA, inboundQueueBytes: 4096 });
+    const b = createTunnel({ socket: pair.socketB });
+    pair.connect(a.hooks, b.hooks);
+    a.tunnel.start();
+    b.tunnel.start();
+
+    const iterator = a.tunnel.listen()[Symbol.asyncIterator]();
+    await iterator.return?.();
+    expect(b.tunnel.send(makeOp(1))).toBe(true);
+
+    const info = await a.tunnel.closed;
+    expect(info.code).toBe(1009);
+    expect(info.reason).toBe("consumer_gone");
+    teardown(b);
+  });
+
+  test("start after close is a no-op", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA });
+    a.tunnel.close(1000, "done", { hard: true });
+    await a.tunnel.closed;
+
+    a.tunnel.start();
+    expect(a.tunnel.state).toBe("closed");
+  });
 });

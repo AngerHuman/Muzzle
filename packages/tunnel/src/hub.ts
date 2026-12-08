@@ -81,15 +81,11 @@ export interface HubAuthPort {
   onEnroll?(
     peer: PeerIdentity,
     enroll: Enroll,
-  ): Promise<
-    { ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }
-  >;
+  ): Promise<{ ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }>;
   onRenew?(
     exclaveId: ExclaveId,
     renew: Renew,
-  ): Promise<
-    { ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }
-  >;
+  ): Promise<{ ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }>;
 }
 
 /** Domain port for admitted tunnels: operations, event acks, drain acks. */
