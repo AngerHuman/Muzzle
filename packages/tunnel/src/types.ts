@@ -129,8 +129,14 @@ export interface CertNextMessage {
 }
 
 /**
- * Everything that may cross the tunnel, from either side. The kernel treats
- * this union as opaque payload: it encodes it, frames it and delivers it.
+ * Everything the hosts may send or receive through the tunnel, from either
+ * side. The kernel treats this union as opaque payload: it encodes it, frames
+ * it and delivers it.
+ *
+ * Kernel-plane frames (`ping`, `pong`, `bye`) are deliberately NOT here: the
+ * kernel encodes and consumes them itself, and `listen()` never yields them.
+ * `ack`/`window` are reserved slots in the type registry and are not
+ * implemented in v2.
  */
 export type WireMessage =
   | HelloMessage
@@ -223,7 +229,13 @@ export interface TunnelCloseInfo {
   details?: Record<string, unknown>;
 }
 
-/** Limits negotiated in Welcome and enforced by both sides. */
+/**
+ * Limits negotiated in `welcome` (a domain message) and enforced by the hosts.
+ *
+ * These never reach the kernel: it does not parse `welcome`. In particular the
+ * inbound queue bound is the kernel-owned `TunnelOptions.inboundQueueBytes`,
+ * not `maxInflight`.
+ */
 export interface TunnelLimits {
   maxBody: number;
   maxInflight: number;
@@ -305,6 +317,13 @@ export interface Tunnel {
 export interface TunnelOptions extends TunnelTimingOptions {
   socket: ByteSocket;
   writer?: WriterOptions;
+  /**
+   * Hard cap on the bytes buffered for the inbound async iterator. Owned by the
+   * kernel because the negotiated limits arrive in `welcome`, which the kernel
+   * never parses. Overflow means a consumer slower than the peer: the kernel
+   * closes with 1009 instead of growing without limit. Default ~8 MiB.
+   */
+  inboundQueueBytes?: number;
 }
 
 /**
