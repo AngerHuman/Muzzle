@@ -35,6 +35,10 @@
       "name": "@muzzle/validator",
       "version": "0.0.0",
     },
+    "packages/wire": {
+      "name": "@muzzle/wire",
+      "version": "0.0.0",
+    },
     "scripts": {
       "name": "@muzzle/scripts",
       "dependencies": {
@@ -113,6 +117,8 @@
     "@muzzle/validator": ["@muzzle/validator@workspace:packages/validator"],
 
     "@muzzle/web": ["@muzzle/web@workspace:web"],
+
+    "@muzzle/wire": ["@muzzle/wire@workspace:packages/wire"],
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.2.6", "", { "dependencies": { "@tybys/wasm-util": "^0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1 || 2.0.0-beta.2", "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2" } }, "sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw=="],
 

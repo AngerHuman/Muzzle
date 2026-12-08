@@ -13,6 +13,7 @@
     "web",
     "packages/protocol",
     "packages/tunnel",
+    "packages/wire",
     "packages/validator"
   ],
   "scripts": {

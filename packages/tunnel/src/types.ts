@@ -12,19 +12,19 @@
  * `@muzzle/tunnel/hub`), which also owns the protocol phase and the set of
  * messages allowed in it.
  *
- * The wire message shapes below are local placeholders — Step 2 replaces them
- * with the real types from `@muzzle/protocol/wire`.
+ * The wire message shapes below are local placeholders — Step 3 replaces them
+ * with the real types from `@muzzle/wire`.
  */
 
 // ---------------------------------------------------------------------------
-// Wire messages (step 2: replace with @muzzle/protocol/wire)
+// Wire messages (step 3: replace with @muzzle/wire)
 // ---------------------------------------------------------------------------
 //
 // Framing is kernel-owned: the outbound sequence counter, the atomic frame
 // write, keepalive (ping/pong/ack/window) and close handling never surface
 // here. A message carries only what its sender and receiver care about.
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface HelloMessage {
   type: "hello";
   version: number;
@@ -32,7 +32,7 @@ export interface HelloMessage {
   nonce: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface WelcomeMessage {
   type: "welcome";
   sessionId: string;
@@ -40,20 +40,20 @@ export interface WelcomeMessage {
   heartbeatMs: number;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface AttestMessage {
   type: "attest";
   posture: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface ReadyMessage {
   type: "ready";
   sudoEnabled: boolean;
   capabilities: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface OpMessage {
   type: "op";
   /** Correlation id echoed by the peer's `result`/`error`. */
@@ -61,14 +61,14 @@ export interface OpMessage {
   body: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface ResultMessage {
   type: "result";
   corr: number;
   body: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface ErrorMessage {
   type: "error";
   corr: number;
@@ -77,37 +77,37 @@ export interface ErrorMessage {
   details?: Record<string, unknown>;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface EventMessage {
   type: "event";
   eventId: number;
   body: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface EventAckMessage {
   type: "eventAck";
   eventId: number;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface DrainMessage {
   type: "drain";
   reason?: string;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface DrainAckMessage {
   type: "drainAck";
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface EnrollMessage {
   type: "enroll";
   csr: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface EnrollResultMessage {
   type: "enrollResult";
   cert?: unknown;
@@ -115,13 +115,13 @@ export interface EnrollResultMessage {
   reason?: string;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface RenewMessage {
   type: "renew";
   csr: unknown;
 }
 
-/** step 2: replace with the real type from @muzzle/protocol/wire */
+/** step 3: replace with the real type from @muzzle/wire */
 export interface CertNextMessage {
   type: "certNext";
   cert: unknown;
