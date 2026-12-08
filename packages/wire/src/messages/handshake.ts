@@ -3,6 +3,7 @@ import {
   decodeRecordBody,
   encodeMessageValue,
   isPlainObject,
+  MAX_U32,
   readBoolean,
   readInteger,
   readOptionalInteger,
@@ -13,7 +14,7 @@ import {
   readStringArray,
   readValue,
 } from "./common";
-import { MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
 import { defineMessage, type MessageSpec } from "./spec";
 
 /** `resume` in HELLO: `null`, or a token minted by a previous WELCOME. */
@@ -22,6 +23,7 @@ export interface ResumeRequest {
 }
 
 export interface Hello {
+  type: "hello";
   min: number;
   max: number;
   tenant: string;
@@ -44,6 +46,7 @@ export interface WelcomeLimits {
 }
 
 export interface Welcome {
+  type: "welcome";
   version: number;
   sessionId: string;
   serverNonce: string;
@@ -59,6 +62,7 @@ export interface Welcome {
 }
 
 export interface Attest {
+  type: "attest";
   pins: string[];
   posture: Record<string, unknown>;
   binaryVersion: string;
@@ -66,6 +70,7 @@ export interface Attest {
 }
 
 export interface Ready {
+  type: "ready";
   capabilities: string[];
   sudoEnabled: boolean;
   expiresAt: string;
@@ -89,6 +94,7 @@ function decodeHello(body: Uint8Array): Hello {
   }
 
   return {
+    type: MESSAGE_KIND.HELLO,
     min: readInteger(record, "min", "min", { min: 1, max: 0xffff }),
     max: readInteger(record, "max", "max", { min: 1, max: 0xffff }),
     tenant: readString(record, "tenant"),
@@ -104,24 +110,31 @@ function decodeHello(body: Uint8Array): Hello {
 
 function decodeWelcomeLimits(value: Record<string, unknown>): WelcomeLimits {
   return {
-    maxBody: readInteger(value, "maxBody", "limits.maxBody", { min: 0 }),
-    maxInflight: readInteger(value, "maxInflight", "limits.maxInflight", { min: 1 }),
-    opsPerWindow: readInteger(value, "opsPerWindow", "limits.opsPerWindow", { min: 1 }),
-    windowMs: readInteger(value, "windowMs", "limits.windowMs", { min: 1 }),
-    sendWindowBytes: readInteger(value, "sendWindowBytes", "limits.sendWindowBytes", { min: 0 }),
-    eventWindow: readInteger(value, "eventWindow", "limits.eventWindow", { min: 0 }),
+    maxBody: readInteger(value, "maxBody", "limits.maxBody", { min: 0, max: MAX_U32 }),
+    maxInflight: readInteger(value, "maxInflight", "limits.maxInflight", { min: 1, max: MAX_U32 }),
+    opsPerWindow: readInteger(value, "opsPerWindow", "limits.opsPerWindow", {
+      min: 1,
+      max: MAX_U32,
+    }),
+    windowMs: readInteger(value, "windowMs", "limits.windowMs", { min: 1, max: MAX_U32 }),
+    sendWindowBytes: readInteger(value, "sendWindowBytes", "limits.sendWindowBytes", {
+      min: 0,
+      max: MAX_U32,
+    }),
+    eventWindow: readInteger(value, "eventWindow", "limits.eventWindow", { min: 0, max: MAX_U32 }),
   };
 }
 
 function decodeWelcome(body: Uint8Array): Welcome {
   const record = decodeRecordBody(body, "WELCOME");
   const welcome: Welcome = {
-    version: readInteger(record, "version", "version", { min: 1 }),
+    type: MESSAGE_KIND.WELCOME,
+    version: readInteger(record, "version", "version", { min: 1, max: 0xffff }),
     sessionId: readString(record, "sessionId"),
     serverNonce: readString(record, "serverNonce"),
-    heartbeatMs: readInteger(record, "heartbeatMs", "heartbeatMs", { min: 1 }),
-    ackEvery: readInteger(record, "ackEvery", "ackEvery", { min: 1 }),
-    trustEpoch: readInteger(record, "trustEpoch", "trustEpoch", { min: 0 }),
+    heartbeatMs: readInteger(record, "heartbeatMs", "heartbeatMs", { min: 1, max: MAX_U32 }),
+    ackEvery: readInteger(record, "ackEvery", "ackEvery", { min: 1, max: MAX_U32 }),
+    trustEpoch: readInteger(record, "trustEpoch", "trustEpoch", { min: 0, max: MAX_U32 }),
     resume: readBoolean(record, "resume"),
     limits: decodeWelcomeLimits(readRecord(record, "limits")),
     capabilities: readStringArray(record, "capabilities"),
@@ -138,6 +151,7 @@ function decodeWelcome(body: Uint8Array): Welcome {
 function decodeAttest(body: Uint8Array): Attest {
   const record = decodeRecordBody(body, "ATTEST");
   const attest: Attest = {
+    type: MESSAGE_KIND.ATTEST,
     pins: readStringArray(record, "pins"),
     posture: readRecord(record, "posture"),
     binaryVersion: readString(record, "binaryVersion"),
@@ -151,17 +165,22 @@ function decodeAttest(body: Uint8Array): Attest {
 function decodeReady(body: Uint8Array): Ready {
   const record = decodeRecordBody(body, "READY");
   const ready: Ready = {
+    type: MESSAGE_KIND.READY,
     capabilities: readStringArray(record, "capabilities"),
     sudoEnabled: readBoolean(record, "sudoEnabled"),
     expiresAt: readString(record, "expiresAt"),
   };
-  const trustEpoch = readOptionalInteger(record, "trustEpoch", "trustEpoch", { min: 0 });
+  const trustEpoch = readOptionalInteger(record, "trustEpoch", "trustEpoch", {
+    min: 0,
+    max: MAX_U32,
+  });
   if (trustEpoch !== undefined) ready.trustEpoch = trustEpoch;
   return ready;
 }
 
 export const helloSpec: MessageSpec<Hello> = defineMessage({
   type: MESSAGE_TYPE.HELLO,
+  kind: MESSAGE_KIND.HELLO,
   name: "HELLO",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.HELLO,
@@ -172,6 +191,7 @@ export const helloSpec: MessageSpec<Hello> = defineMessage({
 
 export const welcomeSpec: MessageSpec<Welcome> = defineMessage({
   type: MESSAGE_TYPE.WELCOME,
+  kind: MESSAGE_KIND.WELCOME,
   name: "WELCOME",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.WELCOME,
@@ -182,6 +202,7 @@ export const welcomeSpec: MessageSpec<Welcome> = defineMessage({
 
 export const attestSpec: MessageSpec<Attest> = defineMessage({
   type: MESSAGE_TYPE.ATTEST,
+  kind: MESSAGE_KIND.ATTEST,
   name: "ATTEST",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ATTEST,
@@ -192,6 +213,7 @@ export const attestSpec: MessageSpec<Attest> = defineMessage({
 
 export const readySpec: MessageSpec<Ready> = defineMessage({
   type: MESSAGE_TYPE.READY,
+  kind: MESSAGE_KIND.READY,
   name: "READY",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.READY,

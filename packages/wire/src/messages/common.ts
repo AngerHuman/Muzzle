@@ -3,6 +3,9 @@ import { decodeJsonBody, encodeJsonBody } from "../json";
 
 /** Small schema helpers shared by every message decoder. */
 
+/** Largest value of a u32 field (durations, counters, seq numbers). */
+export const MAX_U32 = 0xffffffff;
+
 function badSchema(path: string, expected: string, actual?: unknown): never {
   throw new WireError("bad_schema", `${path} must be ${expected}`, false, {
     path,
@@ -36,6 +39,11 @@ export function readBoolean(object: Record<string, unknown>, key: string, path =
   return value;
 }
 
+/** Canonicalizes `-0` to `0`: JSON allows `-0` on the wire, the codec does not. */
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
 export interface NumberRange {
   readonly min?: number;
   readonly max?: number;
@@ -62,7 +70,7 @@ export function readInteger(
       value,
     });
   }
-  return value;
+  return normalizeZero(value);
 }
 
 export function readOptionalInteger(
@@ -75,12 +83,28 @@ export function readOptionalInteger(
   return readInteger(object, key, path, range);
 }
 
-export function readFiniteNumber(object: Record<string, unknown>, key: string, path = key): number {
+export function readFiniteNumber(
+  object: Record<string, unknown>,
+  key: string,
+  path = key,
+  range: NumberRange = {},
+): number {
   const value = object[key];
   if (typeof value !== "number" || !Number.isFinite(value)) {
     badSchema(path, "a finite number", value);
   }
-  return value;
+  if (
+    (range.min !== undefined && value < range.min) ||
+    (range.max !== undefined && value > range.max)
+  ) {
+    throw new WireError("bad_schema", `${path} is out of range`, false, {
+      path,
+      min: range.min,
+      max: range.max,
+      value,
+    });
+  }
+  return normalizeZero(value);
 }
 
 export function readStringArray(
@@ -129,6 +153,23 @@ export function decodeRecordBody(body: Uint8Array, name: string): Record<string,
   return value;
 }
 
+/**
+ * Drops the `type` discriminant from a message value. The discriminant lives
+ * in the frame header; repeating it in the body would give one message two
+ * sources of truth. Only the top-level key is dropped, so a nested `type`
+ * inside `params`/`result`/`payload` survives.
+ */
+function withoutDiscriminant<T>(value: T): T | Record<string, unknown> {
+  if (!isPlainObject(value) || !Object.hasOwn(value, "type")) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "type") continue;
+    out[key] = item;
+  }
+  return out;
+}
+
+/** Encodes a typed message value as a JSON body, without its discriminant. */
 export function encodeMessageValue<T>(value: T): Uint8Array {
-  return encodeJsonBody(value);
+  return encodeJsonBody(withoutDiscriminant(value));
 }

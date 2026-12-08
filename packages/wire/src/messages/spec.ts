@@ -4,6 +4,8 @@
  * and `encode` serializes the typed value.
  */
 
+import type { MessageKind } from "./constants";
+
 /**
  * The plane a message belongs to. The kernel plane (`ping`/`pong`/`bye`) is
  * encoded and consumed by the kernel itself; domain messages are opaque
@@ -14,6 +16,8 @@ export type MessagePlane = "kernel" | "domain";
 
 export interface MessageSpec<T> {
   readonly type: number;
+  /** The literal discriminant every `T` carries; the type byte on the wire. */
+  readonly kind: MessageKind;
   readonly name: string;
   readonly plane: MessagePlane;
   readonly maxBody: number;
