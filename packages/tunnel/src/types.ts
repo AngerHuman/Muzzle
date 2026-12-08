@@ -33,8 +33,12 @@ export type WireMessageType = WireMessage["type"];
  * Minimal byte-socket seam the kernel writes to. `write` follows the Node/Bun
  * socket contract: it returns the number of bytes consumed, or `false`/`0`
  * when the kernel buffer is full and the rest must be queued (partial write).
- * The test in-memory implementation must deliver asynchronously and expose a
- * configurable `maxWindowBytes`.
+ *
+ * Contract: `write`, `end` and `terminate` must never invoke the `SocketHooks`
+ * synchronously. The kernel advances its outbound seq right after `write`
+ * returns, so a synchronous `onData`/`onDrain` would re-enter the kernel
+ * mid-write. Real sockets deliver on a later tick; the in-memory test socket
+ * does the same via `queueMicrotask`.
  */
 export interface ByteSocket {
   write(chunk: Uint8Array): number | boolean;
@@ -114,10 +118,9 @@ export type {
   Welcome,
 } from "@muzzle/wire";
 
-/** Writer tuning: backlog cap and flush timeout before the write is failed. */
+/** Writer tuning: the backlog cap before the write is failed. */
 export interface WriterOptions {
   maxBacklogBytes?: number;
-  flushTimeoutMs?: number;
 }
 
 /**

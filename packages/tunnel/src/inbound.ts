@@ -26,6 +26,7 @@ export class InboundQueue {
   private queuedBytes = 0;
   private ended = false;
   private iterated = false;
+  private consumerLeft = false;
   /** Resolvers of `next()` calls parked on an empty, not-ended queue. */
   private readonly waiters: Array<() => void> = [];
 
@@ -41,6 +42,15 @@ export class InboundQueue {
   /** Number of queued messages. */
   get size(): number {
     return this.items.length;
+  }
+
+  /**
+   * True once the consumer abandoned the iterator (`for await` early exit).
+   * The tunnel maps the next rejected push to `consumer_gone`, not to an
+   * `inbound_overflow` it did not cause.
+   */
+  get consumerGone(): boolean {
+    return this.consumerLeft;
   }
 
   /** Returns false when the cap would be exceeded; the message is not queued. */
@@ -72,6 +82,7 @@ export class InboundQueue {
       },
       /** `for await` early exit: the consumer is gone, so nothing more lands. */
       return(): Promise<IteratorResult<WireMessage>> {
+        queue.consumerLeft = true;
         queue.ended = true;
         queue.wake();
         return Promise.resolve({ done: true, value: undefined });

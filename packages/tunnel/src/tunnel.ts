@@ -49,12 +49,29 @@ const DEFAULT_INBOUND_QUEUE_BYTES = 8 * 1024 * 1024;
  */
 const WIRE_FALLBACK_CLOSE_CODE = 1000;
 
+/** Rejects zero/negative/NaN timing options instead of spinning or closing instantly. */
+function positiveOption(name: string, value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new RangeError(`${name} must be a positive finite number, got ${String(value)}`);
+  }
+  return value;
+}
+
 export function createTunnel(options: TunnelOptions): TunnelHandle {
   const socket = options.socket;
-  const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
-  const deadWindowMs = options.deadWindowMs ?? DEFAULT_DEAD_WINDOW_MS;
-  const closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
-  const inboundQueueBytes = options.inboundQueueBytes ?? DEFAULT_INBOUND_QUEUE_BYTES;
+  const heartbeatMs = positiveOption("heartbeatMs", options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS);
+  const deadWindowMs = positiveOption(
+    "deadWindowMs",
+    options.deadWindowMs ?? DEFAULT_DEAD_WINDOW_MS,
+  );
+  const closeTimeoutMs = positiveOption(
+    "closeTimeoutMs",
+    options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS,
+  );
+  const inboundQueueBytes = positiveOption(
+    "inboundQueueBytes",
+    options.inboundQueueBytes ?? DEFAULT_INBOUND_QUEUE_BYTES,
+  );
 
   const reader = new WireFrameReader();
   const inbound = new InboundQueue({ maxBytes: inboundQueueBytes });
@@ -105,9 +122,24 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     state = "closed";
     closeInfo = info;
     clearTimers();
+    reader.reset();
     writer.reset();
     inbound.end();
     resolveClosed(info);
+  }
+
+  /**
+   * Terminates the socket and finishes, whatever the current state is. Used
+   * for hard closes and for every path where the socket itself may throw:
+   * `finish` must run even if `terminate()` does not return normally.
+   */
+  function forceClose(): void {
+    try {
+      socket.terminate();
+    } catch {
+      // Already gone; the terminal transition still has to happen.
+    }
+    finish(closeInfo ?? { code: 1006, reason: "transport closed", initiatedBy: "transport" });
   }
 
   /**
@@ -157,25 +189,32 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     if (writer.busy) return;
     if (finSent) return;
     finSent = true;
-    socket.end();
+    try {
+      socket.end();
+    } catch {
+      forceClose();
+    }
   }
 
   function startCloseTimer(): void {
+    if (state === "closed") return;
     if (closeTimer !== undefined) return;
     closeTimer = setTimeout(() => {
       closeTimer = undefined;
       if (state === "closed") return;
-      socket.terminate();
-      finish(closeInfo ?? { code: 1000, reason: "close timeout", initiatedBy: "local" });
+      forceClose();
     }, closeTimeoutMs);
   }
 
   function failEncode(err: unknown): void {
-    if (isWireError(err)) {
-      close(wireErrorToCloseCode(err), err.code, { hard: true });
-    } else {
-      close(1011, err instanceof Error ? err.message : "encode failure", { hard: true });
-    }
+    // A malformed outgoing message is our bug, not a peer protocol violation:
+    // 1002 would blame the wrong side. No BYE is sent (hard close).
+    const detail = isWireError(err)
+      ? `${err.code}: ${err.message}`
+      : err instanceof Error
+        ? err.message
+        : "encode failure";
+    close(1011, detail, { hard: true });
   }
 
   function failInbound(err: unknown): void {
@@ -183,6 +222,19 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       close(wireErrorToCloseCode(err), err.code, { hard: true });
     } else {
       close(1011, err instanceof Error ? err.message : "decode failure", { hard: true });
+    }
+  }
+
+  /**
+   * Kernel-plane write whose failure must not be swallowed: a dead writer
+   * leaves the tunnel `open` until the dead window unless we act now.
+   */
+  function writeKernel(message: WireFrameMessage): void {
+    if (writeOut(message)) return;
+    if (writer.overflowed) {
+      close(1009, "outbound_overflow", { hard: true });
+    } else {
+      close(1006, "socket gone", { hard: true });
     }
   }
 
@@ -198,10 +250,15 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       if (bye.retryAfterMs !== undefined) info.retryAfterMs = bye.retryAfterMs;
       closeInfo = info;
     }
-    if (!byeWritten) writeBye();
-    // Arm the grace period BEFORE the FIN: a synchronous close callback must
+    // Arm the grace period BEFORE any write: a synchronous close callback must
     // find the timer already owned by `finish`, never create one after it.
     startCloseTimer();
+    if (!writeBye()) {
+      // No room for the control frame (or the writer is dead): do not wait
+      // out the grace period for a BYE that can never be sent.
+      forceClose();
+      return;
+    }
     maybeEnd();
   }
 
@@ -210,7 +267,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       case "ping":
         // Never answer into a closing stream: the `bye` may already be queued.
         if (state === "open" || state === "idle") {
-          writeOut({ type: "pong", ts: message.ts });
+          writeKernel({ type: "pong", ts: message.ts });
         }
         return;
       case "pong":
@@ -221,7 +278,8 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       default: {
         // Domain plane: the kernel never filters by meaning.
         if (!inbound.push(message, bodyBytes + HEADER_BYTES)) {
-          close(1009, "inbound_overflow", { hard: true });
+          const reason = inbound.consumerGone ? "consumer_gone" : "inbound_overflow";
+          close(1009, reason, { hard: true });
         }
       }
     }
@@ -257,6 +315,9 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
         return;
       }
       dispatch(message, frame.body.length);
+      // A `bye` (or a close from a handler) ends this chunk: frames after it
+      // belong to no stream we are willing to read.
+      if (state !== "open" && state !== "idle") return;
     }
   }
 
@@ -287,8 +348,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       initiatedBy: "transport",
       details: { message: err.message },
     };
-    socket.terminate();
-    finish(closeInfo);
+    forceClose();
   }
 
   const hooks: SocketHooks = { onData, onDrain, onClose, onError };
@@ -304,7 +364,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     heartbeatTimer = setInterval(() => {
       // Frames after `bye`/FIN would be a protocol lie: only ping while open.
       if (state !== "open") return;
-      writeOut({ type: "ping", ts: Date.now() });
+      writeKernel({ type: "ping", ts: Date.now() });
     }, heartbeatMs);
     // Checked at least every deadWindowMs/3 so the window cannot overshoot far.
     deadWindowTimer = setInterval(
@@ -356,19 +416,39 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     reason: string,
     opts?: { hard?: boolean; retryAfterMs?: number },
   ): void {
-    if (state === "closing" || state === "closed") return;
-    if (closeInfo !== undefined) return; // idempotent: the first close wins
+    if (state === "closed") return;
+    // 1006 is "the transport died": it can never be a graceful close, so it
+    // always terminates without a BYE.
+    const hard = opts?.hard === true || code === 1006;
+
+    if (state === "closing") {
+      // A graceful close can still be escalated (overflow, protocol error,
+      // emergency shutdown); a second graceful close is a no-op.
+      if (hard) forceClose();
+      return;
+    }
+    if (closeInfo !== undefined) {
+      if (hard) forceClose();
+      return;
+    }
+
     const info: TunnelCloseInfo = { code, reason, initiatedBy: "local" };
     if (opts?.retryAfterMs !== undefined) info.retryAfterMs = opts.retryAfterMs;
     closeInfo = info;
-    if (opts?.hard) {
-      socket.terminate();
-      finish(info);
+
+    if (hard) {
+      forceClose();
       return;
     }
+
     state = "closing";
-    writeBye();
     startCloseTimer();
+    if (!writeBye()) {
+      // The backlog has no room for the control frame: waiting for the grace
+      // period would only delay the inevitable.
+      forceClose();
+      return;
+    }
     maybeEnd();
   }
 
