@@ -1,6 +1,6 @@
 # @muzzle/tunnel — дизайн shared-транспортного kernel'а «эксклав ↔ hub»
 
-Step 0: дизайн-документ и публичные типы (`packages/tunnel`). Step 0.1 зафиксировал границы варианта **B-lite**: kernel остаётся чистым per-connection транспортом, а сессия и listener/hub выносятся в два отдельных entrypoint'а. Step 0.2 переименовал entrypoint'ы в доменные имена: **`/exclave`** (клиентская сторона) и **`/hub`** (серверная сторона exclave-канала). **Step 0.3 делает туннель симметричным**: один тип `Tunnel` на обе стороны, операции — типы сообщений, роль знает хост. «Hub» здесь — только hub-side exclave TCP-канала; admin WS фронта — забота хоста и этому пакету неизвестен. Домен подключается через порты. Рантайм-логики здесь нет — codec и реализация появятся на Step 2–5, Bun-адаптеры — на Step 3.
+Step 0: дизайн-документ и публичные типы (`packages/tunnel`). Step 0.1 зафиксировал границы варианта **B-lite**: kernel остаётся чистым per-connection транспортом, а сессия и listener/hub выносятся в два отдельных entrypoint'а. Step 0.2 переименовал entrypoint'ы в доменные имена: **`/exclave`** (клиентская сторона) и **`/hub`** (серверная сторона exclave-канала). **Step 0.3 делает туннель симметричным**: один тип `Tunnel` на обе стороны, операции — типы сообщений, роль знает хост. «Hub» здесь — только hub-side exclave TCP-канала; admin WS фронта — забота хоста и этому пакету неизвестен. Домен подключается через порты. Рантайм-логики здесь нет — codec появился на Step 1 (`@muzzle/wire`), ядро и хосты — Step 3–4, Bun-адаптеры — Step 5.
 
 ## Вердикт
 
@@ -23,12 +23,12 @@ Step 0: дизайн-документ и публичные типы (`packages/
 - **`@muzzle/tunnel/exclave`** — `createExclaveSession(...)`. Эксклав-сессия владеет dial, TLS pin, `connectGen`, reconnect/backoff и auto-renew, создаёт **новый** `Tunnel` на каждую попытку соединения, запускает `for await (const msg of tunnel.listen())` и диспатчит сообщения в типизированные хендлеры. Bun не знает: dial идёт через порт `ExclaveDialer`.
 - **`@muzzle/tunnel/hub`** — `createHubServer(...)`. Hub-side exclave listener владеет `listen` (через порт `HubListener`), mTLS-auth (через `HubAuthPort`), реестром `Map<ExclaveId, Tunnel>`, slot arbitration (≤1 admitted на exclave) и hub-уведомлениями (через `HubNotifyPort`); на каждый accept создаёт `Tunnel`, читает его через `for await` и диспатчит сообщения в порты. **Обслуживает ТОЛЬКО exclave TCP-канал** — admin WS остаётся в хосте (`server/features/hub/transport-ws-admin.ts`); `HubNotifyPort` лишь уведомляет hub. Bun/SQLite/admin-bus не знает: всё внешнее — порты.
 
-Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявлены только порты.
+Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 5. На Step 0 объявлены только порты.
 
 ### Пять инвариантов
 
 1. **Atomic frame write или terminate.** Кадр уходит в сокет целиком или соединение terminated. Частичная запись (partial write) никогда не смешивается со следующим кадром: недописанный буфер живёт отдельно от очереди целых кадров.
-2. **Слои: codec → kernel → hosts.** Codec (Step 2, `@muzzle/protocol/wire`) отвечает только за encode/decode сообщений; kernel — за доставку, seq, keepalive и close одного соединения; хосты (`ExclaveSession`, `HubServer`) — за фазу протокола, семантику сообщений и рантайм поверх портов.
+2. **Слои: codec → kernel → hosts.** Codec (`@muzzle/wire`, Step 1) отвечает только за encode/decode сообщений; kernel — за доставку, seq, keepalive и close одного соединения; хосты (`ExclaveSession`, `HubServer`) — за фазу протокола, семантику сообщений и рантайм поверх портов.
 3. **Zero-state на rejected handshake.** Отклонённый handshake не оставляет никакого состояния: ни сессионных записей, ни writer'ов, ни таймеров. Unknown/revoked сертификат или неудачный attest не создают сессию и не вытесняют живой слот — отказ происходит до `admit()`.
 4. **Единая таблица close-кодов и строгий seq.** Все close-коды — из одного типа `TunnelCloseCode` (RFC 6455: 1000–1011, 4000–4999 за нами: 4401–4410). `seq` 0-based на каждое направление, инкремент `(seq + 1) >>> 0` с естественным wrap на 2^32 (как в SSH, RFC 4253 §6.4); любой пропуск/регрессия/дубликат на приёме → 1002 + hard close.
 5. **Graceful FIN поверх backlog.** `close()` ставит BYE-кадр в очередь после текущего недописанного буфера и всех стоящих кадров, затем FIN дожидается drain'а backlog'а — FIN никогда не обгоняет последний кадр. По истечении `closeTimeoutMs` — hard terminate.
@@ -56,7 +56,7 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявл
 
 | Обязанность                                                            | Где                                                          |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------ |
-| framing, encode/decode сообщения                                       | kernel (поверх `@muzzle/protocol/wire`)                      |
+| framing, encode/decode сообщения                                       | kernel (поверх `@muzzle/wire`)                               |
 | seq на отправке/приёме, строгая проверка                               | kernel                                                       |
 | atomic write: partial-write, backlog, BYE поверх backlog               | kernel                                                       |
 | keepalive: ping/pong (`ack`/`window` — reserved), `deadWindowMs`       | kernel — **наружу не торчит**                                |
@@ -65,7 +65,7 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявл
 | транспортное состояние `idle/open/closing/closed`                      | kernel                                                       |
 | фаза протокола `handshaking/ready/draining`                            | **хост**                                                     |
 | порядок `hello → welcome → attest → ready`                             | **хост** (`ExclaveSession` инициирует, `HubServer` отвечает) |
-| whitelist сообщений по фазе                                            | **хост**, таблицы — в `@muzzle/protocol/wire` (Step 2)       |
+| whitelist сообщений по фазе                                            | **хост**, таблицы — в `@muzzle/wire` (Step 2)                |
 | диспатч сообщений в операции/события/порты                             | **хост**                                                     |
 | dial / TLS pin / connectGen / reconnect / auto-renew                   | exclave host                                                 |
 | listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                     |
@@ -74,7 +74,7 @@ Kernel гарантирует ровно четыре вещи: **framing**, **s
 
 ## Wire-контракт v2 (kernel view)
 
-Полный реестр сообщений, схемы тел и фазовые таблицы — Step 2 (`@muzzle/protocol/wire`). Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
+Полный реестр и схемы тел — `@muzzle/wire` (Step 1); фазовые таблицы — Step 2. Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
 
 Фиксированный хедер — 16 байт, big-endian, в **каждом** кадре:
 
@@ -127,14 +127,14 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 
 `@muzzle/tunnel/hub` обслуживает **только** exclave TCP-канал: listener, auth/admit, слоты и hub-уведомления. Admin WS фронта живёт в хосте (`server/features/hub/transport-ws-admin.ts`) и не входит в этот пакет; `HubNotifyPort` — лишь уведомления hub (`onAdmitted`/`onEvicted`/`onClosed`), не admin-bus.
 
-На Step 0 root остаётся type-only (`export type *`): `createTunnel` объявлена амбиентно. Когда на Step 2 появится рантайм, `index.ts` переключится на `export *` и фабрика станет обычным значением; форма API от этого не меняется.
+На Step 0 root остаётся type-only (`export type *`): `createTunnel` объявлена амбиентно. Когда на Step 3 появится рантайм, `index.ts` переключится на `export *` и фабрика станет обычным значением; форма API от этого не меняется.
 
 ### Порты
 
 | Порт            | Объявлен в  | Кто реализует                     | Что скрывает                                                      |
 | --------------- | ----------- | --------------------------------- | ----------------------------------------------------------------- |
-| `ExclaveDialer` | `./exclave` | Bun-адаптер (Step 3), тесты       | TCP connect, TLS, pin сертификата hub'а                           |
-| `HubListener`   | `./hub`     | Bun-адаптер `Bun.listen` (Step 3) | accept, владение сокетом, mTLS-хендшейк                           |
+| `ExclaveDialer` | `./exclave` | Bun-адаптер (Step 5), тесты       | TCP connect, TLS, pin сертификата hub'а                           |
+| `HubListener`   | `./hub`     | Bun-адаптер `Bun.listen` (Step 5) | accept, владение сокетом, mTLS-хендшейк                           |
 | `HubAuthPort`   | `./hub`     | auth/hub-модули хоста             | fingerprint → `exclaveId`, решения `hello`/`attest`, enroll/renew |
 | `HubOpsPort`    | `./hub`     | hub/ops                           | обработка `op`, ack событий, drain-ack                            |
 | `HubNotifyPort` | `./hub`     | hub хоста                         | уведомления hub: `admitted` / `evicted` / `closed` (НЕ admin WS)  |
@@ -285,7 +285,7 @@ declare function createHubServer(options: HubServerOptions): HubServer;
 
 `HubServer` — ответчик handshake и владелец фазы на серверной стороне: `hello` → `auth.onHello` → `send(welcome)` (или отказ), `attest` → `auth.onAttest` → `admit()` → `send(ready)`. На каждый принятый туннель — свой цикл `for await (const msg of tunnel.listen())`, диспатч по типу сообщения в порты.
 
-Wire-сообщения (`HelloMessage`, `WelcomeMessage`, `AttestMessage`, `ReadyMessage`, `OpMessage`, `ResultMessage`, `ErrorMessage`, `EventMessage`, `EventAckMessage`, `DrainMessage`, `DrainAckMessage`, `EnrollMessage`, `EnrollResultMessage`, `RenewMessage`, `CertNextMessage`) на Step 0 объявлены локальными placeholder-типами в `types.ts` с пометкой `// step 2: replace with the real type from @muzzle/protocol/wire` и собраны в union `WireMessage`; дискриминант — поле `type`, он же `WireMessageType` для whitelist'ов хостов. `@muzzle/protocol/wire` пока не существует.
+Wire-сообщения (`HelloMessage`, `WelcomeMessage`, `AttestMessage`, `ReadyMessage`, `OpMessage`, `ResultMessage`, `ErrorMessage`, `EventMessage`, `EventAckMessage`, `DrainMessage`, `DrainAckMessage`, `EnrollMessage`, `EnrollResultMessage`, `RenewMessage`, `CertNextMessage`) на Step 0 объявлены локальными placeholder-типами в `types.ts` с пометкой `// step 3: replace with the real type from @muzzle/wire` и собраны в union `WireMessage`; дискриминант — поле `type`, он же `WireMessageType` для whitelist'ов хостов. Реальные типы уже живут в `@muzzle/wire` (Step 1); `types.ts` переключится на них в Step 3, когда kernel начнёт зависеть от кодека.
 
 ## Симметрия: что же различается
 
@@ -298,7 +298,7 @@ Wire-сообщения (`HelloMessage`, `WelcomeMessage`, `AttestMessage`, `Rea
 | диспатч сообщений в операции/события/порты                        | хосты                                                          |
 | dial / TLS pin / connectGen / reconnect / auto-renew              | exclave host (`@muzzle/tunnel/exclave`)                        |
 | listen / fingerprint→exclaveId / auth / slot arbitration / notify | hub host (`@muzzle/tunnel/hub`)                                |
-| TCP/TLS accept, mTLS-хендшейк, Telegram-адаптеры домена           | порты (Bun-адаптеры — Step 3)                                  |
+| TCP/TLS accept, mTLS-хендшейк, Telegram-адаптеры домена           | порты (Bun-адаптеры — Step 5)                                  |
 | admin WS фронта                                                   | хост (`server/features/hub/transport-ws-admin.ts`), вне пакета |
 
 ## Lifecycle (kernel, одно соединение)
@@ -318,7 +318,7 @@ idle → open → closing → closed
 - **Single consumer.** `listen()` возвращает поток ровно на одного читателя; второй одновременный потребитель — ошибка программиста.
 - **Завершение.** Итерация заканчивается, когда туннель уходит в `closed` — не бросая исключение на нормальное закрытие; код и причина доступны через `closed`.
 - **Bounded queue — инвариант.** Входящий буфер ограничен **kernel-опцией** `TunnelOptions.inboundQueueBytes` (дефолт ~8 MiB). `TunnelLimits` из `welcome` сюда не доходит: ядро не парсит `welcome`, и `maxInflight` — политика хоста, а не размер буфера. Медленный потребитель не должен раздувать память: заполнение очереди сверх лимита — `close(1009, "inbound_overflow", { hard: true })`.
-- **Риск, который принимаем.** Хост, который забудет читать `listen()`, получит 1009 через один dead-window вместо неограниченного роста памяти. Это осознанный обмен: ясный отказ вместо OOM. На Step 5 тест обязан покрывать этот путь.
+- **Риск, который принимаем.** Хост, который забудет читать `listen()`, получит 1009 через один dead-window вместо неограниченного роста памяти. Это осознанный обмен: ясный отказ вместо OOM. На Step 6 тест обязан покрывать этот путь.
 
 ## Exclave session lifecycle
 
@@ -362,7 +362,7 @@ idle → connecting → connected → backoff → connecting → …
 - `clients/basic/src/channel/socket.ts` → `createExclaveSession` (dial/pin/connectGen/reconnect/auto-renew/handshake) + `createTunnel` на попытку; `dial` идёт через `ExclaveDialer`; фасад `clients/basic/src/exclave/session.ts` ре-экспортирует тип `ExclaveSession`;
 - `clients/basic/src/channel/assemble.ts` → сборка сессии из `ExclaveSession` + доменных модулей;
 - `server/src/features/hub/transport-tcp-exclave.ts` → `createHubServer` (`HubListener` + `HubAuthPort` + slot arbitration в хосте); fingerprint→exclaveId и хранение сессий остаются в домене;
-- Bun-адаптеры (`Bun.listen`, `Bun.connect`) — Step 3; до этого тесты используют in-memory `ByteSocket` напрямую.
+- Bun-адаптеры (`Bun.listen`, `Bun.connect`) — Step 5; до этого тесты используют in-memory `ByteSocket` напрямую.
 
 ## Sudo hooks (зарезервированы)
 
