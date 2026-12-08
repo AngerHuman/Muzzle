@@ -30,8 +30,8 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявл
 1. **Atomic frame write или terminate.** Кадр уходит в сокет целиком или соединение terminated. Частичная запись (partial write) никогда не смешивается со следующим кадром: недописанный буфер живёт отдельно от очереди целых кадров.
 2. **Слои: codec → kernel → hosts.** Codec (Step 2, `@muzzle/protocol/wire`) отвечает только за encode/decode сообщений; kernel — за доставку, seq, keepalive и close одного соединения; хосты (`ExclaveSession`, `HubServer`) — за фазу протокола, семантику сообщений и рантайм поверх портов.
 3. **Zero-state на rejected handshake.** Отклонённый handshake не оставляет никакого состояния: ни сессионных записей, ни writer'ов, ни таймеров. Unknown/revoked сертификат или неудачный attest не создают сессию и не вытесняют живой слот — отказ происходит до `admit()`.
-4. **Единая таблица close-кодов и строгий seq.** Все close-коды — из одного типа `TunnelCloseCode` (RFC 6455: 1000–1011, 4000–4999 за нами: 4401–4410). Inbound seq строгий: `(seq + 1) >>> 0` на отправке, любой пропуск/регрессия/дубликат на приёме → 1002 + hard close.
-5. **Graceful FIN поверх backlog.** `close()` ставит CLOSE-кадр в очередь после текущего недописанного буфера и всех стоящих кадров, затем FIN дожидается drain'а backlog'а — FIN никогда не обгоняет последний кадр. По истечении `closeTimeoutMs` — hard terminate.
+4. **Единая таблица close-кодов и строгий seq.** Все close-коды — из одного типа `TunnelCloseCode` (RFC 6455: 1000–1011, 4000–4999 за нами: 4401–4410). `seq` 0-based на каждое направление, инкремент `(seq + 1) >>> 0` с естественным wrap на 2^32 (как в SSH, RFC 4253 §6.4); любой пропуск/регрессия/дубликат на приёме → 1002 + hard close.
+5. **Graceful FIN поверх backlog.** `close()` ставит BYE-кадр в очередь после текущего недописанного буфера и всех стоящих кадров, затем FIN дожидается drain'а backlog'а — FIN никогда не обгоняет последний кадр. По истечении `closeTimeoutMs` — hard terminate.
 
 ## Boundaries & ownership
 
@@ -58,8 +58,8 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявл
 | ---------------------------------------------------------------------- | ------------------------------------------------------------ |
 | framing, encode/decode сообщения                                       | kernel (поверх `@muzzle/protocol/wire`)                      |
 | seq на отправке/приёме, строгая проверка                               | kernel                                                       |
-| atomic write: partial-write, backlog, CLOSE поверх backlog             | kernel                                                       |
-| keepalive: ping/pong/ack/window, `deadWindowMs`                        | kernel — **наружу не торчит**                                |
+| atomic write: partial-write, backlog, BYE поверх backlog               | kernel                                                       |
+| keepalive: ping/pong (`ack`/`window` — reserved), `deadWindowMs`       | kernel — **наружу не торчит**                                |
 | таймауты `closeTimeoutMs` / `deadWindowMs`                             | kernel                                                       |
 | таймаут `handshakeTimeoutMs`                                           | **хост** (kernel не знает фазу)                              |
 | транспортное состояние `idle/open/closing/closed`                      | kernel                                                       |
@@ -71,6 +71,49 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявл
 | listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                     |
 
 Kernel гарантирует ровно четыре вещи: **framing**, **seq**, **atomic write** и **keepalive/close**. Всё, что говорит о смысле сообщения, — в хостах.
+
+## Wire-контракт v2 (kernel view)
+
+Полный реестр сообщений, схемы тел и фазовые таблицы — Step 2 (`@muzzle/protocol/wire`). Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
+
+Фиксированный хедер — 16 байт, big-endian, в **каждом** кадре:
+
+| offset | size | field   | value                                                 |
+| ------ | ---- | ------- | ----------------------------------------------------- |
+| 0      | 4    | magic   | `4D 5A 32 00` («MZ2\0»)                               |
+| 4      | 1    | version | `0x02`                                                |
+| 5      | 1    | type    | реестр ниже                                           |
+| 6      | 2    | flags   | **reserved, обязан быть 0**                           |
+| 8      | 4    | seq     | `0..2^32-1`, своё на направление                      |
+| 12     | 4    | bodyLen | ≤ 512 KiB глобально и ≤ per-type `maxBody` из реестра |
+| 16     | N    | body    | UTF-8 JSON                                            |
+
+- **`seq` 0-based с естественным wrap.** `(seq + 1) >>> 0` — единственное правило, без спецслучая на `0xffffffff`. `0` — валидный номер кадра, не сентинел; «ещё не было кадра» — это `undefined`, а не `0`. Приём ждёт ровно ожидаемое значение, иначе `bad_seq` → 1002.
+- **`bodyLen` проверяется до чтения и аллокации тела** — сначала по глобальному капу, затем по per-type `maxBody`. Превышение — `too_large` → 1009, а не `1002`: семантика «слишком большое» отличается от «битое».
+- **`flags` зарезервированы и обязаны быть 0.** Ни компрессии, ни `ackRequested`, ни heartbeat-бита в v2 нет: тип кадра уже говорит, что это `ping`. Значит, и вопроса «кто выставляет флаги в `send(message)`» не существует.
+- **`corr` в хедере нет.** `opId`/`eventId` живут в теле: ядро не разбирает семантику сообщений, и корреляция остаётся в одном месте — без риска рассинхрона «хедер vs тело».
+- **20-байтовая раскладка из ветки `feat/channel-v2` отброшена.** v2 никогда не был в поле (на `main` только v1), поэтому контракт v2 определяется этим пакетом; `magic`/`version` остаются прежними.
+
+Одно 8-битное пространство типов, две плоскости:
+
+| диапазон    | сообщения                                                    | кто обрабатывает |
+| ----------- | ------------------------------------------------------------ | ---------------- |
+| `0x01–0x04` | `hello`, `welcome`, `attest`, `ready`                        | хост             |
+| `0x10–0x12` | `op`, `result`, `error`                                      | хост             |
+| `0x20–0x21` | `event`, `eventAck`                                          | хост             |
+| `0x30–0x31` | `ping`, `pong`                                               | **ядро**         |
+| `0x32–0x33` | `ack`, `window` — **reserved**, в v2 не реализуются          | —                |
+| `0x40–0x41` | `drain`, `drainAck`                                          | хост             |
+| `0x50–0x53` | `enroll`, `enrollResult`, `renew`, `certNext`                | хост             |
+| `0x54`      | `rotate` — **reserved**, в v2 не реализуется                 | —                |
+| `0x7F`      | `bye`                                                        | **ядро**         |
+| `0x80–0xFF` | optional/experimental: неизвестный тип пропускается по длине | —                |
+
+`0x00–0x7F` — critical: неизвестный тип → `unknown_type` → 1002.
+
+- **Пустое тело** легально только для `ping`/`pong` (дефолты) и для reserved `ack`/`window`, если их когда-нибудь включат. `bye` требует `{code, reason}`, у domain-сообщений тело обязательно.
+- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo?}`, `bye {code, reason, retryAfterMs?}`. Ядро парсит `bye` жёстко: `code` — из `TunnelCloseCode`, `reason` — ограниченной длины, `retryAfterMs` — необязательное неотрицательное число.
+- **Маппинг ошибок в close-коды:** `bad_frame`, `bad_seq`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large`, `slow_consumer` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
 
 ## Три entrypoint'а (B-lite)
 
@@ -146,7 +189,7 @@ interface Tunnel {
   send(message: WireMessage): boolean;
   /** Single-consumer поток декодированных сообщений; завершается при закрытии туннеля. */
   listen(): AsyncIterable<WireMessage>;
-  /** По умолчанию graceful (CLOSE + FIN после backlog); `opts.hard` — немедленный terminate. */
+  /** По умолчанию graceful (BYE + FIN после backlog); `opts.hard` — немедленный terminate. */
   close(
     code: TunnelCloseCode,
     reason: string,
@@ -157,6 +200,8 @@ interface Tunnel {
 interface TunnelOptions extends TunnelTimingOptions {
   socket: ByteSocket;
   writer?: WriterOptions;
+  /** Кап входящей очереди; kernel-owned, не из `welcome`. Дефолт ~8 MiB. */
+  inboundQueueBytes?: number;
 }
 interface TunnelTimingOptions {
   closeTimeoutMs?: number;
@@ -264,7 +309,7 @@ idle → open → closing → closed
         └────────┴── 1002 / 1009 / timeout ──→ closed (hard terminate)
 ```
 
-`idle` — сокет установлен, `hooks` привязаны, `start()` ещё не позван; `open` — kernel запущен, байты ходят в обе стороны; `closing` — CLOSE ушёл или получен (graceful) либо начат terminate; `closed` — терминальный. `closed`-промис резолвится ровно один раз — на переходе в `closed`, вместе с ним фиксируется `TunnelCloseInfo`.
+`idle` — сокет установлен, `hooks` привязаны, `start()` ещё не позван; `open` — kernel запущен, байты ходят в обе стороны; `closing` — BYE ушёл или получен (graceful) либо начат terminate; `closed` — терминальный. `closed`-промис резолвится ровно один раз — на переходе в `closed`, вместе с ним фиксируется `TunnelCloseInfo`.
 
 `start()` существует ради устранения гонки старта: фабрика не отправляет ни одного байта и не заводит таймеров, пока хост не привязал `hooks` к сокету. Туннель одноразовый — после `closed` он не переиспользуется: новая попытка соединения — новый `Tunnel` (на exclave это делает сессия, на hub — accept).
 
@@ -272,7 +317,7 @@ idle → open → closing → closed
 
 - **Single consumer.** `listen()` возвращает поток ровно на одного читателя; второй одновременный потребитель — ошибка программиста.
 - **Завершение.** Итерация заканчивается, когда туннель уходит в `closed` — не бросая исключение на нормальное закрытие; код и причина доступны через `closed`.
-- **Bounded queue — инвариант.** Входящий буфер ограничен (`maxInflight`/`sendWindowBytes` из `TunnelLimits`). Медленный потребитель не должен раздувать память: заполнение очереди сверх лимита — `close(1009, "inbound_overflow", { hard: true })`.
+- **Bounded queue — инвариант.** Входящий буфер ограничен **kernel-опцией** `TunnelOptions.inboundQueueBytes` (дефолт ~8 MiB). `TunnelLimits` из `welcome` сюда не доходит: ядро не парсит `welcome`, и `maxInflight` — политика хоста, а не размер буфера. Медленный потребитель не должен раздувать память: заполнение очереди сверх лимита — `close(1009, "inbound_overflow", { hard: true })`.
 - **Риск, который принимаем.** Хост, который забудет читать `listen()`, получит 1009 через один dead-window вместо неограниченного роста памяти. Это осознанный обмен: ясный отказ вместо OOM. На Step 5 тест обязан покрывать этот путь.
 
 ## Exclave session lifecycle
@@ -343,9 +388,9 @@ Kernel и хосты резервируют точки расширения дл
 
 **(a) Таймауты: kernel и хост.** `closeTimeoutMs` (дефолт 3–5s) и `deadWindowMs` — таймауты kernel'а (`TunnelTimingOptions`), он их и режет. `handshakeTimeoutMs` (дефолт 5–10s) — **host-owned**: kernel не знает фазу `ready`, поэтому дедлайн handshake держит хост (`ExclaveSession`, `HubServer`) и по истечении сам зовёт `tunnel.close(...)`.
 
-**(b) Partial-write инвариант.** Текущий недописанный буфер хранится отдельно от очереди целых кадров. `close()` ставит CLOSE **после** текущего недописанного кадра (и может отменять ещё не начатые app-кадры из очереди), затем FIN дожидается drain'а backlog'а. CLOSE никогда не вклинивается внутрь частично записанного кадра.
+**(b) Partial-write инвариант.** Текущий недописанный буфер хранится отдельно от очереди целых кадров. `close()` ставит BYE **после** текущего недописанного кадра (и может отменять ещё не начатые app-кадры из очереди), затем FIN дожидается drain'а backlog'а. BYE никогда не вклинивается внутрь частично записанного кадра.
 
-**(c) Seq wrap-around и headroom.** Outbound seq инкрементируется как `(seq + 1) >>> 0` (wrap на 2^32). Инвариант writer'а: `maxWriteQueueBytes >= maxFrameBytes + controlHeadroom` — в очереди всегда хватает места минимум на один полный кадр плюс control-кадр (CLOSE/PING), чтобы CLOSE не блокировался ожиданием места.
+**(c) Seq: 0-based и естественный wrap.** Outbound seq стартует с 0 и инкрементируется как `(seq + 1) >>> 0` — wrap на 2^32 без спецслучая, `0` остаётся валидным номером кадра (как в SSH, RFC 4253 §6.4). «Ещё не было кадра» — это `undefined`, не `0`. Инвариант writer'а: `maxWriteQueueBytes >= maxFrameBytes + controlHeadroom` — в очереди всегда хватает места минимум на один полный кадр плюс control-кадр (BYE/PING), чтобы close не блокировался ожиданием места.
 
 **(d) Whitelist — в хостах, не в туннеле.** Каждый хост держит свою таблицу допустимых типов сообщений по фазе (`WireMessageType`); сообщение вне таблицы закрывает соединение 1002 силами хоста. Kernel по-прежнему отклоняет битые кадры и нарушения seq (1002), но не судит о смысле сообщения.
 
