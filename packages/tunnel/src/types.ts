@@ -242,10 +242,13 @@ export interface WriterOptions {
 /**
  * Kernel timeouts, shared by the hosts' options so that both entrypoints can
  * forward them to `createTunnel` unchanged.
+ *
+ * The handshake deadline is deliberately NOT here: the kernel tracks transport
+ * state only (`idle`/`open`/`closing`/`closed`) and cannot know when the
+ * protocol handshake reaches its ready point. Each host owns its own
+ * `handshakeTimeoutMs`.
  */
 export interface TunnelTimingOptions {
-  /** Deadline for the protocol handshake to reach its ready point; expiry closes the tunnel. */
-  handshakeTimeoutMs?: number;
   /** How long a graceful close waits for the peer and for the backlog to drain. */
   closeTimeoutMs?: number;
   /** No inbound byte for this long → the peer is considered gone. */

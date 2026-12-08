@@ -60,11 +60,12 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 3. На Step 0 объявл
 | seq на отправке/приёме, строгая проверка                               | kernel                                                       |
 | atomic write: partial-write, backlog, CLOSE поверх backlog             | kernel                                                       |
 | keepalive: ping/pong/ack/window, `deadWindowMs`                        | kernel — **наружу не торчит**                                |
-| таймауты `handshakeTimeoutMs` / `closeTimeoutMs`                       | kernel (дедлайны), значение задаёт хост                      |
+| таймауты `closeTimeoutMs` / `deadWindowMs`                             | kernel                                                       |
+| таймаут `handshakeTimeoutMs`                                           | **хост** (kernel не знает фазу)                              |
 | транспортное состояние `idle/open/closing/closed`                      | kernel                                                       |
 | фаза протокола `handshaking/ready/draining`                            | **хост**                                                     |
 | порядок `hello → welcome → attest → ready`                             | **хост** (`ExclaveSession` инициирует, `HubServer` отвечает) |
-| whitelist сообщений по фазе                                            | **хост**                                                     |
+| whitelist сообщений по фазе                                            | **хост**, таблицы — в `@muzzle/protocol/wire` (Step 2)       |
 | диспатч сообщений в операции/события/порты                             | **хост**                                                     |
 | dial / TLS pin / connectGen / reconnect / auto-renew                   | exclave host                                                 |
 | listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                     |
@@ -158,7 +159,6 @@ interface TunnelOptions extends TunnelTimingOptions {
   writer?: WriterOptions;
 }
 interface TunnelTimingOptions {
-  handshakeTimeoutMs?: number;
   closeTimeoutMs?: number;
   deadWindowMs?: number;
 }
@@ -202,7 +202,7 @@ interface ExclaveSession {
 declare function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession;
 ```
 
-`ExclaveSessionOptions` несёт `dialer`, `buildHello`, `buildAttest(welcome)`, опциональные `enroll`, `reconnect`, `autoRenew` (`shouldRenew(ready)` / `buildRenew` / `onCertNext`), таймауты (`TunnelTimingOptions`), `writer` и `handlers`. Хендлеры — `onStateChange`, `onWelcome(welcome, gen)`, `onReady(ready, gen)`, `onConnected(tunnel, ready, gen)`, `onDisconnected(info, gen)`, `onResult`, `onOpError`, `onEvent`, `onDrain`, `onEnrollResult`; `gen` — `connectGen` на момент события, чтобы хост мог отбросить события устаревшей попытки.
+`ExclaveSessionOptions` несёт `dialer`, `buildHello`, `buildAttest(welcome)`, опциональные `enroll`, `reconnect`, `autoRenew` (`shouldRenew(ready)` / `buildRenew` / `onCertNext`), `handshakeTimeoutMs` (host-owned) + таймауты ядра (`TunnelTimingOptions`: `closeTimeoutMs`, `deadWindowMs`), `writer` и `handlers`. Хендлеры — `onStateChange`, `onWelcome(welcome, gen)`, `onReady(ready, gen)`, `onConnected(tunnel, ready, gen)`, `onDisconnected(info, gen)`, `onResult`, `onOpError`, `onEvent`, `onDrain`, `onEnrollResult`; `gen` — `connectGen` на момент события, чтобы хост мог отбросить события устаревшей попытки.
 
 `ExclaveSession` — инициатор handshake и владелец фазы на клиентской стороне. Порядок попытки: `dialer.dial(hooks, signal)` → сокет установлен → `createTunnel({ socket, … })` → `attach(handle.hooks)` → `tunnel.start()` → `send(hello)` → пришёл `welcome` → `onWelcome` → `send(buildAttest(welcome))` → пришёл `ready` → `onReady`, `onConnected`, при `shouldRenew(ready)` включается auto-renew. Сообщение вне ожидаемой фазы — закрытие с 1002 силами сессии, не kernel'а.
 
@@ -236,7 +236,7 @@ interface HubServer {
 declare function createHubServer(options: HubServerOptions): HubServer;
 ```
 
-`HubServerOptions`: `listener`, `auth: HubAuthPort`, `ops: HubOpsPort`, опциональные `notify: HubNotifyPort`, `slotPolicy` (`"evict-old"` по умолчанию | `"reject-new"`), таймауты (`TunnelTimingOptions`), `writer`. `HubAuthPort` — `resolvePeer`, `onHello`, `onAttest` и опциональные `onEnroll` / `onRenew`; решения асинхронные по контракту (auth и admit могут ходить в БД или по сети). `HubOpsPort` — `onOp(exclaveId, tunnel, op)`, опциональные `onEventAck` / `onDrainAck`; `HubNotifyPort` — опциональные `onAdmitted` / `onEvicted` / `onClosed` (уведомления hub, не admin WS).
+`HubServerOptions`: `listener`, `auth: HubAuthPort`, `ops: HubOpsPort`, опциональные `notify: HubNotifyPort`, `slotPolicy` (`"evict-old"` по умолчанию | `"reject-new"`), `handshakeTimeoutMs` (host-owned) + таймауты ядра (`TunnelTimingOptions`), `writer`. `HubAuthPort` — `resolvePeer`, `onHello`, `onAttest` и опциональные `onEnroll` / `onRenew`; решения асинхронные по контракту (auth и admit могут ходить в БД или по сети). `HubOpsPort` — `onOp(exclaveId, tunnel, op)`, опциональные `onEventAck` / `onDrainAck`; `HubNotifyPort` — опциональные `onAdmitted` / `onEvicted` / `onClosed` (уведомления hub, не admin WS).
 
 `HubServer` — ответчик handshake и владелец фазы на серверной стороне: `hello` → `auth.onHello` → `send(welcome)` (или отказ), `attest` → `auth.onAttest` → `admit()` → `send(ready)`. На каждый принятый туннель — свой цикл `for await (const msg of tunnel.listen())`, диспатч по типу сообщения в порты.
 
@@ -341,7 +341,7 @@ Kernel и хосты резервируют точки расширения дл
 
 ## Пять обязательных правок
 
-**(a) Таймауты в kernel.** `handshakeTimeoutMs` (дефолт 5–10s) — дедлайн на достижение ready-точки протокола; фазу владеет хост, но дедлайн режет kernel, потому что именно он держит таймеры соединения. `closeTimeoutMs` (дефолт 3–5s) — в `closing`. По истечении любого из них kernel делает hard terminate (1002/1006) без ожидания peer. Оба — в `TunnelTimingOptions`; хосты (`ExclaveSession`, `HubServer`) пробрасывают их в `createTunnel`.
+**(a) Таймауты: kernel и хост.** `closeTimeoutMs` (дефолт 3–5s) и `deadWindowMs` — таймауты kernel'а (`TunnelTimingOptions`), он их и режет. `handshakeTimeoutMs` (дефолт 5–10s) — **host-owned**: kernel не знает фазу `ready`, поэтому дедлайн handshake держит хост (`ExclaveSession`, `HubServer`) и по истечении сам зовёт `tunnel.close(...)`.
 
 **(b) Partial-write инвариант.** Текущий недописанный буфер хранится отдельно от очереди целых кадров. `close()` ставит CLOSE **после** текущего недописанного кадра (и может отменять ещё не начатые app-кадры из очереди), затем FIN дожидается drain'а backlog'а. CLOSE никогда не вклинивается внутрь частично записанного кадра.
 
