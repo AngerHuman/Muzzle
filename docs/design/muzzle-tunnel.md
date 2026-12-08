@@ -112,7 +112,7 @@ Kernel гарантирует ровно четыре вещи: **framing**, **s
 `0x00–0x7F` — critical: неизвестный тип → `unknown_type` → 1002.
 
 - **Пустое тело** легально только для `ping`/`pong` (дефолты) и для reserved `ack`/`window`, если их когда-нибудь включат. `bye` требует `{code, reason}`, у domain-сообщений тело обязательно.
-- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo?}`, `bye {code, reason, retryAfterMs?}`. Ядро парсит `bye` жёстко: `code` — из `TunnelCloseCode`, `reason` — ограниченной длины, `retryAfterMs` — необязательное неотрицательное число.
+- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo?}`, `bye {code, reason, retryAfterMs?}`. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` появляется на Step 3, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
 - **Маппинг ошибок в close-коды:** `bad_frame`, `bad_seq`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large`, `slow_consumer` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
 
 ## Три entrypoint'а (B-lite)

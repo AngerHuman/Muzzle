@@ -23,8 +23,17 @@ import { PROTOCOL_VERSION } from "./version";
 
 export const HEADER_BYTES = 16;
 
-/** `4D 5A 32 00` = "MZ2\0". Present in every frame, not only the first. */
-export const WIRE_MAGIC = new Uint8Array([0x4d, 0x5a, 0x32, 0x00]);
+/**
+ * `4D 5A 32 00` = "MZ2\0". Present in every frame, not only the first.
+ * Deliberately module-private: a shared mutable view would let one caller
+ * rewrite the magic for everybody. Read it through `wireMagicBytes()`.
+ */
+const WIRE_MAGIC = new Uint8Array([0x4d, 0x5a, 0x32, 0x00]);
+
+/** A copy of the frame magic, safe for tests and diagnostics to hold on to. */
+export function wireMagicBytes(): Uint8Array {
+  return WIRE_MAGIC.slice();
+}
 
 /** Global body cap: 512 KiB. Per-type `maxBody` is always tighter. */
 export const WIRE_MAX_BODY = 524_288;

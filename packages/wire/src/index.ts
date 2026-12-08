@@ -6,6 +6,7 @@
  * the wire's structural limits.
  */
 
+export * from "./close";
 export * from "./codec";
 export * from "./errors";
 export * from "./frame";
@@ -18,6 +19,7 @@ export * from "./messages/events";
 export * from "./messages/handshake";
 export * from "./messages/ops";
 export * from "./messages/spec";
+export * from "./messages/union";
 export * from "./registry";
 export * from "./seq";
 export * from "./version";

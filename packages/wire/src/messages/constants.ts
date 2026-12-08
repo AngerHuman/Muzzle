@@ -32,6 +32,40 @@ export const MESSAGE_TYPE = {
 export type MessageType = (typeof MESSAGE_TYPE)[keyof typeof MESSAGE_TYPE];
 
 /**
+ * The string discriminant of every message. It lives in the header on the
+ * wire (the `type` byte) and in the typed value in memory; the encoded JSON
+ * body never carries it, so header and body cannot disagree.
+ */
+export const MESSAGE_KIND = {
+  HELLO: "hello",
+  WELCOME: "welcome",
+  ATTEST: "attest",
+  READY: "ready",
+
+  OP: "op",
+  RESULT: "result",
+  ERROR: "error",
+
+  EVENT: "event",
+  EVENT_ACK: "eventAck",
+
+  PING: "ping",
+  PONG: "pong",
+
+  DRAIN: "drain",
+  DRAIN_ACK: "drainAck",
+
+  ENROLL: "enroll",
+  ENROLL_RESULT: "enrollResult",
+  RENEW: "renew",
+  CERT_NEXT: "certNext",
+
+  BYE: "bye",
+} as const;
+
+export type MessageKind = (typeof MESSAGE_KIND)[keyof typeof MESSAGE_KIND];
+
+/**
  * Ids that are taken but have no v2 spec and are NOT in the registry:
  * `ack` (0x32), `window` (0x33), `rotate` (0x54) are reserved for a future
  * step. An inbound frame with one of these ids is an unknown critical type.

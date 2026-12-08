@@ -21,9 +21,23 @@ export interface WireFrame {
 export interface WireFrameReaderOptions {
   /** Global body cap, checked before the body is buffered. Defaults to 512 KiB. */
   readonly maxBody?: number;
+  /** Lifetime cap on skipped unknown optional frames. Defaults to 64. */
+  readonly maxUnknownFrames?: number;
+  /** Lifetime cap on bytes skipped as unknown optional frames. Defaults to 1 MiB. */
+  readonly maxUnknownBytes?: number;
 }
 
 const EMPTY = new Uint8Array(0);
+
+const DEFAULT_MAX_UNKNOWN_FRAMES = 64;
+const DEFAULT_MAX_UNKNOWN_BYTES = 1024 * 1024;
+
+function checkCap(name: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new WireError("bad_frame", `reader ${name} must be a u32`, false, { [name]: value });
+  }
+  return value;
+}
 
 /**
  * Incremental v2 frame reader.
@@ -33,6 +47,11 @@ const EMPTY = new Uint8Array(0);
  * validated. Unknown optional types (0x80..0xFF) are skipped by length and
  * counted; unknown critical types (0x00..0x7F, including the reserved ids
  * 0x32/0x33/0x54) throw `unknown_type`.
+ *
+ * Memory: the buffer is released as soon as it is drained, so a single large
+ * frame does not pin its peak size for the life of the connection. Skipped
+ * unknown optional frames are metered (`maxUnknownFrames`, `maxUnknownBytes`)
+ * because a peer could otherwise flood the stream with them for free.
  */
 export class WireFrameReader {
   private buffer: Uint8Array = EMPTY;
@@ -40,16 +59,24 @@ export class WireFrameReader {
   private end = 0;
   private skipRemaining = 0;
   private skipIsUnknown = false;
+  private skipUnknownBytes = 0;
   private unknownCount = 0;
+  private unknownBytes = 0;
 
   readonly maxBody: number;
+  readonly maxUnknownFrames: number;
+  readonly maxUnknownBytes: number;
 
   constructor(options: WireFrameReaderOptions = {}) {
-    const maxBody = options.maxBody ?? WIRE_MAX_BODY;
-    if (!Number.isSafeInteger(maxBody) || maxBody < 0 || maxBody > 0xffffffff) {
-      throw new WireError("bad_frame", "reader maxBody must be a u32", false, { maxBody });
-    }
-    this.maxBody = maxBody;
+    this.maxBody = checkCap("maxBody", options.maxBody ?? WIRE_MAX_BODY);
+    this.maxUnknownFrames = checkCap(
+      "maxUnknownFrames",
+      options.maxUnknownFrames ?? DEFAULT_MAX_UNKNOWN_FRAMES,
+    );
+    this.maxUnknownBytes = checkCap(
+      "maxUnknownBytes",
+      options.maxUnknownBytes ?? DEFAULT_MAX_UNKNOWN_BYTES,
+    );
   }
 
   /** Number of complete unknown optional frames skipped so far. */
@@ -57,18 +84,39 @@ export class WireFrameReader {
     return this.unknownCount;
   }
 
-  /** Bytes held for a partial frame, including a body being skipped. */
-  get bufferedBytes(): number {
-    return this.end - this.start + this.skipRemaining;
+  /** Total bytes skipped as unknown optional frames over this reader's life. */
+  get unknownExtensionBytes(): number {
+    return this.unknownBytes;
   }
 
-  /** Drops all buffered bytes. Used only on reconnect/reset. */
+  /** Bytes held for a partial frame that has arrived so far. */
+  get bufferedBytes(): number {
+    return this.end - this.start;
+  }
+
+  /** Bytes of an unknown optional body still to be skipped, not yet received. */
+  get pendingSkipBytes(): number {
+    return this.skipRemaining;
+  }
+
+  /** Allocated buffer size. Diagnostic: it must fall back after a big frame. */
+  get capacityBytes(): number {
+    return this.buffer.length;
+  }
+
+  /**
+   * Drops all buffered bytes and every counter. Used on reconnect/reset: the
+   * next stream starts from an unknown seq and an empty skip state.
+   */
   reset(): void {
     this.buffer = EMPTY;
     this.start = 0;
     this.end = 0;
     this.skipRemaining = 0;
     this.skipIsUnknown = false;
+    this.skipUnknownBytes = 0;
+    this.unknownCount = 0;
+    this.unknownBytes = 0;
   }
 
   push(chunk: Uint8Array): WireFrame[] {
@@ -79,14 +127,42 @@ export class WireFrameReader {
       this.skipRemaining -= skipped;
       input = input.subarray(skipped);
       if (this.skipRemaining === 0 && this.skipIsUnknown) {
-        this.unknownCount += 1;
+        this.countUnknown(this.skipUnknownBytes);
         this.skipIsUnknown = false;
+        this.skipUnknownBytes = 0;
       }
       if (input.length === 0) return [];
     }
 
     if (input.length > 0) this.append(input);
     return this.parse();
+  }
+
+  private countUnknown(bytes: number): void {
+    this.unknownCount += 1;
+    this.unknownBytes += bytes;
+  }
+
+  /** Fails before the unknown body is buffered, so a flood costs nothing. */
+  private checkUnknownBudget(type: number, bodyLen: number): void {
+    const frames = this.unknownCount + 1;
+    const bytes = this.unknownBytes + this.skipUnknownBytes + bodyLen;
+    if (frames > this.maxUnknownFrames) {
+      throw new WireError(
+        "unknown_type",
+        `${frames} unknown optional frames exceed the ${this.maxUnknownFrames}-frame cap`,
+        false,
+        { type, unknownFrames: frames, maxUnknownFrames: this.maxUnknownFrames },
+      );
+    }
+    if (bytes > this.maxUnknownBytes) {
+      throw new WireError(
+        "unknown_type",
+        `unknown optional bodies exceed the ${this.maxUnknownBytes}-byte cap`,
+        false,
+        { type, unknownBytes: bytes, maxUnknownBytes: this.maxUnknownBytes },
+      );
+    }
   }
 
   private append(chunk: Uint8Array): void {
@@ -149,14 +225,17 @@ export class WireFrameReader {
           );
         }
 
+        this.checkUnknownBudget(header.type, header.bodyLen);
+
         this.start += HEADER_BYTES;
         const available = this.end - this.start;
         if (header.bodyLen <= available) {
           this.start += header.bodyLen;
-          this.unknownCount += 1;
+          this.countUnknown(header.bodyLen);
         } else {
           this.skipRemaining = header.bodyLen - available;
           this.skipIsUnknown = true;
+          this.skipUnknownBytes = header.bodyLen;
           this.start = this.end;
           break;
         }
@@ -180,6 +259,9 @@ export class WireFrameReader {
     }
 
     if (this.start === this.end) {
+      // Everything consumed: release the buffer instead of holding the peak
+      // size of the largest frame this connection ever saw.
+      this.buffer = EMPTY;
       this.start = 0;
       this.end = 0;
     }
