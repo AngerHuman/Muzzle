@@ -30,6 +30,9 @@
     "packages/tunnel": {
       "name": "@muzzle/tunnel",
       "version": "0.0.0",
+      "dependencies": {
+        "@muzzle/wire": "workspace:*",
+      },
     },
     "packages/validator": {
       "name": "@muzzle/validator",

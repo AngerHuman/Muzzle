@@ -12,24 +12,24 @@
  */
 
 import type {
-  AttestMessage,
+  Attest,
   ByteSocket,
-  CertNextMessage,
-  DrainMessage,
-  EnrollMessage,
-  EnrollResultMessage,
+  CertNext,
+  Drain,
+  Enroll,
+  EnrollResult,
   ErrorMessage,
-  EventMessage,
-  HelloMessage,
-  ReadyMessage,
-  RenewMessage,
-  ResultMessage,
+  Event,
+  Hello,
+  Ready,
+  Renew,
+  OpResult,
   SocketHooks,
   Tunnel,
   TunnelCloseCode,
   TunnelCloseInfo,
   TunnelTimingOptions,
-  WelcomeMessage,
+  Welcome,
   WireMessage,
   WriterOptions,
 } from "./types";
@@ -59,17 +59,17 @@ export interface ExclaveSessionHandlers {
    */
   onStateChange?(state: ExclaveSessionState): void;
   /** Admission succeeded: welcome and attest were exchanged and the hub sent ready. */
-  onConnected?(tunnel: Tunnel, ready: ReadyMessage, gen: number): void;
+  onConnected?(tunnel: Tunnel, ready: Ready, gen: number): void;
   onDisconnected?(info: TunnelCloseInfo, gen: number): void;
   /** The hub's welcome; the session answers with attest right after this returns. */
-  onWelcome?(welcome: WelcomeMessage, gen: number): void;
-  onReady?(ready: ReadyMessage, gen: number): void;
-  onResult?(result: ResultMessage): void;
+  onWelcome?(welcome: Welcome, gen: number): void;
+  onReady?(ready: Ready, gen: number): void;
+  onResult?(result: OpResult): void;
   onOpError?(error: ErrorMessage): void;
   /** Resolve (or return) → the session sends `eventAck` for this event. */
-  onEvent?(event: EventMessage): void | Promise<void>;
-  onDrain?(drain: DrainMessage): void;
-  onEnrollResult?(result: EnrollResultMessage): void;
+  onEvent?(event: Event): void | Promise<void>;
+  onDrain?(drain: Drain): void;
+  onEnrollResult?(result: EnrollResult): void;
 }
 
 export interface ExclaveSessionOptions extends TunnelTimingOptions {
@@ -77,14 +77,14 @@ export interface ExclaveSessionOptions extends TunnelTimingOptions {
   handshakeTimeoutMs?: number;
   dialer: ExclaveDialer;
   /** Handshake initiator: the session sends this hello as soon as the tunnel opens. */
-  buildHello: () => HelloMessage | Promise<HelloMessage>;
-  buildAttest: (welcome: WelcomeMessage) => AttestMessage | Promise<AttestMessage>;
-  enroll?: () => EnrollMessage | Promise<EnrollMessage>;
+  buildHello: () => Hello | Promise<Hello>;
+  buildAttest: (welcome: Welcome) => Attest | Promise<Attest>;
+  enroll?: () => Enroll | Promise<Enroll>;
   reconnect?: ReconnectPolicy;
   autoRenew?: {
-    shouldRenew: (ready: ReadyMessage) => boolean;
-    buildRenew: () => RenewMessage | Promise<RenewMessage>;
-    onCertNext: (certNext: CertNextMessage) => Promise<void>;
+    shouldRenew: (ready: Ready) => boolean;
+    buildRenew: () => Renew | Promise<Renew>;
+    onCertNext: (certNext: CertNext) => Promise<void>;
   };
   writer?: WriterOptions;
   handlers: ExclaveSessionHandlers;

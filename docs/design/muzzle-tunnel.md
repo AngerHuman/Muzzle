@@ -119,7 +119,7 @@ Kernel гарантирует ровно четыре вещи: **framing**, **s
 
 | Entrypoint               | Файл             | Что отдаёт                                                                                            |
 | ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------------- |
-| `@muzzle/tunnel`         | `src/index.ts`   | type-only ре-экспорт kernel-типов (`Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)     |
+| `@muzzle/tunnel`         | `src/index.ts`   | типы и рантайм ядра (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)   |
 | `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy` |
 | `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`           |
 
@@ -127,7 +127,7 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 
 `@muzzle/tunnel/hub` обслуживает **только** exclave TCP-канал: listener, auth/admit, слоты и hub-уведомления. Admin WS фронта живёт в хосте (`server/features/hub/transport-ws-admin.ts`) и не входит в этот пакет; `HubNotifyPort` — лишь уведомления hub (`onAdmitted`/`onEvicted`/`onClosed`), не admin-bus.
 
-На Step 0 root остаётся type-only (`export type *`): `createTunnel` объявлена амбиентно. Когда на Step 3 появится рантайм, `index.ts` переключится на `export *` и фабрика станет обычным значением; форма API от этого не меняется.
+Ядро реализовано на Step 3: `index.ts` реэкспортирует и типы, и рантайм, `createTunnel` — обычная функция. Форма API не изменилась.
 
 ### Порты
 
@@ -143,7 +143,7 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 
 ## Публичный API
 
-Полные сигнатуры — в `packages/tunnel/src/types.ts`, `exclave.ts`, `hub.ts` (ре-экспорт type-only из `src/index.ts`).
+Полные сигнатуры — в `packages/tunnel/src/types.ts`, `tunnel.ts`, `exclave.ts`, `hub.ts`.
 
 ### Kernel — `@muzzle/tunnel`
 
@@ -200,6 +200,8 @@ interface Tunnel {
 interface TunnelOptions extends TunnelTimingOptions {
   socket: ByteSocket;
   writer?: WriterOptions;
+  /** Интервал ping; kernel-owned, не из `welcome`. Дефолт 15s. */
+  heartbeatMs?: number;
   /** Кап входящей очереди; kernel-owned, не из `welcome`. Дефолт ~8 MiB. */
   inboundQueueBytes?: number;
 }

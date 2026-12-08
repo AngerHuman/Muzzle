@@ -17,23 +17,23 @@
  */
 
 import type {
-  AttestMessage,
+  Attest,
   ByteSocket,
-  CertNextMessage,
-  DrainAckMessage,
-  EnrollMessage,
-  EnrollResultMessage,
-  EventAckMessage,
-  HelloMessage,
-  OpMessage,
-  ReadyMessage,
-  RenewMessage,
+  CertNext,
+  DrainAck,
+  Enroll,
+  EnrollResult,
+  EventAck,
+  Hello,
+  Op,
+  Ready,
+  Renew,
   SocketHooks,
   Tunnel,
   TunnelCloseCode,
   TunnelCloseInfo,
   TunnelTimingOptions,
-  WelcomeMessage,
+  Welcome,
   WriterOptions,
 } from "./types";
 
@@ -66,37 +66,37 @@ export interface HubAuthPort {
   >;
   onHello(
     exclaveId: ExclaveId,
-    hello: HelloMessage,
+    hello: Hello,
   ): Promise<
-    | { ok: true; welcome: WelcomeMessage }
+    | { ok: true; welcome: Welcome }
     | { ok: false; code: TunnelCloseCode; errorCode: string; reason: string; retryAfterMs?: number }
   >;
   onAttest(
     exclaveId: ExclaveId,
-    attest: AttestMessage,
+    attest: Attest,
   ): Promise<
-    | { ok: true; ready: ReadyMessage }
+    | { ok: true; ready: Ready }
     | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number }
   >;
   onEnroll?(
     peer: PeerIdentity,
-    enroll: EnrollMessage,
+    enroll: Enroll,
   ): Promise<
-    { ok: true; result: EnrollResultMessage } | { ok: false; errorCode: string; reason: string }
+    { ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }
   >;
   onRenew?(
     exclaveId: ExclaveId,
-    renew: RenewMessage,
+    renew: Renew,
   ): Promise<
-    { ok: true; certNext: CertNextMessage } | { ok: false; errorCode: string; reason: string }
+    { ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }
   >;
 }
 
 /** Domain port for admitted tunnels: operations, event acks, drain acks. */
 export interface HubOpsPort {
-  onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: OpMessage): void;
-  onEventAck?(exclaveId: ExclaveId, ack: EventAckMessage): void;
-  onDrainAck?(exclaveId: ExclaveId, ack: DrainAckMessage): void;
+  onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void;
+  onEventAck?(exclaveId: ExclaveId, ack: EventAck): void;
+  onDrainAck?(exclaveId: ExclaveId, ack: DrainAck): void;
 }
 
 /**
@@ -105,7 +105,7 @@ export interface HubOpsPort {
  * (`server/features/hub/transport-ws-admin.ts`).
  */
 export interface HubNotifyPort {
-  onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: ReadyMessage): void;
+  onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: Ready): void;
   onEvicted?(exclaveId: ExclaveId, oldTunnel: Tunnel, newTunnel: Tunnel): void;
   onClosed?(exclaveId: ExclaveId, tunnel: Tunnel, info: TunnelCloseInfo): void;
 }
