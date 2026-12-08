@@ -1,159 +1,23 @@
 /**
  * Public API types of the shared transport kernel (the "exclave <-> hub" tunnel).
  *
- * Step 0 of @muzzle/tunnel: types and design only, no runtime logic.
- *
  * The tunnel is symmetric, like a WebSocket: both sides hold the same `Tunnel`
  * type and use the same surface — `send`, `listen`, `state`, `close` — and the
  * kernel never learns which side it is on. Protocol operations are message
- * *types*, not methods: there is no `sendOp`/`sendResult`/`sendEvent`, the host
- * encodes the message it means and calls `send`. The role lives in the host
- * (`ExclaveSession` in `@muzzle/tunnel/exclave`, `HubServer` in
- * `@muzzle/tunnel/hub`), which also owns the protocol phase and the set of
- * messages allowed in it.
+ * *types*, not methods: the host encodes the message it means and calls `send`.
+ * The role lives in the host (`ExclaveSession` in `@muzzle/tunnel/exclave`,
+ * `HubServer` in `@muzzle/tunnel/hub`), which also owns the protocol phase and
+ * the set of messages allowed in it.
  *
- * The wire message shapes below are local placeholders — Step 3 replaces them
- * with the real types from `@muzzle/wire`.
+ * Message shapes live in `@muzzle/wire`. This package re-exports only the
+ * domain half: kernel-plane frames (`ping`/`pong`/`bye`) never surface through
+ * `send`/`listen`.
  */
 
-// ---------------------------------------------------------------------------
-// Wire messages (step 3: replace with @muzzle/wire)
-// ---------------------------------------------------------------------------
-//
-// Framing is kernel-owned: the outbound sequence counter, the atomic frame
-// write, keepalive (ping/pong/ack/window) and close handling never surface
-// here. A message carries only what its sender and receiver care about.
+import type { DomainMessage, WelcomeLimits, WireCloseCode } from "@muzzle/wire";
 
-/** step 3: replace with the real type from @muzzle/wire */
-export interface HelloMessage {
-  type: "hello";
-  version: number;
-  identity: unknown;
-  nonce: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface WelcomeMessage {
-  type: "welcome";
-  sessionId: string;
-  limits: TunnelLimits;
-  heartbeatMs: number;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface AttestMessage {
-  type: "attest";
-  posture: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface ReadyMessage {
-  type: "ready";
-  sudoEnabled: boolean;
-  capabilities: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface OpMessage {
-  type: "op";
-  /** Correlation id echoed by the peer's `result`/`error`. */
-  corr: number;
-  body: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface ResultMessage {
-  type: "result";
-  corr: number;
-  body: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface ErrorMessage {
-  type: "error";
-  corr: number;
-  code: string;
-  reason: string;
-  details?: Record<string, unknown>;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface EventMessage {
-  type: "event";
-  eventId: number;
-  body: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface EventAckMessage {
-  type: "eventAck";
-  eventId: number;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface DrainMessage {
-  type: "drain";
-  reason?: string;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface DrainAckMessage {
-  type: "drainAck";
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface EnrollMessage {
-  type: "enroll";
-  csr: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface EnrollResultMessage {
-  type: "enrollResult";
-  cert?: unknown;
-  errorCode?: string;
-  reason?: string;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface RenewMessage {
-  type: "renew";
-  csr: unknown;
-}
-
-/** step 3: replace with the real type from @muzzle/wire */
-export interface CertNextMessage {
-  type: "certNext";
-  cert: unknown;
-  notAfterMs: number;
-}
-
-/**
- * Everything the hosts may send or receive through the tunnel, from either
- * side. The kernel treats this union as opaque payload: it encodes it, frames
- * it and delivers it.
- *
- * Kernel-plane frames (`ping`, `pong`, `bye`) are deliberately NOT here: the
- * kernel encodes and consumes them itself, and `listen()` never yields them.
- * `ack`/`window` are reserved slots in the type registry and are not
- * implemented in v2.
- */
-export type WireMessage =
-  | HelloMessage
-  | WelcomeMessage
-  | AttestMessage
-  | ReadyMessage
-  | OpMessage
-  | ResultMessage
-  | ErrorMessage
-  | EventMessage
-  | EventAckMessage
-  | DrainMessage
-  | DrainAckMessage
-  | EnrollMessage
-  | EnrollResultMessage
-  | RenewMessage
-  | CertNextMessage;
+/** Everything the hosts may send or receive through the tunnel. */
+export type WireMessage = DomainMessage;
 
 /**
  * Discriminant of `WireMessage`. Hosts build their per-phase whitelists from
@@ -191,23 +55,12 @@ export interface SocketHooks {
 // ---------------------------------------------------------------------------
 
 /**
- * Unified close-code table. 1000-1011 follow RFC 6455 semantics, 4408-4410 are
- * the Muzzle application codes (RFC 6455 reserves 4000-4999), 1006 is reserved
- * for transport-level abnormal closure and is never sent on the wire.
+ * Close codes the kernel may report. 1000-1011 follow RFC 6455 semantics and
+ * 4401-4410 are the Muzzle application codes; the wire table lives in
+ * `@muzzle/wire`. 1006 is transport-local ("the socket died without a close
+ * handshake") and by definition never travels on the wire.
  */
-export type TunnelCloseCode =
-  | 1000
-  | 1001
-  | 1002
-  | 1006
-  | 1009
-  | 1011
-  | 4401
-  | 4402
-  | 4403
-  | 4408
-  | 4409
-  | 4410;
+export type TunnelCloseCode = WireCloseCode | 1006;
 
 /**
  * Transport-only lifecycle of a single connection. The kernel knows nothing
@@ -236,14 +89,30 @@ export interface TunnelCloseInfo {
  * inbound queue bound is the kernel-owned `TunnelOptions.inboundQueueBytes`,
  * not `maxInflight`.
  */
-export interface TunnelLimits {
-  maxBody: number;
-  maxInflight: number;
-  opsPerWindow: number;
-  windowMs: number;
-  sendWindowBytes: number;
-  eventWindow: number;
-}
+export type TunnelLimits = WelcomeLimits;
+
+/**
+ * Message shapes re-exported for the hosts, so they import from one place
+ * (`./types`) instead of reaching into `@muzzle/wire` for every handler
+ * signature.
+ */
+export type {
+  Attest,
+  CertNext,
+  Drain,
+  DrainAck,
+  Enroll,
+  EnrollResult,
+  ErrorMessage,
+  Event,
+  EventAck,
+  Hello,
+  Op,
+  OpResult,
+  Ready,
+  Renew,
+  Welcome,
+} from "@muzzle/wire";
 
 /** Writer tuning: backlog cap and flush timeout before the write is failed. */
 export interface WriterOptions {
@@ -318,6 +187,12 @@ export interface TunnelOptions extends TunnelTimingOptions {
   socket: ByteSocket;
   writer?: WriterOptions;
   /**
+   * Kernel-owned keepalive interval: how often this side sends a `ping`.
+   * The negotiated `welcome.heartbeatMs` never reaches the kernel, because the
+   * kernel does not parse `welcome`. Default 15 000.
+   */
+  heartbeatMs?: number;
+  /**
    * Hard cap on the bytes buffered for the inbound async iterator. Owned by the
    * kernel because the negotiated limits arrive in `welcome`, which the kernel
    * never parses. Overflow means a consumer slower than the peer: the kernel
@@ -334,6 +209,3 @@ export interface TunnelHandle {
   readonly tunnel: Tunnel;
   readonly hooks: SocketHooks;
 }
-
-// Step 0 declares the factory ambiently: no runtime code exists yet.
-export declare function createTunnel(options: TunnelOptions): TunnelHandle;
