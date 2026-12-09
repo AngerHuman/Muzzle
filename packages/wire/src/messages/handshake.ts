@@ -146,7 +146,7 @@ class WelcomeDto {
 
   @ValidateNested()
   @Type(() => WelcomeLimitsDto)
-  limits: WelcomeLimitsDto;
+  limits: WelcomeLimits;
 
   @IsArrayOf("string")
   capabilities: string[];
