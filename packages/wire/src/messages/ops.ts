@@ -9,7 +9,7 @@ import {
   Max,
   Min,
 } from "@muzzle/validator";
-import { MAX_OP_ID, MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { MAX_OP_ID, MAX_U32, MESSAGE_TYPE } from "./constants";
 import { defineMessage, type MessageEntry } from "./entry";
 import { NoNegativeZero } from "./fields";
 
@@ -96,24 +96,24 @@ export interface ErrorMessage extends ErrorDto {
 
 export const opEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.OP,
-  kind: MESSAGE_KIND.OP,
+  kind: "op",
   name: "OP",
-  maxBody: MESSAGE_MAX_BODY.OP,
+  maxBody: 128 * 1024,
   dto: OpDto,
 });
 
 export const resultEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.RESULT,
-  kind: MESSAGE_KIND.RESULT,
+  kind: "result",
   name: "RESULT",
-  maxBody: MESSAGE_MAX_BODY.RESULT,
+  maxBody: 128 * 1024,
   dto: OpResultDto,
 });
 
 export const errorEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ERROR,
-  kind: MESSAGE_KIND.ERROR,
+  kind: "error",
   name: "ERROR",
-  maxBody: MESSAGE_MAX_BODY.ERROR,
+  maxBody: 16 * 1024,
   dto: ErrorDto,
 });

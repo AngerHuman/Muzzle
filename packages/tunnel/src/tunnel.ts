@@ -90,13 +90,6 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
 
   const writer = new BoundedWriter(socket, {
     maxBacklogBytes: options.writer?.maxBacklogBytes,
-    // Deferred so a write that overflows never re-enters the kernel while the
-    // writer is mid-call; `send` closes synchronously on a `false` return.
-    onOverflow: () => {
-      queueMicrotask(() => {
-        close(1009, "outbound_overflow", { hard: true });
-      });
-    },
   });
 
   // -------------------------------------------------------------------------

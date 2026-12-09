@@ -1,4 +1,3 @@
-import type { MessageKind } from "./messages/constants";
 import { byeEntry, drainAckEntry, drainEntry, pingEntry, pongEntry } from "./messages/control";
 import { certNextEntry, enrollEntry, enrollResultEntry, renewEntry } from "./messages/enrollment";
 import type { MessageEntry } from "./messages/entry";
@@ -41,7 +40,7 @@ const ENTRIES_BY_TYPE = new Map<number, MessageEntry>(
   MESSAGE_ENTRIES.map((entry) => [entry.type, entry]),
 );
 
-const ENTRIES_BY_KIND = new Map<MessageKind, MessageEntry>(
+const ENTRIES_BY_KIND = new Map<WireMessageType, MessageEntry>(
   MESSAGE_ENTRIES.map((entry) => [entry.kind, entry]),
 );
 

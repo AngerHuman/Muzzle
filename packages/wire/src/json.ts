@@ -13,11 +13,6 @@ export const JSON_MAX_DEPTH = 32;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
 
-/** UTF-8 byte length of a string, without allocating the bytes twice. */
-export function utf8ByteLength(text: string): number {
-  return TEXT_ENCODER.encode(text).length;
-}
-
 function reasonOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -34,7 +29,7 @@ function checkDepth(root: unknown): void {
     const { value, depth } = entry;
     if (typeof value !== "object" || value === null) continue;
     if (depth > JSON_MAX_DEPTH) {
-      throw new WireError("bad_schema", `body nests deeper than ${JSON_MAX_DEPTH}`, false, {
+      throw new WireError("bad_schema", `body nests deeper than ${JSON_MAX_DEPTH}`, {
         limit: JSON_MAX_DEPTH,
       });
     }
@@ -48,7 +43,7 @@ function checkDepth(root: unknown): void {
  */
 function rejectNonFinite(_key: string, value: unknown): unknown {
   if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new WireError("bad_schema", "non-finite numbers are not JSON", false, {
+    throw new WireError("bad_schema", "non-finite numbers are not JSON", {
       value: String(value),
     });
   }
@@ -62,7 +57,7 @@ export function encodeJsonBody(value: unknown): Uint8Array {
     text = JSON.stringify(value, rejectNonFinite);
   } catch (error) {
     if (error instanceof WireError) throw error;
-    throw new WireError("bad_schema", "value is not JSON-serializable", false, {
+    throw new WireError("bad_schema", "value is not JSON-serializable", {
       reason: reasonOf(error),
     });
   }
@@ -76,14 +71,14 @@ export function decodeJsonBody(body: Uint8Array): unknown {
   try {
     text = TEXT_DECODER.decode(body);
   } catch (error) {
-    throw new WireError("bad_frame", "body is not valid UTF-8", false, { reason: reasonOf(error) });
+    throw new WireError("bad_frame", "body is not valid UTF-8", { reason: reasonOf(error) });
   }
 
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch (error) {
-    throw new WireError("bad_frame", "body is not valid JSON", false, { reason: reasonOf(error) });
+    throw new WireError("bad_frame", "body is not valid JSON", { reason: reasonOf(error) });
   }
 
   checkDepth(value);

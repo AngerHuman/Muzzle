@@ -1,23 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import {
-  decodeFrame,
-  encodeWireMessage,
-  HEADER_BYTES,
-  type WireFrame,
-  WireFrameReader,
-  type WireMessage,
-} from "./index";
+import { encodeWireMessage, HEADER_BYTES, WireFrameReader, type WireMessage } from "./index";
+import { decodeFirst } from "./test-helpers";
 
 const hex = (bytes: Uint8Array): string =>
   Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-
-function decodeFirst(frames: WireFrame[]): WireMessage {
-  const frame = frames[0];
-  if (frame === undefined) throw new Error("reader emitted no frame");
-  return decodeFrame(frame);
-}
 
 const hello: WireMessage = {
   type: "hello",

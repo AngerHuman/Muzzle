@@ -14,24 +14,20 @@ export const DEFAULT_MAX_BACKLOG_BYTES = 2 * 1024 * 1024;
 export interface BoundedWriterOptions {
   /** Cap on queued (not yet accepted by the kernel) bytes. Default 2 MiB. */
   readonly maxBacklogBytes?: number;
-  /** Called once when the backlog cap is exceeded; the writer is dead after. */
-  readonly onOverflow: () => void;
 }
 
 export class BoundedWriter {
   private readonly socket: ByteSocket;
   private readonly maxBacklogBytes: number;
-  private readonly onOverflow: () => void;
 
   private queue: Uint8Array[] = [];
   private queuedBytes = 0;
   private dead = false;
   private overflowedFlag = false;
 
-  constructor(socket: ByteSocket, options: BoundedWriterOptions) {
+  constructor(socket: ByteSocket, options: BoundedWriterOptions = {}) {
     this.socket = socket;
     this.maxBacklogBytes = options.maxBacklogBytes ?? DEFAULT_MAX_BACKLOG_BYTES;
-    this.onOverflow = options.onOverflow;
   }
 
   /** True while earlier writes still have unwritten bytes queued. */
@@ -143,17 +139,12 @@ export class BoundedWriter {
 
   /**
    * Cap exceeded: the backlog can no longer be trusted, so it is dropped and
-   * the writer never revives. `onOverflow` fires exactly once — every entry
-   * point checks `dead` first.
+   * the writer never revives. Callers see it as the `false` return of the
+   * write and as `overflowed`; every entry point checks `dead` first.
    */
   private overflow(): void {
     this.dead = true;
     this.overflowedFlag = true;
     this.reset();
-    try {
-      this.onOverflow();
-    } catch {
-      // The host's overflow handler is best-effort.
-    }
   }
 }

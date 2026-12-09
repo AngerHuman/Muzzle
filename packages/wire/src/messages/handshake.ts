@@ -11,7 +11,7 @@ import {
   Type,
   ValidateNested,
 } from "@muzzle/validator";
-import { MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { MAX_U32, MESSAGE_TYPE } from "./constants";
 import { defineMessage, type MessageEntry } from "./entry";
 import { NoNegativeZero } from "./fields";
 
@@ -25,8 +25,6 @@ class ResumeRequestDto {
   @IsString()
   token: string;
 }
-
-export interface ResumeRequest extends ResumeRequestDto {}
 
 class HelloDto {
   @Max(0xffff)
@@ -205,32 +203,32 @@ export interface Ready extends ReadyDto {
 
 export const helloEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.HELLO,
-  kind: MESSAGE_KIND.HELLO,
+  kind: "hello",
   name: "HELLO",
-  maxBody: MESSAGE_MAX_BODY.HELLO,
+  maxBody: 8 * 1024,
   dto: HelloDto,
 });
 
 export const welcomeEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.WELCOME,
-  kind: MESSAGE_KIND.WELCOME,
+  kind: "welcome",
   name: "WELCOME",
-  maxBody: MESSAGE_MAX_BODY.WELCOME,
+  maxBody: 8 * 1024,
   dto: WelcomeDto,
 });
 
 export const attestEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ATTEST,
-  kind: MESSAGE_KIND.ATTEST,
+  kind: "attest",
   name: "ATTEST",
-  maxBody: MESSAGE_MAX_BODY.ATTEST,
+  maxBody: 16 * 1024,
   dto: AttestDto,
 });
 
 export const readyEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.READY,
-  kind: MESSAGE_KIND.READY,
+  kind: "ready",
   name: "READY",
-  maxBody: MESSAGE_MAX_BODY.READY,
+  maxBody: 4 * 1024,
   dto: ReadyDto,
 });

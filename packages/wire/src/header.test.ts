@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { WireError } from "./errors";
-import { decodeHeader, encodeHeader, HEADER_BYTES, WIRE_MAX_BODY, wireMagicBytes } from "./header";
+import { decodeHeader, encodeHeader, HEADER_BYTES, WIRE_MAX_BODY } from "./header";
 
 describe("header", () => {
   test("encodes exactly 10 bytes with the contract layout", () => {
@@ -10,7 +10,6 @@ describe("header", () => {
 
     // magic at 0..3, present in every frame
     expect(Array.from(bytes.subarray(0, 4))).toEqual([0x4d, 0x5a, 0x32, 0x00]);
-    expect(Array.from(wireMagicBytes())).toEqual([0x4d, 0x5a, 0x32, 0x00]);
     // version 0x02 at 4
     expect(bytes[4]).toBe(0x02);
     // type at 5
@@ -33,32 +32,17 @@ describe("header", () => {
     expect(header).toEqual({ version: 2, type: 0x30, bodyLen: 1024 });
   });
 
-  test("rejects version != 2 on encode and decode", () => {
-    expect(() => encodeHeader({ version: 1, type: 0x01, bodyLen: 0 })).toThrow(WireError);
-    try {
-      encodeHeader({ version: 3, type: 0x01, bodyLen: 0 });
-      expect.unreachable();
-    } catch (error) {
-      expect((error as WireError).code).toBe("bad_version");
+  test("rejects version != 2 on decode; encode always writes the protocol version", () => {
+    for (const version of [1, 3]) {
+      const bytes = encodeHeader({ type: 0x01, bodyLen: 0 });
+      bytes[4] = version;
+      try {
+        decodeHeader(bytes);
+        expect.unreachable();
+      } catch (error) {
+        expect((error as WireError).code).toBe("bad_version");
+      }
     }
-
-    const bytes = encodeHeader({ type: 0x01, bodyLen: 0 });
-    bytes[4] = 0x01;
-    try {
-      decodeHeader(bytes);
-      expect.unreachable();
-    } catch (error) {
-      expect((error as WireError).code).toBe("bad_version");
-    }
-  });
-
-  test("the magic is handed out as a copy, never as a shared mutable view", () => {
-    const first = wireMagicBytes();
-    first[0] = 0x00;
-    expect(Array.from(wireMagicBytes())).toEqual([0x4d, 0x5a, 0x32, 0x00]);
-    expect(wireMagicBytes()).not.toBe(wireMagicBytes());
-    // The encoder still writes the real magic after a caller mutated its copy.
-    expect(encodeHeader({ type: 0x01, bodyLen: 0 })[0]).toBe(0x4d);
   });
 
   test("rejects bad magic in every frame, not only the first", () => {

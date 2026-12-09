@@ -108,8 +108,8 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 `0x00–0x7F` — critical: неизвестный тип → `unknown_type` → 1002.
 
 - **Пустое тело** легально только для `ping`/`pong` (дефолты) и для reserved `ack`/`window`, если их когда-нибудь включат. `bye` требует `{code, reason}`, у domain-сообщений тело обязательно.
-- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo?}`, `bye {code, reason, retryAfterMs?}`. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` появляется на Step 3, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
-- **Маппинг ошибок в close-коды:** `bad_frame`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large`, `slow_consumer` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
+- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo?}`, `bye {code, reason, retryAfterMs?}`. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` определён в `types.ts`, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
+- **Маппинг ошибок в close-коды:** `bad_frame`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
 
 ## Три entrypoint'а (B-lite)
 
@@ -139,151 +139,20 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 
 ## Публичный API
 
-Полные сигнатуры — в `packages/tunnel/src/types.ts`, `tunnel.ts`, `exclave.ts`, `hub.ts`.
+Сигнатуры здесь не дублируются — они живут в коде:
 
-### Kernel — `@muzzle/tunnel`
+- **Ядро** — [`types.ts`](../../packages/tunnel/src/types.ts) и [`tunnel.ts`](../../packages/tunnel/src/tunnel.ts): `createTunnel`, `Tunnel`, `TunnelOptions`, `TunnelHandle`, `ByteSocket`, `SocketHooks`, `TunnelCloseCode`, `TunnelCloseInfo`, `TunnelState`.
+- **Exclave-хост** — [`exclave.ts`](../../packages/tunnel/src/exclave.ts): `createExclaveSession`, `ExclaveSession`, порты `ExclaveDialer` и `ReconnectPolicy`.
+- **Hub-хост** — [`hub.ts`](../../packages/tunnel/src/hub.ts): `createHubServer`, `HubServer`, порты `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`.
 
-Наружу — пять членов. `send`, `listen`, `state`, `close` — рабочие; `start` и `closed` — вспомогательные.
+Решения по форме API — только то, чего не видно из типов:
 
-```ts
-interface ByteSocket {
-  write(chunk: Uint8Array): number | boolean;
-  end(): void;
-  terminate(): void;
-}
-interface SocketHooks {
-  onData(chunk: Uint8Array): void;
-  onDrain(): void;
-  onClose(hadError: boolean): void;
-  onError(err: Error): void;
-}
-
-type TunnelCloseCode =
-  | 1000
-  | 1001
-  | 1002
-  | 1006
-  | 1009
-  | 1011
-  | 4401
-  | 4402
-  | 4403
-  | 4408
-  | 4409
-  | 4410;
-
-// только транспорт: фазы протокола здесь нет
-type TunnelState = "idle" | "open" | "closing" | "closed";
-
-interface Tunnel {
-  readonly state: TunnelState;
-  /** Резолвится ровно один раз, на терминальном переходе в "closed". */
-  readonly closed: Promise<TunnelCloseInfo>;
-  /** Запускает kernel — после того, как хост привязал `hooks` к сокету. */
-  start(): void;
-  /** Кодирует одно сообщение и пишет его атомарно; false — сокета нет или переполнен backlog. */
-  send(message: WireMessage): boolean;
-  /** Single-consumer поток декодированных сообщений; завершается при закрытии туннеля. */
-  listen(): AsyncIterable<WireMessage>;
-  /** По умолчанию graceful (BYE + FIN после backlog); `opts.hard` — немедленный terminate. */
-  close(
-    code: TunnelCloseCode,
-    reason: string,
-    opts?: { hard?: boolean; retryAfterMs?: number },
-  ): void;
-}
-
-interface TunnelOptions extends TunnelTimingOptions {
-  socket: ByteSocket;
-  writer?: WriterOptions;
-  /** Интервал ping; kernel-owned, не из `welcome`. Дефолт 15s. */
-  heartbeatMs?: number;
-  /** Кап входящей очереди; kernel-owned, не из `welcome`. Дефолт ~8 MiB. */
-  inboundQueueBytes?: number;
-}
-interface TunnelTimingOptions {
-  closeTimeoutMs?: number;
-  deadWindowMs?: number;
-}
-
-/** Фабрика возвращает хендл: сначала `attach(hooks)`, затем `tunnel.start()`. */
-interface TunnelHandle {
-  readonly tunnel: Tunnel;
-  readonly hooks: SocketHooks;
-}
-declare function createTunnel(options: TunnelOptions): TunnelHandle;
-```
-
-Решения по форме API:
-
+- **Наружу — пять членов API:** `send`, `listen`, `state`, `close` — рабочие; `start` и `closed` — вспомогательные. Метода на операцию протокола нет: операция — тип сообщения, роль — у хоста.
 - **`send(message)`, а не набор методов.** Отправитель — хост — знает, какое сообщение шлёт; kernel не должен иметь по методу на каждую операцию протокола. `send` возвращает `boolean`, потому что «сокет уже мёртв / переполнен backlog» — единственное, что kernel может сообщить отправителю синхронно.
 - **`listen()` — async iterator, а не колбэк.** Один потребитель, `for await`, естественное завершение при close, отсутствие `onMessage`-регистрации и гонки «данные пришли раньше, чем подписались». Второй одновременный потребитель — ошибка программиста.
 - **Close-инфо — через `closed: Promise<TunnelCloseInfo>`.** Кто хочет узнать код и причину — ждёт промис; кто не хочет — не подписывается. Раньше это был `AbortSignal`, который нёс только «закрыто», без кода.
 - **`state` — только транспорт.** Ни `handshaking`, ни `ready`, ни `draining` в ядре нет. Хост, которому нужна фаза, хранит её у себя.
 - **`close()` с `opts.hard` вместо отдельного `hardClose`.** Один метод, два режима: `hard: true` — terminate без ожидания backlog и peer.
-
-### Exclave session — `@muzzle/tunnel/exclave`
-
-```ts
-interface ExclaveDialer {
-  dial(hooks: SocketHooks, signal: AbortSignal): Promise<{ socket: ByteSocket }>;
-}
-interface ReconnectPolicy {
-  /** ms до следующей попытки, либо null — реконнект запрещён (например, 4401/4403). */
-  nextDelayMs(attempt: number, lastClose: TunnelCloseInfo): number | null;
-}
-
-interface ExclaveSession {
-  readonly state: "idle" | "connecting" | "connected" | "backoff" | "stopped";
-  readonly connectGen: number;
-  readonly currentTunnel: Tunnel | null;
-  start(): void;
-  stop(code?: TunnelCloseCode, reason?: string): Promise<void>;
-  /** Шлёт одно сообщение на текущем туннеле; false — живого туннеля нет. */
-  send(message: WireMessage): boolean;
-}
-declare function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession;
-```
-
-`ExclaveSessionOptions` несёт `dialer`, `buildHello`, `buildAttest(welcome)`, опциональные `enroll`, `reconnect`, `autoRenew` (`shouldRenew(ready)` / `buildRenew` / `onCertNext`), `handshakeTimeoutMs` (host-owned) + таймауты ядра (`TunnelTimingOptions`: `closeTimeoutMs`, `deadWindowMs`), `writer` и `handlers`. Хендлеры — `onStateChange`, `onWelcome(welcome, gen)`, `onReady(ready, gen)`, `onConnected(tunnel, ready, gen)`, `onDisconnected(info, gen)`, `onResult`, `onOpError`, `onEvent`, `onDrain`, `onEnrollResult`; `gen` — `connectGen` на момент события, чтобы хост мог отбросить события устаревшей попытки.
-
-`ExclaveSession` — инициатор handshake и владелец фазы на клиентской стороне. Порядок попытки: `dialer.dial(hooks, signal)` → сокет установлен → `createTunnel({ socket, … })` → `attach(handle.hooks)` → `tunnel.start()` → `send(hello)` → пришёл `welcome` → `onWelcome` → `send(buildAttest(welcome))` → пришёл `ready` → `onReady`, `onConnected`, при `shouldRenew(ready)` включается auto-renew. Сообщение вне ожидаемой фазы — закрытие с 1002 силами сессии, не kernel'а.
-
-Имя `ExclaveSession` намеренно совпадает с фасадом `clients/basic/src/exclave/session.ts` — на adoption хост будет ре-экспортировать этот тип оттуда.
-
-### Hub — `@muzzle/tunnel/hub`
-
-Обслуживает **только** exclave TCP-канал; admin WS фронта остаётся в хосте (`server/features/hub/transport-ws-admin.ts`).
-
-```ts
-type ExclaveId = string;
-interface PeerIdentity {
-  fingerprint: string;
-  remoteAddress?: string;
-}
-interface AcceptedSocket {
-  socket: ByteSocket;
-  peer: PeerIdentity;
-  attach(hooks: SocketHooks): void;
-}
-interface HubListener {
-  listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
-}
-
-interface HubServer {
-  readonly tunnels: ReadonlyMap<ExclaveId, Tunnel>;
-  getTunnel(exclaveId: ExclaveId): Tunnel | undefined;
-  listen(): Promise<void>;
-  close(code?: TunnelCloseCode, reason?: string): Promise<void>;
-}
-declare function createHubServer(options: HubServerOptions): HubServer;
-```
-
-`HubServerOptions`: `listener`, `auth: HubAuthPort`, `ops: HubOpsPort`, опциональные `notify: HubNotifyPort`, `slotPolicy` (`"evict-old"` по умолчанию | `"reject-new"`), `handshakeTimeoutMs` (host-owned) + таймауты ядра (`TunnelTimingOptions`), `writer`. `HubAuthPort` — `resolvePeer`, `onHello`, `onAttest` и опциональные `onEnroll` / `onRenew`; решения асинхронные по контракту (auth и admit могут ходить в БД или по сети). `HubOpsPort` — `onOp(exclaveId, tunnel, op)`, опциональные `onEventAck` / `onDrainAck`; `HubNotifyPort` — опциональные `onAdmitted` / `onEvicted` / `onClosed` (уведомления hub, не admin WS).
-
-`HubServer` — ответчик handshake и владелец фазы на серверной стороне: `hello` → `auth.onHello` → `send(welcome)` (или отказ), `attest` → `auth.onAttest` → `admit()` → `send(ready)`. На каждый принятый туннель — свой цикл `for await (const msg of tunnel.listen())`, диспатч по типу сообщения в порты.
-
-Wire-сообщения (`HelloMessage`, `WelcomeMessage`, `AttestMessage`, `ReadyMessage`, `OpMessage`, `ResultMessage`, `ErrorMessage`, `EventMessage`, `EventAckMessage`, `DrainMessage`, `DrainAckMessage`, `EnrollMessage`, `EnrollResultMessage`, `RenewMessage`, `CertNextMessage`) на Step 0 объявлены локальными placeholder-типами в `types.ts` с пометкой `// step 3: replace with the real type from @muzzle/wire` и собраны в union `WireMessage`; дискриминант — поле `type`, он же `WireMessageType` для whitelist'ов хостов. Реальные типы уже живут в `@muzzle/wire` (Step 1); `types.ts` переключится на них в Step 3, когда kernel начнёт зависеть от кодека.
 
 ## Симметрия: что же различается
 
@@ -315,7 +184,7 @@ idle → open → closing → closed
 
 - **Single consumer.** `listen()` возвращает поток ровно на одного читателя; второй одновременный потребитель — ошибка программиста.
 - **Завершение.** Итерация заканчивается, когда туннель уходит в `closed` — не бросая исключение на нормальное закрытие; код и причина доступны через `closed`.
-- **Bounded queue — инвариант.** Входящий буфер ограничен **kernel-опцией** `TunnelOptions.inboundQueueBytes` (дефолт ~8 MiB). `TunnelLimits` из `welcome` сюда не доходит: ядро не парсит `welcome`, и `maxInflight` — политика хоста, а не размер буфера. Медленный потребитель не должен раздувать память: заполнение очереди сверх лимита — `close(1009, "inbound_overflow", { hard: true })`.
+- **Bounded queue — инвариант.** Входящий буфер ограничен **kernel-опцией** `TunnelOptions.inboundQueueBytes` (дефолт ~8 MiB). Лимиты из `welcome` сюда не доходят: ядро не парсит `welcome`, и `maxInflight` — политика хоста, а не размер буфера. Медленный потребитель не должен раздувать память: заполнение очереди сверх лимита — `close(1009, "inbound_overflow", { hard: true })`.
 - **Риск, который принимаем.** Хост, который забудет читать `listen()`, получит 1009 через один dead-window вместо неограниченного роста памяти. Это осознанный обмен: ясный отказ вместо OOM. На Step 6 тест обязан покрывать этот путь.
 
 ## Dispatch policy (hosts)

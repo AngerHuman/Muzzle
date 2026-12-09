@@ -11,8 +11,7 @@ export type WireErrorCode =
   | "bad_version"
   | "bad_schema"
   | "unknown_type"
-  | "too_large"
-  | "slow_consumer";
+  | "too_large";
 
 export interface WireErrorDetails {
   readonly [key: string]: unknown;
@@ -20,14 +19,12 @@ export interface WireErrorDetails {
 
 /**
  * A protocol violation detected by the pure codec. The kernel maps
- * `bad_*`/`unknown_type` to close 1002 and `too_large`/`slow_consumer` to
- * close 1009.
+ * `bad_*`/`unknown_type` to close 1002 and `too_large` to close 1009.
  */
 export class WireError extends Error {
   constructor(
     readonly code: WireErrorCode,
     message: string = code,
-    readonly retryable: boolean = false,
     readonly details?: WireErrorDetails,
   ) {
     super(message);
@@ -46,16 +43,8 @@ const CLOSE_TOO_BIG = 1009;
 
 /**
  * Maps a wire error to the close code the kernel uses when it aborts the
- * connection: `bad_frame`/`bad_version`/`bad_schema`/`unknown_type`
- * → 1002; `too_large`/`slow_consumer` → 1009.
+ * connection: `too_large` → 1009, every other structural code → 1002.
  */
-export function wireErrorToCloseCode(error: WireError | WireErrorCode): 1002 | 1009 {
-  const code = typeof error === "string" ? error : error.code;
-  switch (code) {
-    case "too_large":
-    case "slow_consumer":
-      return CLOSE_TOO_BIG;
-    default:
-      return CLOSE_PROTOCOL_ERROR;
-  }
+export function wireErrorToCloseCode(error: WireError): 1002 | 1009 {
+  return error.code === "too_large" ? CLOSE_TOO_BIG : CLOSE_PROTOCOL_ERROR;
 }

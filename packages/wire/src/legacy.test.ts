@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { decodeMessage, getMessageEntry, WireError, WireFrameReader } from "./index";
+import { decodeFrame, WireError, WireFrameReader } from "./index";
 
 /**
  * The 20-byte layout from `feat/channel-v2` (`flags`, `seq`, `corr` at offset
@@ -32,11 +32,7 @@ function runLegacy(frame: Uint8Array): { ok: true } | { ok: false; code: string 
   try {
     const reader = new WireFrameReader();
     const frames = reader.push(frame);
-    for (const f of frames) {
-      const entry = getMessageEntry(f.type);
-      if (entry === undefined) return { ok: false, code: "unknown_type" };
-      decodeMessage(entry, f); // must throw for a misaligned legacy body
-    }
+    for (const f of frames) decodeFrame(f); // must throw for a misaligned legacy body
     // A legacy frame that yields zero frames has not failed *yet*; feed the
     // rest of the stream (nothing) — the point is it never produced a message.
     return frames.length === 0 ? { ok: false, code: "no_frame_emitted" } : { ok: true };
@@ -47,43 +43,56 @@ function runLegacy(frame: Uint8Array): { ok: true } | { ok: false; code: string 
 }
 
 describe("legacy 20-byte frames are rejected", () => {
-  test("legacy hello (corr=0): bodyLen misreads as 0 → bad_frame", () => {
-    const legacy = legacyFrame20({
+  // Four shapes of the same misreading, one table: each legacy frame reads
+  // `bodyLen` from the flags/seq region, claims an empty body and dies on the
+  // per-type body rule (or on the next header's magic check). The per-row
+  // list is the set of loud outcomes that shape can produce — anything that
+  // decoded into a valid message would be the bug.
+  const cases: {
+    label: string;
+    type: number;
+    corr: number;
+    body: string;
+    allowed: readonly string[];
+  }[] = [
+    {
+      label: "legacy hello (corr=0): bodyLen misreads as 0 → bad_frame",
       type: 0x01,
       corr: 0,
       body: '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":null,"capabilities":[],"clientTime":"now"}',
-    });
-    expect(legacy.length).toBeGreaterThan(10);
-    const outcome = runLegacy(legacy);
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(["bad_frame", "bad_schema"]).toContain(outcome.code);
-  });
-
-  test("legacy op with corr=7 never decodes to a valid OP", () => {
-    const legacy = legacyFrame20({
+      allowed: ["bad_frame", "bad_schema"],
+    },
+    {
+      label: "legacy op with corr=7 never decodes to a valid OP",
       type: 0x10,
       corr: 7,
       body: '{"opId":7,"method":"ping","params":{},"deadlineMs":1000}',
-    });
-    const outcome = runLegacy(legacy);
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(["bad_frame", "bad_schema"]).toContain(outcome.code);
-  });
-
-  test("legacy ping with corr=2048 cannot pass as a valid PING", () => {
-    const legacy = legacyFrame20({ type: 0x30, corr: 2048, body: '{"ts":1}' });
-    const outcome = runLegacy(legacy);
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(["too_large", "bad_frame", "bad_schema"]).toContain(outcome.code);
-  });
-
-  test("legacy bye with corr=1001 never yields a decodable BYE", () => {
-    const legacy = legacyFrame20({
+      allowed: ["bad_frame", "bad_schema"],
+    },
+    {
+      label: "legacy ping with corr=2048 cannot pass as a valid PING",
+      type: 0x30,
+      corr: 2048,
+      body: '{"ts":1}',
+      allowed: ["too_large", "bad_frame", "bad_schema"],
+    },
+    {
+      label: "legacy bye with corr=1001 never yields a decodable BYE",
       type: 0x7f,
       corr: 1001,
       body: '{"code":1001,"reason":"shutdown"}',
-    });
-    const outcome = runLegacy(legacy);
-    expect(outcome.ok).toBe(false);
+      // Any loud failure qualifies: the original row only required `ok: false`.
+      allowed: ["too_large", "bad_frame", "bad_schema", "unknown_type", "no_frame_emitted"],
+    },
+  ];
+
+  test("every legacy shape fails loudly instead of decoding", () => {
+    for (const c of cases) {
+      const legacy = legacyFrame20({ type: c.type, corr: c.corr, body: c.body });
+      expect(legacy.length).toBeGreaterThan(10);
+      const outcome = runLegacy(legacy);
+      expect(outcome.ok, c.label).toBe(false);
+      if (!outcome.ok) expect(c.allowed).toContain(outcome.code);
+    }
   });
 });

@@ -14,7 +14,7 @@
  * `send`/`listen`.
  */
 
-import type { DomainMessage, WelcomeLimits, WireCloseCode } from "@muzzle/wire";
+import type { DomainMessage, WireCloseCode } from "@muzzle/wire";
 
 /** Everything the hosts may send or receive through the tunnel. */
 export type WireMessage = DomainMessage;
@@ -85,15 +85,6 @@ export interface TunnelCloseInfo {
   initiatedBy: "local" | "peer" | "transport";
   details?: Record<string, unknown>;
 }
-
-/**
- * Limits negotiated in `welcome` (a domain message) and enforced by the hosts.
- *
- * These never reach the kernel: it does not parse `welcome`. In particular the
- * inbound queue bound is the kernel-owned `TunnelOptions.inboundQueueBytes`,
- * not `maxInflight`.
- */
-export type TunnelLimits = WelcomeLimits;
 
 /**
  * Message shapes re-exported for the hosts, so they import from one place

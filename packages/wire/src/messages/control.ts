@@ -10,7 +10,7 @@ import {
   Min,
 } from "@muzzle/validator";
 import { WIRE_CLOSE_CODES, WIRE_CLOSE_REASON_MAX_BYTES, type WireCloseCode } from "../close";
-import { MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { MAX_U32, MESSAGE_TYPE } from "./constants";
 import { defineMessage, type MessageEntry } from "./entry";
 import { NoNegativeZero } from "./fields";
 
@@ -116,42 +116,42 @@ export interface Bye extends ByeDto {
  */
 export const pingEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.PING,
-  kind: MESSAGE_KIND.PING,
+  kind: "ping",
   name: "PING",
-  maxBody: MESSAGE_MAX_BODY.PING,
+  maxBody: 1 * 1024,
   dto: PingDto,
-  empty: () => ({ type: MESSAGE_KIND.PING, ts: 0 }),
+  empty: () => ({ type: "ping", ts: 0 }),
 });
 
 export const pongEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.PONG,
-  kind: MESSAGE_KIND.PONG,
+  kind: "pong",
   name: "PONG",
-  maxBody: MESSAGE_MAX_BODY.PONG,
+  maxBody: 1 * 1024,
   dto: PongDto,
-  empty: () => ({ type: MESSAGE_KIND.PONG, ts: 0 }),
+  empty: () => ({ type: "pong", ts: 0 }),
 });
 
 export const drainEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.DRAIN,
-  kind: MESSAGE_KIND.DRAIN,
+  kind: "drain",
   name: "DRAIN",
-  maxBody: MESSAGE_MAX_BODY.DRAIN,
+  maxBody: 2 * 1024,
   dto: DrainDto,
 });
 
 export const drainAckEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.DRAIN_ACK,
-  kind: MESSAGE_KIND.DRAIN_ACK,
+  kind: "drainAck",
   name: "DRAIN_ACK",
-  maxBody: MESSAGE_MAX_BODY.DRAIN_ACK,
+  maxBody: 1 * 1024,
   dto: DrainAckDto,
 });
 
 export const byeEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.BYE,
-  kind: MESSAGE_KIND.BYE,
+  kind: "bye",
   name: "BYE",
-  maxBody: MESSAGE_MAX_BODY.BYE,
+  maxBody: 2 * 1024,
   dto: ByeDto,
 });

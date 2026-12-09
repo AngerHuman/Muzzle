@@ -25,14 +25,9 @@ export const HEADER_BYTES = 10;
 /**
  * `4D 5A 32 00` = "MZ2\0". Present in every frame, not only the first.
  * Deliberately module-private: a shared mutable view would let one caller
- * rewrite the magic for everybody. Read it through `wireMagicBytes()`.
+ * rewrite the magic for everybody.
  */
 const WIRE_MAGIC = new Uint8Array([0x4d, 0x5a, 0x32, 0x00]);
-
-/** A copy of the frame magic, safe for tests and diagnostics to hold on to. */
-export function wireMagicBytes(): Uint8Array {
-  return WIRE_MAGIC.slice();
-}
 
 /** Global body cap: 512 KiB. Per-type `maxBody` is always tighter. */
 export const WIRE_MAX_BODY = 524_288;
@@ -43,31 +38,24 @@ export interface FrameHeader {
   readonly bodyLen: number;
 }
 
-/** Header fields a caller supplies; `version` defaults to 2 and `bodyLen` is
- * derived from the encoded body by `encodeWireFrame`. */
+/** Header fields a caller supplies; `bodyLen` is derived from the encoded
+ * body by `encodeWireFrame`. */
 export interface FrameHeaderInput {
-  readonly version?: number;
   readonly type: number;
   readonly bodyLen: number;
 }
 
 function fail(message: string, details?: Record<string, unknown>): never {
-  throw new WireError("bad_frame", message, false, details);
+  throw new WireError("bad_frame", message, details);
 }
 
 /**
- * Encodes exactly 10 bytes. Structural validation only (magic/version/type/
- * bodyLen); per-type limits and `bodyLen = 0` rules belong to the frame layer,
- * which knows the registry.
+ * Encodes exactly 10 bytes. Structural validation only (type/bodyLen);
+ * per-type limits and `bodyLen = 0` rules belong to the frame layer,
+ * which knows the registry. The version byte is always `PROTOCOL_VERSION`;
+ * only `decodeHeader` can see another one.
  */
 export function encodeHeader(header: FrameHeaderInput): Uint8Array {
-  const version = header.version ?? PROTOCOL_VERSION;
-  if (version !== PROTOCOL_VERSION) {
-    throw new WireError("bad_version", `cannot encode version ${String(version)}`, false, {
-      version,
-      supported: [PROTOCOL_VERSION],
-    });
-  }
   const type = header.type;
   if (!Number.isInteger(type) || type < 0 || type > 0xff) {
     fail(`type must be a u8, got ${String(type)}`, { type });
@@ -80,7 +68,7 @@ export function encodeHeader(header: FrameHeaderInput): Uint8Array {
   const out = new Uint8Array(HEADER_BYTES);
   out.set(WIRE_MAGIC, 0);
   const view = new DataView(out.buffer);
-  view.setUint8(4, version);
+  view.setUint8(4, PROTOCOL_VERSION);
   view.setUint8(5, type);
   view.setUint32(6, bodyLen, false);
   return out;
@@ -111,7 +99,6 @@ export function decodeHeader(bytes: Uint8Array): FrameHeader {
     throw new WireError(
       "bad_version",
       `unsupported version ${version}, expected ${PROTOCOL_VERSION}`,
-      false,
       { version, supported: [PROTOCOL_VERSION] },
     );
   }
