@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { encodeWireMessage, HEADER_BYTES, WireFrameReader, type WireMessage } from "./index";
+import {
+  encodeWireMessage,
+  HEADER_BYTES,
+  MESSAGE_TYPE,
+  WireFrameReader,
+  type WireMessage,
+} from "./index";
 import { decodeFirst } from "./test-helpers";
 
 const hex = (bytes: Uint8Array): string =>
@@ -8,7 +14,7 @@ const hex = (bytes: Uint8Array): string =>
     .join("");
 
 const hello: WireMessage = {
-  type: "hello",
+  type: MESSAGE_TYPE.HELLO,
   min: 2,
   max: 2,
   tenant: "t",
@@ -36,7 +42,7 @@ describe("golden frames (10-byte header, big-endian)", () => {
 
   test("op", () => {
     const frame = encodeWireMessage({
-      type: "op",
+      type: MESSAGE_TYPE.OP,
       opId: 7,
       method: "ping",
       params: { k: 1 },
@@ -52,7 +58,7 @@ describe("golden frames (10-byte header, big-endian)", () => {
   });
 
   test("ping", () => {
-    const frame = encodeWireMessage({ type: "ping", ts: 123 });
+    const frame = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 123 });
     expect(hex(frame)).toBe(
       "4d5a3200" +
         "02" +
@@ -63,7 +69,7 @@ describe("golden frames (10-byte header, big-endian)", () => {
   });
 
   test("bye", () => {
-    const frame = encodeWireMessage({ type: "bye", code: 1001, reason: "shutdown" });
+    const frame = encodeWireMessage({ type: MESSAGE_TYPE.BYE, code: 1001, reason: "shutdown" });
     expect(hex(frame)).toBe(
       "4d5a3200" +
         "02" +
@@ -74,11 +80,12 @@ describe("golden frames (10-byte header, big-endian)", () => {
   });
 
   test("the discriminant travels in the header only, never in the body", () => {
-    for (const message of [
+    const messages: WireMessage[] = [
       hello,
-      { type: "ping", ts: 123 } as const,
-      { type: "bye", code: 1001, reason: "shutdown" } as const,
-    ]) {
+      { type: MESSAGE_TYPE.PING, ts: 123 },
+      { type: MESSAGE_TYPE.BYE, code: 1001, reason: "shutdown" },
+    ];
+    for (const message of messages) {
       const frame = encodeWireMessage(message);
       const body = new TextDecoder().decode(frame.subarray(HEADER_BYTES));
       expect(body).not.toContain('"type"');
@@ -120,7 +127,7 @@ describe("handcrafted frames", () => {
     expect(hex(PING_BYTES.subarray(0, HEADER_BYTES))).toBe("4d5a320002300000000a");
     const frames = new WireFrameReader().push(PING_BYTES);
     expect(frames.length).toBe(1);
-    expect(decodeFirst(frames)).toEqual({ type: "ping", ts: 123 });
+    expect(decodeFirst(frames)).toEqual({ type: MESSAGE_TYPE.PING, ts: 123 });
   });
 
   test("a byte-literal bye frame with details decodes strictly", () => {
@@ -136,7 +143,7 @@ describe("handcrafted frames", () => {
 
     const message = decodeFirst(new WireFrameReader().push(frame));
     expect(message).toEqual({
-      type: "bye",
+      type: MESSAGE_TYPE.BYE,
       code: 4401,
       reason: "unauthorized",
       retryAfterMs: 1000,

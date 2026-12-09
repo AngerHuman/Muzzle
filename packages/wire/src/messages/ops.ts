@@ -10,12 +10,16 @@ import {
   Min,
 } from "@muzzle/validator";
 import { MAX_OP_ID, MAX_U32, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageEntry } from "./entry";
+import { WireMessage } from "./decorate";
+import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /** Operation messages. `params`/`result`/`details` are opaque JSON. */
 
-class OpDto {
+@WireMessage({ maxBody: 128 * 1024 })
+export class Op implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.OP;
+
   @Max(MAX_OP_ID)
   @Min(1)
   @IsInt()
@@ -39,11 +43,10 @@ class OpDto {
   idempotencyKey?: string;
 }
 
-export interface Op extends OpDto {
-  type: "op";
-}
+@WireMessage({ maxBody: 128 * 1024 })
+export class OpResult implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.RESULT;
 
-class OpResultDto {
   @Max(MAX_OP_ID)
   @Min(1)
   @IsInt()
@@ -59,11 +62,10 @@ class OpResultDto {
   durationMs: number;
 }
 
-export interface OpResult extends OpResultDto {
-  type: "result";
-}
+@WireMessage({ maxBody: 16 * 1024 })
+export class ErrorMessage implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.ERROR;
 
-class ErrorDto {
   /** `null` means "not tied to an op" (a handshake or transport failure). */
   @Max(MAX_OP_ID)
   @Min(0)
@@ -89,31 +91,3 @@ class ErrorDto {
   @IsOptional()
   requestId?: string;
 }
-
-export interface ErrorMessage extends ErrorDto {
-  type: "error";
-}
-
-export const opEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.OP,
-  kind: "op",
-  name: "OP",
-  maxBody: 128 * 1024,
-  dto: OpDto,
-});
-
-export const resultEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.RESULT,
-  kind: "result",
-  name: "RESULT",
-  maxBody: 128 * 1024,
-  dto: OpResultDto,
-});
-
-export const errorEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.ERROR,
-  kind: "error",
-  name: "ERROR",
-  maxBody: 16 * 1024,
-  dto: ErrorDto,
-});

@@ -12,12 +12,15 @@ import {
   ValidateNested,
 } from "@muzzle/validator";
 import { MAX_U32, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageEntry } from "./entry";
+import { WireMessage } from "./decorate";
+import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /**
- * Handshake messages. The `type` discriminant is not a DTO field: it lives in
- * the frame header and the codec adds it after validation.
+ * Handshake messages. The `type` discriminant is not part of any schema: the
+ * class carries it as its own field, the frame header carries the same byte,
+ * and the codec adds it from the registry entry after validation — the body
+ * never repeats it.
  */
 
 /** `resume` in HELLO: `null`, or a token minted by a previous WELCOME. */
@@ -26,7 +29,10 @@ class ResumeRequestDto {
   token: string;
 }
 
-class HelloDto {
+@WireMessage({ maxBody: 8 * 1024 })
+export class Hello implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.HELLO;
+
   @Max(0xffff)
   @Min(1)
   @IsInt()
@@ -62,10 +68,6 @@ class HelloDto {
 
   @IsString()
   clientTime: string;
-}
-
-export interface Hello extends HelloDto {
-  type: "hello";
 }
 
 class WelcomeLimitsDto {
@@ -105,7 +107,10 @@ class WelcomeLimitsDto {
 
 export interface WelcomeLimits extends WelcomeLimitsDto {}
 
-class WelcomeDto {
+@WireMessage({ maxBody: 8 * 1024 })
+export class Welcome implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.WELCOME;
+
   @Max(0xffff)
   @Min(1)
   @IsInt()
@@ -155,11 +160,10 @@ class WelcomeDto {
   serverTime: string;
 }
 
-export interface Welcome extends WelcomeDto {
-  type: "welcome";
-}
+@WireMessage({ maxBody: 16 * 1024 })
+export class Attest implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.ATTEST;
 
-class AttestDto {
   @IsArrayOf("string")
   pins: string[];
 
@@ -174,11 +178,10 @@ class AttestDto {
   inventory?: unknown;
 }
 
-export interface Attest extends AttestDto {
-  type: "attest";
-}
+@WireMessage({ maxBody: 4 * 1024 })
+export class Ready implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.READY;
 
-class ReadyDto {
   @IsArrayOf("string")
   capabilities: string[];
 
@@ -196,39 +199,3 @@ class ReadyDto {
   @IsOptional()
   trustEpoch?: number;
 }
-
-export interface Ready extends ReadyDto {
-  type: "ready";
-}
-
-export const helloEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.HELLO,
-  kind: "hello",
-  name: "HELLO",
-  maxBody: 8 * 1024,
-  dto: HelloDto,
-});
-
-export const welcomeEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.WELCOME,
-  kind: "welcome",
-  name: "WELCOME",
-  maxBody: 8 * 1024,
-  dto: WelcomeDto,
-});
-
-export const attestEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.ATTEST,
-  kind: "attest",
-  name: "ATTEST",
-  maxBody: 16 * 1024,
-  dto: AttestDto,
-});
-
-export const readyEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.READY,
-  kind: "ready",
-  name: "READY",
-  maxBody: 4 * 1024,
-  dto: ReadyDto,
-});

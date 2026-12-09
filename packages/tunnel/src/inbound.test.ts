@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import { InboundQueue } from "./inbound";
 import type { WireMessage } from "./types";
 
 /** A minimal `WireMessage` whose `reason` identifies it in assertions. */
 function msg(reason: string): WireMessage {
-  return { type: "drain", deadlineMs: 0, reason };
+  return { type: MESSAGE_TYPE.DRAIN, deadlineMs: 0, reason };
 }
 
 describe("InboundQueue", () => {
@@ -133,7 +134,7 @@ describe("InboundQueue", () => {
 
     const consuming = (async () => {
       for await (const message of queue) {
-        if (message.type === "drain") seen.push(message.reason);
+        if (message.type === MESSAGE_TYPE.DRAIN) seen.push(message.reason);
       }
     })();
 

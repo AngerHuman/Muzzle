@@ -1,6 +1,7 @@
 import { IsArrayOf, IsInt, IsString, Max, Min } from "@muzzle/validator";
 import { MAX_U32, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageEntry } from "./entry";
+import { WireMessage } from "./decorate";
+import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /**
@@ -8,7 +9,10 @@ import { NoNegativeZero } from "./fields";
  * id with no entry and is not registered here.
  */
 
-class EnrollDto {
+@WireMessage({ maxBody: 16 * 1024 })
+export class Enroll implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.ENROLL;
+
   @IsString()
   token: string;
 
@@ -22,11 +26,10 @@ class EnrollDto {
   hostname: string;
 }
 
-export interface Enroll extends EnrollDto {
-  type: "enroll";
-}
+@WireMessage({ maxBody: 8 * 1024 })
+export class EnrollResult implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.ENROLL_RESULT;
 
-class EnrollResultDto {
   @IsString()
   agentId: string;
 
@@ -43,11 +46,10 @@ class EnrollResultDto {
   epoch: number;
 }
 
-export interface EnrollResult extends EnrollResultDto {
-  type: "enrollResult";
-}
+@WireMessage({ maxBody: 16 * 1024 })
+export class Renew implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.RENEW;
 
-class RenewDto {
   @IsString()
   newCertPem: string;
 
@@ -55,50 +57,13 @@ class RenewDto {
   nonce: string;
 }
 
-export interface Renew extends RenewDto {
-  type: "renew";
-}
+@WireMessage({ maxBody: 8 * 1024 })
+export class CertNext implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.CERT_NEXT;
 
-class CertNextDto {
   @IsString()
   notAfter: string;
 
   @IsString()
   overlapUntil: string;
 }
-
-export interface CertNext extends CertNextDto {
-  type: "certNext";
-}
-
-export const enrollEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.ENROLL,
-  kind: "enroll",
-  name: "ENROLL",
-  maxBody: 16 * 1024,
-  dto: EnrollDto,
-});
-
-export const enrollResultEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.ENROLL_RESULT,
-  kind: "enrollResult",
-  name: "ENROLL_RESULT",
-  maxBody: 8 * 1024,
-  dto: EnrollResultDto,
-});
-
-export const renewEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.RENEW,
-  kind: "renew",
-  name: "RENEW",
-  maxBody: 16 * 1024,
-  dto: RenewDto,
-});
-
-export const certNextEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.CERT_NEXT,
-  kind: "certNext",
-  name: "CERT_NEXT",
-  maxBody: 8 * 1024,
-  dto: CertNextDto,
-});

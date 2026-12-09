@@ -11,12 +11,16 @@ import {
 } from "@muzzle/validator";
 import { WIRE_CLOSE_CODES, WIRE_CLOSE_REASON_MAX_BYTES, type WireCloseCode } from "../close";
 import { MAX_U32, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageEntry } from "./entry";
+import { WireMessage } from "./decorate";
+import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /** Kernel-plane control frames: ping/pong keepalives, drain, close. */
 
-class PingDto {
+@WireMessage({ maxBody: 1 * 1024 })
+export class Ping implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.PING;
+
   /** Sender clock in ms; any finite non-negative number. */
   @IsNumber()
   @Min(0)
@@ -24,11 +28,10 @@ class PingDto {
   ts: number;
 }
 
-export interface Ping extends PingDto {
-  type: "ping";
-}
+@WireMessage({ maxBody: 1 * 1024 })
+export class Pong implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.PONG;
 
-class PongDto {
   @IsNumber()
   @Min(0)
   @NoNegativeZero
@@ -39,11 +42,10 @@ class PongDto {
   echo?: unknown;
 }
 
-export interface Pong extends PongDto {
-  type: "pong";
-}
+@WireMessage({ maxBody: 2 * 1024 })
+export class Drain implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.DRAIN;
 
-class DrainDto {
   @Max(MAX_U32)
   @Min(1)
   @IsInt()
@@ -60,20 +62,15 @@ class DrainDto {
   retryAfterMs?: number;
 }
 
-export interface Drain extends DrainDto {
-  type: "drain";
-}
+@WireMessage({ maxBody: 1 * 1024 })
+export class DrainAck implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.DRAIN_ACK;
 
-class DrainAckDto {
   @Max(MAX_U32)
   @Min(0)
   @IsInt()
   @NoNegativeZero
   inFlight: number;
-}
-
-export interface DrainAck extends DrainAckDto {
-  type: "drainAck";
 }
 
 /**
@@ -85,7 +82,10 @@ export interface DrainAck extends DrainAckDto {
  * (`TunnelCloseCode = WireCloseCode | 1006`) — the codec only knows the codes
  * that are legal on the wire.
  */
-class ByeDto {
+@WireMessage({ maxBody: 2 * 1024 })
+export class Bye implements BaseWireMessage {
+  readonly type = MESSAGE_TYPE.BYE;
+
   @IsIn(WIRE_CLOSE_CODES)
   code: WireCloseCode;
 
@@ -104,54 +104,3 @@ class ByeDto {
   @IsNullable()
   details?: unknown;
 }
-
-export interface Bye extends ByeDto {
-  type: "bye";
-}
-
-/**
- * `ping`/`pong` are the only types whose body may be empty: the frame reader
- * accepts a zero-length body for them, and these defaults stand in for the
- * omitted JSON object.
- */
-export const pingEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.PING,
-  kind: "ping",
-  name: "PING",
-  maxBody: 1 * 1024,
-  dto: PingDto,
-  empty: () => ({ type: "ping", ts: 0 }),
-});
-
-export const pongEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.PONG,
-  kind: "pong",
-  name: "PONG",
-  maxBody: 1 * 1024,
-  dto: PongDto,
-  empty: () => ({ type: "pong", ts: 0 }),
-});
-
-export const drainEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.DRAIN,
-  kind: "drain",
-  name: "DRAIN",
-  maxBody: 2 * 1024,
-  dto: DrainDto,
-});
-
-export const drainAckEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.DRAIN_ACK,
-  kind: "drainAck",
-  name: "DRAIN_ACK",
-  maxBody: 1 * 1024,
-  dto: DrainAckDto,
-});
-
-export const byeEntry: MessageEntry = defineMessage({
-  type: MESSAGE_TYPE.BYE,
-  kind: "bye",
-  name: "BYE",
-  maxBody: 2 * 1024,
-  dto: ByeDto,
-});

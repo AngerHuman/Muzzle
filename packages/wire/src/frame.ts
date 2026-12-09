@@ -267,7 +267,9 @@ export class WireFrameReader {
       );
     }
 
-    if (bodyLen === 0 && entry.empty === undefined) {
+    if (bodyLen === 0) {
+      // A body is mandatory for every known type: the schema has no defaults
+      // to fall back on, and an empty body is never valid JSON.
       throw new WireError("bad_frame", `${entry.name} requires a body`, { type });
     }
   }

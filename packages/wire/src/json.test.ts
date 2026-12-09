@@ -5,6 +5,7 @@ import {
   encodeWireMessage,
   HEADER_BYTES,
   JSON_MAX_DEPTH,
+  MESSAGE_TYPE,
   type WireMessage,
 } from "./index";
 import { codeOf } from "./test-helpers";
@@ -69,13 +70,18 @@ describe("encode guards", () => {
       expect(codeOf(() => encodeJsonBody({ value: bad }))).toBe("bad_schema");
       expect(codeOf(() => encodeJsonBody({ deep: [{ deeper: bad }] }))).toBe("bad_schema");
       expect(codeOf(() => encodeJsonBody([1, bad]))).toBe("bad_schema");
-      const ping: WireMessage = { type: "ping", ts: bad };
+      const ping: WireMessage = { type: MESSAGE_TYPE.PING, ts: bad };
       expect(codeOf(() => encodeWireMessage(ping))).toBe("bad_schema");
     }
   });
 
   test("-0 is normalized to 0 on the wire and never comes back", () => {
-    const message: WireMessage = { type: "result", opId: 1, result: -0, durationMs: -0 };
+    const message: WireMessage = {
+      type: MESSAGE_TYPE.RESULT,
+      opId: 1,
+      result: -0,
+      durationMs: -0,
+    };
     const bytes = encodeWireMessage(message);
     const text = dec(bytes.subarray(HEADER_BYTES));
     expect(text).toBe('{"opId":1,"result":0,"durationMs":0}');
@@ -88,7 +94,7 @@ describe("encode guards", () => {
   });
 
   test("undefined fields are dropped, not rejected", () => {
-    const pong: WireMessage = { type: "pong", ts: 5, echo: undefined };
+    const pong: WireMessage = { type: MESSAGE_TYPE.PONG, ts: 5, echo: undefined };
     const text = dec(encodeWireMessage(pong).subarray(HEADER_BYTES));
     expect(text).toBe('{"ts":5}');
   });

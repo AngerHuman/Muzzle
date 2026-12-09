@@ -1,28 +1,30 @@
 import { describe, expect, test } from "bun:test";
 import {
   type Bye,
-  byeEntry,
   decodeFrame,
-  drainAckEntry,
-  errorEntry,
-  eventEntry,
   type Hello,
-  helloEntry,
   isWireCloseCode,
+  MESSAGE_TYPE,
   type MessageEntry,
   type OpResult,
-  opEntry,
-  pingEntry,
-  pongEntry,
-  resultEntry,
   WIRE_CLOSE_CODES,
   WIRE_CLOSE_REASON_MAX_BYTES,
   type WireCloseCode,
   WireError,
   type WireMessage,
-  welcomeEntry,
 } from "./index";
-import { codeOf } from "./test-helpers";
+import { codeOf, entryOf } from "./test-helpers";
+
+const byeEntry = entryOf(MESSAGE_TYPE.BYE);
+const drainAckEntry = entryOf(MESSAGE_TYPE.DRAIN_ACK);
+const errorEntry = entryOf(MESSAGE_TYPE.ERROR);
+const eventEntry = entryOf(MESSAGE_TYPE.EVENT);
+const helloEntry = entryOf(MESSAGE_TYPE.HELLO);
+const opEntry = entryOf(MESSAGE_TYPE.OP);
+const pingEntry = entryOf(MESSAGE_TYPE.PING);
+const pongEntry = entryOf(MESSAGE_TYPE.PONG);
+const resultEntry = entryOf(MESSAGE_TYPE.RESULT);
+const welcomeEntry = entryOf(MESSAGE_TYPE.WELCOME);
 
 const encoder = new TextEncoder();
 
@@ -67,7 +69,7 @@ describe("wire close codes", () => {
   test("every table code decodes in a bye", () => {
     for (const code of WIRE_CLOSE_CODES) {
       expect(decodeBody(byeEntry, `{"code":${code},"reason":"ok"}`)).toEqual({
-        type: "bye",
+        type: MESSAGE_TYPE.BYE,
         code,
         reason: "ok",
       });
@@ -109,7 +111,7 @@ describe("wire close codes", () => {
       "bad_schema",
     );
     expect(decodeBody(byeEntry, '{"code":1001,"reason":"x","retryAfterMs":0}')).toEqual({
-      type: "bye",
+      type: MESSAGE_TYPE.BYE,
       code: 1001,
       reason: "x",
       retryAfterMs: 0,
@@ -129,7 +131,7 @@ describe("numeric field ranges", () => {
       expect(codeOf(() => decodeBody(entry, '{"ts":-1}'))).toBe("bad_schema");
       expect(codeOf(() => decodeBody(entry, '{"ts":"1"}'))).toBe("bad_schema");
     }
-    expect(decodeBody(pingEntry, '{"ts":0}')).toEqual({ type: "ping", ts: 0 });
+    expect(decodeBody(pingEntry, '{"ts":0}')).toEqual({ type: MESSAGE_TYPE.PING, ts: 0 });
   });
 
   test("-0 arrives as 0: the reader never hands out a negative zero", () => {
@@ -157,7 +159,7 @@ describe("numeric field ranges", () => {
     expect(
       decodeBody(opEntry, '{"opId":1,"method":"m","params":{},"deadlineMs":4294967295}'),
     ).toEqual({
-      type: "op",
+      type: MESSAGE_TYPE.OP,
       opId: 1,
       method: "m",
       params: {},
@@ -253,17 +255,17 @@ describe("bad_schema carries the path and the rule", () => {
   test("error.opId accepts null but not a negative id", () => {
     expect(
       decodeBody(errorEntry, '{"opId":null,"code":"c","message":"m","retryable":false}'),
-    ).toEqual({ type: "error", opId: null, code: "c", message: "m", retryable: false });
+    ).toEqual({ type: MESSAGE_TYPE.ERROR, opId: null, code: "c", message: "m", retryable: false });
     expect(
       decodeBody(errorEntry, '{"opId":0,"code":"c","message":"m","retryable":false}'),
-    ).toMatchObject({ type: "error", opId: 0 });
+    ).toMatchObject({ type: MESSAGE_TYPE.ERROR, opId: 0 });
   });
 
   test("params, result and payload must be present, but any JSON value fits", () => {
     for (const value of ["null", "0", '"s"', "[]", '{"k":1}']) {
       expect(
         decodeBody(opEntry, `{"opId":1,"method":"m","params":${value},"deadlineMs":1}`),
-      ).toMatchObject({ type: "op", params: JSON.parse(value) });
+      ).toMatchObject({ type: MESSAGE_TYPE.OP, params: JSON.parse(value) });
     }
     expect(issueOf(opEntry, '{"opId":1,"method":"m","deadlineMs":1}')).toMatchObject({
       path: "params",
@@ -296,7 +298,7 @@ describe("bad_schema carries the path and the rule", () => {
       resume: null,
       capabilities: [],
       clientTime: "now",
-      type: "hello",
+      type: MESSAGE_TYPE.HELLO,
     });
 
     // A nested DTO strips too, and the discriminant is never taken from the body.
@@ -305,7 +307,7 @@ describe("bad_schema carries the path and the rule", () => {
         helloEntry,
         '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":{"token":"tok","extra":1},"capabilities":[],"clientTime":"now","type":"op"}',
       ),
-    ).toMatchObject({ type: "hello", resume: { token: "tok" } });
+    ).toMatchObject({ type: MESSAGE_TYPE.HELLO, resume: { token: "tok" } });
   });
 
   test("a body that is not a JSON object is bad_schema", () => {
