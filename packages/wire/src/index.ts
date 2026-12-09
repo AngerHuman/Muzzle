@@ -2,7 +2,7 @@
  * `@muzzle/wire` — the pure v2 wire codec.
  *
  * No I/O, no Bun/Node imports, no timers, no connection state: this package
- * only turns typed messages into 16-byte-header frames and back, and enforces
+ * only turns typed messages into 10-byte-header frames and back, and enforces
  * the wire's structural limits.
  */
 
@@ -21,5 +21,4 @@ export * from "./messages/ops";
 export * from "./messages/spec";
 export * from "./messages/union";
 export * from "./registry";
-export * from "./seq";
 export * from "./version";

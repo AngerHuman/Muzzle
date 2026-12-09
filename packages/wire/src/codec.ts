@@ -4,13 +4,6 @@ import type { MessageSpec } from "./messages/spec";
 import type { WireMessage } from "./messages/union";
 import { findMessageSpecByKind, getMessageSpec } from "./registry";
 
-export interface MessageWriteOptions {
-  /** Outbound sequence number of this frame (0-based u32, own per direction). */
-  readonly seq: number;
-  readonly flags?: number;
-  readonly version?: number;
-}
-
 /**
  * The discriminant lives in the header, never in the body: a value that claims
  * a different type than its own spec is a bug on the sender's side, not
@@ -34,11 +27,7 @@ function assertKind(spec: MessageSpec<unknown>, value: unknown): void {
 }
 
 /** Encodes one typed message with its registry type and limits. */
-export function encodeMessage<T>(
-  spec: MessageSpec<T>,
-  value: T,
-  options: MessageWriteOptions,
-): Uint8Array {
+export function encodeMessage<T>(spec: MessageSpec<T>, value: T): Uint8Array {
   const erased: MessageSpec<unknown> = spec;
   assertKind(erased, value);
 
@@ -52,15 +41,7 @@ export function encodeMessage<T>(
     );
   }
 
-  return encodeWireFrame(
-    {
-      type: spec.type,
-      flags: options.flags ?? 0,
-      seq: options.seq,
-      version: options.version,
-    },
-    body,
-  );
+  return encodeWireFrame({ type: spec.type }, body);
 }
 
 /**
@@ -91,14 +72,14 @@ export function decodeMessage<T>(spec: MessageSpec<T>, frame: WireFrame): T {
  * never names a spec, and cuts the discriminant out of the JSON body. The
  * header byte and the in-memory `type` therefore cannot disagree.
  */
-export function encodeWireMessage(message: WireMessage, options: MessageWriteOptions): Uint8Array {
+export function encodeWireMessage(message: WireMessage): Uint8Array {
   const spec = findMessageSpecByKind(message.type);
   if (spec === undefined) {
     throw new WireError("unknown_type", `no spec for type ${String(message.type)}`, false, {
       type: message.type,
     });
   }
-  return encodeMessage(spec, message, options);
+  return encodeMessage(spec, message);
 }
 
 /**

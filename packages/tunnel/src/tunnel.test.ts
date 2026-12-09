@@ -236,48 +236,13 @@ describe("createTunnel", () => {
     teardown(a, b);
   });
 
-  test("seq gap and dupe close with 1002 bad_seq", async () => {
-    // The peer side is a raw writer: frames carry hand-picked seq numbers.
-    const setup = async (): Promise<{
-      peer: MemorySocketPair;
-      handle: TunnelHandle;
-      seen: WireMessage[];
-    }> => {
-      const peer = new MemorySocketPair();
-      const handle = createTunnel({ socket: peer.socketB });
-      peer.connect(noopHooks(), handle.hooks);
-      handle.tunnel.start();
-      return { peer, handle, seen: collect(handle.tunnel) };
-    };
-
-    const gap = await setup();
-    gap.peer.socketA.write(encodeWireMessage(makeOp(1), { seq: 0 }));
-    await waitFor("first frame lands", () => gap.seen.length === 1);
-    gap.peer.socketA.write(encodeWireMessage(makeOp(2), { seq: 2 })); // skips 1
-    await waitFor("gap closes", () => gap.handle.tunnel.state === "closed");
-    const gapInfo = await gap.handle.tunnel.closed;
-    expect(gapInfo.code).toBe(1002);
-    expect(gapInfo.reason).toBe("bad_seq");
-    teardown(gap.handle);
-
-    const dupe = await setup();
-    dupe.peer.socketA.write(encodeWireMessage(makeOp(1), { seq: 0 }));
-    await waitFor("first frame lands", () => dupe.seen.length === 1);
-    dupe.peer.socketA.write(encodeWireMessage(makeOp(2), { seq: 0 })); // repeats 0
-    await waitFor("dupe closes", () => dupe.handle.tunnel.state === "closed");
-    const dupeInfo = await dupe.handle.tunnel.closed;
-    expect(dupeInfo.code).toBe(1002);
-    expect(dupeInfo.reason).toBe("bad_seq");
-    teardown(dupe.handle);
-  });
-
   test("bad magic closes with 1002", async () => {
     const pair = new MemorySocketPair();
     const b = createTunnel({ socket: pair.socketB });
     pair.connect(noopHooks(), b.hooks);
     b.tunnel.start();
 
-    const frame = encodeWireMessage(makeOp(1), { seq: 0 });
+    const frame = encodeWireMessage(makeOp(1));
     const corrupted = new Uint8Array(frame);
     corrupted[0] = 0x00; // magic is 4D 5A 32 00
     pair.socketA.write(corrupted);

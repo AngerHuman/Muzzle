@@ -13,8 +13,6 @@ import { getMessageSpec } from "./registry";
 /** A complete frame as emitted by the reader; `body` is the raw JSON bytes. */
 export interface WireFrame {
   readonly type: number;
-  readonly flags: number;
-  readonly seq: number;
   readonly body: Uint8Array;
 }
 
@@ -43,7 +41,7 @@ function checkCap(name: string, value: number): number {
  * Incremental v2 frame reader.
  *
  * It buffers partial headers/bodies, but never allocates a body before magic,
- * version, flags, the global cap and the per-type `maxBody` have been
+ * version, the global cap and the per-type `maxBody` have been
  * validated. Unknown optional types (0x80..0xFF) are skipped by length and
  * counted; unknown critical types (0x00..0x7F, including the reserved ids
  * 0x32/0x33/0x54) throw `unknown_type`.
@@ -106,7 +104,7 @@ export class WireFrameReader {
 
   /**
    * Drops all buffered bytes and every counter. Used on reconnect/reset: the
-   * next stream starts from an unknown seq and an empty skip state.
+   * next stream starts from an empty skip state.
    */
   reset(): void {
     this.buffer = EMPTY;
@@ -251,8 +249,6 @@ export class WireFrameReader {
       const body = this.buffer.slice(bodyStart, bodyEnd);
       frames.push({
         type: header.type,
-        flags: header.flags,
-        seq: header.seq,
         body,
       });
       this.start = bodyEnd;

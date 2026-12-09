@@ -2,11 +2,10 @@
  * The kernel state machine of one connection (`idle → open → closing → closed`).
  *
  * `createTunnel` is symmetric and role-blind: both sides run the same code.
- * It owns framing (`WireFrameReader`), sequencing (`SeqTracker` in, a local
- * outbound counter out), the bounded writer, the bounded inbound queue, the
- * keepalive timers and the close policy. Kernel-plane frames (`ping`/`pong`/
- * `bye`) are produced and consumed here and never surface through `listen()`;
- * domain messages are opaque payload.
+ * It owns framing (`WireFrameReader`), the bounded writer, the bounded inbound
+ * queue, the keepalive timers and the close policy. Kernel-plane frames
+ * (`ping`/`pong`/`bye`) are produced and consumed here and never surface
+ * through `listen()`; domain messages are opaque payload.
  *
  * The invariant that ties it together: `closed` resolves exactly once, on the
  * terminal transition into `"closed"`, and every timer is disarmed on that
@@ -15,13 +14,11 @@
 
 import type { Bye, WireFrame, WireMessage as WireFrameMessage } from "@muzzle/wire";
 import {
-  advanceSeq,
   decodeFrame,
   encodeWireMessage,
   HEADER_BYTES,
   isWireCloseCode,
   isWireError,
-  SeqTracker,
   WireFrameReader,
   wireErrorToCloseCode,
 } from "@muzzle/wire";
@@ -75,14 +72,12 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
 
   const reader = new WireFrameReader();
   const inbound = new InboundQueue({ maxBytes: inboundQueueBytes });
-  const seqTracker = new SeqTracker();
 
   let state: TunnelState = "idle";
   /** First write wins: local close, peer `bye` or transport error. */
   let closeInfo: TunnelCloseInfo | undefined;
   let byeWritten = false;
   let finSent = false;
-  let nextOutSeq = 0;
   let lastInboundAt = 0;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let deadWindowTimer: ReturnType<typeof setInterval> | undefined;
@@ -155,17 +150,15 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
   // Outbound helpers
   // -------------------------------------------------------------------------
 
-  /** Encodes + writes; the seq is consumed only when the writer accepts. */
+  /** Encodes + writes; a message that will not encode is simply not written. */
   function writeOut(message: WireFrameMessage): boolean {
     let bytes: Uint8Array;
     try {
-      bytes = encodeWireMessage(message, { seq: nextOutSeq });
+      bytes = encodeWireMessage(message);
     } catch {
       return false;
     }
-    const ok = writer.write(bytes);
-    if (ok) nextOutSeq = advanceSeq(nextOutSeq);
-    return ok;
+    return writer.write(bytes);
   }
 
   /** Writes the local `bye` once; false when the writer is gone or it failed. */
@@ -301,12 +294,6 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     for (const frame of frames) {
       lastInboundAt = Date.now();
       if (isClosed()) return;
-      try {
-        seqTracker.accept(frame.seq);
-      } catch (err) {
-        failInbound(err);
-        return;
-      }
       let message: WireFrameMessage;
       try {
         message = decodeFrame(frame);
@@ -382,7 +369,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     if (state !== "open") return false;
     let bytes: Uint8Array;
     try {
-      bytes = encodeWireMessage(message, { seq: nextOutSeq });
+      bytes = encodeWireMessage(message);
     } catch (err) {
       failEncode(err);
       return false;
@@ -397,7 +384,6 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       }
       return false;
     }
-    nextOutSeq = advanceSeq(nextOutSeq);
     return true;
   }
 

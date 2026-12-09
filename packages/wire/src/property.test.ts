@@ -3,6 +3,7 @@ import * as fc from "fast-check";
 import {
   decodeFrame,
   encodeWireMessage,
+  HEADER_BYTES,
   isWireError,
   MESSAGE_SPECS,
   WIRE_CLOSE_CODES,
@@ -119,11 +120,7 @@ const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
     type: fc.constant("eventAck"),
     eventId: fc.integer({ min: 1, max: 0x7fffffff }),
   }),
-  PING: fc.record({
-    type: fc.constant("ping"),
-    ts: arbFiniteNonNegative,
-    lastSeq: fc.option(arbU32, { nil: undefined }),
-  }),
+  PING: fc.record({ type: fc.constant("ping"), ts: arbFiniteNonNegative }),
   PONG: fc.record({
     type: fc.constant("pong"),
     ts: arbFiniteNonNegative,
@@ -179,16 +176,11 @@ function onlyFrame(frames: WireFrame[]): WireFrame {
 
 describe("property: encode → decode round-trip", () => {
   test("a random valid message survives encodeWireMessage → reader → decodeFrame", () => {
-    const specArb = fc.constantFrom(...MESSAGE_SPECS);
     fc.assert(
       fc.property(
-        fc
-          .tuple(specArb, fc.integer({ min: 0, max: 0xffffffff }))
-          .chain(([spec, seq]) => arbFor(spec.name).map((message) => ({ message, seq }))),
-        ({ message, seq }) => {
-          const bytes = encodeWireMessage(message, { seq });
-          const frame = onlyFrame(new WireFrameReader().push(bytes));
-          expect(frame.seq).toBe(seq);
+        fc.constantFrom(...MESSAGE_SPECS).chain((spec) => arbFor(spec.name)),
+        (message) => {
+          const frame = onlyFrame(new WireFrameReader().push(encodeWireMessage(message)));
           expect(frame.type).toBe(messageSpecType(message));
           expect(decodeFrame(frame)).toEqual(message);
         },
@@ -215,23 +207,21 @@ function messageSpecType(message: WireMessage): number {
 // ---------------------------------------------------------------------------
 
 /** Builds a frame by hand: correct header fields, arbitrary body bytes. */
-function frameWith(type: number, seq: number, body: Uint8Array): Uint8Array {
-  const out = new Uint8Array(16 + body.length);
+function frameWith(type: number, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(HEADER_BYTES + body.length);
   out.set([0x4d, 0x5a, 0x32, 0x00], 0);
   out[4] = 0x02;
   out[5] = type;
   const view = new DataView(out.buffer);
-  view.setUint16(6, 0, false);
-  view.setUint32(8, seq, false);
-  view.setUint32(12, body.length, false);
-  out.set(body, 16);
+  view.setUint32(6, body.length, false);
+  out.set(body, HEADER_BYTES);
   return out;
 }
 
 function feed(bytes: Uint8Array): WireFrame[] {
   const reader = new WireFrameReader();
   const frames = reader.push(bytes);
-  expect(reader.bufferedBytes).toBeLessThanOrEqual(16 + 524_288);
+  expect(reader.bufferedBytes).toBeLessThanOrEqual(HEADER_BYTES + 524_288);
   return frames;
 }
 
@@ -243,18 +233,16 @@ describe("fuzz: valid header, arbitrary body", () => {
       fc.property(
         fc.constantFrom(...MESSAGE_SPECS),
         fc.uint8Array({ maxLength: 64 }),
-        fc.integer({ min: 0, max: 0xffffffff }),
-        (spec, body, seq) => {
+        (spec, body) => {
           let frames: WireFrame[];
           try {
-            frames = feed(frameWith(spec.type, seq, body));
+            frames = feed(frameWith(spec.type, body));
           } catch (error) {
             // 64 bytes is under every cap, so this can only be a body rule.
             expect(isWireError(error)).toBe(true);
             return;
           }
           for (const frame of frames) {
-            expect(frame.flags).toBe(0);
             expect(frame.type).toBe(spec.type);
             decoded += 1;
             try {
@@ -276,15 +264,18 @@ describe("fuzz: valid header, arbitrary body", () => {
 
 describe("fuzz: mutations of a valid frame", () => {
   test("random bytes after the magic never escape as a non-WireError", () => {
-    const valid = encodeWireMessage(
-      { type: "op", opId: 1, method: "m", params: { k: 1 }, deadlineMs: 1000 },
-      { seq: 0 },
-    );
+    const valid = encodeWireMessage({
+      type: "op",
+      opId: 1,
+      method: "m",
+      params: { k: 1 },
+      deadlineMs: 1000,
+    });
     let reached = 0;
 
     fc.assert(
       fc.property(
-        // Offsets >= 4 leave magic intact; type/flags/seq/bodyLen/body can all change.
+        // Offsets >= 4 leave magic intact; type/bodyLen/body can all change.
         fc.array(
           fc.tuple(fc.integer({ min: 4, max: valid.length - 1 }), fc.integer({ min: 0, max: 255 })),
           { maxLength: 4 },
@@ -305,8 +296,6 @@ describe("fuzz: mutations of a valid frame", () => {
             return;
           }
           for (const frame of frames) {
-            expect(frame.flags).toBe(0);
-            expect(Number.isInteger(frame.seq)).toBe(true);
             expect(frame.body.length).toBeLessThanOrEqual(524_288);
             try {
               decodeFrame(frame);
