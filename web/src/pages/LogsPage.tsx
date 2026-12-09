@@ -14,6 +14,9 @@ const PAGE_LIMIT = 200;
 /** Hard ceiling on kept rows: the history is deep, the browser is not. */
 const MAX_ROWS = 2_000;
 
+/** Every filter empty: the honest "show me everything" state. */
+const EMPTY_FILTER: LogFilter = { exclaveId: "", method: "", status: "" };
+
 interface LogFilter {
   exclaveId: string;
   method: string;
@@ -56,13 +59,12 @@ export function LogsPage() {
   const [paging, setPaging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
-  const [exclaveFilter, setExclaveFilter] = useState("");
-  const [methodFilter, setMethodFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"" | OpLogStatus>("");
-  // What the table claims to show. Updated synchronously by the filter
-  // handlers (a row from the old filter can land before the effect flush) and
-  // by the sync effect for everything else.
-  const filterRef = useRef<LogFilter>({ exclaveId: "", method: "", status: "" });
+  // What the table claims to show. The state is the source of truth; the ref
+  // is the content guard the handlers update synchronously (a row of the old
+  // filter can land before the effect flush) and the sync effect re-asserts
+  // from the state for everything else.
+  const [filter, setFilter] = useState<LogFilter>(EMPTY_FILTER);
+  const filterRef = useRef<LogFilter>(EMPTY_FILTER);
   // Every first-page read takes a generation; a slower, older answer must not
   // paint over a newer one. This replaces the old wire-level echo: the page
   // knows which of its own requests is current.
@@ -149,11 +151,11 @@ export function LogsPage() {
     if (phase !== "live") return;
     live.send({
       type: "logs.watch",
-      exclaveId: exclaveFilter || null,
-      method: methodFilter || null,
-      status: statusFilter || null,
+      exclaveId: filter.exclaveId || null,
+      method: filter.method || null,
+      status: filter.status || null,
     });
-  }, [phase, exclaveFilter, methodFilter, statusFilter, live.send]);
+  }, [phase, filter, live.send]);
 
   useEffect(() => {
     return () => {
@@ -186,7 +188,6 @@ export function LogsPage() {
   // outage). It deliberately does not run on live → degraded: the rows on
   // screen are still the last honest read.
   useEffect(() => {
-    const filter = { exclaveId: exclaveFilter, method: methodFilter, status: statusFilter };
     filterRef.current = filter;
 
     const key = `${filter.exclaveId}|${filter.method}|${filter.status}`;
@@ -203,7 +204,7 @@ export function LogsPage() {
     if (!changed && !rejoined) return;
     if (rejoined) missedWhileDown.current = false;
     void fetchFirst("baseline");
-  }, [exclaveFilter, methodFilter, statusFilter, phase, fetchFirst]);
+  }, [filter, phase, fetchFirst]);
 
   const loadMore = useCallback(() => {
     const current = logs;
@@ -243,40 +244,16 @@ export function LogsPage() {
       });
   }, [logs, hasMore, paging, mergeEntries]);
 
-  const changeExclaveFilter = useCallback((value: string) => {
-    // Synchronous intent first: an entry of the old filter can arrive in the
-    // window between this handler and the passive-effect flush, and the
-    // content guard must already see the new intent.
-    filterRef.current = {
-      exclaveId: value,
-      method: filterRef.current.method,
-      status: filterRef.current.status,
-    };
-    setExclaveFilter(value);
-    setLogs(null);
-    setHasMore(false);
-    setError(null);
-  }, []);
-
-  const changeMethodFilter = useCallback((value: string) => {
-    filterRef.current = {
-      exclaveId: filterRef.current.exclaveId,
-      method: value,
-      status: filterRef.current.status,
-    };
-    setMethodFilter(value);
-    setLogs(null);
-    setHasMore(false);
-    setError(null);
-  }, []);
-
-  const changeStatusFilter = useCallback((value: "" | OpLogStatus) => {
-    filterRef.current = {
-      exclaveId: filterRef.current.exclaveId,
-      method: filterRef.current.method,
-      status: value,
-    };
-    setStatusFilter(value);
+  /**
+   * One filter change, however many fields it touches. The synchronous intent
+   * goes into the ref first: an entry of the old filter can arrive in the
+   * window between this handler and the passive-effect flush, and the content
+   * guard must already see the new intent. The table is then cleared — old
+   * rows must not stand under the new label while the read is in flight.
+   */
+  const changeFilter = useCallback((patch: Partial<LogFilter>) => {
+    filterRef.current = { ...filterRef.current, ...patch };
+    setFilter(filterRef.current);
     setLogs(null);
     setHasMore(false);
     setError(null);
@@ -369,8 +346,8 @@ export function LogsPage() {
             <SelectWrap
               iconSize={14}
               aria-label="Filter by exclave"
-              value={exclaveFilter}
-              onChange={(event) => changeExclaveFilter(event.target.value)}
+              value={filter.exclaveId}
+              onChange={(event) => changeFilter({ exclaveId: event.target.value })}
             >
               <option value="">All exclaves</option>
               {(exclaves ?? []).map((exclave) => (
@@ -382,8 +359,8 @@ export function LogsPage() {
             <SelectWrap
               iconSize={14}
               aria-label="Filter by method"
-              value={methodFilter}
-              onChange={(event) => changeMethodFilter(event.target.value)}
+              value={filter.method}
+              onChange={(event) => changeFilter({ method: event.target.value })}
             >
               <option value="">All methods</option>
               {OPS_METHOD_NAMES.map((name) => (
@@ -395,8 +372,8 @@ export function LogsPage() {
             <SelectWrap
               iconSize={14}
               aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(event) => changeStatusFilter(event.target.value as "" | OpLogStatus)}
+              value={filter.status}
+              onChange={(event) => changeFilter({ status: event.target.value as "" | OpLogStatus })}
             >
               <option value="">All statuses</option>
               <option value="ok">ok</option>

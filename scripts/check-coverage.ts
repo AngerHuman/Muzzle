@@ -11,6 +11,8 @@
  *
  * `clients/basic/src/index.ts` is the single e2e-only exemption: it is executed
  * exclusively as a spawned compiled binary, which `bun test` cannot instrument.
+ * Type-only modules are exempt the same way: nothing loads them at runtime, so
+ * lcov never gets a record for them.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -33,6 +35,11 @@ const PRODUCT_ROOTS = [
   "packages/validator/src",
 ] as const;
 const E2E_ONLY = new Set(["clients/basic/src/index.ts"]);
+/**
+ * Interfaces and type aliases only: the re-export is `export type { … }`, so
+ * the module is erased at compile time and no test can ever load it.
+ */
+const TYPES_ONLY = new Set(["packages/validator/src/types.ts"]);
 
 function toPosix(path: string): string {
   return path.split(sep).join("/");
@@ -127,12 +134,14 @@ function main(): void {
   const product = PRODUCT_ROOTS.flatMap(walk).sort();
   const productFiles = new Set(product);
 
-  const missing = product.filter((path) => !records.has(path) && !E2E_ONLY.has(path));
+  const missing = product.filter(
+    (path) => !records.has(path) && !E2E_ONLY.has(path) && !TYPES_ONLY.has(path),
+  );
   if (missing.length > 0) {
     console.error("coverage manifest: product files without an lcov SF record:");
     for (const path of missing) console.error(`  - ${path}`);
     console.error(
-      `\n${missing.length} missing file(s). Add a test that loads the module, or document a real e2e-only exemption.`,
+      `\n${missing.length} missing file(s). Add a test that loads the module, or document a real exemption (e2e-only, type-only).`,
     );
     process.exit(1);
   }
@@ -140,6 +149,9 @@ function main(): void {
   console.log(`coverage manifest: ${product.length} product files present in lcov`);
   console.log(
     `e2e-only exemption: ${[...E2E_ONLY].join(", ")} (spawned binary; not instrumentable by bun test)`,
+  );
+  console.log(
+    `type-only exemption: ${[...TYPES_ONLY].join(", ")} (erased at compile time; never loaded)`,
   );
   console.log("advisory percentages (no threshold is enforced):");
   advisory("product", records, productFiles, "");

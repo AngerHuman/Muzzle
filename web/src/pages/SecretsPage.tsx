@@ -451,16 +451,7 @@ function SecretIdentity({ secret }: { secret: SecretRecord }) {
 
   return (
     <div className="secret-cell">
-      <span
-        className="secret-cell__icon"
-        title={
-          bound
-            ? secret.source
-              ? `Synced from the ${secret.source} source`
-              : "Synced from an external source"
-            : "Stored locally in the vault"
-        }
-      >
+      <span className="secret-cell__icon" title={originTitle(secret)}>
         <Icon name={bound ? "vault" : "key"} size={16} />
       </span>
       <span className="secret-cell__copy">
@@ -495,6 +486,18 @@ function BoundOrigin({ secret }: { secret: SecretRecord }) {
       {`${owner} · ${freshnessText(secret.freshness)}`}
     </span>
   );
+}
+
+/**
+ * What the identity icon's tooltip says: where the canonical value lives.
+ * The single answer to that question — a bound row without a source name is
+ * not blamed for one it does not have.
+ */
+function originTitle(secret: SecretRecord): string {
+  if (!isBoundSecret(secret)) return "Stored locally in the vault";
+  return secret.source
+    ? `Synced from the ${secret.source} source`
+    : "Synced from an external source";
 }
 
 /** Deleting an imported row means different things depending on upstream state. */
