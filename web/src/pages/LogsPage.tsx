@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, listLogs } from "../api";
 import { Button } from "../components/Button";
-import { DateCell, IdentityCell } from "../components/cells";
+import { DateCell, IdentityCell, TokenBadge } from "../components/cells";
 import { type Column, DataTable } from "../components/DataTable";
 import { Panel, PanelError, PanelHead, PanelPadded } from "../components/Panel";
 import { SelectWrap } from "../components/SelectWrap";
 import { EmptyState, PageHeader, PhasePill } from "../components/Ui";
 import { useAdminLive } from "../shared/admin-live";
-import { isOpLogEntry, type OpLogEntry, type OpLogStatus } from "../shared/types";
+import { isOpLogEntry, OPS_METHOD_NAMES, type OpLogEntry, type OpLogStatus } from "../shared/types";
 
 /** Page size for `GET /api/logs`; the REST ceiling is 1000. */
 const PAGE_LIMIT = 200;
@@ -16,11 +16,13 @@ const MAX_ROWS = 2_000;
 
 interface LogFilter {
   exclaveId: string;
+  method: string;
   status: string;
 }
 
 function matchesFilter(filter: LogFilter, entry: OpLogEntry): boolean {
   if (filter.exclaveId && entry.exclaveId !== filter.exclaveId) return false;
+  if (filter.method && entry.method !== filter.method) return false;
   if (filter.status && entry.status !== filter.status) return false;
   return true;
 }
@@ -55,11 +57,12 @@ export function LogsPage() {
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [exclaveFilter, setExclaveFilter] = useState("");
+  const [methodFilter, setMethodFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | OpLogStatus>("");
   // What the table claims to show. Updated synchronously by the filter
   // handlers (a row from the old filter can land before the effect flush) and
   // by the sync effect for everything else.
-  const filterRef = useRef<LogFilter>({ exclaveId: "", status: "" });
+  const filterRef = useRef<LogFilter>({ exclaveId: "", method: "", status: "" });
   // Every first-page read takes a generation; a slower, older answer must not
   // paint over a newer one. This replaces the old wire-level echo: the page
   // knows which of its own requests is current.
@@ -92,6 +95,7 @@ export function LogsPage() {
       try {
         const rows = await listLogs({
           exclaveId: filter.exclaveId || undefined,
+          method: filter.method || undefined,
           status: (filter.status || undefined) as OpLogStatus | undefined,
           limit: PAGE_LIMIT + 1,
         });
@@ -146,9 +150,10 @@ export function LogsPage() {
     live.send({
       type: "logs.watch",
       exclaveId: exclaveFilter || null,
+      method: methodFilter || null,
       status: statusFilter || null,
     });
-  }, [phase, exclaveFilter, statusFilter, live.send]);
+  }, [phase, exclaveFilter, methodFilter, statusFilter, live.send]);
 
   useEffect(() => {
     return () => {
@@ -181,10 +186,10 @@ export function LogsPage() {
   // outage). It deliberately does not run on live → degraded: the rows on
   // screen are still the last honest read.
   useEffect(() => {
-    const filter = { exclaveId: exclaveFilter, status: statusFilter };
+    const filter = { exclaveId: exclaveFilter, method: methodFilter, status: statusFilter };
     filterRef.current = filter;
 
-    const key = `${filter.exclaveId}|${filter.status}`;
+    const key = `${filter.exclaveId}|${filter.method}|${filter.status}`;
     const changed = filterKeyRef.current !== key;
     filterKeyRef.current = key;
 
@@ -198,7 +203,7 @@ export function LogsPage() {
     if (!changed && !rejoined) return;
     if (rejoined) missedWhileDown.current = false;
     void fetchFirst("baseline");
-  }, [exclaveFilter, statusFilter, phase, fetchFirst]);
+  }, [exclaveFilter, methodFilter, statusFilter, phase, fetchFirst]);
 
   const loadMore = useCallback(() => {
     const current = logs;
@@ -211,6 +216,7 @@ export function LogsPage() {
 
     void listLogs({
       exclaveId: filter.exclaveId || undefined,
+      method: filter.method || undefined,
       status: (filter.status || undefined) as OpLogStatus | undefined,
       before: oldest,
       limit: PAGE_LIMIT + 1,
@@ -241,15 +247,35 @@ export function LogsPage() {
     // Synchronous intent first: an entry of the old filter can arrive in the
     // window between this handler and the passive-effect flush, and the
     // content guard must already see the new intent.
-    filterRef.current = { exclaveId: value, status: filterRef.current.status };
+    filterRef.current = {
+      exclaveId: value,
+      method: filterRef.current.method,
+      status: filterRef.current.status,
+    };
     setExclaveFilter(value);
     setLogs(null);
     setHasMore(false);
     setError(null);
   }, []);
 
+  const changeMethodFilter = useCallback((value: string) => {
+    filterRef.current = {
+      exclaveId: filterRef.current.exclaveId,
+      method: value,
+      status: filterRef.current.status,
+    };
+    setMethodFilter(value);
+    setLogs(null);
+    setHasMore(false);
+    setError(null);
+  }, []);
+
   const changeStatusFilter = useCallback((value: "" | OpLogStatus) => {
-    filterRef.current = { exclaveId: filterRef.current.exclaveId, status: value };
+    filterRef.current = {
+      exclaveId: filterRef.current.exclaveId,
+      method: filterRef.current.method,
+      status: value,
+    };
     setStatusFilter(value);
     setLogs(null);
     setHasMore(false);
@@ -286,6 +312,13 @@ export function LogsPage() {
           ) : null}
         </>
       ),
+    },
+    {
+      key: "key",
+      header: "Key",
+      headerTitle: "The secret key the op asked for",
+      className: "col-key",
+      render: (entry) => <SecretKeyCell entry={entry} />,
     },
     {
       key: "params",
@@ -348,6 +381,19 @@ export function LogsPage() {
             </SelectWrap>
             <SelectWrap
               iconSize={14}
+              aria-label="Filter by method"
+              value={methodFilter}
+              onChange={(event) => changeMethodFilter(event.target.value)}
+            >
+              <option value="">All methods</option>
+              {OPS_METHOD_NAMES.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </SelectWrap>
+            <SelectWrap
+              iconSize={14}
               aria-label="Filter by status"
               value={statusFilter}
               onChange={(event) => changeStatusFilter(event.target.value as "" | OpLogStatus)}
@@ -400,20 +446,71 @@ export function LogsPage() {
   );
 }
 
+/**
+ * The secret key an op asked for, as its own badge. `secrets.get` and
+ * `secrets.inject` send `{ key, ... }` in params; `secrets.list` carries no
+ * key at all.
+ */
+function SecretKeyCell({ entry }: { entry: OpLogEntry }) {
+  const secretKey = secretKeyOf(entry);
+  if (secretKey === null) return <span className="mono-muted">—</span>;
+  return (
+    <TokenBadge icon="key" title={`Secret key "${secretKey}"`}>
+      {secretKey}
+    </TokenBadge>
+  );
+}
+
+/**
+ * The `key` field of an op's params, or `null` when the params carry none.
+ * `params` is stored text and a clipped payload may not parse, so a failed
+ * parse falls back to a regex for a *complete* `"key": "…"` pair — the clip
+ * only ever cuts the tail, and a key cut mid-string is not a key worth
+ * claiming.
+ */
+function secretKeyOf(entry: OpLogEntry): string | null {
+  const text = entry.params;
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === "object") {
+      const key = (parsed as Record<string, unknown>).key;
+      return typeof key === "string" && key !== "" ? key : null;
+    }
+    return null;
+  } catch {
+    const match = /"key"\s*:\s*"([^"]*)"/.exec(text);
+    return match?.[1] ? match[1] : null;
+  }
+}
+
 function paramsCell(entry: OpLogEntry) {
   const text = entry.params;
   if (!text) return <span className="mono-muted">—</span>;
-  const summary = text.length > 90 ? `${text.slice(0, 90)}…` : text;
+
+  // Pretty-printed when the stored text parses; the summary stays one
+  // compact line. A clipped payload is stored verbatim and may not be valid
+  // JSON, so the parse failure keeps both forms as-is.
+  let summary = text;
+  let body = text;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    summary = JSON.stringify(parsed) ?? text;
+    body = JSON.stringify(parsed, null, 2) ?? text;
+  } catch {
+    // Stored text, not re-parsed: a clipped payload may not be valid JSON.
+  }
+
+  const clipped = summary.length > 90 ? `${summary.slice(0, 90)}…` : summary;
   return (
     <details className="params-cell">
       <summary className="mono-muted" title={text}>
-        {summary}
+        {clipped}
       </summary>
       {entry.paramsTruncated ? (
         <p className="params-cell__note">The gateway cut this payload to 4 KiB.</p>
       ) : null}
-      {/* Stored text, not re-parsed: a clipped payload may not be valid JSON. */}
-      <pre>{text}</pre>
+      <pre>{body}</pre>
     </details>
   );
 }

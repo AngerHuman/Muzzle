@@ -6,6 +6,8 @@ import {
   MAX_INT31,
   MAX_LIST_ENTRIES,
   MAX_OP_ID,
+  OPS_METHOD_NAMES,
+  type OpsMethodName,
 } from "@muzzle/protocol";
 import {
   Custom,
@@ -31,6 +33,7 @@ import { listVault, revealFromVault, type VaultFailure } from "./read-model";
 
 const EXCLAVE_PROTOCOL_VERSION = 1;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+
 /** Paging offset cap — the same 2^31-1 window as op ids. */
 
 /**
@@ -39,8 +42,10 @@ const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
  * only to make a unit-test failure readable.
  */
 
-export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
-export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
+export type { OpsMethodName };
+// The wire vocabulary lives in `@muzzle/protocol`: the gateway's capability
+// list and the console's method filter read the same frozen list.
+export { OPS_METHOD_NAMES };
 
 export const OPS_ERROR_CODES = [
   "unknown_op",

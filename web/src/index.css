@@ -1177,6 +1177,16 @@ code {
   max-width: 380px;
 }
 
+/* Keys run up to 128 chars; the badge clips and the title carries the full key. */
+.logs-table .col-key {
+  max-width: 200px;
+}
+
+.logs-table .col-key .token-badge {
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .params-cell summary {
   cursor: pointer;
   max-width: 340px;

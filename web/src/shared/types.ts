@@ -11,6 +11,7 @@ import {
   DEFAULT_SOURCE_MODES,
   FIELD_EMPTY,
   FIELD_PRESENT,
+  OPS_METHOD_NAMES,
   BUILD_TARGETS as PROTOCOL_BUILD_TARGETS,
   SECRET_FIELDS_BY_TYPE,
   SECRET_TYPES,
@@ -33,7 +34,7 @@ export type {
   SessionUser,
   SourceConfigFieldDescriptor,
 } from "@muzzle/protocol/admin";
-export type { OpLogStatus } from "@muzzle/protocol/vocabulary";
+export type { OpLogStatus, OpsMethodName } from "@muzzle/protocol/vocabulary";
 export {
   MAX_FIELD_BYTES,
   MAX_NOTE_BYTES,
@@ -51,6 +52,7 @@ export {
   type ExclaveSession,
   FIELD_EMPTY,
   FIELD_PRESENT,
+  OPS_METHOD_NAMES,
   type OpLogEntry,
   SECRET_TYPES,
   type SecretModes,

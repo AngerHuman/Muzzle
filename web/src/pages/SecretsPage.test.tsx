@@ -145,6 +145,32 @@ describe("SecretsPage local secrets", () => {
   });
 });
 
+describe("SecretsPage identity icons", () => {
+  test("local and bound secrets get different identity icons", async () => {
+    stubSecrets([localSecret(), boundSecret()]);
+    const { container } = await renderPage();
+
+    const rows = Array.from(container.querySelectorAll("tbody tr"));
+    const localIcon = rows[0]?.querySelector<HTMLElement>(".secret-cell__icon");
+    const boundIcon = rows[1]?.querySelector<HTMLElement>(".secret-cell__icon");
+
+    // The vault glyph is the one with a rectangular body; the key glyph has none.
+    expect(localIcon?.querySelector("rect")).toBeNull();
+    expect(boundIcon?.querySelector("rect")).not.toBeNull();
+    expect(localIcon?.getAttribute("title")).toBe("Stored locally in the vault");
+    expect(boundIcon?.getAttribute("title")).toBe("Synced from the home-vault source");
+  });
+
+  test("a bound secret without a source name still says where it lives", async () => {
+    stubSecrets([boundSecret({ source: null })]);
+    const { container } = await renderPage();
+
+    const icon = container.querySelector<HTMLElement>(".secret-cell__icon");
+    expect(icon?.getAttribute("title")).toBe("Synced from an external source");
+    expect(icon?.querySelector("rect")).not.toBeNull();
+  });
+});
+
 describe("SecretsPage bound secrets", () => {
   test("the row names the owning source and the age of the served copy", async () => {
     stubSecrets([boundSecret()]);

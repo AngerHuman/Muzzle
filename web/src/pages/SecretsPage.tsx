@@ -442,14 +442,26 @@ function rowSubtitle(secret: SecretRecord): string {
  * that owns the value with the age of the copy the gateway serves, plus any
  * upstream state that changes what the row means. A bound row never renders a
  * payload: the browser receives presence, not values.
+ *
+ * The icon tells the two origins apart at a glance: a key for a secret stored
+ * locally, a vault for one synced from an external source.
  */
 function SecretIdentity({ secret }: { secret: SecretRecord }) {
   const bound = isBoundSecret(secret);
 
   return (
     <div className="secret-cell">
-      <span className="secret-cell__icon">
-        <Icon name="key" size={16} />
+      <span
+        className="secret-cell__icon"
+        title={
+          bound
+            ? secret.source
+              ? `Synced from the ${secret.source} source`
+              : "Synced from an external source"
+            : "Stored locally in the vault"
+        }
+      >
+        <Icon name={bound ? "vault" : "key"} size={16} />
       </span>
       <span className="secret-cell__copy">
         <span className="secret-cell__key">
