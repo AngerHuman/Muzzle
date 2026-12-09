@@ -108,7 +108,7 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 `0x00–0x7F` — critical: неизвестный тип → `unknown_type` → 1002.
 
 - **Тело** обязательно для всех известных типов: нулевое тело → `bad_frame` (дефолтов у схем нет). Reserved-иды (`ack`/`window`/`rotate`) не имеют entry и приходят как unknown; unknown-типы из диапазона `0x80+` пропускаются по длине, не парсятся.
-- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo?}`, `bye {code, reason, retryAfterMs?}`. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` определён в `types.ts`, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
+- **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo}`, `bye {code, reason, retryAfterMs?}`. `pong.ts` — собственные часы ответившего, `pong.echo` — `ts` пинга, на который отвечают: по нему отправитель сопоставляет ответ и может посчитать RTT по своим часам. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` определён в `types.ts`, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
 - **Маппинг ошибок в close-коды:** `bad_frame`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
 
 ## Три entrypoint'а (B-lite)

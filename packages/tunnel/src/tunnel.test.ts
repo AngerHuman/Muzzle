@@ -8,6 +8,7 @@
 
 import { describe, expect, test } from "bun:test";
 import {
+  decodeFrame,
   encodeWireMessage,
   MESSAGE_TYPE,
   WireFrameReader,
@@ -276,6 +277,35 @@ describe("createTunnel", () => {
     expect(seenB[0]?.type).toBe(MESSAGE_TYPE.OP);
 
     teardown(a, b);
+  });
+
+  test("a pong answers a ping with its own clock and the ping's ts echoed", async () => {
+    const pair = new MemorySocketPair();
+    const b = createTunnel({ socket: pair.socketB });
+    const pongs: WireFrameUnion[] = [];
+    const reader = new WireFrameReader();
+    pair.connect(
+      {
+        onData: (chunk) => {
+          for (const frame of reader.push(chunk)) pongs.push(decodeFrame(frame));
+        },
+        onDrain: () => {},
+        onClose: () => {},
+        onError: () => {},
+      },
+      b.hooks,
+    );
+
+    const before = Date.now();
+    pair.socketA.write(encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 777 }));
+    await waitFor("pong arrives", () => pongs.length > 0);
+
+    const pong = pongs[0];
+    if (pong?.type !== MESSAGE_TYPE.PONG) throw new Error("expected a pong");
+    expect(pong.echo).toBe(777);
+    expect(pong.ts).toBeGreaterThanOrEqual(before);
+
+    teardown(b);
   });
 
   test("dead window: a silent peer closes with 4408", async () => {

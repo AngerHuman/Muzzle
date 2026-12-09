@@ -257,7 +257,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       case MESSAGE_TYPE.PING:
         // Never answer into a closing stream: the `bye` may already be queued.
         if (state === "open" || state === "idle") {
-          writeKernel({ type: MESSAGE_TYPE.PONG, ts: message.ts });
+          writeKernel({ type: MESSAGE_TYPE.PONG, ts: Date.now(), echo: message.ts });
         }
         return;
       case MESSAGE_TYPE.PONG:

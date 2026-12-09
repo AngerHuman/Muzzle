@@ -125,13 +125,19 @@ describe("wire close codes", () => {
 });
 
 describe("numeric field ranges", () => {
-  test("ping.ts and pong.ts reject negative values", () => {
-    const entries: MessageEntry[] = [pingEntry, pongEntry];
-    for (const entry of entries) {
-      expect(codeOf(() => decodeBody(entry, '{"ts":-1}'))).toBe("bad_schema");
-      expect(codeOf(() => decodeBody(entry, '{"ts":"1"}'))).toBe("bad_schema");
-    }
+  test("ping.ts and pong.ts reject negative or non-numeric clocks", () => {
+    expect(codeOf(() => decodeBody(pingEntry, '{"ts":-1}'))).toBe("bad_schema");
+    expect(codeOf(() => decodeBody(pingEntry, '{"ts":"1"}'))).toBe("bad_schema");
+    expect(codeOf(() => decodeBody(pongEntry, '{"ts":-1,"echo":0}'))).toBe("bad_schema");
+    expect(codeOf(() => decodeBody(pongEntry, '{"ts":"1","echo":0}'))).toBe("bad_schema");
+    expect(codeOf(() => decodeBody(pongEntry, '{"ts":0,"echo":-1}'))).toBe("bad_schema");
+    expect(codeOf(() => decodeBody(pongEntry, '{"ts":0}'))).toBe("bad_schema");
     expect(decodeBody(pingEntry, '{"ts":0}')).toEqual({ type: MESSAGE_TYPE.PING, ts: 0 });
+    expect(decodeBody(pongEntry, '{"ts":0,"echo":7}')).toEqual({
+      type: MESSAGE_TYPE.PONG,
+      ts: 0,
+      echo: 7,
+    });
   });
 
   test("-0 arrives as 0: the reader never hands out a negative zero", () => {
