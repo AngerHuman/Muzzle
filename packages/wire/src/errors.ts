@@ -1,5 +1,5 @@
 /**
- * Stable wire-error codes for the v2 wire contract (16-byte header).
+ * Stable wire-error codes for the v2 wire contract (10-byte header).
  *
  * Codes are strings on purpose: they travel in `bye` payloads and in logs,
  * and a new code never renumbers an existing one. Numeric close codes stay a
@@ -8,7 +8,6 @@
 
 export type WireErrorCode =
   | "bad_frame"
-  | "bad_seq"
   | "bad_version"
   | "bad_schema"
   | "unknown_type"
@@ -47,7 +46,7 @@ export const CLOSE_TOO_BIG = 1009;
 
 /**
  * Maps a wire error to the close code the kernel uses when it aborts the
- * connection: `bad_frame`/`bad_seq`/`bad_version`/`bad_schema`/`unknown_type`
+ * connection: `bad_frame`/`bad_version`/`bad_schema`/`unknown_type`
  * → 1002; `too_large`/`slow_consumer` → 1009.
  */
 export function wireErrorToCloseCode(error: WireError | WireErrorCode): 1002 | 1009 {

@@ -35,10 +35,10 @@ export type WireMessageType = WireMessage["type"];
  * when the kernel buffer is full and the rest must be queued (partial write).
  *
  * Contract: `write`, `end` and `terminate` must never invoke the `SocketHooks`
- * synchronously. The kernel advances its outbound seq right after `write`
- * returns, so a synchronous `onData`/`onDrain` would re-enter the kernel
- * mid-write. Real sockets deliver on a later tick; the in-memory test socket
- * does the same via `queueMicrotask`.
+ * synchronously. The kernel writes and reads under its own state, so a
+ * synchronous `onData`/`onDrain` would re-enter the kernel mid-write. Real
+ * sockets deliver on a later tick; the in-memory test socket does the same via
+ * `queueMicrotask`.
  */
 export interface ByteSocket {
   write(chunk: Uint8Array): number | boolean;
@@ -167,8 +167,8 @@ export interface Tunnel {
   start(): void;
   /**
    * Encodes one message and writes it atomically; false when the socket is
-   * gone or the backlog overflowed. Framing, sequencing and partial-write
-   * handling stay inside the kernel.
+   * gone or the backlog overflowed. Framing and partial-write handling stay
+   * inside the kernel.
    */
   send(message: WireMessage): boolean;
   /**

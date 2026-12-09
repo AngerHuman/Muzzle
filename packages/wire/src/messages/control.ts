@@ -18,8 +18,6 @@ export interface Ping {
   type: "ping";
   /** Sender clock in ms; any finite non-negative number. */
   ts: number;
-  /** Highest inbound seq the sender has consumed; a u32. */
-  lastSeq?: number;
 }
 
 export interface Pong {
@@ -66,13 +64,10 @@ function isEmpty(body: Uint8Array): boolean {
 function decodePing(body: Uint8Array): Ping {
   if (isEmpty(body)) return { type: MESSAGE_KIND.PING, ts: 0 };
   const record = decodeRecordBody(body, "PING");
-  const ping: Ping = {
+  return {
     type: MESSAGE_KIND.PING,
     ts: readFiniteNumber(record, "ts", "ts", { min: 0 }),
   };
-  const lastSeq = readOptionalInteger(record, "lastSeq", "lastSeq", { min: 0, max: MAX_U32 });
-  if (lastSeq !== undefined) ping.lastSeq = lastSeq;
-  return ping;
 }
 
 function decodePong(body: Uint8Array): Pong {

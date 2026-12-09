@@ -20,7 +20,7 @@ const encoder = new TextEncoder();
 
 /** Decodes a handcrafted body for `spec`, bypassing the encoder. */
 function decodeBody<T>(spec: MessageSpec<T>, body: string): T {
-  return decodeMessage(spec, { type: spec.type, flags: 0, seq: 0, body: encoder.encode(body) });
+  return decodeMessage(spec, { type: spec.type, body: encoder.encode(body) });
 }
 
 function codeOf(fn: () => unknown): string {
@@ -114,24 +114,10 @@ describe("numeric field ranges", () => {
   });
 
   test("-0 arrives as 0: the reader never hands out a negative zero", () => {
-    const ping = decodeBody(pingSpec, '{"ts":-0,"lastSeq":-0}');
+    const ping = decodeBody(pingSpec, '{"ts":-0}');
     expect(Object.is(ping.ts, 0)).toBe(true);
-    expect(Object.is(ping.lastSeq, 0)).toBe(true);
     const result = decodeBody(resultSpec, '{"opId":1,"result":-0,"durationMs":-0}');
     expect(Object.is(result.durationMs, 0)).toBe(true);
-  });
-
-  test("ping.lastSeq is a u32", () => {
-    expect(decodeBody(pingSpec, '{"ts":1,"lastSeq":4294967295}')).toEqual({
-      type: "ping",
-      ts: 1,
-      lastSeq: 0xffffffff,
-    });
-    for (const lastSeq of [4294967296, -1, 1.5]) {
-      expect(codeOf(() => decodeBody(pingSpec, `{"ts":1,"lastSeq":${lastSeq}}`))).toBe(
-        "bad_schema",
-      );
-    }
   });
 
   test("result.durationMs rejects negatives", () => {

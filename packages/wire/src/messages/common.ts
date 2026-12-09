@@ -3,7 +3,7 @@ import { decodeJsonBody, encodeJsonBody } from "../json";
 
 /** Small schema helpers shared by every message decoder. */
 
-/** Largest value of a u32 field (durations, counters, seq numbers). */
+/** Largest value of a u32 field (durations, counters, ids). */
 export const MAX_U32 = 0xffffffff;
 
 function badSchema(path: string, expected: string, actual?: unknown): never {
