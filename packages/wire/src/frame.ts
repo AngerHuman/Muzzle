@@ -7,8 +7,8 @@ import {
   WIRE_MAX_BODY,
 } from "./header";
 import { EMPTY_BODY_TYPES, OPTIONAL_TYPE_MIN } from "./messages/constants";
-import type { MessageSpec } from "./messages/spec";
-import { getMessageSpec } from "./registry";
+import type { MessageEntry } from "./messages/entry";
+import { getMessageEntry } from "./registry";
 
 /** A complete frame as emitted by the reader; `body` is the raw JSON bytes. */
 export interface WireFrame {
@@ -211,9 +211,9 @@ export class WireFrameReader {
         );
       }
 
-      const spec = getMessageSpec(header.type);
+      const entry = getMessageEntry(header.type);
 
-      if (spec === undefined) {
+      if (entry === undefined) {
         if (header.type < OPTIONAL_TYPE_MIN) {
           throw new WireError(
             "unknown_type",
@@ -240,7 +240,7 @@ export class WireFrameReader {
         continue;
       }
 
-      this.validateKnownHeader(header.type, header.bodyLen, spec);
+      this.validateKnownHeader(header.type, header.bodyLen, entry);
 
       if (this.end - this.start < HEADER_BYTES + header.bodyLen) break;
 
@@ -265,19 +265,19 @@ export class WireFrameReader {
     return frames;
   }
 
-  private validateKnownHeader(type: number, bodyLen: number, spec: MessageSpec<unknown>): void {
+  private validateKnownHeader(type: number, bodyLen: number, entry: MessageEntry): void {
     // Per-type cap, still before the body is buffered or allocated.
-    if (bodyLen > spec.maxBody) {
+    if (bodyLen > entry.maxBody) {
       throw new WireError(
         "too_large",
-        `${spec.name} bodyLen ${bodyLen} exceeds its ${spec.maxBody}-byte cap`,
+        `${entry.name} bodyLen ${bodyLen} exceeds its ${entry.maxBody}-byte cap`,
         false,
-        { type, bodyLen, maxBody: spec.maxBody },
+        { type, bodyLen, maxBody: entry.maxBody },
       );
     }
 
     if (bodyLen === 0 && !EMPTY_BODY_TYPES.has(type)) {
-      throw new WireError("bad_frame", `${spec.name} requires a body`, false, { type });
+      throw new WireError("bad_frame", `${entry.name} requires a body`, false, { type });
     }
   }
 }

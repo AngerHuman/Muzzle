@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { decodeMessage, getMessageSpec, WireError, WireFrameReader } from "./index";
+import { decodeMessage, getMessageEntry, WireError, WireFrameReader } from "./index";
 
 /**
  * The 20-byte layout from `feat/channel-v2` (`flags`, `seq`, `corr` at offset
@@ -33,9 +33,9 @@ function runLegacy(frame: Uint8Array): { ok: true } | { ok: false; code: string 
     const reader = new WireFrameReader();
     const frames = reader.push(frame);
     for (const f of frames) {
-      const spec = getMessageSpec(f.type);
-      if (spec === undefined) return { ok: false, code: "unknown_type" };
-      decodeMessage(spec, f); // must throw for a misaligned legacy body
+      const entry = getMessageEntry(f.type);
+      if (entry === undefined) return { ok: false, code: "unknown_type" };
+      decodeMessage(entry, f); // must throw for a misaligned legacy body
     }
     // A legacy frame that yields zero frames has not failed *yet*; feed the
     // rest of the stream (nothing) — the point is it never produced a message.

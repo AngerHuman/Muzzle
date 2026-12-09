@@ -1,132 +1,122 @@
-import { WireError } from "../errors";
 import {
-  decodeRecordBody,
-  encodeMessageValue,
-  MAX_U32,
-  readBoolean,
-  readFiniteNumber,
-  readInteger,
-  readOptionalString,
-  readOptionalValue,
-  readString,
-  readValue,
-} from "./common";
-import { MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageSpec } from "./spec";
+  IsBoolean,
+  IsDefined,
+  IsInt,
+  IsNullable,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+} from "@muzzle/validator";
+import { MAX_OP_ID, MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { defineMessage, type MessageEntry } from "./entry";
+import { NoNegativeZero } from "./fields";
 
-export const MAX_OP_ID = 0x7fffffff;
+/** Operation messages. `params`/`result`/`details` are opaque JSON. */
 
-export interface Op {
-  type: "op";
+class OpDto {
+  @Max(MAX_OP_ID)
+  @Min(1)
+  @IsInt()
   opId: number;
+
+  @IsString()
   method: string;
+
+  /** Present but unconstrained: the method decides what it means. */
+  @IsDefined()
+  @IsNullable()
   params: unknown;
+
+  @Max(MAX_U32)
+  @Min(1)
+  @IsInt()
   deadlineMs: number;
+
+  @IsString()
+  @IsOptional()
   idempotencyKey?: string;
 }
 
-export interface OpResult {
-  type: "result";
+export interface Op extends OpDto {
+  type: "op";
+}
+
+class OpResultDto {
+  @Max(MAX_OP_ID)
+  @Min(1)
+  @IsInt()
   opId: number;
+
+  @IsDefined()
+  @IsNullable()
   result: unknown;
+
+  @IsNumber()
+  @Min(0)
+  @NoNegativeZero
   durationMs: number;
 }
 
-export interface ErrorMessage {
-  type: "error";
+export interface OpResult extends OpResultDto {
+  type: "result";
+}
+
+class ErrorDto {
+  /** `null` means "not tied to an op" (a handshake or transport failure). */
+  @Max(MAX_OP_ID)
+  @Min(0)
+  @IsInt()
+  @NoNegativeZero
+  @IsNullable()
   opId: number | null;
+
+  @IsString()
   code: string;
+
+  @IsString()
   message: string;
+
+  @IsBoolean()
   retryable: boolean;
+
+  @IsOptional()
+  @IsNullable()
   details?: unknown;
+
+  @IsString()
+  @IsOptional()
   requestId?: string;
 }
 
-function decodeOp(body: Uint8Array): Op {
-  const record = decodeRecordBody(body, "OP");
-  const op: Op = {
-    type: MESSAGE_KIND.OP,
-    opId: readInteger(record, "opId", "opId", { min: 1, max: MAX_OP_ID }),
-    method: readString(record, "method"),
-    params: readValue(record, "params"),
-    deadlineMs: readInteger(record, "deadlineMs", "deadlineMs", { min: 1, max: MAX_U32 }),
-  };
-  const idempotencyKey = readOptionalString(record, "idempotencyKey");
-  if (idempotencyKey !== undefined) op.idempotencyKey = idempotencyKey;
-  return op;
+export interface ErrorMessage extends ErrorDto {
+  type: "error";
 }
 
-function decodeResult(body: Uint8Array): OpResult {
-  const record = decodeRecordBody(body, "RESULT");
-  return {
-    type: MESSAGE_KIND.RESULT,
-    opId: readInteger(record, "opId", "opId", { min: 1, max: MAX_OP_ID }),
-    result: readValue(record, "result"),
-    durationMs: readFiniteNumber(record, "durationMs", "durationMs", { min: 0 }),
-  };
-}
-
-function decodeError(body: Uint8Array): ErrorMessage {
-  const record = decodeRecordBody(body, "ERROR");
-  const rawOpId = record.opId;
-  let opId: number | null;
-  if (rawOpId === null) {
-    opId = null;
-  } else if (typeof rawOpId === "number" && Number.isSafeInteger(rawOpId)) {
-    if (rawOpId < 0 || rawOpId > MAX_OP_ID) {
-      throw new WireError("bad_schema", "opId is out of range", false, {
-        path: "opId",
-      });
-    }
-    opId = rawOpId;
-  } else {
-    throw new WireError("bad_schema", "opId must be null or an integer", false, {
-      path: "opId",
-    });
-  }
-
-  const error: ErrorMessage = {
-    type: MESSAGE_KIND.ERROR,
-    opId,
-    code: readString(record, "code"),
-    message: readString(record, "message"),
-    retryable: readBoolean(record, "retryable"),
-  };
-  if (Object.hasOwn(record, "details")) error.details = readOptionalValue(record, "details");
-  const requestId = readOptionalString(record, "requestId");
-  if (requestId !== undefined) error.requestId = requestId;
-  return error;
-}
-
-export const opSpec: MessageSpec<Op> = defineMessage({
+export const opEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.OP,
   kind: MESSAGE_KIND.OP,
   name: "OP",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.OP,
-  optional: false,
-  decode: decodeOp,
-  encode: encodeMessageValue,
+  dto: OpDto,
 });
 
-export const resultSpec: MessageSpec<OpResult> = defineMessage({
+export const resultEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.RESULT,
   kind: MESSAGE_KIND.RESULT,
   name: "RESULT",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.RESULT,
-  optional: false,
-  decode: decodeResult,
-  encode: encodeMessageValue,
+  dto: OpResultDto,
 });
 
-export const errorSpec: MessageSpec<ErrorMessage> = defineMessage({
+export const errorEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ERROR,
   kind: MESSAGE_KIND.ERROR,
   name: "ERROR",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ERROR,
-  optional: false,
-  decode: decodeError,
-  encode: encodeMessageValue,
+  dto: ErrorDto,
 });

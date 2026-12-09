@@ -1,41 +1,79 @@
-import { isWireCloseCode, WIRE_CLOSE_REASON_MAX_BYTES, type WireCloseCode } from "../close";
-import { WireError } from "../errors";
-import { utf8ByteLength } from "../json";
 import {
-  decodeRecordBody,
-  encodeMessageValue,
-  MAX_U32,
-  readFiniteNumber,
-  readInteger,
-  readOptionalInteger,
-  readOptionalValue,
-  readString,
-} from "./common";
-import { MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageSpec } from "./spec";
+  IsIn,
+  IsInt,
+  IsNullable,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Max,
+  MaxBytes,
+  Min,
+} from "@muzzle/validator";
+import { WIRE_CLOSE_CODES, WIRE_CLOSE_REASON_MAX_BYTES, type WireCloseCode } from "../close";
+import { MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { defineMessage, type MessageEntry } from "./entry";
+import { NoNegativeZero } from "./fields";
 
-export interface Ping {
-  type: "ping";
+/** Kernel-plane control frames: ping/pong keepalives, drain, close. */
+
+class PingDto {
   /** Sender clock in ms; any finite non-negative number. */
+  @IsNumber()
+  @Min(0)
+  @NoNegativeZero
   ts: number;
 }
 
-export interface Pong {
-  type: "pong";
+export interface Ping extends PingDto {
+  type: "ping";
+}
+
+class PongDto {
+  @IsNumber()
+  @Min(0)
+  @NoNegativeZero
   ts: number;
+
+  @IsOptional()
+  @IsNullable()
   echo?: unknown;
 }
 
-export interface Drain {
-  type: "drain";
-  deadlineMs: number;
-  retryAfterMs?: number;
-  reason: string;
+export interface Pong extends PongDto {
+  type: "pong";
 }
 
-export interface DrainAck {
-  type: "drainAck";
+class DrainDto {
+  @Max(MAX_U32)
+  @Min(1)
+  @IsInt()
+  deadlineMs: number;
+
+  @IsString()
+  reason: string;
+
+  @Max(MAX_U32)
+  @Min(0)
+  @IsInt()
+  @NoNegativeZero
+  @IsOptional()
+  retryAfterMs?: number;
+}
+
+export interface Drain extends DrainDto {
+  type: "drain";
+}
+
+class DrainAckDto {
+  @Max(MAX_U32)
+  @Min(0)
+  @IsInt()
+  @NoNegativeZero
   inFlight: number;
+}
+
+export interface DrainAck extends DrainAckDto {
+  type: "drainAck";
 }
 
 /**
@@ -47,142 +85,78 @@ export interface DrainAck {
  * (`TunnelCloseCode = WireCloseCode | 1006`) — the codec only knows the codes
  * that are legal on the wire.
  */
-export interface Bye {
-  type: "bye";
+class ByeDto {
+  @IsIn(WIRE_CLOSE_CODES)
   code: WireCloseCode;
+
+  @MaxBytes(WIRE_CLOSE_REASON_MAX_BYTES)
+  @IsString()
   reason: string;
+
+  @Max(MAX_U32)
+  @Min(0)
+  @IsInt()
+  @NoNegativeZero
+  @IsOptional()
   retryAfterMs?: number;
+
+  @IsOptional()
+  @IsNullable()
   details?: unknown;
 }
 
-/** Zero-body kernel frames are explicitly allowed; defaults stand in for the
- * omitted JSON object. */
-function isEmpty(body: Uint8Array): boolean {
-  return body.length === 0;
+export interface Bye extends ByeDto {
+  type: "bye";
 }
 
-function decodePing(body: Uint8Array): Ping {
-  if (isEmpty(body)) return { type: MESSAGE_KIND.PING, ts: 0 };
-  const record = decodeRecordBody(body, "PING");
-  return {
-    type: MESSAGE_KIND.PING,
-    ts: readFiniteNumber(record, "ts", "ts", { min: 0 }),
-  };
-}
-
-function decodePong(body: Uint8Array): Pong {
-  if (isEmpty(body)) return { type: MESSAGE_KIND.PONG, ts: 0 };
-  const record = decodeRecordBody(body, "PONG");
-  const pong: Pong = {
-    type: MESSAGE_KIND.PONG,
-    ts: readFiniteNumber(record, "ts", "ts", { min: 0 }),
-  };
-  if (Object.hasOwn(record, "echo")) pong.echo = readOptionalValue(record, "echo");
-  return pong;
-}
-
-function decodeDrain(body: Uint8Array): Drain {
-  const record = decodeRecordBody(body, "DRAIN");
-  const drain: Drain = {
-    type: MESSAGE_KIND.DRAIN,
-    deadlineMs: readInteger(record, "deadlineMs", "deadlineMs", { min: 1, max: MAX_U32 }),
-    reason: readString(record, "reason"),
-  };
-  const retryAfterMs = readOptionalInteger(record, "retryAfterMs", "retryAfterMs", {
-    min: 0,
-    max: MAX_U32,
-  });
-  if (retryAfterMs !== undefined) drain.retryAfterMs = retryAfterMs;
-  return drain;
-}
-
-function decodeDrainAck(body: Uint8Array): DrainAck {
-  const record = decodeRecordBody(body, "DRAIN_ACK");
-  return {
-    type: MESSAGE_KIND.DRAIN_ACK,
-    inFlight: readInteger(record, "inFlight", "inFlight", { min: 0, max: MAX_U32 }),
-  };
-}
-
-function decodeBye(body: Uint8Array): Bye {
-  const record = decodeRecordBody(body, "BYE");
-  const code = readInteger(record, "code");
-  if (!isWireCloseCode(code)) {
-    throw new WireError("bad_schema", `code ${code} is not a wire close code`, false, {
-      path: "code",
-      value: code,
-    });
-  }
-  const reason = readString(record, "reason");
-  const reasonBytes = utf8ByteLength(reason);
-  if (reasonBytes > WIRE_CLOSE_REASON_MAX_BYTES) {
-    throw new WireError("bad_schema", "bye reason exceeds the byte limit", false, {
-      path: "reason",
-      bytes: reasonBytes,
-      limit: WIRE_CLOSE_REASON_MAX_BYTES,
-    });
-  }
-  const bye: Bye = { type: MESSAGE_KIND.BYE, code, reason };
-  const retryAfterMs = readOptionalInteger(record, "retryAfterMs", "retryAfterMs", {
-    min: 0,
-    max: MAX_U32,
-  });
-  if (retryAfterMs !== undefined) bye.retryAfterMs = retryAfterMs;
-  if (Object.hasOwn(record, "details")) bye.details = readOptionalValue(record, "details");
-  return bye;
-}
-
-export const pingSpec: MessageSpec<Ping> = defineMessage({
+/**
+ * `ping`/`pong` are the only types whose body may be empty: the frame reader
+ * accepts a zero-length body for them, and these defaults stand in for the
+ * omitted JSON object.
+ */
+export const pingEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.PING,
   kind: MESSAGE_KIND.PING,
   name: "PING",
   plane: "kernel",
   maxBody: MESSAGE_MAX_BODY.PING,
-  optional: false,
-  decode: decodePing,
-  encode: encodeMessageValue,
+  dto: PingDto,
+  empty: () => ({ type: MESSAGE_KIND.PING, ts: 0 }),
 });
 
-export const pongSpec: MessageSpec<Pong> = defineMessage({
+export const pongEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.PONG,
   kind: MESSAGE_KIND.PONG,
   name: "PONG",
   plane: "kernel",
   maxBody: MESSAGE_MAX_BODY.PONG,
-  optional: false,
-  decode: decodePong,
-  encode: encodeMessageValue,
+  dto: PongDto,
+  empty: () => ({ type: MESSAGE_KIND.PONG, ts: 0 }),
 });
 
-export const drainSpec: MessageSpec<Drain> = defineMessage({
+export const drainEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.DRAIN,
   kind: MESSAGE_KIND.DRAIN,
   name: "DRAIN",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.DRAIN,
-  optional: false,
-  decode: decodeDrain,
-  encode: encodeMessageValue,
+  dto: DrainDto,
 });
 
-export const drainAckSpec: MessageSpec<DrainAck> = defineMessage({
+export const drainAckEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.DRAIN_ACK,
   kind: MESSAGE_KIND.DRAIN_ACK,
   name: "DRAIN_ACK",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.DRAIN_ACK,
-  optional: false,
-  decode: decodeDrainAck,
-  encode: encodeMessageValue,
+  dto: DrainAckDto,
 });
 
-export const byeSpec: MessageSpec<Bye> = defineMessage({
+export const byeEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.BYE,
   kind: MESSAGE_KIND.BYE,
   name: "BYE",
   plane: "kernel",
   maxBody: MESSAGE_MAX_BODY.BYE,
-  optional: false,
-  decode: decodeBye,
-  encode: encodeMessageValue,
+  dto: ByeDto,
 });

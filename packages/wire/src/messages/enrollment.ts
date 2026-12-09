@@ -1,127 +1,108 @@
-import {
-  decodeRecordBody,
-  encodeMessageValue,
-  MAX_U32,
-  readInteger,
-  readString,
-  readStringArray,
-} from "./common";
-import { MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageSpec } from "./spec";
+import { IsArrayOf, IsInt, IsString, Max, Min } from "@muzzle/validator";
+import { MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { defineMessage, type MessageEntry } from "./entry";
+import { NoNegativeZero } from "./fields";
 
 /**
  * Enrollment and certificate-renewal messages. `rotate` (0x54) is a reserved
- * id with no v2 spec and is not registered here.
+ * id with no entry and is not registered here.
  */
 
-export interface Enroll {
-  type: "enroll";
+class EnrollDto {
+  @IsString()
   token: string;
+
+  @IsString()
   certPem: string;
+
+  @IsString()
   instanceId: string;
+
+  @IsString()
   hostname: string;
 }
 
-export interface EnrollResult {
-  type: "enrollResult";
+export interface Enroll extends EnrollDto {
+  type: "enroll";
+}
+
+class EnrollResultDto {
+  @IsString()
   agentId: string;
+
+  @IsString()
   tenantId: string;
+
+  @IsArrayOf("string")
   pins: string[];
+
+  @Max(MAX_U32)
+  @Min(0)
+  @IsInt()
+  @NoNegativeZero
   epoch: number;
 }
 
-export interface Renew {
-  type: "renew";
+export interface EnrollResult extends EnrollResultDto {
+  type: "enrollResult";
+}
+
+class RenewDto {
+  @IsString()
   newCertPem: string;
+
+  @IsString()
   nonce: string;
 }
 
-export interface CertNext {
-  type: "certNext";
+export interface Renew extends RenewDto {
+  type: "renew";
+}
+
+class CertNextDto {
+  @IsString()
   notAfter: string;
+
+  @IsString()
   overlapUntil: string;
 }
 
-function decodeEnroll(body: Uint8Array): Enroll {
-  const record = decodeRecordBody(body, "ENROLL");
-  return {
-    type: MESSAGE_KIND.ENROLL,
-    token: readString(record, "token"),
-    certPem: readString(record, "certPem"),
-    instanceId: readString(record, "instanceId"),
-    hostname: readString(record, "hostname"),
-  };
+export interface CertNext extends CertNextDto {
+  type: "certNext";
 }
 
-function decodeEnrollResult(body: Uint8Array): EnrollResult {
-  const record = decodeRecordBody(body, "ENROLL_RESULT");
-  return {
-    type: MESSAGE_KIND.ENROLL_RESULT,
-    agentId: readString(record, "agentId"),
-    tenantId: readString(record, "tenantId"),
-    pins: readStringArray(record, "pins"),
-    epoch: readInteger(record, "epoch", "epoch", { min: 0, max: MAX_U32 }),
-  };
-}
-
-function decodeRenew(body: Uint8Array): Renew {
-  const record = decodeRecordBody(body, "RENEW");
-  return {
-    type: MESSAGE_KIND.RENEW,
-    newCertPem: readString(record, "newCertPem"),
-    nonce: readString(record, "nonce"),
-  };
-}
-
-function decodeCertNext(body: Uint8Array): CertNext {
-  const record = decodeRecordBody(body, "CERT_NEXT");
-  return {
-    type: MESSAGE_KIND.CERT_NEXT,
-    notAfter: readString(record, "notAfter"),
-    overlapUntil: readString(record, "overlapUntil"),
-  };
-}
-
-export const enrollSpec: MessageSpec<Enroll> = defineMessage({
+export const enrollEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ENROLL,
   kind: MESSAGE_KIND.ENROLL,
   name: "ENROLL",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ENROLL,
-  optional: false,
-  decode: decodeEnroll,
-  encode: encodeMessageValue,
+  dto: EnrollDto,
 });
 
-export const enrollResultSpec: MessageSpec<EnrollResult> = defineMessage({
+export const enrollResultEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ENROLL_RESULT,
   kind: MESSAGE_KIND.ENROLL_RESULT,
   name: "ENROLL_RESULT",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ENROLL_RESULT,
-  optional: false,
-  decode: decodeEnrollResult,
-  encode: encodeMessageValue,
+  dto: EnrollResultDto,
 });
 
-export const renewSpec: MessageSpec<Renew> = defineMessage({
+export const renewEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.RENEW,
   kind: MESSAGE_KIND.RENEW,
   name: "RENEW",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.RENEW,
-  optional: false,
-  decode: decodeRenew,
-  encode: encodeMessageValue,
+  dto: RenewDto,
 });
 
-export const certNextSpec: MessageSpec<CertNext> = defineMessage({
+export const certNextEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.CERT_NEXT,
   kind: MESSAGE_KIND.CERT_NEXT,
   name: "CERT_NEXT",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.CERT_NEXT,
-  optional: false,
-  decode: decodeCertNext,
-  encode: encodeMessageValue,
+  dto: CertNextDto,
 });

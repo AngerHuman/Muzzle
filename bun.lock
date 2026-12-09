@@ -41,6 +41,9 @@
     "packages/wire": {
       "name": "@muzzle/wire",
       "version": "0.0.0",
+      "dependencies": {
+        "@muzzle/validator": "workspace:*",
+      },
     },
     "scripts": {
       "name": "@muzzle/scripts",
