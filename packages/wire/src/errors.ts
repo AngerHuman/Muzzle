@@ -40,9 +40,9 @@ export function isWireError(value: unknown): value is WireError {
 }
 
 /** Close code for the structural error class: 1002 protocol error. */
-export const CLOSE_PROTOCOL_ERROR = 1002;
+const CLOSE_PROTOCOL_ERROR = 1002;
 /** Close code for the resource error class: 1009 message too big. */
-export const CLOSE_TOO_BIG = 1009;
+const CLOSE_TOO_BIG = 1009;
 
 /**
  * Maps a wire error to the close code the kernel uses when it aborts the

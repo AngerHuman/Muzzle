@@ -118,7 +118,6 @@ export const pingEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.PING,
   kind: MESSAGE_KIND.PING,
   name: "PING",
-  plane: "kernel",
   maxBody: MESSAGE_MAX_BODY.PING,
   dto: PingDto,
   empty: () => ({ type: MESSAGE_KIND.PING, ts: 0 }),
@@ -128,7 +127,6 @@ export const pongEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.PONG,
   kind: MESSAGE_KIND.PONG,
   name: "PONG",
-  plane: "kernel",
   maxBody: MESSAGE_MAX_BODY.PONG,
   dto: PongDto,
   empty: () => ({ type: MESSAGE_KIND.PONG, ts: 0 }),
@@ -138,7 +136,6 @@ export const drainEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.DRAIN,
   kind: MESSAGE_KIND.DRAIN,
   name: "DRAIN",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.DRAIN,
   dto: DrainDto,
 });
@@ -147,7 +144,6 @@ export const drainAckEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.DRAIN_ACK,
   kind: MESSAGE_KIND.DRAIN_ACK,
   name: "DRAIN_ACK",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.DRAIN_ACK,
   dto: DrainAckDto,
 });
@@ -156,7 +152,6 @@ export const byeEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.BYE,
   kind: MESSAGE_KIND.BYE,
   name: "BYE",
-  plane: "kernel",
   maxBody: MESSAGE_MAX_BODY.BYE,
   dto: ByeDto,
 });

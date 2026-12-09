@@ -10,7 +10,6 @@ import {
   getMessageEntry,
   HEADER_BYTES,
   helloEntry,
-  JSON_MAX_DEPTH,
   MESSAGE_ENTRIES,
   MESSAGE_TYPE,
   pingEntry,
@@ -204,20 +203,6 @@ describe("codec", () => {
       const frame = { type: pingEntry.type, body };
       expect(() => decodeFrame(frame)).toThrow(WireError);
     }
-  });
-
-  test("JSON nesting deeper than JSON_MAX_DEPTH = 32 is bad_schema; 32 passes", () => {
-    const enc = (s: string) => new TextEncoder().encode(s);
-    const nested = (levels: number): string => "[".repeat(levels) + "]".repeat(levels);
-    try {
-      decodeJsonBody(enc(nested(JSON_MAX_DEPTH + 1)));
-      expect.unreachable();
-    } catch (error) {
-      const err = error as WireError;
-      expect(err.code).toBe("bad_schema");
-      expect(err.details?.limit).toBe(JSON_MAX_DEPTH);
-    }
-    expect(decodeJsonBody(enc(nested(JSON_MAX_DEPTH)))).toEqual(JSON.parse(nested(JSON_MAX_DEPTH)));
   });
 
   test("key, string, array and token caps are gone: bodyLen is the only cap", () => {

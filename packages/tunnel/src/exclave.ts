@@ -1,7 +1,7 @@
 /**
  * Exclave session layer of `@muzzle/tunnel` (entrypoint `@muzzle/tunnel/exclave`).
  *
- * Step 0: types only. An `ExclaveSession` is the long-lived exclave-side host
+ * Step 4 will implement this host; the type is the contract. An `ExclaveSession` is the long-lived exclave-side host
  * of the kernel: it owns dial, TLS pin, connectGen, reconnect/backoff and
  * auto-renew, creates a fresh single-use `Tunnel` per connection attempt and
  * drives the exclave half of the protocol — it initiates the handshake and
@@ -113,5 +113,5 @@ export interface ExclaveSession {
   send(message: WireMessage): boolean;
 }
 
-// Step 0 declares the factory ambiently: no runtime code exists yet.
+// Step 4 declares the factory ambiently: no runtime code exists yet.
 export declare function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession;

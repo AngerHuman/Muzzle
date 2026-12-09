@@ -4,7 +4,7 @@
  * Hub-side exclave TCP channel only; the admin WS transport lives in the host
  * (`server/features/hub/transport-ws-admin.ts`).
  *
- * Step 0: types only. A `HubServer` owns listening (via `HubListener`),
+ * Step 4 will implement this host; the type is the contract. A `HubServer` owns listening (via `HubListener`),
  * certificate/identity authentication (via `HubAuthPort`), the registry
  * `Map<ExclaveId, Tunnel>` with slot arbitration (at most one admitted tunnel
  * per exclave) and hub notifications (via `HubNotifyPort`). It drives the hub
@@ -126,5 +126,5 @@ export interface HubServer {
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
 
-// Step 0 declares the factory ambiently: no runtime code exists yet.
+// Step 4 declares the factory ambiently: no runtime code exists yet.
 export declare function createHubServer(options: HubServerOptions): HubServer;

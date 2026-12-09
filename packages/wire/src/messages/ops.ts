@@ -98,7 +98,6 @@ export const opEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.OP,
   kind: MESSAGE_KIND.OP,
   name: "OP",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.OP,
   dto: OpDto,
 });
@@ -107,7 +106,6 @@ export const resultEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.RESULT,
   kind: MESSAGE_KIND.RESULT,
   name: "RESULT",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.RESULT,
   dto: OpResultDto,
 });
@@ -116,7 +114,6 @@ export const errorEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ERROR,
   kind: MESSAGE_KIND.ERROR,
   name: "ERROR",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ERROR,
   dto: ErrorDto,
 });

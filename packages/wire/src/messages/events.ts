@@ -37,7 +37,6 @@ export const eventEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.EVENT,
   kind: MESSAGE_KIND.EVENT,
   name: "EVENT",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.EVENT,
   dto: EventDto,
 });
@@ -46,7 +45,6 @@ export const eventAckEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.EVENT_ACK,
   kind: MESSAGE_KIND.EVENT_ACK,
   name: "EVENT_ACK",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.EVENT_ACK,
   dto: EventAckDto,
 });

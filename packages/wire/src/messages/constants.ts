@@ -65,16 +65,9 @@ export const MESSAGE_KIND = {
 
 export type MessageKind = (typeof MESSAGE_KIND)[keyof typeof MESSAGE_KIND];
 
-/**
- * Ids that are taken but have no v2 message and are NOT in the registry:
- * `ack` (0x32), `window` (0x33), `rotate` (0x54) are reserved for a future
- * step. An inbound frame with one of these ids is an unknown critical type.
- */
-export const RESERVED_TYPES: ReadonlySet<number> = new Set([
-  MESSAGE_TYPE.ACK,
-  MESSAGE_TYPE.WINDOW,
-  MESSAGE_TYPE.ROTATE,
-]);
+// Ids that are taken but have no v2 message and are NOT in the registry:
+// `ack` (0x32), `window` (0x33), `rotate` (0x54). An inbound frame with one of
+// these ids is an unknown critical type.
 
 /** Largest value of a u32 field (durations, counters, epochs). */
 export const MAX_U32 = 0xffffffff;

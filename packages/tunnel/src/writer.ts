@@ -44,11 +44,6 @@ export class BoundedWriter {
     return this.queuedBytes;
   }
 
-  /** True once the writer is dead: the socket threw or the cap was hit. */
-  get failed(): boolean {
-    return this.dead;
-  }
-
   /**
    * True only when the writer died because the backlog cap was exceeded. A
    * dead socket is `failed` but not `overflowed`: the kernel maps the two to

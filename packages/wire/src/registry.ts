@@ -41,10 +41,6 @@ const ENTRIES_BY_TYPE = new Map<number, MessageEntry>(
   MESSAGE_ENTRIES.map((entry) => [entry.type, entry]),
 );
 
-const ENTRIES_BY_NAME = new Map<string, MessageEntry>(
-  MESSAGE_ENTRIES.map((entry) => [entry.name, entry]),
-);
-
 const ENTRIES_BY_KIND = new Map<MessageKind, MessageEntry>(
   MESSAGE_ENTRIES.map((entry) => [entry.kind, entry]),
 );
@@ -52,10 +48,6 @@ const ENTRIES_BY_KIND = new Map<MessageKind, MessageEntry>(
 /** Registry entry for a header type byte, or `undefined` if the id is unassigned. */
 export function getMessageEntry(type: number): MessageEntry | undefined {
   return ENTRIES_BY_TYPE.get(type);
-}
-
-export function getMessageEntryByName(name: string): MessageEntry | undefined {
-  return ENTRIES_BY_NAME.get(name);
 }
 
 /**

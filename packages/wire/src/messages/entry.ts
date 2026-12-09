@@ -11,20 +11,11 @@ import { type CompiledValidator, compile } from "@muzzle/validator";
 import type { MessageKind } from "./constants";
 import type { WireMessage } from "./union";
 
-/**
- * The plane a message belongs to. The kernel plane (`ping`/`pong`/`bye`) is
- * encoded and consumed by the kernel itself; domain messages are opaque
- * payload for the hosts. Direction of travel is host policy (Step 2) and is
- * deliberately NOT part of the entry.
- */
-export type MessagePlane = "kernel" | "domain";
-
 export interface MessageEntry {
   readonly type: number;
   /** The literal discriminant every decoded value carries; the type byte. */
   readonly kind: MessageKind;
   readonly name: string;
-  readonly plane: MessagePlane;
   readonly maxBody: number;
   /** The decorated class the body is validated against; never instantiated. */
   readonly dto: new () => unknown;

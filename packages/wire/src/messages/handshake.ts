@@ -207,7 +207,6 @@ export const helloEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.HELLO,
   kind: MESSAGE_KIND.HELLO,
   name: "HELLO",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.HELLO,
   dto: HelloDto,
 });
@@ -216,7 +215,6 @@ export const welcomeEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.WELCOME,
   kind: MESSAGE_KIND.WELCOME,
   name: "WELCOME",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.WELCOME,
   dto: WelcomeDto,
 });
@@ -225,7 +223,6 @@ export const attestEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ATTEST,
   kind: MESSAGE_KIND.ATTEST,
   name: "ATTEST",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ATTEST,
   dto: AttestDto,
 });
@@ -234,7 +231,6 @@ export const readyEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.READY,
   kind: MESSAGE_KIND.READY,
   name: "READY",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.READY,
   dto: ReadyDto,
 });
