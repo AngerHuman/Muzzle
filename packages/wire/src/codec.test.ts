@@ -70,7 +70,7 @@ const samples: readonly WireMessage[] = [
   { type: MESSAGE_TYPE.EVENT, eventId: 5, kind: "sudo.decision", payload: { allow: true } },
   { type: MESSAGE_TYPE.EVENT_ACK, eventId: 5 },
   { type: MESSAGE_TYPE.PING, ts: 123 },
-  { type: MESSAGE_TYPE.PONG, ts: 124, echo: "x" },
+  { type: MESSAGE_TYPE.PONG, ts: 124, echo: 123 },
   { type: MESSAGE_TYPE.DRAIN, deadlineMs: 5000, reason: "maintenance", retryAfterMs: 1000 },
   { type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 2 },
   { type: MESSAGE_TYPE.ENROLL, token: "tok", certPem: "PEM", instanceId: "i", hostname: "h" },

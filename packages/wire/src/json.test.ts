@@ -94,9 +94,14 @@ describe("encode guards", () => {
   });
 
   test("undefined fields are dropped, not rejected", () => {
-    const pong: WireMessage = { type: MESSAGE_TYPE.PONG, ts: 5, echo: undefined };
-    const text = dec(encodeWireMessage(pong).subarray(HEADER_BYTES));
-    expect(text).toBe('{"ts":5}');
+    const drain: WireMessage = {
+      type: MESSAGE_TYPE.DRAIN,
+      deadlineMs: 1,
+      reason: "x",
+      retryAfterMs: undefined,
+    };
+    const text = dec(encodeWireMessage(drain).subarray(HEADER_BYTES));
+    expect(text).toBe('{"deadlineMs":1,"reason":"x"}');
   });
 
   test("unknown extra fields survive the round-trip", () => {

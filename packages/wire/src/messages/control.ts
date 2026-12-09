@@ -32,14 +32,17 @@ export class Ping implements BaseWireMessage {
 export class Pong implements BaseWireMessage {
   readonly type = MESSAGE_TYPE.PONG;
 
+  /** When this pong was sent, on the responder's clock. */
   @IsNumber()
   @Min(0)
   @NoNegativeZero
   ts: number;
 
-  @IsOptional()
-  @IsNullable()
-  echo?: unknown;
+  /** The `ts` of the ping this pong answers: the pinger's correlation token. */
+  @IsNumber()
+  @Min(0)
+  @NoNegativeZero
+  echo: number;
 }
 
 @WireMessage({ maxBody: 2 * 1024 })

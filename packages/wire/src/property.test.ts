@@ -125,7 +125,7 @@ const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
   PONG: fc.record({
     type: fc.constant(MESSAGE_TYPE.PONG),
     ts: arbFiniteNonNegative,
-    echo: fc.option(arbJson, { nil: undefined }),
+    echo: arbFiniteNonNegative,
   }),
   DRAIN: fc.record({
     type: fc.constant(MESSAGE_TYPE.DRAIN),
