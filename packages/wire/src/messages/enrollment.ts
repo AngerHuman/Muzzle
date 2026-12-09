@@ -75,7 +75,6 @@ export const enrollEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ENROLL,
   kind: MESSAGE_KIND.ENROLL,
   name: "ENROLL",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ENROLL,
   dto: EnrollDto,
 });
@@ -84,7 +83,6 @@ export const enrollResultEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ENROLL_RESULT,
   kind: MESSAGE_KIND.ENROLL_RESULT,
   name: "ENROLL_RESULT",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.ENROLL_RESULT,
   dto: EnrollResultDto,
 });
@@ -93,7 +91,6 @@ export const renewEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.RENEW,
   kind: MESSAGE_KIND.RENEW,
   name: "RENEW",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.RENEW,
   dto: RenewDto,
 });
@@ -102,7 +99,6 @@ export const certNextEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.CERT_NEXT,
   kind: MESSAGE_KIND.CERT_NEXT,
   name: "CERT_NEXT",
-  plane: "domain",
   maxBody: MESSAGE_MAX_BODY.CERT_NEXT,
   dto: CertNextDto,
 });

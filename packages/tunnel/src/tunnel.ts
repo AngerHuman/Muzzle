@@ -222,13 +222,16 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
    * Kernel-plane write whose failure must not be swallowed: a dead writer
    * leaves the tunnel `open` until the dead window unless we act now.
    */
-  function writeKernel(message: WireFrameMessage): void {
-    if (writeOut(message)) return;
+  function failWrite(): void {
     if (writer.overflowed) {
       close(1009, "outbound_overflow", { hard: true });
     } else {
       close(1006, "socket gone", { hard: true });
     }
+  }
+
+  function writeKernel(message: WireFrameMessage): void {
+    if (!writeOut(message)) failWrite();
   }
 
   // -------------------------------------------------------------------------
@@ -377,11 +380,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     if (!writer.write(bytes)) {
       // A cap overflow is a slow consumer (1009); a dead socket is a transport
       // failure (1006) and must not be reported as "too large".
-      if (writer.overflowed) {
-        close(1009, "outbound_overflow", { hard: true });
-      } else {
-        close(1006, "socket gone", { hard: true });
-      }
+      failWrite();
       return false;
     }
     return true;
