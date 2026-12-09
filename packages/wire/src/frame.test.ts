@@ -12,6 +12,7 @@ import {
   WireFrameReader,
   type WireMessage,
 } from "./index";
+import { codeOf } from "./test-helpers";
 
 const hello: WireMessage = {
   type: "hello",
@@ -46,16 +47,6 @@ function pushAll(reader: WireFrameReader, bytes: Uint8Array, chunkSize: number):
     frames.push(...reader.push(bytes.subarray(i, Math.min(i + chunkSize, bytes.length))));
   }
   return frames;
-}
-
-function codeOf(fn: () => unknown): string {
-  try {
-    fn();
-  } catch (error) {
-    if (error instanceof WireError) return error.code;
-    throw error;
-  }
-  throw new Error("expected a WireError");
 }
 
 describe("WireFrameReader", () => {

@@ -6,7 +6,7 @@ import {
   HEADER_BYTES,
   WIRE_MAX_BODY,
 } from "./header";
-import { EMPTY_BODY_TYPES, OPTIONAL_TYPE_MIN } from "./messages/constants";
+import { OPTIONAL_TYPE_MIN } from "./messages/constants";
 import type { MessageEntry } from "./messages/entry";
 import { getMessageEntry } from "./registry";
 
@@ -17,8 +17,6 @@ export interface WireFrame {
 }
 
 export interface WireFrameReaderOptions {
-  /** Global body cap, checked before the body is buffered. Defaults to 512 KiB. */
-  readonly maxBody?: number;
   /** Lifetime cap on skipped unknown optional frames. Defaults to 64. */
   readonly maxUnknownFrames?: number;
   /** Lifetime cap on bytes skipped as unknown optional frames. Defaults to 1 MiB. */
@@ -32,7 +30,7 @@ const DEFAULT_MAX_UNKNOWN_BYTES = 1024 * 1024;
 
 function checkCap(name: string, value: number): number {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
-    throw new WireError("bad_frame", `reader ${name} must be a u32`, false, { [name]: value });
+    throw new WireError("bad_frame", `reader ${name} must be a u32`, { [name]: value });
   }
   return value;
 }
@@ -61,12 +59,10 @@ export class WireFrameReader {
   private unknownCount = 0;
   private unknownBytes = 0;
 
-  readonly maxBody: number;
   readonly maxUnknownFrames: number;
   readonly maxUnknownBytes: number;
 
   constructor(options: WireFrameReaderOptions = {}) {
-    this.maxBody = checkCap("maxBody", options.maxBody ?? WIRE_MAX_BODY);
     this.maxUnknownFrames = checkCap(
       "maxUnknownFrames",
       options.maxUnknownFrames ?? DEFAULT_MAX_UNKNOWN_FRAMES,
@@ -149,7 +145,6 @@ export class WireFrameReader {
       throw new WireError(
         "unknown_type",
         `${frames} unknown optional frames exceed the ${this.maxUnknownFrames}-frame cap`,
-        false,
         { type, unknownFrames: frames, maxUnknownFrames: this.maxUnknownFrames },
       );
     }
@@ -157,7 +152,6 @@ export class WireFrameReader {
       throw new WireError(
         "unknown_type",
         `unknown optional bodies exceed the ${this.maxUnknownBytes}-byte cap`,
-        false,
         { type, unknownBytes: bytes, maxUnknownBytes: this.maxUnknownBytes },
       );
     }
@@ -202,12 +196,11 @@ export class WireFrameReader {
       const header = decodeHeader(this.buffer.subarray(this.start, this.start + HEADER_BYTES));
 
       // The global cap is checked before any body byte is buffered.
-      if (header.bodyLen > this.maxBody) {
+      if (header.bodyLen > WIRE_MAX_BODY) {
         throw new WireError(
           "too_large",
-          `bodyLen ${header.bodyLen} exceeds the global cap ${this.maxBody}`,
-          false,
-          { bodyLen: header.bodyLen, maxBody: this.maxBody, type: header.type },
+          `bodyLen ${header.bodyLen} exceeds the global cap ${WIRE_MAX_BODY}`,
+          { bodyLen: header.bodyLen, maxBody: WIRE_MAX_BODY, type: header.type },
         );
       }
 
@@ -218,7 +211,6 @@ export class WireFrameReader {
           throw new WireError(
             "unknown_type",
             `unknown critical type 0x${header.type.toString(16)}`,
-            false,
             { type: header.type },
           );
         }
@@ -271,13 +263,12 @@ export class WireFrameReader {
       throw new WireError(
         "too_large",
         `${entry.name} bodyLen ${bodyLen} exceeds its ${entry.maxBody}-byte cap`,
-        false,
         { type, bodyLen, maxBody: entry.maxBody },
       );
     }
 
-    if (bodyLen === 0 && !EMPTY_BODY_TYPES.has(type)) {
-      throw new WireError("bad_frame", `${entry.name} requires a body`, false, { type });
+    if (bodyLen === 0 && entry.empty === undefined) {
+      throw new WireError("bad_frame", `${entry.name} requires a body`, { type });
     }
   }
 }
@@ -291,7 +282,6 @@ export function encodeWireFrame(
     throw new WireError(
       "too_large",
       `body is ${body.length} bytes, global cap is ${WIRE_MAX_BODY}`,
-      false,
       { bodyLen: body.length, maxBody: WIRE_MAX_BODY, type: header.type },
     );
   }

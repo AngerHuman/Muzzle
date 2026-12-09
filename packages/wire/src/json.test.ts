@@ -5,22 +5,12 @@ import {
   encodeWireMessage,
   HEADER_BYTES,
   JSON_MAX_DEPTH,
-  WireError,
   type WireMessage,
 } from "./index";
+import { codeOf } from "./test-helpers";
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const dec = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
-
-function codeOf(fn: () => unknown): string {
-  try {
-    fn();
-  } catch (error) {
-    if (error instanceof WireError) return error.code;
-    throw error;
-  }
-  throw new Error("expected a WireError");
-}
 
 describe("UTF-8", () => {
   test("invalid UTF-8 is bad_frame, not a replacement character", () => {

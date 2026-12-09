@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type Bye,
   byeEntry,
-  decodeMessage,
+  decodeFrame,
   drainAckEntry,
   errorEntry,
   eventEntry,
@@ -22,22 +22,13 @@ import {
   type WireMessage,
   welcomeEntry,
 } from "./index";
+import { codeOf } from "./test-helpers";
 
 const encoder = new TextEncoder();
 
 /** Decodes a handcrafted body for `entry`, bypassing the encoder. */
 function decodeBody(entry: MessageEntry, body: string): WireMessage {
-  return decodeMessage(entry, { type: entry.type, body: encoder.encode(body) });
-}
-
-function codeOf(fn: () => unknown): string {
-  try {
-    fn();
-  } catch (error) {
-    if (error instanceof WireError) return error.code;
-    throw error;
-  }
-  throw new Error("expected a WireError");
+  return decodeFrame({ type: entry.type, body: encoder.encode(body) });
 }
 
 /** Asserts a body is rejected as `bad_schema` and returns the issue it carries. */

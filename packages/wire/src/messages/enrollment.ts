@@ -1,5 +1,5 @@
 import { IsArrayOf, IsInt, IsString, Max, Min } from "@muzzle/validator";
-import { MAX_U32, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { MAX_U32, MESSAGE_TYPE } from "./constants";
 import { defineMessage, type MessageEntry } from "./entry";
 import { NoNegativeZero } from "./fields";
 
@@ -73,32 +73,32 @@ export interface CertNext extends CertNextDto {
 
 export const enrollEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ENROLL,
-  kind: MESSAGE_KIND.ENROLL,
+  kind: "enroll",
   name: "ENROLL",
-  maxBody: MESSAGE_MAX_BODY.ENROLL,
+  maxBody: 16 * 1024,
   dto: EnrollDto,
 });
 
 export const enrollResultEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.ENROLL_RESULT,
-  kind: MESSAGE_KIND.ENROLL_RESULT,
+  kind: "enrollResult",
   name: "ENROLL_RESULT",
-  maxBody: MESSAGE_MAX_BODY.ENROLL_RESULT,
+  maxBody: 8 * 1024,
   dto: EnrollResultDto,
 });
 
 export const renewEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.RENEW,
-  kind: MESSAGE_KIND.RENEW,
+  kind: "renew",
   name: "RENEW",
-  maxBody: MESSAGE_MAX_BODY.RENEW,
+  maxBody: 16 * 1024,
   dto: RenewDto,
 });
 
 export const certNextEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.CERT_NEXT,
-  kind: MESSAGE_KIND.CERT_NEXT,
+  kind: "certNext",
   name: "CERT_NEXT",
-  maxBody: MESSAGE_MAX_BODY.CERT_NEXT,
+  maxBody: 8 * 1024,
   dto: CertNextDto,
 });

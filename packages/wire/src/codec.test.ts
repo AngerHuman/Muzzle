@@ -3,13 +3,10 @@ import {
   byeEntry,
   decodeFrame,
   decodeJsonBody,
-  decodeMessage,
-  encodeMessage,
   encodeWireMessage,
   findMessageEntryByKind,
   getMessageEntry,
   HEADER_BYTES,
-  helloEntry,
   MESSAGE_ENTRIES,
   MESSAGE_TYPE,
   pingEntry,
@@ -147,16 +144,6 @@ describe("codec", () => {
     expect(roundTrip(message)).toEqual(message);
   });
 
-  test("encoding a value whose type is not the entry's is bad_schema", () => {
-    const notHello = { ...(samples[0] as { type: "op" }), type: "op" };
-    try {
-      encodeMessage(helloEntry, notHello);
-      expect.unreachable();
-    } catch (error) {
-      expect((error as WireError).code).toBe("bad_schema");
-    }
-  });
-
   test("empty body is legal for ping and pong and decodes to defaults", () => {
     const cases = [
       { entry: pingEntry, expected: { type: "ping", ts: 0 } },
@@ -178,7 +165,7 @@ describe("codec", () => {
   test("bye without code/reason is bad_schema", () => {
     const frame = { type: byeEntry.type, body: new TextEncoder().encode("{}") };
     try {
-      decodeMessage(byeEntry, frame);
+      decodeFrame(frame);
       expect.unreachable();
     } catch (error) {
       expect((error as WireError).code).toBe("bad_schema");
@@ -218,14 +205,11 @@ describe("codec", () => {
   });
 
   test("error mapping: structural codes → 1002, resource codes → 1009", () => {
-    expect(wireErrorToCloseCode("bad_frame")).toBe(1002);
-    expect(wireErrorToCloseCode("bad_version")).toBe(1002);
-    expect(wireErrorToCloseCode("bad_schema")).toBe(1002);
-    expect(wireErrorToCloseCode("unknown_type")).toBe(1002);
-    expect(wireErrorToCloseCode("too_large")).toBe(1009);
-    expect(wireErrorToCloseCode("slow_consumer")).toBe(1009);
-    expect(wireErrorToCloseCode(new WireError("too_large"))).toBe(1009);
     expect(wireErrorToCloseCode(new WireError("bad_frame"))).toBe(1002);
+    expect(wireErrorToCloseCode(new WireError("bad_version"))).toBe(1002);
+    expect(wireErrorToCloseCode(new WireError("bad_schema"))).toBe(1002);
+    expect(wireErrorToCloseCode(new WireError("unknown_type"))).toBe(1002);
+    expect(wireErrorToCloseCode(new WireError("too_large"))).toBe(1009);
   });
 
   test("the reader's type byte is the registry type for every sample", () => {
