@@ -6,6 +6,7 @@ import {
   HEADER_BYTES,
   isWireError,
   MESSAGE_ENTRIES,
+  MESSAGE_TYPE,
   WIRE_CLOSE_CODES,
   WireError,
   type WireFrame,
@@ -46,7 +47,7 @@ const arbU16 = fc.integer({ min: 1, max: 0xffff });
 
 const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
   HELLO: fc.record({
-    type: fc.constant("hello"),
+    type: fc.constant(MESSAGE_TYPE.HELLO),
     min: arbU16,
     max: arbU16,
     tenant: arbString,
@@ -59,7 +60,7 @@ const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
     clientTime: arbString,
   }),
   WELCOME: fc.record({
-    type: fc.constant("welcome"),
+    type: fc.constant(MESSAGE_TYPE.WELCOME),
     version: arbU16,
     sessionId: arbString,
     serverNonce: arbString,
@@ -79,82 +80,86 @@ const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
     serverTime: arbString,
   }),
   ATTEST: fc.record({
-    type: fc.constant("attest"),
+    type: fc.constant(MESSAGE_TYPE.ATTEST),
     pins: fc.array(arbString, { maxLength: 8 }),
     posture: fc.dictionary(arbString, arbJson),
     binaryVersion: arbString,
   }),
   READY: fc.record({
-    type: fc.constant("ready"),
+    type: fc.constant(MESSAGE_TYPE.READY),
     capabilities: fc.array(arbString, { maxLength: 8 }),
     sudoEnabled: fc.boolean(),
     expiresAt: arbString,
   }),
   OP: fc.record({
-    type: fc.constant("op"),
+    type: fc.constant(MESSAGE_TYPE.OP),
     opId: fc.integer({ min: 1, max: 0x7fffffff }),
     method: arbString,
     params: arbJson,
     deadlineMs: fc.integer({ min: 1, max: 0xffffffff }),
   }),
   RESULT: fc.record({
-    type: fc.constant("result"),
+    type: fc.constant(MESSAGE_TYPE.RESULT),
     opId: fc.integer({ min: 1, max: 0x7fffffff }),
     result: arbJson,
     durationMs: arbFiniteNonNegative,
   }),
   ERROR: fc.record({
-    type: fc.constant("error"),
+    type: fc.constant(MESSAGE_TYPE.ERROR),
     opId: fc.oneof(fc.constant(null), fc.integer({ min: 0, max: 0x7fffffff })),
     code: arbString,
     message: arbString,
     retryable: fc.boolean(),
   }),
   EVENT: fc.record({
-    type: fc.constant("event"),
+    type: fc.constant(MESSAGE_TYPE.EVENT),
     eventId: fc.integer({ min: 1, max: 0x7fffffff }),
     kind: arbString,
     payload: arbJson,
   }),
   EVENT_ACK: fc.record({
-    type: fc.constant("eventAck"),
+    type: fc.constant(MESSAGE_TYPE.EVENT_ACK),
     eventId: fc.integer({ min: 1, max: 0x7fffffff }),
   }),
-  PING: fc.record({ type: fc.constant("ping"), ts: arbFiniteNonNegative }),
+  PING: fc.record({ type: fc.constant(MESSAGE_TYPE.PING), ts: arbFiniteNonNegative }),
   PONG: fc.record({
-    type: fc.constant("pong"),
+    type: fc.constant(MESSAGE_TYPE.PONG),
     ts: arbFiniteNonNegative,
     echo: fc.option(arbJson, { nil: undefined }),
   }),
   DRAIN: fc.record({
-    type: fc.constant("drain"),
+    type: fc.constant(MESSAGE_TYPE.DRAIN),
     deadlineMs: fc.integer({ min: 1, max: 0xffffffff }),
     reason: arbString,
     retryAfterMs: fc.option(fc.integer({ min: 0, max: 0xffffffff }), { nil: undefined }),
   }),
-  DRAIN_ACK: fc.record({ type: fc.constant("drainAck"), inFlight: arbU32 }),
+  DRAIN_ACK: fc.record({ type: fc.constant(MESSAGE_TYPE.DRAIN_ACK), inFlight: arbU32 }),
   ENROLL: fc.record({
-    type: fc.constant("enroll"),
+    type: fc.constant(MESSAGE_TYPE.ENROLL),
     token: arbString,
     certPem: arbString,
     instanceId: arbString,
     hostname: arbString,
   }),
   ENROLL_RESULT: fc.record({
-    type: fc.constant("enrollResult"),
+    type: fc.constant(MESSAGE_TYPE.ENROLL_RESULT),
     agentId: arbString,
     tenantId: arbString,
     pins: fc.array(arbString, { maxLength: 8 }),
     epoch: arbU32,
   }),
-  RENEW: fc.record({ type: fc.constant("renew"), newCertPem: arbString, nonce: arbString }),
+  RENEW: fc.record({
+    type: fc.constant(MESSAGE_TYPE.RENEW),
+    newCertPem: arbString,
+    nonce: arbString,
+  }),
   CERT_NEXT: fc.record({
-    type: fc.constant("certNext"),
+    type: fc.constant(MESSAGE_TYPE.CERT_NEXT),
     notAfter: arbString,
     overlapUntil: arbString,
   }),
   BYE: fc.record({
-    type: fc.constant("bye"),
+    type: fc.constant(MESSAGE_TYPE.BYE),
     code: fc.constantFrom(...WIRE_CLOSE_CODES),
     reason: arbString,
     retryAfterMs: fc.option(fc.integer({ min: 0, max: 0xffffffff }), { nil: undefined }),
@@ -195,7 +200,7 @@ describe("property: encode → decode round-trip", () => {
 });
 
 function messageEntryType(message: WireMessage): number {
-  const entry = MESSAGE_ENTRIES.find((candidate) => candidate.kind === message.type);
+  const entry = MESSAGE_ENTRIES.find((candidate) => candidate.type === message.type);
   if (entry === undefined) throw new Error(`no entry for ${message.type}`);
   return entry.type;
 }
@@ -265,7 +270,7 @@ describe("fuzz: valid header, arbitrary body", () => {
 describe("fuzz: mutations of a valid frame", () => {
   test("random bytes after the magic never escape as a non-WireError", () => {
     const valid = encodeWireMessage({
-      type: "op",
+      type: MESSAGE_TYPE.OP,
       opId: 1,
       method: "m",
       params: { k: 1 },

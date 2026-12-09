@@ -5,17 +5,16 @@ import {
   encodeWireFrame,
   encodeWireMessage,
   HEADER_BYTES,
-  helloEntry,
-  pingEntry,
+  MESSAGE_TYPE,
   WIRE_MAX_BODY,
   WireError,
   WireFrameReader,
   type WireMessage,
 } from "./index";
-import { codeOf } from "./test-helpers";
+import { codeOf, entryOf } from "./test-helpers";
 
 const hello: WireMessage = {
-  type: "hello",
+  type: MESSAGE_TYPE.HELLO,
   min: 2,
   max: 2,
   tenant: "t",
@@ -52,8 +51,8 @@ function pushAll(reader: WireFrameReader, bytes: Uint8Array, chunkSize: number):
 describe("WireFrameReader", () => {
   test("chunked input of any size yields the same stream as one piece", () => {
     const a = encodeWireMessage(hello);
-    const b = encodeWireMessage({ type: "ping", ts: 1 });
-    const c = encodeWireMessage({ type: "bye", code: 1001, reason: "bye" });
+    const b = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 1 });
+    const c = encodeWireMessage({ type: MESSAGE_TYPE.BYE, code: 1001, reason: "bye" });
     const stream = concat(a, b, c);
 
     const whole = pushAll(new WireFrameReader(), stream, stream.length);
@@ -82,7 +81,7 @@ describe("WireFrameReader", () => {
   test("unknown optional type (0x80..0xFF) is skipped by length and counted", () => {
     const reader = new WireFrameReader();
     const ext = encodeWireFrame({ type: 0x80 }, encoder.encode("opaque-ext-payload"));
-    const ping = encodeWireMessage({ type: "ping", ts: 7 });
+    const ping = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 7 });
 
     // Split the extension body across pushes: still skipped, never surfaced.
     expect(reader.push(ext.subarray(0, 14))).toEqual([]);
@@ -92,17 +91,17 @@ describe("WireFrameReader", () => {
   });
 
   test("an unknown optional frame in the middle of a stream changes nothing", () => {
-    const first = encodeWireMessage({ type: "ping", ts: 1 });
+    const first = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 1 });
     const ext = encodeWireFrame({ type: 0x81 }, encoder.encode("extension"));
-    const second = encodeWireMessage({ type: "ping", ts: 2 });
+    const second = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 2 });
 
     const reader = new WireFrameReader();
     const frames = reader.push(concat(first, ext, second));
 
     expect(frames.length).toBe(2);
     expect(frames.map(decodeFrame)).toEqual([
-      { type: "ping", ts: 1 },
-      { type: "ping", ts: 2 },
+      { type: MESSAGE_TYPE.PING, ts: 1 },
+      { type: MESSAGE_TYPE.PING, ts: 2 },
     ]);
     expect(reader.unknownExtensions).toBe(1);
     expect(reader.unknownExtensionBytes).toBe(9);
@@ -114,7 +113,7 @@ describe("WireFrameReader", () => {
     expect(reader.push(empty)).toEqual([]);
     expect(reader.unknownExtensions).toBe(1);
     expect(reader.unknownExtensionBytes).toBe(0);
-    const ping = encodeWireMessage({ type: "ping", ts: 5 });
+    const ping = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 5 });
     expect(reader.push(ping).length).toBe(1);
   });
 
@@ -177,13 +176,10 @@ describe("WireFrameReader", () => {
     expect(reader.bufferedBytes).toBe(HEADER_BYTES);
   });
 
-  test("empty body is legal only for ping/pong; bye and domain messages require a body", () => {
-    for (const type of [0x30, 0x31]) {
-      const frame = encodeWireFrame({ type }, new Uint8Array(0));
-      expect(new WireFrameReader().push(frame).length).toBe(1);
-    }
-
-    for (const type of [0x7f, 0x01, 0x10, 0x40]) {
+  test("a zero-length body is bad_frame for every known type", () => {
+    // Kernel-plane and domain alike: the schema has no defaults to fall back
+    // on, so no known type accepts an empty body.
+    for (const type of [0x01, 0x10, 0x30, 0x31, 0x40, 0x7f]) {
       const frame = encodeWireFrame({ type }, new Uint8Array(0));
       expect(codeOf(() => new WireFrameReader().push(frame))).toBe("bad_frame");
     }
@@ -191,7 +187,7 @@ describe("WireFrameReader", () => {
 
   test("partial frames are held without emitting until complete", () => {
     const reader = new WireFrameReader();
-    const frame = encodeWireMessage({ type: "ping", ts: 99 });
+    const frame = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 99 });
     for (let i = 0; i < frame.length - 1; i++) {
       expect(reader.push(frame.subarray(i, i + 1))).toEqual([]);
     }
@@ -202,20 +198,22 @@ describe("WireFrameReader", () => {
   });
 
   test("two frames plus the head of a third in one chunk", () => {
-    const a = encodeWireMessage({ type: "ping", ts: 1 });
-    const b = encodeWireMessage({ type: "ping", ts: 2 });
-    const c = encodeWireMessage({ type: "ping", ts: 3 });
+    const a = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 1 });
+    const b = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 2 });
+    const c = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 3 });
 
     const reader = new WireFrameReader();
     const frames = reader.push(concat(a, b, c.subarray(0, 4)));
 
     expect(frames.map(decodeFrame)).toEqual([
-      { type: "ping", ts: 1 },
-      { type: "ping", ts: 2 },
+      { type: MESSAGE_TYPE.PING, ts: 1 },
+      { type: MESSAGE_TYPE.PING, ts: 2 },
     ]);
     // The third frame's head is buffered, not emitted: not even a full header.
     expect(reader.bufferedBytes).toBe(4);
-    expect(reader.push(c.subarray(4)).map(decodeFrame)).toEqual([{ type: "ping", ts: 3 }]);
+    expect(reader.push(c.subarray(4)).map(decodeFrame)).toEqual([
+      { type: MESSAGE_TYPE.PING, ts: 3 },
+    ]);
   });
 
   test("bufferedBytes excludes the bytes still owed to a skipped unknown body", () => {
@@ -249,18 +247,18 @@ describe("WireFrameReader", () => {
     expect(reader.unknownExtensionBytes).toBe(0);
 
     // A partial real frame is dropped as well, and the stream restarts clean.
-    const ping = encodeWireMessage({ type: "ping", ts: 1 });
+    const ping = encodeWireMessage({ type: MESSAGE_TYPE.PING, ts: 1 });
     reader.push(ping.subarray(0, 5));
     expect(reader.bufferedBytes).toBe(5);
     reader.reset();
     expect(reader.bufferedBytes).toBe(0);
-    expect(reader.push(ping).map(decodeFrame)).toEqual([{ type: "ping", ts: 1 }]);
+    expect(reader.push(ping).map(decodeFrame)).toEqual([{ type: MESSAGE_TYPE.PING, ts: 1 }]);
   });
 
   test("the buffer is released after a large frame is consumed", () => {
     // Well under the OP maxBody (128 KiB), big enough to force a grow.
     const big: WireMessage = {
-      type: "op",
+      type: MESSAGE_TYPE.OP,
       opId: 1,
       method: "m",
       params: { a: "x".repeat(100 * 1024) },
@@ -283,8 +281,8 @@ describe("WireFrameReader", () => {
     expect(reader.capacityBytes).toBeLessThan(100 * 1024);
   });
 
-  test("pingEntry still names the type byte the reader validates against", () => {
-    expect(pingEntry.type).toBe(0x30);
-    expect(helloEntry.type).toBe(0x01);
+  test("registry entries name the type bytes the reader validates against", () => {
+    expect(entryOf(MESSAGE_TYPE.PING).type).toBe(0x30);
+    expect(entryOf(MESSAGE_TYPE.HELLO).type).toBe(0x01);
   });
 });

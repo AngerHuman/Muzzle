@@ -1,27 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import {
-  byeEntry,
   decodeFrame,
   decodeJsonBody,
   encodeWireMessage,
-  findMessageEntryByKind,
   getMessageEntry,
   HEADER_BYTES,
   MESSAGE_ENTRIES,
   MESSAGE_TYPE,
-  pingEntry,
-  pongEntry,
+  type Ping,
   WireError,
   type WireFrame,
   WireFrameReader,
   type WireMessage,
   wireErrorToCloseCode,
 } from "./index";
+import { codeOf } from "./test-helpers";
 
 /** One valid value per registered message, in registry order. */
 const samples: readonly WireMessage[] = [
   {
-    type: "hello",
+    type: MESSAGE_TYPE.HELLO,
     min: 2,
     max: 2,
     tenant: "t",
@@ -34,7 +32,7 @@ const samples: readonly WireMessage[] = [
     clientTime: "now",
   },
   {
-    type: "welcome",
+    type: MESSAGE_TYPE.WELCOME,
     version: 2,
     sessionId: "s",
     serverNonce: "sn",
@@ -54,32 +52,32 @@ const samples: readonly WireMessage[] = [
     serverTime: "now",
   },
   {
-    type: "attest",
+    type: MESSAGE_TYPE.ATTEST,
     pins: ["p1"],
     posture: { os: "linux" },
     binaryVersion: "1.0.0",
   },
-  { type: "ready", capabilities: ["x"], sudoEnabled: true, expiresAt: "later" },
-  { type: "op", opId: 7, method: "ping", params: { k: [1, 2] }, deadlineMs: 1000 },
-  { type: "result", opId: 7, result: { ok: true }, durationMs: 12 },
+  { type: MESSAGE_TYPE.READY, capabilities: ["x"], sudoEnabled: true, expiresAt: "later" },
+  { type: MESSAGE_TYPE.OP, opId: 7, method: "ping", params: { k: [1, 2] }, deadlineMs: 1000 },
+  { type: MESSAGE_TYPE.RESULT, opId: 7, result: { ok: true }, durationMs: 12 },
   {
-    type: "error",
+    type: MESSAGE_TYPE.ERROR,
     opId: null,
     code: "unsupported_version",
     message: "no overlap",
     retryable: false,
   },
-  { type: "event", eventId: 5, kind: "sudo.decision", payload: { allow: true } },
-  { type: "eventAck", eventId: 5 },
-  { type: "ping", ts: 123 },
-  { type: "pong", ts: 124, echo: "x" },
-  { type: "drain", deadlineMs: 5000, reason: "maintenance", retryAfterMs: 1000 },
-  { type: "drainAck", inFlight: 2 },
-  { type: "enroll", token: "tok", certPem: "PEM", instanceId: "i", hostname: "h" },
-  { type: "enrollResult", agentId: "a", tenantId: "t", pins: ["p"], epoch: 1 },
-  { type: "renew", newCertPem: "PEM2", nonce: "n2" },
-  { type: "certNext", notAfter: "soon", overlapUntil: "later" },
-  { type: "bye", code: 1001, reason: "shutdown", retryAfterMs: 500 },
+  { type: MESSAGE_TYPE.EVENT, eventId: 5, kind: "sudo.decision", payload: { allow: true } },
+  { type: MESSAGE_TYPE.EVENT_ACK, eventId: 5 },
+  { type: MESSAGE_TYPE.PING, ts: 123 },
+  { type: MESSAGE_TYPE.PONG, ts: 124, echo: "x" },
+  { type: MESSAGE_TYPE.DRAIN, deadlineMs: 5000, reason: "maintenance", retryAfterMs: 1000 },
+  { type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 2 },
+  { type: MESSAGE_TYPE.ENROLL, token: "tok", certPem: "PEM", instanceId: "i", hostname: "h" },
+  { type: MESSAGE_TYPE.ENROLL_RESULT, agentId: "a", tenantId: "t", pins: ["p"], epoch: 1 },
+  { type: MESSAGE_TYPE.RENEW, newCertPem: "PEM2", nonce: "n2" },
+  { type: MESSAGE_TYPE.CERT_NEXT, notAfter: "soon", overlapUntil: "later" },
+  { type: MESSAGE_TYPE.BYE, code: 1001, reason: "shutdown", retryAfterMs: 500 },
 ];
 
 function encodeForReader(message: WireMessage): WireFrame {
@@ -99,22 +97,30 @@ function bodyText(frame: WireFrame): string {
   return new TextDecoder().decode(frame.body);
 }
 
+/** A header-only frame: magic, version 2, the given type byte, bodyLen 0. */
+function emptyBodyFrame(type: MESSAGE_TYPE): Uint8Array {
+  const header = new Uint8Array(HEADER_BYTES);
+  header.set([0x4d, 0x5a, 0x32, 0x00], 0);
+  header[4] = 0x02;
+  header[5] = type;
+  return header;
+}
+
 describe("codec", () => {
-  test("the union covers every registered kind exactly once", () => {
+  test("the union covers every registered type exactly once", () => {
     expect(MESSAGE_ENTRIES.length).toBe(18);
-    expect(new Set(MESSAGE_ENTRIES.map((entry) => entry.kind)).size).toBe(18);
+    expect(new Set(MESSAGE_ENTRIES.map((entry) => entry.type)).size).toBe(18);
     expect(new Set(samples.map((message) => message.type)).size).toBe(18);
     for (const message of samples) {
-      const entry = findMessageEntryByKind(message.type);
-      expect(entry?.kind).toBe(message.type);
-      expect(getMessageEntry(entry?.type ?? -1)).toBe(entry);
+      const entry = getMessageEntry(message.type);
+      expect(entry?.type).toBe(message.type);
     }
   });
 
   test("encodeWireMessage → reader → decodeFrame round-trips all 18 types", () => {
     for (const message of samples) {
       const frame = encodeForReader(message);
-      expect(frame.type).toBe(findMessageEntryByKind(message.type)?.type ?? -1);
+      expect(frame.type).toBe(getMessageEntry(message.type)?.type ?? -1);
       expect(decodeFrame(frame)).toEqual(message);
     }
   });
@@ -130,7 +136,7 @@ describe("codec", () => {
 
   test("a nested field named type survives; only the discriminant is cut", () => {
     const message: WireMessage = {
-      type: "op",
+      type: MESSAGE_TYPE.OP,
       opId: 1,
       method: "m",
       params: { type: "nested", deep: { type: ["still", "here"] } },
@@ -144,26 +150,31 @@ describe("codec", () => {
     expect(roundTrip(message)).toEqual(message);
   });
 
-  test("empty body is legal for ping and pong and decodes to defaults", () => {
-    const cases = [
-      { entry: pingEntry, expected: { type: "ping", ts: 0 } },
-      { entry: pongEntry, expected: { type: "pong", ts: 0 } },
-    ] as const;
-    for (const { entry, expected } of cases) {
-      const header = new Uint8Array(HEADER_BYTES);
-      header.set([0x4d, 0x5a, 0x32, 0x00], 0);
-      header[4] = 0x02;
-      header[5] = entry.type;
-      // bodyLen 0 — already zero
-      const frames = new WireFrameReader().push(header);
-      expect(frames.length).toBe(1);
-      const frame = frames[0] as WireFrame;
-      expect(decodeFrame(frame)).toEqual(expected);
+  test("the discriminant narrows a WireMessage to its concrete class", () => {
+    const message: WireMessage = { type: MESSAGE_TYPE.PING, ts: 1 };
+    if (message.type === MESSAGE_TYPE.PING) {
+      const ping: Ping = message; // compiles only if the union narrows
+      expect(ping.ts).toBe(1);
+    } else {
+      expect.unreachable();
+    }
+    // The numeric enum keeps its reverse mapping: name by type byte.
+    expect(MESSAGE_TYPE[0x21]).toBe("EVENT_ACK");
+  });
+
+  test("a zero-length body is bad_frame for every known type", () => {
+    for (const type of [
+      MESSAGE_TYPE.PING,
+      MESSAGE_TYPE.PONG,
+      MESSAGE_TYPE.OP,
+      MESSAGE_TYPE.BYE,
+    ] as const) {
+      expect(codeOf(() => new WireFrameReader().push(emptyBodyFrame(type)))).toBe("bad_frame");
     }
   });
 
   test("bye without code/reason is bad_schema", () => {
-    const frame = { type: byeEntry.type, body: new TextEncoder().encode("{}") };
+    const frame = { type: MESSAGE_TYPE.BYE, body: new TextEncoder().encode("{}") };
     try {
       decodeFrame(frame);
       expect.unreachable();
@@ -174,7 +185,7 @@ describe("codec", () => {
 
   test("broken UTF-8 body is bad_frame", () => {
     // 0xff is never valid UTF-8.
-    const frame = { type: pingEntry.type, body: new Uint8Array([0xff, 0x22]) };
+    const frame = { type: MESSAGE_TYPE.PING, body: new Uint8Array([0xff, 0x22]) };
     try {
       decodeFrame(frame);
       expect.unreachable();
@@ -187,7 +198,7 @@ describe("codec", () => {
     const overlong = new Uint8Array([0x22, 0xc0, 0xaf, 0x22]); // overlong "/"
     const surrogate = new Uint8Array([0x22, 0xed, 0xa0, 0x80, 0x22]); // U+D800
     for (const body of [overlong, surrogate]) {
-      const frame = { type: pingEntry.type, body };
+      const frame = { type: MESSAGE_TYPE.PING, body };
       expect(() => decodeFrame(frame)).toThrow(WireError);
     }
   });
@@ -213,10 +224,10 @@ describe("codec", () => {
   });
 
   test("the reader's type byte is the registry type for every sample", () => {
-    const byKind = new Map(samples.map((message) => [message.type, message]));
+    const byType = new Map(samples.map((message) => [message.type, message]));
     for (const entry of MESSAGE_ENTRIES) {
-      const message = byKind.get(entry.kind);
-      if (message === undefined) throw new Error(`no sample for ${entry.kind}`);
+      const message = byType.get(entry.type);
+      if (message === undefined) throw new Error(`no sample for ${entry.name}`);
       expect(encodeForReader(message).type).toBe(entry.type);
     }
     expect(MESSAGE_TYPE.HELLO).toBe(0x01);

@@ -41,5 +41,6 @@ export type KernelMessage = Ping | Pong | Bye;
 /** Everything that travels inside a v2 frame. */
 export type WireMessage = DomainMessage | KernelMessage;
 
-/** Discriminant of `WireMessage`; hosts build per-phase whitelists from it. */
-export type WireMessageType = WireMessage["type"];
+// Host-facing discriminants deliberately live in `@muzzle/tunnel` as
+// `WireMessageType` (= `DomainMessage["type"]`): hosts never see the kernel
+// plane, and two same-named unions with different memberships were a trap.

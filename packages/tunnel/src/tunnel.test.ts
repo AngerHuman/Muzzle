@@ -34,11 +34,11 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000
 }
 
 function makeOp(opId: number, method = "test.method"): Op {
-  return { type: "op", opId, method, params: { i: opId }, deadlineMs: 5000 };
+  return { type: MESSAGE_TYPE.OP, opId, method, params: { i: opId }, deadlineMs: 5000 };
 }
 
 function makeResult(opId: number): WireMessage {
-  return { type: "result", opId, result: { ok: true }, durationMs: 1 };
+  return { type: MESSAGE_TYPE.RESULT, opId, result: { ok: true }, durationMs: 1 };
 }
 
 function noopHooks(): SocketHooks {
@@ -133,8 +133,8 @@ describe("createTunnel", () => {
     await waitFor("B receives the op", () => seenB.length === 1);
     await waitFor("A receives the result", () => seenA.length === 1);
 
-    expect(seenB[0]).toMatchObject({ type: "op", opId: 1, method: "test.method" });
-    expect(seenA[0]).toMatchObject({ type: "result", opId: 1 });
+    expect(seenB[0]).toMatchObject({ type: MESSAGE_TYPE.OP, opId: 1, method: "test.method" });
+    expect(seenA[0]).toMatchObject({ type: MESSAGE_TYPE.RESULT, opId: 1 });
 
     teardown(a, b);
   });
@@ -155,7 +155,7 @@ describe("createTunnel", () => {
     await waitFor("all three ops arrive", () => seen.length === 3);
     expect(seen.map((m) => (m as Op).opId)).toEqual([1, 2, 3]);
     for (const message of seen) {
-      expect(message.type).toBe("op");
+      expect(message.type).toBe(MESSAGE_TYPE.OP);
       expect((message as Op).params).toEqual({ i: (message as Op).opId });
     }
     expect(a.tunnel.state).toBe("open");
@@ -273,7 +273,7 @@ describe("createTunnel", () => {
     expect(b.tunnel.state).toBe("open");
     // Only the domain message ever surfaces; kernel frames do not.
     expect(seenB).toHaveLength(1);
-    expect(seenB[0]?.type).toBe("op");
+    expect(seenB[0]?.type).toBe(MESSAGE_TYPE.OP);
 
     teardown(a, b);
   });
@@ -480,10 +480,10 @@ describe("createTunnel", () => {
     await sleep(60); // several ping/pong rounds
 
     const types: WireFrameUnion["type"][] = [...seenA, ...seenB].map((m) => m.type);
-    expect(types).toContain("op");
-    expect(types).not.toContain("ping");
-    expect(types).not.toContain("pong");
-    expect(types).not.toContain("bye");
+    expect(types).toContain(MESSAGE_TYPE.OP);
+    expect(types).not.toContain(MESSAGE_TYPE.PING);
+    expect(types).not.toContain(MESSAGE_TYPE.PONG);
+    expect(types).not.toContain(MESSAGE_TYPE.BYE);
 
     teardown(a, b);
   });

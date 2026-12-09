@@ -3,7 +3,7 @@ import { encodeWireFrame, type WireFrame } from "./frame";
 import { decodeJsonBody, encodeJsonBody } from "./json";
 import type { MessageEntry } from "./messages/entry";
 import type { WireMessage } from "./messages/union";
-import { findMessageEntryByKind, getMessageEntry } from "./registry";
+import { getMessageEntry } from "./registry";
 
 /**
  * Drops the `type` discriminant from a message value. The discriminant lives
@@ -21,7 +21,7 @@ function withoutDiscriminant(value: object): Record<string, unknown> {
 }
 
 /**
- * Encodes one typed message with its registry type and limits. No kind
+ * Encodes one typed message with its registry type and limits. No type
  * check: the only caller looks the entry up by `message.type`, so a value
  * disagreeing with its entry is unreachable.
  */
@@ -40,15 +40,11 @@ function encodeMessage(entry: MessageEntry, message: WireMessage): Uint8Array {
 
 /**
  * Decodes a frame the reader emitted for `entry`: the body is validated
- * against the entry's DTO, so the decorators are the only schema there is.
- * The frame type and the body cap are not re-checked here — the reader is
- * the single point that enforces both.
+ * against the message class's compiled schema, so the decorators are the only
+ * schema there is. The frame type and the body cap are not re-checked here —
+ * the reader is the single point that enforces both.
  */
 function decodeMessage(entry: MessageEntry, frame: WireFrame): WireMessage {
-  // A zero-length body only happens for ping/pong (the reader enforces it);
-  // the entry supplies the defaults the omitted object would have carried.
-  if (frame.body.length === 0 && entry.empty !== undefined) return entry.empty();
-
   const result = entry.validate.validate(decodeJsonBody(frame.body));
   if (!result.ok) {
     const issue = result.issues[0];
@@ -59,9 +55,9 @@ function decodeMessage(entry: MessageEntry, frame: WireFrame): WireMessage {
     );
   }
 
-  // The DTO never declares the discriminant, so it is added from the entry:
-  // header and value cannot disagree.
-  return { ...(result.value as Record<string, unknown>), type: entry.kind } as WireMessage;
+  // The message class never puts the discriminant in its body, so it is
+  // added from the entry: header and value cannot disagree.
+  return { ...(result.value as Record<string, unknown>), type: entry.type } as WireMessage;
 }
 
 /**
@@ -70,9 +66,9 @@ function decodeMessage(entry: MessageEntry, frame: WireFrame): WireMessage {
  * header byte and the in-memory `type` therefore cannot disagree.
  */
 export function encodeWireMessage(message: WireMessage): Uint8Array {
-  const entry = findMessageEntryByKind(message.type);
+  const entry = getMessageEntry(message.type);
   if (entry === undefined) {
-    throw new WireError("unknown_type", `no message for type ${String(message.type)}`, {
+    throw new WireError("unknown_type", `no message for type 0x${message.type.toString(16)}`, {
       type: message.type,
     });
   }
