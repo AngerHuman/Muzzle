@@ -48,17 +48,15 @@ export function WireMessage(spec: {
 }): (target: new () => BaseWireMessage) => void {
   return (target) => {
     const type = new target().type;
-    if (typeof type !== "number") {
-      // `strictPropertyInitialization` is off for DTOs, so a class can declare
-      // `type: MESSAGE_TYPE` and forget the initializer; name the real bug
-      // instead of failing later on `undefined.toString(16)`.
+    // The reverse mapping is the membership check: it catches both a missing
+    // initializer (`undefined`) and a number outside the enum. Reserved ids
+    // (`ACK`/`WINDOW`/`ROTATE`) are enum members, so the identity test is what
+    // keeps them out of the registry.
+    const name = MESSAGE_TYPE[type];
+    if (name === undefined) {
       throw new Error(`${target.name}: readonly type must be a MESSAGE_TYPE member`);
     }
-    identities.set(target, {
-      type,
-      name: MESSAGE_TYPE[type] ?? `0x${type.toString(16)}`,
-      maxBody: spec.maxBody,
-    });
+    identities.set(target, { type, name, maxBody: spec.maxBody });
   };
 }
 
