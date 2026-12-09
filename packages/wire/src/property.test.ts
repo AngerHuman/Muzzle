@@ -5,7 +5,7 @@ import {
   encodeWireMessage,
   HEADER_BYTES,
   isWireError,
-  MESSAGE_SPECS,
+  MESSAGE_ENTRIES,
   WIRE_CLOSE_CODES,
   WireError,
   type WireFrame,
@@ -14,7 +14,7 @@ import {
 } from "./index";
 
 // ---------------------------------------------------------------------------
-// Arbitraries: one per registered spec, generating valid messages of that kind.
+// Arbitraries: one per registered entry, generating valid messages of that kind.
 // ---------------------------------------------------------------------------
 
 const arbString = fc.string({ maxLength: 64 });
@@ -178,10 +178,10 @@ describe("property: encode → decode round-trip", () => {
   test("a random valid message survives encodeWireMessage → reader → decodeFrame", () => {
     fc.assert(
       fc.property(
-        fc.constantFrom(...MESSAGE_SPECS).chain((spec) => arbFor(spec.name)),
+        fc.constantFrom(...MESSAGE_ENTRIES).chain((entry) => arbFor(entry.name)),
         (message) => {
           const frame = onlyFrame(new WireFrameReader().push(encodeWireMessage(message)));
-          expect(frame.type).toBe(messageSpecType(message));
+          expect(frame.type).toBe(messageEntryType(message));
           expect(decodeFrame(frame)).toEqual(message);
         },
       ),
@@ -190,14 +190,14 @@ describe("property: encode → decode round-trip", () => {
   });
 
   test("every registered kind has an arbitrary that round-trips", () => {
-    for (const spec of MESSAGE_SPECS) expect(arbFor(spec.name)).toBeDefined();
+    for (const entry of MESSAGE_ENTRIES) expect(arbFor(entry.name)).toBeDefined();
   });
 });
 
-function messageSpecType(message: WireMessage): number {
-  const spec = MESSAGE_SPECS.find((candidate) => candidate.kind === message.type);
-  if (spec === undefined) throw new Error(`no spec for ${message.type}`);
-  return spec.type;
+function messageEntryType(message: WireMessage): number {
+  const entry = MESSAGE_ENTRIES.find((candidate) => candidate.kind === message.type);
+  if (entry === undefined) throw new Error(`no entry for ${message.type}`);
+  return entry.type;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,19 +231,19 @@ describe("fuzz: valid header, arbitrary body", () => {
 
     fc.assert(
       fc.property(
-        fc.constantFrom(...MESSAGE_SPECS),
+        fc.constantFrom(...MESSAGE_ENTRIES),
         fc.uint8Array({ maxLength: 64 }),
-        (spec, body) => {
+        (entry, body) => {
           let frames: WireFrame[];
           try {
-            frames = feed(frameWith(spec.type, body));
+            frames = feed(frameWith(entry.type, body));
           } catch (error) {
             // 64 bytes is under every cap, so this can only be a body rule.
             expect(isWireError(error)).toBe(true);
             return;
           }
           for (const frame of frames) {
-            expect(frame.type).toBe(spec.type);
+            expect(frame.type).toBe(entry.type);
             decoded += 1;
             try {
               decodeFrame(frame);

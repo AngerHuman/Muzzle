@@ -1,20 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import {
-  byeSpec,
+  byeEntry,
   decodeFrame,
   decodeJsonBody,
   decodeMessage,
   encodeMessage,
   encodeWireMessage,
-  findMessageSpecByKind,
-  getMessageSpec,
+  findMessageEntryByKind,
+  getMessageEntry,
   HEADER_BYTES,
-  helloSpec,
+  helloEntry,
   JSON_MAX_DEPTH,
-  MESSAGE_SPECS,
+  MESSAGE_ENTRIES,
   MESSAGE_TYPE,
-  pingSpec,
-  pongSpec,
+  pingEntry,
+  pongEntry,
   WireError,
   type WireFrame,
   WireFrameReader,
@@ -105,20 +105,20 @@ function bodyText(frame: WireFrame): string {
 
 describe("codec", () => {
   test("the union covers every registered kind exactly once", () => {
-    expect(MESSAGE_SPECS.length).toBe(18);
-    expect(new Set(MESSAGE_SPECS.map((spec) => spec.kind)).size).toBe(18);
+    expect(MESSAGE_ENTRIES.length).toBe(18);
+    expect(new Set(MESSAGE_ENTRIES.map((entry) => entry.kind)).size).toBe(18);
     expect(new Set(samples.map((message) => message.type)).size).toBe(18);
     for (const message of samples) {
-      const spec = findMessageSpecByKind(message.type);
-      expect(spec?.kind).toBe(message.type);
-      expect(getMessageSpec(spec?.type ?? -1)).toBe(spec);
+      const entry = findMessageEntryByKind(message.type);
+      expect(entry?.kind).toBe(message.type);
+      expect(getMessageEntry(entry?.type ?? -1)).toBe(entry);
     }
   });
 
   test("encodeWireMessage → reader → decodeFrame round-trips all 18 types", () => {
     for (const message of samples) {
       const frame = encodeForReader(message);
-      expect(frame.type).toBe(findMessageSpecByKind(message.type)?.type ?? -1);
+      expect(frame.type).toBe(findMessageEntryByKind(message.type)?.type ?? -1);
       expect(decodeFrame(frame)).toEqual(message);
     }
   });
@@ -148,10 +148,10 @@ describe("codec", () => {
     expect(roundTrip(message)).toEqual(message);
   });
 
-  test("encoding a value whose type is not the spec's is bad_schema", () => {
+  test("encoding a value whose type is not the entry's is bad_schema", () => {
     const notHello = { ...(samples[0] as { type: "op" }), type: "op" };
     try {
-      encodeMessage(helloSpec, notHello);
+      encodeMessage(helloEntry, notHello);
       expect.unreachable();
     } catch (error) {
       expect((error as WireError).code).toBe("bad_schema");
@@ -160,14 +160,14 @@ describe("codec", () => {
 
   test("empty body is legal for ping and pong and decodes to defaults", () => {
     const cases = [
-      { spec: pingSpec, expected: { type: "ping", ts: 0 } },
-      { spec: pongSpec, expected: { type: "pong", ts: 0 } },
+      { entry: pingEntry, expected: { type: "ping", ts: 0 } },
+      { entry: pongEntry, expected: { type: "pong", ts: 0 } },
     ] as const;
-    for (const { spec, expected } of cases) {
+    for (const { entry, expected } of cases) {
       const header = new Uint8Array(HEADER_BYTES);
       header.set([0x4d, 0x5a, 0x32, 0x00], 0);
       header[4] = 0x02;
-      header[5] = spec.type;
+      header[5] = entry.type;
       // bodyLen 0 — already zero
       const frames = new WireFrameReader().push(header);
       expect(frames.length).toBe(1);
@@ -177,9 +177,9 @@ describe("codec", () => {
   });
 
   test("bye without code/reason is bad_schema", () => {
-    const frame = { type: byeSpec.type, body: new TextEncoder().encode("{}") };
+    const frame = { type: byeEntry.type, body: new TextEncoder().encode("{}") };
     try {
-      decodeMessage(byeSpec, frame);
+      decodeMessage(byeEntry, frame);
       expect.unreachable();
     } catch (error) {
       expect((error as WireError).code).toBe("bad_schema");
@@ -188,7 +188,7 @@ describe("codec", () => {
 
   test("broken UTF-8 body is bad_frame", () => {
     // 0xff is never valid UTF-8.
-    const frame = { type: pingSpec.type, body: new Uint8Array([0xff, 0x22]) };
+    const frame = { type: pingEntry.type, body: new Uint8Array([0xff, 0x22]) };
     try {
       decodeFrame(frame);
       expect.unreachable();
@@ -201,7 +201,7 @@ describe("codec", () => {
     const overlong = new Uint8Array([0x22, 0xc0, 0xaf, 0x22]); // overlong "/"
     const surrogate = new Uint8Array([0x22, 0xed, 0xa0, 0x80, 0x22]); // U+D800
     for (const body of [overlong, surrogate]) {
-      const frame = { type: pingSpec.type, body };
+      const frame = { type: pingEntry.type, body };
       expect(() => decodeFrame(frame)).toThrow(WireError);
     }
   });
@@ -245,10 +245,10 @@ describe("codec", () => {
 
   test("the reader's type byte is the registry type for every sample", () => {
     const byKind = new Map(samples.map((message) => [message.type, message]));
-    for (const spec of MESSAGE_SPECS) {
-      const message = byKind.get(spec.kind);
-      if (message === undefined) throw new Error(`no sample for ${spec.kind}`);
-      expect(encodeForReader(message).type).toBe(spec.type);
+    for (const entry of MESSAGE_ENTRIES) {
+      const message = byKind.get(entry.kind);
+      if (message === undefined) throw new Error(`no sample for ${entry.kind}`);
+      expect(encodeForReader(message).type).toBe(entry.type);
     }
     expect(MESSAGE_TYPE.HELLO).toBe(0x01);
   });

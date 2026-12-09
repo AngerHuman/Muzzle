@@ -5,8 +5,8 @@ import {
   encodeWireFrame,
   encodeWireMessage,
   HEADER_BYTES,
-  helloSpec,
-  pingSpec,
+  helloEntry,
+  pingEntry,
   WIRE_MAX_BODY,
   WireError,
   WireFrameReader,
@@ -292,8 +292,8 @@ describe("WireFrameReader", () => {
     expect(reader.capacityBytes).toBeLessThan(100 * 1024);
   });
 
-  test("pingSpec still names the type byte the reader validates against", () => {
-    expect(pingSpec.type).toBe(0x30);
-    expect(helloSpec.type).toBe(0x01);
+  test("pingEntry still names the type byte the reader validates against", () => {
+    expect(pingEntry.type).toBe(0x30);
+    expect(helloEntry.type).toBe(0x01);
   });
 });

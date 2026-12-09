@@ -1,55 +1,52 @@
-import { decodeRecordBody, encodeMessageValue, readInteger, readString, readValue } from "./common";
-import { MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
-import { defineMessage, type MessageSpec } from "./spec";
+import { IsDefined, IsInt, IsNullable, IsString, Max, Min } from "@muzzle/validator";
+import { MAX_OP_ID, MESSAGE_KIND, MESSAGE_MAX_BODY, MESSAGE_TYPE } from "./constants";
+import { defineMessage, type MessageEntry } from "./entry";
 
-export interface Event {
-  type: "event";
+/** Host-facing events: the kernel routes them, the hosts interpret them. */
+
+class EventDto {
+  @Max(MAX_OP_ID)
+  @Min(1)
+  @IsInt()
   eventId: number;
+
+  @IsString()
   kind: string;
+
+  @IsDefined()
+  @IsNullable()
   payload: unknown;
 }
 
-export interface EventAck {
-  type: "eventAck";
+export interface Event extends EventDto {
+  type: "event";
+}
+
+class EventAckDto {
+  @Max(MAX_OP_ID)
+  @Min(1)
+  @IsInt()
   eventId: number;
 }
 
-function decodeEvent(body: Uint8Array): Event {
-  const record = decodeRecordBody(body, "EVENT");
-  return {
-    type: MESSAGE_KIND.EVENT,
-    eventId: readInteger(record, "eventId", "eventId", { min: 1, max: 0x7fffffff }),
-    kind: readString(record, "kind"),
-    payload: readValue(record, "payload"),
-  };
+export interface EventAck extends EventAckDto {
+  type: "eventAck";
 }
 
-function decodeEventAck(body: Uint8Array): EventAck {
-  const record = decodeRecordBody(body, "EVENT_ACK");
-  return {
-    type: MESSAGE_KIND.EVENT_ACK,
-    eventId: readInteger(record, "eventId", "eventId", { min: 1, max: 0x7fffffff }),
-  };
-}
-
-export const eventSpec: MessageSpec<Event> = defineMessage({
+export const eventEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.EVENT,
   kind: MESSAGE_KIND.EVENT,
   name: "EVENT",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.EVENT,
-  optional: false,
-  decode: decodeEvent,
-  encode: encodeMessageValue,
+  dto: EventDto,
 });
 
-export const eventAckSpec: MessageSpec<EventAck> = defineMessage({
+export const eventAckEntry: MessageEntry = defineMessage({
   type: MESSAGE_TYPE.EVENT_ACK,
   kind: MESSAGE_KIND.EVENT_ACK,
   name: "EVENT_ACK",
   plane: "domain",
   maxBody: MESSAGE_MAX_BODY.EVENT_ACK,
-  optional: false,
-  decode: decodeEventAck,
-  encode: encodeMessageValue,
+  dto: EventAckDto,
 });
