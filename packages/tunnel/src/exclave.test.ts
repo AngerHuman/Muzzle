@@ -622,6 +622,9 @@ describe("createExclaveSession", () => {
     attempt.hub.send(makeCertNext());
     await waitFor("certNext dispatched", () => calls.certNexts.length === 1);
     expect(calls.certNexts[0]).toMatchObject({ type: MESSAGE_TYPE.CERT_NEXT });
+    // One renewal per attempt: no second RENEW after the certNext.
+    await sleep(20);
+    expect(attempt.received.filter((m) => m.type === MESSAGE_TYPE.RENEW)).toHaveLength(1);
 
     await session.stop();
   });
@@ -919,6 +922,86 @@ describe("createExclaveSession", () => {
     await waitFor("the close is reported", () => order.includes("disconnected"));
     expect(order).toEqual(["error", "disconnected"]);
     expect(session.state).toBe("stopped");
+
+    await session.stop();
+  });
+
+  test("26. a dial that never settles is cut by the handshake deadline", async () => {
+    let dials = 0;
+    const dialer: ExclaveDialer = {
+      dial() {
+        dials++;
+        // Ignores the abort signal on purpose: the session must still move on.
+        return new Promise<ConnectedSocket>(() => {});
+      },
+    };
+    const { session, calls } = makeRig({ dialer, handshakeTimeoutMs: 20 });
+    session.start();
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(4408);
+    expect(calls.disconnected[0]?.info.initiatedBy).toBe("local");
+    expect(session.currentTunnel).toBeNull();
+    expect(dials).toBe(1);
+
+    await session.stop();
+  });
+
+  test("27. a dial that resolves after stop is terminated, not joined", async () => {
+    let resolveDial!: (value: ConnectedSocket) => void;
+    const socket = new MemorySocket();
+    const dialer: ExclaveDialer = {
+      dial: () =>
+        new Promise<ConnectedSocket>((resolve) => {
+          resolveDial = resolve;
+        }),
+    };
+    const { session } = makeRig({ dialer });
+    session.start();
+    await waitFor("connecting", () => session.state === "connecting");
+
+    await session.stop();
+    resolveDial({ socket, attach: () => {} });
+    await sleep(20);
+
+    expect(socket.done).toBe(true);
+    expect(session.currentTunnel).toBeNull();
+    expect(session.state).toBe("stopped");
+  });
+
+  test("28. a dial that resolves after the deadline is terminated, not attached", async () => {
+    let resolveDial!: (value: ConnectedSocket) => void;
+    const socket = new MemorySocket();
+    let attachCalls = 0;
+    const dialer: ExclaveDialer = {
+      dial: () =>
+        new Promise<ConnectedSocket>((resolve) => {
+          resolveDial = resolve;
+        }),
+    };
+    const { session, calls } = makeRig({
+      dialer,
+      handshakeTimeoutMs: 20,
+      reconnect: { nextDelayMs: () => 50 },
+    });
+    session.start();
+    // The deadline fires while the dial is still pending: the session backs
+    // off, but the dial itself cannot be cancelled.
+    await waitFor("backoff", () => session.state === "backoff");
+
+    resolveDial({
+      socket,
+      attach: () => {
+        attachCalls++;
+      },
+    });
+    await sleep(20);
+
+    expect(attachCalls).toBe(0);
+    expect(socket.done).toBe(true);
+    expect(session.currentTunnel).toBeNull();
+    expect(calls.disconnected.map((d) => d.info.code)).toEqual([4408]);
 
     await session.stop();
   });

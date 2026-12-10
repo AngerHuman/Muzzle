@@ -128,6 +128,19 @@ export interface TunnelTimingOptions {
   closeTimeoutMs?: number;
   /** No inbound byte for this long → the peer is considered gone. */
   deadWindowMs?: number;
+  /**
+   * Kernel-owned keepalive interval: how often this side sends a `ping`.
+   * The negotiated `welcome.heartbeatMs` never reaches the kernel, because the
+   * kernel does not parse `welcome`. Default 15 000.
+   */
+  heartbeatMs?: number;
+  /**
+   * Hard cap on the bytes buffered for the inbound async iterator. Owned by the
+   * kernel because the negotiated limits arrive in `welcome`, which the kernel
+   * never parses. Overflow means a consumer slower than the peer: the kernel
+   * closes with 1009 instead of growing without limit. Default ~8 MiB.
+   */
+  inboundQueueBytes?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -180,19 +193,6 @@ export interface Tunnel {
 export interface TunnelOptions extends TunnelTimingOptions {
   socket: ByteSocket;
   writer?: WriterOptions;
-  /**
-   * Kernel-owned keepalive interval: how often this side sends a `ping`.
-   * The negotiated `welcome.heartbeatMs` never reaches the kernel, because the
-   * kernel does not parse `welcome`. Default 15 000.
-   */
-  heartbeatMs?: number;
-  /**
-   * Hard cap on the bytes buffered for the inbound async iterator. Owned by the
-   * kernel because the negotiated limits arrive in `welcome`, which the kernel
-   * never parses. Overflow means a consumer slower than the peer: the kernel
-   * closes with 1009 instead of growing without limit. Default ~8 MiB.
-   */
-  inboundQueueBytes?: number;
 }
 
 /**
