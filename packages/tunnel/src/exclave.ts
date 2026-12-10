@@ -357,8 +357,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       scheduleReconnect(info);
     }
 
-    void tunnel.closed.then(cleanup);
-
     try {
       try {
         const first =
@@ -371,15 +369,16 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       }
 
       for await (const msg of tunnel.listen()) {
-        // A cloned iterator can hand over a queued message after the tunnel
-        // closed and cleanup already ran; never dispatch into a dead attempt.
-        if (gen !== connectGen || cleanedUp || tunnel.state !== "open") break;
+        if (gen !== connectGen) break; // a newer attempt owns the session now
         if (!isInboundAllowed("exclave", phase, msg.type)) {
           tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
           break;
         }
         switch (msg.type) {
           case MESSAGE_TYPE.WELCOME: {
+            // A message queued before the close may arrive after it; the
+            // handshake cannot advance on a dead tunnel.
+            if (tunnel.state !== "open") break;
             if (options.enroll !== undefined) {
               // An enrollment connection expects enrollResult, never welcome.
               tunnel.close(1002, "welcome_unexpected");
@@ -402,6 +401,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             break;
           }
           case MESSAGE_TYPE.READY: {
+            if (tunnel.state !== "open") break;
             if (handshakeStep !== "await_ready") {
               tunnel.close(1002, "ready_unexpected");
               break;
@@ -452,6 +452,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             break;
           }
           case MESSAGE_TYPE.DRAIN: {
+            if (tunnel.state !== "open") break;
             phase = "draining";
             quietly(() => handlers.onDrain?.(msg));
             tunnel.send({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 });
@@ -472,8 +473,8 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         }
       }
     } finally {
-      // A stale attempt must not disarm the timers of the attempt that
-      // replaced it; cleanup owns the current attempt's timers.
+      // Cleanup waits for the loop to drain: a final ERROR/RESULT queued
+      // before the close must reach its handler before onDisconnected.
       if (gen === connectGen) {
         if (handshakeTimer !== undefined) {
           clearTimeout(handshakeTimer);
@@ -483,6 +484,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           clearTimeout(renewTimer);
           renewTimer = undefined;
         }
+        cleanup(await tunnel.closed);
       }
     }
   }
