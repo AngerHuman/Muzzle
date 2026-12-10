@@ -260,4 +260,43 @@ describe("Bun TLS adapters", () => {
     connection.socket.end();
     await handle.close();
   });
+
+  test.skipIf(!hasOpenssl)(
+    "a socket that closes during the handshake rejects the dial",
+    async () => {
+      // A plain TCP listener that hangs up as soon as the ClientHello arrives:
+      // the TLS handshake can never finish, and the dial must not wait forever.
+      const raw = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          open(socket) {
+            socket.end();
+          },
+          data() {},
+          drain() {},
+          close() {},
+          error() {},
+        },
+      });
+
+      try {
+        const dialer = createBunDialer({
+          port: raw.port,
+          tls: clientTls(),
+          pins: [certs.serverPin],
+        });
+        const outcome = await Promise.race([
+          dialer.dial(new AbortController().signal).then(
+            () => "resolved",
+            () => "rejected",
+          ),
+          sleep(500).then(() => "timeout"),
+        ]);
+        expect(outcome).toBe("rejected");
+      } finally {
+        raw.stop(true);
+      }
+    },
+  );
 });
