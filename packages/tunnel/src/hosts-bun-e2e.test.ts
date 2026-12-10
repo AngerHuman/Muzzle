@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
-import { createBunDialer, createBunListener } from "./bun";
+import { type BunDialerOptions, createBunDialer, createBunListener } from "./bun";
 import { createExclaveSession, type ExclaveSession, type ExclaveSessionState } from "./exclave";
 import {
   createHubServer,
@@ -16,6 +16,7 @@ import {
   type HubOpsPort,
   type HubServer,
 } from "./hub";
+import { createTestCertificates, hasOpenssl } from "./test-certs";
 import type {
   Attest,
   Drain,
@@ -116,14 +117,20 @@ interface HubRig {
   drainAcks: DrainAck[];
 }
 
-function makeHub(listener: ReturnType<typeof createBunListener>): HubRig {
+function makeHub(
+  listener: ReturnType<typeof createBunListener>,
+  expectedFingerprint?: string,
+): HubRig {
   const ops: Op[] = [];
   const results: OpResult[] = [];
   const admitted: Tunnel[] = [];
   const drainAcks: DrainAck[] = [];
 
   const auth: HubAuthPort = {
-    resolvePeer: async () => ({ ok: true, exclaveId: "exclave-1" }),
+    resolvePeer: async (peer) =>
+      expectedFingerprint === undefined || peer.fingerprint === expectedFingerprint
+        ? { ok: true, exclaveId: "exclave-1" }
+        : { ok: false, code: 4401, reason: "unknown client certificate" },
     onHello: async () => ({ ok: true, welcome: makeWelcome() }),
     onAttest: async () => ({ ok: true, ready: makeReady() }),
   };
@@ -167,9 +174,13 @@ interface Calls {
   disconnected: number[];
 }
 
-function makeSession(port: number, reconnect = false): { session: ExclaveSession; calls: Calls } {
+function makeSession(
+  port: number,
+  reconnect = false,
+  dialerOptions: Omit<BunDialerOptions, "port"> = {},
+): { session: ExclaveSession; calls: Calls } {
   const calls: Calls = { states: [], results: [], drains: [], disconnected: [] };
-  const dialer = createBunDialer({ port });
+  const dialer = createBunDialer({ port, ...dialerOptions });
   const session = createExclaveSession({
     dialer,
     handshakeTimeoutMs: 500,
@@ -249,4 +260,52 @@ describe("hosts over real Bun loopback TCP", () => {
       await hub.server.close();
     }
   });
+
+  test.skipIf(!hasOpenssl)(
+    "mTLS: the hub resolves the client certificate fingerprint",
+    async () => {
+      const certs = createTestCertificates();
+      const listener = createBunListener({
+        port: 0,
+        tls: {
+          cert: certs.serverCert,
+          key: certs.serverKey,
+          ca: certs.clientCert,
+          requestCert: true,
+          rejectUnauthorized: true,
+        },
+      });
+      const hub = makeHub(listener, certs.clientPin);
+      await hub.server.listen();
+      const port = listener.port;
+      if (port === null) {
+        certs.cleanup();
+        throw new Error("listener did not bind");
+      }
+
+      const { session, calls } = makeSession(port, false, {
+        tls: {
+          cert: certs.clientCert,
+          key: certs.clientKey,
+          ca: certs.serverCert,
+          rejectUnauthorized: false,
+        },
+        pins: [certs.serverPin],
+      });
+
+      try {
+        session.start();
+        await waitFor("connected through mTLS", () => session.state === "connected");
+        expect(session.phase).toBe("ready");
+
+        session.send(makeOp(1));
+        await waitFor("the op crosses mTLS", () => calls.results.length === 1);
+        expect(calls.results[0]?.opId).toBe(1);
+      } finally {
+        await session.stop();
+        await hub.server.close();
+        certs.cleanup();
+      }
+    },
+  );
 });
