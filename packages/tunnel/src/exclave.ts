@@ -92,11 +92,13 @@ export interface ExclaveSessionOptions extends TunnelTimingOptions {
   autoRenew?: {
     shouldRenew: (ready: Ready) => boolean;
     buildRenew: () => Renew | Promise<Renew>;
+    /** Saves the next certificate; a throw closes the tunnel with 1011. */
     onCertNext: (certNext: CertNext) => Promise<void>;
     /**
      * Delay before the renewal fires. Default: half of the remaining lifetime
      * of `ready.expiresAt`, clamped to [0, 60 000] ms; an unparseable
-     * `expiresAt` falls back to 60 000.
+     * `expiresAt` falls back to 60 000. Explicit values are clamped to the
+     * same range.
      */
     renewDelayMs?: number | ((ready: Ready) => number);
   };
@@ -369,7 +371,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       }
 
       for await (const msg of tunnel.listen()) {
-        if (gen !== connectGen) break; // a newer attempt owns the session now
+        // A cloned iterator can hand over a queued message after the tunnel
+        // closed and cleanup already ran; never dispatch into a dead attempt.
+        if (gen !== connectGen || cleanedUp || tunnel.state !== "open") break;
         if (!isInboundAllowed("exclave", phase, msg.type)) {
           tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
           break;
@@ -468,25 +472,42 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         }
       }
     } finally {
-      if (handshakeTimer !== undefined) {
-        clearTimeout(handshakeTimer);
-        handshakeTimer = undefined;
-      }
-      if (renewTimer !== undefined) {
-        clearTimeout(renewTimer);
-        renewTimer = undefined;
+      // A stale attempt must not disarm the timers of the attempt that
+      // replaced it; cleanup owns the current attempt's timers.
+      if (gen === connectGen) {
+        if (handshakeTimer !== undefined) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = undefined;
+        }
+        if (renewTimer !== undefined) {
+          clearTimeout(renewTimer);
+          renewTimer = undefined;
+        }
       }
     }
   }
 
   /** Policy decision shared by the dial failure and the tunnel close paths. */
   function scheduleReconnect(info: TunnelCloseInfo): void {
+    // The host may call stop() from onDisconnected; a scheduled attempt after
+    // that would resurrect a stopped session into backoff.
+    if (stopped) {
+      finishStopped();
+      return;
+    }
     const reconnect = options.reconnect;
     if (reconnect === undefined) {
       finishStopped();
       return;
     }
-    const delay = reconnect.nextDelayMs(attempt, info);
+    let delay: number | null;
+    try {
+      delay = reconnect.nextDelayMs(attempt, info);
+    } catch {
+      // A broken policy is not a reason to hang: treat it as "no reconnect".
+      finishStopped();
+      return;
+    }
     attempt++;
     if (delay === null) {
       finishStopped();
@@ -509,8 +530,15 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   /** One renewal per attempt: the timer fires once, a failed renew is ignored. */
   function scheduleRenew(ready: Ready, tunnel: Tunnel, gen: number): void {
     const autoRenew = options.autoRenew;
-    if (autoRenew === undefined || !autoRenew.shouldRenew(ready)) return;
-    const delay = resolveRenewDelay(autoRenew.renewDelayMs, ready);
+    if (autoRenew === undefined) return;
+    let delay: number;
+    try {
+      if (!autoRenew.shouldRenew(ready)) return;
+      delay = resolveRenewDelay(autoRenew.renewDelayMs, ready);
+    } catch {
+      // Renewal is best-effort host policy; a broken config is not fatal.
+      return;
+    }
     renewTimer = setTimeout(async () => {
       if (stopped || gen !== connectGen || state !== "connected" || phase !== "ready") return;
       try {
