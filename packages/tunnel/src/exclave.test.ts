@@ -766,4 +766,116 @@ describe("createExclaveSession", () => {
 
     await session.stop();
   });
+
+  test("21. a stale attempt does not disarm the current attempt's deadline", async () => {
+    let releaseAttest!: () => void;
+    let attestCalls = 0;
+    let policyCalls = 0;
+    const { session, dialer, calls } = makeRig({
+      handshakeTimeoutMs: 150,
+      reconnect: {
+        nextDelayMs: () => (policyCalls++ === 0 ? 0 : null),
+      },
+      buildAttest: () => {
+        attestCalls++;
+        if (attestCalls === 1) {
+          return new Promise<Attest>((resolve) => {
+            releaseAttest = () => resolve(makeAttest());
+          });
+        }
+        return makeAttest();
+      },
+    });
+    session.start();
+    await waitFor("attempt 1", () => dialer.attempts.length === 1);
+    const first = attemptAt(dialer, 0);
+    await waitFor("hello 1", () => first.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+    // The welcome parks attempt 1 inside buildAttest.
+    first.hub.send(makeWelcome());
+
+    await waitFor("attempt 2 after the timeout", () => dialer.attempts.length === 2);
+    // Resume the stale loop after attempt 2 has armed its own deadline.
+    releaseAttest();
+    await sleep(10);
+
+    // Attempt 2 never gets a welcome: its own 4408 must still fire.
+    await waitFor("attempt 2 times out", () => session.state === "stopped");
+    expect(calls.disconnected.map((d) => d.info.code)).toEqual([4408, 4408]);
+    expect(dialer.attempts).toHaveLength(2);
+  });
+
+  test("22. a queued READY after the tunnel closed cannot resurrect the session", async () => {
+    let releaseAttest!: () => void;
+    const { session, dialer, calls } = makeRig({
+      buildAttest: () =>
+        new Promise<Attest>((resolve) => {
+          releaseAttest = () => resolve(makeAttest());
+        }),
+    });
+    session.start();
+    await waitFor("attempt 1", () => dialer.attempts.length === 1);
+    const first = attemptAt(dialer, 0);
+    await waitFor("hello", () => first.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+
+    first.hub.send(makeWelcome());
+    await waitFor("attest build started", () => releaseAttest !== undefined);
+    // READY is queued behind the parked handler; then the tunnel dies.
+    first.hub.send(makeReady());
+    first.hub.close(1000, "done");
+    await waitFor("stopped", () => session.state === "stopped");
+
+    releaseAttest();
+    await sleep(50);
+
+    expect(session.state).toBe("stopped");
+    expect(session.currentTunnel).toBeNull();
+    expect(calls.readys).toHaveLength(0);
+    expect(calls.connecteds).toHaveLength(0);
+  });
+
+  test("23. stop() from onDisconnected on a dial failure stays stopped", async () => {
+    let sessionRef: ExclaveSession | undefined;
+    let dials = 0;
+    const dialer: ExclaveDialer = {
+      dial: async () => {
+        dials++;
+        throw new Error("refused");
+      },
+    };
+    const { session } = makeRig(
+      { dialer, reconnect: { nextDelayMs: () => 0 } },
+      {
+        onDisconnected: () => {
+          void sessionRef?.stop();
+        },
+      },
+    );
+    sessionRef = session;
+    session.start();
+
+    await waitFor("stopped", () => session.state === "stopped");
+    await sleep(30);
+    expect(session.state).toBe("stopped");
+    expect(dials).toBe(1);
+  });
+
+  test("24. a throwing reconnect policy stops instead of hanging", async () => {
+    const { session, dialer } = makeRig({
+      reconnect: {
+        nextDelayMs: () => {
+          throw new Error("policy bug");
+        },
+      },
+    });
+    session.start();
+    await connectToReady(session, dialer);
+
+    attemptAt(dialer, 0).hub.close(1000, "done");
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(session.currentTunnel).toBeNull();
+    expect(dialer.attempts).toHaveLength(1);
+
+    await session.stop();
+  });
 });
