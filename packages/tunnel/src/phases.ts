@@ -40,9 +40,12 @@ export interface PhaseRule {
  * build instead of silently escaping the whitelist.
  *
  * `error` is allowed while handshaking because it carries an admission refusal
- * (`opId: null`) before the hub closes. `op` is allowed while draining to
- * survive the DRAIN/OP race: the hub answers such an op with a retryable
- * `error` instead of tearing the tunnel down.
+ * (`opId: null`) before the hub closes. `op` and `renew` are allowed while
+ * draining to survive the DRAIN race: the exclave may have sent them just
+ * before the drain arrived, and the hub answers with a retryable `error`
+ * instead of tearing the tunnel down. The `phases` list says what may appear
+ * on the wire; whether the host *initiates* a message in that phase (e.g. it
+ * stops new ops and renewals once draining) is host policy.
  */
 export const MESSAGE_PHASE_RULES: Readonly<Record<WireMessageType, PhaseRule>> = {
   [MESSAGE_TYPE.HELLO]: { directions: ["exclaveToHub"], phases: ["handshaking"] },
@@ -61,7 +64,7 @@ export const MESSAGE_PHASE_RULES: Readonly<Record<WireMessageType, PhaseRule>> =
   [MESSAGE_TYPE.EVENT_ACK]: { directions: ["exclaveToHub"], phases: ["ready", "draining"] },
   [MESSAGE_TYPE.DRAIN]: { directions: ["hubToExclave"], phases: ["ready", "draining"] },
   [MESSAGE_TYPE.DRAIN_ACK]: { directions: ["exclaveToHub"], phases: ["ready", "draining"] },
-  [MESSAGE_TYPE.RENEW]: { directions: ["exclaveToHub"], phases: ["ready"] },
+  [MESSAGE_TYPE.RENEW]: { directions: ["exclaveToHub"], phases: ["ready", "draining"] },
   [MESSAGE_TYPE.CERT_NEXT]: { directions: ["hubToExclave"], phases: ["ready", "draining"] },
 };
 
