@@ -23,6 +23,12 @@ const DEFAULT_HOSTNAME = "127.0.0.1";
 /** Cap on bytes held before `attach`; a peer cannot make the adapter buffer forever. */
 const MAX_PRE_ATTACH_BYTES = 1 << 20;
 
+/**
+ * Bun's TLS options plus `sigalgs`. Bun 1.4.5 accepts `sigalgs` at runtime but
+ * omits it from the type; ML-DSA-65 is not offered without it.
+ */
+export type BunTlsOptions = Bun.TLSOptions & { sigalgs?: string };
+
 /** Lowercase hex, no colons — the form hosts embed as a pin. */
 function normalizeFingerprint(fingerprint: string): string {
   return fingerprint.replace(/:/g, "").toLowerCase();
@@ -158,7 +164,15 @@ export interface BunListenerOptions {
    * TLS settings passed to `Bun.listen`. mTLS needs `ca`, `cert`, `key`,
    * `requestCert: true` and `rejectUnauthorized: true`.
    */
-  tls?: Bun.TLSOptions;
+  tls?: BunTlsOptions;
+  /**
+   * Pre-handshake gate, called on `open` before the TLS handshake. Returning
+   * false terminates the connection without it ever reaching `onAccepted`;
+   * this is where a host keeps connection/per-IP caps.
+   */
+  onAccept?: (peer: { remoteAddress: string }) => boolean;
+  /** Called when a connection that passed `onAccept` closes. */
+  onClosed?: (peer: { remoteAddress: string }) => void;
 }
 
 /** A bound listener: `port` is only known after `HubServer.listen()` resolved. */
@@ -175,6 +189,7 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
   let server: Bun.TCPSocketListener<undefined> | null = null;
   const connections = new Map<Bun.Socket<undefined>, BunByteSocket>();
   const published = new Set<Bun.Socket<undefined>>();
+  const counted = new Set<Bun.Socket<undefined>>();
 
   function peerOf(socket: Bun.Socket<undefined>): PeerIdentity {
     const certificate = peerCertificate(socket);
@@ -216,6 +231,20 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
         tls: options.tls,
         socket: {
           open(socket) {
+            const remoteAddress = socket.remoteAddress ?? "";
+            if (options.onAccept !== undefined) {
+              let allowed: boolean;
+              try {
+                allowed = options.onAccept({ remoteAddress });
+              } catch {
+                allowed = false;
+              }
+              if (!allowed) {
+                socket.terminate();
+                return;
+              }
+            }
+            counted.add(socket);
             const adapter = new BunByteSocket(socket);
             connections.set(socket, adapter);
             // For plain TCP `handshake` never fires; TLS sockets are only
@@ -245,6 +274,13 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
             const adapter = connections.get(socket);
             connections.delete(socket);
             published.delete(socket);
+            if (counted.delete(socket)) {
+              try {
+                options.onClosed?.({ remoteAddress: socket.remoteAddress ?? "" });
+              } catch {
+                // Host bookkeeping must not break the listener.
+              }
+            }
             adapter?.closedByPeer(error !== undefined);
           },
           error(socket, error) {
@@ -271,7 +307,7 @@ export interface BunDialerOptions {
    * `rejectUnauthorized` is not explicit, chain/hostname verification is
    * disabled: the exact certificate is the identity, as in the v1 client.
    */
-  tls?: Bun.TLSOptions;
+  tls?: BunTlsOptions;
   /** Normalized sha256 certificate fingerprints (hex, no colons). */
   pins?: readonly string[];
   /** RFC 7469 SPKI pins (`sha256/<base64>`). */

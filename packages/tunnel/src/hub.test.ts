@@ -7,7 +7,12 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { MESSAGE_TYPE } from "@muzzle/wire";
+import {
+  decodeFrame,
+  MESSAGE_TYPE,
+  WireFrameReader,
+  type WireMessage as WireFrameUnion,
+} from "@muzzle/wire";
 import type {
   AcceptedSocket,
   ExclaveId,
@@ -221,6 +226,7 @@ interface TestHub {
   counters: Counters;
   admittedCalls: Array<{ id: ExclaveId; tunnel: Tunnel; ready: Ready }>;
   evictedCalls: Array<{ id: ExclaveId; oldTunnel: Tunnel; newTunnel: Tunnel }>;
+  conflictCalls: Array<{ id: ExclaveId; existingTunnel: Tunnel; challenger: Tunnel }>;
   closedCalls: Array<{ id: ExclaveId; tunnel: Tunnel; info: TunnelCloseInfo }>;
   conns: Conn[];
   accept(): Conn;
@@ -247,6 +253,7 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
   };
   const admittedCalls: TestHub["admittedCalls"] = [];
   const evictedCalls: TestHub["evictedCalls"] = [];
+  const conflictCalls: TestHub["conflictCalls"] = [];
   const closedCalls: TestHub["closedCalls"] = [];
   const conns: Conn[] = [];
   const listenerState = { closeCalls: 0 };
@@ -320,6 +327,10 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
       evictedCalls.push({ id, oldTunnel, newTunnel });
       overrides.notify?.onEvicted?.(id, oldTunnel, newTunnel);
     },
+    onConflict: (id, existingTunnel, challenger) => {
+      conflictCalls.push({ id, existingTunnel, challenger });
+      overrides.notify?.onConflict?.(id, existingTunnel, challenger);
+    },
     onClosed: (id, tunnel, info) => {
       closedCalls.push({ id, tunnel, info });
       overrides.notify?.onClosed?.(id, tunnel, info);
@@ -347,6 +358,7 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
     counters,
     admittedCalls,
     evictedCalls,
+    conflictCalls,
     closedCalls,
     conns,
     accept,
@@ -390,6 +402,64 @@ describe("createHubServer", () => {
 
     await teardown(hub);
     expect(hub.listenerCloseCalls).toBe(1);
+  });
+
+  test("1b. resolvePeer reject sends a BYE with its code", async () => {
+    let captured: ((accepted: AcceptedSocket) => void) | null = null;
+    const listener: HubListener = {
+      listen(onAccepted) {
+        captured = onAccepted;
+        return Promise.resolve({ close: async () => {} });
+      },
+    };
+    const auth: HubAuthPort = {
+      resolvePeer: async () => ({ ok: false, code: 4403, reason: "revoked" }),
+      onHello: async () => {
+        throw new Error("not reached");
+      },
+      onAttest: async () => {
+        throw new Error("not reached");
+      },
+    };
+    const server = createHubServer({
+      listener,
+      auth,
+      ops: { onOp: () => {} },
+      handshakeTimeoutMs: 100,
+    });
+    await server.listen();
+
+    const pair = new MemorySocketPair();
+    const reader = new WireFrameReader();
+    const frames: WireFrameUnion[] = [];
+    pair.connect(
+      { onData() {}, onDrain() {}, onClose() {}, onError() {} },
+      {
+        onData(chunk) {
+          for (const frame of reader.push(chunk)) frames.push(decodeFrame(frame));
+        },
+        onDrain() {},
+        onClose() {},
+        onError() {},
+      },
+    );
+    const acceptCallback = captured as ((accepted: AcceptedSocket) => void) | null;
+    if (acceptCallback === null) throw new Error("listener did not capture the callback");
+    acceptCallback({
+      socket: pair.socketA,
+      peer: { fingerprint: "fp" },
+      attach() {
+        throw new Error("a rejected peer must not be attached");
+      },
+    });
+
+    await waitFor("the bye arrives", () => frames.some((m) => m.type === MESSAGE_TYPE.BYE));
+    expect(frames.find((m) => m.type === MESSAGE_TYPE.BYE)).toMatchObject({
+      code: 4403,
+      reason: "revoked",
+    });
+
+    await server.close();
   });
 
   test("2. null exclaveId without onEnroll is a zero-state close", async () => {
@@ -1120,6 +1190,36 @@ describe("createHubServer", () => {
     expect(info.code).toBe(1002);
     expect(info.reason).toBe("drain_ack_unexpected");
     expect(hub.counters.onDrainAck).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("28. a function slot policy can reject a challenger and report the conflict", async () => {
+    const hub = createTestHub({
+      server: { slotPolicy: () => "reject-new" },
+    });
+    await hub.server.listen();
+
+    const incumbent = hub.accept();
+    const incumbentClient = await handshakeToReady(incumbent);
+    const incumbentTunnel = hub.server.getTunnel("exclave-1");
+    expect(incumbentTunnel).toBeDefined();
+
+    const challenger = hub.accept();
+    const challengerClient = await clientOf(challenger);
+    challengerClient.send(makeHello());
+    await waitFor("the challenger's welcome arrives", () =>
+      challenger.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    challengerClient.send(makeAttest());
+
+    const info = await challengerClient.closed;
+    expect(info.code).toBe(4409);
+    expect(hub.conflictCalls).toHaveLength(1);
+    expect(hub.conflictCalls[0]?.existingTunnel).toBe(incumbentTunnel);
+    expect(hub.conflictCalls[0]?.challenger).not.toBe(incumbentTunnel);
+    expect(hub.server.getTunnel("exclave-1")).toBe(incumbentTunnel);
+    expect(incumbentClient.state).toBe("open");
 
     await teardown(hub);
   });

@@ -15,7 +15,7 @@
  * a port.
  */
 
-import { MESSAGE_TYPE } from "@muzzle/wire";
+import { encodeWireMessage, isWireCloseCode, MESSAGE_TYPE } from "@muzzle/wire";
 import type { ProtocolPhase } from "./phases";
 import { isInboundAllowed } from "./phases";
 import { createTunnel } from "./tunnel";
@@ -128,6 +128,8 @@ export interface HubOpsPort {
 export interface HubNotifyPort {
   onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: Ready): void;
   onEvicted?(exclaveId: ExclaveId, oldTunnel: Tunnel, newTunnel: Tunnel): void;
+  /** The challenger lost the slot to a live tunnel (`reject-new`). */
+  onConflict?(exclaveId: ExclaveId, existingTunnel: Tunnel, challenger: Tunnel): void;
   onClosed?(exclaveId: ExclaveId, tunnel: Tunnel, info: TunnelCloseInfo): void;
 }
 
@@ -138,8 +140,15 @@ export interface HubServerOptions extends TunnelTimingOptions {
   auth: HubAuthPort;
   ops: HubOpsPort;
   notify?: HubNotifyPort;
-  /** What to do when a new tunnel competes with a live one for the same exclave. */
-  slotPolicy?: "evict-old" | "reject-new";
+  /**
+   * What to do when a new tunnel competes with a live one for the same
+   * exclave. A function lets the host decide per connection (for example,
+   * supersede a stale slot but reject a fresh one).
+   */
+  slotPolicy?:
+    | "evict-old"
+    | "reject-new"
+    | ((exclaveId: ExclaveId, existing: Tunnel) => "evict-old" | "reject-new");
   /** `retryAfterMs` carried by the 4409 session-conflict close. Default 1000. */
   rejectRetryAfterMs?: number;
   /**
@@ -168,6 +177,27 @@ export interface HubServer {
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_REJECT_RETRY_AFTER_MS = 1000;
+
+/**
+ * Sends a BYE with the rejection code, then FIN. A code that cannot travel on
+ * the wire (1006), an unencodable reason, or a partial write falls back to
+ * terminate — a rejected peer must not be left waiting on a live socket.
+ */
+function rejectSocket(socket: ByteSocket, code: TunnelCloseCode, reason: string): void {
+  if (isWireCloseCode(code)) {
+    try {
+      const frame = encodeWireMessage({ type: MESSAGE_TYPE.BYE, code, reason });
+      const written = socket.write(frame);
+      if (written === frame.length) {
+        socket.end();
+        return;
+      }
+    } catch {
+      // Fall through: an over-long reason or an already-dead socket.
+    }
+  }
+  socket.terminate();
+}
 
 /** Unwrapped decision shapes of the auth port, for the per-message handlers. */
 type EnrollDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onEnroll"]>>>;
@@ -270,11 +300,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
     try {
       resolved = await auth.resolvePeer(peer);
     } catch {
-      socket.terminate();
+      rejectSocket(socket, 1011, "identity resolution failed");
       return;
     }
     if (!resolved.ok) {
-      socket.terminate();
+      rejectSocket(socket, resolved.code, resolved.reason);
       return;
     }
     if (closed) {
@@ -286,7 +316,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
     const exclaveId = resolved.exclaveId;
     if (exclaveId === null && auth.onEnroll === undefined) {
       // Unknown certificate without an enrollment path: zero-state close.
-      socket.terminate();
+      rejectSocket(socket, 4401, "enrollment not supported");
       return;
     }
     let handle: ReturnType<typeof createTunnel>;
@@ -352,8 +382,16 @@ export function createHubServer(options: HubServerOptions): HubServer {
     function admit(id: ExclaveId, ready: Ready): boolean {
       const old = admitted.get(id);
       if (old !== undefined) {
-        if (slotPolicy === "reject-new") {
+        let decision: "evict-old" | "reject-new";
+        try {
+          decision = typeof slotPolicy === "function" ? slotPolicy(id, old) : slotPolicy;
+        } catch {
+          tunnel.close(1011, "slot policy failed", { hard: true });
+          return false;
+        }
+        if (decision === "reject-new") {
           tunnel.close(4409, "session_conflict", { retryAfterMs: rejectRetryAfterMs });
+          notifyQuietly(() => notify?.onConflict?.(id, old, tunnel));
           return false;
         }
         admitted.set(id, tunnel);
