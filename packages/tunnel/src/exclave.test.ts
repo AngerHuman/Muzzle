@@ -767,7 +767,7 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("21. a stale attempt does not disarm the current attempt's deadline", async () => {
+  test("21. a slow handler delays the next attempt, then its deadline still fires", async () => {
     let releaseAttest!: () => void;
     let attestCalls = 0;
     let policyCalls = 0;
@@ -793,11 +793,12 @@ describe("createExclaveSession", () => {
     // The welcome parks attempt 1 inside buildAttest.
     first.hub.send(makeWelcome());
 
-    await waitFor("attempt 2 after the timeout", () => dialer.attempts.length === 2);
-    // Resume the stale loop after attempt 2 has armed its own deadline.
-    releaseAttest();
-    await sleep(10);
+    await sleep(200); // well past the 150 ms deadline
+    // The next attempt must not overlap the parked one.
+    expect(dialer.attempts).toHaveLength(1);
 
+    releaseAttest();
+    await waitFor("attempt 2", () => dialer.attempts.length === 2);
     // Attempt 2 never gets a welcome: its own 4408 must still fire.
     await waitFor("attempt 2 times out", () => session.state === "stopped");
     expect(calls.disconnected.map((d) => d.info.code)).toEqual([4408, 4408]);
@@ -822,10 +823,10 @@ describe("createExclaveSession", () => {
     // READY is queued behind the parked handler; then the tunnel dies.
     first.hub.send(makeReady());
     first.hub.close(1000, "done");
-    await waitFor("stopped", () => session.state === "stopped");
+    await sleep(10);
 
     releaseAttest();
-    await sleep(50);
+    await waitFor("stopped", () => session.state === "stopped");
 
     expect(session.state).toBe("stopped");
     expect(session.currentTunnel).toBeNull();
@@ -875,6 +876,28 @@ describe("createExclaveSession", () => {
     await waitFor("stopped", () => session.state === "stopped");
     expect(session.currentTunnel).toBeNull();
     expect(dialer.attempts).toHaveLength(1);
+
+    await session.stop();
+  });
+
+  test("25. a queued error is dispatched before onDisconnected", async () => {
+    const order: string[] = [];
+    const { session, dialer } = makeRig(
+      {},
+      {
+        onOpError: () => order.push("error"),
+        onDisconnected: () => order.push("disconnected"),
+      },
+    );
+    session.start();
+    const attempt = await connectToReady(session, dialer);
+
+    attempt.hub.send(makeErrorMessage());
+    attempt.hub.close(1000, "done");
+
+    await waitFor("the close is reported", () => order.includes("disconnected"));
+    expect(order).toEqual(["error", "disconnected"]);
+    expect(session.state).toBe("stopped");
 
     await session.stop();
   });
