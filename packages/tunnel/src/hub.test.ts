@@ -480,6 +480,15 @@ describe("createHubServer", () => {
     );
     client.send(makeAttest());
 
+    await waitFor("the attest error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR),
+    );
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR)).toMatchObject({
+      opId: null,
+      code: "attest_rejected",
+      retryable: false,
+    });
+
     const info = await client.closed;
     expect(info.code).toBe(4403);
     expect(info.reason).toBe("posture rejected");
@@ -653,6 +662,18 @@ describe("createHubServer", () => {
     expect(hub.server.getTunnel("exclave-1")?.state).toBe("open");
     expect(client.state).toBe("open");
 
+    // A raced renewal is tolerated and refused the same way, with a null opId.
+    client.send({ type: MESSAGE_TYPE.RENEW, newCertPem: "pem", nonce: "nonce" });
+    await waitFor("the renew error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === null),
+    );
+    expect(
+      conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === null),
+    ).toMatchObject({ code: "draining", retryable: true });
+
+    // Drain is a one-way trip.
+    expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "again" })).toBe(false);
+
     await teardown(hub);
   });
 
@@ -771,6 +792,178 @@ describe("createHubServer", () => {
     expect(info.code).toBe(1002);
     expect(info.reason).toBe("hello_after_welcome");
     expect(hub.counters.onHello).toBe(1);
+
+    await teardown(hub);
+  });
+
+  test("17. acks are handled while the inflight window is full", async () => {
+    let release!: () => void;
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 1 }) }),
+      },
+      ops: {
+        onOp: () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    await waitFor("the op starts", () => hub.counters.onOp === 1);
+
+    // The window is full, but acks must not queue behind the op.
+    client.send({ type: MESSAGE_TYPE.EVENT_ACK, eventId: 7 });
+    await waitFor("the ack runs while the op is gated", () => hub.counters.onEventAck === 1);
+
+    expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "x" })).toBe(true);
+    client.send(makeDrainAck());
+    await waitFor("the drain ack runs too", () => hub.counters.onDrainAck === 1);
+
+    const info = await client.closed;
+    expect(info.code).toBe(1000);
+
+    release();
+    await teardown(hub);
+  });
+
+  test("18. a silent peer is closed with 4408 at the handshake deadline", async () => {
+    const hub = createTestHub({ server: { handshakeTimeoutMs: 20 } });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    const info = await client.closed;
+    expect(info.code).toBe(4408);
+    expect(info.reason).toBe("handshake timeout");
+    expect(hub.server.tunnels.size).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("19. renew gets certNext, and a missing renew port gets an error", async () => {
+    const hub = createTestHub({
+      auth: {
+        onRenew: async () => ({
+          ok: true,
+          certNext: {
+            type: MESSAGE_TYPE.CERT_NEXT,
+            notAfter: "2026-02-01T00:00:00Z",
+            overlapUntil: "2026-01-15T00:00:00Z",
+          },
+        }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send({ type: MESSAGE_TYPE.RENEW, newCertPem: "pem", nonce: "nonce" });
+    await waitFor("certNext arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.CERT_NEXT),
+    );
+    expect(hub.counters.onRenew).toBe(1);
+    await teardown(hub);
+
+    const bare = createTestHub();
+    await bare.server.listen();
+    const bareConn = bare.accept();
+    const bareClient = await handshakeToReady(bareConn);
+
+    bareClient.send({ type: MESSAGE_TYPE.RENEW, newCertPem: "pem", nonce: "nonce" });
+    await waitFor("the unsupported error arrives", () =>
+      bareConn.received.some((m) => m.type === MESSAGE_TYPE.ERROR),
+    );
+    expect(bareConn.received.find((m) => m.type === MESSAGE_TYPE.ERROR)).toMatchObject({
+      opId: null,
+      code: "renew_unsupported",
+      retryable: false,
+    });
+
+    await teardown(bare);
+  });
+
+  test("20. server close closes a live tunnel with 1001 and notifies once", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    await hub.server.close();
+    const info = await client.closed;
+    expect(info.code).toBe(1001);
+    await waitFor("the close notification", () => hub.closedCalls.length === 1);
+    expect(hub.server.tunnels.size).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("21. a throwing notification does not kill the tunnel", async () => {
+    const hub = createTestHub({
+      notify: {
+        onAdmitted: () => {
+          throw new Error("boom");
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    await waitFor("the tunnel still dispatches ops", () => hub.counters.onOp === 1);
+
+    await teardown(hub);
+  });
+
+  test("22. an enroll rejection sends an error and closes 4401", async () => {
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: async () => ({ ok: true, exclaveId: null }),
+        onEnroll: async () => ({ ok: false, errorCode: "bad_token", reason: "token expired" }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeEnroll());
+    await waitFor("the enroll error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR),
+    );
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR)).toMatchObject({
+      opId: null,
+      code: "bad_token",
+      retryable: false,
+    });
+
+    const info = await client.closed;
+    expect(info.code).toBe(4401);
+    expect(info.reason).toBe("token expired");
+    expect(hub.server.tunnels.size).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("23. a throwing resolvePeer terminates the socket with no state", async () => {
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: async () => {
+          throw new Error("identity store down");
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(conn.client).toBeUndefined();
+    expect(hub.admittedCalls).toHaveLength(0);
 
     await teardown(hub);
   });

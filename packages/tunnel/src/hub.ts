@@ -85,6 +85,8 @@ export interface HubAuthPort {
         errorCode: string;
         reason: string;
         retryAfterMs?: number;
+        /** Overrides the inferred `retryAfterMs !== undefined` on the error. */
+        retryable?: boolean;
       }
   >;
   onAttest(
@@ -92,7 +94,14 @@ export interface HubAuthPort {
     attest: Attest,
   ): Promise<
     | { ok: true; ready: Ready }
-    | { ok: false; code: TunnelCloseCode; reason: string; retryAfterMs?: number }
+    | {
+        ok: false;
+        code: TunnelCloseCode;
+        reason: string;
+        retryAfterMs?: number;
+        /** Overrides the inferred `retryAfterMs !== undefined` on the error. */
+        retryable?: boolean;
+      }
   >;
   onEnroll?(
     peer: PeerIdentity,
@@ -142,7 +151,8 @@ export interface HubServer {
   getTunnel(exclaveId: ExclaveId): Tunnel | undefined;
   /**
    * Sends DRAIN on the admitted tunnel and moves it to `draining`. Returns
-   * false when the exclave has no admitted tunnel or the write failed.
+   * false when the exclave has no admitted tunnel, the tunnel is not `ready`
+   * (already draining or closing), or the write failed.
    */
   drain(exclaveId: ExclaveId, drain: Omit<Drain, "type">): boolean;
   listen(): Promise<void>;
@@ -165,7 +175,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
 
   let binding: { close(): Promise<void> } | null = null;
-  let listening = false;
+  let listenPromise: Promise<void> | null = null;
   let closed = false;
   let closePromise: Promise<void> | null = null;
 
@@ -185,30 +195,34 @@ export function createHubServer(options: HubServerOptions): HubServer {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  async function listen(): Promise<void> {
-    if (listening) return;
-    if (closed) throw new Error("hub server is closed");
-    listening = true;
-    let bound: { close(): Promise<void> };
+  function listen(): Promise<void> {
+    if (listenPromise !== null) return listenPromise;
+    if (closed) return Promise.reject(new Error("hub server is closed"));
+    listenPromise = (async () => {
+      const bound = await listener.listen(handleAccepted);
+      if (closed) {
+        // The shutdown raced the listen: do not leak a live binding.
+        await bound.close();
+        return;
+      }
+      binding = bound;
+    })();
+    return listenPromise;
+  }
+
+  /** A host notification must never break the connection state machine. */
+  function notifyQuietly(fn: (() => void) | undefined): void {
     try {
-      bound = await listener.listen(handleAccepted);
-    } catch (err) {
-      listening = false;
-      throw err;
+      fn?.();
+    } catch {
+      // Notifications are observational; the tunnel state is already settled.
     }
-    if (closed) {
-      // The shutdown raced the listen: do not leak a live binding.
-      await bound.close();
-      return;
-    }
-    binding = bound;
   }
 
   function close(code: TunnelCloseCode = 1001, reason = "server shutdown"): Promise<void> {
     if (closePromise === null) {
       closePromise = (async () => {
         closed = true;
-        listening = false;
         const bound = binding;
         binding = null;
         if (bound !== null) {
@@ -304,11 +318,18 @@ export function createHubServer(options: HubServerOptions): HubServer {
     let admittedFlag = false;
     let finished = false;
     let inflight = 0;
-    let slotWaiter: (() => void) | undefined;
+    /**
+     * Ops accepted in `ready` but not started yet because the inflight window
+     * is full. They are dispatched by `kickDispatcher`, independently of the
+     * read loop, so acks and renewals behind them are not blocked.
+     */
+    const opQueue: Op[] = [];
+    let dispatching = false;
 
     const handshakeTimer = setTimeout(() => {
       if (phaseState.phase === "handshaking") {
-        tunnel.close(4408, "handshake timeout", { hard: true });
+        // Graceful: the peer should see the 4408 rather than a bare FIN.
+        tunnel.close(4408, "handshake timeout");
       }
     }, handshakeTimeoutMs);
 
@@ -326,7 +347,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         }
         admitted.set(id, tunnel);
         old.close(4410, "superseded");
-        notify?.onEvicted?.(id, old, tunnel);
+        notifyQuietly(() => notify?.onEvicted?.(id, old, tunnel));
       } else {
         admitted.set(id, tunnel);
       }
@@ -334,8 +355,36 @@ export function createHubServer(options: HubServerOptions): HubServer {
       clearTimeout(handshakeTimer);
       tunnel.send(ready);
       phaseState.phase = "ready";
-      notify?.onAdmitted?.(id, tunnel, ready);
+      notifyQuietly(() => notify?.onAdmitted?.(id, tunnel, ready));
       return true;
+    }
+
+    /**
+     * Starts queued ops while the inflight window has room; each completion
+     * re-kicks the dispatcher. This runs outside the read loop, so a slow op
+     * never blocks acks, renewals or a drain ack.
+     */
+    function kickDispatcher(id: ExclaveId): void {
+      if (dispatching) return;
+      dispatching = true;
+      try {
+        while (!finished && inflight < maxInflight && opQueue.length > 0) {
+          const op = opQueue.shift();
+          if (op === undefined) break;
+          inflight++;
+          void Promise.resolve()
+            .then(() => ops.onOp(id, tunnel, op))
+            .catch(() => {
+              tunnel.close(1011, "port failure", { hard: true });
+            })
+            .finally(() => {
+              inflight--;
+              kickDispatcher(id);
+            });
+        }
+      } finally {
+        dispatching = false;
+      }
     }
 
     /** Runs exactly once, when the tunnel reaches its terminal close. */
@@ -345,18 +394,15 @@ export function createHubServer(options: HubServerOptions): HubServer {
       connections.delete(tunnel);
       phases.delete(tunnel);
       clearTimeout(handshakeTimer);
+      opQueue.length = 0;
       const drainTimer = drainTimers.get(tunnel);
       if (drainTimer !== undefined) {
         clearTimeout(drainTimer);
         drainTimers.delete(tunnel);
       }
-      // A reader parked on a full inflight window must wake up and stop.
-      const release = slotWaiter;
-      slotWaiter = undefined;
-      release?.();
       if (exclaveId !== null && admittedFlag) {
         if (admitted.get(exclaveId) === tunnel) admitted.delete(exclaveId);
-        notify?.onClosed?.(exclaveId, tunnel, info);
+        notifyQuietly(() => notify?.onClosed?.(exclaveId, tunnel, info));
       }
     }
 
@@ -435,7 +481,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
               opId: null,
               code: result.errorCode,
               message: result.reason,
-              retryable: Boolean(result.retryAfterMs),
+              retryable: result.retryable ?? result.retryAfterMs !== undefined,
             });
             tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
             break readLoop;
@@ -457,6 +503,15 @@ export function createHubServer(options: HubServerOptions): HubServer {
           if (result.ok) {
             if (!admit(exclaveId, result.ready)) break readLoop;
           } else {
+            // Same shape as an onHello refusal: the exclave learns a machine
+            // code before the BYE, even though onAttest has no errorCode.
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: null,
+              code: "attest_rejected",
+              message: result.reason,
+              retryable: result.retryable ?? result.retryAfterMs !== undefined,
+            });
             tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
             break readLoop;
           }
@@ -473,25 +528,12 @@ export function createHubServer(options: HubServerOptions): HubServer {
             });
             continue readLoop;
           }
-          // Wait for a free slot, then dispatch without blocking the reader.
-          while (!finished && inflight >= maxInflight) {
-            await new Promise<void>((resolve) => {
-              slotWaiter = resolve;
-            });
-          }
-          if (finished) break readLoop;
-          inflight++;
-          void Promise.resolve()
-            .then(() => ops.onOp(exclaveId, tunnel, msg))
-            .catch(() => {
-              tunnel.close(1011, "port failure", { hard: true });
-            })
-            .finally(() => {
-              inflight--;
-              const release = slotWaiter;
-              slotWaiter = undefined;
-              release?.();
-            });
+          // Queue and return to reading immediately: acks and renewals behind
+          // this op must not wait for a slot. The dispatcher respects the
+          // inflight window and the accepted-in-ready rule: an op that arrived
+          // before the drain still runs even if the phase flipped meanwhile.
+          opQueue.push(msg);
+          kickDispatcher(exclaveId);
           break;
         }
         case MESSAGE_TYPE.EVENT_ACK: {
