@@ -1,6 +1,6 @@
 # @muzzle/tunnel — дизайн shared-транспортного kernel'а «эксклав ↔ hub»
 
-Step 0: дизайн-документ и публичные типы (`packages/tunnel`). Step 0.1 зафиксировал границы варианта **B-lite**: kernel остаётся чистым per-connection транспортом, а сессия и listener/hub выносятся в два отдельных entrypoint'а. Step 0.2 переименовал entrypoint'ы в доменные имена: **`/exclave`** (клиентская сторона) и **`/hub`** (серверная сторона exclave-канала). **Step 0.3 делает туннель симметричным**: один тип `Tunnel` на обе стороны, операции — типы сообщений, роль знает хост. «Hub» здесь — только hub-side exclave TCP-канала; admin WS фронта — забота хоста и этому пакету неизвестен. Домен подключается через порты. Рантайм-логики здесь нет — codec появился на Step 1 (`@muzzle/wire`), ядро и хосты — Step 3–4, Bun-адаптеры — Step 5.
+Step 0: дизайн-документ и публичные типы (`packages/tunnel`). Step 0.1 зафиксировал границы варианта **B-lite**: kernel остаётся чистым per-connection транспортом, а сессия и listener/hub выносятся в два отдельных entrypoint'а. Step 0.2 переименовал entrypoint'ы в доменные имена: **`/exclave`** (клиентская сторона) и **`/hub`** (серверная сторона exclave-канала). **Step 0.3 делает туннель симметричным**: один тип `Tunnel` на обе стороны, операции — типы сообщений, роль знает хост. «Hub» здесь — только hub-side exclave TCP-канала; admin WS фронта — забота хоста и этому пакету неизвестен. Домен подключается через порты. Рантайм-логики здесь нет — codec появился на Step 1 (`@muzzle/wire`), ядро и хосты — Step 3–4, Bun-адаптеры — Step 5a (plain TCP) и 5b (TLS/pinning).
 
 ## Вердикт
 
@@ -118,11 +118,11 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 | `@muzzle/tunnel`         | `src/index.ts`   | типы и рантайм ядра (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)   |
 | `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy` |
 | `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`           |
-| `@muzzle/tunnel/bun`     | `src/bun.ts`     | `createBunDialer`, `createBunListener`, `BunListener` — единственное место, знающее `Bun.connect`/`Bun.listen` |
+| `@muzzle/tunnel/bun`     | `src/bun.ts`     | `createBunDialer`, `createBunListener`, `BunListener` — единственное место, знающее `Bun.connect`/`Bun.listen`; TLS/mTLS и pinning |
 
 Root не импортирует Node/Bun и не тянет ни один хост: сборка клиента и сервера зависит только от того entrypoint'а, который ей нужен.
 
-`@muzzle/tunnel/bun` реализует оба транспортных порта поверх plain TCP (Step 5a); TLS и pinning — Step 5b. Адаптер обязан буферизовать входящие байты до `attach(hooks)`: `open`/`data` в Bun срабатывают раньше, чем хост построил `Tunnel`. `write` возвращает число принятых байт (Bun пишет частично), остаток копит kernel'ный writer и ждёт `drain`.
+`@muzzle/tunnel/bun` реализует оба транспортных порта поверх plain TCP (Step 5a) и TLS/mTLS (Step 5b). Адаптер обязан буферизовать входящие байты до `attach(hooks)`: `open`/`data` в Bun срабатывают раньше, чем хост построил `Tunnel`. `write` возвращает число принятых байт (Bun пишет частично), остаток копит kernel'ный writer и ждёт `drain`. Для TLS listener публикует `AcceptedSocket` из события `handshake`, а не `open`: только там доступен сертификат клиента; любой `authorizationError` (включая «success + error» от Bun) — отказ, peer не публикуется. Dialer принимает `pins` (sha256 hex) и `spkiPins` (RFC 7469); mismatch терминирует сокет и бросает `ExclavePinError`, который сессия превращает в `4402`.
 
 `@muzzle/tunnel/hub` обслуживает **только** exclave TCP-канал: listener, auth/admit, слоты и hub-уведомления. Admin WS фронта живёт в хосте (`server/features/hub/transport-ws-admin.ts`) и не входит в этот пакет; `HubNotifyPort` — лишь уведомления hub (`onAdmitted`/`onEvicted`/`onClosed`), не admin-bus.
 

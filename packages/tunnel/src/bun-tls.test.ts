@@ -1,0 +1,186 @@
+/**
+ * TLS/mTLS tests for the Bun adapters: the listener publishes the client
+ * fingerprint only after the handshake, and the dialer enforces the server
+ * pin (a mismatch is `ExclavePinError`, which the session maps to 4402).
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createBunDialer, createBunListener } from "./bun";
+import { ExclavePinError } from "./exclave";
+import { createTestCertificates, hasOpenssl, type TestCertificates } from "./test-certs";
+import type { ByteSocket, SocketHooks } from "./types";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+async function waitFor(label: string, predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`waitFor: ${label} timed out`);
+    await sleep(2);
+  }
+}
+
+function silentHooks(): SocketHooks {
+  return { onData: () => {}, onDrain: () => {}, onClose: () => {}, onError: () => {} };
+}
+
+describe("Bun TLS adapters", () => {
+  let certs: TestCertificates;
+
+  beforeAll(() => {
+    if (hasOpenssl) certs = createTestCertificates();
+  });
+
+  afterAll(() => {
+    certs?.cleanup();
+  });
+
+  function serverTls() {
+    return {
+      cert: certs.serverCert,
+      key: certs.serverKey,
+      ca: certs.clientCert,
+      requestCert: true,
+      rejectUnauthorized: true,
+    };
+  }
+
+  function clientTls(cert = certs.clientCert, key = certs.clientKey) {
+    return {
+      cert,
+      key,
+      ca: certs.serverCert,
+      rejectUnauthorized: false,
+    };
+  }
+
+  test.skipIf(!hasOpenssl)("mTLS round trip exposes the client fingerprint", async () => {
+    const listener = createBunListener({ port: 0, tls: serverTls() });
+    const serverSockets: ByteSocket[] = [];
+    let peerFingerprint = "";
+    const received: Uint8Array[] = [];
+    const handle = await listener.listen((accepted) => {
+      serverSockets.push(accepted.socket);
+      peerFingerprint = accepted.peer.fingerprint;
+      accepted.attach({
+        onData: (chunk) => received.push(chunk),
+        onDrain: () => {},
+        onClose: () => {},
+        onError: () => {},
+      });
+    });
+
+    const dialer = createBunDialer({
+      port: listener.port as number,
+      tls: clientTls(),
+      pins: [certs.serverPin],
+    });
+    const connection = await dialer.dial(new AbortController().signal);
+    connection.attach(silentHooks());
+
+    await waitFor("the server knows the peer fingerprint", () => peerFingerprint !== "");
+    expect(peerFingerprint).toBe(certs.clientPin);
+
+    connection.socket.write(encoder.encode("over-tls"));
+    await waitFor(
+      "the server receives the bytes",
+      () => decoder.decode(Buffer.concat(received)) === "over-tls",
+    );
+
+    if (serverSockets.length === 0) throw new Error("no accepted socket");
+    const serverSocket = serverSockets[0];
+    if (serverSocket === undefined) throw new Error("no accepted socket");
+    serverSocket.write(encoder.encode("back"));
+    connection.socket.end();
+    await handle.close();
+  });
+
+  test.skipIf(!hasOpenssl)("a wrong server pin throws ExclavePinError", async () => {
+    const listener = createBunListener({ port: 0, tls: serverTls() });
+    const handle = await listener.listen((accepted) => {
+      accepted.attach(silentHooks());
+    });
+
+    const dialer = createBunDialer({
+      port: listener.port as number,
+      tls: clientTls(),
+      pins: ["00".repeat(32)],
+    });
+
+    await expect(dialer.dial(new AbortController().signal)).rejects.toBeInstanceOf(ExclavePinError);
+    await handle.close();
+  });
+
+  test.skipIf(!hasOpenssl)("a client without a certificate is never accepted", async () => {
+    const listener = createBunListener({ port: 0, tls: serverTls() });
+    let accepted = 0;
+    const handle = await listener.listen(() => {
+      accepted++;
+      return silentHooks();
+    });
+
+    const dialer = createBunDialer({
+      port: listener.port as number,
+      tls: { ca: certs.serverCert, rejectUnauthorized: false },
+      pins: [certs.serverPin],
+    });
+
+    // Bun resolves the client connect before the server's alert arrives; the
+    // session sees the error/close, and the hub never published a peer.
+    const connection = await dialer.dial(new AbortController().signal);
+    let failed = false;
+    connection.attach({
+      onData: () => {},
+      onDrain: () => {},
+      onClose: () => {
+        failed = true;
+      },
+      onError: () => {
+        failed = true;
+      },
+    });
+    await waitFor("the server rejected the TLS session", () => failed);
+    expect(accepted).toBe(0);
+    await handle.close();
+  });
+
+  test.skipIf(!hasOpenssl)(
+    "a client certificate outside the CA bundle is never accepted",
+    async () => {
+      const listener = createBunListener({ port: 0, tls: serverTls() });
+      let accepted = 0;
+      const handle = await listener.listen(() => {
+        accepted++;
+        return silentHooks();
+      });
+
+      const dialer = createBunDialer({
+        port: listener.port as number,
+        tls: clientTls(certs.otherClientCert, certs.otherClientKey),
+        pins: [certs.serverPin],
+      });
+
+      const connection = await dialer.dial(new AbortController().signal);
+      let failed = false;
+      connection.attach({
+        onData: () => {},
+        onDrain: () => {},
+        onClose: () => {
+          failed = true;
+        },
+        onError: () => {
+          failed = true;
+        },
+      });
+      await waitFor("the server rejected the TLS session", () => failed);
+      expect(accepted).toBe(0);
+      await handle.close();
+    },
+  );
+});

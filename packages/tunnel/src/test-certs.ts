@@ -1,0 +1,84 @@
+/**
+ * Throwaway TLS identities for the Bun adapter tests. Generated with the
+ * system `openssl` (the protocol package's in-process builder only makes
+ * self-signed certs, which is enough here but lives behind its own package).
+ * Tests skip themselves when openssl is unavailable.
+ */
+
+import { X509Certificate } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const hasOpenssl = Bun.which("openssl") !== null;
+
+export interface TestCertificates {
+  serverCert: string;
+  serverKey: string;
+  clientCert: string;
+  clientKey: string;
+  otherClientCert: string;
+  otherClientKey: string;
+  serverPin: string;
+  clientPin: string;
+  cleanup(): void;
+}
+
+function fingerprintOf(certPem: string): string {
+  return new X509Certificate(certPem).fingerprint256.replace(/:/g, "").toLowerCase();
+}
+
+export function createTestCertificates(): TestCertificates {
+  const dir = mkdtempSync(join(tmpdir(), "muzzle-tunnel-tls-"));
+  const run = (args: string[]): void => {
+    const result = Bun.spawnSync({
+      cmd: ["openssl", ...args],
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(`openssl ${args.join(" ")} failed: ${result.stderr.toString()}`);
+    }
+  };
+
+  const selfSigned = (name: string, cn: string, san?: string): { cert: string; key: string } => {
+    const args = [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "2",
+      "-keyout",
+      `${name}.key`,
+      "-out",
+      `${name}.crt`,
+      "-subj",
+      `/CN=${cn}`,
+    ];
+    if (san !== undefined) args.push("-addext", `subjectAltName=${san}`);
+    run(args);
+    return {
+      cert: readFileSync(join(dir, `${name}.crt`), "utf8"),
+      key: readFileSync(join(dir, `${name}.key`), "utf8"),
+    };
+  };
+
+  const server = selfSigned("server", "localhost", "IP:127.0.0.1,DNS:localhost");
+  const client = selfSigned("client", "client");
+  const other = selfSigned("other", "other");
+
+  return {
+    serverCert: server.cert,
+    serverKey: server.key,
+    clientCert: client.cert,
+    clientKey: client.key,
+    otherClientCert: other.cert,
+    otherClientKey: other.key,
+    serverPin: fingerprintOf(server.cert),
+    clientPin: fingerprintOf(client.cert),
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
