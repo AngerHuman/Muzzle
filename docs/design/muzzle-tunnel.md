@@ -23,7 +23,7 @@ Step 0: дизайн-документ и публичные типы (`packages/
 - **`@muzzle/tunnel/exclave`** — `createExclaveSession(...)`. Эксклав-сессия владеет dial, TLS pin, `connectGen`, reconnect/backoff и auto-renew, создаёт **новый** `Tunnel` на каждую попытку соединения, запускает `for await (const msg of tunnel.listen())` и диспатчит сообщения в типизированные хендлеры. Bun не знает: dial идёт через порт `ExclaveDialer`.
 - **`@muzzle/tunnel/hub`** — `createHubServer(...)`. Hub-side exclave listener владеет `listen` (через порт `HubListener`), mTLS-auth (через `HubAuthPort`), реестром `Map<ExclaveId, Tunnel>`, slot arbitration (≤1 admitted на exclave) и hub-уведомлениями (через `HubNotifyPort`); на каждый accept создаёт `Tunnel`, читает его через `for await` и диспатчит сообщения в порты. **Обслуживает ТОЛЬКО exclave TCP-канал** — admin WS остаётся в хосте (`server/features/hub/transport-ws-admin.ts`); `HubNotifyPort` лишь уведомляет hub. Bun/SQLite/admin-bus не знает: всё внешнее — порты.
 
-Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 5. На Step 0 объявлены только порты.
+Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 5a (plain TCP) и Step 5b (TLS/pinning). На Step 0 объявлены только порты.
 
 ### Пять инвариантов
 
@@ -111,15 +111,18 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 - **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo}`, `bye {code, reason, retryAfterMs?}`. `pong.ts` — собственные часы ответившего, `pong.echo` — `ts` пинга, на который отвечают: по нему отправитель сопоставляет ответ и может посчитать RTT по своим часам. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` определён в `types.ts`, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
 - **Маппинг ошибок в close-коды:** `bad_frame`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
 
-## Три entrypoint'а (B-lite)
+## Четыре entrypoint'а (B-lite)
 
 | Entrypoint               | Файл             | Что отдаёт                                                                                            |
 | ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------------- |
 | `@muzzle/tunnel`         | `src/index.ts`   | типы и рантайм ядра (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)   |
 | `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy` |
 | `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`           |
+| `@muzzle/tunnel/bun`     | `src/bun.ts`     | `createBunDialer`, `createBunListener`, `BunListener` — единственное место, знающее `Bun.connect`/`Bun.listen` |
 
 Root не импортирует Node/Bun и не тянет ни один хост: сборка клиента и сервера зависит только от того entrypoint'а, который ей нужен.
+
+`@muzzle/tunnel/bun` реализует оба транспортных порта поверх plain TCP (Step 5a); TLS и pinning — Step 5b. Адаптер обязан буферизовать входящие байты до `attach(hooks)`: `open`/`data` в Bun срабатывают раньше, чем хост построил `Tunnel`. `write` возвращает число принятых байт (Bun пишет частично), остаток копит kernel'ный writer и ждёт `drain`.
 
 `@muzzle/tunnel/hub` обслуживает **только** exclave TCP-канал: listener, auth/admit, слоты и hub-уведомления. Admin WS фронта живёт в хосте (`server/features/hub/transport-ws-admin.ts`) и не входит в этот пакет; `HubNotifyPort` — лишь уведомления hub (`onAdmitted`/`onEvicted`/`onClosed`), не admin-bus.
 
@@ -129,8 +132,8 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 
 | Порт            | Объявлен в  | Кто реализует                     | Что скрывает                                                      |
 | --------------- | ----------- | --------------------------------- | ----------------------------------------------------------------- |
-| `ExclaveDialer` | `./exclave` | Bun-адаптер (Step 5), тесты       | TCP connect, TLS, pin сертификата hub'а                           |
-| `HubListener`   | `./hub`     | Bun-адаптер `Bun.listen` (Step 5) | accept, владение сокетом, mTLS-хендшейк                           |
+| `ExclaveDialer` | `./exclave` | `./bun` (Step 5a/5b), тесты        | TCP connect, TLS, pin сертификата hub'а                           |
+| `HubListener`   | `./hub`     | `./bun` (Step 5a/5b)              | accept, владение сокетом, mTLS-хендшейк                           |
 | `HubAuthPort`   | `./hub`     | auth/hub-модули хоста             | fingerprint → `exclaveId`, решения `hello`/`attest`, enroll/renew |
 | `HubOpsPort`    | `./hub`     | hub/ops                           | обработка `op`, ack событий, drain-ack                            |
 | `HubNotifyPort` | `./hub`     | hub хоста                         | уведомления hub: `admitted` / `evicted` / `closed` (НЕ admin WS)  |
@@ -167,7 +170,7 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 | диспатч сообщений в операции/события/порты                        | хосты                                                          |
 | dial / TLS pin / connectGen / reconnect / auto-renew              | exclave host (`@muzzle/tunnel/exclave`)                        |
 | listen / fingerprint→exclaveId / auth / slot arbitration / notify | hub host (`@muzzle/tunnel/hub`)                                |
-| TCP/TLS accept, mTLS-хендшейк, Telegram-адаптеры домена           | порты (Bun-адаптеры — Step 5)                                  |
+| TCP/TLS accept, mTLS-хендшейк, Telegram-адаптеры домена           | порты (`@muzzle/tunnel/bun` — Step 5a/5b)                      |
 | admin WS фронта                                                   | хост (`server/features/hub/transport-ws-admin.ts`), вне пакета |
 
 ## Lifecycle (kernel, одно соединение)
@@ -244,7 +247,7 @@ idle → connecting → connected → backoff → connecting → …
 - `clients/basic/src/channel/socket.ts` → `createExclaveSession` (dial/pin/connectGen/reconnect/auto-renew/handshake) + `createTunnel` на попытку; `dial` идёт через `ExclaveDialer`; фасад `clients/basic/src/exclave/session.ts` ре-экспортирует тип `ExclaveSession`;
 - `clients/basic/src/channel/assemble.ts` → сборка сессии из `ExclaveSession` + доменных модулей;
 - `server/src/features/hub/transport-tcp-exclave.ts` → `createHubServer` (`HubListener` + `HubAuthPort` + slot arbitration в хосте); fingerprint→exclaveId и хранение сессий остаются в домене;
-- Bun-адаптеры (`Bun.listen`, `Bun.connect`) — Step 5; до этого тесты используют in-memory `ByteSocket` напрямую.
+- Bun-адаптеры (`Bun.listen`, `Bun.connect`) — Step 5a (plain TCP) и 5b (TLS/pinning); тесты используют и in-memory `ByteSocket`, и реальный loopback.
 
 ## Sudo hooks (зарезервированы)
 
