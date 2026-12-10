@@ -20,11 +20,14 @@ import type {
   ByteSocket,
   CertNext,
   Drain,
+  DrainAck,
   Enroll,
   EnrollResult,
   ErrorMessage,
   Event,
+  EventAck,
   Hello,
+  Op,
   OpResult,
   Ready,
   Renew,
@@ -34,13 +37,23 @@ import type {
   TunnelCloseInfo,
   TunnelTimingOptions,
   Welcome,
-  WireMessage,
   WriterOptions,
 } from "./types";
 
-/** Opens one transport connection. The host attaches the returned hooks and starts the tunnel. */
+/** One dialed transport connection plus the host-side way to attach kernel hooks. */
+export interface ConnectedSocket {
+  socket: ByteSocket;
+  /** Attach kernel hooks; the adapter must buffer any inbound bytes until this is called. */
+  attach(hooks: SocketHooks): void;
+}
+
+/**
+ * Opens one transport connection. The adapter buffers inbound bytes until
+ * `attach` is called: the session only attaches once it has built the tunnel,
+ * so anything the peer sends during the dial must not be lost.
+ */
 export interface ExclaveDialer {
-  dial(hooks: SocketHooks, signal: AbortSignal): Promise<{ socket: ByteSocket }>;
+  dial(signal: AbortSignal): Promise<ConnectedSocket>;
 }
 
 /** Session-level reconnect policy; the tunnel never reconnects on its own. */
@@ -96,15 +109,23 @@ export interface ExclaveSessionOptions extends TunnelTimingOptions {
     onCertNext: (certNext: CertNext) => Promise<void>;
     /**
      * Delay before the renewal fires. Default: half of the remaining lifetime
-     * of `ready.expiresAt`, clamped to [0, 60 000] ms; an unparseable
-     * `expiresAt` falls back to 60 000. Explicit values are clamped to the
-     * same range.
+     * of `ready.expiresAt` (0 when it has already passed); an unparseable
+     * `expiresAt` falls back to 60 000. Explicit values are clamped to
+     * [0, 2^31-1] — the 32-bit setTimeout cap, not a policy limit: a 30-day
+     * certificate renews in ~15 days, not in a minute.
      */
     renewDelayMs?: number | ((ready: Ready) => number);
   };
   writer?: WriterOptions;
   handlers: ExclaveSessionHandlers;
 }
+
+/**
+ * Messages the session may send on a live tunnel: the handshake openers, ops
+ * and the small acks. Inbound-only shapes (welcome, ready, events, cert
+ * rotations) are deliberately absent.
+ */
+export type ExclaveOutboundMessage = Hello | Attest | Enroll | Op | EventAck | DrainAck | Renew;
 
 /**
  * One logical session: at most one live tunnel, but many over time.
@@ -128,12 +149,14 @@ export interface ExclaveSession {
   start(): void;
   stop(code?: TunnelCloseCode, reason?: string): Promise<void>;
   /** Sends one encoded message on the current tunnel; false when there is no live tunnel. */
-  send(message: WireMessage): boolean;
+  send(message: ExclaveOutboundMessage): boolean;
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
-/** Cap on the default renewal delay; also the fallback for a broken `expiresAt`. */
-const MAX_RENEW_DELAY_MS = 60_000;
+/** Upper bound for any renewal delay: the 32-bit setTimeout cap, not a policy choice. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/** Renewal delay used when `expiresAt` cannot be parsed. */
+const INVALID_EXPIRY_FALLBACK_MS = 60_000;
 
 /** Exported for hosts: exponential backoff, terminal on the cert/auth codes. */
 export const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
@@ -151,74 +174,13 @@ function resolveRenewDelay(
   ready: Ready,
 ): number {
   let delay: number;
-  if (typeof renewDelayMs === "function") {
-    delay = renewDelayMs(ready);
-  } else if (renewDelayMs !== undefined) {
-    delay = renewDelayMs;
+  if (renewDelayMs !== undefined) {
+    delay = typeof renewDelayMs === "function" ? renewDelayMs(ready) : renewDelayMs;
   } else {
     const remainingMs = Date.parse(ready.expiresAt) - Date.now();
-    delay = Number.isFinite(remainingMs) ? remainingMs / 2 : MAX_RENEW_DELAY_MS;
+    delay = Number.isFinite(remainingMs) ? remainingMs / 2 : INVALID_EXPIRY_FALLBACK_MS;
   }
-  return Math.min(Math.max(delay, 0), MAX_RENEW_DELAY_MS);
-}
-
-interface HookRelay {
-  readonly hooks: SocketHooks;
-  attach(target: SocketHooks): void;
-}
-
-/**
- * A `SocketHooks` proxy that buffers everything until the tunnel's real hooks
- * are attached: the dialer may deliver data (or even a close) before
- * `beginAttempt` has built the tunnel. Replay order: buffered data in arrival
- * order, then the error (if any), then the close (if any).
- */
-function createHookRelay(): HookRelay {
-  let target: SocketHooks | null = null;
-  const buffered: Uint8Array[] = [];
-  let bufferedError: Error | null = null;
-  let bufferedClose: { hadError: boolean } | null = null;
-
-  function replay(): void {
-    const next = target;
-    if (next === null) return;
-    for (const chunk of buffered) next.onData(chunk);
-    buffered.length = 0;
-    if (bufferedError !== null) {
-      const err = bufferedError;
-      bufferedError = null;
-      next.onError(err);
-    }
-    if (bufferedClose !== null) {
-      const { hadError } = bufferedClose;
-      bufferedClose = null;
-      next.onClose(hadError);
-    }
-  }
-
-  return {
-    hooks: {
-      onData(chunk) {
-        if (target === null) buffered.push(chunk);
-        else target.onData(chunk);
-      },
-      onDrain() {
-        target?.onDrain();
-      },
-      onClose(hadError) {
-        if (target === null) bufferedClose = { hadError };
-        else target.onClose(hadError);
-      },
-      onError(err) {
-        if (target === null) bufferedError = err;
-        else target.onError(err);
-      },
-    },
-    attach(next) {
-      target = next;
-      replay();
-    },
-  };
+  return Math.min(Math.max(delay, 0), MAX_TIMER_DELAY_MS);
 }
 
 export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession {
@@ -275,10 +237,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     phase = "handshaking";
     const controller = new AbortController();
     abortController = controller;
-    const relay = createHookRelay();
-    let socket: ByteSocket;
+    let connected: ConnectedSocket;
     try {
-      socket = (await options.dialer.dial(relay.hooks, controller.signal)).socket;
+      connected = await options.dialer.dial(controller.signal);
     } catch (err) {
       if (stopped || controller.signal.aborted) return;
       const pinMismatch = err instanceof ExclavePinError;
@@ -288,29 +249,44 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         initiatedBy: pinMismatch ? "local" : "transport",
       };
       quietly(() => handlers.onDisconnected?.(info, gen));
-      // A pin mismatch or an auth verdict will not change across attempts.
-      if (info.code === 4401 || info.code === 4402 || info.code === 4403) {
-        finishStopped();
-        return;
-      }
+      // Terminality is the policy's decision, not the session's: e.g. a pin
+      // mismatch may heal after the pin rotates, and the host may want a retry
+      // anyway. DEFAULT_RECONNECT_POLICY already returns null on the cert/auth
+      // codes, and a missing policy stops the session through this path too.
       scheduleReconnect(info);
       return;
     }
     if (stopped) {
-      socket.terminate();
+      connected.socket.terminate();
       return;
     }
-    const { tunnel, hooks } = createTunnel({
-      socket,
-      closeTimeoutMs: options.closeTimeoutMs,
-      deadWindowMs: options.deadWindowMs,
-      writer: options.writer,
-    });
-    currentTunnel = tunnel;
-    tunnel.start();
-    // Attach only after start(): the relay buffers everything that arrived
-    // during the dial and replays it in order.
-    relay.attach(hooks);
+    let tunnel: Tunnel;
+    try {
+      const { tunnel: created, hooks } = createTunnel({
+        socket: connected.socket,
+        closeTimeoutMs: options.closeTimeoutMs,
+        deadWindowMs: options.deadWindowMs,
+        writer: options.writer,
+      });
+      tunnel = created;
+      currentTunnel = created;
+      // Attach before start(): the adapter buffers inbound bytes until then,
+      // so nothing that arrived during the dial is lost.
+      connected.attach(hooks);
+      created.start();
+    } catch (err) {
+      connected.socket.terminate();
+      currentTunnel = null;
+      if (stopped || controller.signal.aborted) return;
+      const info: TunnelCloseInfo = {
+        code: 1006,
+        reason: err instanceof Error ? err.message : String(err),
+        initiatedBy: "transport",
+      };
+      quietly(() => handlers.onDisconnected?.(info, gen));
+      scheduleReconnect(info);
+      return;
+    }
     await runAttempt(tunnel, gen);
   }
 
@@ -349,11 +325,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         finishStopped();
         return;
       }
-      if (info.code === 4401 || info.code === 4402 || info.code === 4403) {
-        // The cert/auth verdicts are terminal: no attempt changes them.
-        finishStopped();
-        return;
-      }
+      // Terminality belongs to the policy, not the session: e.g. the host may
+      // reconnect after the pin rotates. scheduleReconnect stops the session
+      // when no policy is configured or the policy returns null.
       scheduleReconnect(info);
     }
 
@@ -578,7 +552,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     return stopPromise;
   }
 
-  function send(message: WireMessage): boolean {
+  function send(message: ExclaveOutboundMessage): boolean {
     if (state !== "connected" || currentTunnel === null) return false;
     if (phase !== "ready" && phase !== "draining") return false;
     if (!isOutboundAllowed("exclave", phase, message.type)) return false;

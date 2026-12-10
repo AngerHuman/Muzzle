@@ -10,6 +10,7 @@
 import { describe, expect, test } from "bun:test";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import {
+  type ConnectedSocket,
   createExclaveSession,
   DEFAULT_RECONNECT_POLICY,
   type ExclaveDialer,
@@ -24,7 +25,6 @@ import { MemorySocket, MemorySocketPair } from "./test-socket";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,
-  ByteSocket,
   CertNext,
   Drain,
   Enroll,
@@ -196,17 +196,21 @@ function makeFakeDialer(): FakeDialer {
   const attempts: FakeAttempt[] = [];
   return {
     attempts,
-    dial(hooks: SocketHooks, signal: AbortSignal): Promise<{ socket: ByteSocket }> {
+    dial(signal: AbortSignal): Promise<ConnectedSocket> {
       const pair = new MemorySocketPair();
       const hub = createTunnel({ socket: pair.socketB });
-      pair.connect(hooks, hub.hooks);
       hub.tunnel.start();
       const received: WireMessage[] = [];
       void (async () => {
         for await (const message of hub.tunnel.listen()) received.push(message);
       })();
       attempts.push({ hub: hub.tunnel, received, signal });
-      return Promise.resolve({ socket: pair.socketA });
+      return Promise.resolve({
+        socket: pair.socketA,
+        attach(clientHooks: SocketHooks) {
+          pair.connect(clientHooks, hub.hooks);
+        },
+      });
     },
   };
 }
@@ -422,13 +426,13 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("6. 4403 from the hub is terminal without consulting the policy", async () => {
-    let policyCalls = 0;
+  test("6. 4403 from the hub is terminal because the policy returns null", async () => {
+    const policyCalls: Array<{ attempt: number; code: TunnelCloseCode }> = [];
     const { session, dialer } = makeRig({
       reconnect: {
-        nextDelayMs: () => {
-          policyCalls++;
-          return 0;
+        nextDelayMs: (attempt, lastClose) => {
+          policyCalls.push({ attempt, code: lastClose.code });
+          return null;
         },
       },
     });
@@ -439,7 +443,9 @@ describe("createExclaveSession", () => {
 
     await waitFor("stopped", () => session.state === "stopped");
     expect(dialer.attempts).toHaveLength(1);
-    expect(policyCalls).toBe(0);
+    // Terminality is the policy's decision: it is consulted exactly once and
+    // its null verdict stops the session.
+    expect(policyCalls).toEqual([{ attempt: 0, code: 4403 }]);
 
     await session.stop();
   });
@@ -448,11 +454,14 @@ describe("createExclaveSession", () => {
     let dials = 0;
     let capturedSignal: AbortSignal | undefined;
     const dialer: ExclaveDialer = {
-      dial(_hooks, signal) {
+      dial(signal) {
         dials++;
         capturedSignal = signal;
-        return new Promise<{ socket: ByteSocket }>((resolve, reject) => {
-          const timer = setTimeout(() => resolve({ socket: new MemorySocket() }), 5000);
+        return new Promise<ConnectedSocket>((resolve, reject) => {
+          const timer = setTimeout(
+            () => resolve({ socket: new MemorySocket(), attach() {} }),
+            5000,
+          );
           signal.addEventListener("abort", () => {
             clearTimeout(timer);
             reject(new Error("aborted"));
@@ -490,11 +499,17 @@ describe("createExclaveSession", () => {
     expect(session.state).toBe("stopped");
   });
 
-  test("9. ExclavePinError from the dialer reports 4402 and is terminal", async () => {
+  test("9. a pin-mismatch dial failure is retried when the policy allows", async () => {
     const policyCalls: Array<{ attempt: number; code: TunnelCloseCode }> = [];
+    const fakeDialer = makeFakeDialer();
+    let dials = 0;
     const dialer: ExclaveDialer = {
-      dial: async () => {
-        throw new ExclavePinError("pin mismatch");
+      dial: (signal) => {
+        dials++;
+        // The first dial fails the pin check; the second one goes through
+        // (e.g. the host refreshed its pin between attempts).
+        if (dials === 1) return Promise.reject(new ExclavePinError("pin mismatch"));
+        return fakeDialer.dial(signal);
       },
     };
     const reconnect: ReconnectPolicy = {
@@ -506,15 +521,28 @@ describe("createExclaveSession", () => {
     const { session, calls } = makeRig({ dialer, reconnect });
     session.start();
 
-    await waitFor("stopped", () => session.state === "stopped");
-
-    expect(calls.disconnected).toHaveLength(1);
+    await waitFor("first disconnect", () => calls.disconnected.length === 1);
     expect(calls.disconnected[0]?.info.code).toBe(4402);
     expect(calls.disconnected[0]?.info.initiatedBy).toBe("local");
     expect(calls.disconnected[0]?.gen).toBe(1);
-    // A pin mismatch cannot be fixed by retrying: the policy is not consulted.
-    expect(policyCalls).toHaveLength(0);
-    expect(session.state).toBe("stopped");
+    // The policy saw the 4402 and allowed a retry; the session asked it once.
+    expect(policyCalls).toEqual([{ attempt: 0, code: 4402 }]);
+
+    // Drive the second attempt's handshake manually: hello → welcome → attest → ready.
+    await waitFor("second dial", () => fakeDialer.attempts.length === 1);
+    const attempt = attemptAt(fakeDialer, 0);
+    await waitFor("hello sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+    attempt.hub.send(makeWelcome());
+    await waitFor("attest sent", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.ATTEST),
+    );
+    attempt.hub.send(makeReady());
+    await waitFor("connected", () => session.state === "connected");
+
+    expect(dials).toBe(2);
+    expect(session.connectGen).toBe(2);
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(4402);
 
     await session.stop();
   });
@@ -598,7 +626,34 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("13. send() gates on the session state and phase", async () => {
+  test("13. auto-renew without renewDelayMs renews at half the remaining lifetime", async () => {
+    const { session, dialer, calls } = makeRig({
+      autoRenew: {
+        shouldRenew: () => true,
+        buildRenew: () => makeRenew(),
+        onCertNext: async (certNext) => {
+          calls.certNexts.push(certNext);
+        },
+      },
+    });
+    session.start();
+    // 400 ms of remaining lifetime → the default delay is ~200 ms, not 60 s.
+    const attempt = await connectToReady(
+      session,
+      dialer,
+      0,
+      makeReady(new Date(Date.now() + 400).toISOString()),
+    );
+
+    await waitFor("renew sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.RENEW));
+    attempt.hub.send(makeCertNext());
+    await waitFor("certNext dispatched", () => calls.certNexts.length === 1);
+    expect(calls.certNexts[0]).toMatchObject({ type: MESSAGE_TYPE.CERT_NEXT });
+
+    await session.stop();
+  });
+
+  test("14. send() gates on the session state and phase", async () => {
     const { session, dialer } = makeRig();
     expect(session.send(makeOp(1))).toBe(false); // idle
 
@@ -616,7 +671,7 @@ describe("createExclaveSession", () => {
     expect(session.send(makeOp(2))).toBe(false); // stopped
   });
 
-  test("14. throwing handlers never break the session", async () => {
+  test("15. throwing handlers never break the session", async () => {
     let welcomes = 0;
     let readys = 0;
     const { session, dialer } = makeRig(
@@ -649,7 +704,7 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("15. DEFAULT_RECONNECT_POLICY: exponential backoff, capped, null on terminal codes", () => {
+  test("16. DEFAULT_RECONNECT_POLICY: exponential backoff, capped, null on terminal codes", () => {
     const closeInfo = (code: TunnelCloseCode): TunnelCloseInfo => ({
       code,
       reason: "x",
@@ -665,7 +720,7 @@ describe("createExclaveSession", () => {
     expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(0, closeInfo(4403))).toBeNull();
   });
 
-  test("16. a throwing buildHello closes the attempt instead of leaking a rejection", async () => {
+  test("17. a throwing buildHello closes the attempt instead of leaking a rejection", async () => {
     const { session, dialer, calls } = makeRig({
       buildHello: () => {
         throw new Error("no hello");
@@ -682,7 +737,7 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("17. an enrollment session rejects a welcome", async () => {
+  test("18. an enrollment session rejects a welcome", async () => {
     const { session, dialer, calls } = makeRig({ enroll: () => makeEnroll() });
     session.start();
     await waitFor("dial attempt", () => dialer.attempts.length === 1);
@@ -701,7 +756,7 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("18. a non-enrollment session rejects an unexpected enrollResult", async () => {
+  test("19. a non-enrollment session rejects an unexpected enrollResult", async () => {
     const { session, dialer, calls } = makeRig();
     session.start();
     await waitFor("dial attempt", () => dialer.attempts.length === 1);
@@ -717,7 +772,7 @@ describe("createExclaveSession", () => {
     await session.stop();
   });
 
-  test("19. stop() during the handshake does not reconnect", async () => {
+  test("20. stop() during the handshake does not reconnect", async () => {
     const { session, dialer, calls } = makeRig({ reconnect: { nextDelayMs: () => 0 } });
     session.start();
     await waitFor("dial attempt", () => dialer.attempts.length === 1);
@@ -731,40 +786,6 @@ describe("createExclaveSession", () => {
     expect(dialer.attempts).toHaveLength(1);
     expect(calls.disconnected).toHaveLength(1);
     expect(calls.disconnected[0]?.info.code).toBe(1000);
-  });
-
-  test("20. data that arrives during the dial is replayed after start", async () => {
-    const attempts: Array<{ hub: Tunnel; received: WireMessage[] }> = [];
-    const dialer: ExclaveDialer = {
-      dial(hooks) {
-        const pair = new MemorySocketPair();
-        const hub = createTunnel({ socket: pair.socketB });
-        pair.connect(hooks, hub.hooks);
-        hub.tunnel.start();
-        const received: WireMessage[] = [];
-        void (async () => {
-          for await (const message of hub.tunnel.listen()) received.push(message);
-        })();
-        // Sent before the session has created its tunnel: the relay must hold
-        // it and replay it after start, or it would be lost.
-        hub.tunnel.send(makeWelcome());
-        attempts.push({ hub: hub.tunnel, received });
-        return Promise.resolve({ socket: pair.socketA });
-      },
-    };
-    const { session, calls } = makeRig({ dialer });
-    session.start();
-
-    await waitFor("the buffered welcome is handled", () => calls.welcomes.length === 1);
-    const first = attempts[0];
-    if (first === undefined) throw new Error("no dial attempt");
-    await waitFor("attest sent", () => first.received.some((m) => m.type === MESSAGE_TYPE.ATTEST));
-
-    first.hub.send(makeReady());
-    await waitFor("connected", () => session.state === "connected");
-    expect(session.connectGen).toBe(1);
-
-    await session.stop();
   });
 
   test("21. a slow handler delays the next attempt, then its deadline still fires", async () => {

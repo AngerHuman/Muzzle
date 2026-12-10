@@ -44,6 +44,7 @@ import type {
   OpResult,
   Ready,
   Renew,
+  SocketHooks,
   Tunnel,
   TunnelCloseInfo,
   Welcome,
@@ -202,27 +203,36 @@ function createLink(): Link {
     },
   };
   const dialer: ExclaveDialer = {
-    async dial(hooks) {
+    async dial() {
       dials++;
       const pair = new MemorySocketPair();
-      let wired!: () => void;
-      const wiredPromise = new Promise<void>((resolve) => {
-        wired = resolve;
+      let hubHooks: SocketHooks | null = null;
+      let hubAttached!: () => void;
+      const hubAttachedPromise = new Promise<void>((resolve) => {
+        hubAttached = resolve;
       });
       const accepted: AcceptedSocket = {
         socket: pair.socketB,
         peer: { fingerprint: `fp-${dials}` },
-        attach(hubHooks) {
-          pair.connect(hooks, hubHooks);
-          wired();
+        attach(hooks) {
+          hubHooks = hooks;
+          hubAttached();
         },
       };
       onAccepted?.(accepted);
-      // The hub side must be wired before the session starts writing:
-      // MemorySocket drops data on a socket that has no hooks yet, and the
-      // HELLO would be lost.
-      await wiredPromise;
-      return { socket: pair.socketA };
+      // Only the hub's attach must have happened when the dial resolves:
+      // MemorySocket drops data on a socket that has no hooks yet, so the
+      // HELLO would be lost otherwise. The client's attach comes later — the
+      // session calls it after the dial returns, once it built the tunnel —
+      // so waiting for both here would deadlock.
+      await hubAttachedPromise;
+      return {
+        socket: pair.socketA,
+        attach(clientHooks) {
+          if (hubHooks === null) throw new Error("hub attached after client");
+          pair.connect(clientHooks, hubHooks);
+        },
+      };
     },
   };
   return {
