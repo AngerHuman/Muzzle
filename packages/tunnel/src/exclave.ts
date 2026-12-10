@@ -180,6 +180,9 @@ function resolveRenewDelay(
     const remainingMs = Date.parse(ready.expiresAt) - Date.now();
     delay = Number.isFinite(remainingMs) ? remainingMs / 2 : INVALID_EXPIRY_FALLBACK_MS;
   }
+  // An explicit function may still return NaN/Infinity; never hand that to
+  // setTimeout, which treats it as an immediate timer.
+  if (!Number.isFinite(delay)) delay = INVALID_EXPIRY_FALLBACK_MS;
   return Math.min(Math.max(delay, 0), MAX_TIMER_DELAY_MS);
 }
 
@@ -220,6 +223,13 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     setState("stopped");
   }
 
+  function clearHandshakeTimer(): void {
+    if (handshakeTimer !== undefined) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = undefined;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Attempts
   // ---------------------------------------------------------------------------
@@ -237,11 +247,38 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     phase = "handshaking";
     const controller = new AbortController();
     abortController = controller;
+    /**
+     * True when the deadline fired before a tunnel existed. The dial cannot
+     * be cancelled for real if the adapter ignores the abort, so a late
+     * `dial` result is terminated instead of joined to a dead attempt.
+     */
+    let abandoned = false;
+    let attemptTunnel: Tunnel | null = null;
+    // One host-owned deadline for the whole attempt: dial + handshake. A
+    // dialer that never settles must not leave the session connecting forever.
+    handshakeTimer = setTimeout(() => {
+      if (gen !== connectGen || phase !== "handshaking") return;
+      handshakeTimer = undefined;
+      abandoned = true;
+      controller.abort();
+      if (attemptTunnel !== null) {
+        attemptTunnel.close(4408, "handshake timeout");
+        return;
+      }
+      const info: TunnelCloseInfo = {
+        code: 4408,
+        reason: "handshake timeout",
+        initiatedBy: "local",
+      };
+      quietly(() => handlers.onDisconnected?.(info, gen));
+      scheduleReconnect(info);
+    }, handshakeTimeoutMs);
     let connected: ConnectedSocket;
     try {
       connected = await options.dialer.dial(controller.signal);
     } catch (err) {
       if (stopped || controller.signal.aborted) return;
+      if (gen === connectGen) clearHandshakeTimer();
       const pinMismatch = err instanceof ExclavePinError;
       const info: TunnelCloseInfo = {
         code: pinMismatch ? 4402 : 1006,
@@ -256,7 +293,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       scheduleReconnect(info);
       return;
     }
-    if (stopped) {
+    if (stopped || abandoned || gen !== connectGen) {
       connected.socket.terminate();
       return;
     }
@@ -266,9 +303,12 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         socket: connected.socket,
         closeTimeoutMs: options.closeTimeoutMs,
         deadWindowMs: options.deadWindowMs,
+        heartbeatMs: options.heartbeatMs,
+        inboundQueueBytes: options.inboundQueueBytes,
         writer: options.writer,
       });
       tunnel = created;
+      attemptTunnel = created;
       currentTunnel = created;
       // Attach before start(): the adapter buffers inbound bytes until then,
       // so nothing that arrived during the dial is lost.
@@ -278,6 +318,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       connected.socket.terminate();
       currentTunnel = null;
       if (stopped || controller.signal.aborted) return;
+      if (gen === connectGen) clearHandshakeTimer();
       const info: TunnelCloseInfo = {
         code: 1006,
         reason: err instanceof Error ? err.message : String(err),
@@ -299,12 +340,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
      */
     let handshakeStep: "await_welcome" | "await_ready" = "await_welcome";
 
-    handshakeTimer = setTimeout(() => {
-      if (gen === connectGen && phase === "handshaking") {
-        tunnel.close(4408, "handshake timeout");
-      }
-    }, handshakeTimeoutMs);
-
     let cleanedUp = false;
     /** Runs exactly once, on the single terminal close of this tunnel. */
     function cleanup(info: TunnelCloseInfo): void {
@@ -312,10 +347,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       cleanedUp = true;
       if (gen !== connectGen) return;
       currentTunnel = null;
-      if (handshakeTimer !== undefined) {
-        clearTimeout(handshakeTimer);
-        handshakeTimer = undefined;
-      }
+      clearHandshakeTimer();
       if (renewTimer !== undefined) {
         clearTimeout(renewTimer);
         renewTimer = undefined;
@@ -380,10 +412,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
               tunnel.close(1002, "ready_unexpected");
               break;
             }
-            if (handshakeTimer !== undefined) {
-              clearTimeout(handshakeTimer);
-              handshakeTimer = undefined;
-            }
+            clearHandshakeTimer();
             phase = "ready";
             setState("connected");
             attempt = 0;
@@ -450,10 +479,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       // Cleanup waits for the loop to drain: a final ERROR/RESULT queued
       // before the close must reach its handler before onDisconnected.
       if (gen === connectGen) {
-        if (handshakeTimer !== undefined) {
-          clearTimeout(handshakeTimer);
-          handshakeTimer = undefined;
-        }
+        clearHandshakeTimer();
         if (renewTimer !== undefined) {
           clearTimeout(renewTimer);
           renewTimer = undefined;
@@ -535,10 +561,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       stopPromise = (async () => {
         stopped = true;
         if (backoffTimer !== undefined) clearTimeout(backoffTimer);
-        if (handshakeTimer !== undefined) clearTimeout(handshakeTimer);
+        clearHandshakeTimer();
         if (renewTimer !== undefined) clearTimeout(renewTimer);
         backoffTimer = undefined;
-        handshakeTimer = undefined;
         renewTimer = undefined;
         abortController?.abort();
         // A dial in flight without a tunnel needs nothing else: abort and stop.

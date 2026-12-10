@@ -1003,9 +1003,10 @@ describe("createHubServer", () => {
     client.send(makeOp(1));
     await waitFor("the first op starts", () => started.length === 1);
     client.send(makeOp(2)); // accepted but queued: the inflight window is full
-    // The phase flip is synchronous but delivery is not: let the read loop
-    // accept op 2 while the phase is still `ready`.
-    await sleep(20);
+    // FIFO sync point: once the ack is processed, op 2 has certainly been
+    // accepted by the read loop, so the following drain cannot race it.
+    client.send({ type: MESSAGE_TYPE.EVENT_ACK, eventId: 99 });
+    await waitFor("the ack passed op 2", () => hub.counters.onEventAck === 1);
 
     expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "shutdown" })).toBe(true);
     await waitFor("the client sees DRAIN", () =>
@@ -1082,6 +1083,43 @@ describe("createHubServer", () => {
     expect(hub.counters.onOp).toBe(2); // op 3 was refused at the door
     await sleep(20);
     expect(started).toEqual([1, 2]); // op 3 never dispatches
+
+    await teardown(hub);
+  });
+
+  test("26. maxQueuedOps: 0 still dispatches while a slot is free", async () => {
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 2 }) }),
+      },
+      server: { maxQueuedOps: 0 },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    client.send(makeOp(2));
+
+    await waitFor("both ops dispatch", () => hub.counters.onOp === 2);
+    expect(conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR)).toBe(false);
+    expect(client.state).toBe("open");
+
+    await teardown(hub);
+  });
+
+  test("27. an unsolicited drainAck in ready is a protocol error", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeDrainAck());
+
+    const info = await client.closed;
+    expect(info.code).toBe(1002);
+    expect(info.reason).toBe("drain_ack_unexpected");
+    expect(hub.counters.onDrainAck).toBe(0);
 
     await teardown(hub);
   });

@@ -149,10 +149,6 @@ export interface HubServerOptions extends TunnelTimingOptions {
    * Default `max(16, maxInflight * 4)`, where `maxInflight` is the welcome value.
    */
   maxQueuedOps?: number;
-  /** Kernel keepalive interval, forwarded to `createTunnel` (kernel default). */
-  heartbeatMs?: number;
-  /** Inbound buffer cap in bytes, forwarded to `createTunnel` (kernel default). */
-  inboundQueueBytes?: number;
   writer?: WriterOptions;
 }
 
@@ -556,9 +552,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
           }
           // Bounded queue: a peer faster than a slow port must not grow the
           // queue without limit. `maxInflight` is already the welcome value
-          // here (an OP cannot arrive before READY).
+          // here (an OP cannot arrive before READY). A free slot dispatches
+          // immediately, so `maxQueuedOps: 0` means "never queue", not
+          // "reject everything".
           const queuedOpLimit = options.maxQueuedOps ?? Math.max(16, maxInflight * 4);
-          if (opQueue.length >= queuedOpLimit) {
+          if (inflight >= maxInflight && opQueue.length >= queuedOpLimit) {
             tunnel.send({
               type: MESSAGE_TYPE.ERROR,
               opId: msg.opId,
@@ -586,6 +584,12 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.DRAIN_ACK: {
+          // An ack is only meaningful after this hub sent DRAIN; accepting it
+          // in ready would let a peer close a healthy tunnel.
+          if (phaseState.phase !== "draining") {
+            tunnel.close(1002, "drain_ack_unexpected");
+            break readLoop;
+          }
           try {
             ops.onDrainAck?.(exclaveId, msg);
           } catch {
