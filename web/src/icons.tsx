@@ -23,7 +23,6 @@ export type IconName =
   | "shield"
   | "terminal"
   | "trash"
-  | "vault"
   | "x";
 
 /**
@@ -111,12 +110,6 @@ const ICONS: Record<
     ],
   },
   x: { circles: [], paths: ["M6 6l12 12", "M18 6 6 18"] },
-  // A vault door: the body, the dial and its handle, and the latch dot.
-  vault: {
-    circles: [[12, 12, 3.2]],
-    rects: [[3.5, 4.5, 17, 15, 2.5]],
-    paths: ["M12 12h4.3", "M6.9 16.9h.01"],
-  },
 };
 
 function iconBody(name: IconName): ReactNode {

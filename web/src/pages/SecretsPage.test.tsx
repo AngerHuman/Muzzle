@@ -146,7 +146,7 @@ describe("SecretsPage local secrets", () => {
 });
 
 describe("SecretsPage identity icons", () => {
-  test("local and bound secrets get different identity icons", async () => {
+  test("every row is a key; the bound tile carries the provenance mark", async () => {
     stubSecrets([localSecret(), boundSecret()]);
     const { container } = await renderPage();
 
@@ -154,9 +154,13 @@ describe("SecretsPage identity icons", () => {
     const localIcon = rows[0]?.querySelector<HTMLElement>(".secret-cell__icon");
     const boundIcon = rows[1]?.querySelector<HTMLElement>(".secret-cell__icon");
 
-    // The vault glyph is the one with a rectangular body; the key glyph has none.
-    expect(localIcon?.querySelector("rect")).toBeNull();
-    expect(boundIcon?.querySelector("rect")).not.toBeNull();
+    // The shape says "secret" on every row; only the tile class differs.
+    for (const icon of [localIcon, boundIcon]) {
+      expect(icon?.querySelector("rect")).toBeNull();
+      expect(icon?.querySelector("svg")).not.toBeNull();
+    }
+    expect(localIcon?.classList.contains("secret-cell__icon--bound")).toBe(false);
+    expect(boundIcon?.classList.contains("secret-cell__icon--bound")).toBe(true);
     expect(localIcon?.getAttribute("title")).toBe("Stored locally in the vault");
     expect(boundIcon?.getAttribute("title")).toBe("Synced from the home-vault source");
   });
@@ -167,7 +171,7 @@ describe("SecretsPage identity icons", () => {
 
     const icon = container.querySelector<HTMLElement>(".secret-cell__icon");
     expect(icon?.getAttribute("title")).toBe("Synced from an external source");
-    expect(icon?.querySelector("rect")).not.toBeNull();
+    expect(icon?.classList.contains("secret-cell__icon--bound")).toBe(true);
   });
 });
 

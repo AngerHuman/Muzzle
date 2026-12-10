@@ -443,16 +443,20 @@ function rowSubtitle(secret: SecretRecord): string {
  * upstream state that changes what the row means. A bound row never renders a
  * payload: the browser receives presence, not values.
  *
- * The icon tells the two origins apart at a glance: a key for a secret stored
- * locally, a vault for one synced from an external source.
+ * The glyph is a key on every row — a secret is a secret wherever it lives.
+ * The origin shows on the tile instead (the status-pill language): a bound
+ * row's tile takes the violet tint and the violet glyph, local rows stay grey.
  */
 function SecretIdentity({ secret }: { secret: SecretRecord }) {
   const bound = isBoundSecret(secret);
 
   return (
     <div className="secret-cell">
-      <span className="secret-cell__icon" title={originTitle(secret)}>
-        <Icon name={bound ? "vault" : "key"} size={16} />
+      <span
+        className={bound ? "secret-cell__icon secret-cell__icon--bound" : "secret-cell__icon"}
+        title={originTitle(secret)}
+      >
+        <Icon name="key" size={16} />
       </span>
       <span className="secret-cell__copy">
         <span className="secret-cell__key">

@@ -28,7 +28,6 @@ const ALL_NAMES: IconName[] = [
   "shield",
   "terminal",
   "trash",
-  "vault",
   "x",
 ];
 
@@ -60,7 +59,6 @@ const EXPECTED_SHAPES: Record<IconName, { circles: number; rects: number; paths:
   shield: { circles: 0, rects: 0, paths: 2 },
   terminal: { circles: 0, rects: 1, paths: 2 },
   trash: { circles: 0, rects: 0, paths: 5 },
-  vault: { circles: 1, rects: 1, paths: 2 },
   x: { circles: 0, rects: 0, paths: 2 },
 };
 
