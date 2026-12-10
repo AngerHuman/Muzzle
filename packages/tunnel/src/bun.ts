@@ -20,6 +20,8 @@ import type { AcceptedSocket, HubListener, PeerIdentity } from "./hub";
 import type { ByteSocket, SocketHooks } from "./types";
 
 const DEFAULT_HOSTNAME = "127.0.0.1";
+/** Cap on bytes held before `attach`; a peer cannot make the adapter buffer forever. */
+const MAX_PRE_ATTACH_BYTES = 1 << 20;
 
 /** Lowercase hex, no colons — the form hosts embed as a pin. */
 function normalizeFingerprint(fingerprint: string): string {
@@ -58,8 +60,9 @@ function matchesPins(
 class BunByteSocket implements ByteSocket {
   private target: SocketHooks | null = null;
   private readonly buffered: Uint8Array[] = [];
+  private bufferedBytes = 0;
   private bufferedError: Error | null = null;
-  private bufferedClose = false;
+  private bufferedClose: { hadError: boolean } | null = null;
   private closed = false;
 
   constructor(private readonly socket: Bun.Socket<undefined>) {}
@@ -93,22 +96,40 @@ class BunByteSocket implements ByteSocket {
     this.target = hooks;
     for (const chunk of this.buffered) hooks.onData(chunk);
     this.buffered.length = 0;
+    this.bufferedBytes = 0;
     if (this.bufferedError !== null) {
       const err = this.bufferedError;
       this.bufferedError = null;
       hooks.onError(err);
     }
-    if (this.bufferedClose) {
-      this.bufferedClose = false;
-      hooks.onClose(false);
+    if (this.bufferedClose !== null) {
+      const { hadError } = this.bufferedClose;
+      this.bufferedClose = null;
+      hooks.onClose(hadError);
     }
   }
 
   receive(data: Uint8Array): void {
-    if (this.target !== null) this.target.onData(data);
+    if (this.target !== null) {
+      this.target.onData(data);
+      return;
+    }
     // Bun may reuse the underlying buffer after the callback; a chunk that
     // waits for `attach` must own its bytes.
-    else this.buffered.push(data.slice());
+    if (this.bufferedBytes + data.length > MAX_PRE_ATTACH_BYTES) {
+      this.buffered.length = 0;
+      this.bufferedBytes = 0;
+      this.closed = true;
+      this.bufferedClose = { hadError: true };
+      try {
+        this.socket.terminate();
+      } catch {
+        // Already gone.
+      }
+      return;
+    }
+    this.buffered.push(data.slice());
+    this.bufferedBytes += data.length;
   }
 
   drained(): void {
@@ -119,7 +140,7 @@ class BunByteSocket implements ByteSocket {
     if (this.closed) return;
     this.closed = true;
     if (this.target !== null) this.target.onClose(hadError);
-    else this.bufferedClose = true;
+    else this.bufferedClose = { hadError };
   }
 
   errored(err: Error): void {
@@ -171,6 +192,11 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
       return server?.port ?? null;
     },
     async listen(onAccepted) {
+      // The server default is to verify client certificates; a host that
+      // deliberately sets `rejectUnauthorized: false` (the ENROLL path with an
+      // as-yet-unknown self-signed client cert) keeps the peer, error and all.
+      const enforceClientChain = options.tls?.rejectUnauthorized !== false;
+
       function publish(socket: Bun.Socket<undefined>, adapter: BunByteSocket): void {
         if (published.has(socket)) return;
         published.add(socket);
@@ -200,9 +226,10 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
             const adapter = connections.get(socket);
             if (adapter === undefined) return;
             // Bun can report `success: true` together with a non-null
-            // authorization error (for example an untrusted client cert);
-            // mTLS must not publish such a peer.
-            if (!success || authorizationError !== null) {
+            // authorization error (for example an untrusted client cert).
+            // With verification enabled that must never be published; with
+            // `rejectUnauthorized: false` the hub's auth port decides.
+            if (!success || (enforceClientChain && authorizationError !== null)) {
               socket.terminate();
               return;
             }
@@ -214,11 +241,11 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
           drain(socket) {
             connections.get(socket)?.drained();
           },
-          close(socket) {
+          close(socket, error) {
             const adapter = connections.get(socket);
             connections.delete(socket);
             published.delete(socket);
-            adapter?.closedByPeer(false);
+            adapter?.closedByPeer(error !== undefined);
           },
           error(socket, error) {
             connections.get(socket)?.errored(error);
@@ -270,6 +297,8 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
             ? { rejectUnauthorized: false }
             : {}),
         };
+  // A pin replaces chain verification only when the host did not ask for it.
+  const enforceChain = tls?.rejectUnauthorized !== false;
 
   return {
     async dial(signal: AbortSignal): Promise<ConnectedSocket> {
@@ -298,6 +327,15 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
       const abortPromise = new Promise<never>((_, reject) => {
         rejectAbort = reject;
       });
+
+      /** A socket that dies mid-handshake must not hang the handshake wait. */
+      const failHandshake = (error: Error): void => {
+        if (!useTls || handshakeSettled) return;
+        handshakeSettled = true;
+        handshakeOk = false;
+        handshakeError = error;
+        settleHandshake?.();
+      };
 
       try {
         const connecting = Bun.connect({
@@ -331,10 +369,12 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
             drain() {
               adapter?.drained();
             },
-            close() {
-              adapter?.closedByPeer(false);
+            close(_socket, error) {
+              failHandshake(error ?? new Error("socket closed during TLS handshake"));
+              adapter?.closedByPeer(error !== undefined);
             },
             error(_socket, error) {
+              failHandshake(error);
               adapter?.errored(error);
             },
           },
@@ -350,6 +390,12 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
         if (aborted || signal.aborted) throw new Error("dial aborted");
         if (useTls && !handshakeOk) {
           throw handshakeError ?? new Error("TLS handshake failed");
+        }
+        // `success: true` with an authorization error means Bun accepted a
+        // chain it could not verify. With verification enabled that is fatal;
+        // with `rejectUnauthorized: false` the pin (or the host) owns identity.
+        if (useTls && enforceChain && handshakeError !== null) {
+          throw handshakeError;
         }
         if (pinMismatch) {
           throw new ExclavePinError("TLS certificate pin mismatch");
