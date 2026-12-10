@@ -824,10 +824,13 @@ describe("createHubServer", () => {
     client.send(makeDrainAck());
     await waitFor("the drain ack runs too", () => hub.counters.onDrainAck === 1);
 
+    // The drain ack no longer closes on its own while an op is inflight:
+    // the close is deferred until the gated op settles.
+    release();
     const info = await client.closed;
     expect(info.code).toBe(1000);
+    expect(info.reason).toBe("drained");
 
-    release();
     await teardown(hub);
   });
 
@@ -964,6 +967,121 @@ describe("createHubServer", () => {
     expect(hub.server.tunnels.size).toBe(0);
     expect(conn.client).toBeUndefined();
     expect(hub.admittedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("24. DRAIN_ACK defers the close until inflight and queued ops settle", async () => {
+    const started: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 1 }) }),
+      },
+      ops: {
+        onOp: (_id, tunnel, op) => {
+          started.push(op.opId);
+          // The port answers with a RESULT before the op settles: the result
+          // must reach the peer even though the tunnel is draining.
+          tunnel.send({
+            type: MESSAGE_TYPE.RESULT,
+            opId: op.opId,
+            result: { ok: true },
+            durationMs: 0,
+          });
+          return op.opId === 1 ? gate : Promise.resolve();
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    await waitFor("the first op starts", () => started.length === 1);
+    client.send(makeOp(2)); // accepted but queued: the inflight window is full
+    // The phase flip is synchronous but delivery is not: let the read loop
+    // accept op 2 while the phase is still `ready`.
+    await sleep(20);
+
+    expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "shutdown" })).toBe(true);
+    await waitFor("the client sees DRAIN", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.DRAIN),
+    );
+
+    client.send(makeDrainAck());
+    await waitFor("the drain ack runs while op 1 is gated", () => hub.counters.onDrainAck === 1);
+
+    // The ack alone must not close: op 1 is inflight and op 2 is queued.
+    expect(client.state).toBe("open");
+    expect(hub.server.getTunnel("exclave-1")).toBeDefined();
+    expect(hub.closedCalls).toHaveLength(0);
+    expect(started).toEqual([1]);
+    // The gated op's RESULT already went out.
+    expect(conn.received.some((m) => m.type === MESSAGE_TYPE.RESULT && m.opId === 1)).toBe(true);
+
+    // Op 1 settles: op 2 (accepted before the drain) is dispatched, and only
+    // once it settles does the deferred close happen.
+    release();
+    await waitFor("the queued op starts", () => started.length === 2);
+    const info = await client.closed;
+    expect(info.code).toBe(1000);
+    expect(info.reason).toBe("drained");
+    expect(info.initiatedBy).toBe("peer");
+    expect(conn.received.some((m) => m.type === MESSAGE_TYPE.RESULT && m.opId === 2)).toBe(true);
+    await waitFor("the close notification", () => hub.closedCalls.length === 1);
+
+    await teardown(hub);
+  });
+
+  test("25. a full op queue answers with a retryable overloaded error", async () => {
+    const started: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 1 }) }),
+      },
+      ops: {
+        onOp: (_id, _tunnel, op) => {
+          started.push(op.opId);
+          return op.opId === 1 ? gate : Promise.resolve();
+        },
+      },
+      server: { maxQueuedOps: 1 },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    await waitFor("the first op starts", () => started.length === 1);
+
+    client.send(makeOp(2)); // fits the cap of one: queued behind op 1
+    client.send(makeOp(3)); // queue full: overloaded, never dispatched
+
+    await waitFor("the overloaded error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 3),
+    );
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR && m.opId === 3)).toMatchObject({
+      opId: 3,
+      code: "overloaded",
+      message: "op queue is full",
+      retryable: true,
+    });
+    expect(hub.counters.onOp).toBe(1); // only op 1 reached the port
+    expect(client.state).toBe("open");
+
+    release();
+    await waitFor("the queued op starts once the slot frees", () => started.length === 2);
+    expect(hub.counters.onOp).toBe(2); // op 3 was refused at the door
+    await sleep(20);
+    expect(started).toEqual([1, 2]); // op 3 never dispatches
 
     await teardown(hub);
   });
