@@ -64,7 +64,7 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 5. На Step 0 объявл
 | транспортное состояние `idle/open/closing/closed`                      | kernel                                                       |
 | фаза протокола `handshaking/ready/draining`                            | **хост**                                                     |
 | порядок `hello → welcome → attest → ready`                             | **хост** (`ExclaveSession` инициирует, `HubServer` отвечает) |
-| whitelist сообщений по фазе                                            | **хост**, таблицы — в `@muzzle/wire` (Step 2)                |
+| whitelist сообщений по фазе                                            | **хост**, единая таблица — `packages/tunnel/src/phases.ts`    |
 | диспатч сообщений в операции/события/порты                             | **хост**                                                     |
 | dial / TLS pin / connectGen / reconnect / auto-renew                   | exclave host                                                 |
 | listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                     |
@@ -73,7 +73,7 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 
 ## Wire-контракт v2 (kernel view)
 
-Полный реестр и схемы тел — `@muzzle/wire` (Step 1); фазовые таблицы — Step 2. Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
+Полный реестр и схемы тел — `@muzzle/wire` (Step 1); фазовые таблицы — `packages/tunnel/src/phases.ts` (Step 4), не в кодеке. Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
 
 Фиксированный хедер — 10 байт, big-endian, в **каждом** кадре:
 
@@ -142,12 +142,14 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 Сигнатуры здесь не дублируются — они живут в коде:
 
 - **Ядро** — [`types.ts`](../../packages/tunnel/src/types.ts) и [`tunnel.ts`](../../packages/tunnel/src/tunnel.ts): `createTunnel`, `Tunnel`, `TunnelOptions`, `TunnelHandle`, `ByteSocket`, `SocketHooks`, `TunnelCloseCode`, `TunnelCloseInfo`, `TunnelState`.
-- **Exclave-хост** — [`exclave.ts`](../../packages/tunnel/src/exclave.ts): `createExclaveSession`, `ExclaveSession`, порты `ExclaveDialer` и `ReconnectPolicy`.
-- **Hub-хост** — [`hub.ts`](../../packages/tunnel/src/hub.ts): `createHubServer`, `HubServer`, порты `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`.
+- **Exclave-хост** — [`exclave.ts`](../../packages/tunnel/src/exclave.ts): `createExclaveSession`, `ExclaveSession` (включая `phase`), порты `ExclaveDialer` и `ReconnectPolicy`, `ExclavePinError`, `DEFAULT_RECONNECT_POLICY`.
+- **Hub-хост** — [`hub.ts`](../../packages/tunnel/src/hub.ts): `createHubServer`, `HubServer` (включая `drain`), порты `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`.
 
 Решения по форме API — только то, чего не видно из типов:
 
 - **Наружу — пять членов API:** `send`, `listen`, `state`, `close` — рабочие; `start` и `closed` — вспомогательные. Метода на операцию протокола нет: операция — тип сообщения, роль — у хоста.
+- **У хостов ровно один протокольный метод — `HubServer.drain()`.** Остальное (включая `hello`/`welcome`/`attest`/`ready`, `renew`, ack'и) хост отправляет через `send` или автоматически внутри handshake/dispatch. `drain` существует потому, что только hub владеет фазой и таймером дедлайна.
+- **Транспортный шов симметричен.** `HubListener` отдаёт `AcceptedSocket { socket, attach }`, `ExclaveDialer.dial(signal)` возвращает `ConnectedSocket { socket, attach }`. Хост создаёт `Tunnel`, вызывает `attach(hooks)` и только потом `tunnel.start()`; адаптер обязан не доставлять входящие байты до `attach` (буферизовать). Никакого relay в сессии нет.
 - **`send(message)`, а не набор методов.** Отправитель — хост — знает, какое сообщение шлёт; kernel не должен иметь по методу на каждую операцию протокола. `send` возвращает `boolean`, потому что «сокет уже мёртв / переполнен backlog» — единственное, что kernel может сообщить отправителю синхронно.
 - **`listen()` — async iterator, а не колбэк.** Один потребитель, `for await`, естественное завершение при close, отсутствие `onMessage`-регистрации и гонки «данные пришли раньше, чем подписались». Второй одновременный потребитель — ошибка программиста.
 - **Close-инфо — через `closed: Promise<TunnelCloseInfo>`.** Кто хочет узнать код и причину — ждёт промис; кто не хочет — не подписывается. Раньше это был `AbortSignal`, который нёс только «закрыто», без кода.
@@ -191,7 +193,7 @@ idle → open → closing → closed
 
 Ядро отдаёт сообщения по одному и не решает за хоста, сколько обработчиков может идти одновременно. Политика должна быть выбрана явно:
 
-- **`op` — spawn без await, с учётом в `maxInflight`** (из `welcome.limits`). При достижении лимита цикл ждёт завершения одного обработчика, прежде чем взять следующее сообщение. Ответы коррелируются по `opId`; порядок ответов не гарантируется.
+- **`op` — очередь + отдельный dispatcher под `maxInflight`** (из `welcome.limits`). Read loop не ждёт слота: он кладёт `op` в очередь и продолжает читать, поэтому `eventAck`/`drainAck`/`renew` не стоят за тяжёлым обработчиком. Очередь ограничена `maxQueuedOps` (default `max(16, maxInflight × 4)`); переполнение — retryable `error { code: "overloaded" }`, а не рост памяти. Ответы коррелируются по `opId`; порядок ответов не гарантируется.
 - **`eventAck`, `drain`, `drainAck` — инлайн.** Это дешёвые обновления состояния; они не должны стоять в очереди за тяжёлым `op` (для sudo `event.revoke` обязан срабатывать сразу).
 - **`bye`, `ping`, `pong` — ядро, до очереди.** Keepalive и закрытие не блокируются доменом никогда.
 
@@ -202,24 +204,27 @@ idle → open → closing → closed
 ```
 idle → connecting → connected → backoff → connecting → …
          │             │           │
-         └─────────────┴───────────┴──→ stopped  (stop(), 4401/4402/4403, policy → null)
+         └─────────────┴───────────┴──→ stopped  (stop(), policy → null)
 ```
 
 - `connecting` — сессия вызвала `dialer.dial`; `connectGen` уже увеличен, `currentTunnel` ещё `null`.
 - `connected` — handshake дошёл до `ready`; фаер `onConnected(tunnel, ready, gen)`; запускается auto-renew, если `shouldRenew(ready)`.
-- `backoff` — туннель закрылся; `onDisconnected(info, gen)`, затем `reconnect.nextDelayMs(attempt, info)`. `null` (например, `4401`/`4403`) — реконнект запрещён, переход в `stopped`.
+- `backoff` — туннель закрылся; `onDisconnected(info, gen)`, затем `reconnect.nextDelayMs(attempt, info)`. `null` — реконнект запрещён, переход в `stopped`.
 - `stopped` — сессия больше не поднимается; `stop()` идемпотентен.
-- auto-renew живёт внутри одной попытки: `send(renew)` на текущем туннеле, `onCertNext` сохраняет следующий сертификат, новое соединение не открывается.
+- Терминальность `4401`/`4402`/`4403` решает **политика**, а не сессия: `DEFAULT_RECONNECT_POLICY` возвращает на них `null`, но хост может, например, переподключиться после смены pin'а. Политики нет — реконнекта нет.
+- Cleanup выполняется после того, как read loop дочитал очередь: финальный `error`/`enrollResult` доходит до handler'а **до** `onDisconnected`, и попытки не накладываются друг на друга.
+- auto-renew живёт внутри одной попытки: `send(renew)` на текущем туннеле, `onCertNext` сохраняет следующий сертификат, новое соединение не открывается. Default-задержка — половина остатка до `ready.expiresAt` (верхняя граница — 32-битный таймер), один renew на попытку.
 
 ## Hub slot arbitration
 
 1. `listener.listen(onAccepted)` → `accepted.attach(hooks)`;
-2. `auth.resolvePeer(peer)` → `exclaveId`; отказ — close до создания туннеля (zero-state);
+2. `auth.resolvePeer(peer)` → `exclaveId`; отказ — close до создания туннеля (zero-state). `exclaveId: null` означает «сертификат ещё неизвестен»: такое соединение обслуживает только `ENROLL` (при наличии `onEnroll`), иначе terminate до `createTunnel`;
 3. `createTunnel({ socket, … })` → `tunnel.start()` → цикл `for await` на туннеле → `auth.onHello` / `auth.onAttest`;
 4. `admit()`: если для `exclaveId` нет живого туннеля — запись в `tunnels`, `notify.onAdmitted`; если есть — `slotPolicy`:
    - `"evict-old"` — старый `close(4410, "superseded")`, `notify.onEvicted(old, new)`, новый admitted;
-   - `"reject-new"` — новый `close(4409, …)`, живой туннель не трогается.
-5. `tunnel.closed` резолвится — удаление из `tunnels` (только если это всё ещё admitted-туннель этого exclave) и `notify.onClosed`. Отклонённый handshake до `admit()` не попадает ни в `tunnels`, ни в eviction.
+   - `"reject-new"` — новый `close(4409, …)` с `retryAfterMs`, живой туннель не трогается.
+5. `tunnel.closed` резолвится — удаление из `tunnels` (только если это всё ещё admitted-туннель этого exclave) и `notify.onClosed`. Отклонённый handshake до `admit()` не попадает ни в `tunnels`, ни в eviction, ни в уведомления.
+6. `drain(exclaveId, …)` — хост шлёт `DRAIN` и переводит туннель в `draining`; после `DRAIN_ACK` закрывает `1000` только когда его собственные `inflight` и очередь op пусты. Если ack не пришёл до `deadlineMs` — hard close.
 
 ## Adoption plan
 
@@ -269,6 +274,6 @@ Kernel и хосты резервируют точки расширения дл
 
 **(c) Control-кадр поверх backlog.** Если в backlog нет места под BYE, ядро не ждёт `closeTimeoutMs`, а немедленно terminates: обещание «BYE уйдёт» не должно превращаться в пятисекундное зависание.
 
-**(d) Whitelist — в хостах, не в туннеле.** Каждый хост держит свою таблицу допустимых типов сообщений по фазе (`WireMessageType`); сообщение вне таблицы закрывает соединение 1002 силами хоста. Kernel по-прежнему отклоняет битые кадры (1002), но не судит о смысле сообщения.
+**(d) Whitelist — в хостах, не в туннеле.** Единый источник — `packages/tunnel/src/phases.ts`: `MESSAGE_PHASE_RULES` на все domain-сообщения плюс производные per-role `inboundSet`/`outboundSet`. Каждый хост проверяет свой inbound-набор перед диспатчем; сообщение вне таблицы закрывает соединение 1002 силами хоста. `@muzzle/wire` остаётся phase-blind. Kernel по-прежнему отклоняет битые кадры (1002), но не судит о смысле сообщения.
 
 **(e) Тестовый in-memory ByteSocket.** Должен доставлять данные **асинхронно** (через microtask/queue, а не синхронно внутри `write`) и иметь настраиваемый `maxWindowBytes` (сколько байт может принять буфер; сверх того `write` возвращает partial/false). Фиксируем это в дизайне и типах сейчас, реализация — на шаге тестов.
