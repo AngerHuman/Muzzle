@@ -48,7 +48,7 @@ const GOLDEN: readonly (readonly [WireMessageType, MessageDirection, readonly Pr
     [MESSAGE_TYPE.DRAIN_ACK, "exclaveToHub", ["ready", "draining"]],
     [MESSAGE_TYPE.ENROLL, "exclaveToHub", ["handshaking"]],
     [MESSAGE_TYPE.ENROLL_RESULT, "hubToExclave", ["handshaking"]],
-    [MESSAGE_TYPE.RENEW, "exclaveToHub", ["ready"]],
+    [MESSAGE_TYPE.RENEW, "exclaveToHub", ["ready", "draining"]],
     [MESSAGE_TYPE.CERT_NEXT, "hubToExclave", ["ready", "draining"]],
   ];
 
@@ -87,7 +87,7 @@ describe("phase rules", () => {
       for (const direction of rule.directions) {
         expect(["exclaveToHub", "hubToExclave"]).toContain(direction);
       }
-      expect(Number(type)).toBeGreaterThan(0);
+      expect(MESSAGE_TYPE[Number(type)]).toBeDefined();
     }
   });
 
@@ -102,9 +102,10 @@ describe("phase rules", () => {
     // Handshake traffic never moves once ready.
     expect(isInboundAllowed("hub", "ready", MESSAGE_TYPE.HELLO)).toBe(false);
     expect(isInboundAllowed("exclave", "ready", MESSAGE_TYPE.READY)).toBe(false);
-    // Renewal happens inside one live tunnel, not while shutting it down.
+    // A renewal is initiated only in ready, but one already in flight when the
+    // drain arrives is tolerated and answered with a retryable error.
     expect(isInboundAllowed("hub", "ready", MESSAGE_TYPE.RENEW)).toBe(true);
-    expect(isInboundAllowed("hub", "draining", MESSAGE_TYPE.RENEW)).toBe(false);
+    expect(isInboundAllowed("hub", "draining", MESSAGE_TYPE.RENEW)).toBe(true);
     // New app traffic waits for admission and stops at the drain.
     expect(isInboundAllowed("hub", "handshaking", MESSAGE_TYPE.OP)).toBe(false);
     expect(isInboundAllowed("hub", "handshaking", MESSAGE_TYPE.DRAIN)).toBe(false);
@@ -122,10 +123,12 @@ describe("derived per-role views", () => {
     }
   });
 
-  test("the two roles never accept the same message in the same phase", () => {
+  test("roles share a message only when the rule is bidirectional", () => {
     for (const phase of PROTOCOL_PHASES) {
       const hub = inboundSet("hub", phase);
-      for (const type of inboundSet("exclave", phase)) expect(hub.has(type)).toBe(false);
+      for (const type of inboundSet("exclave", phase)) {
+        expect(hub.has(type)).toBe(MESSAGE_PHASE_RULES[type].directions.length > 1);
+      }
     }
   });
 
