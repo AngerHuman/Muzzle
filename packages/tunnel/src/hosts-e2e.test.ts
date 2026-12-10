@@ -264,6 +264,8 @@ interface HubOverrides {
   auth?: Partial<HubAuthPort>;
   /** When set, every dispatched op is answered with this result on its tunnel. */
   answerOp?: (op: Op) => OpResult | null;
+  /** Replaces the default op handler (which answers immediately). */
+  onOp?: (id: ExclaveId, tunnel: Tunnel, op: Op) => void | Promise<void>;
   server?: Partial<HubServerOptions>;
 }
 
@@ -321,6 +323,7 @@ function makeHub(link: Link, overrides: HubOverrides = {}): HubRig {
     onOp: (id, tunnel, op) => {
       counters.onOp++;
       dispatchedOps.push({ id, tunnel, op });
+      if (overrides.onOp !== undefined) return overrides.onOp(id, tunnel, op);
       const result = overrides.answerOp?.(op);
       if (result !== null && result !== undefined) tunnel.send(result);
     },
@@ -581,7 +584,16 @@ describe("hosts e2e: ExclaveSession <-> HubServer over a MemorySocketPair link",
 
   test("4. reconnect: the hub closes the tunnel, gen 2 reconnects, two admissions", async () => {
     const link = createLink();
-    const hub = makeHub(link);
+    // A slow identity lookup makes the bridge's attach wait load-bearing: the
+    // hub wires its side later than the dial, like a real TLS accept will.
+    const hub = makeHub(link, {
+      auth: {
+        resolvePeer: async () => {
+          await sleep(1);
+          return { ok: true, exclaveId: "exclave-1" };
+        },
+      },
+    });
     const rig = makeSession(link, { reconnect: { nextDelayMs: () => 0 } });
     await hub.server.listen();
     rig.session.start();
@@ -597,6 +609,8 @@ describe("hosts e2e: ExclaveSession <-> HubServer over a MemorySocketPair link",
     expect(link.dials).toBe(2);
     expect(hub.admittedCalls).toHaveLength(2);
     expect(hub.server.getTunnel("exclave-1")).toBe(hub.admittedCalls[1]?.tunnel);
+    // The old tunnel was closed before the new one was admitted: no eviction.
+    expect(hub.evictedCalls).toHaveLength(0);
     expect(rig.calls.states).toContain("backoff");
     expect(rig.calls.disconnected).toHaveLength(1);
     expect(rig.calls.disconnected[0]?.info.code).toBe(1000);
@@ -642,6 +656,8 @@ describe("hosts e2e: ExclaveSession <-> HubServer over a MemorySocketPair link",
     await waitFor("stopped", () => rig.session.state === "stopped");
     expect(rig.calls.disconnected).toHaveLength(1);
     expect(rig.calls.disconnected[0]?.info.code).toBe(4408);
+    // The session's own timer fired, not the hub's.
+    expect(rig.calls.disconnected[0]?.info.initiatedBy).toBe("local");
 
     await dispose(hub, rig.session);
   });
@@ -659,6 +675,8 @@ describe("hosts e2e: ExclaveSession <-> HubServer over a MemorySocketPair link",
     await waitFor("stopped", () => rig.session.state === "stopped");
     expect(rig.calls.disconnected).toHaveLength(1);
     expect(rig.calls.disconnected[0]?.info.code).toBe(4408);
+    // The close came from the hub, not from the session's own (1000 ms) timer.
+    expect(rig.calls.disconnected[0]?.info.initiatedBy).toBe("peer");
 
     await dispose(hub, rig.session);
   });
@@ -684,6 +702,68 @@ describe("hosts e2e: ExclaveSession <-> HubServer over a MemorySocketPair link",
     expect(relevant).toEqual(["opError", "disconnected"]);
     expect(rig.calls.opErrors).toHaveLength(1);
     expect(rig.session.state).toBe("stopped");
+
+    await dispose(hub, rig.session);
+  });
+
+  test("9. maxInflight gates a third op until a slot frees", async () => {
+    const link = createLink();
+    const started: number[] = [];
+    const gates: Array<() => void> = [];
+    const hub = makeHub(link, {
+      onOp: (_id, _tunnel, op) =>
+        new Promise<void>((resolve) => {
+          started.push(op.opId);
+          gates.push(resolve);
+        }),
+    });
+    const rig = makeSession(link);
+    await hub.server.listen();
+    rig.session.start();
+    await waitFor("connected", () => rig.session.state === "connected");
+
+    expect(rig.session.send(makeOp(1))).toBe(true);
+    expect(rig.session.send(makeOp(2))).toBe(true);
+    expect(rig.session.send(makeOp(3))).toBe(true);
+
+    // The welcome allows two in flight; the third waits for a slot.
+    await waitFor("two ops start", () => started.length === 2);
+    await sleep(20);
+    expect(started).toEqual([1, 2]);
+
+    gates[0]?.();
+    await waitFor("the third op starts", () => started.length === 3);
+    expect(started).toEqual([1, 2, 3]);
+
+    gates[1]?.();
+    gates[2]?.();
+    await dispose(hub, rig.session);
+  });
+
+  test("10. a hello rejection reaches the session as an error and a terminal close", async () => {
+    const link = createLink();
+    const hub = makeHub(link, {
+      auth: {
+        onHello: async () => ({
+          ok: false,
+          code: 4401,
+          errorCode: "bad_nonce",
+          reason: "nonce expired",
+        }),
+      },
+    });
+    const rig = makeSession(link);
+    await hub.server.listen();
+    rig.session.start();
+
+    await waitFor("the error arrives", () => rig.calls.opErrors.length === 1);
+    expect(rig.calls.opErrors[0]).toMatchObject({ opId: null, code: "bad_nonce" });
+
+    await waitFor("stopped", () => rig.session.state === "stopped");
+    expect(rig.calls.disconnected[0]?.info.code).toBe(4401);
+    expect(rig.calls.readys).toHaveLength(0);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
 
     await dispose(hub, rig.session);
   });
