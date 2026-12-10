@@ -5,7 +5,7 @@
  * Tests skip themselves when openssl is unavailable.
  */
 
-import { X509Certificate } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,11 +21,17 @@ export interface TestCertificates {
   otherClientKey: string;
   serverPin: string;
   clientPin: string;
+  serverSpkiPin: string;
   cleanup(): void;
 }
 
 function fingerprintOf(certPem: string): string {
   return new X509Certificate(certPem).fingerprint256.replace(/:/g, "").toLowerCase();
+}
+
+function spkiPinOf(certPem: string): string {
+  const spki = new X509Certificate(certPem).publicKey.export({ type: "spki", format: "der" });
+  return `sha256/${createHash("sha256").update(spki).digest("base64")}`;
 }
 
 export function createTestCertificates(): TestCertificates {
@@ -79,6 +85,7 @@ export function createTestCertificates(): TestCertificates {
     otherClientKey: other.key,
     serverPin: fingerprintOf(server.cert),
     clientPin: fingerprintOf(client.cert),
+    serverSpkiPin: spkiPinOf(server.cert),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }

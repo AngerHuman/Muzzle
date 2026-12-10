@@ -122,7 +122,6 @@ describe("Bun TLS adapters", () => {
     let accepted = 0;
     const handle = await listener.listen(() => {
       accepted++;
-      return silentHooks();
     });
 
     const dialer = createBunDialer({
@@ -157,7 +156,6 @@ describe("Bun TLS adapters", () => {
       let accepted = 0;
       const handle = await listener.listen(() => {
         accepted++;
-        return silentHooks();
       });
 
       const dialer = createBunDialer({
@@ -183,4 +181,83 @@ describe("Bun TLS adapters", () => {
       await handle.close();
     },
   );
+
+  test.skipIf(!hasOpenssl)("SPKI pins match the key, not just the certificate", async () => {
+    const listener = createBunListener({ port: 0, tls: serverTls() });
+    const handle = await listener.listen(() => {});
+    const port = listener.port as number;
+
+    const good = createBunDialer({
+      port,
+      tls: clientTls(),
+      spkiPins: [certs.serverSpkiPin],
+    });
+    const connection = await good.dial(new AbortController().signal);
+    connection.attach(silentHooks());
+    connection.socket.end();
+
+    const bad = createBunDialer({
+      port,
+      tls: clientTls(),
+      spkiPins: [`sha256/${"A".repeat(43)}`],
+    });
+    await expect(bad.dial(new AbortController().signal)).rejects.toBeInstanceOf(ExclavePinError);
+
+    await handle.close();
+  });
+
+  test.skipIf(!hasOpenssl)(
+    "chain verification without pins rejects an untrusted server",
+    async () => {
+      const listener = createBunListener({ port: 0, tls: serverTls() });
+      const handle = await listener.listen(() => {});
+
+      const dialer = createBunDialer({
+        port: listener.port as number,
+        tls: {
+          cert: certs.clientCert,
+          key: certs.clientKey,
+          ca: certs.otherClientCert,
+          rejectUnauthorized: true,
+        },
+      });
+
+      await expect(dialer.dial(new AbortController().signal)).rejects.toBeDefined();
+      await handle.close();
+    },
+  );
+
+  test.skipIf(!hasOpenssl)("rejectUnauthorized: false publishes an untrusted peer", async () => {
+    // The enrollment path deliberately accepts a not-yet-known client cert:
+    // the adapter must hand it to the hub, which decides via resolvePeer.
+    const listener = createBunListener({
+      port: 0,
+      tls: {
+        cert: certs.serverCert,
+        key: certs.serverKey,
+        ca: certs.otherClientCert,
+        requestCert: true,
+        rejectUnauthorized: false,
+      },
+    });
+    let peerFingerprint = "";
+    const handle = await listener.listen((accepted) => {
+      peerFingerprint = accepted.peer.fingerprint;
+      accepted.attach(silentHooks());
+    });
+
+    const dialer = createBunDialer({
+      port: listener.port as number,
+      tls: clientTls(),
+      pins: [certs.serverPin],
+    });
+    const connection = await dialer.dial(new AbortController().signal);
+    connection.attach(silentHooks());
+
+    await waitFor("the untrusted peer is published", () => peerFingerprint !== "");
+    expect(peerFingerprint).toBe(certs.clientPin);
+
+    connection.socket.end();
+    await handle.close();
+  });
 });
