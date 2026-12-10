@@ -1,0 +1,777 @@
+/**
+ * HubServer integration tests: the host drives the hub half of the protocol
+ * over the in-memory socket pair, with fake listener/auth/ops/notify ports.
+ *
+ * Timing is wall-clock: every wait polls with a deadline instead of sleeping a
+ * fixed amount (same style as `tunnel.test.ts`).
+ */
+
+import { describe, expect, test } from "bun:test";
+import { MESSAGE_TYPE } from "@muzzle/wire";
+import type {
+  AcceptedSocket,
+  ExclaveId,
+  HubAuthPort,
+  HubListener,
+  HubNotifyPort,
+  HubOpsPort,
+  HubServer,
+  HubServerOptions,
+} from "./hub";
+import { createHubServer } from "./hub";
+import { MemorySocket, MemorySocketPair } from "./test-socket";
+import { createTunnel } from "./tunnel";
+import type {
+  Attest,
+  DrainAck,
+  Enroll,
+  EnrollResult,
+  Hello,
+  Op,
+  Ready,
+  Tunnel,
+  TunnelCloseInfo,
+  Welcome,
+  WireMessage,
+} from "./types";
+
+// ---------------------------------------------------------------------------
+// Timing helpers (same contract as tunnel.test.ts)
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`waitFor: ${label} timed out`);
+    await sleep(2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Valid wire messages (every required field)
+// ---------------------------------------------------------------------------
+
+function makeHello(): Hello {
+  return {
+    type: MESSAGE_TYPE.HELLO,
+    min: 1,
+    max: 1,
+    tenant: "tenant-1",
+    agentId: "agent-1",
+    instanceId: "instance-1",
+    bootId: "boot-1",
+    nonce: "nonce-1",
+    resume: null,
+    capabilities: [],
+    clientTime: "2026-01-01T00:00:00Z",
+  };
+}
+
+function makeWelcome(limits?: Partial<Welcome["limits"]>): Welcome {
+  const welcome: Welcome = {
+    type: MESSAGE_TYPE.WELCOME,
+    version: 1,
+    sessionId: "session-1",
+    serverNonce: "server-nonce",
+    heartbeatMs: 15_000,
+    ackEvery: 1,
+    trustEpoch: 0,
+    resume: false,
+    limits: {
+      maxBody: 4096,
+      maxInflight: 2,
+      opsPerWindow: 100,
+      windowMs: 1000,
+      sendWindowBytes: 0,
+      eventWindow: 0,
+    },
+    capabilities: [],
+    serverTime: "2026-01-01T00:00:00Z",
+  };
+  if (limits !== undefined) welcome.limits = { ...welcome.limits, ...limits };
+  return welcome;
+}
+
+function makeAttest(): Attest {
+  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
+}
+
+function makeReady(): Ready {
+  return {
+    type: MESSAGE_TYPE.READY,
+    capabilities: [],
+    sudoEnabled: false,
+    expiresAt: "2026-01-01T01:00:00Z",
+  };
+}
+
+function makeOp(opId: number): Op {
+  return {
+    type: MESSAGE_TYPE.OP,
+    opId,
+    method: "test.method",
+    params: { i: opId },
+    deadlineMs: 5000,
+  };
+}
+
+function makeDrainAck(): DrainAck {
+  return { type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 };
+}
+
+function makeEnroll(): Enroll {
+  return {
+    type: MESSAGE_TYPE.ENROLL,
+    token: "token-1",
+    certPem: "cert-pem",
+    instanceId: "instance-1",
+    hostname: "host-1",
+  };
+}
+
+function makeEnrollResult(): EnrollResult {
+  return {
+    type: MESSAGE_TYPE.ENROLL_RESULT,
+    agentId: "agent-1",
+    tenantId: "tenant-1",
+    pins: [],
+    epoch: 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Harness: one accepted connection over a MemorySocketPair
+// ---------------------------------------------------------------------------
+
+interface Conn {
+  accepted: AcceptedSocket;
+  socketA: MemorySocket;
+  received: WireMessage[];
+  /** The client half; defined once the hub has attached and started it. */
+  client: Tunnel | undefined;
+}
+
+function makeConn(): Conn {
+  const pair = new MemorySocketPair();
+  const received: WireMessage[] = [];
+  const accepted: AcceptedSocket = {
+    socket: pair.socketA,
+    peer: { fingerprint: "fp" },
+    attach(hooks) {
+      const handle = createTunnel({ socket: pair.socketB });
+      conn.client = handle.tunnel;
+      pair.connect(hooks, handle.hooks);
+      handle.tunnel.start();
+      void (async () => {
+        for await (const message of handle.tunnel.listen()) received.push(message);
+      })();
+    },
+  };
+  const conn: Conn = {
+    accepted,
+    socketA: pair.socketA,
+    received,
+    client: undefined,
+  };
+  return conn;
+}
+
+/** Waits until the hub has attached the client half and returns it. */
+async function clientOf(conn: Conn): Promise<Tunnel> {
+  await waitFor("client attached", () => conn.client !== undefined);
+  const client = conn.client;
+  if (client === undefined) throw new Error("client tunnel missing");
+  return client;
+}
+
+/** Full handshake: HELLO → WELCOME → ATTEST → READY. Returns the client half. */
+async function handshakeToReady(conn: Conn): Promise<Tunnel> {
+  const client = await clientOf(conn);
+  client.send(makeHello());
+  await waitFor("welcome arrives", () =>
+    conn.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+  );
+  client.send(makeAttest());
+  await waitFor("ready arrives", () => conn.received.some((m) => m.type === MESSAGE_TYPE.READY));
+  return client;
+}
+
+// ---------------------------------------------------------------------------
+// Harness: the server with fake, counted ports
+// ---------------------------------------------------------------------------
+
+interface Counters {
+  resolvePeer: number;
+  onHello: number;
+  onAttest: number;
+  onEnroll: number;
+  onRenew: number;
+  onOp: number;
+  onEventAck: number;
+  onDrainAck: number;
+}
+
+interface TestHub {
+  server: HubServer;
+  counters: Counters;
+  admittedCalls: Array<{ id: ExclaveId; tunnel: Tunnel; ready: Ready }>;
+  evictedCalls: Array<{ id: ExclaveId; oldTunnel: Tunnel; newTunnel: Tunnel }>;
+  closedCalls: Array<{ id: ExclaveId; tunnel: Tunnel; info: TunnelCloseInfo }>;
+  conns: Conn[];
+  accept(): Conn;
+  readonly listenerCloseCalls: number;
+}
+
+interface TestHubOverrides {
+  auth?: Partial<HubAuthPort>;
+  ops?: Partial<HubOpsPort>;
+  notify?: Partial<HubNotifyPort>;
+  server?: Partial<HubServerOptions>;
+}
+
+function createTestHub(overrides: TestHubOverrides = {}): TestHub {
+  const counters: Counters = {
+    resolvePeer: 0,
+    onHello: 0,
+    onAttest: 0,
+    onEnroll: 0,
+    onRenew: 0,
+    onOp: 0,
+    onEventAck: 0,
+    onDrainAck: 0,
+  };
+  const admittedCalls: TestHub["admittedCalls"] = [];
+  const evictedCalls: TestHub["evictedCalls"] = [];
+  const closedCalls: TestHub["closedCalls"] = [];
+  const conns: Conn[] = [];
+  const listenerState = { closeCalls: 0 };
+
+  let captured: ((accepted: AcceptedSocket) => void) | null = null;
+  const listener: HubListener = {
+    listen(onAccepted) {
+      captured = onAccepted;
+      return Promise.resolve({
+        close: () => {
+          listenerState.closeCalls++;
+          return Promise.resolve();
+        },
+      });
+    },
+  };
+
+  const auth: HubAuthPort = {
+    resolvePeer: async (peer) => {
+      counters.resolvePeer++;
+      const impl = overrides.auth?.resolvePeer;
+      return impl !== undefined ? impl(peer) : { ok: true, exclaveId: "exclave-1" };
+    },
+    onHello: async (id, hello) => {
+      counters.onHello++;
+      const impl = overrides.auth?.onHello;
+      return impl !== undefined ? impl(id, hello) : { ok: true, welcome: makeWelcome() };
+    },
+    onAttest: async (id, attest) => {
+      counters.onAttest++;
+      const impl = overrides.auth?.onAttest;
+      return impl !== undefined ? impl(id, attest) : { ok: true, ready: makeReady() };
+    },
+  };
+  if (overrides.auth?.onEnroll !== undefined) {
+    const impl = overrides.auth.onEnroll;
+    auth.onEnroll = async (peer, enroll) => {
+      counters.onEnroll++;
+      return impl(peer, enroll);
+    };
+  }
+  if (overrides.auth?.onRenew !== undefined) {
+    const impl = overrides.auth.onRenew;
+    auth.onRenew = async (id, renew) => {
+      counters.onRenew++;
+      return impl(id, renew);
+    };
+  }
+
+  const ops: HubOpsPort = {
+    onOp: (id, tunnel, op) => {
+      counters.onOp++;
+      return overrides.ops?.onOp?.(id, tunnel, op);
+    },
+    onEventAck: (id, ack) => {
+      counters.onEventAck++;
+      overrides.ops?.onEventAck?.(id, ack);
+    },
+    onDrainAck: (id, ack) => {
+      counters.onDrainAck++;
+      overrides.ops?.onDrainAck?.(id, ack);
+    },
+  };
+
+  const notify: HubNotifyPort = {
+    onAdmitted: (id, tunnel, ready) => {
+      admittedCalls.push({ id, tunnel, ready });
+      overrides.notify?.onAdmitted?.(id, tunnel, ready);
+    },
+    onEvicted: (id, oldTunnel, newTunnel) => {
+      evictedCalls.push({ id, oldTunnel, newTunnel });
+      overrides.notify?.onEvicted?.(id, oldTunnel, newTunnel);
+    },
+    onClosed: (id, tunnel, info) => {
+      closedCalls.push({ id, tunnel, info });
+      overrides.notify?.onClosed?.(id, tunnel, info);
+    },
+  };
+
+  const server = createHubServer({
+    listener,
+    auth,
+    ops,
+    notify,
+    ...overrides.server,
+  });
+
+  function accept(): Conn {
+    if (captured === null) throw new Error("accept() before server.listen()");
+    const conn = makeConn();
+    conns.push(conn);
+    captured(conn.accepted);
+    return conn;
+  }
+
+  return {
+    server,
+    counters,
+    admittedCalls,
+    evictedCalls,
+    closedCalls,
+    conns,
+    accept,
+    get listenerCloseCalls() {
+      return listenerState.closeCalls;
+    },
+  };
+}
+
+/** Hard-closes every client half and shuts the server down. */
+async function teardown(hub: TestHub): Promise<void> {
+  for (const conn of hub.conns) {
+    conn.client?.close(1000, "test done", { hard: true });
+  }
+  await hub.server.close();
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("createHubServer", () => {
+  test("1. resolvePeer reject is a zero-state close", async () => {
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: async () => ({ ok: false, code: 4403, reason: "unknown fingerprint" }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.counters.resolvePeer).toBe(1);
+    expect(hub.counters.onHello).toBe(0);
+    expect(hub.counters.onAttest).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+    expect(conn.client).toBeUndefined();
+    expect(conn.received).toHaveLength(0);
+
+    await teardown(hub);
+    expect(hub.listenerCloseCalls).toBe(1);
+  });
+
+  test("2. null exclaveId without onEnroll is a zero-state close", async () => {
+    const hub = createTestHub({
+      auth: { resolvePeer: async () => ({ ok: true, exclaveId: null }) },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.counters.resolvePeer).toBe(1);
+    expect(hub.closedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("3. hello -> welcome -> attest -> ready admits the tunnel", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+
+    const client = await handshakeToReady(conn);
+
+    expect(hub.counters.onHello).toBe(1);
+    expect(hub.counters.onAttest).toBe(1);
+    const tunnel = hub.server.getTunnel("exclave-1");
+    expect(tunnel).toBeDefined();
+    expect(hub.server.tunnels.has("exclave-1")).toBe(true);
+    expect(hub.server.getTunnel("nope")).toBeUndefined();
+    expect(hub.admittedCalls).toHaveLength(1);
+    expect(hub.admittedCalls[0]?.id).toBe("exclave-1");
+    expect(hub.admittedCalls[0]?.tunnel).toBe(tunnel);
+    expect(client.state).toBe("open");
+
+    await teardown(hub);
+  });
+
+  test("4. onHello reject: error message, close code, empty registry", async () => {
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({
+          ok: false,
+          code: 4401,
+          errorCode: "bad_nonce",
+          reason: "nonce expired",
+          retryAfterMs: 500,
+        }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeHello());
+    await waitFor("the error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR),
+    );
+    const error = conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(error).toMatchObject({ opId: null, code: "bad_nonce", retryable: true });
+
+    const info = await client.closed;
+    expect(info.code).toBe(4401);
+    expect(info.reason).toBe("nonce expired");
+    expect(info.retryAfterMs).toBe(500);
+    expect(info.initiatedBy).toBe("peer");
+
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("5. onAttest reject closes the tunnel and keeps the registry empty", async () => {
+    const hub = createTestHub({
+      auth: {
+        onAttest: async () => ({ ok: false, code: 4403, reason: "posture rejected" }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeHello());
+    await waitFor("welcome arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    client.send(makeAttest());
+
+    const info = await client.closed;
+    expect(info.code).toBe(4403);
+    expect(info.reason).toBe("posture rejected");
+    expect(hub.counters.onAttest).toBe(1);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("6. ATTEST before HELLO closes with 1002", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeAttest());
+    const info = await client.closed;
+    expect(info.code).toBe(1002);
+    expect(hub.counters.onAttest).toBe(0);
+    expect(hub.counters.onHello).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("7. enroll-only connection: ENROLL resolves, result is sent, tunnel closes 1000", async () => {
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: async () => ({ ok: true, exclaveId: null }),
+        onEnroll: async () => ({ ok: true, result: makeEnrollResult() }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeEnroll());
+    await waitFor("the enroll result arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ENROLL_RESULT),
+    );
+
+    const info = await client.closed;
+    expect(info.code).toBe(1000);
+    expect(info.reason).toBe("enrolled");
+
+    expect(hub.counters.onEnroll).toBe(1);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+
+    await teardown(hub);
+  });
+
+  test("8. enroll-only connection rejects HELLO with 1002", async () => {
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: async () => ({ ok: true, exclaveId: null }),
+        onEnroll: async () => ({ ok: true, result: makeEnrollResult() }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeHello());
+    const info = await client.closed;
+    expect(info.code).toBe(1002);
+    expect(hub.counters.onEnroll).toBe(0);
+    expect(hub.counters.onHello).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("9. evict-old: a second tunnel supersedes the first", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+
+    const first = hub.accept();
+    const firstClient = await handshakeToReady(first);
+    const firstTunnel = hub.server.getTunnel("exclave-1");
+    expect(firstTunnel).toBeDefined();
+
+    const second = hub.accept();
+    await handshakeToReady(second);
+
+    const secondTunnel = hub.server.getTunnel("exclave-1");
+    expect(secondTunnel).toBeDefined();
+    expect(secondTunnel).not.toBe(firstTunnel);
+
+    expect(hub.evictedCalls).toHaveLength(1);
+    expect(hub.evictedCalls[0]?.id).toBe("exclave-1");
+    expect(hub.evictedCalls[0]?.oldTunnel).toBe(firstTunnel);
+    expect(hub.evictedCalls[0]?.newTunnel).toBe(secondTunnel);
+
+    const info = await firstClient.closed;
+    expect(info.code).toBe(4410);
+    expect(info.reason).toBe("superseded");
+    expect(info.initiatedBy).toBe("peer");
+
+    // The old tunnel's cleanup must not drop the new one from the registry.
+    await waitFor("the old tunnel's close notification", () => hub.closedCalls.length === 1);
+    expect(hub.closedCalls[0]?.info.code).toBe(4410);
+    expect(hub.server.getTunnel("exclave-1")).toBe(secondTunnel);
+    expect(hub.admittedCalls).toHaveLength(2);
+
+    await teardown(hub);
+  });
+
+  test("10. reject-new: the challenger is refused with 4409 and a retry hint", async () => {
+    const hub = createTestHub({
+      server: { slotPolicy: "reject-new" },
+    });
+    await hub.server.listen();
+
+    const incumbent = hub.accept();
+    const incumbentClient = await handshakeToReady(incumbent);
+    const incumbentTunnel = hub.server.getTunnel("exclave-1");
+    expect(incumbentTunnel).toBeDefined();
+
+    const challenger = hub.accept();
+    const challengerClient = await clientOf(challenger);
+    challengerClient.send(makeHello());
+    await waitFor("the challenger's welcome arrives", () =>
+      challenger.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    challengerClient.send(makeAttest());
+
+    const info = await challengerClient.closed;
+    expect(info.code).toBe(4409);
+    expect(info.reason).toBe("session_conflict");
+    expect(info.retryAfterMs).toBe(1000);
+
+    expect(hub.server.getTunnel("exclave-1")).toBe(incumbentTunnel);
+    expect(incumbentClient.state).toBe("open");
+    expect(incumbentTunnel?.state).toBe("open");
+    expect(hub.evictedCalls).toHaveLength(0);
+    expect(hub.admittedCalls).toHaveLength(1);
+
+    await teardown(hub);
+  });
+
+  test("11. OP dispatches while ready; after drain it gets a retryable error", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    await waitFor("the op is dispatched", () => hub.counters.onOp === 1);
+
+    expect(hub.server.drain("unknown", { deadlineMs: 5000, reason: "nobody" })).toBe(false);
+    expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "maintenance" })).toBe(true);
+    await waitFor("the client sees DRAIN", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.DRAIN),
+    );
+
+    client.send(makeOp(2));
+    await waitFor("the draining error arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.ERROR),
+    );
+    const error = conn.received.find((m) => m.type === MESSAGE_TYPE.ERROR);
+    expect(error).toMatchObject({
+      opId: 2,
+      code: "draining",
+      message: "tunnel is draining",
+      retryable: true,
+    });
+
+    // The refused op was not dispatched, and the tunnel lives until DRAIN_ACK.
+    expect(hub.counters.onOp).toBe(1);
+    expect(hub.server.getTunnel("exclave-1")?.state).toBe("open");
+    expect(client.state).toBe("open");
+
+    await teardown(hub);
+  });
+
+  test("12. drain -> DRAIN -> DRAIN_ACK closes the tunnel as drained", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "shutdown" })).toBe(true);
+    await waitFor("the client sees DRAIN", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.DRAIN),
+    );
+
+    client.send(makeDrainAck());
+    await waitFor("the drain ack is dispatched", () => hub.counters.onDrainAck === 1);
+
+    const info = await client.closed;
+    expect(info.code).toBe(1000);
+    expect(info.reason).toBe("drained");
+    expect(info.initiatedBy).toBe("peer");
+
+    expect(hub.server.tunnels.size).toBe(0);
+    await waitFor("the close notification", () => hub.closedCalls.length === 1);
+    expect(hub.closedCalls[0]?.info.code).toBe(1000);
+
+    await teardown(hub);
+  });
+
+  test("13. maxInflight serialises ops: the second waits for the first", async () => {
+    const gates: Array<() => void> = [];
+    let started = 0;
+    const hub = createTestHub({
+      auth: {
+        onHello: async () => ({ ok: true, welcome: makeWelcome({ maxInflight: 1 }) }),
+      },
+      ops: {
+        onOp: () => {
+          started++;
+          return new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    client.send(makeOp(1));
+    await waitFor("the first op starts", () => started === 1);
+
+    client.send(makeOp(2));
+    await sleep(20);
+    expect(started).toBe(1); // slot 1 is taken: op 2 has not started
+
+    gates[0]?.();
+    await waitFor("the second op starts", () => started === 2);
+
+    gates[1]?.();
+    await teardown(hub);
+  });
+
+  test("14. close racing resolvePeer leaves no tunnel behind", async () => {
+    let release!: (value: { ok: true; exclaveId: string }) => void;
+    const hub = createTestHub({
+      auth: {
+        resolvePeer: () =>
+          new Promise<{ ok: true; exclaveId: string }>((resolve) => {
+            release = resolve;
+          }),
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    await sleep(0); // let handleAccepted reach resolvePeer
+
+    const closing = hub.server.close();
+    release({ ok: true, exclaveId: "exclave-1" });
+    await closing;
+
+    await waitFor("the socket is terminated", () => conn.socketA.done);
+    expect(hub.server.tunnels.size).toBe(0);
+    expect(conn.client).toBeUndefined();
+    expect(hub.admittedCalls).toHaveLength(0);
+  });
+
+  test("15. a drain deadline closes a peer that never acks", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    expect(hub.server.drain("exclave-1", { deadlineMs: 20, reason: "shutdown" })).toBe(true);
+    const info = await client.closed;
+    // The initiator terminates at the deadline, so the peer sees no BYE.
+    expect(info.code).toBe(1006);
+
+    await waitFor("the tunnel leaves the registry", () => hub.server.tunnels.size === 0);
+    await teardown(hub);
+  });
+
+  test("16. a second HELLO closes with 1002 instead of restarting the handshake", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeHello());
+    await waitFor("welcome arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    client.send(makeHello());
+
+    const info = await client.closed;
+    expect(info.code).toBe(1002);
+    expect(info.reason).toBe("hello_after_welcome");
+    expect(hub.counters.onHello).toBe(1);
+
+    await teardown(hub);
+  });
+});

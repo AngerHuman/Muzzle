@@ -4,22 +4,26 @@
  * Hub-side exclave TCP channel only; the admin WS transport lives in the host
  * (`server/features/hub/transport-ws-admin.ts`).
  *
- * Step 4 will implement this host; the type is the contract. A `HubServer` owns listening (via `HubListener`),
- * certificate/identity authentication (via `HubAuthPort`), the registry
- * `Map<ExclaveId, Tunnel>` with slot arbitration (at most one admitted tunnel
- * per exclave) and hub notifications (via `HubNotifyPort`). It drives the hub
- * half of the protocol — it answers the handshake and dispatches inbound
- * messages to its ports — while every `Tunnel` it holds stays symmetric and
- * role-blind.
+ * A `HubServer` owns listening (via `HubListener`), certificate/identity
+ * authentication (via `HubAuthPort`), the registry `Map<ExclaveId, Tunnel>`
+ * with slot arbitration (at most one admitted tunnel per exclave) and hub
+ * notifications (via `HubNotifyPort`). It drives the hub half of the protocol
+ * — it answers the handshake and dispatches inbound messages to its ports —
+ * while every `Tunnel` it holds stays symmetric and role-blind.
  *
  * It knows nothing about Bun, SQLite or the admin bus: everything external is
  * a port.
  */
 
+import { MESSAGE_TYPE } from "@muzzle/wire";
+import type { ProtocolPhase } from "./phases";
+import { isInboundAllowed } from "./phases";
+import { createTunnel } from "./tunnel";
 import type {
   Attest,
   ByteSocket,
   CertNext,
+  Drain,
   DrainAck,
   Enroll,
   EnrollResult,
@@ -57,19 +61,31 @@ export interface HubListener {
   listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
 }
 
-/** Auth/admission port: identity resolution plus handshake decisions. */
+/**
+ * Auth/admission port: identity resolution plus handshake decisions.
+ *
+ * `resolvePeer` may answer `{ ok: true, exclaveId: null }` when the peer's
+ * certificate is not known yet: such a connection may only carry ENROLL, and
+ * only when `onEnroll` is provided (otherwise the connection is terminated).
+ */
 export interface HubAuthPort {
   resolvePeer(
     peer: PeerIdentity,
   ): Promise<
-    { ok: true; exclaveId: ExclaveId } | { ok: false; code: TunnelCloseCode; reason: string }
+    { ok: true; exclaveId: ExclaveId | null } | { ok: false; code: TunnelCloseCode; reason: string }
   >;
   onHello(
     exclaveId: ExclaveId,
     hello: Hello,
   ): Promise<
     | { ok: true; welcome: Welcome }
-    | { ok: false; code: TunnelCloseCode; errorCode: string; reason: string; retryAfterMs?: number }
+    | {
+        ok: false;
+        code: TunnelCloseCode;
+        errorCode: string;
+        reason: string;
+        retryAfterMs?: number;
+      }
   >;
   onAttest(
     exclaveId: ExclaveId,
@@ -90,7 +106,7 @@ export interface HubAuthPort {
 
 /** Domain port for admitted tunnels: operations, event acks, drain acks. */
 export interface HubOpsPort {
-  onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void;
+  onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
   onEventAck?(exclaveId: ExclaveId, ack: EventAck): void;
   onDrainAck?(exclaveId: ExclaveId, ack: DrainAck): void;
 }
@@ -115,6 +131,8 @@ export interface HubServerOptions extends TunnelTimingOptions {
   notify?: HubNotifyPort;
   /** What to do when a new tunnel competes with a live one for the same exclave. */
   slotPolicy?: "evict-old" | "reject-new";
+  /** `retryAfterMs` carried by the 4409 session-conflict close. Default 1000. */
+  rejectRetryAfterMs?: number;
   writer?: WriterOptions;
 }
 
@@ -122,9 +140,467 @@ export interface HubServerOptions extends TunnelTimingOptions {
 export interface HubServer {
   readonly tunnels: ReadonlyMap<ExclaveId, Tunnel>;
   getTunnel(exclaveId: ExclaveId): Tunnel | undefined;
+  /**
+   * Sends DRAIN on the admitted tunnel and moves it to `draining`. Returns
+   * false when the exclave has no admitted tunnel or the write failed.
+   */
+  drain(exclaveId: ExclaveId, drain: Omit<Drain, "type">): boolean;
   listen(): Promise<void>;
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
 
-// Step 4 declares the factory ambiently: no runtime code exists yet.
-export declare function createHubServer(options: HubServerOptions): HubServer;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DEFAULT_REJECT_RETRY_AFTER_MS = 1000;
+
+/** Unwrapped decision shapes of the auth port, for the per-message handlers. */
+type EnrollDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onEnroll"]>>>;
+type HelloDecision = Awaited<ReturnType<HubAuthPort["onHello"]>>;
+type AttestDecision = Awaited<ReturnType<HubAuthPort["onAttest"]>>;
+type RenewDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onRenew"]>>>;
+
+export function createHubServer(options: HubServerOptions): HubServer {
+  const { listener, auth, ops, notify } = options;
+  const slotPolicy = options.slotPolicy ?? "evict-old";
+  const rejectRetryAfterMs = options.rejectRetryAfterMs ?? DEFAULT_REJECT_RETRY_AFTER_MS;
+  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+
+  let binding: { close(): Promise<void> } | null = null;
+  let listening = false;
+  let closed = false;
+  let closePromise: Promise<void> | null = null;
+
+  /** The registry: at most one admitted tunnel per exclave. */
+  const admitted = new Map<ExclaveId, Tunnel>();
+  /** Every live connection, handshaking or admitted. */
+  const connections = new Set<Tunnel>();
+  /**
+   * Per-connection protocol phase. The read loop owns it; `drain()` flips it
+   * from outside the loop, which is why it lives here instead of inside it.
+   */
+  const phases = new Map<Tunnel, { phase: ProtocolPhase }>();
+  /** Safety net for a peer that never answers DRAIN. */
+  const drainTimers = new Map<Tunnel, ReturnType<typeof setTimeout>>();
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  async function listen(): Promise<void> {
+    if (listening) return;
+    if (closed) throw new Error("hub server is closed");
+    listening = true;
+    let bound: { close(): Promise<void> };
+    try {
+      bound = await listener.listen(handleAccepted);
+    } catch (err) {
+      listening = false;
+      throw err;
+    }
+    if (closed) {
+      // The shutdown raced the listen: do not leak a live binding.
+      await bound.close();
+      return;
+    }
+    binding = bound;
+  }
+
+  function close(code: TunnelCloseCode = 1001, reason = "server shutdown"): Promise<void> {
+    if (closePromise === null) {
+      closePromise = (async () => {
+        closed = true;
+        listening = false;
+        const bound = binding;
+        binding = null;
+        if (bound !== null) {
+          try {
+            await bound.close();
+          } catch {
+            // A listener that fails to close must not stall the shutdown.
+          }
+        }
+        for (const tunnel of [...connections]) {
+          try {
+            tunnel.close(code, reason);
+          } catch {
+            // Same below: a tunnel that throws on close must not stall it.
+          }
+        }
+        await Promise.allSettled([...connections].map((tunnel) => tunnel.closed));
+        admitted.clear();
+      })();
+    }
+    return closePromise;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Acceptance
+  // ---------------------------------------------------------------------------
+
+  async function handleAccepted(accepted: AcceptedSocket): Promise<void> {
+    const { socket, peer } = accepted;
+    if (closed) {
+      // A late accept after the shutdown: nothing to admit.
+      socket.terminate();
+      return;
+    }
+    let resolved:
+      | { ok: true; exclaveId: ExclaveId | null }
+      | { ok: false; code: TunnelCloseCode; reason: string };
+    try {
+      resolved = await auth.resolvePeer(peer);
+    } catch {
+      socket.terminate();
+      return;
+    }
+    if (!resolved.ok) {
+      socket.terminate();
+      return;
+    }
+    if (closed) {
+      // The shutdown raced identity resolution: do not create a tunnel that
+      // the close snapshot has already missed.
+      socket.terminate();
+      return;
+    }
+    const exclaveId = resolved.exclaveId;
+    if (exclaveId === null && auth.onEnroll === undefined) {
+      // Unknown certificate without an enrollment path: zero-state close.
+      socket.terminate();
+      return;
+    }
+    let handle: ReturnType<typeof createTunnel>;
+    try {
+      handle = createTunnel({
+        socket,
+        closeTimeoutMs: options.closeTimeoutMs,
+        deadWindowMs: options.deadWindowMs,
+        writer: options.writer,
+      });
+      accepted.attach(handle.hooks);
+    } catch {
+      socket.terminate();
+      return;
+    }
+    connections.add(handle.tunnel);
+    void serve(handle.tunnel, peer, exclaveId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // One connection: handshake, phase enforcement, dispatch
+  // ---------------------------------------------------------------------------
+
+  async function serve(
+    tunnel: Tunnel,
+    peer: PeerIdentity,
+    exclaveId: ExclaveId | null,
+  ): Promise<void> {
+    const phaseState: { phase: ProtocolPhase } = { phase: "handshaking" };
+    phases.set(tunnel, phaseState);
+    const enrollOnly = exclaveId === null;
+
+    let welcomeSent = false;
+    /** Replaced by `welcome.limits.maxInflight` when the welcome is sent. */
+    let maxInflight = 1;
+    let admittedFlag = false;
+    let finished = false;
+    let inflight = 0;
+    let slotWaiter: (() => void) | undefined;
+
+    const handshakeTimer = setTimeout(() => {
+      if (phaseState.phase === "handshaking") {
+        tunnel.close(4408, "handshake timeout", { hard: true });
+      }
+    }, handshakeTimeoutMs);
+
+    /**
+     * Slot admission: at most one admitted tunnel per exclave, with the
+     * configured slot policy. Returns false when the new tunnel must lose the
+     * slot (reject-new); the caller then ends the read loop.
+     */
+    function admit(id: ExclaveId, ready: Ready): boolean {
+      const old = admitted.get(id);
+      if (old !== undefined) {
+        if (slotPolicy === "reject-new") {
+          tunnel.close(4409, "session_conflict", { retryAfterMs: rejectRetryAfterMs });
+          return false;
+        }
+        admitted.set(id, tunnel);
+        old.close(4410, "superseded");
+        notify?.onEvicted?.(id, old, tunnel);
+      } else {
+        admitted.set(id, tunnel);
+      }
+      admittedFlag = true;
+      clearTimeout(handshakeTimer);
+      tunnel.send(ready);
+      phaseState.phase = "ready";
+      notify?.onAdmitted?.(id, tunnel, ready);
+      return true;
+    }
+
+    /** Runs exactly once, when the tunnel reaches its terminal close. */
+    function cleanup(info: TunnelCloseInfo): void {
+      if (finished) return;
+      finished = true;
+      connections.delete(tunnel);
+      phases.delete(tunnel);
+      clearTimeout(handshakeTimer);
+      const drainTimer = drainTimers.get(tunnel);
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer);
+        drainTimers.delete(tunnel);
+      }
+      // A reader parked on a full inflight window must wake up and stop.
+      const release = slotWaiter;
+      slotWaiter = undefined;
+      release?.();
+      if (exclaveId !== null && admittedFlag) {
+        if (admitted.get(exclaveId) === tunnel) admitted.delete(exclaveId);
+        notify?.onClosed?.(exclaveId, tunnel, info);
+      }
+    }
+
+    void tunnel.closed.then(cleanup);
+
+    tunnel.start();
+
+    readLoop: for await (const msg of tunnel.listen()) {
+      if (!isInboundAllowed("hub", phaseState.phase, msg.type)) {
+        tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+        break;
+      }
+      if (enrollOnly && msg.type !== MESSAGE_TYPE.ENROLL) {
+        tunnel.close(1002, "enroll_only");
+        break;
+      }
+      if (msg.type === MESSAGE_TYPE.ENROLL) {
+        // The enroll-only connection (the check above rejected everything
+        // else) resolves its enrollment and closes; it is never admitted.
+        const onEnroll = auth.onEnroll;
+        if (!enrollOnly || onEnroll === undefined) {
+          tunnel.close(1002, "enroll_unexpected");
+          break;
+        }
+        let result: EnrollDecision;
+        try {
+          result = await onEnroll(peer, msg);
+        } catch {
+          tunnel.close(1011, "port failure", { hard: true });
+          break;
+        }
+        if (result.ok) {
+          tunnel.send(result.result);
+          tunnel.close(1000, "enrolled");
+        } else {
+          tunnel.send({
+            type: MESSAGE_TYPE.ERROR,
+            opId: null,
+            code: result.errorCode,
+            message: result.reason,
+            retryable: false,
+          });
+          tunnel.close(4401, result.reason);
+        }
+        break;
+      }
+      if (exclaveId === null) {
+        // Unreachable: an enroll-only connection only ever sees ENROLL, which
+        // was handled above. The narrowing keeps the switch null-free.
+        tunnel.close(1002, "enroll_only");
+        break;
+      }
+
+      switch (msg.type) {
+        case MESSAGE_TYPE.HELLO: {
+          if (welcomeSent) {
+            // One hello per connection: a second one would restart the
+            // handshake on a tunnel that already answered it.
+            tunnel.close(1002, "hello_after_welcome");
+            break readLoop;
+          }
+          let result: HelloDecision;
+          try {
+            result = await auth.onHello(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          if (result.ok) {
+            welcomeSent = true;
+            maxInflight = result.welcome.limits.maxInflight;
+            if (!tunnel.send(result.welcome)) break readLoop;
+          } else {
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: null,
+              code: result.errorCode,
+              message: result.reason,
+              retryable: Boolean(result.retryAfterMs),
+            });
+            tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
+            break readLoop;
+          }
+          break;
+        }
+        case MESSAGE_TYPE.ATTEST: {
+          if (!welcomeSent) {
+            tunnel.close(1002, "attest_before_welcome");
+            break readLoop;
+          }
+          let result: AttestDecision;
+          try {
+            result = await auth.onAttest(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          if (result.ok) {
+            if (!admit(exclaveId, result.ready)) break readLoop;
+          } else {
+            tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
+            break readLoop;
+          }
+          break;
+        }
+        case MESSAGE_TYPE.OP: {
+          if (phaseState.phase === "draining") {
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: msg.opId,
+              code: "draining",
+              message: "tunnel is draining",
+              retryable: true,
+            });
+            continue readLoop;
+          }
+          // Wait for a free slot, then dispatch without blocking the reader.
+          while (!finished && inflight >= maxInflight) {
+            await new Promise<void>((resolve) => {
+              slotWaiter = resolve;
+            });
+          }
+          if (finished) break readLoop;
+          inflight++;
+          void Promise.resolve()
+            .then(() => ops.onOp(exclaveId, tunnel, msg))
+            .catch(() => {
+              tunnel.close(1011, "port failure", { hard: true });
+            })
+            .finally(() => {
+              inflight--;
+              const release = slotWaiter;
+              slotWaiter = undefined;
+              release?.();
+            });
+          break;
+        }
+        case MESSAGE_TYPE.EVENT_ACK: {
+          try {
+            ops.onEventAck?.(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          break;
+        }
+        case MESSAGE_TYPE.DRAIN_ACK: {
+          try {
+            ops.onDrainAck?.(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          const drainTimer = drainTimers.get(tunnel);
+          if (drainTimer !== undefined) {
+            clearTimeout(drainTimer);
+            drainTimers.delete(tunnel);
+          }
+          // The drain initiator owns the close: the exclave answered, we are done.
+          tunnel.close(1000, "drained");
+          break readLoop;
+        }
+        case MESSAGE_TYPE.RENEW: {
+          if (phaseState.phase === "draining") {
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: null,
+              code: "draining",
+              message: "tunnel is draining",
+              retryable: true,
+            });
+            continue readLoop;
+          }
+          const onRenew = auth.onRenew;
+          if (onRenew === undefined) {
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: null,
+              code: "renew_unsupported",
+              message: "renew not supported",
+              retryable: false,
+            });
+            continue readLoop;
+          }
+          let result: RenewDecision;
+          try {
+            result = await onRenew(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          if (result.ok) {
+            tunnel.send(result.certNext);
+          } else {
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: null,
+              code: result.errorCode,
+              message: result.reason,
+              retryable: false,
+            });
+          }
+          break;
+        }
+        default:
+          // The phase table keeps every other type out; this is a bug guard.
+          tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+          break;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Server surface
+  // ---------------------------------------------------------------------------
+
+  function drain(exclaveId: ExclaveId, drainMessage: Omit<Drain, "type">): boolean {
+    const tunnel = admitted.get(exclaveId);
+    if (tunnel === undefined) return false;
+    const phaseState = phases.get(tunnel);
+    // Drain is a one-way trip: only a ready tunnel can start it.
+    if (phaseState === undefined || phaseState.phase !== "ready") return false;
+    if (!tunnel.send({ type: MESSAGE_TYPE.DRAIN, ...drainMessage })) return false;
+    phaseState.phase = "draining";
+    // A peer that keeps the socket alive but never acks must not hold the slot
+    // forever; the deadline is the same one the exclave was given.
+    drainTimers.set(
+      tunnel,
+      setTimeout(() => {
+        tunnel.close(1000, "drain deadline", { hard: true });
+      }, drainMessage.deadlineMs),
+    );
+    return true;
+  }
+
+  function getTunnel(exclaveId: ExclaveId): Tunnel | undefined {
+    return admitted.get(exclaveId);
+  }
+
+  return {
+    tunnels: admitted,
+    getTunnel,
+    drain,
+    listen,
+    close,
+  };
+}
