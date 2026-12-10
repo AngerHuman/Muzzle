@@ -56,7 +56,7 @@ export interface AcceptedSocket {
   attach(hooks: SocketHooks): void;
 }
 
-/** Transport listener port (Bun.listen adapter lands in Step 3). */
+/** Transport listener port (Bun.listen adapter lands in Step 5). */
 export interface HubListener {
   listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
 }
@@ -142,6 +142,17 @@ export interface HubServerOptions extends TunnelTimingOptions {
   slotPolicy?: "evict-old" | "reject-new";
   /** `retryAfterMs` carried by the 4409 session-conflict close. Default 1000. */
   rejectRetryAfterMs?: number;
+  /**
+   * Cap on accepted-but-not-started ops per connection: an OP arriving with
+   * the queue full gets a retryable `overloaded` error instead of queueing,
+   * so a slow port cannot grow the queue without limit (OOM).
+   * Default `max(16, maxInflight * 4)`, where `maxInflight` is the welcome value.
+   */
+  maxQueuedOps?: number;
+  /** Kernel keepalive interval, forwarded to `createTunnel` (kernel default). */
+  heartbeatMs?: number;
+  /** Inbound buffer cap in bytes, forwarded to `createTunnel` (kernel default). */
+  inboundQueueBytes?: number;
   writer?: WriterOptions;
 }
 
@@ -288,6 +299,8 @@ export function createHubServer(options: HubServerOptions): HubServer {
         socket,
         closeTimeoutMs: options.closeTimeoutMs,
         deadWindowMs: options.deadWindowMs,
+        heartbeatMs: options.heartbeatMs,
+        inboundQueueBytes: options.inboundQueueBytes,
         writer: options.writer,
       });
       accepted.attach(handle.hooks);
@@ -325,6 +338,8 @@ export function createHubServer(options: HubServerOptions): HubServer {
      */
     const opQueue: Op[] = [];
     let dispatching = false;
+    /** Set once the peer answers DRAIN; the close then waits for every accepted op. */
+    let drainAcked = false;
 
     const handshakeTimer = setTimeout(() => {
       if (phaseState.phase === "handshaking") {
@@ -379,12 +394,23 @@ export function createHubServer(options: HubServerOptions): HubServer {
             })
             .finally(() => {
               inflight--;
+              closeIfDrained();
               kickDispatcher(id);
             });
         }
       } finally {
         dispatching = false;
       }
+    }
+
+    /**
+     * Closes the tunnel once the peer answered DRAIN and every op accepted
+     * before the drain has settled, so no RESULT is lost. The drain deadline
+     * timer stays armed as the safety net for a hung op; `cleanup` defuses it.
+     */
+    function closeIfDrained(): void {
+      if (!drainAcked || inflight > 0 || opQueue.length > 0) return;
+      tunnel.close(1000, "drained");
     }
 
     /** Runs exactly once, when the tunnel reaches its terminal close. */
@@ -528,6 +554,20 @@ export function createHubServer(options: HubServerOptions): HubServer {
             });
             continue readLoop;
           }
+          // Bounded queue: a peer faster than a slow port must not grow the
+          // queue without limit. `maxInflight` is already the welcome value
+          // here (an OP cannot arrive before READY).
+          const queuedOpLimit = options.maxQueuedOps ?? Math.max(16, maxInflight * 4);
+          if (opQueue.length >= queuedOpLimit) {
+            tunnel.send({
+              type: MESSAGE_TYPE.ERROR,
+              opId: msg.opId,
+              code: "overloaded",
+              message: "op queue is full",
+              retryable: true,
+            });
+            continue readLoop;
+          }
           // Queue and return to reading immediately: acks and renewals behind
           // this op must not wait for a slot. The dispatcher respects the
           // inflight window and the accepted-in-ready rule: an op that arrived
@@ -552,14 +592,13 @@ export function createHubServer(options: HubServerOptions): HubServer {
             tunnel.close(1011, "port failure", { hard: true });
             break readLoop;
           }
-          const drainTimer = drainTimers.get(tunnel);
-          if (drainTimer !== undefined) {
-            clearTimeout(drainTimer);
-            drainTimers.delete(tunnel);
-          }
-          // The drain initiator owns the close: the exclave answered, we are done.
-          tunnel.close(1000, "drained");
-          break readLoop;
+          // The drain timer stays armed as the safety net for a hung op.
+          // The close itself is deferred until every op accepted before the
+          // drain has settled (their RESULTs must not be lost): keep reading,
+          // and the loop ends once `closeIfDrained` closes the tunnel.
+          drainAcked = true;
+          closeIfDrained();
+          break;
         }
         case MESSAGE_TYPE.RENEW: {
           if (phaseState.phase === "draining") {
