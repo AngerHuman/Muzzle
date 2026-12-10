@@ -1,0 +1,769 @@
+/**
+ * ExclaveSession integration tests: the session drives the exclave half of the
+ * protocol over in-memory socket pairs, with a fake dialer whose hub side is a
+ * plain `createTunnel` collecting what the session sends.
+ *
+ * Timing is wall-clock: every wait polls with a deadline instead of sleeping a
+ * fixed amount (same style as `hub.test.ts`).
+ */
+
+import { describe, expect, test } from "bun:test";
+import { MESSAGE_TYPE } from "@muzzle/wire";
+import {
+  createExclaveSession,
+  DEFAULT_RECONNECT_POLICY,
+  type ExclaveDialer,
+  ExclavePinError,
+  type ExclaveSession,
+  type ExclaveSessionHandlers,
+  type ExclaveSessionOptions,
+  type ExclaveSessionState,
+  type ReconnectPolicy,
+} from "./exclave";
+import { MemorySocket, MemorySocketPair } from "./test-socket";
+import { createTunnel } from "./tunnel";
+import type {
+  Attest,
+  ByteSocket,
+  CertNext,
+  Drain,
+  Enroll,
+  EnrollResult,
+  ErrorMessage,
+  Event,
+  Hello,
+  Op,
+  OpResult,
+  Ready,
+  Renew,
+  SocketHooks,
+  Tunnel,
+  TunnelCloseCode,
+  TunnelCloseInfo,
+  Welcome,
+  WireMessage,
+} from "./types";
+
+// ---------------------------------------------------------------------------
+// Timing helpers (same contract as hub.test.ts)
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`waitFor: ${label} timed out`);
+    await sleep(2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Valid wire messages (every required field)
+// ---------------------------------------------------------------------------
+
+function makeHello(): Hello {
+  return {
+    type: MESSAGE_TYPE.HELLO,
+    min: 1,
+    max: 1,
+    tenant: "tenant-1",
+    agentId: "agent-1",
+    instanceId: "instance-1",
+    bootId: "boot-1",
+    nonce: "nonce-1",
+    resume: null,
+    capabilities: [],
+    clientTime: "2026-01-01T00:00:00Z",
+  };
+}
+
+function makeWelcome(): Welcome {
+  return {
+    type: MESSAGE_TYPE.WELCOME,
+    version: 1,
+    sessionId: "session-1",
+    serverNonce: "server-nonce",
+    heartbeatMs: 15_000,
+    ackEvery: 1,
+    trustEpoch: 0,
+    resume: false,
+    limits: {
+      maxBody: 4096,
+      maxInflight: 2,
+      opsPerWindow: 100,
+      windowMs: 1000,
+      sendWindowBytes: 0,
+      eventWindow: 0,
+    },
+    capabilities: [],
+    serverTime: "2026-01-01T00:00:00Z",
+  };
+}
+
+function makeAttest(): Attest {
+  return { type: MESSAGE_TYPE.ATTEST, pins: [], posture: {}, binaryVersion: "1.0.0" };
+}
+
+function makeReady(expiresAt = new Date(Date.now() + 3_600_000).toISOString()): Ready {
+  return { type: MESSAGE_TYPE.READY, capabilities: [], sudoEnabled: false, expiresAt };
+}
+
+function makeEnroll(): Enroll {
+  return {
+    type: MESSAGE_TYPE.ENROLL,
+    token: "token-1",
+    certPem: "cert-pem",
+    instanceId: "instance-1",
+    hostname: "host-1",
+  };
+}
+
+function makeEnrollResult(): EnrollResult {
+  return {
+    type: MESSAGE_TYPE.ENROLL_RESULT,
+    agentId: "agent-1",
+    tenantId: "tenant-1",
+    pins: [],
+    epoch: 0,
+  };
+}
+
+function makeOp(opId: number): Op {
+  return {
+    type: MESSAGE_TYPE.OP,
+    opId,
+    method: "test.method",
+    params: { i: opId },
+    deadlineMs: 5000,
+  };
+}
+
+function makeOpResult(opId: number): OpResult {
+  return { type: MESSAGE_TYPE.RESULT, opId, result: null, durationMs: 0 };
+}
+
+function makeErrorMessage(): ErrorMessage {
+  return {
+    type: MESSAGE_TYPE.ERROR,
+    opId: null,
+    code: "test_error",
+    message: "boom",
+    retryable: false,
+  };
+}
+
+function makeEvent(eventId: number): Event {
+  return { type: MESSAGE_TYPE.EVENT, eventId, kind: "test.event", payload: null };
+}
+
+function makeDrain(): Drain {
+  return { type: MESSAGE_TYPE.DRAIN, deadlineMs: 5000, reason: "maintenance" };
+}
+
+function makeRenew(): Renew {
+  return { type: MESSAGE_TYPE.RENEW, newCertPem: "pem", nonce: "nonce" };
+}
+
+function makeCertNext(): CertNext {
+  return {
+    type: MESSAGE_TYPE.CERT_NEXT,
+    notAfter: "2026-02-01T00:00:00Z",
+    overlapUntil: "2026-01-15T00:00:00Z",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Harness: a fake dialer whose hub side collects what the session sends
+// ---------------------------------------------------------------------------
+
+interface FakeAttempt {
+  /** The hub-side tunnel of this attempt: what the test sends into the session. */
+  hub: Tunnel;
+  /** Everything the session sent on this attempt (kernel plane filtered out). */
+  received: WireMessage[];
+  signal: AbortSignal;
+}
+
+interface FakeDialer extends ExclaveDialer {
+  attempts: FakeAttempt[];
+}
+
+function makeFakeDialer(): FakeDialer {
+  const attempts: FakeAttempt[] = [];
+  return {
+    attempts,
+    dial(hooks: SocketHooks, signal: AbortSignal): Promise<{ socket: ByteSocket }> {
+      const pair = new MemorySocketPair();
+      const hub = createTunnel({ socket: pair.socketB });
+      pair.connect(hooks, hub.hooks);
+      hub.tunnel.start();
+      const received: WireMessage[] = [];
+      void (async () => {
+        for await (const message of hub.tunnel.listen()) received.push(message);
+      })();
+      attempts.push({ hub: hub.tunnel, received, signal });
+      return Promise.resolve({ socket: pair.socketA });
+    },
+  };
+}
+
+function attemptAt(dialer: FakeDialer, index: number): FakeAttempt {
+  const attempt = dialer.attempts[index];
+  if (attempt === undefined) throw new Error(`no dial attempt at ${index}`);
+  return attempt;
+}
+
+// ---------------------------------------------------------------------------
+// Harness: the session with recording handlers
+// ---------------------------------------------------------------------------
+
+interface Calls {
+  states: ExclaveSessionState[];
+  welcomes: Array<{ welcome: Welcome; gen: number }>;
+  readys: Array<{ ready: Ready; gen: number }>;
+  connecteds: Array<{ tunnel: Tunnel; ready: Ready; gen: number }>;
+  disconnected: Array<{ info: TunnelCloseInfo; gen: number }>;
+  results: OpResult[];
+  opErrors: ErrorMessage[];
+  events: Event[];
+  drains: Drain[];
+  enrollResults: EnrollResult[];
+  certNexts: CertNext[];
+}
+
+function makeCalls(): Calls {
+  return {
+    states: [],
+    welcomes: [],
+    readys: [],
+    connecteds: [],
+    disconnected: [],
+    results: [],
+    opErrors: [],
+    events: [],
+    drains: [],
+    enrollResults: [],
+    certNexts: [],
+  };
+}
+
+interface Rig {
+  session: ExclaveSession;
+  dialer: FakeDialer;
+  calls: Calls;
+}
+
+function makeRig(
+  overrides: Partial<ExclaveSessionOptions> = {},
+  handlerOverrides: Partial<ExclaveSessionHandlers> = {},
+): Rig {
+  const calls = makeCalls();
+  const fakeDialer = makeFakeDialer();
+  const session = createExclaveSession({
+    dialer: fakeDialer,
+    buildHello: () => makeHello(),
+    buildAttest: () => makeAttest(),
+    ...overrides,
+    handlers: {
+      onStateChange: (state) => {
+        calls.states.push(state);
+      },
+      onConnected: (tunnel, ready, gen) => {
+        calls.connecteds.push({ tunnel, ready, gen });
+      },
+      onDisconnected: (info, gen) => {
+        calls.disconnected.push({ info, gen });
+      },
+      onWelcome: (welcome, gen) => {
+        calls.welcomes.push({ welcome, gen });
+      },
+      onReady: (ready, gen) => {
+        calls.readys.push({ ready, gen });
+      },
+      onResult: (result) => {
+        calls.results.push(result);
+      },
+      onOpError: (error) => {
+        calls.opErrors.push(error);
+      },
+      onEvent: (event) => {
+        calls.events.push(event);
+      },
+      onDrain: (drain) => {
+        calls.drains.push(drain);
+      },
+      onEnrollResult: (result) => {
+        calls.enrollResults.push(result);
+      },
+      ...handlerOverrides,
+    },
+  });
+  return { session, dialer: fakeDialer, calls };
+}
+
+/** Drives one full handshake (HELLO → WELCOME → ATTEST → READY) to `connected`. */
+async function connectToReady(
+  session: ExclaveSession,
+  dialer: FakeDialer,
+  attemptIndex = 0,
+  ready: Ready = makeReady(),
+): Promise<FakeAttempt> {
+  await waitFor("dial attempt", () => dialer.attempts.length > attemptIndex);
+  const attempt = attemptAt(dialer, attemptIndex);
+  await waitFor("hello sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+  attempt.hub.send(makeWelcome());
+  await waitFor("attest sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.ATTEST));
+  attempt.hub.send(ready);
+  await waitFor("connected", () => session.state === "connected");
+  return attempt;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("createExclaveSession", () => {
+  test("1. happy path: idle → connecting → connected with gen 1", async () => {
+    const { session, dialer, calls } = makeRig();
+    expect(session.state).toBe("idle");
+
+    session.start();
+    expect(session.state).toBe("connecting");
+
+    const attempt = await connectToReady(session, dialer);
+
+    expect(session.state).toBe("connected");
+    expect(session.phase).toBe("ready");
+    expect(session.connectGen).toBe(1);
+    expect(calls.states).toEqual(["connecting", "connected"]);
+    expect(calls.welcomes).toHaveLength(1);
+    expect(calls.welcomes[0]?.gen).toBe(1);
+    expect(calls.readys).toHaveLength(1);
+    expect(calls.readys[0]?.gen).toBe(1);
+    expect(calls.connecteds).toHaveLength(1);
+    expect(calls.connecteds[0]?.gen).toBe(1);
+    expect(calls.connecteds[0]?.tunnel ?? null).toBe(session.currentTunnel);
+    expect(attempt.received.map((m) => m.type)).toEqual([MESSAGE_TYPE.HELLO, MESSAGE_TYPE.ATTEST]);
+
+    await session.stop();
+  });
+
+  test("2. READY before WELCOME closes with 1002 and stops the session", async () => {
+    const { session, dialer, calls } = makeRig();
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+
+    attempt.hub.send(makeReady());
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(1002);
+    expect(calls.disconnected[0]?.gen).toBe(1);
+    expect(calls.readys).toHaveLength(0);
+    expect(attempt.received.some((m) => m.type === MESSAGE_TYPE.HELLO)).toBe(true);
+
+    await session.stop();
+  });
+
+  test("3. a silent hub hits the handshake timeout (4408)", async () => {
+    const { session, dialer, calls } = makeRig({ handshakeTimeoutMs: 20 });
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(4408);
+    expect(calls.disconnected[0]?.info.reason).toBe("handshake timeout");
+    expect(dialer.attempts).toHaveLength(1);
+
+    await session.stop();
+  });
+
+  test("4. reconnect after the peer closes: gen 2 reaches connected", async () => {
+    const { session, dialer, calls } = makeRig({
+      reconnect: { nextDelayMs: () => 0 },
+    });
+    session.start();
+    await connectToReady(session, dialer);
+    expect(session.connectGen).toBe(1);
+
+    attemptAt(dialer, 0).hub.close(1000, "hub shutdown");
+
+    await waitFor("second attempt", () => dialer.attempts.length === 2);
+    expect(session.connectGen).toBe(2);
+    expect(calls.states).toContain("backoff");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.gen).toBe(1);
+
+    await connectToReady(session, dialer, 1);
+    expect(session.state).toBe("connected");
+    expect(session.phase).toBe("ready");
+
+    await session.stop();
+  });
+
+  test("5. a null policy delay stops the session instead of reconnecting", async () => {
+    const { session, dialer } = makeRig({
+      reconnect: { nextDelayMs: () => null },
+    });
+    session.start();
+    await connectToReady(session, dialer);
+
+    attemptAt(dialer, 0).hub.close(1000, "hub shutdown");
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(dialer.attempts).toHaveLength(1);
+
+    await session.stop();
+  });
+
+  test("6. 4403 from the hub is terminal without consulting the policy", async () => {
+    let policyCalls = 0;
+    const { session, dialer } = makeRig({
+      reconnect: {
+        nextDelayMs: () => {
+          policyCalls++;
+          return 0;
+        },
+      },
+    });
+    session.start();
+    await connectToReady(session, dialer);
+
+    attemptAt(dialer, 0).hub.close(4403, "revoked");
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(dialer.attempts).toHaveLength(1);
+    expect(policyCalls).toBe(0);
+
+    await session.stop();
+  });
+
+  test("7. stop() during a dial aborts the signal and never creates a tunnel", async () => {
+    let dials = 0;
+    let capturedSignal: AbortSignal | undefined;
+    const dialer: ExclaveDialer = {
+      dial(_hooks, signal) {
+        dials++;
+        capturedSignal = signal;
+        return new Promise<{ socket: ByteSocket }>((resolve, reject) => {
+          const timer = setTimeout(() => resolve({ socket: new MemorySocket() }), 5000);
+          signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(new Error("aborted"));
+          });
+        });
+      },
+    };
+    const { session, calls } = makeRig({ dialer });
+    session.start();
+    await waitFor("connecting", () => session.state === "connecting");
+
+    await session.stop();
+
+    expect(session.state).toBe("stopped");
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(calls.states).toEqual(["connecting", "stopped"]);
+    await sleep(20);
+    expect(dials).toBe(1);
+  });
+
+  test("8. stop() during backoff cancels the scheduled attempt", async () => {
+    const { session, dialer } = makeRig({
+      reconnect: { nextDelayMs: () => 50 },
+    });
+    session.start();
+    await connectToReady(session, dialer);
+
+    attemptAt(dialer, 0).hub.close(1000, "hub shutdown");
+    await waitFor("backoff", () => session.state === "backoff");
+
+    await session.stop();
+    await sleep(120);
+
+    expect(dialer.attempts).toHaveLength(1);
+    expect(session.state).toBe("stopped");
+  });
+
+  test("9. ExclavePinError from the dialer reports 4402 and is terminal", async () => {
+    const policyCalls: Array<{ attempt: number; code: TunnelCloseCode }> = [];
+    const dialer: ExclaveDialer = {
+      dial: async () => {
+        throw new ExclavePinError("pin mismatch");
+      },
+    };
+    const reconnect: ReconnectPolicy = {
+      nextDelayMs: (attempt, lastClose) => {
+        policyCalls.push({ attempt, code: lastClose.code });
+        return 0;
+      },
+    };
+    const { session, calls } = makeRig({ dialer, reconnect });
+    session.start();
+
+    await waitFor("stopped", () => session.state === "stopped");
+
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(4402);
+    expect(calls.disconnected[0]?.info.initiatedBy).toBe("local");
+    expect(calls.disconnected[0]?.gen).toBe(1);
+    // A pin mismatch cannot be fixed by retrying: the policy is not consulted.
+    expect(policyCalls).toHaveLength(0);
+    expect(session.state).toBe("stopped");
+
+    await session.stop();
+  });
+
+  test("10. enroll replaces the hello; the result stops the session with 1000", async () => {
+    const { session, dialer, calls } = makeRig({ enroll: () => makeEnroll() });
+    session.start();
+
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+    await waitFor("enroll sent", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.ENROLL),
+    );
+    attempt.hub.send(makeEnrollResult());
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.enrollResults).toHaveLength(1);
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(1000);
+    expect(calls.disconnected[0]?.info.reason).toBe("enrolled");
+    expect(session.currentTunnel).toBeNull();
+    // The hello never went out, and nothing else did either.
+    expect(attempt.received.map((m) => m.type)).toEqual([MESSAGE_TYPE.ENROLL]);
+
+    await session.stop();
+  });
+
+  test("11. dispatch after ready: result, error, event (+ack), drain (+ack)", async () => {
+    const { session, dialer, calls } = makeRig();
+    session.start();
+    const attempt = await connectToReady(session, dialer);
+
+    attempt.hub.send(makeOpResult(1));
+    attempt.hub.send(makeErrorMessage());
+    attempt.hub.send(makeEvent(42));
+
+    await waitFor("event acked", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.EVENT_ACK && m.eventId === 42),
+    );
+    expect(calls.results).toHaveLength(1);
+    expect(calls.results[0]?.opId).toBe(1);
+    expect(calls.opErrors).toHaveLength(1);
+    expect(calls.events).toHaveLength(1);
+    expect(calls.events[0]?.eventId).toBe(42);
+
+    attempt.hub.send(makeDrain());
+    await waitFor("drain acked", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.DRAIN_ACK && m.inFlight === 0),
+    );
+    expect(calls.drains).toHaveLength(1);
+    expect(calls.drains[0]?.reason).toBe("maintenance");
+    expect(session.phase).toBe("draining");
+
+    await session.stop();
+  });
+
+  test("12. auto-renew sends RENEW and dispatches CERT_NEXT", async () => {
+    const { session, dialer, calls } = makeRig({
+      autoRenew: {
+        shouldRenew: () => true,
+        buildRenew: () => makeRenew(),
+        onCertNext: async (certNext) => {
+          calls.certNexts.push(certNext);
+        },
+        renewDelayMs: 5,
+      },
+    });
+    session.start();
+    const attempt = await connectToReady(
+      session,
+      dialer,
+      0,
+      makeReady(new Date(Date.now() + 2000).toISOString()),
+    );
+
+    await waitFor("renew sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.RENEW));
+    attempt.hub.send(makeCertNext());
+    await waitFor("certNext dispatched", () => calls.certNexts.length === 1);
+    expect(calls.certNexts[0]).toMatchObject({ type: MESSAGE_TYPE.CERT_NEXT });
+
+    await session.stop();
+  });
+
+  test("13. send() gates on the session state and phase", async () => {
+    const { session, dialer } = makeRig();
+    expect(session.send(makeOp(1))).toBe(false); // idle
+
+    session.start();
+    expect(session.send(makeOp(1))).toBe(false); // connecting
+
+    const attempt = await connectToReady(session, dialer);
+    expect(session.phase).toBe("ready");
+    expect(session.send(makeOp(1))).toBe(true);
+    await waitFor("op arrives", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.OP && m.opId === 1),
+    );
+
+    await session.stop();
+    expect(session.send(makeOp(2))).toBe(false); // stopped
+  });
+
+  test("14. throwing handlers never break the session", async () => {
+    let welcomes = 0;
+    let readys = 0;
+    const { session, dialer } = makeRig(
+      {},
+      {
+        onStateChange: () => {
+          throw new Error("boom");
+        },
+        onWelcome: () => {
+          welcomes++;
+          throw new Error("boom");
+        },
+        onReady: () => {
+          readys++;
+          throw new Error("boom");
+        },
+        onConnected: () => {
+          throw new Error("boom");
+        },
+      },
+    );
+    session.start();
+    await connectToReady(session, dialer);
+
+    expect(session.state).toBe("connected");
+    expect(session.phase).toBe("ready");
+    expect(welcomes).toBe(1);
+    expect(readys).toBe(1);
+
+    await session.stop();
+  });
+
+  test("15. DEFAULT_RECONNECT_POLICY: exponential backoff, capped, null on terminal codes", () => {
+    const closeInfo = (code: TunnelCloseCode): TunnelCloseInfo => ({
+      code,
+      reason: "x",
+      initiatedBy: "peer",
+    });
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(0, closeInfo(1006))).toBe(250);
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(1, closeInfo(1006))).toBe(500);
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(5, closeInfo(1006))).toBe(8000);
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(10, closeInfo(1006))).toBe(30_000);
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(20, closeInfo(1006))).toBe(30_000);
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(0, closeInfo(4401))).toBeNull();
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(0, closeInfo(4402))).toBeNull();
+    expect(DEFAULT_RECONNECT_POLICY.nextDelayMs(0, closeInfo(4403))).toBeNull();
+  });
+
+  test("16. a throwing buildHello closes the attempt instead of leaking a rejection", async () => {
+    const { session, dialer, calls } = makeRig({
+      buildHello: () => {
+        throw new Error("no hello");
+      },
+    });
+    session.start();
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(1011);
+    expect(calls.disconnected[0]?.info.reason).toBe("handshake build failed");
+    expect(dialer.attempts).toHaveLength(1);
+
+    await session.stop();
+  });
+
+  test("17. an enrollment session rejects a welcome", async () => {
+    const { session, dialer, calls } = makeRig({ enroll: () => makeEnroll() });
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+    await waitFor("enroll sent", () =>
+      attempt.received.some((m) => m.type === MESSAGE_TYPE.ENROLL),
+    );
+
+    attempt.hub.send(makeWelcome());
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected[0]?.info.code).toBe(1002);
+    expect(calls.disconnected[0]?.info.reason).toBe("welcome_unexpected");
+    expect(calls.welcomes).toHaveLength(0);
+
+    await session.stop();
+  });
+
+  test("18. a non-enrollment session rejects an unexpected enrollResult", async () => {
+    const { session, dialer, calls } = makeRig();
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+
+    attempt.hub.send(makeEnrollResult());
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected[0]?.info.code).toBe(1002);
+    expect(calls.disconnected[0]?.info.reason).toBe("enroll_result_unexpected");
+    expect(calls.enrollResults).toHaveLength(0);
+
+    await session.stop();
+  });
+
+  test("19. stop() during the handshake does not reconnect", async () => {
+    const { session, dialer, calls } = makeRig({ reconnect: { nextDelayMs: () => 0 } });
+    session.start();
+    await waitFor("dial attempt", () => dialer.attempts.length === 1);
+    const attempt = attemptAt(dialer, 0);
+    await waitFor("hello sent", () => attempt.received.some((m) => m.type === MESSAGE_TYPE.HELLO));
+
+    await session.stop();
+    await sleep(30);
+
+    expect(session.state).toBe("stopped");
+    expect(dialer.attempts).toHaveLength(1);
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(1000);
+  });
+
+  test("20. data that arrives during the dial is replayed after start", async () => {
+    const attempts: Array<{ hub: Tunnel; received: WireMessage[] }> = [];
+    const dialer: ExclaveDialer = {
+      dial(hooks) {
+        const pair = new MemorySocketPair();
+        const hub = createTunnel({ socket: pair.socketB });
+        pair.connect(hooks, hub.hooks);
+        hub.tunnel.start();
+        const received: WireMessage[] = [];
+        void (async () => {
+          for await (const message of hub.tunnel.listen()) received.push(message);
+        })();
+        // Sent before the session has created its tunnel: the relay must hold
+        // it and replay it after start, or it would be lost.
+        hub.tunnel.send(makeWelcome());
+        attempts.push({ hub: hub.tunnel, received });
+        return Promise.resolve({ socket: pair.socketA });
+      },
+    };
+    const { session, calls } = makeRig({ dialer });
+    session.start();
+
+    await waitFor("the buffered welcome is handled", () => calls.welcomes.length === 1);
+    const first = attempts[0];
+    if (first === undefined) throw new Error("no dial attempt");
+    await waitFor("attest sent", () => first.received.some((m) => m.type === MESSAGE_TYPE.ATTEST));
+
+    first.hub.send(makeReady());
+    await waitFor("connected", () => session.state === "connected");
+    expect(session.connectGen).toBe(1);
+
+    await session.stop();
+  });
+});
