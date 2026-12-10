@@ -64,7 +64,7 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 5a (plain TCP) и Step 5b (
 | транспортное состояние `idle/open/closing/closed`                      | kernel                                                       |
 | фаза протокола `handshaking/ready/draining`                            | **хост**                                                     |
 | порядок `hello → welcome → attest → ready`                             | **хост** (`ExclaveSession` инициирует, `HubServer` отвечает) |
-| whitelist сообщений по фазе                                            | **хост**, единая таблица — `packages/tunnel/src/phases.ts`    |
+| whitelist сообщений по фазе                                            | **хост**, единая таблица — `packages/tunnel/src/phases.ts`   |
 | диспатч сообщений в операции/события/порты                             | **хост**                                                     |
 | dial / TLS pin / connectGen / reconnect / auto-renew                   | exclave host                                                 |
 | listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                     |
@@ -113,11 +113,11 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 
 ## Четыре entrypoint'а (B-lite)
 
-| Entrypoint               | Файл             | Что отдаёт                                                                                            |
-| ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------------- |
-| `@muzzle/tunnel`         | `src/index.ts`   | типы и рантайм ядра (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)   |
-| `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy` |
-| `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`           |
+| Entrypoint               | Файл             | Что отдаёт                                                                                                                         |
+| ------------------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `@muzzle/tunnel`         | `src/index.ts`   | типы и рантайм ядра (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)                                |
+| `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy`                              |
+| `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`                                        |
 | `@muzzle/tunnel/bun`     | `src/bun.ts`     | `createBunDialer`, `createBunListener`, `BunListener` — единственное место, знающее `Bun.connect`/`Bun.listen`; TLS/mTLS и pinning |
 
 Root не импортирует Node/Bun и не тянет ни один хост: сборка клиента и сервера зависит только от того entrypoint'а, который ей нужен.
@@ -130,13 +130,13 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 
 ### Порты
 
-| Порт            | Объявлен в  | Кто реализует                     | Что скрывает                                                      |
-| --------------- | ----------- | --------------------------------- | ----------------------------------------------------------------- |
-| `ExclaveDialer` | `./exclave` | `./bun` (Step 5a/5b), тесты        | TCP connect, TLS, pin сертификата hub'а                           |
-| `HubListener`   | `./hub`     | `./bun` (Step 5a/5b)              | accept, владение сокетом, mTLS-хендшейк                           |
-| `HubAuthPort`   | `./hub`     | auth/hub-модули хоста             | fingerprint → `exclaveId`, решения `hello`/`attest`, enroll/renew |
-| `HubOpsPort`    | `./hub`     | hub/ops                           | обработка `op`, ack событий, drain-ack                            |
-| `HubNotifyPort` | `./hub`     | hub хоста                         | уведомления hub: `admitted` / `evicted` / `closed` (НЕ admin WS)  |
+| Порт            | Объявлен в  | Кто реализует               | Что скрывает                                                      |
+| --------------- | ----------- | --------------------------- | ----------------------------------------------------------------- |
+| `ExclaveDialer` | `./exclave` | `./bun` (Step 5a/5b), тесты | TCP connect, TLS, pin сертификата hub'а                           |
+| `HubListener`   | `./hub`     | `./bun` (Step 5a/5b)        | accept, владение сокетом, mTLS-хендшейк                           |
+| `HubAuthPort`   | `./hub`     | auth/hub-модули хоста       | fingerprint → `exclaveId`, решения `hello`/`attest`, enroll/renew |
+| `HubOpsPort`    | `./hub`     | hub/ops                     | обработка `op`, ack событий, drain-ack                            |
+| `HubNotifyPort` | `./hub`     | hub хоста                   | уведомления hub: `admitted` / `evicted` / `closed` (НЕ admin WS)  |
 
 Каждый порт — единственная точка, где хост касается внешнего мира: заменить Bun на тестовый in-memory транспорт можно, не меняя ни kernel, ни хостовую логику.
 
