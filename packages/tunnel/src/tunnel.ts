@@ -435,6 +435,9 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     get state(): TunnelState {
       return state;
     },
+    get lastActivityAt(): number {
+      return lastInboundAt;
+    },
     closed,
     start,
     send,

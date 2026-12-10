@@ -187,4 +187,35 @@ describe("Bun adapters", () => {
     await waitFor("the server sees the close", () => serverRec.closed());
     await handle.close();
   });
+
+  test("onAccept gates publishing and onClosed counts accepted peers", async () => {
+    let acceptCalls = 0;
+    let accepted = 0;
+    let closed = 0;
+    const listener = createBunListener({
+      port: 0,
+      onAccept: () => acceptCalls++ === 0,
+      onClosed: () => {
+        closed++;
+      },
+    });
+    const handle = await listener.listen(() => {
+      accepted++;
+    });
+    const dialer = createBunDialer({ port: listener.port as number });
+
+    const first = await dialer.dial(new AbortController().signal);
+    first.attach(recorder().hooks);
+    await waitFor("the first peer is published", () => accepted === 1);
+
+    // The gate refuses the second connection before it is published.
+    await dialer.dial(new AbortController().signal).catch(() => undefined);
+    await waitFor("the second connection was gated", () => acceptCalls === 2);
+    expect(accepted).toBe(1);
+    expect(closed).toBe(0);
+
+    first.socket.end();
+    await waitFor("the accepted peer is counted out", () => closed === 1);
+    await handle.close();
+  });
 });

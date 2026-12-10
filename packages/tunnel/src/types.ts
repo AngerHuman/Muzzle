@@ -158,6 +158,12 @@ export interface TunnelTimingOptions {
 export interface Tunnel {
   /** Transport state only; protocol phase is not tracked here. */
   readonly state: TunnelState;
+  /**
+   * Wall-clock ms of the last inbound frame (any plane, including ping/pong).
+   * Hosts use it for presence/heartbeat bookkeeping; the kernel uses the same
+   * clock for the dead window.
+   */
+  readonly lastActivityAt: number;
   /** Resolves exactly once, on the terminal transition into "closed". */
   readonly closed: Promise<TunnelCloseInfo>;
   /**

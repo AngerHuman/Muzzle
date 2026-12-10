@@ -610,4 +610,21 @@ describe("createTunnel", () => {
     a.tunnel.start();
     expect(a.tunnel.state).toBe("closed");
   });
+
+  test("lastActivityAt advances with inbound frames", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA });
+    const b = createTunnel({ socket: pair.socketB });
+    pair.connect(a.hooks, b.hooks);
+    a.tunnel.start();
+    b.tunnel.start();
+
+    const before = a.tunnel.lastActivityAt;
+    await sleep(2);
+    b.tunnel.send(makeOp(1));
+    await waitFor("the op arrives", () => a.tunnel.lastActivityAt > before);
+    expect(a.tunnel.lastActivityAt).toBeGreaterThan(before);
+
+    teardown(a, b);
+  });
 });
