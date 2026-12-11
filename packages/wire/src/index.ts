@@ -12,6 +12,7 @@ export * from "./errors";
 export * from "./frame";
 export * from "./header";
 export * from "./json";
+export * from "./messages/base";
 export * from "./messages/constants";
 export * from "./messages/control";
 export * from "./messages/enrollment";

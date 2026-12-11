@@ -20,8 +20,8 @@ import type { DomainMessage, WireCloseCode } from "@muzzle/wire";
 export type WireMessage = DomainMessage;
 
 /**
- * Discriminant of `WireMessage`. Hosts build their per-phase whitelists from
- * it; the kernel never filters by message type.
+ * Discriminant of `WireMessage`. Hosts build their inline per-phase checks
+ * from it; the kernel never filters by message type.
  */
 export type WireMessageType = WireMessage["type"];
 
@@ -77,6 +77,17 @@ export type TunnelCloseCode = WireCloseCode | 1006;
  * before the factory runs.
  */
 export type TunnelState = "idle" | "open" | "closing" | "closed";
+
+/**
+ * Protocol phase of one connection; the kernel never reads it.
+ *
+ * This is not a transport state: `TunnelState` above says whether the socket
+ * is usable, while the phase says how far the protocol has progressed —
+ * handshake in flight, admitted, or draining. Each host owns its own copy
+ * (the hub tracks it per tunnel, the exclave session per attempt) and
+ * enforces the messages allowed in it inline in its read loop.
+ */
+export type ProtocolPhase = "handshaking" | "ready" | "draining";
 
 export interface TunnelCloseInfo {
   code: TunnelCloseCode;

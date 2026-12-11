@@ -15,21 +15,26 @@
  * a port.
  */
 
-import { encodeWireMessage, isWireCloseCode, MESSAGE_TYPE } from "@muzzle/wire";
-import type { ProtocolPhase } from "./phases";
-import { isInboundAllowed } from "./phases";
+import {
+  Bye,
+  Drain,
+  ErrorMessage,
+  encodeWireMessage,
+  isWireCloseCode,
+  MESSAGE_TYPE,
+} from "@muzzle/wire";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,
   ByteSocket,
   CertNext,
-  Drain,
   DrainAck,
   Enroll,
   EnrollResult,
   EventAck,
   Hello,
   Op,
+  ProtocolPhase,
   Ready,
   Renew,
   SocketHooks,
@@ -186,7 +191,7 @@ const DEFAULT_REJECT_RETRY_AFTER_MS = 1000;
 function rejectSocket(socket: ByteSocket, code: TunnelCloseCode, reason: string): void {
   if (isWireCloseCode(code)) {
     try {
-      const frame = encodeWireMessage({ type: MESSAGE_TYPE.BYE, code, reason });
+      const frame = encodeWireMessage(Bye.build({ code, reason }));
       const written = socket.write(frame);
       if (written === frame.length) {
         socket.end();
@@ -260,6 +265,19 @@ export function createHubServer(options: HubServerOptions): HubServer {
     if (closePromise === null) {
       closePromise = (async () => {
         closed = true;
+        // Close the live tunnels first: each one writes its BYE before the
+        // listener stops, so a graceful shutdown reaches the peers instead of
+        // a bare FIN/terminate. New accepts are already rejected by `closed`.
+        const tunnels = [...connections];
+        for (const tunnel of tunnels) {
+          try {
+            tunnel.close(code, reason);
+          } catch {
+            // A tunnel that throws on close must not stall the shutdown.
+          }
+        }
+        await Promise.allSettled(tunnels.map((tunnel) => tunnel.closed));
+
         const bound = binding;
         binding = null;
         if (bound !== null) {
@@ -269,14 +287,6 @@ export function createHubServer(options: HubServerOptions): HubServer {
             // A listener that fails to close must not stall the shutdown.
           }
         }
-        for (const tunnel of [...connections]) {
-          try {
-            tunnel.close(code, reason);
-          } catch {
-            // Same below: a tunnel that throws on close must not stall it.
-          }
-        }
-        await Promise.allSettled([...connections].map((tunnel) => tunnel.closed));
         admitted.clear();
       })();
     }
@@ -471,15 +481,16 @@ export function createHubServer(options: HubServerOptions): HubServer {
     tunnel.start();
 
     readLoop: for await (const msg of tunnel.listen()) {
-      if (!isInboundAllowed("hub", phaseState.phase, msg.type)) {
-        tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
-        break;
-      }
       if (enrollOnly && msg.type !== MESSAGE_TYPE.ENROLL) {
         tunnel.close(1002, "enroll_only");
         break;
       }
       if (msg.type === MESSAGE_TYPE.ENROLL) {
+        // ENROLL is the pre-hello alternative branch: handshaking only.
+        if (phaseState.phase !== "handshaking") {
+          tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+          break;
+        }
         // The enroll-only connection (the check above rejected everything
         // else) resolves its enrollment and closes; it is never admitted.
         const onEnroll = auth.onEnroll;
@@ -498,13 +509,14 @@ export function createHubServer(options: HubServerOptions): HubServer {
           tunnel.send(result.result);
           tunnel.close(1000, "enrolled");
         } else {
-          tunnel.send({
-            type: MESSAGE_TYPE.ERROR,
-            opId: null,
-            code: result.errorCode,
-            message: result.reason,
-            retryable: false,
-          });
+          tunnel.send(
+            ErrorMessage.build({
+              opId: null,
+              code: result.errorCode,
+              message: result.reason,
+              retryable: false,
+            }),
+          );
           tunnel.close(4401, result.reason);
         }
         break;
@@ -518,6 +530,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
 
       switch (msg.type) {
         case MESSAGE_TYPE.HELLO: {
+          // Handshaking only: a hello after admission is a phase violation.
+          if (phaseState.phase !== "handshaking") {
+            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            break readLoop;
+          }
           if (welcomeSent) {
             // One hello per connection: a second one would restart the
             // handshake on a tunnel that already answered it.
@@ -536,19 +553,25 @@ export function createHubServer(options: HubServerOptions): HubServer {
             maxInflight = result.welcome.limits.maxInflight;
             if (!tunnel.send(result.welcome)) break readLoop;
           } else {
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: null,
-              code: result.errorCode,
-              message: result.reason,
-              retryable: result.retryable ?? result.retryAfterMs !== undefined,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: result.errorCode,
+                message: result.reason,
+                retryable: result.retryable ?? result.retryAfterMs !== undefined,
+              }),
+            );
             tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
             break readLoop;
           }
           break;
         }
         case MESSAGE_TYPE.ATTEST: {
+          // Handshaking only, and only after the welcome: the attest answers it.
+          if (phaseState.phase !== "handshaking") {
+            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            break readLoop;
+          }
           if (!welcomeSent) {
             tunnel.close(1002, "attest_before_welcome");
             break readLoop;
@@ -565,27 +588,34 @@ export function createHubServer(options: HubServerOptions): HubServer {
           } else {
             // Same shape as an onHello refusal: the exclave learns a machine
             // code before the BYE, even though onAttest has no errorCode.
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: null,
-              code: "attest_rejected",
-              message: result.reason,
-              retryable: result.retryable ?? result.retryAfterMs !== undefined,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: "attest_rejected",
+                message: result.reason,
+                retryable: result.retryable ?? result.retryAfterMs !== undefined,
+              }),
+            );
             tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
             break readLoop;
           }
           break;
         }
         case MESSAGE_TYPE.OP: {
+          // Ready/draining only: an op before admission is a phase violation.
+          if (phaseState.phase === "handshaking") {
+            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            break readLoop;
+          }
           if (phaseState.phase === "draining") {
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: msg.opId,
-              code: "draining",
-              message: "tunnel is draining",
-              retryable: true,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: msg.opId,
+                code: "draining",
+                message: "tunnel is draining",
+                retryable: true,
+              }),
+            );
             continue readLoop;
           }
           // Bounded queue: a peer faster than a slow port must not grow the
@@ -595,13 +625,14 @@ export function createHubServer(options: HubServerOptions): HubServer {
           // "reject everything".
           const queuedOpLimit = options.maxQueuedOps ?? Math.max(16, maxInflight * 4);
           if (inflight >= maxInflight && opQueue.length >= queuedOpLimit) {
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: msg.opId,
-              code: "overloaded",
-              message: "op queue is full",
-              retryable: true,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: msg.opId,
+                code: "overloaded",
+                message: "op queue is full",
+                retryable: true,
+              }),
+            );
             continue readLoop;
           }
           // Queue and return to reading immediately: acks and renewals behind
@@ -613,6 +644,11 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.EVENT_ACK: {
+          // Ready/draining only: acks exist once the tunnel is admitted.
+          if (phaseState.phase === "handshaking") {
+            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            break readLoop;
+          }
           try {
             ops.onEventAck?.(exclaveId, msg);
           } catch {
@@ -622,8 +658,13 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.DRAIN_ACK: {
-          // An ack is only meaningful after this hub sent DRAIN; accepting it
-          // in ready would let a peer close a healthy tunnel.
+          // Ready/draining only, and an ack is only meaningful after this hub
+          // sent DRAIN; accepting it in ready would let a peer close a healthy
+          // tunnel.
+          if (phaseState.phase === "handshaking") {
+            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            break readLoop;
+          }
           if (phaseState.phase !== "draining") {
             tunnel.close(1002, "drain_ack_unexpected");
             break readLoop;
@@ -643,25 +684,32 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.RENEW: {
+          // Ready/draining only: a renewal needs an admitted tunnel to renew.
+          if (phaseState.phase === "handshaking") {
+            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            break readLoop;
+          }
           if (phaseState.phase === "draining") {
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: null,
-              code: "draining",
-              message: "tunnel is draining",
-              retryable: true,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: "draining",
+                message: "tunnel is draining",
+                retryable: true,
+              }),
+            );
             continue readLoop;
           }
           const onRenew = auth.onRenew;
           if (onRenew === undefined) {
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: null,
-              code: "renew_unsupported",
-              message: "renew not supported",
-              retryable: false,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: "renew_unsupported",
+                message: "renew not supported",
+                retryable: false,
+              }),
+            );
             continue readLoop;
           }
           let result: RenewDecision;
@@ -674,18 +722,20 @@ export function createHubServer(options: HubServerOptions): HubServer {
           if (result.ok) {
             tunnel.send(result.certNext);
           } else {
-            tunnel.send({
-              type: MESSAGE_TYPE.ERROR,
-              opId: null,
-              code: result.errorCode,
-              message: result.reason,
-              retryable: false,
-            });
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: result.errorCode,
+                message: result.reason,
+                retryable: false,
+              }),
+            );
           }
           break;
         }
         default:
-          // The phase table keeps every other type out; this is a bug guard.
+          // Hub-to-exclave shapes (RESULT, EVENT, WELCOME, ...) never arrive
+          // on this side; this is the bug guard for anything else.
           tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
           break;
       }
@@ -702,7 +752,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
     const phaseState = phases.get(tunnel);
     // Drain is a one-way trip: only a ready tunnel can start it.
     if (phaseState === undefined || phaseState.phase !== "ready") return false;
-    if (!tunnel.send({ type: MESSAGE_TYPE.DRAIN, ...drainMessage })) return false;
+    if (!tunnel.send(Drain.build(drainMessage))) return false;
     phaseState.phase = "draining";
     // A peer that keeps the socket alive but never acks must not hold the slot
     // forever; the deadline is the same one the exclave was given.

@@ -393,7 +393,10 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
               handshakeSettled = true;
               handshakeOk = success;
               handshakeError = error;
-              if (success && pinning && !matchesPins(socket, fingerprints, spkiPins)) {
+              // The pin is the identity: check it even when Bun reports a
+              // hostname/SAN verdict, because that verdict is irrelevant under
+              // `rejectUnauthorized: false` + pins.
+              if (pinning && !matchesPins(socket, fingerprints, spkiPins)) {
                 pinMismatch = true;
                 socket.terminate();
               }
@@ -424,7 +427,11 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
           await Promise.race([handshakePromise, abortPromise]);
         }
         if (aborted || signal.aborted) throw new Error("dial aborted");
-        if (useTls && !handshakeOk) {
+        // Under a pin (and no explicit chain check) Bun's hostname/SAN verdict
+        // is not the identity; only the pin is. Without pins, a failed
+        // handshake stays fatal as before.
+        const pinnedIdentity = pinning && !enforceChain;
+        if (useTls && !handshakeOk && !pinnedIdentity) {
           throw handshakeError ?? new Error("TLS handshake failed");
         }
         // `success: true` with an authorization error means Bun accepted a

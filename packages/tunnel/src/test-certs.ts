@@ -15,11 +15,15 @@ export const hasOpenssl = Bun.which("openssl") !== null;
 export interface TestCertificates {
   serverCert: string;
   serverKey: string;
+  /** Self-signed server cert with SAN `DNS:localhost` only (no IP), for pin-vs-SAN tests. */
+  mismatchServerCert: string;
+  mismatchServerKey: string;
   clientCert: string;
   clientKey: string;
   otherClientCert: string;
   otherClientKey: string;
   serverPin: string;
+  mismatchServerPin: string;
   clientPin: string;
   serverSpkiPin: string;
   cleanup(): void;
@@ -73,17 +77,21 @@ export function createTestCertificates(): TestCertificates {
   };
 
   const server = selfSigned("server", "localhost", "IP:127.0.0.1,DNS:localhost");
+  const mismatch = selfSigned("mismatch", "localhost", "DNS:localhost");
   const client = selfSigned("client", "client");
   const other = selfSigned("other", "other");
 
   return {
     serverCert: server.cert,
     serverKey: server.key,
+    mismatchServerCert: mismatch.cert,
+    mismatchServerKey: mismatch.key,
     clientCert: client.cert,
     clientKey: client.key,
     otherClientCert: other.cert,
     otherClientKey: other.key,
     serverPin: fingerprintOf(server.cert),
+    mismatchServerPin: fingerprintOf(mismatch.cert),
     clientPin: fingerprintOf(client.cert),
     serverSpkiPin: spkiPinOf(server.cert),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

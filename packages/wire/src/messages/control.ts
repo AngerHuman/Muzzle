@@ -10,15 +10,15 @@ import {
   Min,
 } from "@muzzle/validator";
 import { WIRE_CLOSE_CODES, WIRE_CLOSE_REASON_MAX_BYTES, type WireCloseCode } from "../close";
+import { WireMessageBase } from "./base";
 import { MAX_U32, MESSAGE_TYPE } from "./constants";
 import { WireMessage } from "./decorate";
-import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /** Kernel-plane control frames: ping/pong keepalives, drain, close. */
 
 @WireMessage({ maxBody: 1 * 1024 })
-export class Ping implements BaseWireMessage {
+export class Ping extends WireMessageBase {
   readonly type = MESSAGE_TYPE.PING;
 
   /** Sender clock in ms; any finite non-negative number. */
@@ -29,7 +29,7 @@ export class Ping implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 1 * 1024 })
-export class Pong implements BaseWireMessage {
+export class Pong extends WireMessageBase {
   readonly type = MESSAGE_TYPE.PONG;
 
   /** When this pong was sent, on the responder's clock. */
@@ -46,7 +46,7 @@ export class Pong implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 2 * 1024 })
-export class Drain implements BaseWireMessage {
+export class Drain extends WireMessageBase {
   readonly type = MESSAGE_TYPE.DRAIN;
 
   @Max(MAX_U32)
@@ -66,7 +66,7 @@ export class Drain implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 1 * 1024 })
-export class DrainAck implements BaseWireMessage {
+export class DrainAck extends WireMessageBase {
   readonly type = MESSAGE_TYPE.DRAIN_ACK;
 
   @Max(MAX_U32)
@@ -86,7 +86,7 @@ export class DrainAck implements BaseWireMessage {
  * that are legal on the wire.
  */
 @WireMessage({ maxBody: 2 * 1024 })
-export class Bye implements BaseWireMessage {
+export class Bye extends WireMessageBase {
   readonly type = MESSAGE_TYPE.BYE;
 
   @IsIn(WIRE_CLOSE_CODES)

@@ -11,9 +11,9 @@ import {
   Type,
   ValidateNested,
 } from "@muzzle/validator";
+import { WireMessageBase } from "./base";
 import { MAX_U32, MESSAGE_TYPE } from "./constants";
 import { WireMessage } from "./decorate";
-import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /**
@@ -30,7 +30,7 @@ class ResumeRequestDto {
 }
 
 @WireMessage({ maxBody: 8 * 1024 })
-export class Hello implements BaseWireMessage {
+export class Hello extends WireMessageBase {
   readonly type = MESSAGE_TYPE.HELLO;
 
   @Max(0xffff)
@@ -108,7 +108,7 @@ class WelcomeLimitsDto {
 export interface WelcomeLimits extends WelcomeLimitsDto {}
 
 @WireMessage({ maxBody: 8 * 1024 })
-export class Welcome implements BaseWireMessage {
+export class Welcome extends WireMessageBase {
   readonly type = MESSAGE_TYPE.WELCOME;
 
   @Max(0xffff)
@@ -161,7 +161,7 @@ export class Welcome implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 16 * 1024 })
-export class Attest implements BaseWireMessage {
+export class Attest extends WireMessageBase {
   readonly type = MESSAGE_TYPE.ATTEST;
 
   @IsArrayOf("string")
@@ -179,7 +179,7 @@ export class Attest implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 4 * 1024 })
-export class Ready implements BaseWireMessage {
+export class Ready extends WireMessageBase {
   readonly type = MESSAGE_TYPE.READY;
 
   @IsArrayOf("string")

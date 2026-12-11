@@ -9,15 +9,15 @@ import {
   Max,
   Min,
 } from "@muzzle/validator";
+import { WireMessageBase } from "./base";
 import { MAX_OP_ID, MAX_U32, MESSAGE_TYPE } from "./constants";
 import { WireMessage } from "./decorate";
-import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /** Operation messages. `params`/`result`/`details` are opaque JSON. */
 
 @WireMessage({ maxBody: 128 * 1024 })
-export class Op implements BaseWireMessage {
+export class Op extends WireMessageBase {
   readonly type = MESSAGE_TYPE.OP;
 
   @Max(MAX_OP_ID)
@@ -44,7 +44,7 @@ export class Op implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 128 * 1024 })
-export class OpResult implements BaseWireMessage {
+export class OpResult extends WireMessageBase {
   readonly type = MESSAGE_TYPE.RESULT;
 
   @Max(MAX_OP_ID)
@@ -63,7 +63,7 @@ export class OpResult implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 16 * 1024 })
-export class ErrorMessage implements BaseWireMessage {
+export class ErrorMessage extends WireMessageBase {
   readonly type = MESSAGE_TYPE.ERROR;
 
   /** `null` means "not tied to an op" (a handshake or transport failure). */
