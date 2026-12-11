@@ -16,8 +16,6 @@ describe("parseLimits", () => {
     expect(DEFAULT_LIMITS).toEqual({
       maxOpFrameBytes: 131_072,
       maxConcurrentOps: 4,
-      opsPerWindow: 20,
-      windowMs: 10_000,
     });
     expect(parseLimits(undefined)).toEqual(DEFAULT_LIMITS);
     expect(parseLimits(null)).toEqual(DEFAULT_LIMITS);
@@ -34,11 +32,10 @@ describe("parseLimits", () => {
       sendWindowBytes: 0,
       eventWindow: 0,
     };
+    // The rate-limit window fields are server-side; the client keeps neither.
     expect(parseLimits(advertised)).toEqual({
       maxOpFrameBytes: 1_024,
       maxConcurrentOps: 2,
-      opsPerWindow: 5,
-      windowMs: 2_000,
     });
   });
 
@@ -47,14 +44,10 @@ describe("parseLimits", () => {
       parseLimits({
         maxBody: 2_048,
         maxInflight: 0,
-        opsPerWindow: "9",
-        windowMs: Number.NaN,
       }),
     ).toEqual({
       maxOpFrameBytes: 2_048,
       maxConcurrentOps: DEFAULT_LIMITS.maxConcurrentOps,
-      opsPerWindow: DEFAULT_LIMITS.opsPerWindow,
-      windowMs: DEFAULT_LIMITS.windowMs,
     });
   });
 

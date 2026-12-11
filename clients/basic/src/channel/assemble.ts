@@ -7,7 +7,7 @@ import {
   type ExclaveSession as TunnelSession,
   type ExclaveSessionState as TunnelSessionState,
 } from "@muzzle/tunnel/exclave";
-import type { Drain, Event, Welcome } from "@muzzle/wire";
+import type { Welcome } from "@muzzle/wire";
 import { Attest, Hello } from "@muzzle/wire";
 import {
   caBundle,
@@ -72,18 +72,10 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   let stopRequested = false;
   /** Set by the terminal decision of the reconnect policy; drives "terminal" vs "closed". */
   let terminalCode: number | undefined;
-  /**
-   * True while a retry after a planned shutdown BYE is pending: the façade
-   * masks the "connecting" transition until the retry's outcome, keeping the
-   * session's state stable across a graceful server restart.
-   */
-  let deferredRetry = false;
   /** True once the current attempt saw any server message (the welcome or later). */
   let sawServerBytes = false;
 
   const messageCallbacks: Array<(message: ExclaveOpAnswer) => void> = [];
-  const eventCallbacks: Array<(event: Event) => void> = [];
-  const drainCallbacks: Array<(drain: Drain) => void> = [];
   const stateCallbacks: Array<(change: ExclaveSessionStateChange) => void> = [];
 
   const log = options.log ?? ((message: string) => console.error(message));
@@ -128,22 +120,12 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   const policy = createReconnectPolicy({
     backoff: options.backoff ?? createDefaultBackoff(),
     staleDelayMs: options.staleDelayMs,
-    onRetry(code, delay, gracefulPeer) {
-      if (gracefulPeer) {
-        // A planned shutdown BYE: the v1 client only left "ready" once its
-        // socket close event fired, so the session keeps its state through
-        // the retry instead of flapping through "backoff"/"connecting" for a
-        // server that is merely going away. The retry's outcome (ready,
-        // terminal or an abrupt close) ends the masked cycle.
-        deferredRetry = true;
-      } else {
-        setState("backoff", code);
-      }
+    onRetry(code, delay) {
+      setState("backoff", code);
       log(`exclave channel closed (${code}); reconnecting in ${delay}ms`);
     },
     onTerminal(code, message) {
       terminalCode = code;
-      deferredRetry = false;
       setState("terminal", code);
       log(message);
     },
@@ -221,12 +203,8 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           // A fresh attempt: the no-data diagnostics start over (the v1
           // `receivedAny` reset on every connect).
           sawServerBytes = false;
-          // A retry after a planned shutdown BYE keeps the session's state
-          // until its outcome (see `deferredRetry`).
-          if (deferredRetry) return;
           setState("connecting");
         } else if (tunnelState === "connected") {
-          deferredRetry = false;
           setState("ready");
         } else if (tunnelState === "stopped") {
           // A stopped session with no stop() call is the policy's terminal
@@ -248,9 +226,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       },
 
       onDisconnected(info: TunnelCloseInfo): void {
-        // The masked retry cycle ends here: whatever the policy decides next
-        // (backoff, terminal) is announced with full state.
-        deferredRetry = false;
         // Diagnostics only; the reconnect policy owns the retry decision.
         if (sawServerBytes) return;
         if (info.code === 4408) {
@@ -278,26 +253,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       onOpError(error) {
         deliverMessage(error);
       },
-
-      onEvent(event) {
-        for (const callback of eventCallbacks) {
-          try {
-            callback(event);
-          } catch {
-            // Subscribers own their errors; the EVENT_ACK still goes out.
-          }
-        }
-      },
-
-      onDrain(drain) {
-        for (const callback of drainCallbacks) {
-          try {
-            callback(drain);
-          } catch {
-            // Subscribers own their errors; the DRAIN_ACK still goes out.
-          }
-        }
-      },
     },
   });
 
@@ -310,7 +265,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     protocolVersion: () => protocolVersion,
     capabilities: () => [...capabilities],
     limits: () => ({ ...limits }),
-    hasSecretsProtocol: () => protocolVersion !== null && protocolVersion >= 1,
 
     send(message: ExclaveOutboundMessage): boolean {
       return session.send(message);
@@ -318,12 +272,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
 
     onMessage(callback) {
       messageCallbacks.push(callback);
-    },
-    onEvent(callback) {
-      eventCallbacks.push(callback);
-    },
-    onDrain(callback) {
-      drainCallbacks.push(callback);
     },
     onStateChange(callback) {
       stateCallbacks.push(callback);

@@ -1,5 +1,5 @@
 import type { ExclaveOutboundMessage } from "@muzzle/tunnel/exclave";
-import type { Drain, ErrorMessage, Event, OpResult } from "@muzzle/wire";
+import type { ErrorMessage, OpResult } from "@muzzle/wire";
 
 /**
  * Exclave session over the Muzzle TCP contract (`docs/design/muzzle-tunnel.md`,
@@ -30,16 +30,14 @@ export interface ExclaveSessionStateChange {
 
 /**
  * Server-advertised ops limits (`welcome.limits`), mapped from the v2 names
- * (`maxBody`/`maxInflight`) onto the client's v1 vocabulary; defaults mirror
- * the server.
+ * (`maxBody`/`maxInflight`); defaults mirror the server. The rate limit is
+ * server-side, so no window fields are carried.
  */
 export interface ExclaveLimits {
   /** `welcome.limits.maxBody`: the largest op body the hub accepts. */
   maxOpFrameBytes: number;
   /** `welcome.limits.maxInflight`: concurrent ops the hub dispatches at once. */
   maxConcurrentOps: number;
-  opsPerWindow: number;
-  windowMs: number;
 }
 
 /** The op answers delivered to `onMessage` subscribers: a RESULT or an ERROR. */
@@ -116,16 +114,10 @@ export interface ExclaveSession {
   capabilities(): string[];
   /** Limits from the last `welcome`, or the server defaults before one arrives. */
   limits(): ExclaveLimits;
-  /** True when the server advertised the M2 ops protocol. */
-  hasSecretsProtocol(): boolean;
   /** Sends one v2 outbound message on the live tunnel; false when there is none. */
   send(message: ExclaveOutboundMessage): boolean;
   /** Calls `callback` for every op answer (RESULT/ERROR) from the server. */
   onMessage(callback: (message: ExclaveOpAnswer) => void): void;
-  /** Calls `callback` for every server EVENT; the session answers with EVENT_ACK. */
-  onEvent(callback: (event: Event) => void): void;
-  /** Calls `callback` for every server DRAIN; the session answers with DRAIN_ACK. */
-  onDrain(callback: (drain: Drain) => void): void;
   /** Calls `callback` on every state transition. */
   onStateChange(callback: (change: ExclaveSessionStateChange) => void): void;
   /**

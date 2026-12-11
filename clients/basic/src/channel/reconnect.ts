@@ -24,13 +24,8 @@ export interface ReconnectPolicyOptions {
   backoff: () => number;
   /** Explicit `4409` wait; wins over everything the server carries. */
   staleDelayMs?: number;
-  /**
-   * Fires when a retry is scheduled: the close code, the chosen delay, and
-   * whether the close was a planned peer shutdown (BYE 1000/1001) — for those
-   * the façade keeps the session's state until the retry's outcome instead of
-   * flapping through "backoff".
-   */
-  onRetry: (code: number, delayMs: number, gracefulPeer: boolean) => void;
+  /** Fires when a retry is scheduled: the close code and the chosen delay. */
+  onRetry: (code: number, delayMs: number) => void;
   /** Fires when reconnect is forbidden: the terminal code and its log message. */
   onTerminal: (code: number, message: string) => void;
 }
@@ -48,7 +43,7 @@ export interface ExclaveReconnectPolicy extends ReconnectPolicy {
  *   whose error text looks like a certificate failure counts as `4402` too.
  * - `4409` — another host holds the session; waits out the stale window +
  *   jitter, 3 consecutive conflicts → terminal ("duplicate binary").
- * - anything else (`4408`/`1001`/`1002`/`1006`/`1011`/…) — transient:
+ * - anything else (`4408`/`1000`/`1001`/`1002`/`1006`/`1011`/…) — transient:
  *   reconnect with the host backoff.
  *
  * The policy is pure decision-making: the session state and the log lines
@@ -73,18 +68,6 @@ export function createReconnectPolicy(options: ReconnectPolicyOptions): ExclaveR
         return null;
       }
 
-      // A planned restart/shutdown BYE: the peer is going away gracefully.
-      // Paced like any transient close; the façade keeps the session's state
-      // until the retry's outcome (see `onRetry`).
-      if (
-        lastClose.initiatedBy === "peer" &&
-        (lastClose.code === 1000 || lastClose.code === 1001)
-      ) {
-        const gracefulDelay = options.backoff();
-        options.onRetry(lastClose.code, gracefulDelay, true);
-        return gracefulDelay;
-      }
-
       if (verdict.action === "duplicate") {
         duplicateCount += 1;
 
@@ -94,12 +77,14 @@ export function createReconnectPolicy(options: ReconnectPolicyOptions): ExclaveR
         }
 
         const delay = duplicateDelay(lastClose, options.staleDelayMs);
-        options.onRetry(lastClose.code, delay, false);
+        options.onRetry(lastClose.code, delay);
         return delay;
       }
 
+      // Transient — including a planned restart/shutdown BYE (1000/1001),
+      // which is paced like any other close.
       const delay = options.backoff();
-      options.onRetry(lastClose.code, delay, false);
+      options.onRetry(lastClose.code, delay);
       return delay;
     },
   };
