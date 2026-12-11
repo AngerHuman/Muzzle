@@ -1,7 +1,7 @@
 import { IsArrayOf, IsInt, IsString, Max, Min } from "@muzzle/validator";
+import { WireMessageBase } from "./base";
 import { MAX_U32, MESSAGE_TYPE } from "./constants";
 import { WireMessage } from "./decorate";
-import type { BaseWireMessage } from "./entry";
 import { NoNegativeZero } from "./fields";
 
 /**
@@ -10,7 +10,7 @@ import { NoNegativeZero } from "./fields";
  */
 
 @WireMessage({ maxBody: 16 * 1024 })
-export class Enroll implements BaseWireMessage {
+export class Enroll extends WireMessageBase {
   readonly type = MESSAGE_TYPE.ENROLL;
 
   @IsString()
@@ -27,7 +27,7 @@ export class Enroll implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 8 * 1024 })
-export class EnrollResult implements BaseWireMessage {
+export class EnrollResult extends WireMessageBase {
   readonly type = MESSAGE_TYPE.ENROLL_RESULT;
 
   @IsString()
@@ -47,7 +47,7 @@ export class EnrollResult implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 16 * 1024 })
-export class Renew implements BaseWireMessage {
+export class Renew extends WireMessageBase {
   readonly type = MESSAGE_TYPE.RENEW;
 
   @IsString()
@@ -58,7 +58,7 @@ export class Renew implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 8 * 1024 })
-export class CertNext implements BaseWireMessage {
+export class CertNext extends WireMessageBase {
   readonly type = MESSAGE_TYPE.CERT_NEXT;
 
   @IsString()

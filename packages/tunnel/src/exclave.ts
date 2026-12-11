@@ -11,24 +11,21 @@
  * It knows nothing about Bun: dialling goes through `ExclaveDialer`.
  */
 
-import { MESSAGE_TYPE } from "@muzzle/wire";
-import type { ProtocolPhase } from "./phases";
-import { isInboundAllowed, isOutboundAllowed } from "./phases";
+import { DrainAck, EventAck, MESSAGE_TYPE } from "@muzzle/wire";
 import { createTunnel } from "./tunnel";
 import type {
   Attest,
   ByteSocket,
   CertNext,
   Drain,
-  DrainAck,
   Enroll,
   EnrollResult,
   ErrorMessage,
   Event,
-  EventAck,
   Hello,
   Op,
   OpResult,
+  ProtocolPhase,
   Ready,
   Renew,
   SocketHooks,
@@ -123,7 +120,9 @@ export interface ExclaveSessionOptions extends TunnelTimingOptions {
 /**
  * Messages the session may send on a live tunnel: the handshake openers, ops
  * and the small acks. Inbound-only shapes (welcome, ready, events, cert
- * rotations) are deliberately absent.
+ * rotations) are deliberately absent. Together with the session state this
+ * union is the whole gate for `send()`: the phase is checked at the type
+ * level, never at runtime.
  */
 export type ExclaveOutboundMessage = Hello | Attest | Enroll | Op | EventAck | DrainAck | Renew;
 
@@ -132,8 +131,9 @@ export type ExclaveOutboundMessage = Hello | Attest | Enroll | Op | EventAck | D
  *
  * Per attempt the session dials, creates a tunnel, starts it and reads it with
  * `for await (const message of tunnel.listen())`, then dispatches each message
- * to the matching handler. Ordering, phase whitelist and the handshake
- * sequence are this layer's responsibility — the kernel only moves bytes.
+ * to the matching handler. Ordering, the inline per-phase checks and the
+ * handshake sequence are this layer's responsibility — the kernel only moves
+ * bytes.
  *
  * NOTE: the name intentionally matches the façade
  * `clients/basic/src/exclave/session.ts` — on adoption the host will
@@ -376,12 +376,13 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
 
       for await (const msg of tunnel.listen()) {
         if (gen !== connectGen) break; // a newer attempt owns the session now
-        if (!isInboundAllowed("exclave", phase, msg.type)) {
-          tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
-          break;
-        }
         switch (msg.type) {
           case MESSAGE_TYPE.WELCOME: {
+            // Handshaking only: a welcome after admission is a phase violation.
+            if (phase !== "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             // A message queued before the close may arrive after it; the
             // handshake cannot advance on a dead tunnel.
             if (tunnel.state !== "open") break;
@@ -407,6 +408,11 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             break;
           }
           case MESSAGE_TYPE.READY: {
+            // Handshaking only: a second ready is a phase violation.
+            if (phase !== "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             if (tunnel.state !== "open") break;
             if (handshakeStep !== "await_ready") {
               tunnel.close(1002, "ready_unexpected");
@@ -428,6 +434,11 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             break;
           }
           case MESSAGE_TYPE.ENROLL_RESULT: {
+            // Handshaking only: the enrollment answer closes the attempt.
+            if (phase !== "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             if (options.enroll === undefined) {
               // No enrollment was requested on this session.
               tunnel.close(1002, "enroll_result_unexpected");
@@ -439,10 +450,20 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             break;
           }
           case MESSAGE_TYPE.RESULT: {
+            // Ready/draining only: a result before admission is a phase violation.
+            if (phase === "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             quietly(() => handlers.onResult?.(msg));
             break;
           }
           case MESSAGE_TYPE.EVENT: {
+            // Ready/draining only: events need an admitted tunnel.
+            if (phase === "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             try {
               await handlers.onEvent?.(msg);
             } catch {
@@ -450,18 +471,28 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
               break;
             }
             if (gen === connectGen && tunnel.state === "open") {
-              tunnel.send({ type: MESSAGE_TYPE.EVENT_ACK, eventId: msg.eventId });
+              tunnel.send(EventAck.build({ eventId: msg.eventId }));
             }
             break;
           }
           case MESSAGE_TYPE.DRAIN: {
+            // Ready/draining only: the drain starts after admission.
+            if (phase === "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             if (tunnel.state !== "open") break;
             phase = "draining";
             quietly(() => handlers.onDrain?.(msg));
-            tunnel.send({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 });
+            tunnel.send(DrainAck.build({ inFlight: 0 }));
             break;
           }
           case MESSAGE_TYPE.CERT_NEXT: {
+            // Ready/draining only: a cert rotation needs an admitted tunnel.
+            if (phase === "handshaking") {
+              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              break;
+            }
             try {
               await options.autoRenew?.onCertNext(msg);
             } catch {
@@ -470,7 +501,8 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             break;
           }
           default:
-            // The phase table keeps every other type out; this is a bug guard.
+            // Nothing else belongs on the exclave side of the wire (HELLO and
+            // friends travel the other way); this is the bug guard.
             tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
             break;
         }
@@ -578,9 +610,10 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   }
 
   function send(message: ExclaveOutboundMessage): boolean {
+    // The phase gate is type-level (`ExclaveOutboundMessage`) plus the
+    // session state: "connected" implies phase ready/draining, so no runtime
+    // phase check is needed here.
     if (state !== "connected" || currentTunnel === null) return false;
-    if (phase !== "ready" && phase !== "draining") return false;
-    if (!isOutboundAllowed("exclave", phase, message.type)) return false;
     return currentTunnel.send(message);
   }
 

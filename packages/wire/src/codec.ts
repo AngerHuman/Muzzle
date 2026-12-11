@@ -56,8 +56,11 @@ function decodeMessage(entry: MessageEntry, frame: WireFrame): WireMessage {
   }
 
   // The message class never puts the discriminant in its body, so it is
-  // added from the entry: header and value cannot disagree.
-  return { ...(result.value as Record<string, unknown>), type: entry.type } as WireMessage;
+  // added from the entry: header and value cannot disagree. The instance is
+  // the entry's own class, so a decoded message is `instanceof` the same
+  // class `Hello.build`-style construction produces — symmetry by
+  // construction, not by convention.
+  return Object.assign(new entry.ctor(), result.value, { type: entry.type }) as WireMessage;
 }
 
 /**

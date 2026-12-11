@@ -29,4 +29,7 @@ export interface MessageEntry {
   readonly maxBody: number;
   /** `compile(dto)`, resolved once at module init; unknown keys are stripped. */
   readonly validate: CompiledValidator<unknown>;
+  /** The decorated class itself: `decodeMessage` instantiates it, so a decoded
+   *  message is `instanceof` the same class a host would have `build`ed. */
+  readonly ctor: new () => BaseWireMessage;
 }

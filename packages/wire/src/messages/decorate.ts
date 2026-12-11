@@ -73,7 +73,11 @@ export function messageFor(dto: new () => BaseWireMessage): MessageEntry {
     throw new Error(`${dto.name} is not a @WireMessage`);
   }
 
-  const entry: MessageEntry = Object.freeze({ ...identity, validate: compile(dto) });
+  const entry: MessageEntry = Object.freeze({
+    ...identity,
+    ctor: dto,
+    validate: compile(dto),
+  });
   entries.set(dto, entry);
   return entry;
 }

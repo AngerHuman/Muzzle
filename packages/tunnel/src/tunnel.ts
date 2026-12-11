@@ -12,14 +12,17 @@
  * transition.
  */
 
-import type { Bye, WireFrame, WireMessage as WireFrameMessage } from "@muzzle/wire";
+import type { WireFrame, WireMessage as WireFrameMessage } from "@muzzle/wire";
 import {
+  Bye,
   decodeFrame,
   encodeWireMessage,
   HEADER_BYTES,
   isWireCloseCode,
   isWireError,
   MESSAGE_TYPE,
+  Ping,
+  Pong,
   WireFrameReader,
   wireErrorToCloseCode,
 } from "@muzzle/wire";
@@ -161,7 +164,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     const info = closeInfo;
     if (info === undefined) return false;
     const code = isWireCloseCode(info.code) ? info.code : WIRE_FALLBACK_CLOSE_CODE;
-    const bye: Bye = { type: MESSAGE_TYPE.BYE, code, reason: info.reason };
+    const bye = Bye.build({ code, reason: info.reason });
     if (info.retryAfterMs !== undefined) bye.retryAfterMs = info.retryAfterMs;
     if (info.details !== undefined) bye.details = info.details;
     const ok = writeOut(bye);
@@ -257,7 +260,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
       case MESSAGE_TYPE.PING:
         // Never answer into a closing stream: the `bye` may already be queued.
         if (state === "open" || state === "idle") {
-          writeKernel({ type: MESSAGE_TYPE.PONG, ts: Date.now(), echo: message.ts });
+          writeKernel(Pong.build({ ts: Date.now(), echo: message.ts }));
         }
         return;
       case MESSAGE_TYPE.PONG:
@@ -348,7 +351,7 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     heartbeatTimer = setInterval(() => {
       // Frames after `bye`/FIN would be a protocol lie: only ping while open.
       if (state !== "open") return;
-      writeKernel({ type: MESSAGE_TYPE.PING, ts: Date.now() });
+      writeKernel(Ping.build({ ts: Date.now() }));
     }, heartbeatMs);
     // Checked at least every deadWindowMs/3 so the window cannot overshoot far.
     deadWindowTimer = setInterval(

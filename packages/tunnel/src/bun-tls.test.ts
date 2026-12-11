@@ -299,4 +299,33 @@ describe("Bun TLS adapters", () => {
       }
     },
   );
+
+  test.skipIf(!hasOpenssl)("a pinned certificate wins over a hostname/SAN mismatch", async () => {
+    const listener = createBunListener({
+      port: 0,
+      tls: {
+        cert: certs.mismatchServerCert,
+        key: certs.mismatchServerKey,
+        ca: certs.clientCert,
+        requestCert: true,
+        rejectUnauthorized: true,
+      },
+    });
+    const handle = await listener.listen((accepted) => {
+      accepted.attach(silentHooks());
+    });
+
+    // 127.0.0.1 is not in this certificate's SAN (DNS:localhost only). With a
+    // pin, the exact certificate is the identity and Bun's SAN verdict is not.
+    const dialer = createBunDialer({
+      port: listener.port as number,
+      tls: clientTls(),
+      pins: [certs.mismatchServerPin],
+    });
+    const connection = await dialer.dial(new AbortController().signal);
+    connection.attach(silentHooks());
+    connection.socket.end();
+
+    await handle.close();
+  });
 });

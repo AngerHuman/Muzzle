@@ -1,12 +1,12 @@
 import { IsDefined, IsInt, IsNullable, IsString, Max, Min } from "@muzzle/validator";
+import { WireMessageBase } from "./base";
 import { MAX_OP_ID, MESSAGE_TYPE } from "./constants";
 import { WireMessage } from "./decorate";
-import type { BaseWireMessage } from "./entry";
 
 /** Host-facing events: the kernel routes them, the hosts interpret them. */
 
 @WireMessage({ maxBody: 8 * 1024 })
-export class Event implements BaseWireMessage {
+export class Event extends WireMessageBase {
   readonly type = MESSAGE_TYPE.EVENT;
 
   @Max(MAX_OP_ID)
@@ -23,7 +23,7 @@ export class Event implements BaseWireMessage {
 }
 
 @WireMessage({ maxBody: 1 * 1024 })
-export class EventAck implements BaseWireMessage {
+export class EventAck extends WireMessageBase {
   readonly type = MESSAGE_TYPE.EVENT_ACK;
 
   @Max(MAX_OP_ID)
