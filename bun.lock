@@ -51,6 +51,7 @@
       "name": "@muzzle/scripts",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
+        "@muzzle/wire": "workspace:*",
       },
     },
     "server": {

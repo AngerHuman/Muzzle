@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@muzzle/protocol": "workspace:*"
+    "@muzzle/protocol": "workspace:*",
+    "@muzzle/wire": "workspace:*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
