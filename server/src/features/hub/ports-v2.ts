@@ -92,13 +92,17 @@ class TunnelExclaveConnection implements ExclaveConnection {
   private readonly opStartedAt = new Map<number, number>();
   private domainLastActivity = Date.now();
   /** The tunnel's `lastActivityAt` as of the last presence write; see {@link ping}. */
-  private lastSyncedAt = 0;
+  private lastSyncedAt: number;
 
   constructor(
     private readonly tunnel: Tunnel,
     readonly identity: ExclaveIdentity,
     private readonly hub: Hub,
-  ) {}
+  ) {
+    // Start from the admission frame, not zero: the first heartbeat tick must
+    // not rejuvenate a tunnel that has sent nothing since it was admitted.
+    this.lastSyncedAt = tunnel.lastActivityAt;
+  }
 
   /**
    * Liveness is the newer of the domain activity and the kernel's own
@@ -186,7 +190,7 @@ class TunnelExclaveConnection implements ExclaveConnection {
     const inboundAt = this.tunnel.lastActivityAt;
     if (inboundAt <= this.lastSyncedAt) return;
     this.lastSyncedAt = inboundAt;
-    this.hub.heartbeat(this);
+    this.hub.heartbeat(this, inboundAt);
   }
 }
 

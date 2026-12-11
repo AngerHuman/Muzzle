@@ -118,7 +118,7 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   }
 
   /** Any sign of life keeps the slot (and its session row) fresh. */
-  heartbeat(peer: ExclaveConnection | AdminChannel): void {
+  heartbeat(peer: ExclaveConnection | AdminChannel, at = Date.now()): void {
     if (!isExclaveConnection(peer)) {
       this.adminBus.heartbeat(peer);
       return;
@@ -126,9 +126,8 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
     const connection = this.slots.slotHolder(peer);
     if (!connection) return;
-    const now = Date.now();
-    connection.lastActivity = now;
-    this.presence.touch(connection, now);
+    connection.lastActivity = at;
+    this.presence.touch(connection, at);
   }
 
   closed(conn: ExclaveConnection, reason: CloseReason): void {
