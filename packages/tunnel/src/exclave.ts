@@ -383,14 +383,14 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         tunnel.close(1011, "handshake build failed", { hard: true });
       }
 
-      for await (const msg of tunnel.listen()) {
+      readLoop: for await (const msg of tunnel.listen()) {
         if (gen !== connectGen) break; // a newer attempt owns the session now
         switch (msg.type) {
           case MESSAGE_TYPE.WELCOME: {
             // Handshaking only: a welcome after admission is a phase violation.
             if (phase !== "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             // A message queued before the close may arrive after it; the
             // handshake cannot advance on a dead tunnel.
@@ -398,11 +398,11 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             if (options.enroll !== undefined) {
               // An enrollment connection expects enrollResult, never welcome.
               tunnel.close(1002, "welcome_unexpected");
-              break;
+              break readLoop;
             }
             if (handshakeStep !== "await_welcome") {
               tunnel.close(1002, "welcome_unexpected");
-              break;
+              break readLoop;
             }
             quietly(() => handlers.onWelcome?.(msg, gen));
             let attest: Attest;
@@ -420,12 +420,12 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Handshaking only: a second ready is a phase violation.
             if (phase !== "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             if (tunnel.state !== "open") break;
             if (handshakeStep !== "await_ready") {
               tunnel.close(1002, "ready_unexpected");
-              break;
+              break readLoop;
             }
             clearHandshakeTimer();
             phase = "ready";
@@ -446,12 +446,12 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Handshaking only: the enrollment answer closes the attempt.
             if (phase !== "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             if (options.enroll === undefined) {
               // No enrollment was requested on this session.
               tunnel.close(1002, "enroll_result_unexpected");
-              break;
+              break readLoop;
             }
             quietly(() => handlers.onEnrollResult?.(msg));
             enrollCompleted = true;
@@ -462,7 +462,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Ready/draining only: a result before admission is a phase violation.
             if (phase === "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             quietly(() => handlers.onResult?.(msg));
             break;
@@ -471,7 +471,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Ready/draining only: events need an admitted tunnel.
             if (phase === "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             try {
               await handlers.onEvent?.(msg);
@@ -488,7 +488,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Ready/draining only: the drain starts after admission.
             if (phase === "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             if (tunnel.state !== "open") break;
             phase = "draining";
@@ -500,7 +500,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Ready/draining only: a cert rotation needs an admitted tunnel.
             if (phase === "handshaking") {
               closePhaseViolation(tunnel, msg.type, phase);
-              break;
+              break readLoop;
             }
             try {
               await options.autoRenew?.onCertNext(msg);
@@ -513,7 +513,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
             // Nothing else belongs on the exclave side of the wire (HELLO and
             // friends travel the other way); this is the bug guard.
             closePhaseViolation(tunnel, msg.type, phase);
-            break;
+            break readLoop;
         }
       }
     } finally {

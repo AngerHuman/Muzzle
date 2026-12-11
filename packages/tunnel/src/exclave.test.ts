@@ -1005,4 +1005,25 @@ describe("createExclaveSession", () => {
 
     await session.stop();
   });
+
+  test("29. a frame queued behind a phase violation is not processed", async () => {
+    const { session, dialer, calls } = makeRig();
+    session.start();
+    const attempt = await connectToReady(session, dialer);
+
+    // WELCOME is a handshaking shape: sent as one chunk with a following
+    // RESULT, it closes the tunnel with 1002, and the RESULT queued behind
+    // the violation must never reach onResult.
+    attempt.hub.send(makeWelcome());
+    attempt.hub.send(makeOpResult(1));
+
+    await waitFor("stopped", () => session.state === "stopped");
+    expect(calls.disconnected).toHaveLength(1);
+    expect(calls.disconnected[0]?.info.code).toBe(1002);
+    expect(calls.disconnected[0]?.info.reason).toBe("phase_violation:WELCOME@ready");
+    await sleep(20); // the read loop gets every chance to misdispatch the RESULT
+    expect(calls.results).toHaveLength(0);
+
+    await session.stop();
+  });
 });

@@ -1223,4 +1223,69 @@ describe("createHubServer", () => {
 
     await teardown(hub);
   });
+
+  test("29. a tunnel that dies while attest is pending is never admitted", async () => {
+    let releaseAttest!: (value: { ok: true; ready: Ready }) => void;
+    const attestGate = new Promise<{ ok: true; ready: Ready }>((resolve) => {
+      releaseAttest = resolve;
+    });
+    let hubTunnel: Tunnel | undefined;
+    const hub = createTestHub({
+      auth: {
+        onHello: async (_id, _hello, tunnel) => {
+          hubTunnel = tunnel;
+          return { ok: true, welcome: makeWelcome() };
+        },
+        onAttest: () => attestGate,
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    client.send(makeHello());
+    await waitFor("welcome arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    client.send(makeAttest());
+    await waitFor("the hub waits on attest", () => hub.counters.onAttest === 1);
+
+    // The peer dies while the attest decision is still pending.
+    client.close(1000, "gone", { hard: true });
+    await waitFor("the hub tunnel is dead", () => hubTunnel?.state === "closed");
+
+    releaseAttest({ ok: true, ready: makeReady() });
+    await sleep(20); // let the read loop reach admit()
+
+    // The dead tunnel must not take the slot, and the host must not hear of
+    // an admission that never happened.
+    expect(hub.admittedCalls).toHaveLength(0);
+    expect(hub.closedCalls).toHaveLength(0);
+    expect(hub.server.tunnels.size).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("30. a frame queued behind a phase violation is not dispatched", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    // RESULT is a hub-to-exclave shape: sent as one chunk with a following
+    // OP, it closes the tunnel with 1002, and the OP queued behind the
+    // violation must never reach the ops port.
+    client.send({ type: MESSAGE_TYPE.RESULT, opId: 1, result: { ok: true }, durationMs: 0 });
+    client.send(makeOp(1));
+
+    const info = await client.closed;
+    expect(info.code).toBe(1002);
+    expect(info.reason).toBe("phase_violation:RESULT@ready");
+    expect(info.initiatedBy).toBe("peer");
+
+    await sleep(20); // the read loop gets every chance to misdispatch the OP
+    expect(hub.counters.onOp).toBe(0);
+
+    await teardown(hub);
+  });
 });

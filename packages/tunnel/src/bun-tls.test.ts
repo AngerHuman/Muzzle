@@ -300,6 +300,46 @@ describe("Bun TLS adapters", () => {
     },
   );
 
+  test("a pin with a dead TLS handshake rejects instead of resolving", async () => {
+    // Plain TCP listener that hangs up once the ClientHello bytes arrive:
+    // the handshake can never complete, so the pin is never positively
+    // matched. With pins (and no explicit chain check) the dial must reject
+    // instead of handing back a dead, unverified socket.
+    const raw = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open(socket) {
+          setTimeout(() => {
+            socket.terminate();
+          }, 75);
+        },
+        data() {},
+        drain() {},
+        close() {},
+        error() {},
+      },
+    });
+
+    try {
+      const dialer = createBunDialer({
+        port: raw.port,
+        tls: { rejectUnauthorized: false },
+        pins: ["00".repeat(32)],
+      });
+      const outcome = await Promise.race([
+        dialer.dial(new AbortController().signal).then(
+          () => "resolved",
+          () => "rejected",
+        ),
+        sleep(2000).then(() => "timeout"),
+      ]);
+      expect(outcome).toBe("rejected");
+    } finally {
+      raw.stop(true);
+    }
+  });
+
   test.skipIf(!hasOpenssl)("a pinned certificate wins over a hostname/SAN mismatch", async () => {
     const listener = createBunListener({
       port: 0,
@@ -328,4 +368,45 @@ describe("Bun TLS adapters", () => {
 
     await handle.close();
   });
+
+  test.skipIf(!hasOpenssl)(
+    "preTlsTimeoutMs terminates a client that never handshakes",
+    async () => {
+      const listener = createBunListener({
+        port: 0,
+        tls: serverTls(),
+        preTlsTimeoutMs: 100,
+      });
+      let published = 0;
+      const handle = await listener.listen(() => {
+        published++;
+      });
+
+      // A plain (non-TLS) client that sends nothing: the handshake can never
+      // complete, so the slowloris timer must reclaim the socket, and the hub
+      // must never see a peer on it.
+      let clientClosed = false;
+      const connecting = Bun.connect({
+        hostname: "127.0.0.1",
+        port: listener.port as number,
+        socket: {
+          open() {},
+          data() {},
+          drain() {},
+          close() {
+            clientClosed = true;
+          },
+          error() {},
+        },
+      });
+
+      try {
+        await Promise.race([connecting, sleep(2000)]);
+        await waitFor("the silent client is terminated", () => clientClosed, 2000);
+        expect(published).toBe(0);
+      } finally {
+        await handle.close();
+      }
+    },
+  );
 });
