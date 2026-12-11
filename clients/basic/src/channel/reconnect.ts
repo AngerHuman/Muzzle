@@ -1,12 +1,6 @@
 import type { TunnelCloseInfo } from "@muzzle/tunnel";
 import type { ReconnectPolicy } from "@muzzle/tunnel/exclave";
-import {
-  classifyClose,
-  DUPLICATE_LIMIT,
-  DUPLICATE_MESSAGE,
-  parseStaleFromCloseReason,
-  TERMINAL_MESSAGE,
-} from "./close";
+import { classifyClose, DUPLICATE_LIMIT, DUPLICATE_MESSAGE, TERMINAL_MESSAGE } from "./close";
 
 /** 1 s, doubling, capped at 30 s. */
 export function createDefaultBackoff(): () => number {
@@ -62,12 +56,10 @@ export interface ExclaveReconnectPolicy extends ReconnectPolicy {
  */
 export function createReconnectPolicy(options: ReconnectPolicyOptions): ExclaveReconnectPolicy {
   let duplicateCount = 0;
-  let staleFromCloseMs: number | undefined;
 
   return {
     resetDuplicates(): void {
       duplicateCount = 0;
-      staleFromCloseMs = undefined;
     },
 
     nextDelayMs(_attempt: number, lastClose: TunnelCloseInfo): number | null {
@@ -94,8 +86,6 @@ export function createReconnectPolicy(options: ReconnectPolicyOptions): ExclaveR
       }
 
       if (verdict.action === "duplicate") {
-        const reasonStale = parseStaleFromCloseReason(lastClose.reason);
-        if (reasonStale !== undefined) staleFromCloseMs = reasonStale;
         duplicateCount += 1;
 
         if (duplicateCount >= DUPLICATE_LIMIT) {
@@ -103,7 +93,7 @@ export function createReconnectPolicy(options: ReconnectPolicyOptions): ExclaveR
           return null;
         }
 
-        const delay = duplicateDelay(lastClose, staleFromCloseMs, options.staleDelayMs);
+        const delay = duplicateDelay(lastClose, options.staleDelayMs);
         options.onRetry(lastClose.code, delay, false);
         return delay;
       }
@@ -117,20 +107,16 @@ export function createReconnectPolicy(options: ReconnectPolicyOptions): ExclaveR
 
 /**
  * The `4409` pacing, in precedence order: the explicit host wait (verbatim),
- * then the stale window — carried by the close reason (`stale_ms=…`, the v1
- * form) or by the bye's `retryAfterMs` (the v2 carrier) — plus `500..750 ms`
- * of jitter, falling back to the default window; so two hosts holding the same
+ * then the stale window — carried by the bye's `retryAfterMs`, which the v2
+ * hub always fills with the session stale window — plus `500..750 ms` of
+ * jitter, falling back to the default window; so two hosts holding the same
  * identity do not ping-pong on the same tick.
  */
 export function duplicateDelay(
   lastClose: TunnelCloseInfo,
-  staleFromCloseMs: number | undefined,
   staleDelayMs: number | undefined,
 ): number {
   if (staleDelayMs !== undefined) return staleDelayMs;
-  // The stale window travels in the close reason (`stale_ms=…`, the v1 form)
-  // or in the bye's `retryAfterMs` (the v2 carrier the hub fills with the
-  // session stale window); both are paced with the same jitter.
-  const staleMs = staleFromCloseMs ?? lastClose.retryAfterMs ?? DEFAULT_STALE_WINDOW_MS;
+  const staleMs = lastClose.retryAfterMs ?? DEFAULT_STALE_WINDOW_MS;
   return staleMs + 500 + Math.floor(Math.random() * 250);
 }

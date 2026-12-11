@@ -18,7 +18,6 @@ import {
   createExclaveSession,
   type ExclaveSession,
   type ExclaveSessionOptions,
-  parseStaleFromCloseReason,
 } from "./session";
 
 /** Self-signed Ed25519 cert, generated in-process (same code as the server). */
@@ -408,29 +407,6 @@ describe("createDefaultBackoff", () => {
   });
 });
 
-describe("parseStaleFromCloseReason", () => {
-  test("extracts the stale window from the 4409 close reason", () => {
-    expect(parseStaleFromCloseReason("session_conflict;stale_ms=40")).toBe(40);
-    expect(parseStaleFromCloseReason("stale_ms=60000")).toBe(60_000);
-    expect(parseStaleFromCloseReason("session_conflict;stale_ms=1;extra=1")).toBe(1);
-  });
-
-  test("malformed, fractional, absent or out-of-range values fall back", () => {
-    for (const reason of [
-      "",
-      "session_conflict",
-      "session_conflict;stale_ms=",
-      "session_conflict;stale_ms=abc",
-      "session_conflict;stale_ms=40.5",
-      "session_conflict;stale_ms=0",
-      "session_conflict;stale_ms=-5",
-      "session_conflict;stale_ms=86400001",
-    ]) {
-      expect(parseStaleFromCloseReason(reason)).toBeUndefined();
-    }
-  });
-});
-
 describe("exclave session", () => {
   test("connects over mTLS and becomes ready on welcome", async () => {
     const hub = startFakeHub();
@@ -738,11 +714,8 @@ describe("exclave session", () => {
     expect(elapsed).toBeLessThan(1_000);
   });
 
-  test("a 4409 close reason carries the stale window before any welcome", async () => {
-    const hub = startFakeHub({
-      conflicts: 1,
-      conflictReason: "session_conflict;stale_ms=40",
-    });
+  test("a 4409 before any welcome paces the reconnect on the bye's retryAfterMs", async () => {
+    const hub = startFakeHub({ conflicts: 1, conflictRetryAfterMs: 40 });
     const session = track(connect(hub, { backoff: () => 5 }));
 
     let conflictAt = 0;
@@ -760,16 +733,14 @@ describe("exclave session", () => {
     expect(elapsed).toBeLessThan(1_500);
   });
 
-  test("a malformed 4409 reason falls back to the explicit wait", async () => {
-    const hub = startFakeHub({
-      conflicts: 1,
-      conflictReason: "session_conflict;stale_ms=not-a-number",
-    });
+  test("the explicit stale wait wins over the bye's retryAfterMs", async () => {
+    const hub = startFakeHub({ conflicts: 1, conflictRetryAfterMs: 10_000 });
     const session = track(connect(hub, { staleDelayMs: 10 }));
 
     await waitFor(() => session.isReady());
 
-    // The test override still wins; the malformed reason is simply ignored.
+    // The test override still wins; the 10 s bye wait never applies, so the
+    // reconnect lands well inside the 2 s waitFor window.
     expect(hub.handshakes()).toBe(2);
     expect(session.isReady()).toBe(true);
   });

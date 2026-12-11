@@ -14,7 +14,6 @@
  */
 
 export { createExclaveSession } from "../channel/assemble";
-export { parseStaleFromCloseReason } from "../channel/close";
 export { createDefaultBackoff } from "../channel/reconnect";
 export type {
   ExclaveIdentityOptions,
