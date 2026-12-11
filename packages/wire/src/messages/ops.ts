@@ -1,0 +1,100 @@
+import {
+  IsBoolean,
+  IsDefined,
+  IsInt,
+  IsNullable,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+} from "@muzzle/validator";
+import { WireMessageBase } from "./base";
+import { MAX_OP_ID, MAX_U32, MESSAGE_TYPE } from "./constants";
+import { WireMessage } from "./decorate";
+import { NoNegativeZero } from "./fields";
+
+/** Operation messages. `params`/`result`/`details` are opaque JSON. */
+
+/**
+ * The wire cap on an `Op`/`OpResult` body: 128 KiB. The codec rejects larger
+ * bodies regardless of any advertised limit, so hosts (the server's welcome
+ * `limits.maxBody`) clamp their configured cap to it.
+ */
+export const OP_FRAME_MAX_BYTES = 128 * 1024;
+
+@WireMessage({ maxBody: OP_FRAME_MAX_BYTES })
+export class Op extends WireMessageBase {
+  readonly type = MESSAGE_TYPE.OP;
+
+  @Max(MAX_OP_ID)
+  @Min(1)
+  @IsInt()
+  opId: number;
+
+  @IsString()
+  method: string;
+
+  /** Present but unconstrained: the method decides what it means. */
+  @IsDefined()
+  @IsNullable()
+  params: unknown;
+
+  @Max(MAX_U32)
+  @Min(1)
+  @IsInt()
+  deadlineMs: number;
+
+  @IsString()
+  @IsOptional()
+  idempotencyKey?: string;
+}
+
+@WireMessage({ maxBody: OP_FRAME_MAX_BYTES })
+export class OpResult extends WireMessageBase {
+  readonly type = MESSAGE_TYPE.RESULT;
+
+  @Max(MAX_OP_ID)
+  @Min(1)
+  @IsInt()
+  opId: number;
+
+  @IsDefined()
+  @IsNullable()
+  result: unknown;
+
+  @IsNumber()
+  @Min(0)
+  @NoNegativeZero
+  durationMs: number;
+}
+
+@WireMessage({ maxBody: 16 * 1024 })
+export class ErrorMessage extends WireMessageBase {
+  readonly type = MESSAGE_TYPE.ERROR;
+
+  /** `null` means "not tied to an op" (a handshake or transport failure). */
+  @Max(MAX_OP_ID)
+  @Min(0)
+  @IsInt()
+  @NoNegativeZero
+  @IsNullable()
+  opId: number | null;
+
+  @IsString()
+  code: string;
+
+  @IsString()
+  message: string;
+
+  @IsBoolean()
+  retryable: boolean;
+
+  @IsOptional()
+  @IsNullable()
+  details?: unknown;
+
+  @IsString()
+  @IsOptional()
+  requestId?: string;
+}

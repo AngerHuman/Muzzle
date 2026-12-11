@@ -1,7 +1,7 @@
-import { encodeFrame, FRAME_HEADER_BYTES, frameTypeForPayload } from "@muzzle/protocol/frame";
-import { MAX_OP_ID } from "@muzzle/protocol/vocabulary";
+import type { ErrorMessage } from "@muzzle/wire";
+import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
-import type { ExclaveSession } from "../exclave/session";
+import type { ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
 import {
   Api,
   assertValidField,
@@ -11,9 +11,10 @@ import {
 } from ".";
 
 /**
- * Secrets ops over the live exclave TCP session (docs/protocol-v1.md "Ops v1").
+ * Secrets ops over the live exclave TCP session (`docs/design/muzzle-tunnel.md`,
+ * the v2 ops plane).
  *
- * One `op` frame per call, exactly one `ok`/`err` back, matched by `opId`.
+ * One OP message per call, exactly one RESULT/ERROR back, matched by `opId`.
  * No caching: every tool call pays a fresh round-trip, and every failure mode
  * (session down, close, timeout) rejects the MCP call instead of queueing.
  */
@@ -44,7 +45,7 @@ export class TcpApi extends Api {
     super(config);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
 
-    session.onMessage((message) => this.handleMessage(message));
+    session.onMessage((answer) => this.handleOpAnswer(answer));
     session.onStateChange((change) => {
       if (change.state === "ready") return;
       const reason =
@@ -103,12 +104,9 @@ export class TcpApi extends Api {
     if (state !== "ready") {
       return Promise.reject(new Error(`muzzle: exclave session down (state=${state})`));
     }
-    if (!this.session.hasSecretsProtocol()) {
-      return Promise.reject(new Error("muzzle: server has no secrets protocol"));
-    }
 
     // The catalog is static; the advertised capabilities gate each call. An
-    // empty list means a pre-ops welcome that already passed the protocol gate.
+    // empty list means a welcome that already passed the protocol gate.
     const capabilities = this.session.capabilities();
     if (capabilities.length > 0 && !capabilities.includes(method)) {
       return Promise.reject(new Error(`muzzle: server does not support ${method}`));
@@ -124,12 +122,24 @@ export class TcpApi extends Api {
     const opId = this.nextOpId;
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
 
-    const frame = { type: "op", opId, method, params };
-    // Encode once: the wire bytes serve both the size check and the send,
-    // instead of JSON.stringify-ing the same frame twice.
-    const wire = encodeFrame(frameTypeForPayload(frame), frame);
-    const frameBytes = wire.length - FRAME_HEADER_BYTES;
-    if (frameBytes > limits.maxOpFrameBytes) {
+    const op = Op.build({ opId, method, params, deadlineMs: this.timeoutMs });
+    // Encode once here: the wire bytes prove the op is schema-valid before it
+    // ever reaches the tunnel (the tunnel re-encodes on send), and the frame
+    // size is measured from them so an oversized op is denied with the
+    // advertised limit — exactly the v1 client's message.
+    let encoded: Uint8Array;
+    try {
+      encoded = encodeWireMessage(op);
+    } catch (error) {
+      return Promise.reject(
+        new Error(
+          `muzzle: op ${method} could not be encoded ` +
+            `(${error instanceof Error ? error.message : String(error)})`,
+        ),
+      );
+    }
+    const bodyBytes = encoded.length - HEADER_BYTES;
+    if (bodyBytes > limits.maxOpFrameBytes) {
       return Promise.reject(
         new Error(`muzzle: op ${method} exceeds ${limits.maxOpFrameBytes} bytes`),
       );
@@ -143,7 +153,7 @@ export class TcpApi extends Api {
 
       this.pending.set(opId, { resolve, reject, timer });
 
-      if (!this.session.sendWire(wire)) {
+      if (!this.session.send(op)) {
         clearTimeout(timer);
         this.pending.delete(opId);
         reject(new Error("muzzle: exclave session lost (send failed)"));
@@ -151,30 +161,31 @@ export class TcpApi extends Api {
     });
   }
 
-  private handleMessage(message: Record<string, unknown>): void {
+  private handleOpAnswer(answer: ExclaveOpAnswer): void {
+    if (answer.type === MESSAGE_TYPE.RESULT) {
+      const op = this.pending.get(answer.opId);
+      if (!op) return; // unknown opId: a stale or foreign answer, ignore it.
+      this.pending.delete(answer.opId);
+      clearTimeout(op.timer);
+      op.resolve(isRecord(answer.result) ? answer.result : {});
+      return;
+    }
+
     // `opId: null` is a protocol-level failure, not an op-local answer: every
     // pending op is already doomed, so fail them now instead of waiting out
     // their individual deadlines.
-    if (message.type === "err" && message.opId === null) {
-      this.rejectAll(formatServerError(message));
+    if (answer.opId === null) {
+      this.rejectAll(formatServerError(answer));
       return;
     }
 
-    if (message.type !== "ok" && message.type !== "err") return;
-    if (typeof message.opId !== "number") return;
-
-    const op = this.pending.get(message.opId);
+    const op = this.pending.get(answer.opId);
     if (!op) return; // unknown opId: a stale or foreign answer, ignore it.
-    this.pending.delete(message.opId);
+    this.pending.delete(answer.opId);
     clearTimeout(op.timer);
 
-    if (message.type === "ok") {
-      op.resolve(isRecord(message.result) ? message.result : {});
-      return;
-    }
-
     // Unknown error codes are rendered verbatim — never branched on locally.
-    op.reject(new Error(formatServerError(message)));
+    op.reject(new Error(formatServerError(answer)));
   }
 
   private rejectAll(reason: string): void {
@@ -195,16 +206,14 @@ function readValue(result: Record<string, unknown>, method: string): string {
 }
 
 /**
- * The server registry is additive; unknown codes render verbatim. A frame with
- * no code is malformed, never a real server code.
+ * The server registry is additive; unknown codes render verbatim. An error
+ * without a code is malformed, never a real server code.
  */
-function formatServerError(message: Record<string, unknown>): string {
+function formatServerError(error: ErrorMessage): string {
   const code =
-    typeof message.code === "string" && message.code !== "" ? message.code : "malformed_response";
+    typeof error.code === "string" && error.code !== "" ? error.code : "malformed_response";
   const text =
-    typeof message.message === "string" && message.message !== ""
-      ? message.message
-      : "operation failed";
+    typeof error.message === "string" && error.message !== "" ? error.message : "operation failed";
   return `muzzle: ${code}: ${text}`;
 }
 

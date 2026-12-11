@@ -65,6 +65,7 @@ for await (const line of readLines(Bun.stdin.stream(), {
 }
 
 // stdin closed: the agent is gone. Stop the session so its timers and sockets
-// do not keep the process alive.
-session.stop();
+// do not keep the process alive, and wait for the closing BYE to leave the
+// kernel before exiting.
+await session.stop();
 process.exit(0);

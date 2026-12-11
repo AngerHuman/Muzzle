@@ -5,7 +5,6 @@ import {
   MAX_COMMAND_LENGTH,
   MAX_INT31,
   MAX_LIST_ENTRIES,
-  MAX_OP_ID,
   OPS_METHOD_NAMES,
   type OpsMethodName,
 } from "@muzzle/protocol";
@@ -22,6 +21,7 @@ import {
   Min,
   Transform,
 } from "@muzzle/validator";
+import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
@@ -296,7 +296,11 @@ async function opSecretsList(
 ): Promise<OpOutcome> {
   const params = ListParamsDto.validator.validate(ctx.params);
   if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
-  return sendOpOk(ctx.conn, ctx.opId, listVault(db, params.value, config.opsFrameBytes));
+  return sendOpOk(
+    ctx.conn,
+    ctx.opId,
+    listVault(db, params.value, Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES)),
+  );
 }
 
 async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
@@ -348,7 +352,7 @@ function describeOps(config: ServerConfig): ExclaveOpsDescriptor {
     protocolVersion: EXCLAVE_PROTOCOL_VERSION,
     capabilities: [...OPS_METHOD_NAMES],
     limits: {
-      maxOpFrameBytes: config.opsFrameBytes,
+      maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
       maxConcurrentOps: config.opsMaxConcurrent,
       opsPerWindow: config.opsLimit,
       windowMs: config.opsWindowMs,
@@ -396,7 +400,7 @@ export function createVaultOpsHandler(
     oversize(conn, bytes) {
       sendOpErr(conn, null, "bad_request", {
         reason: "too_large",
-        maxBytes: config.opsFrameBytes,
+        maxBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
         bytes,
       });
     },

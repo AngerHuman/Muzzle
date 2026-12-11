@@ -1,13 +1,23 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { encodeFrame, FRAME_BYE, FrameParser, frameTypeForPayload } from "@muzzle/protocol/frame";
 import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
+import {
+  decodeFrame,
+  encodeWireFrame,
+  encodeWireMessage,
+  MESSAGE_TYPE,
+  type Op,
+  type Ping,
+  type WelcomeLimits,
+  type WireCloseCode,
+  WireFrameReader,
+  type WireMessage,
+} from "@muzzle/wire";
 import { TcpApi } from "../api/tcp";
 import {
   createDefaultBackoff,
   createExclaveSession,
-  type ExclaveLimits,
   type ExclaveSession,
-  parseStaleFromCloseReason,
+  type ExclaveSessionOptions,
 } from "./session";
 
 /** Self-signed Ed25519 cert, generated in-process (same code as the server). */
@@ -19,25 +29,29 @@ function makeCert(cn: string, sans?: string[]): { certPem: string; keyPem: strin
 const SERVER_CERT = makeCert("muzzle-test-server", ["IP:127.0.0.1", "DNS:localhost"]);
 const CLIENT_CERT = makeCert("ex_test0001");
 
-type FakeSocket = Bun.Socket<{ handshake: number; parser: FrameParser }>;
+type FakeSocket = Bun.Socket<{ handshake: number; reader: WireFrameReader }>;
 
 interface FakeHubOptions {
-  /** Sent in `welcome`; controls the client's app-ping cadence. */
-  heartbeatIntervalMs?: number;
   /** Overrides merged into `welcome.limits`. */
-  limits?: Partial<ExclaveLimits>;
+  limits?: Partial<WelcomeLimits>;
   /** Methods advertised in `welcome.capabilities` (default: all three). */
   capabilities?: string[];
   /** The first N handshakes receive a `welcome` with an invalid `sessionId`. */
   malformedWelcomeHandshakes?: number;
-  /** Custom open behavior (close codes, terminates); default sends a welcome. */
+  /** Custom open behavior (close codes, terminates); default runs the handshake. */
   onOpen?: (socket: FakeSocket) => void;
-  /** The first N handshakes are closed with `4409 session_conflict`. */
+  /** The first N handshakes are closed with `4409 session_conflict` on HELLO (pre-welcome). */
   conflicts?: number;
-  /** This exact handshake is closed with `4409` (after an earlier welcome). */
-  conflictAt?: number;
+  /**
+   * These handshakes are closed with `4409` on ATTEST — after a WELCOME, the
+   * v2 order (a duplicate loses the slot at ATTEST, not at HELLO). A number
+   * is one exact handshake; an array is a set of handshakes.
+   */
+  conflictAt?: number | number[];
   /** Close reason used for `4409` (default `session_conflict`). */
   conflictReason?: string;
+  /** `retryAfterMs` carried by the `4409` bye (the real hub sends one). */
+  conflictRetryAfterMs?: number;
 }
 
 interface FakeHub {
@@ -45,10 +59,12 @@ interface FakeHub {
   baseUrl(): string;
   tcpPort(): number;
   handshakes(): number;
-  pings(): Array<Record<string, unknown>>;
-  ops(): Array<Record<string, unknown>>;
-  /** Pushes a frame to every open socket (protocol-level errors). */
-  broadcast(payload: Record<string, unknown>): void;
+  /** PING frames the client's kernel keepalive sent. */
+  pings(): Ping[];
+  /** OP frames the hub received. */
+  ops(): Op[];
+  /** Pushes one v2 message to every open socket. */
+  broadcast(message: WireMessage): void;
   /** Abruptly kills every open socket (the client sees close code 1006). */
   terminateAll(): void;
   stop(): void;
@@ -65,95 +81,193 @@ afterAll(() => {
   for (const hub of hubs.splice(0)) hub.stop();
 });
 
-function closeWith(socket: FakeSocket, code: number, reason: string): void {
-  try {
-    socket.write(encodeFrame(FRAME_BYE, { code, reason }));
-  } catch {
-    // Already gone.
-  }
-  socket.end();
+function closeWith(
+  socket: FakeSocket,
+  code: WireCloseCode,
+  reason: string,
+  retryAfterMs?: number,
+): void {
+  // Deferred by a tick: the client's HELLO must land on a live socket first,
+  // exactly like the real hub (which answers the handshake before it closes).
+  setTimeout(() => {
+    try {
+      socket.write(
+        encodeWireMessage({
+          type: MESSAGE_TYPE.BYE,
+          code,
+          reason,
+          ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+        }),
+      );
+    } catch {
+      // Already gone.
+    }
+    socket.end();
+  }, 0);
 }
 
-/** A minimal stand-in for the server side of the `muzzle-tcp-v1` contract. */
+/** The v2 welcome the fake hub sends; the session reads it as admission data. */
+function makeWelcome(handshake: number, options: FakeHubOptions): WireMessage {
+  return {
+    type: MESSAGE_TYPE.WELCOME,
+    version: 1,
+    sessionId: `sess-${handshake}`,
+    serverNonce: crypto.randomUUID(),
+    heartbeatMs: 5_000,
+    ackEvery: 1,
+    trustEpoch: 0,
+    resume: false,
+    limits: {
+      maxBody: 131_072,
+      maxInflight: 4,
+      opsPerWindow: 20,
+      windowMs: 10_000,
+      sendWindowBytes: 0,
+      eventWindow: 0,
+      ...options.limits,
+    },
+    capabilities: options.capabilities ?? ["secrets.list", "secrets.get", "secrets.inject"],
+    serverTime: new Date().toISOString(),
+  };
+}
+
+/** A minimal stand-in for the server side of the `muzzle-tcp-v2` contract. */
 function startFakeHub(options: FakeHubOptions = {}): FakeHub {
   const state = {
     handshakes: 0,
-    pings: [] as Array<Record<string, unknown>>,
-    ops: [] as Array<Record<string, unknown>>,
+    pings: [] as Ping[],
+    ops: [] as Op[],
   };
   const sockets = new Set<FakeSocket>();
 
-  const listener = Bun.listen<{ handshake: number; parser: FrameParser }>({
+  const preWelcomeConflict = (handshake: number): boolean =>
+    options.conflicts !== undefined && handshake <= options.conflicts;
+
+  const postWelcomeConflict = (handshake: number): boolean => {
+    const at = options.conflictAt;
+    if (at === undefined) return false;
+    return Array.isArray(at) ? at.includes(handshake) : at === handshake;
+  };
+
+  const listener = Bun.listen<{ handshake: number; reader: WireFrameReader }>({
     hostname: "127.0.0.1",
     port: 0,
     tls: { cert: SERVER_CERT.certPem, key: SERVER_CERT.keyPem },
     socket: {
       open(socket) {
         state.handshakes += 1;
-        const handshake = state.handshakes;
-        socket.data = { handshake, parser: new FrameParser(1_048_576) };
+        socket.data = { handshake: state.handshakes, reader: new WireFrameReader() };
         sockets.add(socket);
 
         if (options.onOpen) {
           options.onOpen(socket);
-          return;
         }
-        if (options.conflicts !== undefined && handshake <= options.conflicts) {
-          closeWith(socket, 4409, options.conflictReason ?? "session_conflict");
-          return;
-        }
-        if (options.conflictAt === handshake) {
-          closeWith(socket, 4409, options.conflictReason ?? "session_conflict");
-          return;
-        }
-        if (
-          options.malformedWelcomeHandshakes !== undefined &&
-          handshake <= options.malformedWelcomeHandshakes
-        ) {
-          socket.write(
-            encodeFrame(frameTypeForPayload({ type: "welcome" }), {
-              type: "welcome",
-              sessionId: 42,
-              heartbeatIntervalMs: 5_000,
-              protocolVersion: 1,
-            }),
-          );
-          return;
-        }
-        sendWelcome(socket);
       },
       data(socket, chunk) {
-        let frames: ReturnType<FrameParser["push"]>;
+        let frames: ReturnType<WireFrameReader["push"]>;
         try {
-          frames = socket.data.parser.push(chunk);
+          frames = socket.data.reader.push(chunk);
         } catch {
           closeWith(socket, 1009, "frame_too_large");
           return;
         }
         for (const frame of frames) {
-          if (frame.type === FRAME_BYE) {
-            socket.end();
-            return;
-          }
-          let payload: Record<string, unknown>;
+          let message: WireMessage;
           try {
-            payload = JSON.parse(frame.payloadText) as Record<string, unknown>;
+            message = decodeFrame(frame);
           } catch {
             continue;
           }
-          if (payload.type === "ping") {
-            state.pings.push(payload);
-            socket.write(
-              encodeFrame(frameTypeForPayload({ type: "pong" }), {
-                type: "pong",
-                ts: typeof payload.ts === "number" ? payload.ts : null,
-                serverTime: new Date().toISOString(),
-              }),
-            );
-            continue;
+          switch (message.type) {
+            case MESSAGE_TYPE.PING:
+              state.pings.push(message);
+              socket.write(
+                encodeWireMessage({ type: MESSAGE_TYPE.PONG, ts: Date.now(), echo: message.ts }),
+              );
+              break;
+            case MESSAGE_TYPE.PONG:
+              break;
+            case MESSAGE_TYPE.BYE:
+              socket.end();
+              break;
+            case MESSAGE_TYPE.HELLO: {
+              const handshake = socket.data.handshake;
+              if (preWelcomeConflict(handshake)) {
+                closeWith(
+                  socket,
+                  4409,
+                  options.conflictReason ?? "session_conflict",
+                  options.conflictRetryAfterMs,
+                );
+                break;
+              }
+              if (
+                options.malformedWelcomeHandshakes !== undefined &&
+                handshake <= options.malformedWelcomeHandshakes
+              ) {
+                // A welcome the v2 schema rejects (`sessionId` is not a
+                // string): the client's codec answers 1002, like any bad frame.
+                socket.write(
+                  encodeWireFrame(
+                    { type: MESSAGE_TYPE.WELCOME },
+                    Buffer.from(
+                      JSON.stringify({
+                        version: 1,
+                        sessionId: 42,
+                        serverNonce: "n",
+                        heartbeatMs: 5_000,
+                        ackEvery: 1,
+                        trustEpoch: 0,
+                        resume: false,
+                        limits: {
+                          maxBody: 131_072,
+                          maxInflight: 4,
+                          opsPerWindow: 20,
+                          windowMs: 10_000,
+                          sendWindowBytes: 0,
+                          eventWindow: 0,
+                        },
+                        capabilities: [],
+                        serverTime: new Date().toISOString(),
+                      }),
+                      "utf8",
+                    ),
+                  ),
+                );
+                break;
+              }
+              socket.write(encodeWireMessage(makeWelcome(handshake, options)));
+              break;
+            }
+            case MESSAGE_TYPE.ATTEST:
+              if (postWelcomeConflict(socket.data.handshake)) {
+                closeWith(
+                  socket,
+                  4409,
+                  options.conflictReason ?? "session_conflict",
+                  options.conflictRetryAfterMs,
+                );
+                break;
+              }
+              socket.write(
+                encodeWireMessage({
+                  type: MESSAGE_TYPE.READY,
+                  capabilities: options.capabilities ?? [
+                    "secrets.list",
+                    "secrets.get",
+                    "secrets.inject",
+                  ],
+                  sudoEnabled: false,
+                  expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+                }),
+              );
+              break;
+            case MESSAGE_TYPE.OP:
+              answerOp(socket, message);
+              break;
+            default:
+              break;
           }
-          if (payload.type !== "op") continue;
-          answerOp(socket, payload);
         }
       },
       close(socket) {
@@ -165,41 +279,17 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     },
   });
 
-  function sendWelcome(socket: FakeSocket): void {
-    const handshake = socket.data.handshake;
-    socket.write(
-      encodeFrame(frameTypeForPayload({ type: "welcome" }), {
-        type: "welcome",
-        sessionId: `sess-${handshake}`,
-        exclaveId: "ex_test",
-        serverTime: new Date().toISOString(),
-        heartbeatIntervalMs: options.heartbeatIntervalMs ?? 5_000,
-        protocolVersion: 1,
-        limits: {
-          maxOpFrameBytes: 131_072,
-          maxConcurrentOps: 4,
-          opsPerWindow: 20,
-          windowMs: 10_000,
-          sessionStaleMs: 60_000,
-          ...options.limits,
-        },
-        capabilities: options.capabilities ?? ["secrets.list", "secrets.get", "secrets.inject"],
-      }),
-    );
-  }
+  /** Minimal `secrets.*` responder for TcpApi tests; the v2 RESULT/ERROR shapes. */
+  function answerOp(socket: FakeSocket, op: Op): void {
+    state.ops.push(op);
+    const params = (op.params ?? {}) as Record<string, unknown>;
+    const send = (message: WireMessage) => socket.write(encodeWireMessage(message));
 
-  /** Minimal `secrets.*` responder for TcpApi tests. */
-  function answerOp(socket: FakeSocket, payload: Record<string, unknown>): void {
-    state.ops.push(payload);
-    const opId = payload.opId;
-    const params = (payload.params ?? {}) as Record<string, unknown>;
-    const send = (frame: Record<string, unknown>) =>
-      socket.write(encodeFrame(frameTypeForPayload(frame), frame));
-
-    if (payload.method === "secrets.list") {
+    if (op.method === "secrets.list") {
       send({
-        type: "ok",
-        opId,
+        type: MESSAGE_TYPE.RESULT,
+        opId: op.opId,
+        durationMs: 1,
         result: {
           secrets: [
             {
@@ -217,42 +307,66 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
       return;
     }
 
-    if (payload.method === "secrets.get" || payload.method === "secrets.inject") {
+    if (op.method === "secrets.get" || op.method === "secrets.inject") {
       if (params.key === "silent-forever" || params.key === "hang") return;
       if (params.key === "no-code") {
-        send({ type: "err", opId, message: "broken" });
+        send({
+          type: MESSAGE_TYPE.ERROR,
+          opId: op.opId,
+          code: "",
+          message: "broken",
+          retryable: false,
+        });
         return;
       }
       if (params.key === "my_token") {
         const field = params.field;
         if (field === "username") {
-          send({ type: "ok", opId, result: { value: "fake-user" } });
+          send({
+            type: MESSAGE_TYPE.RESULT,
+            opId: op.opId,
+            durationMs: 1,
+            result: { value: "fake-user" },
+          });
           return;
         }
         if (typeof field === "string") {
           send({
-            type: "err",
-            opId,
+            type: MESSAGE_TYPE.ERROR,
+            opId: op.opId,
             code: "bad_request",
             message: "Malformed operation request.",
+            retryable: false,
             details: { reason: "field", field },
           });
           return;
         }
-        send({ type: "ok", opId, result: { value: "fake-secret-value" } });
+        send({
+          type: MESSAGE_TYPE.RESULT,
+          opId: op.opId,
+          durationMs: 1,
+          result: { value: "fake-secret-value" },
+        });
         return;
       }
       send({
-        type: "err",
-        opId,
+        type: MESSAGE_TYPE.ERROR,
+        opId: op.opId,
         code: "mode_forbidden",
         message: "Secret mode is disabled for this key.",
+        retryable: false,
         details: { reason: "mode", mode: "plain" },
       });
       return;
     }
 
-    send({ type: "err", opId, code: "unknown_op", message: "Unknown operation." });
+    send({
+      type: MESSAGE_TYPE.ERROR,
+      opId: op.opId,
+      code: "unknown_op",
+      message: "Unknown operation.",
+      retryable: false,
+    });
   }
 
   const hub: FakeHub = {
@@ -261,8 +375,8 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     handshakes: () => state.handshakes,
     pings: () => state.pings,
     ops: () => state.ops,
-    broadcast(payload) {
-      const frame = encodeFrame(frameTypeForPayload(payload), payload);
+    broadcast(message) {
+      const frame = encodeWireMessage(message);
       for (const socket of sockets) socket.write(frame);
     },
     terminateAll() {
@@ -281,7 +395,7 @@ function track(session: ExclaveSession): ExclaveSession {
   return session;
 }
 
-function connect(hub: FakeHub, extra: Partial<Parameters<typeof createExclaveSession>[0]> = {}) {
+function connect(hub: FakeHub, extra: Partial<ExclaveSessionOptions> = {}): ExclaveSession {
   return createExclaveSession({
     baseUrl: hub.baseUrl(),
     tcpPort: hub.tcpPort(),
@@ -311,32 +425,9 @@ describe("createDefaultBackoff", () => {
   });
 });
 
-describe("parseStaleFromCloseReason", () => {
-  test("extracts the stale window from the 4409 close reason", () => {
-    expect(parseStaleFromCloseReason("session_conflict;stale_ms=40")).toBe(40);
-    expect(parseStaleFromCloseReason("stale_ms=60000")).toBe(60_000);
-    expect(parseStaleFromCloseReason("session_conflict;stale_ms=1;extra=1")).toBe(1);
-  });
-
-  test("malformed, fractional, absent or out-of-range values fall back", () => {
-    for (const reason of [
-      "",
-      "session_conflict",
-      "session_conflict;stale_ms=",
-      "session_conflict;stale_ms=abc",
-      "session_conflict;stale_ms=40.5",
-      "session_conflict;stale_ms=0",
-      "session_conflict;stale_ms=-5",
-      "session_conflict;stale_ms=86400001",
-    ]) {
-      expect(parseStaleFromCloseReason(reason)).toBeUndefined();
-    }
-  });
-});
-
 describe("exclave session", () => {
   test("connects over mTLS and becomes ready on welcome", async () => {
-    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const hub = startFakeHub();
     const session = track(connect(hub));
 
     await waitFor(() => session.isReady());
@@ -351,7 +442,7 @@ describe("exclave session", () => {
     // (`IP:127.0.0.1`, `DNS:localhost`). Identity is the fingerprint pin, so
     // the handshake must not care (rejectUnauthorized would have aborted it
     // on Linux — the production incident this test guards against).
-    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const hub = startFakeHub();
     const session = track(connect(hub, { baseUrl: `http://muzzle.localhost:${hub.tcpPort()}` }));
 
     await waitFor(() => session.isReady());
@@ -360,10 +451,10 @@ describe("exclave session", () => {
     expect(hub.handshakes()).toBe(1);
   });
 
-  test("a stalled handshake trips the welcome watchdog and retries with a diagnostic", async () => {
+  test("a stalled handshake trips the attempt deadline and retries with a diagnostic", async () => {
     // A plain TCP listener that accepts and never sends a byte: the TLS
     // handshake can never complete and NO error or close follows — without
-    // the watchdog the session would hang in `connecting` silently.
+    // the deadline the session would hang in `connecting` silently.
     const stalled = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
 
     const lines: string[] = [];
@@ -403,7 +494,7 @@ describe("exclave session", () => {
 
   test("a rogue server certificate is terminal 4402 (pin check fails)", async () => {
     const rogue = makeCert("rogue-server", ["IP:127.0.0.1"]);
-    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const hub = startFakeHub();
     const lines: string[] = [];
     const session = track(
       connect(hub, {
@@ -418,14 +509,14 @@ describe("exclave session", () => {
     expect(lines.some((line) => line.includes("TLS certificate pin check failed"))).toBe(true);
     await Bun.sleep(60);
     // Depending on the TLS stack the rogue cert is rejected either during the
-    // handshake (0 completed opens) or by the fingerprint pin in `open` (1);
-    // either way the session is terminal and never retried.
+    // handshake (0 completed opens) or by the dialer's pin check (1); either
+    // way the session is terminal and never retried.
     expect(hub.handshakes()).toBeLessThanOrEqual(1);
   });
 
   test("multi-pin: any certificate in serverCerts is accepted ([current, next])", async () => {
     const next = makeCert("muzzle-server-next", ["IP:127.0.0.1"]);
-    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const hub = startFakeHub();
 
     // [next, current] and [current, next] both accept the live server cert.
     for (const serverCerts of [
@@ -441,7 +532,7 @@ describe("exclave session", () => {
   test("multi-pin: a list without the live server cert is terminal 4402", async () => {
     const rogue = makeCert("rogue-server", ["IP:127.0.0.1"]);
     const next = makeCert("muzzle-server-next", ["IP:127.0.0.1"]);
-    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const hub = startFakeHub();
     const session = track(
       connect(hub, { serverCerts: [rogue.certPem, next.certPem], backoff: () => 5 }),
     );
@@ -449,14 +540,14 @@ describe("exclave session", () => {
     expect(session.state()).toBe("terminal");
   });
 
-  test("sends app-level ping frames on the welcome heartbeat interval", async () => {
-    const hub = startFakeHub({ heartbeatIntervalMs: 15 });
-    track(connect(hub));
+  test("the kernel keepalive pings the hub on the heartbeat interval", async () => {
+    const hub = startFakeHub();
+    track(connect(hub, { heartbeatMs: 15 }));
 
     await waitFor(() => hub.pings().length >= 2);
 
     const [ping] = hub.pings();
-    expect(ping?.type).toBe("ping");
+    expect(ping?.type).toBe(MESSAGE_TYPE.PING);
     expect(typeof ping?.ts).toBe("number");
   });
 
@@ -498,7 +589,7 @@ describe("exclave session", () => {
   });
 
   test("an abnormal close (1006) reconnects with the next backoff step", async () => {
-    const hub = startFakeHub({ heartbeatIntervalMs: 5_000 });
+    const hub = startFakeHub();
     const delays: number[] = [];
     const session = track(
       connect(hub, {
@@ -556,7 +647,7 @@ describe("exclave session", () => {
     expect(session.state()).not.toBe("terminal");
   });
 
-  test("a single 4409 waits out the stale window (not the normal backoff) and reconnects", async () => {
+  test("a single 4409 waits out the explicit stale window (not the normal backoff) and reconnects", async () => {
     const hub = startFakeHub({ conflicts: 1 });
     let backoffCalls = 0;
     const session = track(
@@ -578,7 +669,11 @@ describe("exclave session", () => {
   });
 
   test("three consecutive 4409 closes are terminal (duplicate binary)", async () => {
-    const hub = startFakeHub({ conflicts: 99 });
+    // The v2 order: every handshake gets a WELCOME, then loses the slot at
+    // ATTEST. A WELCOME is not a fresh-host signal (the duplicate sees one
+    // before its 4409), so only READY may reset the duplicate counter —
+    // on the old onWelcome reset this looped forever instead of going terminal.
+    const hub = startFakeHub({ conflictAt: [1, 2, 3] });
     const lines: string[] = [];
     const session = track(
       connect(hub, { staleDelayMs: 5, backoff: () => 5, log: (line) => lines.push(line) }),
@@ -595,7 +690,7 @@ describe("exclave session", () => {
 
   test("welcome limits are parsed and exposed", async () => {
     const hub = startFakeHub({
-      limits: { maxConcurrentOps: 3, sessionStaleMs: 1_234 },
+      limits: { maxInflight: 3 },
     });
     const session = track(connect(hub));
 
@@ -604,37 +699,43 @@ describe("exclave session", () => {
     expect(session.limits()).toEqual({
       maxOpFrameBytes: 131_072,
       maxConcurrentOps: 3,
-      opsPerWindow: 20,
-      windowMs: 10_000,
-      sessionStaleMs: 1_234,
     });
   });
 
-  test("4409 pacing derives from the advertised sessionStaleMs", async () => {
-    const hub = startFakeHub({ conflictAt: 2, limits: { sessionStaleMs: 20 } });
-    const session = track(connect(hub, { backoff: () => 5 }));
+  test("a 4409 with retryAfterMs paces the reconnect on it, never the backoff", async () => {
+    const hub = startFakeHub({ conflictAt: 2, conflictRetryAfterMs: 30 });
+    let backoffCalls = 0;
+    const session = track(
+      connect(hub, {
+        backoff: () => {
+          backoffCalls += 1;
+          return 5;
+        },
+      }),
+    );
 
     await waitFor(() => session.isReady());
-    expect(session.limits().sessionStaleMs).toBe(20);
+    expect(hub.handshakes()).toBe(1);
 
-    // Force a reconnect whose handshake 2 is rejected with 4409: the retry
-    // delay now comes from the advertised 20 ms stale window, not the 60 s default.
-    const started = Date.now();
+    // Force a reconnect whose handshake 2 is rejected with 4409 + retryAfter:
+    // the retry delay now comes from the bye, not the 5 ms backoff.
+    let conflictAt = 0;
+    session.onStateChange((change) => {
+      if (change.state === "backoff" && change.closeCode === 4409) conflictAt = Date.now();
+    });
     hub.terminateAll();
-    await waitFor(() => session.state() !== "ready");
     await waitFor(() => session.isReady() && hub.handshakes() === 3);
-    const elapsed = Date.now() - started;
 
     expect(hub.handshakes()).toBe(3);
-    expect(elapsed).toBeGreaterThanOrEqual(20);
+    // The 1006 reconnect used the backoff once; the 4409 retry did not.
+    expect(backoffCalls).toBe(1);
+    const elapsed = Date.now() - conflictAt;
+    expect(elapsed).toBeGreaterThanOrEqual(30);
     expect(elapsed).toBeLessThan(1_000);
   });
 
-  test("a 4409 close reason carries the stale window before any welcome", async () => {
-    const hub = startFakeHub({
-      conflicts: 1,
-      conflictReason: "session_conflict;stale_ms=40",
-    });
+  test("a 4409 before any welcome paces the reconnect on the bye's retryAfterMs", async () => {
+    const hub = startFakeHub({ conflicts: 1, conflictRetryAfterMs: 40 });
     const session = track(connect(hub, { backoff: () => 5 }));
 
     let conflictAt = 0;
@@ -652,17 +753,14 @@ describe("exclave session", () => {
     expect(elapsed).toBeLessThan(1_500);
   });
 
-  test("a malformed 4409 reason falls back to the advertised limits", async () => {
-    const hub = startFakeHub({
-      conflicts: 1,
-      conflictReason: "session_conflict;stale_ms=not-a-number",
-      limits: { sessionStaleMs: 20 },
-    });
+  test("the explicit stale wait wins over the bye's retryAfterMs", async () => {
+    const hub = startFakeHub({ conflicts: 1, conflictRetryAfterMs: 10_000 });
     const session = track(connect(hub, { staleDelayMs: 10 }));
 
     await waitFor(() => session.isReady());
 
-    // The test override still wins; the malformed reason is simply ignored.
+    // The test override still wins; the 10 s bye wait never applies, so the
+    // reconnect lands well inside the 2 s waitFor window.
     expect(hub.handshakes()).toBe(2);
     expect(session.isReady()).toBe(true);
   });
@@ -670,20 +768,14 @@ describe("exclave session", () => {
   test("a malformed welcome closes the socket and a second handshake follows", async () => {
     const hub = startFakeHub({ malformedWelcomeHandshakes: 1 });
     const states: string[] = [];
-    const messages: Array<Record<string, unknown>> = [];
     const session = track(connect(hub, { backoff: () => 5 }));
     session.onStateChange((change) => states.push(change.state));
-    session.onMessage((message) => messages.push(message));
 
     await waitFor(() => session.isReady());
 
     expect(hub.handshakes()).toBe(2);
     expect(states).toContain("backoff");
     expect(session.sessionId()).toBe("sess-2");
-    // The rejected welcome must not reach subscribers; only the accepted one does.
-    expect(messages.some((message) => message.type === "welcome" && message.sessionId === 42)).toBe(
-      false,
-    );
   });
 });
 
@@ -705,7 +797,7 @@ describe("TcpApi over the exclave session", () => {
     return { api, session };
   }
 
-  test("get returns the value from an ok frame", async () => {
+  test("get returns the value from a result frame", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
@@ -837,29 +929,16 @@ describe("TcpApi over the exclave session", () => {
     await expect(pending).rejects.toThrow("muzzle: exclave session lost (close 1006)");
   });
 
-  test("a pre-ops server has no secrets protocol", async () => {
-    const hub = startFakeHub({
-      onOpen: (socket) => {
-        socket.write(
-          encodeFrame(frameTypeForPayload({ type: "welcome" }), {
-            type: "welcome",
-            sessionId: "sess-legacy",
-            exclaveId: "ex_test",
-            serverTime: new Date().toISOString(),
-            heartbeatIntervalMs: 5_000,
-          }),
-        );
-      },
-    });
+  test("a v2 welcome always carries the ops protocol version", async () => {
+    const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
-    expect(session.protocolVersion()).toBeNull();
-    expect(session.hasSecretsProtocol()).toBe(false);
-    await expect(api.get("my_token")).rejects.toThrow("muzzle: server has no secrets protocol");
+    expect(session.protocolVersion()).toBe(1);
+    expect(await api.get("my_token")).toBe("fake-secret-value");
   });
 
-  test("a protocol-level err (opId null) fails every pending op immediately", async () => {
+  test("a protocol-level error (opId null) fails every pending op immediately", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
@@ -868,17 +947,18 @@ describe("TcpApi over the exclave session", () => {
     await waitFor(() => hub.ops().length === 1);
 
     hub.broadcast({
-      type: "err",
+      type: MESSAGE_TYPE.ERROR,
       opId: null,
       code: "server_error",
       message: "Internal server error.",
+      retryable: false,
     });
 
     await expect(pending).rejects.toThrow("muzzle: server_error: Internal server error.");
   });
 
   test("an oversized op frame is rejected locally without reaching the server", async () => {
-    const hub = startFakeHub({ limits: { maxOpFrameBytes: 100 } });
+    const hub = startFakeHub({ limits: { maxBody: 100 } });
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
@@ -912,7 +992,7 @@ describe("TcpApi over the exclave session", () => {
     expect(hub.ops()).toHaveLength(0);
   });
 
-  test("an err frame without a code is malformed_response", async () => {
+  test("an error frame without a code is malformed_response", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());

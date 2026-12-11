@@ -1,117 +1,45 @@
 import type { Database } from "bun:sqlite";
-import {
-  encodeFrame,
-  FRAME_BYE,
-  FRAME_PINS,
-  FrameParser,
-  FrameTooLarge,
-  frameTypeForPayload,
-} from "@muzzle/protocol/frame";
-import { type BunTlsOptionsWithSigalgs, TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
-import { type AppContext, appContext, newRequestId } from "../../core/context";
-import { normalizeFingerprint } from "../../core/tls";
-import { parseWsPayload } from "../../core/ws";
+import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
+import { DEFAULT_INBOUND_QUEUE_BYTES } from "@muzzle/tunnel";
+import { type BunListener, createBunListener } from "@muzzle/tunnel/bun";
+import { createHubServer, DEFAULT_HANDSHAKE_TIMEOUT_MS, type HubServer } from "@muzzle/tunnel/hub";
+import type { ServerConfig } from "../../core/config";
 import type { Auth } from "../auth";
-import { getExclaveRowByCertFingerprint, SHA256_HEX_RE, touchExclaveSeen } from "../exclaves";
-import type { ExclaveConnection, ExclaveIdentity, ExclaveTransportEvents } from "./ports";
-import type { CloseReason } from "./types";
+import { CLOSE_CODES } from "./close";
+import type { ExclaveOpsHandler } from "./ports";
+import { createHubPortsV2 } from "./ports-v2";
+import type { Hub } from "./service";
 
 /**
- * Exclave transport (`muzzle-tcp-v1`): a dedicated TCP listener with mutual
- * TLS. The server certificate is pinned inside every exclave binary; the
- * client certificate is a per-exclave self-signed cert (ML-DSA-65 by
- * default, Ed25519 when explicitly configured) whose sha256 fingerprint is
- * stored in `exclaves.cert_fingerprint`.
+ * Exclave transport (v2): a thin adapter over `@muzzle/tunnel`. The listener
+ * is `createBunListener` (Bun.listen + mutual TLS), the protocol is
+ * `createHubServer` (handshake, slot arbitration, op dispatch) and the
+ * domain translation — fingerprint lookup, session rows, ops — lives in
+ * `createHubPortsV2` (`./ports-v2`), which wraps the `Hub` domain object.
  *
- * Authentication happens entirely in the TLS handshake + a fingerprint
- * lookup in `open` — BEFORE `events.admit()` runs, so unknown or revoked
- * certificates never create session rows or displace a live slot. After the
- * handshake every message is a binary frame (`uint32BE len | uint8 type |
- * JSON`); the domain behind `events` only ever sees connections and payloads.
+ * What stays in this file are the responsibilities that predate the tunnel:
+ * the pre-auth caps. `onAccept` runs on `open`, BEFORE the TLS handshake,
+ * so the caps also protect half-open handshakes (each of which already cost
+ * the server an ML-DSA signature flight, ~7-10 KB): a global open-socket
+ * cap, a per-IP cap, and the per-IP credential budget (`auth.rateLimit`).
+ * A refusal terminates the socket before any byte is parsed; the accepted
+ * socket's certificate is resolved (and its failures recorded) later, by
+ * the auth port's `resolvePeer`. The close-code table lives in `./close`.
  */
 
-export const CLOSE_CODES: Record<CloseReason, { code: number; reason: string }> = {
-  exclave_closed: { code: 1000, reason: "exclave_closed" },
-  error: { code: 1011, reason: "session_failed" },
-  heartbeat_timeout: { code: 4408, reason: "heartbeat_timeout" },
-  revoked: { code: 4403, reason: "revoked" },
-  // Reconcile-only reason: no socket is ever closed with it, but the record
-  // must stay exhaustive over CloseReason.
-  server_restart: { code: 1001, reason: "server_restart" },
-  server_shutdown: { code: 1001, reason: "server_shutdown" },
-  superseded: { code: 4410, reason: "superseded" },
-};
-
-const MIN_WIRE_FRAME_CAP = 524_288;
-
-interface TcpSocketState {
-  ctx?: AppContext;
-  exclaveId?: string;
-  parser?: FrameParser;
-  conn?: TcpExclaveConnection;
-}
-
-type TcpSocket = Bun.Socket<TcpSocketState>;
-
-/** The write side of a socket, so the accounting below is testable without a listener. */
-export interface FrameSink {
-  write(data: Buffer): number | boolean;
-}
-
-/**
- * Writes one frame and reports whether the WHOLE frame was accepted.
- *
- * Bun reports the number of bytes it took — a short count means the peer's window is
- * full, a negative count means the socket is gone — and it does not throw for either.
- */
-export function tryWrite(socket: FrameSink, data: Buffer): boolean {
-  try {
-    const accepted = socket.write(data);
-    if (typeof accepted === "number") return accepted === data.length;
-    return accepted === true;
-  } catch {
-    return false;
-  }
-}
-
-function sendBye(socket: TcpSocket, code: number, reason: string): void {
-  tryWrite(socket, encodeFrame(FRAME_BYE, { code, reason }));
-}
-
-/** The Bun side of an exclave connection; the domain sees only the port. */
-class TcpExclaveConnection implements ExclaveConnection {
-  sessionId = "";
-  lastActivity = 0;
-  closeReason: CloseReason | undefined;
-
-  constructor(
-    private readonly socket: TcpSocket,
-    readonly identity: ExclaveIdentity,
-  ) {}
-
-  send(payload: unknown): boolean {
-    return tryWrite(this.socket, encodeFrame(frameTypeForPayload(payload), payload));
-  }
-
-  close(reason: CloseReason): void {
-    const { code, reason: text } = CLOSE_CODES[reason];
-    sendBye(this.socket, code, text);
-    try {
-      this.socket.end();
-    } catch {
-      // Already gone.
-    }
-  }
-
-  ping(): void {
-    this.send({ type: "ping", ts: Date.now() });
-  }
-}
+/** Drain window offered to admitted tunnels on shutdown; the kernel's graceful-close timeout. */
+const SHUTDOWN_DRAIN_DEADLINE_MS = 5_000;
 
 export interface ExclaveTcpTransportDeps {
   auth: Auth;
   db: Database;
-  events: ExclaveTransportEvents;
+  /**
+   * The hub domain object. `createHubPortsV2` wraps it — together with
+   * `auth`, `db`, `config` and `ops` — into the tunnel's auth/ops/notify
+   * ports. The v1 `ExclaveTransportEvents` surface is fully consumed by the
+   * hub server now, so the adapter holds the domain object, not an events port.
+   */
+  hub: Hub;
   /** Server TLS certificate (PEM) and private key (PEM) for the listener. */
   serverCertPem: string;
   serverKeyPem: string;
@@ -121,65 +49,113 @@ export interface ExclaveTcpTransportDeps {
   /** Raw inner frame cap; an oversized message answers `err: bad_request/too_large`. */
   maxOpFrameBytes: number;
   /**
-   * The operator-tuned stale window, carried in the `4409` bye frame so a
-   * client that never received `welcome` can pace its retry.
+   * The operator-tuned stale window, carried as the `retryAfterMs` of the 4409
+   * session-conflict close so a rejected duplicate can pace its retry (the
+   * v1 channel carried the same value in its bye reason).
    */
   sessionStaleMs: number;
   /** Global cap on open sockets (pre-auth DoS guard; ML-DSA server flight is ~7-10 KB). */
   maxConnections: number;
   /** Per-IP cap on open sockets; keep generous behind NAT. */
   maxPerIp: number;
+  /** Server configuration: the heartbeat interval and the ports-v2 limits. */
+  config: ServerConfig;
+  /** The v1 op handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
+  ops: ExclaveOpsHandler;
 }
 
 export class ExclaveTcpTransport {
-  private readonly connections = new Map<TcpSocket, TcpExclaveConnection>();
-  /** Every open socket, admitted or not — the pre-auth caps count these. */
-  private readonly openSockets = new Set<TcpSocket>();
+  /** Every socket past the pre-auth gate, admitted or not; `onClosed` releases it. */
+  private openCount = 0;
   private readonly perIpCounts = new Map<string, number>();
   /** Cap rejections, monotonic and in-memory; read by tests via {@link capRefusals}. */
   private readonly refusedByCap = { maxConnections: 0, maxPerIp: 0 };
   /** Last warn timestamp per refusal class, for the 10 s throttle. */
   private readonly lastCapWarnAt = { maxConnections: 0, maxPerIp: 0 };
-  private listener: Bun.TCPSocketListener<TcpSocketState> | undefined;
+  private listener: BunListener | undefined;
+  private hubServer: HubServer | undefined;
+  /** Set by `shutdown()` before the counters drop: the drain window refuses new sockets. */
+  private shuttingDown = false;
 
   constructor(private readonly deps: ExclaveTcpTransportDeps) {}
 
-  /** Starts the listener; returns the bound port. */
-  start(): number {
-    const wireCap = Math.max(MIN_WIRE_FRAME_CAP, this.deps.maxOpFrameBytes * 3);
-
-    // Bun 1.4.5 omits ML-DSA from BoringSSL's verify list on every SSL_CTX, so without
-    // this the CertificateRequest never advertises mldsa65 and ML-DSA clients stay
-    // silent. Bun honours `sigalgs` at runtime; its TLSOptions type lacks it.
-    const tls: BunTlsOptionsWithSigalgs = {
-      cert: this.deps.serverCertPem,
-      key: this.deps.serverKeyPem,
-      requestCert: true,
-      sigalgs: TLS_SIGALGS_WITH_MLDSA,
-      // Client certs are self-signed per exclave, so chain verification is
-      // off; identity is enforced by the fingerprint lookup below instead.
-      rejectUnauthorized: false,
-    };
-
-    this.listener = Bun.listen<TcpSocketState>({
-      hostname: this.deps.host,
-      port: this.deps.port,
-      tls,
-      socket: {
-        open: (socket) => this.onOpen(socket, wireCap),
-        data: (socket, chunk) => this.onData(socket, chunk),
-        close: (socket) => this.onClose(socket),
-        error: (_socket, error) => {
-          console.warn(`[muzzle-server] exclave tcp socket error: ${error.message}`);
-        },
-      },
+  /**
+   * Builds the listener + the hub server (the ports from `createHubPortsV2`),
+   * binds, and returns the bound port. One listener, one port: no feature
+   * flag, no second transport.
+   */
+  async start(): Promise<number> {
+    const ports = createHubPortsV2({
+      auth: this.deps.auth,
+      db: this.deps.db,
+      hub: this.deps.hub,
+      config: this.deps.config,
+      ops: this.deps.ops,
     });
 
-    return this.listener.port;
+    const listener = createBunListener({
+      hostname: this.deps.host,
+      port: this.deps.port,
+      tls: {
+        cert: this.deps.serverCertPem,
+        key: this.deps.serverKeyPem,
+        requestCert: true,
+        // Client certs are self-signed per exclave, so chain verification is
+        // off; identity is enforced by the fingerprint lookup in the auth port.
+        rejectUnauthorized: false,
+        // Bun 1.4.5 omits ML-DSA from BoringSSL's verify list on every SSL_CTX,
+        // so without this the CertificateRequest never advertises mldsa65 and
+        // ML-DSA clients stay silent.
+        sigalgs: TLS_SIGALGS_WITH_MLDSA,
+      },
+      // `onAccept` fires on `open`, before the TLS handshake: the caps below
+      // also guard half-open handshakes. The certificate fingerprint is
+      // resolved once the socket is published.
+      onAccept: (peer) => this.onAccept(peer),
+      onClosed: (peer) => this.onClosed(peer),
+    });
+
+    const hubServer = createHubServer({
+      listener,
+      auth: ports.authPort,
+      ops: ports.opsPort,
+      notify: ports.notifyPort,
+      slotPolicy: ports.slotPolicy,
+      // Both limits come from the kernel as single sources: the handshake
+      // deadline is the kernel's own default, and no `maxQueuedOps` is
+      // passed — its default formula `max(16, inflight * 4)` over the
+      // welcome `maxInflight` is exactly what the adapter used to restate.
+      handshakeTimeoutMs: DEFAULT_HANDSHAKE_TIMEOUT_MS,
+      heartbeatMs: this.deps.config.heartbeatIntervalMs,
+      // The operator-tuned silence window is also the kernel's dead window:
+      // a tunnel that stops answering pings is reaped on
+      // MUZZLE_SESSION_TIMEOUT_MS, not on the kernel's 45 s default.
+      deadWindowMs: this.deps.config.sessionTimeoutMs,
+      // A rejected duplicate retries after the operator-tuned stale window.
+      rejectRetryAfterMs: this.deps.sessionStaleMs,
+      // The kernel's default inbound queue is 8 MiB; an operator-raised frame
+      // cap must not overflow it before the ops handler can answer `too_large`.
+      inboundQueueBytes: Math.max(DEFAULT_INBOUND_QUEUE_BYTES, this.deps.maxOpFrameBytes * 3),
+    });
+
+    this.listener = listener;
+    this.hubServer = hubServer;
+    try {
+      await hubServer.listen();
+    } catch (error) {
+      this.listener = undefined;
+      this.hubServer = undefined;
+      throw error;
+    }
+    const bound = this.listener?.port;
+    if (bound === undefined || bound === null) {
+      throw new Error("exclave tcp listener resolved without a bound port");
+    }
+    return bound;
   }
 
   get port(): number | undefined {
-    return this.listener?.port;
+    return this.listener?.port ?? undefined;
   }
 
   /** Snapshot of pre-auth cap rejections, by limit (`maxConnections` / `maxPerIp`). */
@@ -188,12 +164,60 @@ export class ExclaveTcpTransport {
   }
 
   /**
-   * Terminates a socket refused by a pre-auth cap. The refusal is counted
-   * (see {@link capRefusals}) and logged at most once per 10 s per class, so
-   * a flooded log cannot mask anything else.
+   * Pre-auth gate, run on `open` before the TLS handshake — the same caps as
+   * the v1 `onOpen`. Returning false terminates the socket without it ever
+   * reaching the hub; unlike v1, the refused sockets never complete a
+   * handshake, so the caps also stop a slowloris at the door.
+   */
+  private onAccept(peer: { remoteAddress: string }): boolean {
+    // The drain window keeps the listener up; a socket accepted in between
+    // would ride the zeroed counters, so the door is already closed.
+    if (this.shuttingDown) return false;
+    const ip = peer.remoteAddress;
+
+    if (this.openCount >= this.deps.maxConnections) {
+      this.refuseByCap(
+        "maxConnections",
+        this.openCount,
+        this.deps.maxConnections,
+        "MUZZLE_EXCLAVE_MAX_CONNECTIONS",
+      );
+      return false;
+    }
+    const perIp = this.perIpCounts.get(ip) ?? 0;
+    if (perIp >= this.deps.maxPerIp) {
+      this.refuseByCap("maxPerIp", perIp, this.deps.maxPerIp, "MUZZLE_EXCLAVE_MAX_PER_IP");
+      return false;
+    }
+    // Per-IP credential budget, same as the HTTP admin path: once an IP has
+    // burned its failures, even a valid certificate is dropped at accept.
+    if (this.deps.auth.rateLimit(ip) !== undefined) {
+      return false;
+    }
+
+    this.openCount += 1;
+    this.perIpCounts.set(ip, perIp + 1);
+    return true;
+  }
+
+  /**
+   * Releases the slot a passed `onAccept` took. The listener only reports
+   * closes of sockets it counted, so a cap-rejected socket never reaches here.
+   */
+  private onClosed(peer: { remoteAddress: string }): void {
+    this.openCount = Math.max(0, this.openCount - 1);
+    const ip = peer.remoteAddress;
+    const perIp = this.perIpCounts.get(ip) ?? 0;
+    if (perIp <= 1) this.perIpCounts.delete(ip);
+    else this.perIpCounts.set(ip, perIp - 1);
+  }
+
+  /**
+   * Counts a cap refusal and logs it at most once per 10 s per class, so a
+   * flooded log cannot mask anything else. The listener terminates the socket
+   * when `onAccept` returns false (SO_LINGER=0: no bye, no lingering).
    */
   private refuseByCap(
-    socket: TcpSocket,
     kind: "maxConnections" | "maxPerIp",
     current: number,
     limit: number,
@@ -208,199 +232,48 @@ export class ExclaveTcpTransport {
           `(${kind}: current=${current})`,
       );
     }
-    try {
-      socket.terminate();
-    } catch {
-      // Already gone.
-    }
   }
 
-  private onOpen(socket: TcpSocket, wireCap: number): void {
-    const ip = socket.remoteAddress ?? "unknown";
-
-    // Pre-auth resource caps. Bun fires `open` only AFTER the TLS handshake
-    // completes, so these caps count sockets with a completed handshake —
-    // each of which already cost the server an ML-DSA signature flight
-    // (~7-10 KB) — and close the gap between handshake and admit(). They do
-    // NOT see half-open handshakes and therefore do NOT protect against
-    // slowloris; a slowloris needs a handshake timeout at the TLS layer.
-    const perIp = this.perIpCounts.get(ip) ?? 0;
-    if (this.openSockets.size >= this.deps.maxConnections) {
-      this.refuseByCap(
-        socket,
-        "maxConnections",
-        this.openSockets.size,
-        this.deps.maxConnections,
-        "MUZZLE_EXCLAVE_MAX_CONNECTIONS",
-      );
-      return;
-    }
-    if (perIp >= this.deps.maxPerIp) {
-      this.refuseByCap(socket, "maxPerIp", perIp, this.deps.maxPerIp, "MUZZLE_EXCLAVE_MAX_PER_IP");
-      return;
-    }
-    this.openSockets.add(socket);
-    this.perIpCounts.set(ip, perIp + 1);
-
-    // Per-IP credential budget, same as the HTTP admin path: once an IP has
-    // burned its failures, even a valid certificate is dropped at open.
-    // terminate() (SO_LINGER=0) refuses half-open lingering against attackers.
-    if (this.deps.auth.rateLimit(ip) !== undefined) {
-      try {
-        socket.terminate();
-      } catch {
-        // Already gone.
-      }
-      return;
-    }
-
-    let fingerprint: string | undefined;
-    try {
-      const cert = socket.getPeerX509Certificate();
-      if (cert) fingerprint = normalizeFingerprint(cert.fingerprint256);
-    } catch {
-      fingerprint = undefined;
-    }
-
-    const exclave = fingerprint
-      ? getExclaveRowByCertFingerprint(this.deps.db, fingerprint)
-      : undefined;
-    if (!exclave || !fingerprint) {
-      this.deps.auth.recordFailure(ip);
-      sendBye(socket, 4401, "invalid_certificate");
-      socket.end();
-      return;
-    }
-    if (exclave.revoked_at) {
-      this.deps.auth.recordFailure(ip);
-      sendBye(socket, 4403, "revoked");
-      socket.end();
-      return;
-    }
-    // Stamped only after the revoked check: a revoked exclave must not
-    // update last_seen_at (the rotation gate filters revoked rows anyway,
-    // but last_seen_at must not lie about liveness).
-    touchExclaveSeen(this.deps.db, exclave.id);
-
-    const ctx: AppContext = {
-      kind: "ws",
-      requestId: newRequestId(),
-      exclaveId: exclave.id,
-      sessionId: crypto.randomUUID(),
-    };
-    // Per-socket state: the `data` initializer in Bun.listen is shared, so it
-    // must be replaced here, not mutated.
-    const connection = new TcpExclaveConnection(socket, {
-      exclaveId: exclave.id,
-      remoteAddr: ip,
-      userAgent: null,
-      ctx,
-    });
-    socket.data = {
-      ctx,
-      exclaveId: exclave.id,
-      parser: new FrameParser(wireCap),
-      conn: connection,
-    };
-
-    appContext.run(ctx, () => {
-      const decision = this.deps.events.admit(connection);
-      if (decision.type === "conflict") {
-        sendBye(socket, 4409, `session_conflict;stale_ms=${this.deps.sessionStaleMs}`);
-        socket.end();
-        return;
-      }
-      this.connections.set(socket, connection);
-    });
-  }
-
-  private onData(socket: TcpSocket, chunk: Buffer): void {
-    const state = socket.data;
-    const connection = state.conn;
-    if (!connection || !state.parser || !state.ctx) return;
-
-    let frames: ReturnType<FrameParser["push"]>;
-    try {
-      frames = state.parser.push(chunk);
-    } catch (error) {
-      if (error instanceof FrameTooLarge) {
-        connection.closeReason = "error";
-        sendBye(socket, 1009, "frame_too_large");
-        socket.end();
-        return;
-      }
-      throw error;
-    }
-
-    for (const frame of frames) {
-      if (frame.type === FRAME_BYE) {
-        // The peer announced a close; the socket close event does the rest.
-        socket.end();
-        return;
-      }
-
-      const payload = parseWsPayload(frame.payloadText);
-      if (!payload) continue; // deny-by-default: ignore non-JSON frames
-
-      if (frame.type === FRAME_PINS) {
-        // Rotation-gate attestation: the client reports the hash of the
-        // server-pin set baked into its binary. Binaries predating this frame
-        // never send it, so a null last_pins_hash means "not upgraded".
-        const pinsHash =
-          payload.type === "pins" &&
-          typeof payload.pinsHash === "string" &&
-          SHA256_HEX_RE.test(payload.pinsHash)
-            ? payload.pinsHash
-            : undefined;
-        if (state.exclaveId && pinsHash) {
-          touchExclaveSeen(this.deps.db, state.exclaveId, undefined, pinsHash);
-        }
-        continue;
-      }
-
-      const innerBytes = Buffer.byteLength(frame.payloadText, "utf8");
-      if (innerBytes > this.deps.maxOpFrameBytes) {
-        appContext.run(state.ctx, () => this.deps.events.oversize(connection, innerBytes));
-        continue;
-      }
-
-      appContext.run(state.ctx, () => this.deps.events.message(connection, payload));
-    }
-  }
-
-  private onClose(socket: TcpSocket): void {
-    // Bun fires `close` even for a socket terminated inside `onOpen`, so a
-    // cap-rejected socket reaches this handler without ever being counted.
-    // Only admitted sockets (present in openSockets) may release a slot.
-    if (!this.openSockets.delete(socket)) return;
-    const ip = socket.remoteAddress ?? "unknown";
-    const perIp = this.perIpCounts.get(ip) ?? 0;
-    if (perIp <= 1) this.perIpCounts.delete(ip);
-    else this.perIpCounts.set(ip, perIp - 1);
-
-    const connection = this.connections.get(socket);
-    if (!connection) return;
-    this.connections.delete(socket);
-    const ctx = socket.data.ctx;
-    const reason = connection.closeReason ?? "exclave_closed";
-    if (ctx) appContext.run(ctx, () => this.deps.events.closed(connection, reason));
-    else this.deps.events.closed(connection, reason);
-  }
-
-  shutdown(): void {
-    for (const [socket, connection] of Array.from(this.connections)) {
-      connection.closeReason = "server_shutdown";
-      sendBye(socket, 1001, "server_shutdown");
-      try {
-        socket.end();
-      } catch {
-        // Already gone.
-      }
-    }
-    this.connections.clear();
-    this.openSockets.clear();
-    this.perIpCounts.clear();
-    this.listener?.stop();
+  /**
+   * Drains the admitted tunnels (best effort), waits for the drain to settle,
+   * closes the hub server — the listener included — with `1001
+   * server_shutdown`, and drops every counter.
+   */
+  async shutdown(): Promise<void> {
+    // First, before anything else: the 5 s drain window below keeps the
+    // listener up, and `onAccept` must refuse new sockets for all of it.
+    this.shuttingDown = true;
+    const hubServer = this.hubServer;
+    this.hubServer = undefined;
     this.listener = undefined;
+    this.openCount = 0;
+    this.perIpCounts.clear();
+    if (hubServer === undefined) return;
+
+    // Best effort: announce a DRAIN to every admitted tunnel so in-flight ops
+    // can finish. `hubServer.close` owns the listener shutdown and writes the
+    // BYE to every tunnel BEFORE it stops the listener — so the DRAIN must
+    // leave first, and the close must wait for the drain window.
+    const tunnels = [...hubServer.tunnels.values()];
+    for (const exclaveId of [...hubServer.tunnels.keys()]) {
+      hubServer.drain(exclaveId, {
+        deadlineMs: SHUTDOWN_DRAIN_DEADLINE_MS,
+        reason: CLOSE_CODES.server_shutdown.reason,
+      });
+    }
+    // Every admitted tunnel settles on its own (the peer acked the DRAIN and
+    // its in-flight ops finished, or the kernel's drain deadline fired); the
+    // timer is the safety net for a hung peer, and it is cleared either way
+    // so the shutdown never holds the event loop past the window.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SHUTDOWN_DRAIN_DEADLINE_MS);
+    });
+    try {
+      await Promise.race([Promise.allSettled(tunnels.map((tunnel) => tunnel.closed)), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+    await hubServer.close(1001, CLOSE_CODES.server_shutdown.reason);
   }
 }

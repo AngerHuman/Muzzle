@@ -1,0 +1,137 @@
+import type { ExclaveOutboundMessage } from "@muzzle/tunnel/exclave";
+import type { ErrorMessage, OpResult } from "@muzzle/wire";
+
+/**
+ * Exclave session over the Muzzle TCP contract (`docs/design/muzzle-tunnel.md`,
+ * `muzzle-tcp-v2`): a direct TLS connection to the server's dedicated exclave
+ * port with mutual authentication — the binary presents its embedded
+ * self-signed client certificate, and the server certificate is pinned
+ * (embedded as the only trust anchor): a MITM/rogue server fails the dialer's
+ * fingerprint/SPKI check and lands in terminal `4402`.
+ *
+ * Server identity is deliberately name-agnostic: the anchor is the certificate
+ * itself, not the hostname it is dialed by, so a binary works unchanged over
+ * `http://muzzle`, a MagicDNS name or a bare IP. Chain/hostname verification
+ * is off — the pin is stricter than CA+hostname verification.
+ *
+ * The transport (dial, TLS pin, framing, keepalive, reconnect) is the v2
+ * tunnel kernel (`@muzzle/tunnel`); this module holds the façade contract,
+ * the HELLO/ATTEST identity knobs and the close-code vocabulary only. The
+ * assembly lives in `assemble.ts`.
+ */
+
+export type ExclaveSessionState = "connecting" | "ready" | "backoff" | "terminal" | "closed";
+
+export interface ExclaveSessionStateChange {
+  state: ExclaveSessionState;
+  /** The observed close code for close-driven transitions. */
+  closeCode?: number;
+}
+
+/**
+ * Server-advertised ops limits (`welcome.limits`), mapped from the v2 names
+ * (`maxBody`/`maxInflight`); defaults mirror the server. The rate limit is
+ * server-side, so no window fields are carried.
+ */
+export interface ExclaveLimits {
+  /** `welcome.limits.maxBody`: the largest op body the hub accepts. */
+  maxOpFrameBytes: number;
+  /** `welcome.limits.maxInflight`: concurrent ops the hub dispatches at once. */
+  maxConcurrentOps: number;
+}
+
+/** The op answers delivered to `onMessage` subscribers: a RESULT or an ERROR. */
+export type ExclaveOpAnswer = OpResult | ErrorMessage;
+
+/** v2 HELLO/ATTEST identity; every field has a sensible default in `assemble.ts`. */
+export interface ExclaveIdentityOptions {
+  /** HELLO `tenant`; the hub ignores it today. */
+  tenant?: string;
+  /** HELLO `agentId`; defaults to the client certificate's CN (the exclave id). */
+  agentId?: string;
+  /** HELLO `instanceId`; a fresh UUID per session by default. */
+  instanceId?: string;
+  /** HELLO `bootId`; a fresh UUID per session by default. */
+  bootId?: string;
+  /** ATTEST `binaryVersion`; the MCP serverInfo version by default. */
+  binaryVersion?: string;
+  /** HELLO `capabilities`; empty by default (the hub ignores them). */
+  capabilities?: string[];
+  /** ATTEST `posture` — the reserved sudo hook; empty by default. */
+  posture?: Record<string, unknown>;
+  /** ATTEST `inventory`; absent by default. */
+  inventory?: unknown;
+}
+
+export interface ExclaveSessionOptions {
+  baseUrl: string;
+  /** Exclave mTLS TCP port on the server host. */
+  tcpPort: number;
+  /** Self-signed client certificate (PEM). */
+  clientCert: string;
+  /** Private key (PEM) matching `clientCert`. */
+  clientKey: string;
+  /** Primary server TLS certificate (PEM), pinned as a trust anchor. */
+  serverCert: string;
+  /** All trusted server certs (PEM); any fingerprint/SPKI match is accepted. Defaults to `[serverCert]`. */
+  serverCerts?: string[];
+  /** Called before every transient reconnect; defaults to 1 s doubling, capped at 30 s. */
+  backoff?: () => number;
+  /**
+   * Wait applied after a `4409` before reconnecting. Wins over the bye's
+   * `retryAfterMs` and the stale-window fallbacks.
+   */
+  staleDelayMs?: number;
+  /**
+   * The attempt deadline: from dialing until the handshake completes
+   * (HELLO → WELCOME → ATTEST → READY). A stalled dial or handshake is
+   * retried with a diagnostic instead of hanging in `connecting` forever.
+   * Defaults to 15 s (the v1 `welcomeTimeoutMs`).
+   */
+  welcomeTimeoutMs?: number;
+  /** Diagnostics sink; defaults to stderr. */
+  log?: (message: string) => void;
+  /** v2 HELLO/ATTEST identity overrides. */
+  identity?: ExclaveIdentityOptions;
+  /** Kernel keepalive interval; the kernel's own ping/pong plane (default 15 s). */
+  heartbeatMs?: number;
+  /** Kernel graceful-close grace period (kernel default 5 s). */
+  closeTimeoutMs?: number;
+  /** Kernel no-inbound-bytes window (kernel default 45 s). */
+  deadWindowMs?: number;
+  /** Kernel inbound queue cap (kernel default ~8 MiB). */
+  inboundQueueBytes?: number;
+}
+
+export interface ExclaveSession {
+  state(): ExclaveSessionState;
+  /** `sessionId` from the last `welcome`; null before the first one. */
+  sessionId(): string | null;
+  isReady(): boolean;
+  /** Ops protocol version from `welcome`; null before the first one. */
+  protocolVersion(): number | null;
+  /** Methods advertised by `welcome.capabilities`; empty before the first one. */
+  capabilities(): string[];
+  /** Limits from the last `welcome`, or the server defaults before one arrives. */
+  limits(): ExclaveLimits;
+  /** Sends one v2 outbound message on the live tunnel; false when there is none. */
+  send(message: ExclaveOutboundMessage): boolean;
+  /** Calls `callback` for every op answer (RESULT/ERROR) from the server. */
+  onMessage(callback: (message: ExclaveOpAnswer) => void): void;
+  /** Calls `callback` on every state transition. */
+  onStateChange(callback: (change: ExclaveSessionStateChange) => void): void;
+  /**
+   * Stops retries and closes the current tunnel (BYE first, then FIN);
+   * the returned promise resolves once the close has settled. Final state
+   * "closed".
+   */
+  stop(): Promise<void>;
+}
+
+export type CloseAction = "terminal" | "duplicate" | "transient";
+
+export interface CloseVerdict {
+  action: CloseAction;
+  terminalCode?: number;
+  message?: string;
+}

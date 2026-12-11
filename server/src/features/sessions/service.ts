@@ -35,7 +35,9 @@ export function toSessionRecord(row: SessionRow): SessionRecord {
 }
 
 export function createSession(db: Database, session: NewSession): SessionRow {
-  const id = crypto.randomUUID();
+  // The v2 transport reuses the id its WELCOME already carried; nobody else
+  // pre-mints one.
+  const id = session.id ?? crypto.randomUUID();
   const now = new Date().toISOString();
 
   return insertSessionRow(db, id, session, now);

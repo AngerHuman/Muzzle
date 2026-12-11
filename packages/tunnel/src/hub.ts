@@ -1,0 +1,818 @@
+/**
+ * Hub listener layer of `@muzzle/tunnel` (entrypoint `@muzzle/tunnel/hub`).
+ *
+ * Hub-side exclave TCP channel only; the admin WS transport lives in the host
+ * (`server/features/hub/transport-ws-admin.ts`).
+ *
+ * A `HubServer` owns listening (via `HubListener`), certificate/identity
+ * authentication (via `HubAuthPort`), the registry `Map<ExclaveId, Tunnel>`
+ * with slot arbitration (at most one admitted tunnel per exclave) and hub
+ * notifications (via `HubNotifyPort`). It drives the hub half of the protocol
+ * — it answers the handshake and dispatches inbound messages to its ports —
+ * while every `Tunnel` it holds stays symmetric and role-blind.
+ *
+ * It knows nothing about Bun, SQLite or the admin bus: everything external is
+ * a port.
+ */
+
+import {
+  Bye,
+  Drain,
+  ErrorMessage,
+  encodeWireMessage,
+  isWireCloseCode,
+  MESSAGE_TYPE,
+} from "@muzzle/wire";
+import { createTunnel } from "./tunnel";
+import type {
+  Attest,
+  ByteSocket,
+  CertNext,
+  DrainAck,
+  Enroll,
+  EnrollResult,
+  EventAck,
+  Hello,
+  Op,
+  ProtocolPhase,
+  Ready,
+  Renew,
+  SocketHooks,
+  Tunnel,
+  TunnelCloseCode,
+  TunnelCloseInfo,
+  TunnelTimingOptions,
+  Welcome,
+  WireMessageType,
+  WriterOptions,
+} from "./types";
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
+
+export type ExclaveId = string;
+
+/** Identity established by the listener (e.g. from an mTLS client certificate). */
+export interface PeerIdentity {
+  fingerprint: string;
+  remoteAddress?: string;
+}
+
+/** One accepted connection: the socket plus the host-side way to attach kernel hooks. */
+export interface AcceptedSocket {
+  socket: ByteSocket;
+  peer: PeerIdentity;
+  attach(hooks: SocketHooks): void;
+}
+
+/** Transport listener port (Bun.listen adapter lands in Step 5). */
+export interface HubListener {
+  listen(onAccepted: (accepted: AcceptedSocket) => void): Promise<{ close(): Promise<void> }>;
+}
+
+/**
+ * Auth/admission port: identity resolution plus handshake decisions.
+ *
+ * `resolvePeer` may answer `{ ok: true, exclaveId: null }` when the peer's
+ * certificate is not known yet: such a connection may only carry ENROLL, and
+ * only when `onEnroll` is provided (otherwise the connection is terminated).
+ */
+export interface HubAuthPort {
+  resolvePeer(
+    peer: PeerIdentity,
+  ): Promise<
+    { ok: true; exclaveId: ExclaveId | null } | { ok: false; code: TunnelCloseCode; reason: string }
+  >;
+  /**
+   * The `tunnel` the hello arrived on: hosts key per-connection state (the
+   * session id the WELCOME will carry) by it, so the same object reaches the
+   * notify port's `onAdmitted`/`onConflict`.
+   */
+  onHello(
+    exclaveId: ExclaveId,
+    hello: Hello,
+    tunnel: Tunnel,
+  ): Promise<
+    | { ok: true; welcome: Welcome }
+    | {
+        ok: false;
+        code: TunnelCloseCode;
+        errorCode: string;
+        reason: string;
+        retryAfterMs?: number;
+        /** Overrides the inferred `retryAfterMs !== undefined` on the error. */
+        retryable?: boolean;
+      }
+  >;
+  onAttest(
+    exclaveId: ExclaveId,
+    attest: Attest,
+  ): Promise<
+    | { ok: true; ready: Ready }
+    | {
+        ok: false;
+        code: TunnelCloseCode;
+        reason: string;
+        retryAfterMs?: number;
+        /** Overrides the inferred `retryAfterMs !== undefined` on the error. */
+        retryable?: boolean;
+      }
+  >;
+  onEnroll?(
+    peer: PeerIdentity,
+    enroll: Enroll,
+  ): Promise<{ ok: true; result: EnrollResult } | { ok: false; errorCode: string; reason: string }>;
+  onRenew?(
+    exclaveId: ExclaveId,
+    renew: Renew,
+  ): Promise<{ ok: true; certNext: CertNext } | { ok: false; errorCode: string; reason: string }>;
+}
+
+/** Domain port for admitted tunnels: operations, event acks, drain acks. */
+export interface HubOpsPort {
+  onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
+  onEventAck?(exclaveId: ExclaveId, ack: EventAck): void;
+  onDrainAck?(exclaveId: ExclaveId, ack: DrainAck): void;
+}
+
+/**
+ * Hub notification port (NOT the admin WS): admission, slot eviction and close
+ * notifications only. The admin WS transport lives in the host
+ * (`server/features/hub/transport-ws-admin.ts`).
+ */
+export interface HubNotifyPort {
+  /**
+   * `peer` is the accepted connection's identity (the listener's view of the
+   * socket), so a host can stamp the session row and the conflict events with
+   * the real remote address instead of a side table.
+   */
+  onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: Ready, peer: PeerIdentity): void;
+  onEvicted?(exclaveId: ExclaveId, oldTunnel: Tunnel, newTunnel: Tunnel): void;
+  /**
+   * The challenger lost the slot to a live tunnel (`reject-new`); `peer` is
+   * the challenger's identity.
+   */
+  onConflict?(
+    exclaveId: ExclaveId,
+    existingTunnel: Tunnel,
+    challenger: Tunnel,
+    peer: PeerIdentity,
+  ): void;
+  onClosed?(exclaveId: ExclaveId, tunnel: Tunnel, info: TunnelCloseInfo): void;
+}
+
+export interface HubServerOptions extends TunnelTimingOptions {
+  /** Host-owned handshake deadline: the kernel has no protocol-phase knowledge. */
+  handshakeTimeoutMs?: number;
+  listener: HubListener;
+  auth: HubAuthPort;
+  ops: HubOpsPort;
+  notify?: HubNotifyPort;
+  /**
+   * What to do when a new tunnel competes with a live one for the same
+   * exclave. A function lets the host decide per connection (for example,
+   * supersede a stale slot but reject a fresh one).
+   */
+  slotPolicy?:
+    | "evict-old"
+    | "reject-new"
+    | ((exclaveId: ExclaveId, existing: Tunnel) => "evict-old" | "reject-new");
+  /** `retryAfterMs` carried by the 4409 session-conflict close. Default 1000. */
+  rejectRetryAfterMs?: number;
+  /**
+   * Cap on accepted-but-not-started ops per connection: an OP arriving with
+   * the queue full gets a retryable `overloaded` error instead of queueing,
+   * so a slow port cannot grow the queue without limit (OOM).
+   * Default `max(16, maxInflight * 4)`, where `maxInflight` is the welcome value.
+   */
+  maxQueuedOps?: number;
+  writer?: WriterOptions;
+}
+
+/** One hub-side host: N concurrent tunnels, at most one admitted per exclave. */
+export interface HubServer {
+  readonly tunnels: ReadonlyMap<ExclaveId, Tunnel>;
+  getTunnel(exclaveId: ExclaveId): Tunnel | undefined;
+  /**
+   * Sends DRAIN on the admitted tunnel and moves it to `draining`. Returns
+   * false when the exclave has no admitted tunnel, the tunnel is not `ready`
+   * (already draining or closing), or the write failed.
+   */
+  drain(exclaveId: ExclaveId, drain: Omit<Drain, "type">): boolean;
+  listen(): Promise<void>;
+  close(code?: TunnelCloseCode, reason?: string): Promise<void>;
+}
+
+// Re-exported so hosts keep importing the deadline from this entrypoint
+// (`@muzzle/tunnel/hub`); the single source is `./types`.
+export { DEFAULT_HANDSHAKE_TIMEOUT_MS };
+
+const DEFAULT_REJECT_RETRY_AFTER_MS = 1000;
+
+/**
+ * Sends a BYE with the rejection code, then FIN. A code that cannot travel on
+ * the wire (1006), an unencodable reason, or a partial write falls back to
+ * terminate — a rejected peer must not be left waiting on a live socket.
+ */
+function rejectSocket(socket: ByteSocket, code: TunnelCloseCode, reason: string): void {
+  if (isWireCloseCode(code)) {
+    try {
+      const frame = encodeWireMessage(Bye.build({ code, reason }));
+      const written = socket.write(frame);
+      if (written === true || written === frame.length) {
+        socket.end();
+        return;
+      }
+    } catch {
+      // Fall through: an over-long reason or an already-dead socket.
+    }
+  }
+  socket.terminate();
+}
+
+/**
+ * The peer sent a message outside the current phase: the shared close shape of
+ * the read loop (1002 + `phase_violation:<TYPE>@<phase>`).
+ */
+function closePhaseViolation(tunnel: Tunnel, type: WireMessageType, phase: ProtocolPhase): void {
+  tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[type]}@${phase}`);
+}
+
+/** Unwrapped decision shapes of the auth port, for the per-message handlers. */
+type EnrollDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onEnroll"]>>>;
+type HelloDecision = Awaited<ReturnType<HubAuthPort["onHello"]>>;
+type AttestDecision = Awaited<ReturnType<HubAuthPort["onAttest"]>>;
+type RenewDecision = Awaited<ReturnType<NonNullable<HubAuthPort["onRenew"]>>>;
+
+export function createHubServer(options: HubServerOptions): HubServer {
+  const { listener, auth, ops, notify } = options;
+  const slotPolicy = options.slotPolicy ?? "evict-old";
+  const rejectRetryAfterMs = options.rejectRetryAfterMs ?? DEFAULT_REJECT_RETRY_AFTER_MS;
+  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+
+  let binding: { close(): Promise<void> } | null = null;
+  let listenPromise: Promise<void> | null = null;
+  let closed = false;
+  let closePromise: Promise<void> | null = null;
+
+  /** The registry: at most one admitted tunnel per exclave. */
+  const admitted = new Map<ExclaveId, Tunnel>();
+  /** Every live connection, handshaking or admitted. */
+  const connections = new Set<Tunnel>();
+  /**
+   * Per-connection protocol phase. The read loop owns it; `drain()` flips it
+   * from outside the loop, which is why it lives here instead of inside it.
+   */
+  const phases = new Map<Tunnel, { phase: ProtocolPhase }>();
+  /** Safety net for a peer that never answers DRAIN. */
+  const drainTimers = new Map<Tunnel, ReturnType<typeof setTimeout>>();
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  function listen(): Promise<void> {
+    if (listenPromise !== null) return listenPromise;
+    if (closed) return Promise.reject(new Error("hub server is closed"));
+    listenPromise = (async () => {
+      const bound = await listener.listen(handleAccepted);
+      if (closed) {
+        // The shutdown raced the listen: do not leak a live binding.
+        await bound.close();
+        return;
+      }
+      binding = bound;
+    })();
+    return listenPromise;
+  }
+
+  /** A host notification must never break the connection state machine. */
+  function notifyQuietly(fn: (() => void) | undefined): void {
+    try {
+      fn?.();
+    } catch {
+      // Notifications are observational; the tunnel state is already settled.
+    }
+  }
+
+  function close(code: TunnelCloseCode = 1001, reason = "server shutdown"): Promise<void> {
+    if (closePromise === null) {
+      closePromise = (async () => {
+        closed = true;
+        // Close the live tunnels first: each one writes its BYE before the
+        // listener stops, so a graceful shutdown reaches the peers instead of
+        // a bare FIN/terminate. New accepts are already rejected by `closed`.
+        const tunnels = [...connections];
+        for (const tunnel of tunnels) {
+          try {
+            tunnel.close(code, reason);
+          } catch {
+            // A tunnel that throws on close must not stall the shutdown.
+          }
+        }
+        await Promise.allSettled(tunnels.map((tunnel) => tunnel.closed));
+
+        const bound = binding;
+        binding = null;
+        if (bound !== null) {
+          try {
+            await bound.close();
+          } catch {
+            // A listener that fails to close must not stall the shutdown.
+          }
+        }
+        admitted.clear();
+      })();
+    }
+    return closePromise;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Acceptance
+  // ---------------------------------------------------------------------------
+
+  async function handleAccepted(accepted: AcceptedSocket): Promise<void> {
+    const { socket, peer } = accepted;
+    if (closed) {
+      // A late accept after the shutdown: nothing to admit.
+      socket.terminate();
+      return;
+    }
+    let resolved:
+      | { ok: true; exclaveId: ExclaveId | null }
+      | { ok: false; code: TunnelCloseCode; reason: string };
+    try {
+      resolved = await auth.resolvePeer(peer);
+    } catch {
+      rejectSocket(socket, 1011, "identity resolution failed");
+      return;
+    }
+    if (!resolved.ok) {
+      rejectSocket(socket, resolved.code, resolved.reason);
+      return;
+    }
+    if (closed) {
+      // The shutdown raced identity resolution: do not create a tunnel that
+      // the close snapshot has already missed.
+      socket.terminate();
+      return;
+    }
+    const exclaveId = resolved.exclaveId;
+    if (exclaveId === null && auth.onEnroll === undefined) {
+      // Unknown certificate without an enrollment path: zero-state close.
+      rejectSocket(socket, 4401, "enrollment not supported");
+      return;
+    }
+    let handle: ReturnType<typeof createTunnel>;
+    try {
+      handle = createTunnel({
+        socket,
+        closeTimeoutMs: options.closeTimeoutMs,
+        deadWindowMs: options.deadWindowMs,
+        heartbeatMs: options.heartbeatMs,
+        inboundQueueBytes: options.inboundQueueBytes,
+        writer: options.writer,
+      });
+      accepted.attach(handle.hooks);
+    } catch {
+      socket.terminate();
+      return;
+    }
+    connections.add(handle.tunnel);
+    void serve(handle.tunnel, peer, exclaveId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // One connection: handshake, phase enforcement, dispatch
+  // ---------------------------------------------------------------------------
+
+  async function serve(
+    tunnel: Tunnel,
+    peer: PeerIdentity,
+    exclaveId: ExclaveId | null,
+  ): Promise<void> {
+    const phaseState: { phase: ProtocolPhase } = { phase: "handshaking" };
+    phases.set(tunnel, phaseState);
+    const enrollOnly = exclaveId === null;
+
+    let welcomeSent = false;
+    /** Replaced by `welcome.limits.maxInflight` when the welcome is sent. */
+    let maxInflight = 1;
+    let admittedFlag = false;
+    let finished = false;
+    let inflight = 0;
+    /**
+     * Ops accepted in `ready` but not started yet because the inflight window
+     * is full. They are dispatched by `kickDispatcher`, independently of the
+     * read loop, so acks and renewals behind them are not blocked.
+     */
+    const opQueue: Op[] = [];
+    let dispatching = false;
+    /** Set once the peer answers DRAIN; the close then waits for every accepted op. */
+    let drainAcked = false;
+
+    const handshakeTimer = setTimeout(() => {
+      if (phaseState.phase === "handshaking") {
+        // Graceful: the peer should see the 4408 rather than a bare FIN.
+        tunnel.close(4408, "handshake timeout");
+      }
+    }, handshakeTimeoutMs);
+
+    /**
+     * Slot admission: at most one admitted tunnel per exclave, with the
+     * configured slot policy. Returns false when the new tunnel must lose the
+     * slot (reject-new); the caller then ends the read loop.
+     */
+    function admit(id: ExclaveId, ready: Ready): boolean {
+      // The tunnel may have died while the attest decision was pending: a dead
+      // tunnel must not take the slot (an eternal zombie session row), and an
+      // `onAdmitted` without a following `onClosed` would tell the same lie.
+      if (finished || tunnel.state !== "open") return false;
+      const old = admitted.get(id);
+      if (old !== undefined) {
+        let decision: "evict-old" | "reject-new";
+        try {
+          decision = typeof slotPolicy === "function" ? slotPolicy(id, old) : slotPolicy;
+        } catch {
+          tunnel.close(1011, "slot policy failed", { hard: true });
+          return false;
+        }
+        if (decision === "reject-new") {
+          tunnel.close(4409, "session_conflict", { retryAfterMs: rejectRetryAfterMs });
+          notifyQuietly(() => notify?.onConflict?.(id, old, tunnel, peer));
+          return false;
+        }
+        admitted.set(id, tunnel);
+        old.close(4410, "superseded");
+        notifyQuietly(() => notify?.onEvicted?.(id, old, tunnel));
+      } else {
+        admitted.set(id, tunnel);
+      }
+      admittedFlag = true;
+      clearTimeout(handshakeTimer);
+      tunnel.send(ready);
+      phaseState.phase = "ready";
+      notifyQuietly(() => notify?.onAdmitted?.(id, tunnel, ready, peer));
+      return true;
+    }
+
+    /**
+     * Starts queued ops while the inflight window has room; each completion
+     * re-kicks the dispatcher. This runs outside the read loop, so a slow op
+     * never blocks acks, renewals or a drain ack.
+     */
+    function kickDispatcher(id: ExclaveId): void {
+      if (dispatching) return;
+      dispatching = true;
+      try {
+        while (!finished && inflight < maxInflight && opQueue.length > 0) {
+          const op = opQueue.shift();
+          if (op === undefined) break;
+          inflight++;
+          void Promise.resolve()
+            .then(() => ops.onOp(id, tunnel, op))
+            .catch(() => {
+              tunnel.close(1011, "port failure", { hard: true });
+            })
+            .finally(() => {
+              inflight--;
+              closeIfDrained();
+              kickDispatcher(id);
+            });
+        }
+      } finally {
+        dispatching = false;
+      }
+    }
+
+    /**
+     * Closes the tunnel once the peer answered DRAIN and every op accepted
+     * before the drain has settled, so no RESULT is lost. The drain deadline
+     * timer stays armed as the safety net for a hung op; `cleanup` defuses it.
+     */
+    function closeIfDrained(): void {
+      if (!drainAcked || inflight > 0 || opQueue.length > 0) return;
+      tunnel.close(1000, "drained");
+    }
+
+    /** Runs exactly once, when the tunnel reaches its terminal close. */
+    function cleanup(info: TunnelCloseInfo): void {
+      if (finished) return;
+      finished = true;
+      connections.delete(tunnel);
+      phases.delete(tunnel);
+      clearTimeout(handshakeTimer);
+      opQueue.length = 0;
+      const drainTimer = drainTimers.get(tunnel);
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer);
+        drainTimers.delete(tunnel);
+      }
+      if (exclaveId !== null && admittedFlag) {
+        if (admitted.get(exclaveId) === tunnel) admitted.delete(exclaveId);
+        notifyQuietly(() => notify?.onClosed?.(exclaveId, tunnel, info));
+      }
+    }
+
+    void tunnel.closed.then(cleanup);
+
+    tunnel.start();
+
+    readLoop: for await (const msg of tunnel.listen()) {
+      if (enrollOnly && msg.type !== MESSAGE_TYPE.ENROLL) {
+        tunnel.close(1002, "enroll_only");
+        break;
+      }
+      if (msg.type === MESSAGE_TYPE.ENROLL) {
+        // ENROLL is the pre-hello alternative branch: handshaking only.
+        if (phaseState.phase !== "handshaking") {
+          closePhaseViolation(tunnel, msg.type, phaseState.phase);
+          break;
+        }
+        // The enroll-only connection (the check above rejected everything
+        // else) resolves its enrollment and closes; it is never admitted.
+        const onEnroll = auth.onEnroll;
+        if (!enrollOnly || onEnroll === undefined) {
+          tunnel.close(1002, "enroll_unexpected");
+          break;
+        }
+        let result: EnrollDecision;
+        try {
+          result = await onEnroll(peer, msg);
+        } catch {
+          tunnel.close(1011, "port failure", { hard: true });
+          break;
+        }
+        if (result.ok) {
+          tunnel.send(result.result);
+          tunnel.close(1000, "enrolled");
+        } else {
+          tunnel.send(
+            ErrorMessage.build({
+              opId: null,
+              code: result.errorCode,
+              message: result.reason,
+              retryable: false,
+            }),
+          );
+          tunnel.close(4401, result.reason);
+        }
+        break;
+      }
+      if (exclaveId === null) {
+        // Unreachable: an enroll-only connection only ever sees ENROLL, which
+        // was handled above. The narrowing keeps the switch null-free.
+        tunnel.close(1002, "enroll_only");
+        break;
+      }
+
+      switch (msg.type) {
+        case MESSAGE_TYPE.HELLO: {
+          // Handshaking only: a hello after admission is a phase violation.
+          if (phaseState.phase !== "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          if (welcomeSent) {
+            // One hello per connection: a second one would restart the
+            // handshake on a tunnel that already answered it.
+            tunnel.close(1002, "hello_after_welcome");
+            break readLoop;
+          }
+          let result: HelloDecision;
+          try {
+            result = await auth.onHello(exclaveId, msg, tunnel);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          // A tunnel that died while the port was deciding needs no welcome
+          // (nor refusal): nothing is left to admit it into.
+          if (finished || tunnel.state !== "open") break readLoop;
+          if (result.ok) {
+            welcomeSent = true;
+            maxInflight = result.welcome.limits.maxInflight;
+            if (!tunnel.send(result.welcome)) break readLoop;
+          } else {
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: result.errorCode,
+                message: result.reason,
+                retryable: result.retryable ?? result.retryAfterMs !== undefined,
+              }),
+            );
+            tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
+            break readLoop;
+          }
+          break;
+        }
+        case MESSAGE_TYPE.ATTEST: {
+          // Handshaking only, and only after the welcome: the attest answers it.
+          if (phaseState.phase !== "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          if (!welcomeSent) {
+            tunnel.close(1002, "attest_before_welcome");
+            break readLoop;
+          }
+          let result: AttestDecision;
+          try {
+            result = await auth.onAttest(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          if (result.ok) {
+            if (!admit(exclaveId, result.ready)) break readLoop;
+          } else {
+            // Same shape as an onHello refusal: the exclave learns a machine
+            // code before the BYE, even though onAttest has no errorCode.
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: "attest_rejected",
+                message: result.reason,
+                retryable: result.retryable ?? result.retryAfterMs !== undefined,
+              }),
+            );
+            tunnel.close(result.code, result.reason, { retryAfterMs: result.retryAfterMs });
+            break readLoop;
+          }
+          break;
+        }
+        case MESSAGE_TYPE.OP: {
+          // Ready/draining only: an op before admission is a phase violation.
+          if (phaseState.phase === "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          if (phaseState.phase === "draining") {
+            tunnel.send(
+              ErrorMessage.build({
+                opId: msg.opId,
+                code: "draining",
+                message: "tunnel is draining",
+                retryable: true,
+              }),
+            );
+            continue readLoop;
+          }
+          // Bounded queue: a peer faster than a slow port must not grow the
+          // queue without limit. `maxInflight` is already the welcome value
+          // here (an OP cannot arrive before READY). A free slot dispatches
+          // immediately, so `maxQueuedOps: 0` means "never queue", not
+          // "reject everything".
+          const queuedOpLimit = options.maxQueuedOps ?? Math.max(16, maxInflight * 4);
+          if (inflight >= maxInflight && opQueue.length >= queuedOpLimit) {
+            tunnel.send(
+              ErrorMessage.build({
+                opId: msg.opId,
+                code: "overloaded",
+                message: "op queue is full",
+                retryable: true,
+              }),
+            );
+            continue readLoop;
+          }
+          // Queue and return to reading immediately: acks and renewals behind
+          // this op must not wait for a slot. The dispatcher respects the
+          // inflight window and the accepted-in-ready rule: an op that arrived
+          // before the drain still runs even if the phase flipped meanwhile.
+          opQueue.push(msg);
+          kickDispatcher(exclaveId);
+          break;
+        }
+        case MESSAGE_TYPE.EVENT_ACK: {
+          // Ready/draining only: acks exist once the tunnel is admitted.
+          if (phaseState.phase === "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          try {
+            ops.onEventAck?.(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          break;
+        }
+        case MESSAGE_TYPE.DRAIN_ACK: {
+          // Ready/draining only, and an ack is only meaningful after this hub
+          // sent DRAIN; accepting it in ready would let a peer close a healthy
+          // tunnel.
+          if (phaseState.phase === "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          if (phaseState.phase !== "draining") {
+            tunnel.close(1002, "drain_ack_unexpected");
+            break readLoop;
+          }
+          try {
+            ops.onDrainAck?.(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          // The drain timer stays armed as the safety net for a hung op.
+          // The close itself is deferred until every op accepted before the
+          // drain has settled (their RESULTs must not be lost): keep reading,
+          // and the loop ends once `closeIfDrained` closes the tunnel.
+          drainAcked = true;
+          closeIfDrained();
+          break;
+        }
+        case MESSAGE_TYPE.RENEW: {
+          // Ready/draining only: a renewal needs an admitted tunnel to renew.
+          if (phaseState.phase === "handshaking") {
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
+            break readLoop;
+          }
+          if (phaseState.phase === "draining") {
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: "draining",
+                message: "tunnel is draining",
+                retryable: true,
+              }),
+            );
+            continue readLoop;
+          }
+          const onRenew = auth.onRenew;
+          if (onRenew === undefined) {
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: "renew_unsupported",
+                message: "renew not supported",
+                retryable: false,
+              }),
+            );
+            continue readLoop;
+          }
+          let result: RenewDecision;
+          try {
+            result = await onRenew(exclaveId, msg);
+          } catch {
+            tunnel.close(1011, "port failure", { hard: true });
+            break readLoop;
+          }
+          if (result.ok) {
+            tunnel.send(result.certNext);
+          } else {
+            tunnel.send(
+              ErrorMessage.build({
+                opId: null,
+                code: result.errorCode,
+                message: result.reason,
+                retryable: false,
+              }),
+            );
+          }
+          break;
+        }
+        default:
+          // Hub-to-exclave shapes (RESULT, EVENT, WELCOME, ...) never arrive
+          // on this side; this is the bug guard for anything else.
+          closePhaseViolation(tunnel, msg.type, phaseState.phase);
+          break readLoop;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Server surface
+  // ---------------------------------------------------------------------------
+
+  function drain(exclaveId: ExclaveId, drainMessage: Omit<Drain, "type">): boolean {
+    const tunnel = admitted.get(exclaveId);
+    if (tunnel === undefined) return false;
+    const phaseState = phases.get(tunnel);
+    // Drain is a one-way trip: only a ready tunnel can start it.
+    if (phaseState === undefined || phaseState.phase !== "ready") return false;
+    if (!tunnel.send(Drain.build(drainMessage))) return false;
+    phaseState.phase = "draining";
+    // A peer that keeps the socket alive but never acks must not hold the slot
+    // forever; the deadline is the same one the exclave was given.
+    drainTimers.set(
+      tunnel,
+      setTimeout(() => {
+        tunnel.close(1000, "drain deadline", { hard: true });
+      }, drainMessage.deadlineMs),
+    );
+    return true;
+  }
+
+  function getTunnel(exclaveId: ExclaveId): Tunnel | undefined {
+    return admitted.get(exclaveId);
+  }
+
+  return {
+    tunnels: admitted,
+    getTunnel,
+    drain,
+    listen,
+    close,
+  };
+}

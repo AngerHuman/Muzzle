@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import { openDatabase } from "../src/core/db";
 import type { ExclaveRecord } from "../src/features/exclaves";
-import { CLOSE_CODES } from "../src/features/hub/transport-tcp-exclave";
+import { CLOSE_CODES } from "../src/features/hub/close";
 import type { CloseReason } from "../src/features/hub/types";
 import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
@@ -18,6 +19,7 @@ import {
   connectWs,
   cookieHeaders,
   type ErrFrame,
+  isMessage,
   isType,
   type MockExclaveCredentials,
   makeTestServer,
@@ -25,6 +27,7 @@ import {
   openExclave,
   opResponse,
   sendOp,
+  TEST_OP_DEADLINE_MS,
   type TestContext,
   useTestServer,
   type WsConnection,
@@ -46,25 +49,19 @@ describe("exclave WebSocket", () => {
     const built = await ctx.buildMockExclave();
     const opened = await openExclave(ctx, built.credentials);
     const connection = opened.connection;
-    const welcome = opened.welcome as {
-      type: string;
-      sessionId: string;
-      exclaveId: string;
-      serverTime: string;
-      heartbeatIntervalMs: number;
-    };
+    const welcome = opened.welcome;
 
-    expect(welcome.type).toBe("welcome");
-    expect(welcome.exclaveId).toBe(built.exclave.id);
-    expect(welcome.heartbeatIntervalMs).toBe(30_000);
+    expect(welcome.type).toBe(MESSAGE_TYPE.WELCOME);
+    expect(welcome.heartbeatMs).toBe(30_000);
     expect(Number.isNaN(Date.parse(welcome.serverTime))).toBe(false);
 
-    connection.send({ type: "ping", ts: 42 });
-    const pong = await connection.waitFor<{ type: string; ts: number; serverTime: string }>(
-      (message) => isType(message, "pong"),
+    // Kernel-plane ping/pong: the hub answers a PING with a PONG echoing ts.
+    connection.send({ type: MESSAGE_TYPE.PING, ts: 42 });
+    const pong = await connection.waitFor<{ type: number; ts: number; echo: number }>((message) =>
+      isMessage(message, MESSAGE_TYPE.PONG),
     );
-    expect(pong.ts).toBe(42);
-    expect(Number.isNaN(Date.parse(pong.serverTime))).toBe(false);
+    expect(pong.echo).toBe(42);
+    expect(Number.isFinite(pong.ts)).toBe(true);
 
     const connectedList = (await (await ctx.api("/api/exclaves")).json()) as ExclaveRecord[];
     const connectedExclave = connectedList.find((exclave) => exclave.id === built.exclave.id);
@@ -119,7 +116,7 @@ describe("exclave WebSocket", () => {
   test("Authorization Bearer is accepted for exclave sockets", async () => {
     const built = await ctx.buildMockExclave();
     const { connection, welcome } = await openExclave(ctx, built.credentials);
-    expect(welcome.exclaveId).toBe(built.exclave.id);
+    expect(typeof welcome.sessionId).toBe("string");
     connection.close();
     await connection.closed;
   });
@@ -227,9 +224,9 @@ describe("exclave WebSocket", () => {
 
     const second = await closeCodeForExclave(ctx, built.credentials);
     expect(second.code).toBe(4409);
-    // The additive `stale_ms` lets a client rejected before `welcome` pace its
-    // retry from the operator-tuned window.
-    expect(second.reason).toBe(`session_conflict;stale_ms=${ctx.instance.config.sessionStaleMs}`);
+    // The v2 BYE carries the operator-tuned stale window as the structured
+    // `retryAfterMs` of the close frame, so the reason stays a plain label.
+    expect(second.reason).toBe("session_conflict");
 
     const conflict = await admin.waitFor<{
       type: string;
@@ -252,11 +249,11 @@ describe("exclave WebSocket", () => {
     expect(record.activeSessions).toBe(1);
 
     // The live session is untouched and still answers ping/pong.
-    first.send({ type: "ping", ts: 7 });
-    const pong = await first.waitFor<{ type: string; ts: number }>((message) =>
-      isType(message, "pong"),
+    first.send({ type: MESSAGE_TYPE.PING, ts: 7 });
+    const pong = await first.waitFor<{ type: number; echo: number }>((message) =>
+      isMessage(message, MESSAGE_TYPE.PONG),
     );
-    expect(pong.ts).toBe(7);
+    expect(pong.echo).toBe(7);
 
     first.close();
     await first.closed;
@@ -264,56 +261,64 @@ describe("exclave WebSocket", () => {
   });
 
   test("a stale live socket is displaced by a reconnect with 4410 superseded", async () => {
-    const admin = await connectAdmin(ctx);
+    // The v2 slot policy reads the kernel's last inbound frame as well, and
+    // `ageConnectionsForTest` backdates only the domain side: a short stale
+    // window plus a real idle period ages BOTH liveness sources.
+    const shortLived = await makeTestServer({ sessionStaleMs: 100 });
+    try {
+      await shortLived.login();
+      const admin = await connectAdmin(shortLived);
 
-    const built = await ctx.buildMockExclave();
-    const openedFirst = await openExclave(ctx, built.credentials);
-    const first = openedFirst.connection;
-    const welcome = openedFirst.welcome as { sessionId: string };
+      const built = await shortLived.buildMockExclave();
+      const openedFirst = await openExclave(shortLived, built.credentials);
+      const first = openedFirst.connection;
+      const welcome = openedFirst.welcome;
 
-    // Age the live connection beyond the stale window (in-process, no sleeps).
-    ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
+      await Bun.sleep(300);
 
-    const openedSecond = await openExclave(ctx, built.credentials);
-    const second = openedSecond.connection;
-    const newcomer = openedSecond.welcome as { sessionId: string };
-    expect(newcomer.sessionId).not.toBe(welcome.sessionId);
+      const openedSecond = await openExclave(shortLived, built.credentials);
+      const second = openedSecond.connection;
+      const newcomer = openedSecond.welcome;
+      expect(newcomer.sessionId).not.toBe(welcome.sessionId);
 
-    const displaced = await first.closed;
-    expect(displaced.code).toBe(4410);
-    expect(displaced.reason).toBe("superseded");
+      const displaced = await first.closed;
+      expect(displaced.code).toBe(4410);
+      expect(displaced.reason).toBe("superseded");
 
-    const disconnected = await admin.waitFor<{
-      type: string;
-      exclave: ExclaveRecord;
-      session: SessionRecord;
-    }>((message) => isType(message, "exclave.disconnected"));
-    expect(disconnected.session.id).toBe(welcome.sessionId);
-    expect(disconnected.session.closeReason).toBe("superseded");
+      const disconnected = await admin.waitFor<{
+        type: string;
+        exclave: ExclaveRecord;
+        session: SessionRecord;
+      }>((message) => isType(message, "exclave.disconnected"));
+      expect(disconnected.session.id).toBe(welcome.sessionId);
+      expect(disconnected.session.closeReason).toBe("superseded");
 
-    await waitFor(async () => {
-      const sessions = (await (
-        await ctx.api(`/api/exclaves/${built.exclave.id}/sessions`)
+      await waitFor(async () => {
+        const sessions = (await (
+          await shortLived.api(`/api/exclaves/${built.exclave.id}/sessions`)
+        ).json()) as SessionRecord[];
+        const old = sessions.find((item) => item.id === welcome.sessionId);
+        return old?.closeReason === "superseded" && Boolean(old?.disconnectedAt);
+      });
+
+      const active = (await (
+        await shortLived.api(`/api/sessions?exclaveId=${built.exclave.id}&active=true`)
       ).json()) as SessionRecord[];
-      const old = sessions.find((item) => item.id === welcome.sessionId);
-      return old?.closeReason === "superseded" && Boolean(old?.disconnectedAt);
-    });
+      expect(active).toHaveLength(1);
+      expect(active[0]?.id).toBe(newcomer.sessionId);
 
-    const active = (await (
-      await ctx.api(`/api/sessions?exclaveId=${built.exclave.id}&active=true`)
-    ).json()) as SessionRecord[];
-    expect(active).toHaveLength(1);
-    expect(active[0]?.id).toBe(newcomer.sessionId);
+      const list = (await (await shortLived.api("/api/exclaves")).json()) as ExclaveRecord[];
+      const record = list.find((exclave) => exclave.id === built.exclave.id);
+      expect(record?.activeSessions).toBe(1);
+      // A takeover of a silent socket is a reconnect, not an incident.
+      expect(record?.conflictCount).toBe(0);
 
-    const list = (await (await ctx.api("/api/exclaves")).json()) as ExclaveRecord[];
-    const record = list.find((exclave) => exclave.id === built.exclave.id);
-    expect(record?.activeSessions).toBe(1);
-    // A takeover of a silent socket is a reconnect, not an incident.
-    expect(record?.conflictCount).toBe(0);
-
-    second.close();
-    await second.closed;
-    admin.close();
+      second.close();
+      await second.closed;
+      admin.close();
+    } finally {
+      await shortLived.cleanup();
+    }
   });
 
   test("an immediate reconnect after a normal close gets welcome (no conflict)", async () => {
@@ -324,7 +329,7 @@ describe("exclave WebSocket", () => {
     await first.closed;
 
     const { connection: second, welcome } = await openExclave(ctx, built.credentials);
-    expect(welcome.type).toBe("welcome");
+    expect(welcome.type).toBe(MESSAGE_TYPE.WELCOME);
 
     second.close();
     await second.closed;
@@ -372,25 +377,16 @@ describe("exclave ops", () => {
     const built = await ctx.buildMockExclave();
     const opened = await openExclave(ctx, built.credentials);
     const connection = opened.connection;
-    const welcome = opened.welcome as {
-      protocolVersion: number;
-      limits: {
-        maxOpFrameBytes: number;
-        maxConcurrentOps: number;
-        opsPerWindow: number;
-        windowMs: number;
-        sessionStaleMs: number;
-      };
-      capabilities: string[];
-    };
+    const welcome = opened.welcome;
 
-    expect(welcome.protocolVersion).toBe(1);
+    expect(welcome.version).toBe(1);
     expect(welcome.limits).toEqual({
-      maxOpFrameBytes: ctx.instance.config.opsFrameBytes,
-      maxConcurrentOps: ctx.instance.config.opsMaxConcurrent,
+      maxBody: ctx.instance.config.opsFrameBytes,
+      maxInflight: ctx.instance.config.opsMaxConcurrent,
       opsPerWindow: ctx.instance.config.opsLimit,
       windowMs: ctx.instance.config.opsWindowMs,
-      sessionStaleMs: ctx.instance.config.sessionStaleMs,
+      sendWindowBytes: 0,
+      eventWindow: 0,
     });
     expect(welcome.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
 
@@ -404,7 +400,7 @@ describe("exclave ops", () => {
 
     // The table in secrets/ops.ts is the only source of both capabilities and
     // dispatch: a 4th method cannot be advertised without a handler entry.
-    expect([...(welcome.capabilities as string[])].sort()).toEqual([
+    expect([...welcome.capabilities].sort()).toEqual([
       "secrets.get",
       "secrets.inject",
       "secrets.list",
@@ -443,7 +439,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 1, "secrets.list");
     const frame = await opResponse<OkFrame>(connection, 1);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     const result = frame.result as {
       secrets: Array<{
         key: string;
@@ -516,7 +512,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 11, "secrets.get", { key });
     const frame = await opResponse<OkFrame>(connection, 11);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     expect(frame.result.value).toBe("plain-release-value");
 
     connection.close();
@@ -543,7 +539,7 @@ describe("exclave ops", () => {
     // The listing survives and flags the row instead of dying with server_error.
     sendOp(connection, 30, "secrets.list");
     const list = await opResponse<OkFrame>(connection, 30);
-    expect(list.type).toBe("ok");
+    expect(list.type).toBe(MESSAGE_TYPE.RESULT);
     const entry = (
       list.result as {
         secrets: Array<{ key: string; corrupt?: boolean; fields: Record<string, string> }>;
@@ -555,7 +551,7 @@ describe("exclave ops", () => {
     // Both reveal paths refuse on the unreadable payload - even with plain=1.
     sendOp(connection, 31, "secrets.get", { key: corruptKey });
     const denied = await opResponse<ErrFrame>(connection, 31);
-    expect(denied.type).toBe("err");
+    expect(denied.type).toBe(MESSAGE_TYPE.ERROR);
     expect(denied.code).toBe("server_error");
     expect(denied.details?.reason).toBe("data_corrupt");
     expect(JSON.stringify(denied)).not.toContain("corrupt-broken-value");
@@ -563,7 +559,7 @@ describe("exclave ops", () => {
     // The healthy neighbour still reveals; the socket stays alive throughout.
     sendOp(connection, 32, "secrets.get", { key: healthyKey });
     const ok = await opResponse<OkFrame>(connection, 32);
-    expect(ok.type).toBe("ok");
+    expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
     expect(ok.result.value).toBe("corrupt-healthy-value");
 
     connection.close();
@@ -579,7 +575,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 12, "secrets.get", { key });
     const frame = await opResponse<ErrFrame>(connection, 12);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("mode_forbidden");
     expect(frame.details?.mode).toBe("plain");
     expect(JSON.stringify(frame)).not.toContain("hidden-inject-only");
@@ -593,7 +589,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 13, "secrets.get", { key: "definitely_absent" });
     const frame = await opResponse<ErrFrame>(connection, 13);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("not_found");
 
     connection.close();
@@ -610,7 +606,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 21, "secrets.inject", { key, envVar: "TOKEN", command: "sh", args: ["-c"] });
     const frame = await opResponse<OkFrame>(connection, 21);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     expect(frame.result.value).toBe("inject-sh-value");
 
     connection.close();
@@ -627,7 +623,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 22, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
     const frame = await opResponse<ErrFrame>(connection, 22);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("bin_not_allowed");
     expect(frame.details?.command).toBe("curl");
     expect(JSON.stringify(frame)).not.toContain("inject-bin-gated");
@@ -650,7 +646,7 @@ describe("exclave ops", () => {
       command: "/opt/tools/anything",
     });
     const frame = await opResponse<OkFrame>(connection, 23);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     expect(frame.result.value).toBe("inject-open-value");
 
     connection.close();
@@ -683,8 +679,8 @@ describe("exclave ops", () => {
             (params.limit as number) > 512)) ||
         (params.offset !== undefined &&
           (!Number.isInteger(params.offset) || (params.offset as number) < 0));
-      expect(frame.type).toBe(invalid ? "err" : "ok");
-      if (frame.type === "err") {
+      expect(frame.type).toBe(invalid ? MESSAGE_TYPE.ERROR : MESSAGE_TYPE.RESULT);
+      if (frame.type === MESSAGE_TYPE.ERROR) {
         expect(frame.code).toBe("bad_request");
         return { total: -1, truncated: false, keys: [] };
       }
@@ -742,7 +738,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 24, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
     const frame = await opResponse<ErrFrame>(connection, 24);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("mode_forbidden");
     expect(frame.details?.mode).toBe("inject");
 
@@ -755,7 +751,7 @@ describe("exclave ops", () => {
 
     sendOp(connection, 31, "secrets.put", { key: "x" });
     const frame = await opResponse<ErrFrame>(connection, 31);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("unknown_op");
 
     // `secrets.rest` is M3: the method name is not in the M2 catalog either.
@@ -763,11 +759,11 @@ describe("exclave ops", () => {
     const rest = await opResponse<ErrFrame>(connection, 32);
     expect(rest.code).toBe("unknown_op");
 
-    connection.send({ type: "ping", ts: 55 });
-    const pong = await connection.waitFor<{ type: string; ts: number }>((message) =>
-      isType(message, "pong"),
+    connection.send({ type: MESSAGE_TYPE.PING, ts: 55 });
+    const pong = await connection.waitFor<{ type: number; echo: number }>((message) =>
+      isMessage(message, MESSAGE_TYPE.PONG),
     );
-    expect(pong.ts).toBe(55);
+    expect(pong.echo).toBe(55);
 
     connection.close();
     await connection.closed;
@@ -776,12 +772,28 @@ describe("exclave ops", () => {
   test("a malformed op is bad_request", async () => {
     const { connection } = await connectExclave(ctx);
 
-    connection.send({ type: "op", method: "secrets.list", params: {} });
-    const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
+    // The v2 wire cannot carry an op-less frame: the handler's admission
+    // answers a params-null op with bad_request, echoing its opId.
+    connection.send({
+      type: MESSAGE_TYPE.OP,
+      opId: 1,
+      method: "secrets.list",
+      params: null,
+      deadlineMs: TEST_OP_DEADLINE_MS,
+    });
+    const frame = await connection.waitFor<ErrFrame>((message) =>
+      isMessage(message, MESSAGE_TYPE.ERROR),
+    );
     expect(frame.code).toBe("bad_request");
-    expect(frame.opId).toBeNull();
+    expect(frame.opId).toBe(1);
 
-    connection.send({ type: "op", opId: 41, method: "secrets.get" });
+    connection.send({
+      type: MESSAGE_TYPE.OP,
+      opId: 41,
+      method: "secrets.get",
+      params: null,
+      deadlineMs: TEST_OP_DEADLINE_MS,
+    });
     const noParams = await opResponse<ErrFrame>(connection, 41);
     expect(noParams.code).toBe("bad_request");
 
@@ -797,33 +809,38 @@ describe("exclave ops", () => {
     }
 
     const limited = await connection.waitFor<ErrFrame>(
-      (message) => isType(message, "err") && (message as ErrFrame).code === "rate_limited",
+      (message) =>
+        isMessage(message, MESSAGE_TYPE.ERROR) && (message as ErrFrame).code === "rate_limited",
     );
     expect(typeof limited.details?.retryAfterMs).toBe("number");
     expect(Number(limited.details?.retryAfterMs)).toBeGreaterThan(0);
     expect(Number(limited.details?.retryAfterMs)).toBeLessThanOrEqual(10_000);
 
     await connection.waitFor(
-      (message) => isType(message, "err") && (message as ErrFrame).code === "rate_limited",
+      (message) =>
+        isMessage(message, MESSAGE_TYPE.ERROR) && (message as ErrFrame).code === "rate_limited",
     );
     // Drain: all 25 are answered and exactly 20 passed the window.
     const frames = await (async () => {
       const started = Date.now();
       while (Date.now() - started < 2_000) {
         const answered = connection.messages.filter(
-          (message) => isType(message, "ok") || isType(message, "err"),
+          (message) =>
+            isMessage(message, MESSAGE_TYPE.RESULT) || isMessage(message, MESSAGE_TYPE.ERROR),
         );
         if (answered.length >= 25) return answered;
         await Bun.sleep(5);
       }
       return connection.messages.filter(
-        (message) => isType(message, "ok") || isType(message, "err"),
+        (message) =>
+          isMessage(message, MESSAGE_TYPE.RESULT) || isMessage(message, MESSAGE_TYPE.ERROR),
       );
     })();
-    expect(frames.filter((message) => isType(message, "ok"))).toHaveLength(20);
+    expect(frames.filter((message) => isMessage(message, MESSAGE_TYPE.RESULT))).toHaveLength(20);
     expect(
       frames.filter(
-        (message) => isType(message, "err") && (message as ErrFrame).code === "rate_limited",
+        (message) =>
+          isMessage(message, MESSAGE_TYPE.ERROR) && (message as ErrFrame).code === "rate_limited",
       ),
     ).toHaveLength(5);
 
@@ -852,51 +869,64 @@ describe("exclave ops", () => {
   });
 
   test("an op from a superseded socket is ignored", async () => {
-    const built = await ctx.buildMockExclave();
-    const openedFirst = await openExclave(ctx, built.credentials);
-    const first = openedFirst.connection;
-    const oldWelcome = openedFirst.welcome as { sessionId: string };
-
-    ctx.instance.hub.ageConnectionsForTest(10 * 60_000);
-
-    const openedSecond = await openExclave(ctx, built.credentials);
-    const second = openedSecond.connection;
-    const newWelcome = openedSecond.welcome as { sessionId: string };
-    expect(newWelcome.sessionId).not.toBe(oldWelcome.sessionId);
-
+    // Short stale window + idle period: see the supersede test above.
+    const shortLived = await makeTestServer({ sessionStaleMs: 100 });
     try {
-      sendOp(first, 900, "secrets.list");
-    } catch {
-      // The displaced socket may already be gone; the invariant is "no reply".
+      await shortLived.login();
+      const built = await shortLived.buildMockExclave();
+      const openedFirst = await openExclave(shortLived, built.credentials);
+      const first = openedFirst.connection;
+      const oldWelcome = openedFirst.welcome;
+
+      await Bun.sleep(300);
+
+      const openedSecond = await openExclave(shortLived, built.credentials);
+      const second = openedSecond.connection;
+      const newWelcome = openedSecond.welcome;
+      expect(newWelcome.sessionId).not.toBe(oldWelcome.sessionId);
+
+      try {
+        sendOp(first, 900, "secrets.list");
+      } catch {
+        // The displaced socket may already be gone; the invariant is "no reply".
+      }
+      await Bun.sleep(120);
+      const firstAnswers = first.messages.filter(
+        (message) =>
+          isMessage(message, MESSAGE_TYPE.RESULT) || isMessage(message, MESSAGE_TYPE.ERROR),
+      );
+      expect(firstAnswers).toHaveLength(0);
+
+      sendOp(second, 901, "secrets.list");
+      const answer = await opResponse<OkFrame>(second, 901);
+      expect(answer.type).toBe(MESSAGE_TYPE.RESULT);
+
+      second.close();
+      await second.closed;
+    } finally {
+      await shortLived.cleanup();
     }
-    await Bun.sleep(120);
-    const firstAnswers = first.messages.filter(
-      (message) => isType(message, "ok") || isType(message, "err"),
-    );
-    expect(firstAnswers).toHaveLength(0);
-
-    sendOp(second, 901, "secrets.list");
-    const answer = await opResponse<OkFrame>(second, 901);
-    expect(answer.type).toBe("ok");
-
-    second.close();
-    await second.closed;
   });
 
-  test("an oversized frame is bad_request/too_large", async () => {
+  test("an oversized frame closes the tunnel", async () => {
     const { connection } = await connectExclave(ctx);
 
+    // Over the OP entry's 128 KiB body cap the client codec itself refuses to
+    // encode, so the frame travels raw; the hub's reader answers too_large
+    // with a hard close (no bye), and the client only observes the drop.
     const padding = "x".repeat(131_072);
-    connection.send({ type: "op", opId: 1, method: "secrets.list", params: { padding } });
+    connection.sendRaw(
+      JSON.stringify({
+        opId: 1,
+        method: "secrets.list",
+        params: { padding },
+        deadlineMs: TEST_OP_DEADLINE_MS,
+      }),
+      MESSAGE_TYPE.OP,
+    );
 
-    const frame = await connection.waitFor<ErrFrame>((message) => isType(message, "err"));
-    expect(frame.code).toBe("bad_request");
-    expect(frame.message).toBe("Malformed operation request.");
-    expect(frame.details?.reason).toBe("too_large");
-    expect(frame.details?.maxBytes).toBe(131_072);
-
-    connection.close();
-    await connection.closed;
+    const closed = await connection.closed;
+    expect(closed.code).toBe(1006);
   });
 });
 
@@ -1549,11 +1579,16 @@ describe("restart and persistence", () => {
 
       const { connection, welcome } = await openExclave(
         { instance, tcpPort: instance.exclaveTcpPort } as TestContext,
-        artifact.runtime,
+        // The artifact runtime carries no exclaveId; the handshake reconciles
+        // welcome.sessionId with the domain session row by it.
+        { ...artifact.runtime, exclaveId: built.exclave.id },
       );
       sessionId = String(welcome.sessionId);
 
-      // The socket must observe the graceful shutdown, not just the DB row.
+      // The socket must observe the graceful shutdown, not just the DB row:
+      // the DRAIN settles the tunnel first, so the BYE the peer sees is the
+      // kernel's drained farewell (the session row still records
+      // `server_shutdown` — see `closeReasonFor`).
       const closed = connection.closed;
       await instance.stop();
       socketClose = await closed;
@@ -1561,7 +1596,7 @@ describe("restart and persistence", () => {
       await instance.stop();
     }
 
-    expect(socketClose).toEqual({ code: 1001, reason: "server_shutdown" });
+    expect(socketClose).toEqual({ code: 1000, reason: "drained" });
 
     const db = openDatabase(options.dbPath);
     try {

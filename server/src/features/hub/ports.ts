@@ -50,7 +50,7 @@ export interface ExclaveTransportEvents {
   /** A pre-parse frame over the cap; the ops handler owns the error frame. */
   oversize(conn: ExclaveConnection, bytes: number): void;
   /** A liveness signal that is not a domain message (WS pong frames today). */
-  heartbeat(conn: ExclaveConnection): void;
+  heartbeat(conn: ExclaveConnection, at?: number): void;
   /** The adapter already mapped the observed close code to a reason. */
   closed(conn: ExclaveConnection, reason: CloseReason): void;
 }
@@ -84,4 +84,14 @@ export interface AdminNotifications {
   request(channel: AdminChannel, payload: Record<string, unknown>): void;
   broadcast(payload: AdminEvent): void;
   shutdown(): void;
+}
+
+/**
+ * Type guard for the hub's dual-sided heartbeat/subscribe surface: an exclave
+ * connection carries `identity`, an admin channel does not.
+ */
+export function isExclaveConnection(
+  peer: ExclaveConnection | AdminChannel,
+): peer is ExclaveConnection {
+  return "identity" in peer;
 }

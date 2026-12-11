@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { encodeWireMessage, MESSAGE_TYPE } from "@muzzle/wire";
 import { TcpApi } from "../../clients/basic/src/api/tcp";
 import { createExclaveSession, type ExclaveSession } from "../../clients/basic/src/exclave/session";
 import { generateSelfSignedCert } from "../src/core/tls";
 import {
   closeCodeForExclave,
   closeTrackedConnections,
+  isMessage,
+  makeHello,
   openExclave,
   trackConnection,
   useTestServer,
@@ -21,23 +24,26 @@ afterEach(async () => {
   await closeTrackedConnections();
 });
 
-describe("exclave mTLS TCP channel (muzzle-tcp-v1)", () => {
+describe("exclave mTLS TCP channel (muzzle-tcp-v2)", () => {
   test("valid client certificate completes the session and serves ops", async () => {
     const built = await ctx.buildMockExclave();
     const { connection, welcome } = await trackConnection2(openExclave(ctx, built.credentials));
 
-    expect(welcome.type).toBe("welcome");
-    expect(welcome.exclaveId).toBe(built.exclave.id);
+    expect(welcome.type).toBe(MESSAGE_TYPE.WELCOME);
+    expect(typeof welcome.sessionId).toBe("string");
 
-    connection.send({ type: "op", opId: 7, method: "secrets.list", params: {} });
-    const ok = await connection.waitFor<{ type: string; opId: number; result: unknown }>(
+    connection.send({
+      type: MESSAGE_TYPE.OP,
+      opId: 7,
+      method: "secrets.list",
+      params: {},
+      deadlineMs: 30_000,
+    });
+    const ok = await connection.waitFor<{ type: number; opId: number; result: unknown }>(
       (message) =>
-        typeof message === "object" &&
-        message !== null &&
-        (message as { type?: unknown }).type === "ok" &&
-        (message as { opId?: unknown }).opId === 7,
+        isMessage(message, MESSAGE_TYPE.RESULT) && (message as { opId?: unknown }).opId === 7,
     );
-    expect(ok.type).toBe("ok");
+    expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
     expect(Array.isArray((ok.result as { secrets?: unknown }).secrets)).toBe(true);
   });
 
@@ -75,23 +81,21 @@ describe("exclave mTLS TCP channel (muzzle-tcp-v1)", () => {
 
     const second = await closeCodeForExclave(ctx, built.credentials);
     expect(second.code).toBe(4409);
-    expect(second.reason).toBe(`session_conflict;stale_ms=${ctx.instance.config.sessionStaleMs}`);
+    expect(second.reason).toBe("session_conflict");
 
     // The live session is untouched.
-    first.send({ type: "ping", ts: 3 });
-    const pong = await first.waitFor<{ type: string; ts: number }>(
-      (message) =>
-        typeof message === "object" &&
-        message !== null &&
-        (message as { type?: unknown }).type === "pong",
+    first.send({ type: MESSAGE_TYPE.PING, ts: 3 });
+    const pong = await first.waitFor<{ type: number; ts: number; echo: number }>((message) =>
+      isMessage(message, MESSAGE_TYPE.PONG),
     );
-    expect(pong.ts).toBe(3);
+    expect(pong.echo).toBe(3);
   });
 
-  test("the wire carries binary frames, not JSON text", async () => {
+  test("the wire carries binary v2 frames, not JSON text", async () => {
     const built = await ctx.buildMockExclave();
-    // Raw TLS-level peek: inspect the first bytes the server sends — a binary
-    // frame header `uint32BE len | uint8 type | …`, never `{"type":...`.
+    // Raw TLS-level peek: send a HELLO and inspect the first bytes the server
+    // answers — a 10-byte v2 frame header (`MZ2\0` magic, version, type,
+    // bodyLen), never `{"type":...`.
     const firstChunk = await new Promise<Buffer>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("no data")), 2_000);
       Bun.connect({
@@ -105,6 +109,9 @@ describe("exclave mTLS TCP channel (muzzle-tcp-v1)", () => {
           rejectUnauthorized: true,
         },
         socket: {
+          open(socket) {
+            socket.write(encodeWireMessage(makeHello()));
+          },
           data(socket, chunk) {
             clearTimeout(timer);
             resolve(chunk);
@@ -118,11 +125,12 @@ describe("exclave mTLS TCP channel (muzzle-tcp-v1)", () => {
       }).catch(reject);
     });
 
-    expect(firstChunk.length).toBeGreaterThanOrEqual(5);
+    expect(firstChunk.length).toBeGreaterThanOrEqual(10);
     expect(firstChunk[0]).not.toBe(0x7b); // '{' would mean cleartext JSON
-    const bodyLen = firstChunk.readUInt32BE(0);
-    expect(bodyLen).toBe(firstChunk.length - 4);
-    expect(firstChunk.readUInt8(4)).toBe(0x01); // FRAME_WELCOME
+    expect([...firstChunk.subarray(0, 4)]).toEqual([0x4d, 0x5a, 0x32, 0x00]); // "MZ2\0" magic
+    expect(firstChunk[4]).toBe(2); // wire version
+    expect(firstChunk[5]).toBe(MESSAGE_TYPE.WELCOME);
+    expect(firstChunk.readUInt32BE(6)).toBe(firstChunk.length - 10);
   });
 
   test("ExclaveSession + TcpApi complete ops over mTLS and a rogue server pin is terminal 4402", async () => {

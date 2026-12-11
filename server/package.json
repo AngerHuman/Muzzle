@@ -8,6 +8,8 @@
   },
   "dependencies": {
     "@muzzle/protocol": "workspace:*",
-    "@muzzle/validator": "workspace:*"
+    "@muzzle/tunnel": "workspace:*",
+    "@muzzle/validator": "workspace:*",
+    "@muzzle/wire": "workspace:*"
   }
 }
