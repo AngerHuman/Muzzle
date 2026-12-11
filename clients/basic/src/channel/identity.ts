@@ -1,15 +1,11 @@
+import { X509Certificate } from "node:crypto";
 import type { CertPins } from "@muzzle/protocol/x509";
-import {
-  normalizeFingerprint,
-  pinsHashOfFingerprints,
-  spkiPinOfCertificate,
-  tlsSigalgsForCerts,
-} from "@muzzle/protocol/x509";
+import { tlsSigalgsForCerts } from "@muzzle/protocol/x509";
 
 /**
  * Server identity material, derived once per session from the embedded
- * certificate pins. Nothing here touches a socket except `serverCertMatches`,
- * which is the per-connection check.
+ * certificate pins. Nothing here touches a socket: the per-connection pin
+ * check lives in the dialer (`@muzzle/tunnel/bun`).
  */
 
 /**
@@ -31,14 +27,6 @@ export function serverSpkiPins(pins: CertPins[]): Set<string> {
 }
 
 /**
- * sha256 over the sorted fingerprints of every pinned cert — the rotation-gate
- * attestation the binary sends in a `pins` frame after each `welcome`.
- */
-export function pinsHash(fingerprints: string[]): string {
-  return pinsHashOfFingerprints(fingerprints);
-}
-
-/**
  * sigalgs override when ML-DSA-65 is used on either side; else undefined. Bun
  * 1.4.5 omits `mldsa65` from its default `signature_algorithms`, so an ML-DSA
  * pin or client cert requires the explicit list.
@@ -48,21 +36,23 @@ export function sigalgs(certs: string[]): string | undefined {
 }
 
 /**
- * Server identity is pinned on every open by certificate fingerprint AND by
- * SPKI pin (RFC 7469): a certificate reissued with the same key still matches
- * its SPKI pin, so that rotation does not require rebuilding every binary.
+ * The subject CN of a certificate, or null.
  */
-export function serverCertMatches(
-  socket: Bun.Socket<undefined>,
-  trustedFingerprints: Set<string>,
-  trustedSpkiPins: Set<string>,
-): boolean {
+function commonName(cert: X509Certificate): string | null {
+  const match = /(?:^|,\s*)CN=([^,\n]+)/.exec(cert.subject);
+  const cn = match?.[1]?.trim();
+  return cn === undefined || cn === "" ? null : cn;
+}
+
+/**
+ * The CN of the client certificate — the exclave id the server minted it for
+ * (`ex_…`). The HELLO `agentId` defaults to it; null when the certificate
+ * does not parse or carries no CN.
+ */
+export function clientCertCn(clientCert: string): string | null {
   try {
-    const peer = socket.getPeerX509Certificate();
-    if (!peer) return false;
-    if (trustedFingerprints.has(normalizeFingerprint(peer.fingerprint256))) return true;
-    return trustedSpkiPins.has(spkiPinOfCertificate(peer));
+    return commonName(new X509Certificate(clientCert));
   } catch {
-    return false;
+    return null;
   }
 }

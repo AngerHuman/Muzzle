@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
+import { getMessageEntry, MESSAGE_TYPE, type Op } from "@muzzle/wire";
 import { insertBindingRow } from "../src/features/external/repository";
 import type { ExclaveOpsDescriptor } from "../src/features/hub";
 import { insertPolicyRow } from "../src/features/secrets";
@@ -15,11 +16,12 @@ import {
   closeTrackedConnections,
   connectExclave,
   type ErrFrame,
-  isType,
+  isMessage,
   type OkFrame,
   opResponse,
   sendOp,
   type TcpConnection,
+  TEST_OP_DEADLINE_MS,
   trackConnection,
   useTestServer,
 } from "./helpers";
@@ -77,6 +79,8 @@ interface ContractExpect {
   noValue?: boolean;
   ignored?: boolean;
   socketAlive?: boolean;
+  /** A frame the wire rejects: the tunnel closes and the client observes its local 1006 (a hard close carries no bye). */
+  closeCode?: number;
 }
 
 interface ContractVector {
@@ -125,22 +129,60 @@ function assertSubset(actual: unknown, expected: unknown, path: string): void {
   }
 }
 
-function buildFrame(vector: ContractVector, index: number): string {
+/**
+ * An unassigned optional-range type: the frame reader skips such a frame by
+ * length without decoding it — the v2 counterpart of an ignored v1 frame.
+ */
+const SKIPPED_EXTENSION_TYPE = 0xee;
+
+/** The OP entry's body cap; an over-cap body is sent raw (the client codec refuses to encode it). */
+const OP_BODY_MAX_BYTES = getMessageEntry(MESSAGE_TYPE.OP)?.maxBody ?? 0;
+
+/** The v2 OP body a vector carries: the `missing` field is simply absent. */
+function opBody(vector: ContractVector, index: number): Record<string, unknown> {
   const { send } = vector;
-  if (send.raw !== undefined) return send.raw;
-
-  const frame: Record<string, unknown> = { type: "op" };
-  const opId = send.opId === undefined ? undefined : send.opId + index;
-
-  if (send.missing !== "opId" && opId !== undefined) frame.opId = opId;
-  if (send.missing !== "method" && send.method !== undefined) frame.method = send.method;
+  const body: Record<string, unknown> = { deadlineMs: TEST_OP_DEADLINE_MS };
+  if (send.missing !== "opId" && send.opId !== undefined) body.opId = send.opId + index;
+  if (send.missing !== "method" && send.method !== undefined) body.method = send.method;
   if (send.missing !== "params") {
     const params: Record<string, unknown> = { ...(send.params ?? {}) };
     if (send.pad !== undefined) params.pad = "x".repeat(send.pad);
-    frame.params = params;
+    body.params = params;
   }
+  return body;
+}
 
-  return JSON.stringify(frame);
+/** Sends one vector frame: a raw frame, an incomplete/over-cap OP, or a typed OP. */
+function sendVectorFrame(connection: TcpConnection, vector: ContractVector, index: number): void {
+  const { send } = vector;
+  if (send.raw !== undefined) {
+    connection.sendRaw(send.raw, SKIPPED_EXTENSION_TYPE);
+    return;
+  }
+  const body = opBody(vector, index);
+  const text = JSON.stringify(body);
+  if (send.missing !== undefined || Buffer.byteLength(text, "utf8") > OP_BODY_MAX_BYTES) {
+    // The wire rejects an incomplete frame (bad_schema) or an over-cap body
+    // (too_large) with a close, never with an op response.
+    connection.sendRaw(text, MESSAGE_TYPE.OP);
+    return;
+  }
+  const message: Op = {
+    type: MESSAGE_TYPE.OP,
+    opId: (send.opId ?? 1) + index,
+    method: send.method ?? "",
+    params: body.params,
+    deadlineMs: TEST_OP_DEADLINE_MS,
+  };
+  connection.send(message);
+}
+
+async function pingPong(connection: TcpConnection, ts: number): Promise<void> {
+  connection.send({ type: MESSAGE_TYPE.PING, ts });
+  await connection.waitFor(
+    (message) =>
+      isMessage(message, MESSAGE_TYPE.PONG) && (message as { echo?: unknown }).echo === ts,
+  );
 }
 
 function expectedOpId(vector: ContractVector, index: number, repeat: number): number | null {
@@ -152,23 +194,16 @@ function expectedOpId(vector: ContractVector, index: number, repeat: number): nu
   return vector.send.opId ?? null;
 }
 
-async function pingPong(connection: TcpConnection, ts: number): Promise<void> {
-  connection.send({ type: "ping", ts });
-  await connection.waitFor(
-    (message) => isType(message, "pong") && (message as { ts?: unknown }).ts === ts,
-  );
-}
-
 function checkResponse(vector: ContractVector, response: unknown, path: string): void {
   const expected = vector.expect;
 
   if (expected.type === "ok") {
-    expect((response as OkFrame).type, `${path}.type`).toBe("ok");
+    expect((response as OkFrame).type, `${path}.type`).toBe(MESSAGE_TYPE.RESULT);
     if (expected.result !== undefined) {
       assertSubset((response as OkFrame).result, expected.result, `${path}.result`);
     }
   } else {
-    expect((response as ErrFrame).type, `${path}.type`).toBe("err");
+    expect((response as ErrFrame).type, `${path}.type`).toBe(MESSAGE_TYPE.ERROR);
     if (expected.code !== undefined) {
       expect((response as ErrFrame).code, `${path}.code`).toBe(expected.code);
     }
@@ -187,7 +222,7 @@ function checkResponse(vector: ContractVector, response: unknown, path: string):
         expect(payload, `${path} must not carry a value`).not.toContain(plaintext);
       }
     }
-    if ((response as OkFrame).type === "ok") {
+    if ((response as OkFrame).type === MESSAGE_TYPE.RESULT) {
       const result = (response as OkFrame).result;
       expect(
         typeof result === "object" && result !== null && Object.hasOwn(result, "value"),
@@ -253,10 +288,11 @@ async function runVector(vector: ContractVector): Promise<void> {
 
   const repeat = vector.send.repeat ?? 1;
   let response: unknown;
+  const closesInsteadOfAnswering = vector.expect.socketAlive === false;
 
   for (let index = 0; index < repeat; index += 1) {
-    connection.sendRaw(buildFrame(vector, index));
-    if (vector.expect.ignored) continue;
+    sendVectorFrame(connection, vector, index);
+    if (vector.expect.ignored || closesInsteadOfAnswering) continue;
     response = await opResponse(connection, expectedOpId(vector, index, repeat));
   }
 
@@ -265,9 +301,20 @@ async function runVector(vector: ContractVector): Promise<void> {
     // answer would necessarily arrive before the pong.
     await pingPong(connection, 7);
     const answered = connection.messages.filter(
-      (message) => isType(message, "ok") || isType(message, "err"),
+      (message) =>
+        isMessage(message, MESSAGE_TYPE.RESULT) || isMessage(message, MESSAGE_TYPE.ERROR),
     );
     expect(answered, `${vector.id} produced a response`).toHaveLength(0);
+    return;
+  }
+
+  if (closesInsteadOfAnswering) {
+    // The wire rejects the frame before the handler answers, so the tunnel
+    // closes instead; a hard close carries no bye (the client observes 1006).
+    const closed = await connection.closed;
+    if (vector.expect.closeCode !== undefined) {
+      expect(closed.code, `${vector.id} close code`).toBe(vector.expect.closeCode);
+    }
     return;
   }
 

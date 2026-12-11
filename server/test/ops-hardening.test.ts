@@ -1,15 +1,17 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import {
   closeTrackedConnections,
   type ErrFrame,
-  isType,
+  isMessage,
   type OkFrame,
   connectExclave as openTestExclave,
   opResponse,
   sendOp,
   type TcpConnection,
+  TEST_OP_DEADLINE_MS,
   type TestContext,
   trackConnection,
   useTestServer,
@@ -44,7 +46,9 @@ async function connectExclave(): Promise<TcpConnection> {
 }
 
 function errFrames(connection: TcpConnection): ErrFrame[] {
-  return connection.messages.filter((message): message is ErrFrame => isType(message, "err"));
+  return connection.messages.filter((message): message is ErrFrame =>
+    isMessage(message, MESSAGE_TYPE.ERROR),
+  );
 }
 
 function updateSecretRow(dbPath: string, key: string, column: string, value: string): void {
@@ -65,19 +69,24 @@ describe("ops admission hardening", () => {
     const connection = await connectExclave();
 
     for (let index = 0; index < 3; index += 1) {
-      // No opId: malformed, but still charged against the window.
-      connection.send({ type: "op", method: "secrets.list", params: {} });
+      // `params: null` is malformed for the handler, but the frame is still
+      // charged against the window (the rate gate runs before admission).
+      connection.send({
+        type: MESSAGE_TYPE.OP,
+        opId: index + 1,
+        method: "secrets.list",
+        params: null,
+        deadlineMs: TEST_OP_DEADLINE_MS,
+      });
     }
 
     await waitFor(
-      () =>
-        errFrames(connection).filter((frame) => frame.opId === null && frame.code === "bad_request")
-          .length === 3,
+      () => errFrames(connection).filter((frame) => frame.code === "bad_request").length === 3,
     );
 
-    sendOp(connection, 1, "secrets.list");
-    const frame = await opResponse<ErrFrame>(connection, 1);
-    expect(frame.type).toBe("err");
+    sendOp(connection, 4, "secrets.list");
+    const frame = await opResponse<ErrFrame>(connection, 4);
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("rate_limited");
     expect(typeof frame.details?.retryAfterMs).toBe("number");
   });
@@ -94,7 +103,7 @@ describe("ops admission hardening", () => {
     sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
 
     const frame = await opResponse<ErrFrame>(connection, 1);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("server_error");
     expect(frame.details?.reason).toBe("scope_corrupt");
     expect(frame.details?.scope).toBe("bins");
@@ -114,7 +123,7 @@ describe("ops admission hardening", () => {
     sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
 
     const frame = await opResponse<OkFrame>(connection, 1);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     expect(frame.result.value).toBe("spaced-empty-value");
   });
 
@@ -133,7 +142,7 @@ describe("ops admission hardening", () => {
     });
 
     const frame = await opResponse<ErrFrame>(connection, 1);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("bin_not_allowed");
     expect(frame.details?.command).toBe("/tmp/evil/sh");
     expect(JSON.stringify(frame)).not.toContain("path-command-value");
@@ -174,7 +183,7 @@ describe("ops admission hardening", () => {
 
     sendOp(connection, 1, "secrets.get", { key: `  ${key}  ` });
     const frame = await opResponse<OkFrame>(connection, 1);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     expect(frame.result.value).toBe("trim-parity-value");
   });
 
@@ -188,7 +197,7 @@ describe("ops admission hardening", () => {
 
     sendOp(connection, 1, "secrets.list", {});
     const frame = await opResponse<OkFrame>(connection, 1);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
 
     const listing = frame.result as { secrets?: Array<Record<string, unknown>> };
     const entry = (listing.secrets ?? []).find((item) => item.key === key);

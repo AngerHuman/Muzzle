@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { AdminEvent } from "@muzzle/protocol";
 import type { ServerConfig } from "../../core/config";
 import type { ExclavePresence, ExclaveRecord, PresenceSource } from "../exclaves";
+import type { OpLogRecord } from "../logs";
 import { closeAllOpenSessions } from "../sessions";
 import { AdminBus } from "./admin-bus";
 import type { AdminReqId } from "./admin-requests";
@@ -85,6 +86,11 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
   broadcast(payload: AdminEvent): void {
     this.adminBus.broadcast(payload);
+  }
+
+  /** Live log tail: only admin channels whose filter matches receive it. */
+  broadcastLogEntry(entry: OpLogRecord): void {
+    this.adminBus.broadcastLogEntry(entry);
   }
 
   shutdown(): void {

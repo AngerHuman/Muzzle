@@ -1,21 +1,23 @@
-import type { FrameParser } from "@muzzle/protocol/frame";
+import type { ExclaveOutboundMessage } from "@muzzle/tunnel/exclave";
+import type { Drain, ErrorMessage, Event, OpResult } from "@muzzle/wire";
 
 /**
- * Exclave session over the Muzzle TCP contract (`docs/protocol-v1.md`,
- * `muzzle-tcp-v1`): a direct TLS connection to the server's dedicated exclave
+ * Exclave session over the Muzzle TCP contract (`docs/design/muzzle-tunnel.md`,
+ * `muzzle-tcp-v2`): a direct TLS connection to the server's dedicated exclave
  * port with mutual authentication — the binary presents its embedded
  * self-signed client certificate, and the server certificate is pinned
- * (embedded as the only trust anchor): a MITM/rogue server fails the
- * per-connection fingerprint check in `open` and lands in terminal `4402`.
+ * (embedded as the only trust anchor): a MITM/rogue server fails the dialer's
+ * fingerprint/SPKI check and lands in terminal `4402`.
  *
  * Server identity is deliberately name-agnostic: the anchor is the certificate
  * itself, not the hostname it is dialed by, so a binary works unchanged over
  * `http://muzzle`, a MagicDNS name or a bare IP. Chain/hostname verification
- * (`rejectUnauthorized`) is therefore off — see `connect` in `socket.ts`.
+ * is off — the pin is stricter than CA+hostname verification.
  *
- * This module holds the contract types and the mutable session shape only; the
- * implementation is split into limits/state/identity/close/heartbeat/
- * reconnect/wire/socket and assembled by `assemble.ts`.
+ * The transport (dial, TLS pin, framing, keepalive, reconnect) is the v2
+ * tunnel kernel (`@muzzle/tunnel`); this module holds the façade contract,
+ * the HELLO/ATTEST identity knobs and the close-code vocabulary only. The
+ * assembly lives in `assemble.ts`.
  */
 
 export type ExclaveSessionState = "connecting" | "ready" | "backoff" | "terminal" | "closed";
@@ -26,38 +28,41 @@ export interface ExclaveSessionStateChange {
   closeCode?: number;
 }
 
-/** Server-advertised ops limits (docs/protocol-v1.md); defaults mirror the server. */
+/**
+ * Server-advertised ops limits (`welcome.limits`), mapped from the v2 names
+ * (`maxBody`/`maxInflight`) onto the client's v1 vocabulary; defaults mirror
+ * the server.
+ */
 export interface ExclaveLimits {
+  /** `welcome.limits.maxBody`: the largest op body the hub accepts. */
   maxOpFrameBytes: number;
+  /** `welcome.limits.maxInflight`: concurrent ops the hub dispatches at once. */
   maxConcurrentOps: number;
   opsPerWindow: number;
   windowMs: number;
-  sessionStaleMs: number;
 }
 
-export interface ExclaveSession {
-  state(): ExclaveSessionState;
-  /** `sessionId` from the last `welcome`; null before the first one. */
-  sessionId(): string | null;
-  isReady(): boolean;
-  /** Ops protocol version from `welcome`; null on pre-ops servers. */
-  protocolVersion(): number | null;
-  /** Methods advertised by `welcome.capabilities`; empty on pre-ops servers. */
-  capabilities(): string[];
-  /** Limits from the last `welcome`, or the server defaults before one arrives. */
-  limits(): ExclaveLimits;
-  /** True when the server advertised the M2 ops protocol. */
-  hasSecretsProtocol(): boolean;
-  /** Sends a JSON payload as one binary frame; false when the socket is gone. */
-  send(payload: unknown): boolean;
-  /** Writes an already-encoded frame (encodeFrame output); false when the socket is gone. */
-  sendWire(wire: Buffer): boolean;
-  /** Calls `callback` for every parsed JSON message from the server. */
-  onMessage(callback: (payload: Record<string, unknown>) => void): void;
-  /** Calls `callback` on every state transition. */
-  onStateChange(callback: (change: ExclaveSessionStateChange) => void): void;
-  /** Stops retries and closes the current socket; final state "closed". */
-  stop(): void;
+/** The op answers delivered to `onMessage` subscribers: a RESULT or an ERROR. */
+export type ExclaveOpAnswer = OpResult | ErrorMessage;
+
+/** v2 HELLO/ATTEST identity; every field has a sensible default in `assemble.ts`. */
+export interface ExclaveIdentityOptions {
+  /** HELLO `tenant`; the hub ignores it today. */
+  tenant?: string;
+  /** HELLO `agentId`; defaults to the client certificate's CN (the exclave id). */
+  agentId?: string;
+  /** HELLO `instanceId`; a fresh UUID per session by default. */
+  instanceId?: string;
+  /** HELLO `bootId`; a fresh UUID per session by default. */
+  bootId?: string;
+  /** ATTEST `binaryVersion`; the MCP serverInfo version by default. */
+  binaryVersion?: string;
+  /** HELLO `capabilities`; empty by default (the hub ignores them). */
+  capabilities?: string[];
+  /** ATTEST `posture` — the reserved sudo hook; empty by default. */
+  posture?: Record<string, unknown>;
+  /** ATTEST `inventory`; absent by default. */
+  inventory?: unknown;
 }
 
 export interface ExclaveSessionOptions {
@@ -70,117 +75,65 @@ export interface ExclaveSessionOptions {
   clientKey: string;
   /** Primary server TLS certificate (PEM), pinned as a trust anchor. */
   serverCert: string;
-  /** All trusted server certs (PEM); any fingerprint256 match is accepted. Defaults to `[serverCert]`. */
+  /** All trusted server certs (PEM); any fingerprint/SPKI match is accepted. Defaults to `[serverCert]`. */
   serverCerts?: string[];
-  /** Called before every reconnect; defaults to 1 s doubling, capped at 30 s. */
+  /** Called before every transient reconnect; defaults to 1 s doubling, capped at 30 s. */
   backoff?: () => number;
   /**
-   * Wait applied after a `4409` before reconnecting. Defaults to the stale
-   * window advertised in `welcome` (or carried by the bye reason when no
-   * welcome was ever received) plus `500..750 ms` of jitter.
+   * Wait applied after a `4409` before reconnecting. Wins over the bye's
+   * `retryAfterMs` and the stale-window fallbacks.
    */
   staleDelayMs?: number;
   /**
-   * Watchdog from dialing until the first server response bytes. Covers both
-   * a hanging `connect` and a TCP-established socket whose TLS handshake
-   * never completes — both would otherwise leave the session in
-   * `connecting` forever with zero diagnostics. Defaults to 15 s.
+   * The attempt deadline: from dialing until the handshake completes
+   * (HELLO → WELCOME → ATTEST → READY). A stalled dial or handshake is
+   * retried with a diagnostic instead of hanging in `connecting` forever.
+   * Defaults to 15 s (the v1 `welcomeTimeoutMs`).
    */
   welcomeTimeoutMs?: number;
   /** Diagnostics sink; defaults to stderr. */
   log?: (message: string) => void;
+  /** v2 HELLO/ATTEST identity overrides. */
+  identity?: ExclaveIdentityOptions;
+  /** Kernel keepalive interval; the kernel's own ping/pong plane (default 15 s). */
+  heartbeatMs?: number;
+  /** Kernel graceful-close grace period (kernel default 5 s). */
+  closeTimeoutMs?: number;
+  /** Kernel no-inbound-bytes window (kernel default 45 s). */
+  deadWindowMs?: number;
+  /** Kernel inbound queue cap (kernel default ~8 MiB). */
+  inboundQueueBytes?: number;
 }
 
-type TcpSocket = Bun.Socket<undefined>;
-
-/** Immutable per-session inputs, resolved once in `createExclaveSession`. */
-export interface SessionRuntime {
-  host: string;
-  tcpPort: number;
-  clientCert: string;
-  clientKey: string;
-  /** All trusted server certs (PEM); used as the `ca` bundle for the handshake. */
-  serverCerts: string[];
-  /** The `ca` bundle built once from `serverCerts` (rebuilt per connect otherwise). */
-  caBundle: string;
-  /** sha256 fingerprints of every pinned server certificate (hex, normalized). */
-  serverCertFingerprints: Set<string>;
-  /** RFC 7469 SPKI pins (`sha256/<base64>`) of every pinned server cert. */
-  serverSpkiPins: Set<string>;
+export interface ExclaveSession {
+  state(): ExclaveSessionState;
+  /** `sessionId` from the last `welcome`; null before the first one. */
+  sessionId(): string | null;
+  isReady(): boolean;
+  /** Ops protocol version from `welcome`; null before the first one. */
+  protocolVersion(): number | null;
+  /** Methods advertised by `welcome.capabilities`; empty before the first one. */
+  capabilities(): string[];
+  /** Limits from the last `welcome`, or the server defaults before one arrives. */
+  limits(): ExclaveLimits;
+  /** True when the server advertised the M2 ops protocol. */
+  hasSecretsProtocol(): boolean;
+  /** Sends one v2 outbound message on the live tunnel; false when there is none. */
+  send(message: ExclaveOutboundMessage): boolean;
+  /** Calls `callback` for every op answer (RESULT/ERROR) from the server. */
+  onMessage(callback: (message: ExclaveOpAnswer) => void): void;
+  /** Calls `callback` for every server EVENT; the session answers with EVENT_ACK. */
+  onEvent(callback: (event: Event) => void): void;
+  /** Calls `callback` for every server DRAIN; the session answers with DRAIN_ACK. */
+  onDrain(callback: (drain: Drain) => void): void;
+  /** Calls `callback` on every state transition. */
+  onStateChange(callback: (change: ExclaveSessionStateChange) => void): void;
   /**
-   * sha256 over the sorted fingerprints of every pinned server cert, reported
-   * in a `pins` frame after each `welcome` — the rotation-gate attestation
-   * that this binary embeds the expected server certificates.
+   * Stops retries and closes the current tunnel (BYE first, then FIN);
+   * the returned promise resolves once the close has settled. Final state
+   * "closed".
    */
-  pinsHash: string;
-  /** TLS sigalgs when an ML-DSA-65 pin is present; undefined = Bun default. */
-  sigalgs: string | undefined;
-  backoff: () => number;
-  log: (message: string) => void;
-  staleDelayMs?: number;
-  /** Watchdog window from dialing to the first server bytes. */
-  welcomeTimeoutMs: number;
-}
-
-/** Mutable session state; every handler below takes it explicitly. */
-/**
- * The outbound writer surface the session state depends on; the concrete
- * bounded writer lives in `socket.ts`. Declared here so this declaration-only
- * module never imports an implementation module.
- */
-export interface OutboundWriter {
-  readonly busy: boolean;
-  write(bytes: Uint8Array): boolean;
-  drain(): void;
-  reset(): void;
-}
-
-export interface SessionState {
-  state: ExclaveSessionState;
-  sessionId: string | null;
-  protocolVersion: number | null;
-  capabilities: string[];
-  limits: ExclaveLimits;
-  duplicateCount: number;
-  staleFromCloseMs: number | undefined;
-  stopped: boolean;
-  socket: TcpSocket | undefined;
-  /**
-   * Bounded outbound writer for the current socket. `socket.write()` returns
-   * the number of bytes the kernel accepted, so a short write is queued and
-   * flushed from the socket's `drain` handler instead of being dropped — a
-   * truncated frame would desynchronise the server's parser for good.
-   */
-  writer: OutboundWriter | undefined;
-  /** A FIN that must wait for the writer's backlog to reach the kernel. */
-  endPending: boolean;
-  /**
-   * Bumped by every connect attempt (and by the watchdog firing); socket
-   * callbacks carry the generation they belong to, so a zombie socket from
-   * a superseded attempt can never touch the live session state.
-   */
-  connectGen: number;
-  /** First-server-bytes watchdog timer for the current attempt. */
-  welcomeTimer: ReturnType<typeof setTimeout> | undefined;
-  /** True once the current attempt received anything from the server. */
-  receivedAny: boolean;
-  /** Set in `open` when the peer certificate fingerprint != pinned server cert. */
-  pinMismatch: boolean;
-  /** Last socket error text (only a narrow certificate-related match means 4402). */
-  lastError: string | undefined;
-  parser: FrameParser;
-  /** Close code/reason delivered by a `bye` frame before the socket closed. */
-  byeCode: number | undefined;
-  byeReason: string;
-  pingTimer: ReturnType<typeof setInterval> | undefined;
-  reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  /**
-   * Starts the next dial attempt. Set once by the assembler (`client.ts`) so
-   * `reconnect.ts` can schedule a retry without importing the socket module.
-   */
-  connect: () => void;
-  messageCallbacks: Array<(payload: Record<string, unknown>) => void>;
-  stateCallbacks: Array<(change: ExclaveSessionStateChange) => void>;
+  stop(): Promise<void>;
 }
 
 export type CloseAction = "terminal" | "duplicate" | "transient";

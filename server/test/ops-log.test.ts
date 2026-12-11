@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { OpLogRecord } from "../src/features/logs";
 import {
   closeTrackedConnections,
@@ -7,6 +8,7 @@ import {
   type OkFrame,
   opResponse,
   sendOp,
+  TEST_OP_DEADLINE_MS,
   trackConnection,
   useTestServer,
 } from "./helpers";
@@ -122,12 +124,9 @@ describe("ops log", () => {
     expect(((await clamped.json()) as OpLogRecord[]).length).toBeLessThanOrEqual(1000);
   });
 
-  test("records an op whose opId the parser rejects, and caps big params", async () => {
+  test("records ops with capped params; a schema-rejected opId is logged nowhere", async () => {
     const { connection } = await connectExclave(ctx);
     const conn = trackConnection(connection);
-
-    sendOp(conn, 0, "secrets.get", { key: "x" });
-    await opResponse<ErrFrame>(conn, null);
 
     sendOp(conn, 11, "secrets.inject", {
       key: "worker_pass",
@@ -138,25 +137,43 @@ describe("ops log", () => {
     });
     await opResponse(conn, 11);
 
+    // opId 0 never reaches the handler: the v2 schema rejects it at decode and
+    // the tunnel closes without an answer, so nothing is logged.
+    conn.sendRaw(
+      JSON.stringify({
+        opId: 0,
+        method: "secrets.get",
+        params: { key: "x" },
+        deadlineMs: TEST_OP_DEADLINE_MS,
+      }),
+      MESSAGE_TYPE.OP,
+    );
+    await conn.closed;
+
     const logs = await listLogs();
     const rejected = logs.find((entry) => entry.opId === 0);
-    expect(rejected?.status).toBe("err");
-    expect(rejected?.errorCode).toBe("bad_request");
+    expect(rejected).toBeUndefined();
 
     const inject = logs.find((entry) => entry.method === "secrets.inject");
     expect(inject?.paramsTruncated).toBe(true);
     expect(Buffer.byteLength(inject?.params ?? "", "utf8")).toBeLessThanOrEqual(4_096);
   });
 
-  test("oversized op frames are answered outside the window", async () => {
+  test("oversized op frames close the tunnel and are never logged", async () => {
     const { connection } = await connectExclave(ctx);
     const conn = trackConnection(connection);
 
     conn.sendRaw(
-      `{"type":"op","opId":21,"method":"secrets.list","params":{"pad":"${"p".repeat(140_000)}"}}`,
+      JSON.stringify({
+        opId: 21,
+        method: "secrets.list",
+        params: { pad: "p".repeat(140_000) },
+        deadlineMs: TEST_OP_DEADLINE_MS,
+      }),
+      MESSAGE_TYPE.OP,
     );
-    const err = await opResponse<ErrFrame>(conn, null);
-    expect(err.code).toBe("bad_request");
+    // The reader's too_large verdict is a hard close: no bye, no op response.
+    await conn.closed;
 
     const logged = await listLogs("?method=secrets.list");
     expect(logged.every((entry) => entry.opId !== 21)).toBe(true);

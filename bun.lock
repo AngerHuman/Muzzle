@@ -15,6 +15,8 @@
       "name": "@muzzle/exclave",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
+        "@muzzle/tunnel": "workspace:*",
+        "@muzzle/wire": "workspace:*",
       },
     },
     "e2e": {
@@ -55,7 +57,9 @@
       "name": "@muzzle/server",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
+        "@muzzle/tunnel": "workspace:*",
         "@muzzle/validator": "workspace:*",
+        "@muzzle/wire": "workspace:*",
       },
     },
     "web": {
