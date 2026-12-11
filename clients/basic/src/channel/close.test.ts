@@ -3,8 +3,6 @@ import {
   classifyClose,
   DUPLICATE_LIMIT,
   isUntrustedServerError,
-  MAX_CLOSE_REASON_STALE_MS,
-  parseStaleFromCloseReason,
   TERMINAL_MESSAGE,
   UNTRUSTED_SERVER_CODE,
   UNTRUSTED_SERVER_MESSAGE,
@@ -78,36 +76,5 @@ describe("isUntrustedServerError", () => {
     expect(isUntrustedServerError(new Error("ECONNREFUSED"))).toBe(false);
     expect(isUntrustedServerError(undefined)).toBe(false);
     expect(isUntrustedServerError(42)).toBe(false);
-  });
-});
-
-describe("parseStaleFromCloseReason", () => {
-  test("reads the additive stale_ms field", () => {
-    expect(parseStaleFromCloseReason("session_conflict;stale_ms=40")).toBe(40);
-    expect(parseStaleFromCloseReason("stale_ms=60000")).toBe(60_000);
-    expect(parseStaleFromCloseReason("session_conflict;stale_ms=1;extra=1")).toBe(1);
-    expect(parseStaleFromCloseReason("a;b;stale_ms=7")).toBe(7);
-  });
-
-  test("rejects malformed, out-of-range and absent values", () => {
-    for (const reason of [
-      "",
-      "session_conflict",
-      "stale_ms=",
-      "stale_ms=abc",
-      "stale_ms=0",
-      "stale_ms=-1",
-      "stale_ms=1.5",
-      `stale_ms=${MAX_CLOSE_REASON_STALE_MS + 1}`,
-      "notstale_ms=40",
-    ]) {
-      expect(parseStaleFromCloseReason(reason)).toBeUndefined();
-    }
-  });
-
-  test("accepts the upper bound itself", () => {
-    expect(parseStaleFromCloseReason(`stale_ms=${MAX_CLOSE_REASON_STALE_MS}`)).toBe(
-      MAX_CLOSE_REASON_STALE_MS,
-    );
   });
 });

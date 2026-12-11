@@ -1,6 +1,6 @@
 import { MAX_OP_ID } from "@muzzle/protocol/vocabulary";
 import type { ErrorMessage } from "@muzzle/wire";
-import { encodeWireMessage, MESSAGE_TYPE, Op } from "@muzzle/wire";
+import { encodeWireMessage, HEADER_BYTES, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
 import type { ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
 import {
@@ -127,29 +127,25 @@ export class TcpApi extends Api {
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
 
     const op = Op.build({ opId, method, params, deadlineMs: this.timeoutMs });
-    // The codec body is the op's JSON without the `type` discriminant; measure
-    // it before encoding so an oversized frame is denied with the advertised
-    // limit — exactly the v1 client's message — instead of the codec's own
-    // cap error.
-    const bodyBytes = Buffer.byteLength(
-      JSON.stringify({ opId, method, params, deadlineMs: this.timeoutMs }),
-      "utf8",
-    );
-    if (bodyBytes > limits.maxOpFrameBytes) {
-      return Promise.reject(
-        new Error(`muzzle: op ${method} exceeds ${limits.maxOpFrameBytes} bytes`),
-      );
-    }
     // Encode once here: the wire bytes prove the op is schema-valid before it
-    // ever reaches the tunnel (the tunnel re-encodes on send).
+    // ever reaches the tunnel (the tunnel re-encodes on send), and the frame
+    // size is measured from them so an oversized op is denied with the
+    // advertised limit — exactly the v1 client's message.
+    let encoded: Uint8Array;
     try {
-      encodeWireMessage(op);
+      encoded = encodeWireMessage(op);
     } catch (error) {
       return Promise.reject(
         new Error(
           `muzzle: op ${method} could not be encoded ` +
             `(${error instanceof Error ? error.message : String(error)})`,
         ),
+      );
+    }
+    const bodyBytes = encoded.length - HEADER_BYTES;
+    if (bodyBytes > limits.maxOpFrameBytes) {
+      return Promise.reject(
+        new Error(`muzzle: op ${method} exceeds ${limits.maxOpFrameBytes} bytes`),
       );
     }
 

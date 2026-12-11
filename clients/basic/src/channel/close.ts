@@ -31,10 +31,6 @@ export const CLOSE_POLICY: Record<number, { action: CloseAction; message?: strin
   4409: { action: "duplicate" },
 };
 
-const STALE_MS_IN_REASON = /(?:^|;)stale_ms=(\d+)(?:;|$)/;
-/** Upper bound for a close-reason stale window; anything larger falls back. */
-export const MAX_CLOSE_REASON_STALE_MS = 86_400_000;
-
 /**
  * Single entry point for close classification: a pinned-cert mismatch is
  * always terminal 4402, otherwise the table decides, and a silent 1006 whose
@@ -78,18 +74,4 @@ export function classifyClose(
 export function isUntrustedServerError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /pin mismatch|certificate|self-signed/i.test(message);
-}
-
-/**
- * Reads the additive `stale_ms` carried by the `4409` bye reason
- * (`session_conflict;stale_ms=<n>`).
- */
-export function parseStaleFromCloseReason(reason: string): number | undefined {
-  const match = STALE_MS_IN_REASON.exec(reason);
-  if (!match) return undefined;
-
-  const value = Number(match[1]);
-  return Number.isInteger(value) && value >= 1 && value <= MAX_CLOSE_REASON_STALE_MS
-    ? value
-    : undefined;
 }
