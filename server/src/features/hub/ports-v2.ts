@@ -31,7 +31,7 @@ import type {
   HubServerOptions,
   PeerIdentity,
 } from "@muzzle/tunnel/hub";
-import { ErrorMessage, OpResult, Ready, Welcome } from "@muzzle/wire";
+import { ErrorMessage, OP_FRAME_MAX_BYTES, OpResult, Ready, Welcome } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
@@ -91,6 +91,8 @@ class TunnelExclaveConnection implements ExclaveConnection {
   /** opId -> start time; fills the `durationMs` of the RESULT frame. */
   private readonly opStartedAt = new Map<number, number>();
   private domainLastActivity = Date.now();
+  /** The tunnel's `lastActivityAt` as of the last presence write; see {@link ping}. */
+  private lastSyncedAt = 0;
 
   constructor(
     private readonly tunnel: Tunnel,
@@ -176,16 +178,31 @@ class TunnelExclaveConnection implements ExclaveConnection {
 
   ping(): void {
     // The kernel owns keepalive on its own ping/pong plane, so no frame is
-    // sent here; the domain ping refreshes presence — the slot's
-    // `lastActivity` and the session row's heartbeat — so an idle exclave
-    // never looks stale. `hub.heartbeat` never calls `ping` back: no
-    // recursion.
+    // sent here. Presence is refreshed only when the kernel saw a NEW
+    // inbound frame (any plane, including the kernel PONG): our own ping
+    // must not rejuvenate a dead tunnel, because the slot policy and
+    // Heartbeat.sweep read `lastActivity` and a silent peer has to age out.
+    // `hub.heartbeat` never calls `ping` back: no recursion.
+    const inboundAt = this.tunnel.lastActivityAt;
+    if (inboundAt <= this.lastSyncedAt) return;
+    this.lastSyncedAt = inboundAt;
     this.hub.heartbeat(this);
   }
 }
 
 export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   const { config, db, hub, ops } = deps;
+
+  // The welcome must not advertise more than the wire carries: `Op`'s body
+  // cap is a codec constant (`OP_FRAME_MAX_BYTES`); an operator-raised
+  // MUZZLE_OPS_FRAME_BYTES above it is clamped for the welcome.
+  if (config.opsFrameBytes > OP_FRAME_MAX_BYTES) {
+    console.warn(
+      `[muzzle-server] MUZZLE_OPS_FRAME_BYTES=${config.opsFrameBytes} exceeds the ` +
+        `${OP_FRAME_MAX_BYTES}-byte Op wire cap; the welcome advertises ` +
+        `${OP_FRAME_MAX_BYTES}`,
+    );
+  }
 
   /** Live domain connections, keyed by the tunnel they ride on. */
   const connections = new Map<Tunnel, TunnelExclaveConnection>();
@@ -194,8 +211,10 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
    * so the client only ever knows this id. `onAdmitted` hands it to the
    * session row (via the connection), keeping the client's id and the domain
    * id one and the same. Cleaned up on close and on a rejected conflict.
+   * Weak keys: a tunnel that closes between HELLO and admit() must not be
+   * held alive by the map.
    */
-  const sessionIdsByTunnel = new Map<Tunnel, string>();
+  const sessionIdsByTunnel = new WeakMap<Tunnel, string>();
 
   function connectionFor(
     exclaveId: ExclaveId,
@@ -271,7 +290,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           trustEpoch: 0,
           resume: false,
           limits: {
-            maxBody: config.opsFrameBytes,
+            maxBody: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
             maxInflight: config.opsMaxConcurrent,
             opsPerWindow: config.opsLimit,
             windowMs: config.opsWindowMs,

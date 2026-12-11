@@ -111,8 +111,8 @@ interface Rig {
 
 let rig: Rig | undefined;
 
-function makeRig(): Rig {
-  const config = loadConfig({}, {});
+function makeRig(overrides: Partial<ServerConfig> = {}): Rig {
+  const config = loadConfig(overrides, {});
   const db = openDatabase(":memory:");
   const auth = new Auth(db, config);
   const ops = createVaultOpsHandler(db, config);
@@ -350,6 +350,26 @@ describe("onHello", () => {
 
     expect(first.welcome.sessionId).not.toBe(second.welcome.sessionId);
     expect(first.welcome.serverNonce).not.toBe(second.welcome.serverNonce);
+  });
+
+  test("a configured maxBody above the wire cap is clamped in the welcome", async () => {
+    // 256 KiB of config cannot ride the wire: `Op`'s codec cap is 128 KiB,
+    // so the welcome must advertise the cap, not the lie.
+    const rig = makeRig({ opsFrameBytes: 256 * 1024 });
+
+    const decision = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    expect(decision.ok).toBe(true);
+    if (!decision.ok) return;
+    expect(decision.welcome.limits.maxBody).toBe(131_072);
+  });
+
+  test("a configured maxBody below the wire cap is advertised as-is", async () => {
+    const rig = makeRig({ opsFrameBytes: 64 * 1024 });
+
+    const decision = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    expect(decision.ok).toBe(true);
+    if (!decision.ok) return;
+    expect(decision.welcome.limits.maxBody).toBe(65_536);
   });
 });
 
@@ -603,5 +623,31 @@ describe("notifyPort", () => {
     expect(sessions[0]?.close_reason).toBe("superseded");
     expect(sessions[0]?.disconnected_at).not.toBeNull();
     expect(sessions[1]?.disconnected_at).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// connection.ping: honest presence
+// ---------------------------------------------------------------------------
+
+describe("connection.ping", () => {
+  test("presence moves once per new inbound frame, not once per ping", async () => {
+    // The domain heartbeat pings the slot every 20 ms; the tunnel's
+    // `lastActivityAt` is frozen (the kernel saw no new inbound frame), so
+    // after the first ping lands, presence must stop moving. Before the fix
+    // every ping rejuvenated the connection, and a tunnel that stopped
+    // answering never aged out of the slot policy or the heartbeat sweep.
+    const rig = makeRig({ heartbeatIntervalMs: 20 });
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
+
+    // Let the first domain ping land (it syncs the frozen inbound state
+    // exactly once), then require presence to hold still.
+    await Bun.sleep(80);
+    const synced = rig.hub.getPresence("ex_1").lastSeenAt;
+    expect(synced).not.toBeNull();
+    await Bun.sleep(120);
+    expect(rig.hub.getPresence("ex_1").lastSeenAt).toBe(synced);
   });
 });
