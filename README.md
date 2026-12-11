@@ -41,38 +41,38 @@ deliberately no Vite proxy. See [`web/README.md`](web/README.md).
 
 ## Repository map
 
-| Path                   | What it is                                                                                                    |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `server/`              | Bun HTTP + WS server, SQLite, exclave build/download/revoke                                                   |
-| `clients/basic/`       | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                        |
-| `web/`                 | React SPA console (Vite dev server; production bundles served by the server)                                   |
-| `packages/wire/`       | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                     |
-| `packages/tunnel/`     | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts    |
-| `packages/protocol/`   | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                   |
-| `packages/validator/`  | `@muzzle/validator` — decorator DTO validation, compiled once per class                                         |
-| `scripts/`             | external contract bench and the coverage-manifest gate                                                         |
-| `e2e/`                 | compiled binary ↔ separate server process (not part of `bun test`)                                             |
+| Path                  | What it is                                                                                                  |
+| --------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke                                                 |
+| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                    |
+| `web/`                | React SPA console (Vite dev server; production bundles served by the server)                                |
+| `packages/wire/`      | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                  |
+| `packages/tunnel/`    | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts |
+| `packages/protocol/`  | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                   |
+| `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class                                     |
+| `scripts/`            | external contract bench and the coverage-manifest gate                                                      |
+| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)                                          |
 
 Bun workspaces (9): `server`, `clients/basic`, `scripts`, `e2e`, `web`,
 `packages/protocol`, `packages/tunnel`, `packages/wire`, `packages/validator`.
 
 ## Commands
 
-| Command                                            | What it does                                                           |
-| -------------------------------------------------- | ---------------------------------------------------------------------- |
-| `bun run dev:server`                               | server with `--watch`                                                  |
-| `bun run dev:web`                                  | Vite dev server for the console (HMR), CORS + `VITE_API_BASE`         |
-| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions                            |
-| `bun test`                                         | unit + integration suite                                               |
+| Command                                            | What it does                                                               |
+| -------------------------------------------------- | -------------------------------------------------------------------------- |
+| `bun run dev:server`                               | server with `--watch`                                                      |
+| `bun run dev:web`                                  | Vite dev server for the console (HMR), CORS + `VITE_API_BASE`              |
+| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions                                |
+| `bun test`                                         | unit + integration suite                                                   |
 | `bun run test:e2e`                                 | compiled binary ↔ real server; budget 30 s wall, 15 s per test, 60 s setup |
-| `bun run typecheck`                                | all nine workspaces                                                    |
-| `bun run check`                                    | Biome                                                                  |
-| `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics        |
-| `bun run pair`                                     | issue a one-time web console pairing code                             |
-| `bun run build:client`                             | compile the exclave binary (`clients/basic`)                           |
-| `bun run build:web`                                | build the SPA production bundles                                       |
-| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)                       |
-| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e                      |
+| `bun run typecheck`                                | all nine workspaces                                                        |
+| `bun run check`                                    | Biome                                                                      |
+| `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics            |
+| `bun run pair`                                     | issue a one-time web console pairing code                                  |
+| `bun run build:client`                             | compile the exclave binary (`clients/basic`)                               |
+| `bun run build:web`                                | build the SPA production bundles                                           |
+| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)                             |
+| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e                            |
 
 ## Terminology
 
@@ -86,7 +86,7 @@ One name per entity, across code, API, UI and docs:
 | **session**          | one live mTLS connection of an exclave (max one active; conflict → close `4409`)                                                                                               |
 | **agent**            | the LLM agent (Claude Code, …) that runs the artifact and calls its MCP tools                                                                                          |
 | **secrets store**    | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                             |
-| **frame**            | the v2 wire unit: 10-byte header (`MZ2\0`, version, type, body length) + body (not "binary file")                                                                                |
+| **frame**            | the v2 wire unit: 10-byte header (`MZ2\0`, version, type, body length) + body (not "binary file")                                                                              |
 
 Legacy id/token prefixes `cl_` and `ag_live_` remain valid (they are baked into
 existing certificates) but must not be used in new code/docs. Historical names

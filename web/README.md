@@ -7,13 +7,13 @@ ops log, behind a pairing-only sign-in flow. It has no server of its own.
 
 The shell routes (`src/shared/routes.ts`) are:
 
-| Route      | Page         | What it does                                                                    |
-| ---------- | ------------ | ------------------------------------------------------------------------------- |
-| `/login`   | Login        | pairing-code sign-in                                                            |
-| `/exclaves`| Exclaves     | list, build, download, revoke; the detail dialog shows session history (`GET /api/exclaves/:id/sessions`) and live presence; stat cards on top |
-| `/secrets` | Secrets      | vault inventory: create/edit/delete secrets, `plain` / `inject` / `rest` modes, bindings to sources; stat cards on top |
-| `/sources` | Sources      | external secret sources: kinds, create/edit, probe, sync                       |
-| `/logs`    | Logs         | ops log with filters (`exclaveId`, `method`, `status`) + live tail over `/ws/admin` |
+| Route       | Page     | What it does                                                                                                                                   |
+| ----------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/login`    | Login    | pairing-code sign-in                                                                                                                           |
+| `/exclaves` | Exclaves | list, build, download, revoke; the detail dialog shows session history (`GET /api/exclaves/:id/sessions`) and live presence; stat cards on top |
+| `/secrets`  | Secrets  | vault inventory: create/edit/delete secrets, `plain` / `inject` / `rest` modes, bindings to sources; stat cards on top                         |
+| `/sources`  | Sources  | external secret sources: kinds, create/edit, probe, sync                                                                                       |
+| `/logs`     | Logs     | ops log with filters (`exclaveId`, `method`, `status`) + live tail over `/ws/admin`                                                            |
 
 Aggregate stats and the session list are also exposed as admin REST
 (`GET /api/stats`, `GET /api/sessions` — see below and `server/README.md`).
@@ -97,29 +97,29 @@ What happens on the login page:
 
 The pages call the real server API (`src/api.ts`):
 
-| Method | Path                                                        | Description                                                        |
-| ------ | ----------------------------------------------------------- | ------------------------------------------------------------------ |
-| GET    | `/api/health`                                               | Public health probe                                                |
-| GET    | `/api/auth/session`                                         | Current session (`401` when signed out)                          |
-| POST   | `/api/auth/pair/redeem`                                     | Pairing code → `muzzle_session` cookie (login)                     |
-| POST   | `/api/auth/logout`                                          | Revokes the session and clears the cookie                          |
-| GET    | `/api/exclaves`                                             | Exclaves                                                           |
-| POST   | `/api/exclaves/build`                                       | Builds an exclave artifact                                         |
-| GET    | `/api/exclaves/:id/download`                                | Downloads the artifact                                             |
-| POST   | `/api/exclaves/:id/revoke`                                  | Revokes the exclave (closes its live session)                      |
-| DELETE | `/api/exclaves/:id`                                         | Hard-deletes the exclave                                           |
-| GET    | `/api/exclaves/:id/sessions`                                | Session history of one exclave (detail dialog)                     |
-| GET    | `/api/secrets` · POST `/api/secrets`                        | Vault list / create (`409` on duplicate)                         |
-| PATCH · DELETE | `/api/secrets/:id`                                  | Edit / delete one secret                                           |
-| GET    | `/api/logs?exclaveId=&method=&status=&before=&limit=`       | Ops log, newest first (default limit 200, max 1000); live tail rides `/ws/admin` |
-| GET    | `/api/sources` · POST `/api/sources`                        | External sources list / create                                     |
-| GET    | `/api/sources/kinds`                                        | Supported source kinds and their config                             |
-| PATCH  | `/api/sources/:id`                                          | Rename / change default modes                                      |
-| POST   | `/api/sources/:id/sync`                                    | Import + reconcile all items the source reports                     |
-| GET    | `/api/sources/:id/probe` · `/api/sources/:id/items`          | Probe a source / inspect its items                                 |
-| GET    | `/api/stats`                                                | Aggregate stats (admin)                                            |
-| GET    | `/api/sessions?exclaveId=&active=&limit=`                   | Session list across exclaves (default limit 100)                   |
-| WS     | `/ws/admin`                                                 | Live admin event tail (logs page)                                 |
+| Method         | Path                                                  | Description                                                                      |
+| -------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
+| GET            | `/api/health`                                         | Public health probe                                                              |
+| GET            | `/api/auth/session`                                   | Current session (`401` when signed out)                                          |
+| POST           | `/api/auth/pair/redeem`                               | Pairing code → `muzzle_session` cookie (login)                                   |
+| POST           | `/api/auth/logout`                                    | Revokes the session and clears the cookie                                        |
+| GET            | `/api/exclaves`                                       | Exclaves                                                                         |
+| POST           | `/api/exclaves/build`                                 | Builds an exclave artifact                                                       |
+| GET            | `/api/exclaves/:id/download`                          | Downloads the artifact                                                           |
+| POST           | `/api/exclaves/:id/revoke`                            | Revokes the exclave (closes its live session)                                    |
+| DELETE         | `/api/exclaves/:id`                                   | Hard-deletes the exclave                                                         |
+| GET            | `/api/exclaves/:id/sessions`                          | Session history of one exclave (detail dialog)                                   |
+| GET            | `/api/secrets` · POST `/api/secrets`                  | Vault list / create (`409` on duplicate)                                         |
+| PATCH · DELETE | `/api/secrets/:id`                                    | Edit / delete one secret                                                         |
+| GET            | `/api/logs?exclaveId=&method=&status=&before=&limit=` | Ops log, newest first (default limit 200, max 1000); live tail rides `/ws/admin` |
+| GET            | `/api/sources` · POST `/api/sources`                  | External sources list / create                                                   |
+| GET            | `/api/sources/kinds`                                  | Supported source kinds and their config                                          |
+| PATCH          | `/api/sources/:id`                                    | Rename / change default modes                                                    |
+| POST           | `/api/sources/:id/sync`                               | Import + reconcile all items the source reports                                  |
+| GET            | `/api/sources/:id/probe` · `/api/sources/:id/items`   | Probe a source / inspect its items                                               |
+| GET            | `/api/stats`                                          | Aggregate stats (admin)                                                          |
+| GET            | `/api/sessions?exclaveId=&active=&limit=`             | Session list across exclaves (default limit 100)                                 |
+| WS             | `/ws/admin`                                           | Live admin event tail (logs page)                                                |
 
 `POST /api/auth/login` still exists for CLI and mobile clients, but this console
 does not use it. The full admin REST contract is in `server/README.md`.
