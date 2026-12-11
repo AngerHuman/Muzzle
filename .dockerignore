@@ -6,7 +6,6 @@ data
 dist
 **/dist
 docs
-experiments
 coverage
 *.db
 *.db-wal

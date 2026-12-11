@@ -1,6 +1,7 @@
 /**
- * Parsing and validation for the admin request surface (`docs/protocol-v1.md`,
- * "Admin requests"). Pure module: no socket, no database, unit-testable.
+ * Parsing and validation for the admin request surface (historical contract:
+ * `docs/archive/protocol-v1.md`, "Admin requests"; current surface:
+ * `server/README.md` §8). Pure module: no socket, no database, unit-testable.
  *
  * The surface is deliberately tiny. Read-heavy work — log pages, session
  * history — belongs to REST, which already validates, pages and rate-limits
