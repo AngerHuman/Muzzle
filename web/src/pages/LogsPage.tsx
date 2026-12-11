@@ -15,12 +15,12 @@ const PAGE_LIMIT = 200;
 const MAX_ROWS = 2_000;
 
 /** Every filter empty: the honest "show me everything" state. */
-const EMPTY_FILTER: LogFilter = { exclaveId: "", method: "", status: "" };
+const EMPTY_FILTER: Readonly<LogFilter> = { exclaveId: "", method: "", status: "" };
 
 interface LogFilter {
   exclaveId: string;
   method: string;
-  status: string;
+  status: "" | OpLogStatus;
 }
 
 function matchesFilter(filter: LogFilter, entry: OpLogEntry): boolean {
@@ -98,7 +98,7 @@ export function LogsPage() {
         const rows = await listLogs({
           exclaveId: filter.exclaveId || undefined,
           method: filter.method || undefined,
-          status: (filter.status || undefined) as OpLogStatus | undefined,
+          status: filter.status || undefined,
           limit: PAGE_LIMIT + 1,
         });
         if (sequence !== gen.current) return;
@@ -218,7 +218,7 @@ export function LogsPage() {
     void listLogs({
       exclaveId: filter.exclaveId || undefined,
       method: filter.method || undefined,
-      status: (filter.status || undefined) as OpLogStatus | undefined,
+      status: filter.status || undefined,
       before: oldest,
       limit: PAGE_LIMIT + 1,
     })
@@ -456,7 +456,7 @@ function secretKeyOf(entry: OpLogEntry): string | null {
     }
     return null;
   } catch {
-    const match = /"key"\s*:\s*"([^"]*)"/.exec(text);
+    const match = /"key"\s*:\s*"([^"\\]*)"/.exec(text);
     return match?.[1] ? match[1] : null;
   }
 }

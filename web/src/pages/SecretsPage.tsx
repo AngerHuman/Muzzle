@@ -445,7 +445,8 @@ function rowSubtitle(secret: SecretRecord): string {
  *
  * The glyph is a key on every row — a secret is a secret wherever it lives.
  * The origin shows on the tile instead (the status-pill language): a bound
- * row's tile takes the violet tint and the violet glyph, local rows stay grey.
+ * row's tile takes the violet tint and the violet glyph, local rows keep the
+ * lime they already wore.
  */
 function SecretIdentity({ secret }: { secret: SecretRecord }) {
   const bound = isBoundSecret(secret);

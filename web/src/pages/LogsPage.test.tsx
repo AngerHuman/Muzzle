@@ -284,6 +284,22 @@ describe("LogsPage", () => {
     expect(rowKeys(container)[2]).toBe("—");
   });
 
+  test("the clipped-payload regex rescues a key that survived the cut", async () => {
+    // The gateway cut this inside `args`, so the pair is invalid JSON but the
+    // `"key":"…"` pair itself is complete — the fallback must still claim it.
+    stubLogs([
+      opLogEntry({
+        id: 50,
+        method: "secrets.inject",
+        params: `{"key":"qbit_pass","command":"curl","args":["--cookie","bb=${"x".repeat(300)}`,
+        paramsTruncated: true,
+      }),
+    ]);
+    const container = await openPage();
+
+    expect(rowKeys(container)[0]).toBe("qbit_pass");
+  });
+
   test("pretty-prints parseable params JSON", async () => {
     stubLogs();
     const container = await openPage();
