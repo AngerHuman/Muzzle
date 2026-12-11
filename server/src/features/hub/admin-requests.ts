@@ -40,6 +40,7 @@ import {
   OmitWhen,
 } from "@muzzle/validator";
 import { compileDto } from "../../core/validation";
+import { OPS_METHOD_CHARS } from "../logs";
 
 export type { AdminReqId };
 export { ADMIN_RESYNC_MIN_INTERVAL_MS, EXCLAVE_ID_MAX_CHARS, REQ_ID_MAX_CHARS };
@@ -47,6 +48,7 @@ export { ADMIN_RESYNC_MIN_INTERVAL_MS, EXCLAVE_ID_MAX_CHARS, REQ_ID_MAX_CHARS };
 /** Ops-log filter as the admin tail accepts it (`""`/`null` = all). */
 export interface AdminLogFilter {
   exclaveId?: string;
+  method?: string;
   status?: OpLogStatus;
 }
 
@@ -70,6 +72,7 @@ export type ParsedAdminRequest = { ok: true; request: AdminRequest } | AdminRequ
 const REQ_ID_MESSAGE = `reqId must be a string of 1..${REQ_ID_MAX_CHARS} chars or a non-negative integer.`;
 const EXCLAVE_ID_MESSAGE = `logs.watch exclaveId must be a string of 1..${EXCLAVE_ID_MAX_CHARS} chars.`;
 const STATUS_MESSAGE = 'logs.watch status must be "ok" or "err".';
+const METHOD_MESSAGE = `logs.watch method must be a string of at most ${OPS_METHOD_CHARS} chars.`;
 
 /**
  * A correlation id is caller-chosen; both JSON scalars that survive a
@@ -100,6 +103,12 @@ class WatchFilterDto {
   @MaxLength(EXCLAVE_ID_MAX_CHARS, EXCLAVE_ID_MESSAGE)
   @IsBlankAsAbsent()
   exclaveId?: string;
+
+  // The method cap is the storage cap (`method` is clipped to it on INSERT),
+  // so a filter that long could never match a stored row anyway.
+  @MaxLength(OPS_METHOD_CHARS, METHOD_MESSAGE)
+  @IsBlankAsAbsent()
+  method?: string;
 
   @IsEnum(OP_STATUSES, STATUS_MESSAGE)
   @IsBlankAsAbsent()

@@ -37,6 +37,14 @@ export type FreshnessMode = RefreshMode | "local";
 export const OP_STATUSES = ["ok", "err"] as const;
 export type OpLogStatus = (typeof OP_STATUSES)[number];
 
+/**
+ * The ops an exclave can invoke. One list because three surfaces read it:
+ * the gateway's capability descriptor, the ops log and the console's method
+ * filter — they had already drifted apart once.
+ */
+export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
+export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
+
 // --- the secret field dictionary ----------------------------------------------
 
 export interface SecretFieldSpec {

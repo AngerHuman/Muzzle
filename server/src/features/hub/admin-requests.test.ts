@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { OPS_METHOD_CHARS } from "../logs";
 import {
   ADMIN_RESYNC_MIN_INTERVAL_MS,
   EXCLAVE_ID_MAX_CHARS,
@@ -57,6 +58,44 @@ describe("parseAdminRequest", () => {
     expect(parseAdminRequest({ type: "logs.watch", exclaveId: null, reqId: "w1" })).toEqual({
       ok: true,
       request: { kind: "logs.watch", filter: {}, reqId: "w1" },
+    });
+  });
+
+  test("logs.watch accepts a method filter and treats null/empty as all", () => {
+    expect(parseAdminRequest({ type: "logs.watch", method: "secrets.get" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { method: "secrets.get" } },
+    });
+    expect(parseAdminRequest({ type: "logs.watch", method: "" })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: {} },
+    });
+    expect(parseAdminRequest({ type: "logs.watch", method: null })).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: {} },
+    });
+    // A method filter composes with the other fields.
+    expect(
+      parseAdminRequest({ type: "logs.watch", method: "secrets.inject", status: "err" }),
+    ).toEqual({
+      ok: true,
+      request: { kind: "logs.watch", filter: { method: "secrets.inject", status: "err" } },
+    });
+  });
+
+  test("logs.watch rejects a malformed method", () => {
+    expect(parseAdminRequest({ type: "logs.watch", method: 42 })).toMatchObject({
+      ok: false,
+      for: "logs.watch",
+      code: "bad_request",
+    });
+    expect(
+      parseAdminRequest({ type: "logs.watch", method: "m".repeat(OPS_METHOD_CHARS + 1) }),
+    ).toMatchObject({
+      ok: false,
+      for: "logs.watch",
+      code: "bad_request",
+      message: expect.stringContaining(String(OPS_METHOD_CHARS)),
     });
   });
 

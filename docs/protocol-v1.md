@@ -561,7 +561,7 @@ error-фрейма.
 
 ```json
 { "type": "resync", "reqId": "refresh-1" }
-{ "type": "logs.watch", "exclaveId": "ex_…|null", "status": "ok|err|null", "reqId": 7 }
+{ "type": "logs.watch", "exclaveId": "ex_…|null", "method": "secrets.get|null", "status": "ok|err|null", "reqId": 7 }
 { "type": "logs.unwatch" }
 ```
 
@@ -596,7 +596,7 @@ INSERT. Если клиент отправляет `logs.watch` до REST-чте
 после, придёт событием. Окно между отправкой watch и регистрацией его на сервере
 — миллисекунды; перечитывание первой страницы при возврате фида закрывает и его.
 
-Поле фильтра — `exclaveId`/`status` (`null`/`""` = «все»), одна подписка на
+Поля фильтра — `exclaveId`/`method`/`status` (`null`/`""` = «все»), одна подписка на
 канал, без коэрции. Отказ — `admin.error` `bad_request` (с `reqId`), принятый
 фильтр при этом не меняется.
 
