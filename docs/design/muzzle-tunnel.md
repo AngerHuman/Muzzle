@@ -175,7 +175,7 @@ EventAck.build({ eventId: 42 });
 Примечания:
 
 - **`DRAIN_ACK`** допустим **только в `draining`**; приход в `ready` — нарушение протокола (`1002`).
-- _*`OP` и `RENEW` в `draining` (tolerance*):_* допустимы на проводе из-за TCP-гонки с `DRAIN`; hub не закрывает соединение `1002`, а отвечает retryable `ERROR { code: "draining", retryable: true }`.
+- **`OP` и `RENEW` в `draining` (tolerance\*):** допустимы на проводе из-за TCP-гонки с `DRAIN`; hub не закрывает соединение `1002`, а отвечает retryable `ERROR { code: "draining", retryable: true }`.
 - **`ERROR`** допустим во всех фазах (`opId: null` в `handshaking` несёт причину отказа до `BYE`).
 - **`EVENT`, `EVENT_ACK`, `RESULT`, `DRAIN`, `CERT_NEXT`** допустимы в `ready` и `draining`; **`ENROLL`, `ENROLL_RESULT`** — только в `handshaking`.
 - **Kernel-plane (`PING`, `PONG`, `BYE`)** обрабатываются ядром до очереди и в матрицу не входят; **reserved (`ACK`, `WINDOW`, `ROTATE`)** отклоняются ядром как `unknown_type` (`1002`), а `0x80–0xFF` пропускаются по длине.
@@ -284,6 +284,8 @@ idle → connecting → connected → backoff → connecting → …
 - `backoff` — туннель закрылся; `onDisconnected(info, gen)`, затем `reconnect.nextDelayMs(attempt, info)`. `null` — реконнект запрещён, переход в `stopped`.
 - `stopped` — сессия больше не поднимается; `stop()` идемпотентен.
 - Терминальность `4401`/`4402`/`4403` решает **политика**, а не сессия: `DEFAULT_RECONNECT_POLICY` возвращает на них `null`, но хост может, например, переподключиться после смены pin'а. Политики нет — реконнекта нет.
+- `4409 session_conflict` несёт `retryAfterMs` структурно в `BYE`; v1-парсинга `stale_ms` из текста причины на клиенте больше нет.
+- Плановый `BYE` от сервера (`1001`) честно переводит сессию в `backoff`, а все pending ops reject'ятся — маскировки через `deferredRetry`/`gracefulPeer` нет.
 - Cleanup выполняется после того, как read loop дочитал очередь: финальный `error`/`enrollResult` доходит до handler'а **до** `onDisconnected`, и попытки не накладываются друг на друга.
 - auto-renew живёт внутри одной попытки: `send(renew)` на текущем туннеле, `onCertNext` сохраняет следующий сертификат, новое соединение не открывается. Default-задержка — половина остатка до `ready.expiresAt` (верхняя граница — 32-битный таймер), один renew на попытку.
 
@@ -291,32 +293,33 @@ idle → connecting → connected → backoff → connecting → …
 
 1. `listener.listen(onAccepted)` → `accepted.attach(hooks)`;
 2. `auth.resolvePeer(peer)` → `exclaveId`; отказ — close до создания туннеля (zero-state). `exclaveId: null` означает «сертификат ещё неизвестен»: такое соединение обслуживает только `ENROLL` (при наличии `onEnroll`), иначе terminate до `createTunnel`;
-3. `createTunnel({ socket, … })` → `tunnel.start()` → цикл `for await` на туннеле → `auth.onHello` / `auth.onAttest`;
+3. `createTunnel({ socket, … })` → `tunnel.start()` → цикл `for await` на туннеле → `auth.onHello(exclaveId, hello, tunnel)` / `auth.onAttest`: `onHello` получает `tunnel` и генерирует `sessionId` один раз — этот же `sessionId` уходит в `WELCOME`, пишется в строку `sessions` и используется в `op_logs`;
 4. `admit()`: если для `exclaveId` нет живого туннеля — запись в `tunnels`, `notify.onAdmitted`; если есть — `slotPolicy`:
    - `"evict-old"` — старый `close(4410, "superseded")`, `notify.onEvicted(old, new)`, новый admitted;
    - `"reject-new"` — новый `close(4409, …)` с `retryAfterMs`, живой туннель не трогается.
-5. `tunnel.closed` резолвится — удаление из `tunnels` (только если это всё ещё admitted-туннель этого exclave) и `notify.onClosed`. Отклонённый handshake до `admit()` не попадает ни в `tunnels`, ни в eviction, ни в уведомления.
-6. `drain(exclaveId, …)` — хост шлёт `DRAIN` и переводит туннель в `draining`; после `DRAIN_ACK` закрывает `1000` только когда его собственные `inflight` и очередь op пусты. Если ack не пришёл до `deadlineMs` — hard close.
+5. **Presence / liveness:** kernel `ping`/`pong` по-прежнему наружу не торчат; v2-адаптер на heartbeat-тике обновляет доменные таймстемпы (`sessions.last_heartbeat_at` и `exclaves.last_seen_at`) по активности туннеля без app-level `op`.
+6. `tunnel.closed` резолвится — удаление из `tunnels` (только если это всё ещё admitted-туннель этого exclave) и `notify.onClosed`. Отклонённый handshake до `admit()` не попадает ни в `tunnels`, ни в eviction, ни в уведомления.
+7. **Graceful shutdown / `drain(exclaveId, …)`:** транспорт шлёт `DRAIN` (переводя туннель в `draining`), ждёт закрытия туннелей или истечения 5s deadline, и затем вызывает `close(1001, "server_shutdown")`. После `DRAIN_ACK` туннель закрывается `1000 "drained"` только когда его собственные `inflight` и очередь op пусты; пир видит `1000 "drained"`, но в строке сессии `closeReasonFor` фиксирует `server_shutdown`. Если ack не пришёл до `deadlineMs` — hard close.
 
-## Adoption plan
+## Adoption plan (Step 6 завершён)
 
-**Поглощается kernel'ом** (исчезает как отдельный код):
+**Cutover без dual-mode:** v1-транспорт удалён полностью — нет feature-флага и второго порта; деплой — один атомарный cutover server + clients. `contract-bench` говорит на нативном v2.
 
-- `clients/basic/src/channel/wire.ts` — ручная запись кадров через writer, `endSocket`/`drainSocket` с отложенным FIN → atomic write + graceful FIN kernel'а;
-- `clients/basic/src/channel/heartbeat.ts` и `server/src/features/hub/heartbeat.ts` — app-level ping-таймеры → keepalive kernel'а (`deadWindowMs`), наружу не торчит;
-- `BoundedSocketWriter` (инлайнен в `clients/basic/src/channel/socket.ts` после P1) — очередь/backlog/partial-write → writer kernel'а;
-- ручной разбор кадров (`FrameParser` в `transport-tcp-exclave.ts` и аналоги) → codec + framing kernel'а.
+**Удалено / поглощено kernel'ом:**
 
-**Остаётся доменом** (не трогаем):
+- `@muzzle/protocol/frame`, `clients/basic/src/channel/{socket,heartbeat,wire,state}.ts` — заменены на `@muzzle/wire` + `@muzzle/tunnel`;
+- `clients/basic/src/channel/heartbeat.ts` и ручной `FrameParser` — keepalive и framing в kernel (`deadWindowMs`); серверный `heartbeat.ts` остаётся для admin WS и stale-sweep, exclave-таймер теперь kernel;
+- `BoundedSocketWriter` — atomic write + graceful FIN в writer'е kernel'а.
+
+**Остаётся доменом:**
 
 - identity (сертификаты, пины, fingerprint), close-reason семантика домена, reconnect/backoff, session state, фаза протокола, hub-модули хоста, admin WS (`server/features/hub/transport-ws-admin.ts`).
 
-**Заменяется хостами:**
+**Заменено хостами (и YAGNI-упрощения фасада):**
 
-- `clients/basic/src/channel/socket.ts` → `createExclaveSession` (dial/pin/connectGen/reconnect/auto-renew/handshake) + `createTunnel` на попытку; `dial` идёт через `ExclaveDialer`; фасад `clients/basic/src/exclave/session.ts` ре-экспортирует тип `ExclaveSession`;
-- `clients/basic/src/channel/assemble.ts` → сборка сессии из `ExclaveSession` + доменных модулей;
-- `server/src/features/hub/transport-tcp-exclave.ts` → `createHubServer` (`HubListener` + `HubAuthPort` + slot arbitration в хосте); fingerprint→exclaveId и хранение сессий остаются в домене;
-- Bun-адаптеры (`Bun.listen`, `Bun.connect`) — Step 5a (plain TCP) и 5b (TLS/pinning); тесты используют и in-memory `ByteSocket`, и реальный loopback.
+- `clients/basic/src/channel/assemble.ts` → сборка `createExclaveSession` + `createBunDialer`; клиентский фасад не экспонирует `onEvent`/`onDrain` (в `@muzzle/tunnel/exclave` они остаются как библиотечная поверхность), не читает `opsPerWindow`/`windowMs` и не имеет `hasSecretsProtocol`;
+- `server/src/features/hub/transport-tcp-exclave.ts` + `ports-v2.ts` → `createHubServer` (`createBunListener` + `HubAuthPort` + `HubOpsPort` + `HubNotifyPort`);
+- `enroll`/`renew`/`EVENT` в `@muzzle/tunnel` и placeholder-поля в `@muzzle/wire` сохранены как библиотечная поверхность под будущие фичи (sudo, онлайн-ротация).
 
 ## Sudo hooks (зарезервированы)
 
