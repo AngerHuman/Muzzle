@@ -2,13 +2,13 @@
 
 ## Current (live) docs
 
-| Doc                                             | What it is                                                                          |
-| ----------------------------------------------- | ----------------------------------------------------------------------------------- |
-| [`../README.md`](../README.md)                  | Project overview: quick start, repository map, commands, terminology                 |
+| Doc                                                  | What it is                                                                                                      |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| [`../README.md`](../README.md)                       | Project overview: quick start, repository map, commands, terminology                                            |
 | [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md) | **The** wire protocol contract: v2 exclave ↔ hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`) |
-| [`cert-rotation.md`](cert-rotation.md)          | Server certificate rotation runbook (multi-pin, rotation gate)                    |
-| [`../server/README.md`](../server/README.md)     | Server internals: architecture, config, auth, REST API, WS, SQLite, build          |
-| [`../web/README.md`](../web/README.md)          | Web console: pages, API, auth, dev/build                                            |
+| [`cert-rotation.md`](cert-rotation.md)               | Server certificate rotation runbook (multi-pin, rotation gate)                                                  |
+| [`../server/README.md`](../server/README.md)         | Server internals: architecture, config, auth, REST API, WS, SQLite, build                                       |
+| [`../web/README.md`](../web/README.md)               | Web console: pages, API, auth, dev/build                                                                        |
 
 Upcoming `sudo-*` design docs go to `docs/design/`, next to `muzzle-tunnel.md`.
 
