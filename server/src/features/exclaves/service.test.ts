@@ -21,6 +21,10 @@ const ROW: ExclaveRow = {
   last_pins_hash: null,
   last_posture_json: null,
   last_posture_at: null,
+  sudo_enabled: 0,
+  sudo_policy: "always",
+  sudo_allowed_bins: "[]",
+  sudo_lease_expires_at: null,
 };
 
 describe("exclave records", () => {
@@ -68,5 +72,82 @@ describe("exclave records", () => {
     expect(artifactFileName("demo", "abcd1234", "bun-windows-x64")).toBe(
       "muzzle-demo-abcd1234.exe",
     );
+  });
+
+  test("an untouched exclave keeps the pre-sudo record shape", () => {
+    const record = toExclaveRecord(ROW);
+    expect("sudo" in record).toBe(false);
+    expect(record.sudo).toBeUndefined();
+  });
+
+  test("a posture-only exclave carries the sudo projection with null posture parsing", () => {
+    const record = toExclaveRecord({
+      ...ROW,
+      last_posture_json:
+        '{"os":"linux","arch":"x64","executor":{"available":true,"version":null,"hostId":"h1","policyHash":"ph","pinnedGrantKids":["k1"],"callerUid":1000}}',
+      last_posture_at: "2026-01-02T00:00:00.000Z",
+    });
+
+    expect(record.sudo).toEqual({
+      enabled: false,
+      policy: "always",
+      allowedBins: [],
+      leaseExpiresAt: null,
+      posture: {
+        os: "linux",
+        arch: "x64",
+        executor: {
+          available: true,
+          version: null,
+          hostId: "h1",
+          policyHash: "ph",
+          pinnedGrantKids: ["k1"],
+          callerUid: 1000,
+        },
+      },
+      lastPostureAt: "2026-01-02T00:00:00.000Z",
+    });
+  });
+
+  test("the sudo projection degrades corrupt data instead of throwing", () => {
+    // Corrupt bin list and a posture that fails the runtime guard both read as
+    // the deny-all/none defaults, and a foreign policy collapses to `always`.
+    const record = toExclaveRecord({
+      ...ROW,
+      sudo_enabled: 1,
+      sudo_policy: "banana",
+      sudo_allowed_bins: '{"not":"an array"}',
+      sudo_lease_expires_at: "2026-01-03T00:00:00.000Z",
+      last_posture_json: '{"os":"kitchen-sink"}',
+      last_posture_at: "2026-01-02T00:00:00.000Z",
+    });
+
+    expect(record.sudo).toEqual({
+      enabled: true,
+      policy: "always",
+      allowedBins: [],
+      leaseExpiresAt: "2026-01-03T00:00:00.000Z",
+      posture: null,
+      lastPostureAt: "2026-01-02T00:00:00.000Z",
+    });
+  });
+
+  test("an enabled exclave projects its gate state verbatim", () => {
+    const record = toExclaveRecord({
+      ...ROW,
+      sudo_enabled: 1,
+      sudo_policy: "lease",
+      sudo_allowed_bins: '["systemctl","*"]',
+      sudo_lease_expires_at: "2026-01-03T00:00:00.000Z",
+    });
+
+    expect(record.sudo).toMatchObject({
+      enabled: true,
+      policy: "lease",
+      allowedBins: ["systemctl", "*"],
+      leaseExpiresAt: "2026-01-03T00:00:00.000Z",
+      posture: null,
+      lastPostureAt: null,
+    });
   });
 });

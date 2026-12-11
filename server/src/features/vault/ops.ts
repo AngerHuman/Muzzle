@@ -341,7 +341,13 @@ async function opSecretsInject(db: Database, ctx: OpContext): Promise<OpOutcome>
 
 type OpsHandler = (db: Database, ctx: OpContext, config: ServerConfig) => Promise<OpOutcome>;
 
-const OPS_METHODS: Record<OpsMethodName, OpsHandler> = {
+/**
+ * The vault's dispatch table: only the secrets methods. `OPS_METHOD_NAMES` is
+ * the cross-feature catalog (the `sudo.*` methods join with the sudo feature),
+ * so a catalog method absent from this table answers `unknown_op` until its
+ * own handler is composed in next to it.
+ */
+const OPS_METHODS: Partial<Record<OpsMethodName, OpsHandler>> = {
   "secrets.list": opSecretsList,
   "secrets.get": opSecretsGet,
   "secrets.inject": opSecretsInject,
@@ -350,7 +356,10 @@ const OPS_METHODS: Record<OpsMethodName, OpsHandler> = {
 function describeOps(config: ServerConfig): ExclaveOpsDescriptor {
   return {
     protocolVersion: EXCLAVE_PROTOCOL_VERSION,
-    capabilities: [...OPS_METHOD_NAMES],
+    // Advertise exactly what this handler dispatches: the sudo methods ride
+    // `OPS_METHOD_NAMES` (the cross-feature catalog) but enter the wire
+    // capabilities with composeExclaveOps, once their handler is composed in.
+    capabilities: Object.keys(OPS_METHODS),
     limits: {
       maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
       maxConcurrentOps: config.opsMaxConcurrent,
@@ -366,6 +375,15 @@ export function createVaultOpsHandler(
   config: ServerConfig,
   registry?: ProviderRegistry,
   flight?: SingleFlight,
+  options?: {
+    /**
+     * Skips the per-handler sliding window. `composeExclaveOps` applies one
+     * shared `opsLimit / opsWindowMs` window across every composed handler,
+     * so a vault handler composed into it must not charge the budget twice.
+     * Direct (uncomposed) usage keeps the default `false`.
+     */
+    skipRateGate?: boolean;
+  },
 ): ExclaveOpsHandler {
   const opWindows: OpWindows = new Map();
 
@@ -374,7 +392,8 @@ export function createVaultOpsHandler(
     async handle(conn, payload): Promise<OpOutcome> {
       const opId = parseOpId(payload.opId);
       try {
-        const retryAfterMs = rateGate(opWindows, config, conn, Date.now());
+        const retryAfterMs =
+          options?.skipRateGate === true ? null : rateGate(opWindows, config, conn, Date.now());
         if (retryAfterMs !== null) {
           return sendOpErr(conn, opId, "rate_limited", { retryAfterMs });
         }

@@ -628,6 +628,9 @@ describe("LogsPage", () => {
       "secrets.list",
       "secrets.get",
       "secrets.inject",
+      "sudo.request",
+      "sudo.status",
+      "sudo.report",
     ]);
   });
 

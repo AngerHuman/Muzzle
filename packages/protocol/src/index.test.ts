@@ -13,6 +13,15 @@ describe("@muzzle/protocol barrel", () => {
     expect(protocol.OP_STATUSES).toContain("ok");
   });
 
+  test("re-exports the sudo contract", () => {
+    expect(typeof protocol.isValidPosture).toBe("function");
+    expect(typeof protocol.canPostureElevate).toBe("function");
+    expect(typeof protocol.isExclaveSudoState).toBe("function");
+    expect(typeof protocol.isSudoRequestRecord).toBe("function");
+    expect(protocol.SUDO_REQUEST_LIMITS.maxGrantTtlSec).toBe(60);
+    expect(protocol.OPS_METHOD_NAMES).toContain("sudo.request");
+  });
+
   test("the v1 frame module is gone: the exclave channel is v2 now", () => {
     expect("encodeFrame" in protocol).toBe(false);
     expect("FrameParser" in protocol).toBe(false);

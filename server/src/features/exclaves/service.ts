@@ -1,4 +1,12 @@
 import type { Database } from "bun:sqlite";
+import {
+  type ExclavePosture,
+  type ExclaveSudoState,
+  isExclaveSudoState,
+  isValidPosture,
+  SUDO_POLICIES,
+  type SudoPolicy,
+} from "@muzzle/protocol/sudo";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import { randomHex, sha256Hex } from "../../core/crypto";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS, generateSelfSignedCert } from "../../core/tls";
@@ -54,12 +62,69 @@ export async function createExclaveCredentials(
   };
 }
 
+/**
+ * Projects the sudo gate state from the row: corrupt or foreign JSON degrades
+ * instead of throwing (a bad posture reads as `null`, a bad bin list as the
+ * deny-all `[]`), and an unknown policy falls back to `always`. Imports only
+ * `@muzzle/protocol/sudo` — never `features/sudo` — so the exclave → sudo
+ * cycle the architecture test forbids cannot form.
+ */
+function sudoProjection(row: ExclaveRow): ExclaveSudoState {
+  let posture: ExclavePosture | null = null;
+  if (row.last_posture_json !== null) {
+    try {
+      const parsed: unknown = JSON.parse(row.last_posture_json);
+      if (isValidPosture(parsed)) posture = parsed;
+    } catch {
+      posture = null;
+    }
+  }
+
+  const policy: SudoPolicy = (SUDO_POLICIES as readonly string[]).includes(row.sudo_policy)
+    ? (row.sudo_policy as SudoPolicy)
+    : "always";
+
+  let allowedBins: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(row.sudo_allowed_bins);
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+      allowedBins = parsed as string[];
+    }
+  } catch {
+    allowedBins = [];
+  }
+
+  return {
+    enabled: row.sudo_enabled === 1,
+    policy,
+    allowedBins,
+    leaseExpiresAt: row.sudo_lease_expires_at,
+    posture,
+    lastPostureAt: row.last_posture_at,
+  };
+}
+
+/**
+ * Whether the record carries a `sudo` projection at all: an exclave that never
+ * touched the gate (fail-closed defaults, no posture) keeps the exact pre-sudo
+ * record shape, so old REST/WS consumers see no new field.
+ */
+function hasSudoState(row: ExclaveRow): boolean {
+  return (
+    row.sudo_enabled === 1 ||
+    row.sudo_policy !== "always" ||
+    row.sudo_allowed_bins !== "[]" ||
+    row.last_posture_json !== null
+  );
+}
+
 export function toExclaveRecord(
   row: ExclaveRow,
   presence: ExclavePresence = EMPTY_PRESENCE,
   fallbackLastSeen: string | null = null,
 ): ExclaveRecord {
   const status: ExclaveStatus = row.revoked_at ? "revoked" : "active";
+  const sudo = hasSudoState(row) ? sudoProjection(row) : null;
 
   return {
     id: row.id,
@@ -77,6 +142,7 @@ export function toExclaveRecord(
     lastSeenAt: presence.lastSeenAt ?? fallbackLastSeen,
     conflictCount: row.conflict_count,
     lastConflictAt: row.last_conflict_at,
+    ...(sudo !== null && isExclaveSudoState(sudo) ? { sudo } : {}),
   };
 }
 
