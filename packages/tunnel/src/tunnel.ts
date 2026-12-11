@@ -23,6 +23,7 @@ import {
   MESSAGE_TYPE,
   Ping,
   Pong,
+  WIRE_CLOSE_REASON_MAX_BYTES,
   WireFrameReader,
   wireErrorToCloseCode,
 } from "@muzzle/wire";
@@ -54,6 +55,27 @@ export const DEFAULT_INBOUND_QUEUE_BYTES = 8 * 1024 * 1024;
  * wire: 1006 means "the transport died without a handshake" and is never sent.
  */
 const WIRE_FALLBACK_CLOSE_CODE = 1000;
+
+/** UTF-8 codecs for the BYE reason clamp (`decode` without `stream` is stateless). */
+const REASON_ENCODER = new TextEncoder();
+const REASON_DECODER = new TextDecoder();
+
+/**
+ * Clamps a close reason to the wire's `bye.reason` cap (UTF-8 bytes) on a code
+ * point boundary: the decoder turns the code point split by the cut into
+ * U+FFFD, and it is dropped until the re-encoded text fits. Without this an
+ * over-long host reason would fail the BYE encode and demote a graceful close
+ * to a bare FIN.
+ */
+function truncateReason(reason: string): string {
+  const bytes = REASON_ENCODER.encode(reason);
+  if (bytes.length <= WIRE_CLOSE_REASON_MAX_BYTES) return reason;
+  let text = REASON_DECODER.decode(bytes.subarray(0, WIRE_CLOSE_REASON_MAX_BYTES));
+  while (REASON_ENCODER.encode(text).length > WIRE_CLOSE_REASON_MAX_BYTES) {
+    text = text.slice(0, -1);
+  }
+  return text;
+}
 
 /** Rejects zero/negative/NaN timing options instead of spinning or closing instantly. */
 function positiveOption(name: string, value: number): number {
@@ -169,7 +191,8 @@ export function createTunnel(options: TunnelOptions): TunnelHandle {
     const info = closeInfo;
     if (info === undefined) return false;
     const code = isWireCloseCode(info.code) ? info.code : WIRE_FALLBACK_CLOSE_CODE;
-    const bye = Bye.build({ code, reason: info.reason });
+    // Only the BYE reason is clamped: `closeInfo.reason` keeps the full text.
+    const bye = Bye.build({ code, reason: truncateReason(info.reason) });
     if (info.retryAfterMs !== undefined) bye.retryAfterMs = info.retryAfterMs;
     if (info.details !== undefined) bye.details = info.details;
     const ok = writeOut(bye);

@@ -217,7 +217,7 @@ function rejectSocket(socket: ByteSocket, code: TunnelCloseCode, reason: string)
     try {
       const frame = encodeWireMessage(Bye.build({ code, reason }));
       const written = socket.write(frame);
-      if (written === frame.length) {
+      if (written === true || written === frame.length) {
         socket.end();
         return;
       }
@@ -422,6 +422,10 @@ export function createHubServer(options: HubServerOptions): HubServer {
      * slot (reject-new); the caller then ends the read loop.
      */
     function admit(id: ExclaveId, ready: Ready): boolean {
+      // The tunnel may have died while the attest decision was pending: a dead
+      // tunnel must not take the slot (an eternal zombie session row), and an
+      // `onAdmitted` without a following `onClosed` would tell the same lie.
+      if (finished || tunnel.state !== "open") return false;
       const old = admitted.get(id);
       if (old !== undefined) {
         let decision: "evict-old" | "reject-new";
@@ -580,6 +584,9 @@ export function createHubServer(options: HubServerOptions): HubServer {
             tunnel.close(1011, "port failure", { hard: true });
             break readLoop;
           }
+          // A tunnel that died while the port was deciding needs no welcome
+          // (nor refusal): nothing is left to admit it into.
+          if (finished || tunnel.state !== "open") break readLoop;
           if (result.ok) {
             welcomeSent = true;
             maxInflight = result.welcome.limits.maxInflight;
@@ -769,7 +776,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
           // Hub-to-exclave shapes (RESULT, EVENT, WELCOME, ...) never arrive
           // on this side; this is the bug guard for anything else.
           closePhaseViolation(tunnel, msg.type, phaseState.phase);
-          break;
+          break readLoop;
       }
     }
   }

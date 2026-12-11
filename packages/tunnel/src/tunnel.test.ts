@@ -352,6 +352,34 @@ describe("createTunnel", () => {
     teardown(a, b);
   });
 
+  test("an over-long close reason is clamped to 1024 UTF-8 bytes on the BYE", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA });
+    const b = createTunnel({ socket: pair.socketB });
+    pair.connect(a.hooks, b.hooks);
+    a.tunnel.start();
+    b.tunnel.start();
+
+    // 2000 characters; the 1024-byte cut lands inside a 3-byte code point, so
+    // a naive byte slice would split it.
+    const reason = "€".repeat(342) + "x".repeat(2000 - 342);
+    a.tunnel.close(1001, reason);
+
+    await waitFor("B closes", () => b.tunnel.state === "closed");
+    const infoB = await b.tunnel.closed;
+    expect(infoB.code).toBe(1001);
+    expect(infoB.initiatedBy).toBe("peer");
+    // 341 whole € (1023 bytes): the split 342nd one is dropped, not replaced.
+    expect(infoB.reason).toBe("€".repeat(341));
+    expect(new TextEncoder().encode(infoB.reason).length).toBe(1023);
+
+    // The local side keeps the full reason: only the wire frame is clamped.
+    const infoA = await a.tunnel.closed;
+    expect(infoA.reason).toBe(reason);
+
+    teardown(a, b);
+  });
+
   test("close timeout: a non-responsive peer closes via closeTimeoutMs", async () => {
     const pair = new MemorySocketPair();
     const a = createTunnel({ socket: pair.socketA, closeTimeoutMs: 30 });

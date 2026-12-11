@@ -22,6 +22,8 @@ import type { ByteSocket, SocketHooks } from "./types";
 const DEFAULT_HOSTNAME = "127.0.0.1";
 /** Cap on bytes held before `attach`; a peer cannot make the adapter buffer forever. */
 const MAX_PRE_ATTACH_BYTES = 1 << 20;
+/** Default `preTlsTimeoutMs`: 10 s for the TLS handshake before publishing. */
+const DEFAULT_PRE_TLS_TIMEOUT_MS = 10_000;
 
 /**
  * Bun's TLS options plus `sigalgs`. Bun 1.4.5 accepts `sigalgs` at runtime but
@@ -74,11 +76,10 @@ class BunByteSocket implements ByteSocket {
   constructor(private readonly socket: Bun.Socket<undefined>) {}
 
   write(chunk: Uint8Array): number | boolean {
-    try {
-      return this.socket.write(chunk);
-    } catch {
-      return false;
-    }
+    // Let the exception travel: `BoundedWriter.socketWrite` catches it and
+    // kills the writer, so a dead socket is a transport failure, never a
+    // backpressure signal.
+    return this.socket.write(chunk);
   }
 
   end(): void {
@@ -173,6 +174,13 @@ export interface BunListenerOptions {
   onAccept?: (peer: { remoteAddress: string }) => boolean;
   /** Called when a connection that passed `onAccept` closes. */
   onClosed?: (peer: { remoteAddress: string }) => void;
+  /**
+   * Timeout on the TLS handshake before the socket is published; `<= 0`
+   * disables it. A client that connects but never handshakes (slowloris)
+   * must not hold a connection slot forever. Plain TCP listeners ignore it.
+   * Default 10 000.
+   */
+  preTlsTimeoutMs?: number;
 }
 
 /** A bound listener: `port` is only known after `HubServer.listen()` resolved. */
@@ -186,10 +194,13 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
   const hostname = options.hostname ?? DEFAULT_HOSTNAME;
   const requestedPort = options.port ?? 0;
   const useTls = options.tls !== undefined;
+  const preTlsTimeoutMs = options.preTlsTimeoutMs ?? DEFAULT_PRE_TLS_TIMEOUT_MS;
   let server: Bun.TCPSocketListener<undefined> | null = null;
   const connections = new Map<Bun.Socket<undefined>, BunByteSocket>();
   const published = new Set<Bun.Socket<undefined>>();
   const counted = new Set<Bun.Socket<undefined>>();
+  /** Slowloris guard: one pending TLS-handshake deadline per open socket. */
+  const preTlsTimers = new Map<Bun.Socket<undefined>, ReturnType<typeof setTimeout>>();
 
   function peerOf(socket: Bun.Socket<undefined>): PeerIdentity {
     const certificate = peerCertificate(socket);
@@ -197,6 +208,14 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
       fingerprint: certificate === null ? "" : normalizeFingerprint(certificate.fingerprint256),
       remoteAddress: socket.remoteAddress,
     };
+  }
+
+  function clearPreTlsTimer(socket: Bun.Socket<undefined>): void {
+    const timer = preTlsTimers.get(socket);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      preTlsTimers.delete(socket);
+    }
   }
 
   return {
@@ -247,11 +266,23 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
             counted.add(socket);
             const adapter = new BunByteSocket(socket);
             connections.set(socket, adapter);
+            // Slowloris guard: a client that connects but never completes the
+            // TLS handshake must not hold the slot forever. Disarmed by
+            // `handshake` (success or failure) and by the socket's `close`.
+            if (useTls && preTlsTimeoutMs > 0) {
+              preTlsTimers.set(
+                socket,
+                setTimeout(() => {
+                  socket.terminate();
+                }, preTlsTimeoutMs),
+              );
+            }
             // For plain TCP `handshake` never fires; TLS sockets are only
             // published once the peer certificate is available.
             if (!useTls) publish(socket, adapter);
           },
           handshake(socket, success, authorizationError) {
+            clearPreTlsTimer(socket);
             const adapter = connections.get(socket);
             if (adapter === undefined) return;
             // Bun can report `success: true` together with a non-null
@@ -271,6 +302,7 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
             connections.get(socket)?.drained();
           },
           close(socket, error) {
+            clearPreTlsTimer(socket);
             const adapter = connections.get(socket);
             connections.delete(socket);
             published.delete(socket);
@@ -290,6 +322,8 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
       });
       return {
         close: async () => {
+          for (const timer of preTlsTimers.values()) clearTimeout(timer);
+          preTlsTimers.clear();
           server?.stop(true);
           server = null;
         },
@@ -342,6 +376,8 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
       let adapter: BunByteSocket | null = null;
       let socketRef: Bun.Socket<undefined> | null = null;
       let aborted = false;
+      /** Positive proof: the peer certificate matched a pin. */
+      let pinVerified = false;
       let pinMismatch = false;
       let handshakeSettled = false;
       let handshakeOk = false;
@@ -395,8 +431,12 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
               handshakeError = error;
               // The pin is the identity: check it even when Bun reports a
               // hostname/SAN verdict, because that verdict is irrelevant under
-              // `rejectUnauthorized: false` + pins.
-              if (pinning && !matchesPins(socket, fingerprints, spkiPins)) {
+              // `rejectUnauthorized: false` + pins. A pin counts only when it
+              // positively matched; a failed handshake never sets
+              // pinMismatch — the handshake error owns that outcome.
+              if (pinning && matchesPins(socket, fingerprints, spkiPins)) {
+                pinVerified = true;
+              } else if (pinning && success) {
                 pinMismatch = true;
                 socket.terminate();
               }
@@ -427,21 +467,21 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
           await Promise.race([handshakePromise, abortPromise]);
         }
         if (aborted || signal.aborted) throw new Error("dial aborted");
-        // Under a pin (and no explicit chain check) Bun's hostname/SAN verdict
-        // is not the identity; only the pin is. Without pins, a failed
-        // handshake stays fatal as before.
-        const pinnedIdentity = pinning && !enforceChain;
-        if (useTls && !handshakeOk && !pinnedIdentity) {
-          throw handshakeError ?? new Error("TLS handshake failed");
-        }
-        // `success: true` with an authorization error means Bun accepted a
-        // chain it could not verify. With verification enabled that is fatal;
-        // with `rejectUnauthorized: false` the pin (or the host) owns identity.
-        if (useTls && enforceChain && handshakeError !== null) {
-          throw handshakeError;
-        }
-        if (pinMismatch) {
-          throw new ExclavePinError("TLS certificate pin mismatch");
+        // The pin is the identity and it is mandatory under `pinning`: a
+        // handshake that never produced a matching certificate is an error,
+        // not a "connected" dead socket. Chain/hostname verification only
+        // applies when the host explicitly asked for it (`enforceChain`).
+        if (useTls) {
+          if (pinning) {
+            if (!pinVerified) {
+              throw pinMismatch
+                ? new ExclavePinError("TLS certificate pin mismatch")
+                : (handshakeError ?? new Error("TLS handshake failed"));
+            }
+            if (enforceChain && handshakeError !== null) throw handshakeError;
+          } else if (!handshakeOk) {
+            throw handshakeError ?? new Error("TLS handshake failed");
+          }
         }
 
         // `open` assigned it in a callback, which control-flow analysis does
