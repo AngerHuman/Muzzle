@@ -303,10 +303,10 @@ function makeHub(link: Link, overrides: HubOverrides = {}): HubRig {
       const impl = overrides.auth?.resolvePeer;
       return impl !== undefined ? impl(peer) : { ok: true, exclaveId: "exclave-1" };
     },
-    onHello: async (id, hello) => {
+    onHello: async (id, hello, tunnel) => {
       counters.onHello++;
       const impl = overrides.auth?.onHello;
-      return impl !== undefined ? impl(id, hello) : { ok: true, welcome: makeWelcome() };
+      return impl !== undefined ? impl(id, hello, tunnel) : { ok: true, welcome: makeWelcome() };
     },
     onAttest: async (id, attest) => {
       counters.onAttest++;

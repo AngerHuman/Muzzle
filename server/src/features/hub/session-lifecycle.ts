@@ -186,7 +186,15 @@ export class SessionLifecycle {
       // startup reconcile should have closed) must not linger behind the newcomer.
       closeOpenExclaveSessions(this.db, exclaveId, "server_restart");
 
-      const session = createSession(this.db, { exclaveId, remoteAddr, userAgent });
+      // The v2 transport mints the session id in `onHello` — the WELCOME the
+      // client already saw carries it — so the row reuses it instead of
+      // generating a second id; a connection without one gets a fresh UUID.
+      const session = createSession(this.db, {
+        exclaveId,
+        remoteAddr,
+        userAgent,
+        ...(conn.sessionId ? { id: conn.sessionId } : {}),
+      });
       sessionId = session.id;
       conn.sessionId = session.id;
       conn.lastActivity = now;

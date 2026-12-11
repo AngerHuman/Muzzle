@@ -63,7 +63,10 @@ interface Harness {
   stop(): Promise<void>;
 }
 
-function makeHarness(overrides: Partial<ServerConfig> = {}): Harness {
+function makeHarness(
+  overrides: Partial<ServerConfig> = {},
+  opsHandler: ExclaveOpsHandler = FAKE_OPS,
+): Harness {
   const db = openDatabase(":memory:");
   const config = loadConfig({
     port: 0,
@@ -80,7 +83,7 @@ function makeHarness(overrides: Partial<ServerConfig> = {}): Harness {
     algorithm: "ed25519",
   });
   const auth = new Auth(db, config);
-  const hub = new Hub(db, config, FAKE_OPS);
+  const hub = new Hub(db, config, opsHandler);
   const transport = new ExclaveTcpTransport({
     auth,
     db,
@@ -94,7 +97,7 @@ function makeHarness(overrides: Partial<ServerConfig> = {}): Harness {
     maxConnections: config.exclaveMaxConnections,
     maxPerIp: config.exclaveMaxPerIp,
     config,
-    ops: FAKE_OPS,
+    ops: opsHandler,
   });
   return {
     db,
@@ -109,6 +112,18 @@ function makeHarness(overrides: Partial<ServerConfig> = {}): Harness {
       db.close();
     },
   };
+}
+
+/** The mTLS identity row: the exclaves table is the certificate registry. */
+function seedExclaveRow(db: Database, id: string, certFingerprint: string): void {
+  // A raw insert keeps the test free of a deep feature import (the
+  // architecture rule); the exclaves row is the mTLS identity registry.
+  db.query(
+    `INSERT INTO exclaves
+      (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
+       artifact_path, artifact_size, downloads, created_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, 'http://127.0.0.1', 'bun-linux-x64', NULL, 0, 0, ?, NULL)`,
+  ).run(id, id, "token-hash", "tok", certFingerprint, new Date().toISOString());
 }
 
 function countRows(db: Database, table: "exclaves" | "sessions"): number {
@@ -230,7 +245,13 @@ function tlsConnect(
         },
         data(_socket, chunk) {
           for (const frame of reader.push(chunk)) {
-            messages.push(decodeFrame(frame));
+            const message = decodeFrame(frame);
+            messages.push(message);
+            // Answer a DRAIN right away so a shutdown settles without the
+            // deadline timer; the in-flight ops still gate the close.
+            if (message.type === MESSAGE_TYPE.DRAIN) {
+              connection.send({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 });
+            }
           }
         },
         close() {
@@ -269,6 +290,14 @@ async function waitForCondition(check: () => boolean, timeoutMs = 2_000): Promis
     await Bun.sleep(5);
   }
   throw new Error("Timed out waiting for a condition");
+}
+
+/** Completes the v2 handshake (HELLO → WELCOME → ATTEST → READY) on a live connection. */
+async function handshaken(conn: WireConnection): Promise<void> {
+  conn.send(makeHello());
+  await conn.waitFor(MESSAGE_TYPE.WELCOME);
+  conn.send(makeAttest());
+  await conn.waitFor(MESSAGE_TYPE.READY);
 }
 
 describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
@@ -354,29 +383,10 @@ describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
         days: 30,
         algorithm: "ed25519",
       });
-      // A raw insert keeps the test free of a deep feature import (the
-      // architecture rule); the exclaves row is the mTLS identity registry.
-      h.db
-        .query(
-          `INSERT INTO exclaves
-            (id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
-             artifact_path, artifact_size, downloads, created_at, revoked_at)
-           VALUES (?, ?, ?, ?, ?, 'http://127.0.0.1', 'bun-linux-x64', NULL, 0, 0, ?, NULL)`,
-        )
-        .run(
-          "exclave-alpha",
-          "exclave-alpha",
-          "token-hash",
-          "tok",
-          fingerprintOfPem(clientCert.certPem),
-          new Date().toISOString(),
-        );
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
 
       const conn = await tlsConnect(port, clientCert, h.serverCertPem);
-      conn.send(makeHello());
-      await conn.waitFor(MESSAGE_TYPE.WELCOME);
-      conn.send(makeAttest());
-      await conn.waitFor(MESSAGE_TYPE.READY);
+      await handshaken(conn);
 
       // The domain outcomes survive the tunnel swap: one connected exclave,
       // one open session row.
@@ -390,6 +400,100 @@ describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
       await conn.closed;
       // The slot frees again: presence forgets the exclave.
       await waitForCondition(() => h.hub.connectedExclaveCount() === 0);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test("the hub heartbeat pings refresh presence and the session row without ops", async () => {
+    // A 40 ms domain heartbeat: several pings land inside the test window.
+    const h = makeHarness({ heartbeatIntervalMs: 40 });
+    try {
+      const port = await h.transport.start();
+      const clientCert = generateSelfSignedCert({
+        cn: "exclave-alpha",
+        days: 30,
+        algorithm: "ed25519",
+      });
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem);
+      await handshaken(conn);
+
+      // No op ever runs: only the domain ping (Heartbeat → connection.ping →
+      // hub.heartbeat) can move the session row's heartbeat, and the exclave
+      // presence is derived from the same liveness write. Before the fix the
+      // v2 adapter's ping was a no-op, so an idle exclave aged out of its row.
+      await waitForCondition(() => {
+        const row = h.db
+          .query(
+            `SELECT connected_at, last_heartbeat_at FROM sessions
+             WHERE exclave_id = 'exclave-alpha'`,
+          )
+          .get() as { connected_at: string; last_heartbeat_at: string } | null;
+        return row !== null && row.last_heartbeat_at > row.connected_at;
+      });
+      expect(h.hub.getPresence("exclave-alpha")).toMatchObject({ connected: true });
+
+      conn.close();
+      await conn.closed;
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test("shutdown drains the admitted tunnel: an in-flight op's RESULT leaves before the BYE", async () => {
+    let opStarted = false;
+    let releaseOp!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseOp = resolve;
+    });
+    const slowOps: ExclaveOpsHandler = {
+      ...FAKE_OPS,
+      handle: async (conn, payload) => {
+        opStarted = true;
+        await gate;
+        // Like the real handler, the frame goes out BEFORE the outcome is
+        // returned; the drain must not cut it.
+        conn.send({ type: "ok", opId: payload.opId, result: {} });
+        return { status: "ok", errorCode: null };
+      },
+    };
+    const h = makeHarness({}, slowOps);
+    try {
+      const port = await h.transport.start();
+      const clientCert = generateSelfSignedCert({
+        cn: "exclave-alpha",
+        days: 30,
+        algorithm: "ed25519",
+      });
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem);
+      await handshaken(conn);
+
+      // An op in flight when the shutdown starts: the DRAIN must not cut it.
+      conn.send({
+        type: MESSAGE_TYPE.OP,
+        opId: 1,
+        method: "secrets.list",
+        params: {},
+        deadlineMs: 5_000,
+      });
+      await waitForCondition(() => opStarted);
+
+      const shuttingDown = h.transport.shutdown();
+      // The client auto-acked the DRAIN (tlsConnect); the close waits for the
+      // op to settle, so its RESULT still leaves on the tunnel.
+      releaseOp();
+      await shuttingDown;
+      await conn.closed;
+
+      const types = conn.messages.map((message) => message.type);
+      const drainAt = types.indexOf(MESSAGE_TYPE.DRAIN);
+      const resultAt = types.indexOf(MESSAGE_TYPE.RESULT);
+      const byeAt = types.indexOf(MESSAGE_TYPE.BYE);
+      expect(drainAt).toBeGreaterThanOrEqual(0);
+      expect(resultAt).toBeGreaterThan(drainAt);
+      expect(byeAt).toBeGreaterThan(resultAt);
     } finally {
       await h.stop();
     }

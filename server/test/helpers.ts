@@ -350,11 +350,11 @@ export function makeAttest(pins: readonly string[] = []): WireMessage {
 }
 
 /**
- * The hub mints `welcome.sessionId` in `onHello`, before the domain session
- * row exists — the row is created at ATTEST time (`onAdmitted`). The row is
- * the session of record (the admin channel and the ops log carry its id), so
- * the test client reports it as the welcome's session id, the way the v1
- * handshake did.
+ * The hub mints `welcome.sessionId` in `onHello` and the session row reuses
+ * it when it is created at ATTEST time (`onAdmitted`), so the client's id
+ * and the row's id are the same one by construction. The lookup stays as the
+ * guard that reports the session of record (the admin channel and the ops
+ * log carry the row's id) either way.
  */
 function reconcileWelcome(ctx: TestContext, exclaveId: string, welcome: Welcome): Welcome {
   if (!exclaveId) return welcome;
@@ -448,6 +448,11 @@ export function connectExclaveTcp(
             continue;
           }
           messages.push(message);
+          // The real client answers a DRAIN with DRAIN_ACK; the test double
+          // does the same, so a shutdown settles without the drain deadline.
+          if (message.type === MESSAGE_TYPE.DRAIN) {
+            _socket.write(encodeWireMessage({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 }));
+          }
         }
       },
       close() {

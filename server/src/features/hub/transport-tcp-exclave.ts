@@ -1,13 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
+import { DEFAULT_INBOUND_QUEUE_BYTES } from "@muzzle/tunnel";
 import { type BunListener, createBunListener } from "@muzzle/tunnel/bun";
-import { createHubServer, type HubServer } from "@muzzle/tunnel/hub";
+import { createHubServer, DEFAULT_HANDSHAKE_TIMEOUT_MS, type HubServer } from "@muzzle/tunnel/hub";
 import type { ServerConfig } from "../../core/config";
 import type { Auth } from "../auth";
+import { CLOSE_CODES } from "./close";
 import type { ExclaveOpsHandler } from "./ports";
 import { createHubPortsV2 } from "./ports-v2";
 import type { Hub } from "./service";
-import type { CloseReason } from "./types";
 
 /**
  * Exclave transport (v2): a thin adapter over `@muzzle/tunnel`. The listener
@@ -17,55 +18,15 @@ import type { CloseReason } from "./types";
  * `createHubPortsV2` (`./ports-v2`), which wraps the `Hub` domain object.
  *
  * What stays in this file are the responsibilities that predate the tunnel:
- *
- * - the pre-auth caps. `onAccept` runs on `open`, BEFORE the TLS handshake,
- *   so the caps also protect half-open handshakes (each of which already cost
- *   the server an ML-DSA signature flight, ~7-10 KB): a global open-socket
- *   cap, a per-IP cap, and the per-IP credential budget (`auth.rateLimit`).
- *   A refusal terminates the socket before any byte is parsed; the accepted
- *   socket's certificate is resolved (and its failures recorded) later, by
- *   the auth port's `resolvePeer`.
- * - the close-code table ({@link CLOSE_CODES}) and the write-accounting
- *   helper ({@link tryWrite}), kept for the tests that pin their behaviour.
+ * the pre-auth caps. `onAccept` runs on `open`, BEFORE the TLS handshake,
+ * so the caps also protect half-open handshakes (each of which already cost
+ * the server an ML-DSA signature flight, ~7-10 KB): a global open-socket
+ * cap, a per-IP cap, and the per-IP credential budget (`auth.rateLimit`).
+ * A refusal terminates the socket before any byte is parsed; the accepted
+ * socket's certificate is resolved (and its failures recorded) later, by
+ * the auth port's `resolvePeer`. The close-code table lives in `./close`.
  */
 
-export const CLOSE_CODES: Record<CloseReason, { code: number; reason: string }> = {
-  exclave_closed: { code: 1000, reason: "exclave_closed" },
-  error: { code: 1011, reason: "session_failed" },
-  heartbeat_timeout: { code: 4408, reason: "heartbeat_timeout" },
-  revoked: { code: 4403, reason: "revoked" },
-  // Reconcile-only reason: no socket is ever closed with it, but the record
-  // must stay exhaustive over CloseReason.
-  server_restart: { code: 1001, reason: "server_restart" },
-  server_shutdown: { code: 1001, reason: "server_shutdown" },
-  superseded: { code: 4410, reason: "superseded" },
-};
-
-/** The write side of a socket, so the accounting below is testable without a listener. */
-export interface FrameSink {
-  write(data: Buffer): number | boolean;
-}
-
-/**
- * Writes one frame and reports whether the WHOLE frame was accepted.
- *
- * Bun reports the number of bytes it took — a short count means the peer's window is
- * full, a negative count means the socket is gone — and it does not throw for either.
- */
-export function tryWrite(socket: FrameSink, data: Buffer): boolean {
-  try {
-    const accepted = socket.write(data);
-    if (typeof accepted === "number") return accepted === data.length;
-    return accepted === true;
-  } catch {
-    return false;
-  }
-}
-
-/** Protocol handshake deadline (hello → ready); the tunnel kernel's own default. */
-const HANDSHAKE_TIMEOUT_MS = 10_000;
-/** Kernel inbound-queue default (`tunnel.ts`); a frame-cap override must not shrink it. */
-const DEFAULT_INBOUND_QUEUE_BYTES = 8 * 1024 * 1024;
 /** Drain window offered to admitted tunnels on shutdown; the kernel's graceful-close timeout. */
 const SHUTDOWN_DRAIN_DEADLINE_MS = 5_000;
 
@@ -158,13 +119,14 @@ export class ExclaveTcpTransport {
       ops: ports.opsPort,
       notify: ports.notifyPort,
       slotPolicy: ports.slotPolicy,
-      handshakeTimeoutMs: HANDSHAKE_TIMEOUT_MS,
+      // Both limits come from the kernel as single sources: the handshake
+      // deadline is the kernel's own default, and no `maxQueuedOps` is
+      // passed — its default formula `max(16, inflight * 4)` over the
+      // welcome `maxInflight` is exactly what the adapter used to restate.
+      handshakeTimeoutMs: DEFAULT_HANDSHAKE_TIMEOUT_MS,
       heartbeatMs: this.deps.config.heartbeatIntervalMs,
       // A rejected duplicate retries after the operator-tuned stale window.
       rejectRetryAfterMs: this.deps.sessionStaleMs,
-      // Mirror the kernel's queue formula (max(16, inflight * 4)) over the
-      // configured inflight cap, so a slow port cannot grow the queue freely.
-      maxQueuedOps: Math.max(16, this.deps.config.opsMaxConcurrent * 4),
       // The kernel's default inbound queue is 8 MiB; an operator-raised frame
       // cap must not overflow it before the ops handler can answer `too_large`.
       inboundQueueBytes: Math.max(DEFAULT_INBOUND_QUEUE_BYTES, this.deps.maxOpFrameBytes * 3),
@@ -264,8 +226,9 @@ export class ExclaveTcpTransport {
   }
 
   /**
-   * Drains the admitted tunnels (best effort), closes the hub server — the
-   * listener included — with `1001 server_shutdown`, and drops every counter.
+   * Drains the admitted tunnels (best effort), waits for the drain to settle,
+   * closes the hub server — the listener included — with `1001
+   * server_shutdown`, and drops every counter.
    */
   async shutdown(): Promise<void> {
     const hubServer = this.hubServer;
@@ -276,13 +239,28 @@ export class ExclaveTcpTransport {
     if (hubServer === undefined) return;
 
     // Best effort: announce a DRAIN to every admitted tunnel so in-flight ops
-    // can finish, then close. `hubServer.close` owns the listener shutdown
-    // and waits for every tunnel to settle.
+    // can finish. `hubServer.close` owns the listener shutdown and writes the
+    // BYE to every tunnel BEFORE it stops the listener — so the DRAIN must
+    // leave first, and the close must wait for the drain window.
+    const tunnels = [...hubServer.tunnels.values()];
     for (const exclaveId of [...hubServer.tunnels.keys()]) {
       hubServer.drain(exclaveId, {
         deadlineMs: SHUTDOWN_DRAIN_DEADLINE_MS,
         reason: CLOSE_CODES.server_shutdown.reason,
       });
+    }
+    // Every admitted tunnel settles on its own (the peer acked the DRAIN and
+    // its in-flight ops finished, or the kernel's drain deadline fired); the
+    // timer is the safety net for a hung peer, and it is cleared either way
+    // so the shutdown never holds the event loop past the window.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SHUTDOWN_DRAIN_DEADLINE_MS);
+    });
+    try {
+      await Promise.race([Promise.allSettled(tunnels.map((tunnel) => tunnel.closed)), deadline]);
+    } finally {
+      clearTimeout(timer);
     }
     await hubServer.close(1001, CLOSE_CODES.server_shutdown.reason);
   }

@@ -79,9 +79,15 @@ export interface HubAuthPort {
   ): Promise<
     { ok: true; exclaveId: ExclaveId | null } | { ok: false; code: TunnelCloseCode; reason: string }
   >;
+  /**
+   * The `tunnel` the hello arrived on: hosts key per-connection state (the
+   * session id the WELCOME will carry) by it, so the same object reaches the
+   * notify port's `onAdmitted`/`onConflict`.
+   */
   onHello(
     exclaveId: ExclaveId,
     hello: Hello,
+    tunnel: Tunnel,
   ): Promise<
     | { ok: true; welcome: Welcome }
     | {
@@ -131,10 +137,23 @@ export interface HubOpsPort {
  * (`server/features/hub/transport-ws-admin.ts`).
  */
 export interface HubNotifyPort {
-  onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: Ready): void;
+  /**
+   * `peer` is the accepted connection's identity (the listener's view of the
+   * socket), so a host can stamp the session row and the conflict events with
+   * the real remote address instead of a side table.
+   */
+  onAdmitted?(exclaveId: ExclaveId, tunnel: Tunnel, ready: Ready, peer: PeerIdentity): void;
   onEvicted?(exclaveId: ExclaveId, oldTunnel: Tunnel, newTunnel: Tunnel): void;
-  /** The challenger lost the slot to a live tunnel (`reject-new`). */
-  onConflict?(exclaveId: ExclaveId, existingTunnel: Tunnel, challenger: Tunnel): void;
+  /**
+   * The challenger lost the slot to a live tunnel (`reject-new`); `peer` is
+   * the challenger's identity.
+   */
+  onConflict?(
+    exclaveId: ExclaveId,
+    existingTunnel: Tunnel,
+    challenger: Tunnel,
+    peer: PeerIdentity,
+  ): void;
   onClosed?(exclaveId: ExclaveId, tunnel: Tunnel, info: TunnelCloseInfo): void;
 }
 
@@ -180,7 +199,11 @@ export interface HubServer {
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
 
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+/**
+ * Hosts may pass it explicitly (the server adapter does, so the deadline is
+ * one constant across the stack) or omit it; this is the single source.
+ */
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_REJECT_RETRY_AFTER_MS = 1000;
 
 /**
@@ -401,7 +424,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         }
         if (decision === "reject-new") {
           tunnel.close(4409, "session_conflict", { retryAfterMs: rejectRetryAfterMs });
-          notifyQuietly(() => notify?.onConflict?.(id, old, tunnel));
+          notifyQuietly(() => notify?.onConflict?.(id, old, tunnel, peer));
           return false;
         }
         admitted.set(id, tunnel);
@@ -414,7 +437,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
       clearTimeout(handshakeTimer);
       tunnel.send(ready);
       phaseState.phase = "ready";
-      notifyQuietly(() => notify?.onAdmitted?.(id, tunnel, ready));
+      notifyQuietly(() => notify?.onAdmitted?.(id, tunnel, ready, peer));
       return true;
     }
 
@@ -543,7 +566,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
           }
           let result: HelloDecision;
           try {
-            result = await auth.onHello(exclaveId, msg);
+            result = await auth.onHello(exclaveId, msg, tunnel);
           } catch {
             tunnel.close(1011, "port failure", { hard: true });
             break readLoop;
