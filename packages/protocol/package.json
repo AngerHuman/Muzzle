@@ -5,7 +5,6 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./frame": "./src/frame.ts",
     "./x509": "./src/x509.ts",
     "./vocabulary": "./src/vocabulary.ts",
     "./admin": "./src/admin.ts"
