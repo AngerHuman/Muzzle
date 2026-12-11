@@ -71,6 +71,10 @@ function truncateReason(reason: string): string {
   const bytes = REASON_ENCODER.encode(reason);
   if (bytes.length <= WIRE_CLOSE_REASON_MAX_BYTES) return reason;
   let text = REASON_DECODER.decode(bytes.subarray(0, WIRE_CLOSE_REASON_MAX_BYTES));
+  // A cut inside a code point decodes as U+FFFD; drop the replacement tail
+  // rather than clipping the last whole code point just because re-encoding
+  // U+FFFD happened to fit.
+  if (text.endsWith("\uFFFD")) text = text.slice(0, -1);
   while (REASON_ENCODER.encode(text).length > WIRE_CLOSE_REASON_MAX_BYTES) {
     text = text.slice(0, -1);
   }

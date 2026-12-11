@@ -380,6 +380,26 @@ describe("createTunnel", () => {
     teardown(a, b);
   });
 
+  test("a 4-byte code point split at the BYE cap is dropped, not replaced", async () => {
+    const pair = new MemorySocketPair();
+    const a = createTunnel({ socket: pair.socketA });
+    const b = createTunnel({ socket: pair.socketB });
+    pair.connect(a.hooks, b.hooks);
+    a.tunnel.start();
+    b.tunnel.start();
+
+    // 1021 ASCII + 4-byte emoji: the 1024-byte cut lands inside the emoji.
+    const reason = "x".repeat(1021) + "😀" + "y".repeat(100);
+    a.tunnel.close(1001, reason);
+
+    await waitFor("B closes", () => b.tunnel.state === "closed");
+    const infoB = await b.tunnel.closed;
+    expect(infoB.reason).toBe("x".repeat(1021));
+    expect(new TextEncoder().encode(infoB.reason).length).toBe(1021);
+
+    teardown(a, b);
+  });
+
   test("close timeout: a non-responsive peer closes via closeTimeoutMs", async () => {
     const pair = new MemorySocketPair();
     const a = createTunnel({ socket: pair.socketA, closeTimeoutMs: 30 });
