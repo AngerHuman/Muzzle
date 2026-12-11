@@ -154,6 +154,14 @@ export interface TunnelTimingOptions {
   inboundQueueBytes?: number;
 }
 
+/**
+ * Default handshake deadline, shared by both hosts. Host-owned: the kernel
+ * tracks transport state only and never learns the protocol phase, so it
+ * cannot enforce this itself. Hosts may override it per instance (the server
+ * adapter does, keeping the deadline one constant across the stack).
+ */
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+
 // ---------------------------------------------------------------------------
 // Kernel interface
 // ---------------------------------------------------------------------------

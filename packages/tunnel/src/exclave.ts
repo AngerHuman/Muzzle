@@ -34,8 +34,10 @@ import type {
   TunnelCloseInfo,
   TunnelTimingOptions,
   Welcome,
+  WireMessageType,
   WriterOptions,
 } from "./types";
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
 
 /** One dialed transport connection plus the host-side way to attach kernel hooks. */
 export interface ConnectedSocket {
@@ -152,7 +154,6 @@ export interface ExclaveSession {
   send(message: ExclaveOutboundMessage): boolean;
 }
 
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 /** Upper bound for any renewal delay: the 32-bit setTimeout cap, not a policy choice. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 /** Renewal delay used when `expiresAt` cannot be parsed. */
@@ -184,6 +185,14 @@ function resolveRenewDelay(
   // setTimeout, which treats it as an immediate timer.
   if (!Number.isFinite(delay)) delay = INVALID_EXPIRY_FALLBACK_MS;
   return Math.min(Math.max(delay, 0), MAX_TIMER_DELAY_MS);
+}
+
+/**
+ * The peer sent a message outside the current phase: the shared close shape of
+ * the read loop (1002 + `phase_violation:<TYPE>@<phase>`).
+ */
+function closePhaseViolation(tunnel: Tunnel, type: WireMessageType, phase: ProtocolPhase): void {
+  tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[type]}@${phase}`);
 }
 
 export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSession {
@@ -380,7 +389,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.WELCOME: {
             // Handshaking only: a welcome after admission is a phase violation.
             if (phase !== "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             // A message queued before the close may arrive after it; the
@@ -410,7 +419,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.READY: {
             // Handshaking only: a second ready is a phase violation.
             if (phase !== "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             if (tunnel.state !== "open") break;
@@ -436,7 +445,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.ENROLL_RESULT: {
             // Handshaking only: the enrollment answer closes the attempt.
             if (phase !== "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             if (options.enroll === undefined) {
@@ -452,7 +461,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.RESULT: {
             // Ready/draining only: a result before admission is a phase violation.
             if (phase === "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             quietly(() => handlers.onResult?.(msg));
@@ -461,7 +470,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.EVENT: {
             // Ready/draining only: events need an admitted tunnel.
             if (phase === "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             try {
@@ -478,7 +487,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.DRAIN: {
             // Ready/draining only: the drain starts after admission.
             if (phase === "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             if (tunnel.state !== "open") break;
@@ -490,7 +499,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           case MESSAGE_TYPE.CERT_NEXT: {
             // Ready/draining only: a cert rotation needs an admitted tunnel.
             if (phase === "handshaking") {
-              tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+              closePhaseViolation(tunnel, msg.type, phase);
               break;
             }
             try {
@@ -503,7 +512,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           default:
             // Nothing else belongs on the exclave side of the wire (HELLO and
             // friends travel the other way); this is the bug guard.
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phase}`);
+            closePhaseViolation(tunnel, msg.type, phase);
             break;
         }
       }

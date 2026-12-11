@@ -43,8 +43,10 @@ import type {
   TunnelCloseInfo,
   TunnelTimingOptions,
   Welcome,
+  WireMessageType,
   WriterOptions,
 } from "./types";
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from "./types";
 
 export type ExclaveId = string;
 
@@ -199,11 +201,10 @@ export interface HubServer {
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
 
-/**
- * Hosts may pass it explicitly (the server adapter does, so the deadline is
- * one constant across the stack) or omit it; this is the single source.
- */
-export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+// Re-exported so hosts keep importing the deadline from this entrypoint
+// (`@muzzle/tunnel/hub`); the single source is `./types`.
+export { DEFAULT_HANDSHAKE_TIMEOUT_MS };
+
 const DEFAULT_REJECT_RETRY_AFTER_MS = 1000;
 
 /**
@@ -225,6 +226,14 @@ function rejectSocket(socket: ByteSocket, code: TunnelCloseCode, reason: string)
     }
   }
   socket.terminate();
+}
+
+/**
+ * The peer sent a message outside the current phase: the shared close shape of
+ * the read loop (1002 + `phase_violation:<TYPE>@<phase>`).
+ */
+function closePhaseViolation(tunnel: Tunnel, type: WireMessageType, phase: ProtocolPhase): void {
+  tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[type]}@${phase}`);
 }
 
 /** Unwrapped decision shapes of the auth port, for the per-message handlers. */
@@ -511,7 +520,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
       if (msg.type === MESSAGE_TYPE.ENROLL) {
         // ENROLL is the pre-hello alternative branch: handshaking only.
         if (phaseState.phase !== "handshaking") {
-          tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+          closePhaseViolation(tunnel, msg.type, phaseState.phase);
           break;
         }
         // The enroll-only connection (the check above rejected everything
@@ -555,7 +564,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         case MESSAGE_TYPE.HELLO: {
           // Handshaking only: a hello after admission is a phase violation.
           if (phaseState.phase !== "handshaking") {
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
           if (welcomeSent) {
@@ -592,7 +601,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         case MESSAGE_TYPE.ATTEST: {
           // Handshaking only, and only after the welcome: the attest answers it.
           if (phaseState.phase !== "handshaking") {
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
           if (!welcomeSent) {
@@ -627,7 +636,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         case MESSAGE_TYPE.OP: {
           // Ready/draining only: an op before admission is a phase violation.
           if (phaseState.phase === "handshaking") {
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
           if (phaseState.phase === "draining") {
@@ -669,7 +678,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         case MESSAGE_TYPE.EVENT_ACK: {
           // Ready/draining only: acks exist once the tunnel is admitted.
           if (phaseState.phase === "handshaking") {
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
           try {
@@ -685,7 +694,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
           // sent DRAIN; accepting it in ready would let a peer close a healthy
           // tunnel.
           if (phaseState.phase === "handshaking") {
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
           if (phaseState.phase !== "draining") {
@@ -709,7 +718,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         case MESSAGE_TYPE.RENEW: {
           // Ready/draining only: a renewal needs an admitted tunnel to renew.
           if (phaseState.phase === "handshaking") {
-            tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+            closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }
           if (phaseState.phase === "draining") {
@@ -759,7 +768,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
         default:
           // Hub-to-exclave shapes (RESULT, EVENT, WELCOME, ...) never arrive
           // on this side; this is the bug guard for anything else.
-          tunnel.close(1002, `phase_violation:${MESSAGE_TYPE[msg.type]}@${phaseState.phase}`);
+          closePhaseViolation(tunnel, msg.type, phaseState.phase);
           break;
       }
     }
