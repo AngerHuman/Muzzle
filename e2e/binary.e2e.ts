@@ -273,7 +273,7 @@ describe("compiled binary against a separate server process", () => {
           command: "sh",
           args: ["a".repeat(140_000)],
         }),
-      ).rejects.toThrow("exceeds 131072 bytes");
+      ).rejects.toThrow("cap is 131072");
 
       expect(await primary.callTool("get_plain_secret", { key: "e2e_plain" })).toBe(values.plain);
     },
@@ -368,7 +368,7 @@ describe("compiled binary against a separate server process", () => {
       expect(JSON.parse(await client.callTool("list_secrets"))).toBeInstanceOf(Object);
 
       await server.stopProcess();
-      await client.waitForStderr("closed (1001)");
+      await client.waitForStderr("closed (1000)");
 
       await server.restart();
       await server.waitForConnected(exclave.exclaveId, 10_000);
