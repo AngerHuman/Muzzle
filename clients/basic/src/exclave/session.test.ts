@@ -40,10 +40,14 @@ interface FakeHubOptions {
   malformedWelcomeHandshakes?: number;
   /** Custom open behavior (close codes, terminates); default runs the handshake. */
   onOpen?: (socket: FakeSocket) => void;
-  /** The first N handshakes are closed with `4409 session_conflict`. */
+  /** The first N handshakes are closed with `4409 session_conflict` on HELLO (pre-welcome). */
   conflicts?: number;
-  /** This exact handshake is closed with `4409` (after an earlier welcome). */
-  conflictAt?: number;
+  /**
+   * These handshakes are closed with `4409` on ATTEST — after a WELCOME, the
+   * v2 order (a duplicate loses the slot at ATTEST, not at HELLO). A number
+   * is one exact handshake; an array is a set of handshakes.
+   */
+  conflictAt?: number | number[];
   /** Close reason used for `4409` (default `session_conflict`). */
   conflictReason?: string;
   /** `retryAfterMs` carried by the `4409` bye (the real hub sends one). */
@@ -136,9 +140,14 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
   };
   const sockets = new Set<FakeSocket>();
 
-  const conflicted = (handshake: number): boolean =>
-    (options.conflicts !== undefined && handshake <= options.conflicts) ||
-    options.conflictAt === handshake;
+  const preWelcomeConflict = (handshake: number): boolean =>
+    options.conflicts !== undefined && handshake <= options.conflicts;
+
+  const postWelcomeConflict = (handshake: number): boolean => {
+    const at = options.conflictAt;
+    if (at === undefined) return false;
+    return Array.isArray(at) ? at.includes(handshake) : at === handshake;
+  };
 
   const listener = Bun.listen<{ handshake: number; reader: WireFrameReader }>({
     hostname: "127.0.0.1",
@@ -183,7 +192,7 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
               break;
             case MESSAGE_TYPE.HELLO: {
               const handshake = socket.data.handshake;
-              if (conflicted(handshake)) {
+              if (preWelcomeConflict(handshake)) {
                 closeWith(
                   socket,
                   4409,
@@ -231,6 +240,15 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
               break;
             }
             case MESSAGE_TYPE.ATTEST:
+              if (postWelcomeConflict(socket.data.handshake)) {
+                closeWith(
+                  socket,
+                  4409,
+                  options.conflictReason ?? "session_conflict",
+                  options.conflictRetryAfterMs,
+                );
+                break;
+              }
               socket.write(
                 encodeWireMessage({
                   type: MESSAGE_TYPE.READY,
@@ -651,7 +669,11 @@ describe("exclave session", () => {
   });
 
   test("three consecutive 4409 closes are terminal (duplicate binary)", async () => {
-    const hub = startFakeHub({ conflicts: 99 });
+    // The v2 order: every handshake gets a WELCOME, then loses the slot at
+    // ATTEST. A WELCOME is not a fresh-host signal (the duplicate sees one
+    // before its 4409), so only READY may reset the duplicate counter —
+    // on the old onWelcome reset this looped forever instead of going terminal.
+    const hub = startFakeHub({ conflictAt: [1, 2, 3] });
     const lines: string[] = [];
     const session = track(
       connect(hub, { staleDelayMs: 5, backoff: () => 5, log: (line) => lines.push(line) }),

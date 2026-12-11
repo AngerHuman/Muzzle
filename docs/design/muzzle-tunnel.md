@@ -117,7 +117,7 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 
 - **Конструирование через `WireMessageBase.build`:** `static build<T extends WireMessageBase>(this: new () => T, fields: MessageFields<T>): T` выполняет `Object.assign(new this(), fields)`, где `MessageFields<T> = Omit<T, "type">`. Никаких позиционных аргументов, конструкторов с параметрами или ручных списков полей — все обязательные, опциональные и вложенные поля выводятся из самого класса.
 - **Литеральный `type`:** каждый класс объявляет `readonly type = MESSAGE_TYPE.X` без аннотации (без widening), что сохраняет narrowing union'а.
-- **Симметрия с `decodeFrame`:** `decodeFrame` возвращает **инстансы классов** (`Object.assign(new entry.ctor(), value, { type: entry.type })`), симметрично `build`. `encodeWireMessage` по-прежнему валидирует сообщение через `entry.validate`.
+- **Симметрия с `decodeFrame`:** `decodeFrame` возвращает **инстансы классов** (`Object.assign(new entry.ctor(), value, { type: entry.type })`), симметрично `build`. `encodeWireMessage` проверяет лимит тела (`entry.maxBody`), но не гоняет полную schema-валидацию: поля уже типизированы, а `BYE.reason` ядро усекает до 1024 байт UTF-8 перед отправкой.
 
 Примеры создания сообщений:
 
@@ -259,6 +259,7 @@ idle → open → closing → closed
 - **Single consumer.** `listen()` возвращает поток ровно на одного читателя; второй одновременный потребитель — ошибка программиста.
 - **Завершение.** Итерация заканчивается, когда туннель уходит в `closed` — не бросая исключение на нормальное закрытие; код и причина доступны через `closed`.
 - **Bounded queue — инвариант.** Входящий буфер ограничен **kernel-опцией** `TunnelOptions.inboundQueueBytes` (дефолт ~8 MiB). Лимиты из `welcome` сюда не доходят: ядро не парсит `welcome`, и `maxInflight` — политика хоста, а не размер буфера. Медленный потребитель не должен раздувать память: заполнение очереди сверх лимита — `close(1009, "inbound_overflow", { hard: true })`.
+- **`welcome.limits.maxBody` рекламируется честно.** Body cap у `Op`/`OpResult` на проводе — 128 KiB (`OP_FRAME_MAX_BYTES` в `@muzzle/wire`): codec не примет больше, независимо от любого заявленного лимита. Серверный хост поэтому клампит `MUZZLE_OPS_FRAME_BYTES` до проводного капa в welcome (единоразовый `console.warn` при создании портов); значения ниже капa рекламируются клиенту как есть.
 - **Риск, который принимаем.** Хост, который забудет читать `listen()`, получит 1009 через один dead-window вместо неограниченного роста памяти. Это осознанный обмен: ясный отказ вместо OOM. На Step 6 тест обязан покрывать этот путь.
 
 ## Dispatch policy (hosts)
@@ -343,7 +344,7 @@ Kernel и хосты резервируют точки расширения дл
 
 ## Пять обязательных правок
 
-**(a) Таймауты: kernel и хост.** `closeTimeoutMs` (дефолт 3–5s) и `deadWindowMs` — таймауты kernel'а (`TunnelTimingOptions`), он их и режет; там же `heartbeatMs` и `inboundQueueBytes` (kernel-опции), которые оба хоста пробрасывают в `createTunnel`. `handshakeTimeoutMs` (дефолт 5–10s) — **host-owned** и покрывает **всю попытку**, включая dial: kernel не знает фазу `ready`, поэтому дедлайн держит хост (`ExclaveSession`, `HubServer`) и по истечении сам зовёт `tunnel.close(...)`; сессия дополнительно abort'ит висящий dial и не принимает его поздний результат.
+**(a) Таймауты: kernel и хост.** `closeTimeoutMs` (дефолт 3–5s) и `deadWindowMs` — таймауты kernel'а (`TunnelTimingOptions`), он их и режет; там же `heartbeatMs` и `inboundQueueBytes` (kernel-опции), которые оба хоста пробрасывают в `createTunnel`. Серверный транспорт пробрасывает `deadWindowMs = sessionTimeoutMs` (`MUZZLE_SESSION_TIMEOUT_MS`), чтобы kernel не резал молчащий туннель своим 45s дефолтом; pre-TLS handshake на стороне listener'а ограничен `preTlsTimeoutMs` (дефолт 10s, `@muzzle/tunnel/bun`). `handshakeTimeoutMs` (дефолт 5–10s) — **host-owned** и покрывает **всю попытку**, включая dial: kernel не знает фазу `ready`, поэтому дедлайн держит хост (`ExclaveSession`, `HubServer`) и по истечении сам зовёт `tunnel.close(...)`; сессия дополнительно abort'ит висящий dial и не принимает его поздний результат.
 
 **(b) Partial-write инвариант.** Текущий недописанный буфер хранится отдельно от очереди целых кадров. `close()` ставит BYE **после** текущего недописанного кадра (и может отменять ещё не начатые app-кадры из очереди), затем FIN дожидается drain'а backlog'а. BYE никогда не вклинивается внутрь частично записанного кадра.
 

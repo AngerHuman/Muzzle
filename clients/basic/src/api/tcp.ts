@@ -1,6 +1,5 @@
-import { MAX_OP_ID } from "@muzzle/protocol/vocabulary";
 import type { ErrorMessage } from "@muzzle/wire";
-import { encodeWireMessage, HEADER_BYTES, MESSAGE_TYPE, Op } from "@muzzle/wire";
+import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
 import type { ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
 import {
