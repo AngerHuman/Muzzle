@@ -74,6 +74,8 @@ export class ExclaveTcpTransport {
   private readonly lastCapWarnAt = { maxConnections: 0, maxPerIp: 0 };
   private listener: BunListener | undefined;
   private hubServer: HubServer | undefined;
+  /** Set by `shutdown()` before the counters drop: the drain window refuses new sockets. */
+  private shuttingDown = false;
 
   constructor(private readonly deps: ExclaveTcpTransportDeps) {}
 
@@ -125,6 +127,10 @@ export class ExclaveTcpTransport {
       // welcome `maxInflight` is exactly what the adapter used to restate.
       handshakeTimeoutMs: DEFAULT_HANDSHAKE_TIMEOUT_MS,
       heartbeatMs: this.deps.config.heartbeatIntervalMs,
+      // The operator-tuned silence window is also the kernel's dead window:
+      // a tunnel that stops answering pings is reaped on
+      // MUZZLE_SESSION_TIMEOUT_MS, not on the kernel's 45 s default.
+      deadWindowMs: this.deps.config.sessionTimeoutMs,
       // A rejected duplicate retries after the operator-tuned stale window.
       rejectRetryAfterMs: this.deps.sessionStaleMs,
       // The kernel's default inbound queue is 8 MiB; an operator-raised frame
@@ -164,6 +170,9 @@ export class ExclaveTcpTransport {
    * handshake, so the caps also stop a slowloris at the door.
    */
   private onAccept(peer: { remoteAddress: string }): boolean {
+    // The drain window keeps the listener up; a socket accepted in between
+    // would ride the zeroed counters, so the door is already closed.
+    if (this.shuttingDown) return false;
     const ip = peer.remoteAddress;
 
     if (this.openCount >= this.deps.maxConnections) {
@@ -231,6 +240,9 @@ export class ExclaveTcpTransport {
    * server_shutdown`, and drops every counter.
    */
   async shutdown(): Promise<void> {
+    // First, before anything else: the 5 s drain window below keeps the
+    // listener up, and `onAccept` must refuse new sockets for all of it.
+    this.shuttingDown = true;
     const hubServer = this.hubServer;
     this.hubServer = undefined;
     this.listener = undefined;

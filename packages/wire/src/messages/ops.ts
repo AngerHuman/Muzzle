@@ -16,7 +16,14 @@ import { NoNegativeZero } from "./fields";
 
 /** Operation messages. `params`/`result`/`details` are opaque JSON. */
 
-@WireMessage({ maxBody: 128 * 1024 })
+/**
+ * The wire cap on an `Op`/`OpResult` body: 128 KiB. The codec rejects larger
+ * bodies regardless of any advertised limit, so hosts (the server's welcome
+ * `limits.maxBody`) clamp their configured cap to it.
+ */
+export const OP_FRAME_MAX_BYTES = 128 * 1024;
+
+@WireMessage({ maxBody: OP_FRAME_MAX_BYTES })
 export class Op extends WireMessageBase {
   readonly type = MESSAGE_TYPE.OP;
 
@@ -43,7 +50,7 @@ export class Op extends WireMessageBase {
   idempotencyKey?: string;
 }
 
-@WireMessage({ maxBody: 128 * 1024 })
+@WireMessage({ maxBody: OP_FRAME_MAX_BYTES })
 export class OpResult extends WireMessageBase {
   readonly type = MESSAGE_TYPE.RESULT;
 

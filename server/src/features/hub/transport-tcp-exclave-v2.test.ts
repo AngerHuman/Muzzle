@@ -189,6 +189,7 @@ function tlsConnect(
   port: number,
   clientCert: { certPem: string; keyPem: string },
   serverCertPem: string,
+  answerDrain = true,
 ): Promise<WireConnection> {
   const messages: WireMessage[] = [];
   const reader = new WireFrameReader();
@@ -249,7 +250,8 @@ function tlsConnect(
             messages.push(message);
             // Answer a DRAIN right away so a shutdown settles without the
             // deadline timer; the in-flight ops still gate the close.
-            if (message.type === MESSAGE_TYPE.DRAIN) {
+            // (`answerDrain: false` keeps the tunnel in the drain window.)
+            if (answerDrain && message.type === MESSAGE_TYPE.DRAIN) {
               connection.send({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 });
             }
           }
@@ -498,4 +500,70 @@ describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
       await h.stop();
     }
   });
+
+  test("a tunnel that stops answering pings dies on sessionTimeoutMs, not the 45 s default", async () => {
+    // heartbeat 100 ms and deadWindowMs = sessionTimeoutMs 400 ms: the
+    // silent client must be reaped within ~1 s. Without the transport
+    // passing `deadWindowMs` the kernel keeps its 45 s default and the
+    // socket outlives any sane test window.
+    const h = makeHarness({ heartbeatIntervalMs: 100, sessionTimeoutMs: 400 });
+    try {
+      const port = await h.transport.start();
+      const clientCert = generateSelfSignedCert({
+        cn: "exclave-alpha",
+        days: 30,
+        algorithm: "ed25519",
+      });
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem);
+      await handshaken(conn);
+
+      // The client never answers the kernel PINGs (tlsConnect only acks
+      // DRAIN): the server must close the dead tunnel inside the window.
+      let closed = false;
+      void conn.closed.then(() => {
+        closed = true;
+      });
+      await waitForCondition(() => closed, 2_000);
+      expect(closed).toBe(true);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  // The drain window alone is 5 s (the tunnel never acks the DRAIN), so the
+  // default 5 s test timeout would fire mid-shutdown.
+  test("a socket arriving during the drain window is refused without a handshake", async () => {
+    const h = makeHarness();
+    try {
+      const port = await h.transport.start();
+      const clientCert = generateSelfSignedCert({
+        cn: "exclave-alpha",
+        days: 30,
+        algorithm: "ed25519",
+      });
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
+      // The admitted tunnel never answers the DRAIN: the shutdown holds the
+      // 5 s drain window open, so the listener is still up while it runs.
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem, false);
+      await handshaken(conn);
+
+      const shuttingDown = h.transport.shutdown();
+      // The pre-auth gate already reports the shutdown: the new socket is
+      // terminated at accept — no TLS handshake, no hub involvement. The
+      // refusal is immediate; without the flag the socket would survive
+      // the whole 5 s drain window until the listener stop.
+      const late = await rawConnect(port);
+      let lateClosedAt = 0;
+      void late.closed.then(() => {
+        lateClosedAt = Date.now();
+      });
+      await waitForCondition(() => lateClosedAt > 0, 1_000);
+
+      await shuttingDown;
+      await conn.closed;
+    } finally {
+      await h.stop();
+    }
+  }, 10_000);
 });
