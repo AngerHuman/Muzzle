@@ -108,11 +108,13 @@ function stubLogs(initial: OpLogEntry[] = LOGS): LogsStub {
     }
     const before = url.searchParams.get("before");
     const exclaveId = url.searchParams.get("exclaveId");
+    const method = url.searchParams.get("method");
     const status = url.searchParams.get("status");
     const limit = Number(url.searchParams.get("limit") ?? "200");
     const filtered = rows
       .filter((row) => (before === null ? true : row.id < Number(before)))
       .filter((row) => (exclaveId === null ? true : row.exclaveId === exclaveId))
+      .filter((row) => (method === null ? true : row.method === method))
       .filter((row) => (status === null ? true : row.status === status))
       .sort((a, b) => b.id - a.id);
     return json(filtered.slice(0, limit));
@@ -186,6 +188,15 @@ async function openPage(): Promise<HTMLElement> {
 }
 
 function setStatusFilter(container: HTMLElement, value: string): void {
+  const select = container.querySelectorAll("select")[2] as HTMLSelectElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+  interact(() => {
+    setter?.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function setMethodFilter(container: HTMLElement, value: string): void {
   const select = container.querySelectorAll("select")[1] as HTMLSelectElement;
   const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
   interact(() => {
@@ -216,6 +227,13 @@ function rowMethods(container: HTMLElement): string[] {
   return Array.from(container.querySelectorAll(".logs-table tbody tr td:nth-child(3)"))
     .map((td) => td.querySelector(".mono-muted")?.textContent ?? "")
     .filter((text) => text.length > 0);
+}
+
+/** Key-column text per row: the badge's key, or the "—" of a keyless op. */
+function rowKeys(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll(".logs-table tbody tr td:nth-child(4)")).map((td) =>
+    (td.textContent ?? "").trim(),
+  );
 }
 
 function logsCalls(stub: LogsStub): URL[] {
@@ -252,6 +270,43 @@ describe("LogsPage", () => {
 
     expect(container.textContent).toContain("very_long_key_that_makes_the_serialized_payload");
     expect(container.textContent).toContain("The gateway cut this payload to 4 KiB.");
+  });
+
+  test("the Key column names the secret each op asked for", async () => {
+    stubLogs();
+    const container = await openPage();
+
+    // secrets.inject carries its key in params.
+    expect(rowKeys(container)[0]).toBe("worker_pass");
+    // The clipped row's key is cut mid-string: no complete pair, no claim.
+    expect(rowKeys(container)[1]).toBe("—");
+    // secrets.list carries no key at all.
+    expect(rowKeys(container)[2]).toBe("—");
+  });
+
+  test("the clipped-payload regex rescues a key that survived the cut", async () => {
+    // The gateway cut this inside `args`, so the pair is invalid JSON but the
+    // `"key":"…"` pair itself is complete — the fallback must still claim it.
+    stubLogs([
+      opLogEntry({
+        id: 50,
+        method: "secrets.inject",
+        params: `{"key":"worker_pass","command":"curl","args":["--cookie","bb=${"x".repeat(300)}`,
+        paramsTruncated: true,
+      }),
+    ]);
+    const container = await openPage();
+
+    expect(rowKeys(container)[0]).toBe("worker_pass");
+  });
+
+  test("pretty-prints parseable params JSON", async () => {
+    stubLogs();
+    const container = await openPage();
+
+    const pre = container.querySelector(".params-cell pre");
+    // The indented form: the raw stored text has no spaces after the colons.
+    expect(pre?.textContent).toContain('"key": "worker_pass"');
   });
 
   test("says history is kept for 30 days (up to 1 GB) per exclave", async () => {
@@ -298,7 +353,7 @@ describe("LogsPage", () => {
 
     const watched = sentPayloads().filter((payload) => payload.type === "logs.watch");
     expect(watched.length).toBeGreaterThanOrEqual(1);
-    expect(watched[0]).toEqual({ type: "logs.watch", exclaveId: null, status: null });
+    expect(watched[0]).toEqual({ type: "logs.watch", exclaveId: null, method: null, status: null });
 
     // The socket outlives the page (it belongs to the provider), so the page
     // must explicitly stop its tail.
@@ -393,9 +448,12 @@ describe("LogsPage", () => {
     await settle();
 
     // The old rows must not linger under the new label while the read is in
-    // flight; the skeleton is all that is left.
+    // flight; the skeleton is all that is left. Scoped to the body: the
+    // method dropdown always lists the vocabulary as options.
     expect(rowMethods(container)).toEqual([]);
-    expect(container.textContent).not.toContain("secrets.list");
+    expect(container.querySelector(".logs-table tbody")?.textContent ?? "").not.toContain(
+      "secrets.list",
+    );
 
     held.release();
     await settle();
@@ -549,8 +607,59 @@ describe("LogsPage", () => {
     await settle();
 
     const watched = sentPayloads().filter((payload) => payload.type === "logs.watch");
-    expect(watched.at(-1)).toEqual({ type: "logs.watch", exclaveId: "ex_2", status: null });
+    expect(watched.at(-1)).toEqual({
+      type: "logs.watch",
+      exclaveId: "ex_2",
+      method: null,
+      status: null,
+    });
     expect(logsCalls(stub).at(-1)?.searchParams.get("exclaveId")).toBe("ex_2");
+  });
+
+  test("the method dropdown lists the ops vocabulary", async () => {
+    stubLogs();
+    const container = await openPage();
+
+    const options = Array.from(
+      container.querySelectorAll("select")[1]?.querySelectorAll("option") ?? [],
+    );
+    expect(options.map((option) => option.textContent)).toEqual([
+      "All methods",
+      "secrets.list",
+      "secrets.get",
+      "secrets.inject",
+    ]);
+  });
+
+  test("the method filter rides the watch frame and the REST read", async () => {
+    const stub = stubLogs();
+    const container = await openPage();
+
+    setMethodFilter(container, "secrets.get");
+    await settle();
+
+    const watched = sentPayloads().filter((payload) => payload.type === "logs.watch");
+    expect(watched.at(-1)).toEqual({
+      type: "logs.watch",
+      exclaveId: null,
+      method: "secrets.get",
+      status: null,
+    });
+    expect(logsCalls(stub).at(-1)?.searchParams.get("method")).toBe("secrets.get");
+    // Only the secrets.get row of the fixture survives the filter.
+    expect(rowMethods(container)).toEqual(["secrets.get"]);
+  });
+
+  test("a live entry of another method is ignored under a method filter", async () => {
+    stubLogs();
+    const container = await openPage();
+
+    setMethodFilter(container, "secrets.get");
+    await settle();
+    fire({ type: "logs.entry", entry: entry(42, { method: "secrets.inject" }) });
+    await settle();
+
+    expect(rowMethods(container)).toEqual(["secrets.get"]);
   });
 
   test("a refused watch surfaces as an error and keeps the rows", async () => {

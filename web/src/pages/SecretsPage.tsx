@@ -442,13 +442,21 @@ function rowSubtitle(secret: SecretRecord): string {
  * that owns the value with the age of the copy the gateway serves, plus any
  * upstream state that changes what the row means. A bound row never renders a
  * payload: the browser receives presence, not values.
+ *
+ * The glyph is a key on every row — a secret is a secret wherever it lives.
+ * The origin shows on the tile instead (the status-pill language): a bound
+ * row's tile takes the violet tint and the violet glyph, local rows keep the
+ * lime they already wore.
  */
 function SecretIdentity({ secret }: { secret: SecretRecord }) {
   const bound = isBoundSecret(secret);
 
   return (
     <div className="secret-cell">
-      <span className="secret-cell__icon">
+      <span
+        className={bound ? "secret-cell__icon secret-cell__icon--bound" : "secret-cell__icon"}
+        title={originTitle(secret)}
+      >
         <Icon name="key" size={16} />
       </span>
       <span className="secret-cell__copy">
@@ -483,6 +491,18 @@ function BoundOrigin({ secret }: { secret: SecretRecord }) {
       {`${owner} · ${freshnessText(secret.freshness)}`}
     </span>
   );
+}
+
+/**
+ * What the identity icon's tooltip says: where the canonical value lives.
+ * The single answer to that question — a bound row without a source name is
+ * not blamed for one it does not have.
+ */
+function originTitle(secret: SecretRecord): string {
+  if (!isBoundSecret(secret)) return "Stored locally in the vault";
+  return secret.source
+    ? `Synced from the ${secret.source} source`
+    : "Synced from an external source";
 }
 
 /** Deleting an imported row means different things depending on upstream state. */

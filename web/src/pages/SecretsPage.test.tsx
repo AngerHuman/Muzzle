@@ -145,6 +145,36 @@ describe("SecretsPage local secrets", () => {
   });
 });
 
+describe("SecretsPage identity icons", () => {
+  test("every row is a key; the bound tile carries the provenance mark", async () => {
+    stubSecrets([localSecret(), boundSecret()]);
+    const { container } = await renderPage();
+
+    const rows = Array.from(container.querySelectorAll("tbody tr"));
+    const localIcon = rows[0]?.querySelector<HTMLElement>(".secret-cell__icon");
+    const boundIcon = rows[1]?.querySelector<HTMLElement>(".secret-cell__icon");
+
+    // The shape says "secret" on every row; only the tile class differs.
+    for (const icon of [localIcon, boundIcon]) {
+      expect(icon?.querySelector("rect")).toBeNull();
+      expect(icon?.querySelector("svg")).not.toBeNull();
+    }
+    expect(localIcon?.classList.contains("secret-cell__icon--bound")).toBe(false);
+    expect(boundIcon?.classList.contains("secret-cell__icon--bound")).toBe(true);
+    expect(localIcon?.getAttribute("title")).toBe("Stored locally in the vault");
+    expect(boundIcon?.getAttribute("title")).toBe("Synced from the home-vault source");
+  });
+
+  test("a bound secret without a source name still says where it lives", async () => {
+    stubSecrets([boundSecret({ source: null })]);
+    const { container } = await renderPage();
+
+    const icon = container.querySelector<HTMLElement>(".secret-cell__icon");
+    expect(icon?.getAttribute("title")).toBe("Synced from an external source");
+    expect(icon?.classList.contains("secret-cell__icon--bound")).toBe(true);
+  });
+});
+
 describe("SecretsPage bound secrets", () => {
   test("the row names the owning source and the age of the served copy", async () => {
     stubSecrets([boundSecret()]);
