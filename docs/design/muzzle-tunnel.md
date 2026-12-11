@@ -298,7 +298,7 @@ idle → connecting → connected → backoff → connecting → …
 4. `admit()`: если для `exclaveId` нет живого туннеля — запись в `tunnels`, `notify.onAdmitted`; если есть — `slotPolicy`:
    - `"evict-old"` — старый `close(4410, "superseded")`, `notify.onEvicted(old, new)`, новый admitted;
    - `"reject-new"` — новый `close(4409, …)` с `retryAfterMs`, живой туннель не трогается.
-5. **Presence / liveness:** kernel `ping`/`pong` по-прежнему наружу не торчат; v2-адаптер на heartbeat-тике обновляет доменные таймстемпы (`sessions.last_heartbeat_at` и `exclaves.last_seen_at`) по активности туннеля без app-level `op`.
+5. **Presence / liveness:** kernel `ping`/`pong` по-прежнему наружу не торчат; v2-адаптер на heartbeat-тике обновляет `sessions.last_heartbeat_at` (и in-memory presence) по активности туннеля без app-level `op`; `exclaves.last_seen_at` пишется на `resolvePeer`/`onAttest`, а API мерджит in-memory присутствие.
 6. `tunnel.closed` резолвится — удаление из `tunnels` (только если это всё ещё admitted-туннель этого exclave) и `notify.onClosed`. Отклонённый handshake до `admit()` не попадает ни в `tunnels`, ни в eviction, ни в уведомления.
 7. **Graceful shutdown / `drain(exclaveId, …)`:** транспорт шлёт `DRAIN` (переводя туннель в `draining`), ждёт закрытия туннелей или истечения 5s deadline, и затем вызывает `close(1001, "server_shutdown")`. После `DRAIN_ACK` туннель закрывается `1000 "drained"` только когда его собственные `inflight` и очередь op пусты; пир видит `1000 "drained"`, но в строке сессии `closeReasonFor` фиксирует `server_shutdown`. Если ack не пришёл до `deadlineMs` — hard close.
 
@@ -326,8 +326,8 @@ idle → connecting → connected → backoff → connecting → …
 
 Kernel и хосты резервируют точки расширения для sudo-функциональности, реализация позже. Симметрия ничего здесь не меняет: всё это сообщения, а не отдельные методы.
 
-- `attest.posture` — поле в `AttestMessage`, куда клиент вкладывает posture exclave'а;
-- `ready.sudoEnabled` — флаг в `ReadyMessage` от hub'а;
+- `attest.posture` — поле в `Attest`, куда клиент вкладывает posture exclave'а;
+- `ready.sudoEnabled` — флаг в `Ready` от hub'а;
 - `event sudo.decision` / `event sudo.revoke` + `eventAck` — события и их подтверждение через `send({ type: "event", … })` / `send({ type: "eventAck", … })` (exclave — `onEvent`, hub — `HubOpsPort.onEventAck`);
 - `op sudo.request` / `op sudo.report` — операции через `send({ type: "op", … })` / `HubOpsPort.onOp`.
 

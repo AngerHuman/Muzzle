@@ -190,6 +190,7 @@ function tlsConnect(
   clientCert: { certPem: string; keyPem: string },
   serverCertPem: string,
   answerDrain = true,
+  answerPings = true,
 ): Promise<WireConnection> {
   const messages: WireMessage[] = [];
   const reader = new WireFrameReader();
@@ -253,6 +254,11 @@ function tlsConnect(
             // (`answerDrain: false` keeps the tunnel in the drain window.)
             if (answerDrain && message.type === MESSAGE_TYPE.DRAIN) {
               connection.send({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 });
+            }
+            // A live idle client answers the kernel keepalive; presence is
+            // refreshed from that inbound frame, not from the server's ping.
+            if (answerPings && message.type === MESSAGE_TYPE.PING) {
+              connection.send({ type: MESSAGE_TYPE.PONG, ts: Date.now(), echo: message.ts });
             }
           }
         },
@@ -515,11 +521,11 @@ describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
         algorithm: "ed25519",
       });
       seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
-      const conn = await tlsConnect(port, clientCert, h.serverCertPem);
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem, true, false);
       await handshaken(conn);
 
-      // The client never answers the kernel PINGs (tlsConnect only acks
-      // DRAIN): the server must close the dead tunnel inside the window.
+      // The client never answers the kernel PINGs: the server must close the
+      // dead tunnel inside the window.
       let closed = false;
       void conn.closed.then(() => {
         closed = true;
