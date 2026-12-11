@@ -218,7 +218,7 @@ function stripUriForAgents(raw: string): string {
   return scheme + host + path;
 }
 
-/** Wire markers re-exported for the feature's consumers (docs/protocol-v1.md). */
+/** Wire markers re-exported for the feature's consumers (`packages/wire/src/messages/ops.ts`). */
 export { FIELD_EMPTY, FIELD_PRESENT };
 export type FieldMarker = typeof FIELD_PRESENT | typeof FIELD_EMPTY;
 

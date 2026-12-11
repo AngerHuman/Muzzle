@@ -1,8 +1,18 @@
-# Muzzle Protocol v1 — HTTP API, admin WebSocket, exclave TCP channel
+# Muzzle Protocol v1 — HISTORICAL (v1 wire removed)
 
-> **Shared contract.** `server/`, `clients/*` and `e2e/` implement this
-> document. Server-side implementation lives in `server/src/features/hub/` and
-> `server/src/features/secrets/ops.ts`.
+> **HISTORICAL — do not use as the current contract.**
+> The `muzzle-tcp-v1` exclave wire described here is gone. The live contract is
+> [`docs/design/muzzle-tunnel.md`](../design/muzzle-tunnel.md) +
+> `packages/wire/src/*`. The admin WebSocket and REST/logs sections are still
+> partly relevant; see `server/README.md` for the current surface.
+> Kept only for history.
+
+## Muzzle Protocol v1 — HTTP API, admin WebSocket, exclave TCP channel
+
+> **Original contract text (historical).** `server/`, `clients/*` and `e2e/`
+> implemented this document at the time. The server-side implementation lived in
+> `server/src/features/hub/` and `server/src/features/secrets/ops.ts` (the latter
+> path no longer exists; the handler moved to `server/src/features/vault/ops.ts`).
 
 > **Заморожено: протокол v1.** Пути (`/ws/admin`), методы auth (same-origin
 > cookie или Basic для admin) и таблица close-кодов ниже — контракт v1.

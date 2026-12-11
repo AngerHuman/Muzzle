@@ -2,10 +2,17 @@
 
 Self-hosted secrets gateway for AI agents. The agent gets a **compiled MCP binary**
 with no `.env` next to it; the server enforces per-secret modes (`plain`, `inject`,
-`rest`) and one active session per exclave.
+`rest`) and one active mTLS session per exclave.
 
-- Frozen protocol contract v1 (admin WS + exclave TCP): [`docs/protocol-v1.md`](docs/protocol-v1.md)
+- Live wire protocol (v2): [`docs/design/muzzle-tunnel.md`](docs/design/muzzle-tunnel.md) (`@muzzle/wire` codec + `@muzzle/tunnel` kernel)
+- Documentation index: [`docs/README.md`](docs/README.md)
 - Server internals (architecture, REST, SQLite, build): [`server/README.md`](server/README.md)
+- Web console: [`web/README.md`](web/README.md)
+
+[`docs/archive/protocol-v1.md`](docs/archive/protocol-v1.md) is **historical**: it
+describes the removed v1 wire and is not the current contract. The live contract is
+the v2 design doc above; the v1 doc is kept for history only (see
+[`docs/README.md`](docs/README.md)).
 
 ## Quick start
 
@@ -22,44 +29,50 @@ bun run seed -- --force
 MUZZLE_WEB_PASSWORD=change-me bun run start
 ```
 
+Sign in to the web console with a one-time pairing code — `bun run pair` prints one
+(valid 5 minutes, single use); see [`web/README.md`](web/README.md).
+
 The UI is the `web/` workspace: build it (`bun run build:web`) and the server
 serves `web/dist` on the same origin via `MUZZLE_STATIC_DIR`; without the build
 output the API still runs. For development, `bun run dev:web` starts a Vite dev
-server (HMR) that talks to the real server directly over CORS — see
-[`web/README.md`](web/README.md).
+server (HMR) that talks to the real server directly over CORS (`MUZZLE_CORS_ORIGIN`)
+with the API origin injected as `VITE_API_BASE` (from `MUZZLE_URL`) — there is
+deliberately no Vite proxy. See [`web/README.md`](web/README.md).
 
 ## Repository map
 
-| Path                  | What it is                                                                           |
-| --------------------- | ------------------------------------------------------------------------------------ |
-| `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke                          |
-| `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)             |
-| `scripts/`            | external contract bench and the coverage-manifest gate                               |
-| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)                   |
-| `docs/protocol-v1.md` | HTTP API + admin WS + exclave TCP contract, shared by server, exclave binary and e2e |
-| `web/`                | React SPA console (Vite dev server; built bundles served by server)                  |
-| `packages/protocol/`  | `@muzzle/protocol` — wire vocabulary shared by server, client and e2e (frames, x509) |
-| `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class              |
+| Path                   | What it is                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `server/`              | Bun HTTP + WS server, SQLite, exclave build/download/revoke                                                   |
+| `clients/basic/`       | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                        |
+| `web/`                 | React SPA console (Vite dev server; production bundles served by the server)                                   |
+| `packages/wire/`       | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                     |
+| `packages/tunnel/`     | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts    |
+| `packages/protocol/`   | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                   |
+| `packages/validator/`  | `@muzzle/validator` — decorator DTO validation, compiled once per class                                         |
+| `scripts/`             | external contract bench and the coverage-manifest gate                                                         |
+| `e2e/`                 | compiled binary ↔ separate server process (not part of `bun test`)                                             |
 
-Bun workspaces: `server`, `clients/basic`, `scripts`, `e2e`, `web`, `packages/protocol`, `packages/validator`.
+Bun workspaces (9): `server`, `clients/basic`, `scripts`, `e2e`, `web`,
+`packages/protocol`, `packages/tunnel`, `packages/wire`, `packages/validator`.
 
 ## Commands
 
-| Command                                            | What it does                                    |
-| -------------------------------------------------- | ----------------------------------------------- |
-| `bun run dev:server`                               | server with `--watch`                           |
-| `bun run dev:web`                                  | Vite dev server for the console (with HMR)      |
-| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions     |
-| `bun test`                                         | unit + integration suite                        |
-| `bun run test:e2e`                                 | compiled binary ↔ real server                   |
-| `bun run typecheck`                                | all seven workspaces                            |
-| `bun run check`                                    | Biome                                           |
-| `bun run bench:server`                             | 30-check black-box contract bench               |
-| `bun run pair`                                     | issue a one-time web console pairing code       |
-| `bun run build:client`                             | compile the exclave binary (`clients/basic`)    |
-| `bun run build:web`                                | build the SPA production bundles                |
-| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)  |
-| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e |
+| Command                                            | What it does                                                           |
+| -------------------------------------------------- | ---------------------------------------------------------------------- |
+| `bun run dev:server`                               | server with `--watch`                                                  |
+| `bun run dev:web`                                  | Vite dev server for the console (HMR), CORS + `VITE_API_BASE`         |
+| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions                            |
+| `bun test`                                         | unit + integration suite                                               |
+| `bun run test:e2e`                                 | compiled binary ↔ real server; budget 30 s wall, 15 s per test, 60 s setup |
+| `bun run typecheck`                                | all nine workspaces                                                    |
+| `bun run check`                                    | Biome                                                                  |
+| `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics        |
+| `bun run pair`                                     | issue a one-time web console pairing code                             |
+| `bun run build:client`                             | compile the exclave binary (`clients/basic`)                           |
+| `bun run build:web`                                | build the SPA production bundles                                       |
+| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)                       |
+| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e                      |
 
 ## Terminology
 
@@ -73,7 +86,7 @@ One name per entity, across code, API, UI and docs:
 | **session**          | one live mTLS connection of an exclave (max one active; conflict → close `4409`)                                                                                               |
 | **agent**            | the LLM agent (Hermes, Claude Code, …) that runs the artifact and calls its MCP tools                                                                                          |
 | **secrets store**    | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                             |
-| **frame**            | the binary length-prefixed protocol unit (not "binary file")                                                                                                                   |
+| **frame**            | the v2 wire unit: 10-byte header (`MZ2\0`, version, type, body length) + body (not "binary file")                                                                                |
 
 Legacy id/token prefixes `cl_` and `ag_live_` remain valid (they are baked into
 existing certificates) but must not be used in new code/docs. Historical names
@@ -87,18 +100,19 @@ prefix no longer exists.
    artifact with its mTLS client certificate and the pinned server certificate
    baked in; only the certificate fingerprint is stored server-side.
 2. The artifact opens a mutual-TLS TCP connection to the exclave port
-   (`MUZZLE_EXCLAVE_TCP_PORT`, default `8443`), receives `welcome` (`limits`,
-   `capabilities`) as a binary frame and serves MCP tools over stdio.
+   (`MUZZLE_EXCLAVE_TCP_PORT`, default `8443`), completes the v2 handshake
+   (`hello → welcome → attest → ready`) and serves MCP tools over stdio.
 3. Tool calls become `op` frames (`secrets.list/get/inject`); every mode and
-   `allowed_bins` check happens on the server. Ops never close the socket —
-   only the frozen close-code table does.
+   `allowed_bins` check happens on the server. Valid ops never close the
+   socket; codec/schema violations close `1002`, and the only close-code
+   vocabulary is in `packages/wire/src/close.ts`.
 4. A second connection with a fresh session is rejected (`4409`); a stale one
    is superseded (`4410`). Revocation closes the live session (`4403`).
 
 `inject` is not a sandbox: the value reaches the binary and its child env, and
-`allowed_bins` filters a filename, not behaviour. Real containment arrives with
-the server-side `rest` proxy (M3); see `server/README.md` and
-`docs/protocol-v1.md`.
+`allowed_bins` filters a filename, not behaviour. Real containment is the planned
+server-side `rest` proxy (M3, not implemented yet); see `server/README.md` and
+`docs/design/muzzle-tunnel.md`.
 
 ### Registering the artifact in OpenCode
 
@@ -114,13 +128,12 @@ The artifact speaks both revisions (`server/discover` for `2026-07-28`,
 }
 ```
 
-- Keep `"protocol"` absent (or `"auto"`). `"protocol": "legacy"` disables the
-  pool, so every directory spawns its own `muzzle` and the second connection is
-  rejected with `4409`.
-- Pin `"cwd"`. The pool key includes the resolved working directory; without it
-  each directory gets its own key — and its own process.
-- Keep `"pool": true` so the directories share one process, and therefore one
-  exclave session.
+`"pool"` and `"cwd"` are **OpenCode client behavior**, external to Muzzle: they
+decide how many artifact processes the client spawns per directory. Muzzle's own
+rule is exactly one admitted mTLS session per exclave — a second live connection is
+closed with `4409` (`session_conflict`), no matter how many processes the client
+started. With `"pool": true` and a pinned `"cwd"` the directories share one
+process, and therefore one exclave session.
 
 ## License
 

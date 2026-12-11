@@ -75,6 +75,8 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 
 Полный реестр и схемы тел — `@muzzle/wire` (Step 1); нормативная матрица фаз и направлений — ниже в этом документе (отдельной TS-таблицы в коде нет). Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
 
+**Нормативный источник контракта — этот документ и `packages/wire/src/*`.** `docs/archive/protocol-v1.md` — **historical**: он описывает удалённый v1-wire (`uint32BE | uint8 type`, `welcome 0x01`, `op 0x02`, кадр `pins 0x07`) и как контракт транспорта не действует; живыми в нём остались только admin WS и REST-разделы. Ссылаться на него при описании exclave-канала нельзя.
+
 Фиксированный хедер — 10 байт, big-endian, в **каждом** кадре:
 
 | offset | size | field   | value                                                 |
@@ -123,8 +125,8 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 
 ```ts
 Hello.build({
-  min: 2,
-  max: 2,
+  min: 1,
+  max: 1,
   tenant,
   agentId,
   instanceId,
@@ -135,7 +137,7 @@ Hello.build({
   clientTime,
 });
 Welcome.build({
-  version: 2,
+  version: 1,
   sessionId,
   serverNonce,
   heartbeatMs,
@@ -149,6 +151,8 @@ Welcome.build({
 ErrorMessage.build({ opId: null, code: "auth_failed", message: "denied", retryable: false });
 EventAck.build({ eventId: 42 });
 ```
+
+`Hello.min`/`Hello.max` и `Welcome.version` — версия **ops-протокола**, а не wire. Клиент объявляет `min: 1, max: 1` (`clients/basic/src/channel/assemble.ts:47-49`, использование — `:178-179`), hub отвечает `version: 1` (`server/src/features/hub/ports-v2.ts:289`, значение — `EXCLAVE_PROTOCOL_VERSION = 1` в `server/src/features/vault/ops.ts:34`). `0x02` из хедера — версия **wire-формата** (`PROTOCOL_VERSION = 2`, `packages/wire/src/version.ts`): header, реестр типов и codec. Версии независимы: ops-версия едет в теле `Hello`/`Welcome`, wire-версия — в байте 4 хедера, и её смена ломает разбор кадра целиком. Не читай `0x02` как «ops v2».
 
 ### Нормативная матрица фаз и направлений (15 domain-сообщений)
 
@@ -322,14 +326,16 @@ idle → connecting → connected → backoff → connecting → …
 - `server/src/features/hub/transport-tcp-exclave.ts` + `ports-v2.ts` → `createHubServer` (`createBunListener` + `HubAuthPort` + `HubOpsPort` + `HubNotifyPort`);
 - `enroll`/`renew`/`EVENT` в `@muzzle/tunnel` и placeholder-поля в `@muzzle/wire` сохранены как библиотечная поверхность под будущие фичи (sudo, онлайн-ротация).
 
-## Sudo hooks (зарезервированы)
+## Sudo hooks (wire-only, сервером не реализованы)
 
-Kernel и хосты резервируют точки расширения для sudo-функциональности, реализация позже. Симметрия ничего здесь не меняет: всё это сообщения, а не отдельные методы.
+**Статус на `main@6ba1e13`: это reserve на проводе и в дизайне, а не работающая функциональность.** Kernel и хосты держат точки расширения, но сервер их не исполняет — раздел читается как перечень заготовок, а не как описание фичи.
 
-- `attest.posture` — поле в `Attest`, куда клиент вкладывает posture exclave'а;
-- `ready.sudoEnabled` — флаг в `Ready` от hub'а;
-- `event sudo.decision` / `event sudo.revoke` + `eventAck` — события и их подтверждение через `send({ type: "event", … })` / `send({ type: "eventAck", … })` (exclave — `onEvent`, hub — `HubOpsPort.onEventAck`);
-- `op sudo.request` / `op sudo.report` — операции через `send({ type: "op", … })` / `HubOpsPort.onOp`.
+- `attest.posture` — поле в `Attest` (`packages/wire/src/messages/handshake.ts:170-171`); hub его не читает: `onAttest` разбирает только `attest.pins` (`server/src/features/hub/ports-v2.ts:310-318`).
+- `ready.sudoEnabled` — поле в `Ready` (`packages/wire/src/messages/handshake.ts:188-189`), но hub всегда шлёт `false` (`server/src/features/hub/ports-v2.ts:324`).
+- `event sudo.decision` / `event sudo.revoke` + `eventAck` — `send({ type: "event", … })` / `send({ type: "eventAck", … })` (exclave — `onEvent`, hub — `HubOpsPort.onEventAck`). Но `onEventAck` в сервере не подключён (`server/src/features/hub/ports-v2.ts:395`, «intentionally absent»), `Event.build` в `server/src` не вызывается вовсе — hub не умеет отправить ни одного event-сообщения; клиентский фасад тоже не экспонирует `onEvent` (handlers в `clients/basic/src/channel/assemble.ts:199` — только `onStateChange`/`onWelcome`/`onReady`/`onDisconnected`/`onResult`/`onOpError`).
+- `op sudo.request` / `op sudo.report` — таких методов нет: `OPS_METHOD_NAMES` — только `secrets.list`/`secrets.get`/`secrets.inject` (`packages/protocol/src/vocabulary.ts:45`).
+
+**План, а не реализация:** `docs/design/sudo-gate.md` — дизайн-план sudo (event-plane, posture, grant в `OpResult`), он не описывает текущее состояние кода. Ни одна строка выше не означает, что сервер уже это умеет.
 
 ## Prior art
 
