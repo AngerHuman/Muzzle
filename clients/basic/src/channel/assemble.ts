@@ -220,8 +220,13 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         capabilities = [...welcome.capabilities];
         limits = parseLimits(welcome.limits);
         sawServerBytes = true;
-        // The rotation gate: a fresh welcome means a fresh host, not a
-        // duplicate binary (v1 reset the duplicate counter on `welcome`).
+      },
+
+      onReady(): void {
+        // A successful admission (READY) is the fresh-host signal; WELCOME
+        // alone is not, because a duplicate loses the slot at ATTEST, after
+        // WELCOME. Resetting on WELCOME would let a duplicate binary
+        // reconnect forever instead of going terminal after 3 × 4409.
         policy.resetDuplicates();
       },
 
