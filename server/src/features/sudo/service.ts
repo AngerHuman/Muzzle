@@ -1,0 +1,630 @@
+import {
+  canPostureElevate,
+  type ExclavePosture,
+  isValidPosture,
+  SUDO_POLICIES,
+  SUDO_REQUEST_LIMITS,
+  type SudoGrantPayload,
+  type SudoPolicy,
+  type SudoReportParams,
+  type SudoRequestParams,
+  type SudoRequestResult,
+  type SudoRevokeReason,
+  type SudoStatusResult,
+} from "@muzzle/protocol/sudo";
+import { type ExclaveRecord, getExclaveRecord, type PresenceSource } from "../exclaves";
+import {
+  createSudoRequest,
+  findSudoRequestByIdempotency,
+  getExclaveSudoRow,
+  getSudoRequestForExclave,
+  listSudoEnabledExclaveRows,
+  recordSudoReportAndScrubGrant,
+  revokePendingForExclave,
+  scrubExpiredGrants,
+  scrubGrantsForExclave,
+  toSudoRequestRecord,
+  updateSudoPolicy,
+} from "./repository";
+import { type ExclaveSudoRow, SudoError, type SudoServiceDeps } from "./types";
+
+/**
+ * The sudo domain service: the gate verdict, the one-shot grant mint and the
+ * audit lifecycle (`request` / `status` / `report`), composed from
+ * `SudoServiceDeps`. It holds no SQL of its own — every read and write goes
+ * through `repository.ts` — and no transport imports: pushes leave through the
+ * injected `adminEvents` sink and the `expiry` re-arm hook.
+ *
+ * v1 opens only the `always` (auto-approve) policy; `approve`/`lease` are the
+ * next slice. The operator/policy revoke flow, the `4403` cascade hook and the
+ * rotation-status gate are implemented here.
+ */
+
+/** The gate state of one exclave, decoded from its `exclaves` row. */
+export interface SudoGateState {
+  enabled: boolean;
+  policy: SudoPolicy;
+  allowedBins: string[];
+  /** `sudo_allowed_bins` was not a string array: the gate answers `server_error`. */
+  allowedBinsCorrupt: boolean;
+  leaseExpiresAt: string | null;
+  posture: ExclavePosture | null;
+  lastPostureAt: string | null;
+}
+
+/** Attempts to allocate a fresh request id before giving up (PK collisions). */
+const REQUEST_ID_ATTEMPTS = 3;
+
+/**
+ * Decodes the sudo-gate columns of an `exclaves` row. Nothing here throws: a
+ * corrupt `sudo_allowed_bins` blob degrades to an empty scope flagged
+ * `allowedBinsCorrupt` (the gate answers `server_error` on it), an unknown
+ * policy falls back to `always` (the v1 default), and an absent or malformed
+ * posture reads as `null` — the fail-closed shape of "no sudo yet".
+ */
+export function parseSudoGateState(row: ExclaveSudoRow): SudoGateState {
+  const policy = (SUDO_POLICIES as readonly string[]).includes(row.sudo_policy)
+    ? (row.sudo_policy as SudoPolicy)
+    : "always";
+
+  let allowedBins: string[] = [];
+  let allowedBinsCorrupt = false;
+  try {
+    const parsed: unknown = JSON.parse(row.sudo_allowed_bins);
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+      allowedBins = parsed;
+    } else {
+      allowedBinsCorrupt = true;
+    }
+  } catch {
+    allowedBinsCorrupt = true;
+  }
+
+  let posture: ExclavePosture | null = null;
+  if (row.last_posture_json !== null) {
+    try {
+      const parsed: unknown = JSON.parse(row.last_posture_json);
+      if (isValidPosture(parsed)) posture = parsed;
+    } catch {
+      posture = null;
+    }
+  }
+
+  return {
+    enabled: row.sudo_enabled === 1,
+    policy,
+    allowedBins,
+    allowedBinsCorrupt,
+    leaseExpiresAt: row.sudo_lease_expires_at,
+    posture,
+    lastPostureAt: row.last_posture_at,
+  };
+}
+
+/**
+ * The gate verdict, in order: posture first (the exclave must have attested
+ * and the executor must be able to elevate), then the operator switch, then
+ * the scope. Every failure is a `SudoError` with a machine `reason`; returning
+ * normally means the command is allowed. `leaseExpiresAt` is idle in v1
+ * (only the `always` policy is open), so `nowMs` parks it until the lease TODO.
+ */
+export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: number): void {
+  void nowMs;
+  const posture = state.posture;
+  if (posture === null) {
+    throw new SudoError("sudo_unavailable", "no posture", { reason: "no_posture" });
+  }
+  if (posture.os !== "linux") {
+    throw new SudoError("sudo_unavailable", "unsupported os", { reason: "unsupported_os" });
+  }
+  if (!canPostureElevate(posture)) {
+    throw new SudoError("sudo_unavailable", "executor unavailable", {
+      reason: "executor_unavailable",
+    });
+  }
+  if (!state.enabled) {
+    throw new SudoError("sudo_disabled", "sudo disabled", { reason: "disabled" });
+  }
+  if (state.allowedBinsCorrupt) {
+    throw new SudoError("server_error", "sudo scope corrupt", {
+      reason: "scope_corrupt",
+      scope: "sudo_bins",
+    });
+  }
+  if (
+    state.allowedBins.length === 0 ||
+    (!state.allowedBins.includes("*") && !state.allowedBins.includes(command))
+  ) {
+    throw new SudoError("bin_not_allowed", "command not allowed", {
+      reason: "scope",
+      scope: "sudo_bins",
+      command,
+    });
+  }
+}
+
+/**
+ * `sudo.request`: the gate verdict, then one-shot grant minting.
+ *
+ * Idempotency is `(exclaveId, idempotencyKey ?? params.requestId)`: a replay
+ * with the same host/uid/exec/sha/args/cwd returns the very same grant (never
+ * a new `jti`), a replay with different params is a `bad_request`, and a
+ * replay whose grant has expired, been reported or been wiped is
+ * `sudo_expired` — the client mints a fresh request instead. A new request is
+ * approved behind the v1 `always` policy: `decision_actor = "auto"`, the grant
+ * blob persisted, the row broadcast as `sudo.resolved` and the expiry
+ * coordinator re-armed.
+ */
+export async function handleSudoRequest(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  sessionId: string | null,
+  params: SudoRequestParams,
+  idempotencyKey: string | null,
+): Promise<SudoRequestResult> {
+  const exclaveRow = getExclaveSudoRow(deps.db, exclaveId);
+  if (exclaveRow === undefined) {
+    throw new SudoError("not_found", `unknown exclave "${exclaveId}".`, {
+      reason: "exclave",
+      exclaveId,
+    });
+  }
+
+  const nowMs = Date.now();
+  evaluateSudoGate(parseSudoGateState(exclaveRow), params.command, nowMs);
+
+  const idemKey = idempotencyKey ?? params.requestId ?? null;
+  if (idemKey !== null) {
+    const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
+    if (existing !== undefined) {
+      const argsJson = JSON.stringify(params.args ?? []);
+      const sameParams =
+        existing.host_id === params.hostId &&
+        existing.caller_uid === params.callerUid &&
+        existing.exec_path === params.execPath &&
+        existing.binary_sha256 === params.binarySha256 &&
+        existing.args_json === argsJson &&
+        existing.cwd === params.cwd;
+      if (!sameParams) {
+        throw new SudoError("bad_request", "idempotency mismatch", {
+          reason: "idempotency_mismatch",
+          requestId: existing.id,
+        });
+      }
+      if (
+        existing.status === "approved" &&
+        existing.grant_payload_b64 !== null &&
+        existing.grant_sig_b64 !== null &&
+        existing.reported_at === null &&
+        existing.grant_expires_at !== null &&
+        nowMs < Date.parse(existing.grant_expires_at)
+      ) {
+        // The same one-shot grant rides back verbatim; no new jti is minted.
+        return {
+          status: "approved",
+          requestId: existing.id,
+          grant: {
+            payloadB64: existing.grant_payload_b64,
+            sigB64: existing.grant_sig_b64,
+          },
+          timeoutMs: existing.timeout_ms,
+          grantExpiresAt: existing.grant_expires_at,
+        };
+      }
+      throw new SudoError("sudo_expired", "grant expired", {
+        reason: "grant_expired",
+        requestId: existing.id,
+      });
+    }
+  }
+
+  // A client-provided requestId must not collide with an existing row of this
+  // exclave; a generated one retries a few times on the (practically impossible)
+  // id collision before answering a server error.
+  const requestedId = params.requestId;
+  let requestId = "";
+  if (requestedId !== undefined) {
+    if (getSudoRequestForExclave(deps.db, exclaveId, requestedId) !== undefined) {
+      throw new SudoError("bad_request", `request id "${requestedId}" already exists.`, {
+        reason: "request_id_conflict",
+        requestId: requestedId,
+      });
+    }
+    requestId = requestedId;
+  } else {
+    for (let attempt = 0; attempt < REQUEST_ID_ATTEMPTS; attempt += 1) {
+      const candidate = `sr_${crypto.randomUUID()}`;
+      if (getSudoRequestForExclave(deps.db, exclaveId, candidate) === undefined) {
+        requestId = candidate;
+        break;
+      }
+    }
+    if (requestId === "") {
+      throw new SudoError("server_error", "could not allocate a request id.", {
+        reason: "request_id_collision",
+      });
+    }
+  }
+
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + deps.config.sudoGrantTtlSec;
+  const nowIso = new Date(nowMs).toISOString();
+  // Validation already clamps `timeoutMs`; the clamp here keeps the grant
+  // inside the wire bounds even if a future caller skips validation.
+  const timeoutMs = Math.min(
+    Math.max(
+      params.timeoutMs ?? deps.config.sudoDefaultTimeoutMs,
+      SUDO_REQUEST_LIMITS.minTimeoutMs,
+    ),
+    SUDO_REQUEST_LIMITS.maxTimeoutMs,
+  );
+  const jti = crypto.randomUUID();
+  const payload: SudoGrantPayload = {
+    v: 1,
+    kid: deps.signer.active.kid,
+    alg: deps.signer.active.alg,
+    jti,
+    requestId,
+    exclaveId,
+    hostId: params.hostId,
+    callerUid: params.callerUid,
+    profile: params.profile ?? null,
+    execPath: params.execPath,
+    binarySha256: params.binarySha256,
+    argv: params.args ?? [],
+    cwd: params.cwd,
+    runAsUid: 0,
+    runAsGid: 0,
+    timeoutMs,
+    maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes,
+    iat,
+    exp,
+  };
+  const envelope = deps.signer.signGrant(payload);
+  const grantExpiresAt = new Date(exp * 1000).toISOString();
+
+  createSudoRequest(deps.db, {
+    id: requestId,
+    exclaveId,
+    sessionId,
+    idempotencyKey: idemKey,
+    hostId: params.hostId,
+    callerUid: params.callerUid,
+    profile: params.profile ?? null,
+    command: params.command,
+    execPath: params.execPath,
+    binarySha256: params.binarySha256,
+    args: params.args ?? [],
+    cwd: params.cwd,
+    reason: params.reason,
+    status: "approved",
+    decisionActor: "auto",
+    decidedAt: nowIso,
+    expiresAt: null,
+    timeoutMs,
+    jti,
+    grantPayloadB64: envelope.payloadB64,
+    grantSigB64: envelope.sigB64,
+    grantExpiresAt,
+    createdAt: nowIso,
+  });
+
+  const persisted = getSudoRequestForExclave(deps.db, exclaveId, requestId);
+  if (persisted !== undefined) {
+    deps.adminEvents.broadcast({
+      type: "sudo.resolved",
+      request: toSudoRequestRecord(persisted),
+    });
+  }
+  deps.expiry?.arm();
+
+  return { status: "approved", requestId, grant: envelope, timeoutMs, grantExpiresAt };
+}
+
+/**
+ * `sudo.status`: the request's lifecycle as the client sees it. An expired
+ * grant blob is wiped lazily here (the ExpiryCoordinator does the active
+ * sweep), so the answer never carries a stale grant. The grant rides back
+ * while it is approved, unreported and unexpired — the same envelope the
+ * request returned, never a re-mint.
+ */
+export function handleSudoStatus(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  requestId: string,
+): SudoStatusResult {
+  let row = getSudoRequestForExclave(deps.db, exclaveId, requestId);
+  if (row === undefined) {
+    throw new SudoError("not_found", `unknown sudo request "${requestId}".`, {
+      reason: "request",
+      requestId,
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  if (
+    row.grant_payload_b64 !== null &&
+    row.grant_expires_at !== null &&
+    row.grant_expires_at <= nowIso
+  ) {
+    scrubExpiredGrants(deps.db, nowIso);
+    const reread = getSudoRequestForExclave(deps.db, exclaveId, requestId);
+    if (reread !== undefined) row = reread;
+  }
+
+  return {
+    requestId: row.id,
+    status: row.status,
+    grant:
+      row.status === "approved" &&
+      row.grant_payload_b64 !== null &&
+      row.grant_sig_b64 !== null &&
+      row.reported_at === null &&
+      row.grant_expires_at !== null &&
+      Date.parse(row.grant_expires_at) > Date.now()
+        ? { payloadB64: row.grant_payload_b64, sigB64: row.grant_sig_b64 }
+        : null,
+    timeoutMs: row.timeout_ms,
+    grantExpiresAt: row.grant_expires_at,
+    expiresAt: row.expires_at,
+    reported: row.reported_at !== null,
+  };
+}
+
+/**
+ * `sudo.report`: the audit half of the lifecycle. One report per request
+ * (`already_reported` afterwards), and when the client echoes its `jti` the
+ * row must carry exactly that grant — a stale report cannot land on a
+ * re-minted request. The repository write stamps `reported_at` and wipes the
+ * grant blob in the same statement.
+ */
+export function handleSudoReport(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  report: SudoReportParams,
+): void {
+  const row = getSudoRequestForExclave(deps.db, exclaveId, report.requestId);
+  if (row === undefined) {
+    throw new SudoError("not_found", `unknown sudo request "${report.requestId}".`, {
+      reason: "request",
+      requestId: report.requestId,
+    });
+  }
+  if (row.reported_at !== null) {
+    throw new SudoError("bad_request", "already reported", {
+      reason: "already_reported",
+      requestId: row.id,
+    });
+  }
+  if (report.jti !== undefined && row.jti !== report.jti) {
+    throw new SudoError("bad_request", "jti mismatch", {
+      reason: "jti_mismatch",
+      requestId: row.id,
+    });
+  }
+
+  recordSudoReportAndScrubGrant(
+    deps.db,
+    exclaveId,
+    report.requestId,
+    report.jti ?? null,
+    {
+      exitCode: report.exitCode,
+      signal: report.signal ?? null,
+      durationMs: report.durationMs,
+      stdoutBytes: report.stdoutBytes,
+      stderrBytes: report.stderrBytes,
+      truncated: report.truncated,
+      outputSha256: report.outputSha256,
+    },
+    new Date().toISOString(),
+  );
+}
+
+/**
+ * Whether one exclave may use sudo right now: the gate enabled, the exclave
+ * not revoked, and a posture that can actually elevate. The hub's
+ * `Ready.sudoEnabled` resolves through this, so it stays pure — no minting,
+ * no writes.
+ */
+export function isExclaveSudoReady(deps: SudoServiceDeps, exclaveId: string): boolean {
+  const row = getExclaveSudoRow(deps.db, exclaveId);
+  if (row === undefined || row.sudo_enabled !== 1 || row.revoked_at !== null) return false;
+  const posture = parseSudoGateState(row).posture;
+  return posture !== null && canPostureElevate(posture);
+}
+
+/**
+ * The outcome of a gate-closing mutation: the refreshed admin record and
+ * whether the `sudo.revoke` nudge actually reached a live exclave socket
+ * (`sendEvent` answers `null` without one — an honest `pushed: false`).
+ */
+interface GateCloseOutcome {
+  record: ExclaveRecord;
+  pushed: boolean;
+}
+
+/**
+ * The operator/policy half of the gate lifecycle: every mutation that closes
+ * the gate (or reshapes its scope) runs the same triple — policy write,
+ * grant scrub, pending revoke — on one caller clock, then pushes the
+ * `sudo.revoke` nudge and broadcasts the refreshed admin record.
+ */
+function closeGateAndBroadcast(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  patch: { enabled?: boolean; allowedBins?: string[]; policy?: SudoPolicy },
+  revoke: { reason: SudoRevokeReason; killInFlight: boolean } | null,
+  nowIso: string,
+  presence: PresenceSource | undefined,
+): GateCloseOutcome {
+  updateSudoPolicy(deps.db, exclaveId, patch, nowIso);
+  let pushed = false;
+  if (revoke !== null) {
+    scrubGrantsForExclave(deps.db, exclaveId);
+    revokePendingForExclave(deps.db, exclaveId, nowIso);
+    pushed =
+      deps.eventPort.sendEvent(exclaveId, "sudo.revoke", {
+        reason: revoke.reason,
+        killInFlight: revoke.killInFlight,
+      }) !== null;
+  }
+
+  const record = getExclaveRecord(deps.db, exclaveId, presence);
+  if (record === undefined) {
+    throw new SudoError("not_found", `unknown exclave "${exclaveId}".`, {
+      reason: "exclave",
+      exclaveId,
+    });
+  }
+  deps.adminEvents.broadcast({ type: "exclave.updated", exclave: record });
+  return { record, pushed };
+}
+
+/** The exclave row a gate mutation pre-checks; unknown ids are 404, not silent no-ops. */
+function requireSudoGateRow(deps: SudoServiceDeps, exclaveId: string): ExclaveSudoRow {
+  const row = getExclaveSudoRow(deps.db, exclaveId);
+  if (row === undefined) {
+    throw new SudoError("not_found", `unknown exclave "${exclaveId}".`, {
+      reason: "exclave",
+      exclaveId,
+    });
+  }
+  return row;
+}
+
+/**
+ * `PATCH /api/exclaves/:id/sudo`: reshapes one exclave's gate. Opening it
+ * (`enabled: true`) demands a posture that can actually elevate — the REST
+ * route maps the refusal to 409 — and a pure scope/policy patch touches
+ * nothing else. Closing it (`enabled: false`) is the full revoke triple:
+ * grants scrubbed, pendings turned `revoked`, the exclave pushed
+ * `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
+ */
+export function updateExclaveSudoPolicy(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  patch: { enabled?: boolean; allowedBins?: string[]; policy?: SudoPolicy },
+  presence?: PresenceSource,
+): ExclaveRecord {
+  const row = requireSudoGateRow(deps, exclaveId);
+
+  if (patch.enabled === true) {
+    const posture = parseSudoGateState(row).posture;
+    if (posture === null || !canPostureElevate(posture)) {
+      throw new SudoError("sudo_unavailable", "executor unavailable", {
+        reason: "executor_unavailable",
+      });
+    }
+  }
+
+  return closeGateAndBroadcast(
+    deps,
+    exclaveId,
+    patch,
+    patch.enabled === false ? { reason: "policy_disabled", killInFlight: true } : null,
+    new Date().toISOString(),
+    presence,
+  ).record;
+}
+
+/** The `POST /api/exclaves/:id/sudo/revoke` outcome: the refreshed record and delivery truth. */
+export interface SudoRevokeResult {
+  exclave: ExclaveRecord;
+  /** The `sudo.revoke` nudge reached a live exclave socket. */
+  pushed: boolean;
+}
+
+/**
+ * `POST /api/exclaves/:id/sudo/revoke`: the operator switch-off. The gate
+ * closes (the same triple as a policy disable), and the `sudo.revoke` nudge
+ * carries the operator's `killInFlight` choice — the in-flight run dies only
+ * when the operator said so. The result reports whether the nudge was actually
+ * delivered, so an offline exclave answers `pushed: false` instead of a
+ * pretend success.
+ */
+export function revokeExclaveSudo(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  killInFlight: boolean,
+  presence?: PresenceSource,
+): SudoRevokeResult {
+  requireSudoGateRow(deps, exclaveId);
+  const { record, pushed } = closeGateAndBroadcast(
+    deps,
+    exclaveId,
+    { enabled: false },
+    { reason: "operator_revoked", killInFlight },
+    new Date().toISOString(),
+    presence,
+  );
+  return { exclave: record, pushed };
+}
+
+/**
+ * The `4403` cascade hook: the exclave session is already gone, so this is
+ * the silent half of the revoke triple — gate closed, grants wiped,
+ * pendings `revoked`. No event, no record, no broadcast.
+ */
+export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void {
+  const nowIso = new Date().toISOString();
+  updateSudoPolicy(deps.db, exclaveId, { enabled: false }, nowIso);
+  scrubGrantsForExclave(deps.db, exclaveId);
+  revokePendingForExclave(deps.db, exclaveId, nowIso);
+}
+
+/** One exclave in the rotation-status audit: liveness plus upgrade state. */
+export interface SudoRotationExclave {
+  id: string;
+  lastSeenAt: string | null;
+  /** Never seen (or seen outside the rotation window): it cannot block rotation. */
+  stale: boolean;
+  /** Its executor posture already pins the `expectKid` signing key. */
+  upgraded: boolean;
+}
+
+/**
+ * The `GET /api/sudo/rotation-status` answer: whether a key rotation is safe.
+ * Every non-revoked, gate-enabled exclave must either be stale (outside the
+ * `rotationWindowMs` liveness window, so it cannot run a stale-pin command
+ * right now) or already pinned to the `expectKid` key.
+ */
+export interface SudoRotationStatus {
+  rotationWindowMs: number;
+  expectKid: string;
+  safeToRotate: boolean;
+  exclaves: SudoRotationExclave[];
+}
+
+/**
+ * The rotation gate: for every sudo-enabled, non-revoked exclave, is it
+ * stale (never seen or last seen outside the window) or already upgraded to
+ * the expected signing kid? Rotation is safe when every exclave answers yes
+ * to one of the two; an empty population rotates freely.
+ */
+export function getSudoRotationStatus(
+  deps: SudoServiceDeps,
+  expectKid: string,
+): SudoRotationStatus {
+  const rows = listSudoEnabledExclaveRows(deps.db);
+  const now = Date.now();
+  const window = deps.config.rotationWindowMs;
+  const exclaves: SudoRotationExclave[] = rows.map((row) => {
+    const lastSeenAt = row.last_seen_at;
+    const stale = lastSeenAt === null || now - Date.parse(lastSeenAt) > window;
+    const posture = parseSudoGateState(row).posture;
+    const upgraded = posture?.executor.pinnedGrantKids.includes(expectKid) ?? false;
+    return { id: row.id, lastSeenAt, stale, upgraded };
+  });
+  return {
+    rotationWindowMs: window,
+    expectKid,
+    safeToRotate: exclaves.every((entry) => entry.stale || entry.upgraded),
+    exclaves,
+  };
+}
+
+// The audit surface reads these through the service layer: the architecture
+// test confines feature SQL to `repository.ts`, and `routes.ts` may import
+// only the layer below it (the `features/exclaves` service re-export pattern).
+export { listSudoRequestRows, toSudoRequestRecord } from "./repository";

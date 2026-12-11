@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
+import type { AdminEvent } from "@muzzle/protocol";
 import { type ConfigOverrides, loadConfig, type ServerConfig } from "./core/config";
 import { newRequestId, withAppContext } from "./core/context";
 import { isDatabaseEmpty, openDatabase } from "./core/db";
@@ -7,6 +8,7 @@ import { isApiPath, requestIp } from "./core/http/body";
 import { crossOrigin } from "./core/http/origin";
 import { errorJson, errorResponse, preflight, withCors } from "./core/http/response";
 import { Router } from "./core/http/router";
+import { composeExclaveOps, type ExclaveEventPort } from "./core/ops";
 import type { ProviderRegistry } from "./core/providers/port";
 import { createProviderRegistry } from "./core/providers/registry";
 import { createSingleFlight } from "./core/providers/singleflight";
@@ -47,6 +49,16 @@ import {
 } from "./features/sources";
 import { handleStaticRequest } from "./features/static";
 import { registerStatsRoutes } from "./features/stats";
+import {
+  createExpiryCoordinator,
+  createSudoOpsHandler,
+  ensureSudoSigningKeys,
+  isExclaveSudoReady,
+  onExclaveRevoked,
+  pruneSudoRequests,
+  registerSudoRoutes,
+  type SudoServiceDeps,
+} from "./features/sudo";
 import { createVaultOpsHandler, provenanceForSecrets } from "./features/vault";
 import { seedDemo } from "./seed";
 
@@ -127,6 +139,7 @@ interface ServerHandle {
   db: Database;
   stopPairingBanner: () => void;
   stopLogPrune: () => void;
+  stopSudoExpiry: () => void;
   stopSources: () => void;
 }
 
@@ -150,6 +163,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   flag.stopped = true;
   handle.stopPairingBanner();
   handle.stopLogPrune();
+  handle.stopSudoExpiry();
   handle.stopSources();
   await handle.exclaveTransport.shutdown();
   handle.hub.shutdown();
@@ -295,9 +309,39 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const pairing = new PairingCodes();
   const providers = createProviderRegistry((id) => loadProviderSlot(db, id, config));
   const revealFlight = createSingleFlight();
-  const ops = createVaultOpsHandler(db, config, providers, revealFlight);
-  const hub = new Hub(db, config, ops);
-  const exclaveTransport = new ExclaveTcpTransport({
+
+  // Sudo wiring (step 1.5a2). The grant signer and the expiry coordinator are
+  // built first; the `hub ↔ exclaveTransport ↔ sudoOps` cycle is broken with
+  // deferred objects: the sudo deps reach `hub`/`exclaveTransport` through
+  // closures that resolve at call time, so the composition root can build
+  // everything in one pass without a forward-declared ops handler.
+  const sudoSigner = ensureSudoSigningKeys(config);
+  const sudoExpiry = createExpiryCoordinator({ db });
+  let hub: Hub;
+  let exclaveTransport: ExclaveTcpTransport;
+  const adminEvents = { broadcast: (event: AdminEvent) => hub?.broadcast(event) };
+  const eventPort: ExclaveEventPort = {
+    sendEvent: (id, kind, payload) => exclaveTransport?.sendEvent(id, kind, payload) ?? null,
+  };
+  const sudoDeps: SudoServiceDeps = {
+    db,
+    config,
+    signer: sudoSigner,
+    eventPort,
+    adminEvents,
+    expiry: sudoExpiry,
+  };
+  // The vault handler's own rate gate is skipped: `composeExclaveOps` applies
+  // one shared `opsLimit / opsWindowMs` window across the composed handlers,
+  // so `sudo.*` spends from the same budget as `secrets.*` instead of
+  // doubling it.
+  const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight, {
+    skipRateGate: true,
+  });
+  const sudoOps = createSudoOpsHandler(sudoDeps);
+  const ops = composeExclaveOps([vaultOps, sudoOps], config);
+  hub = new Hub(db, config, ops);
+  exclaveTransport = new ExclaveTcpTransport({
     auth,
     db,
     hub,
@@ -311,6 +355,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     maxPerIp: config.exclaveMaxPerIp,
     config,
     ops,
+    resolveSudoEnabled: (exclaveId) => isExclaveSudoReady(sudoDeps, exclaveId),
   });
   const adminTransport = new AdminWsTransport({ auth, notifications: hub });
   const buildQueue = new BuildQueue(2);
@@ -403,9 +448,19 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   console.log(
     `[muzzle-server] exclave mTLS TCP listener on ${config.exclaveTcpHost}:${exclaveTcpPort}`,
   );
+  // Arms the grant expiry sweep only once the channel is up: it also scrubs
+  // grants a crashed previous run left behind (`arm()` sweeps first, then
+  // re-arms on the nearest deadline).
+  sudoExpiry.arm();
 
   const stopPairingBanner = startPairingBanner(pairing, server.port ?? config.port);
-  const logPruneTimer = setInterval(() => pruneOpLogs(db), 5 * 60 * 1000);
+  const logPruneTimer = setInterval(
+    () => {
+      pruneOpLogs(db);
+      pruneSudoRequests(db, new Date().toISOString());
+    },
+    5 * 60 * 1000,
+  );
   logPruneTimer.unref?.();
 
   // Exclave routes are registered after the TCP listener is bound so builds
@@ -419,7 +474,12 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     serverCertificate,
     exclaveTcpPort,
     sourceCredentialNames: () => listCredentialRefs(db),
+    // The 4403 cascade: a soft revoke closes the sudo gate and scrubs the
+    // exclave's grants. Injected here — exclaves never imports sudo.
+    onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
   });
+
+  registerSudoRoutes(router, { db, auth, config, sudo: sudoDeps, presence: hub });
 
   const stopFlag = { stopped: false };
 
@@ -485,6 +545,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
           db,
           stopPairingBanner,
           stopLogPrune: () => clearInterval(logPruneTimer),
+          stopSudoExpiry: () => sudoExpiry.stop(),
           stopSources: () => {
             sourceSync.stop();
             providers.dispose();

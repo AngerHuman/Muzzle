@@ -155,7 +155,13 @@ CREATE TABLE IF NOT EXISTS exclaves (
   last_seen_at TEXT,
   last_pins_hash TEXT,
   last_posture_json TEXT,
-  last_posture_at TEXT
+  last_posture_at TEXT,
+  -- Sudo gate: off by default (fail-closed); \`always\` policy, deny-all bins.
+  -- \`approve\`/\`lease\` are admitted by the CHECK but unopened until the TODO.
+  sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1)),
+  sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease')),
+  sudo_allowed_bins TEXT NOT NULL DEFAULT '[]',
+  sudo_lease_expires_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -179,6 +185,50 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at);
+
+-- Sudo audit trail: one row per sudo request, from mint to report. No foreign
+-- key on \`exclaves\` (like \`ops_log\`): the audit must outlive a hard-deleted
+-- exclave. The grant blob is wiped on \`sudo.report\` or expiry, so a row never
+-- carries a usable grant forever; \`jti\` makes every minted grant one-shot.
+CREATE TABLE IF NOT EXISTS sudo_requests (
+  id TEXT PRIMARY KEY,
+  exclave_id TEXT NOT NULL,
+  session_id TEXT,
+  idempotency_key TEXT,
+  host_id TEXT NOT NULL,
+  caller_uid INTEGER NOT NULL CHECK (caller_uid > 0),
+  profile TEXT,
+  command TEXT NOT NULL,
+  exec_path TEXT NOT NULL,
+  binary_sha256 TEXT NOT NULL,
+  args_json TEXT NOT NULL DEFAULT '[]',
+  cwd TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','expired','revoked')),
+  decision_actor TEXT,
+  decided_at TEXT,
+  expires_at TEXT,
+  timeout_ms INTEGER NOT NULL,
+  jti TEXT UNIQUE,
+  grant_payload_b64 TEXT,
+  grant_sig_b64 TEXT,
+  grant_expires_at TEXT,
+  exit_code INTEGER,
+  signal TEXT,
+  duration_ms INTEGER,
+  stdout_bytes INTEGER,
+  stderr_bytes INTEGER,
+  truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1)),
+  output_sha256 TEXT,
+  reported_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sudo_requests_exclave ON sudo_requests(exclave_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sudo_requests_status ON sudo_requests(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_sudo_requests_grant_exp
+  ON sudo_requests(grant_expires_at) WHERE grant_payload_b64 IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sudo_requests_idempotency
+  ON sudo_requests(exclave_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 ${OPS_LOG_SCHEMA}
 `;
@@ -455,8 +505,7 @@ function migrateExclavesRotationColumns(db: Database): void {
  * non-empty `Attest.posture` this build accepted, serialized) and
  * `exclaves.last_posture_at` (its ISO timestamp) to databases created before
  * they existed. Fresh databases get them from SCHEMA. The sudo-domain columns
- * (`sudo_enabled`, `sudo_policy`) and `sudo_requests` stay out of this
- * migration on purpose — Phase 1 owns them.
+ * are owned by `migrateExclavesSudoColumns`.
  */
 function migrateExclavesPostureColumns(db: Database): void {
   if (!tableNames(db).has("exclaves")) return;
@@ -466,6 +515,35 @@ function migrateExclavesPostureColumns(db: Database): void {
   }
   if (!cols.has("last_posture_at")) {
     db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_at TEXT;");
+  }
+}
+
+/**
+ * Adds the sudo-gate columns to databases created before they existed:
+ * `sudo_enabled` (fail-closed 0), `sudo_policy` (`always`), `sudo_allowed_bins`
+ * (deny-all `[]`) and `sudo_lease_expires_at` (null unless a lease policy).
+ * Defaults match the fresh-table DDL, so a migrated exclave gates exactly like
+ * a new one until an operator opens it. `sudo_requests` is a fresh table and
+ * needs no migration.
+ */
+function migrateExclavesSudoColumns(db: Database): void {
+  if (!tableNames(db).has("exclaves")) return;
+  const cols = columnNames(db, "exclaves");
+  if (!cols.has("sudo_enabled")) {
+    db.exec(
+      "ALTER TABLE exclaves ADD COLUMN sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1));",
+    );
+  }
+  if (!cols.has("sudo_policy")) {
+    db.exec(
+      "ALTER TABLE exclaves ADD COLUMN sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease'));",
+    );
+  }
+  if (!cols.has("sudo_allowed_bins")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN sudo_allowed_bins TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!cols.has("sudo_lease_expires_at")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN sudo_lease_expires_at TEXT;");
   }
 }
 
@@ -481,6 +559,7 @@ export function openDatabase(path: string): Database {
   migrateExclavesTable(db);
   migrateExclavesRotationColumns(db);
   migrateExclavesPostureColumns(db);
+  migrateExclavesSudoColumns(db);
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);

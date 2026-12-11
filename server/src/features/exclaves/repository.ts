@@ -5,7 +5,8 @@ const EXCLAVE_SELECT = `
   SELECT id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
          artifact_path, artifact_size, downloads, conflict_count, last_conflict_at,
          created_at, revoked_at, last_seen_at, last_pins_hash,
-         last_posture_json, last_posture_at
+         last_posture_json, last_posture_at,
+         sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at
   FROM exclaves
 `;
 

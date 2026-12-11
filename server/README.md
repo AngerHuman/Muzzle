@@ -106,33 +106,37 @@ app.ts / index.ts / seed.ts  →  features/*  →  core/
 
 Все переменные читает один `loadConfig()` (`core/config.ts`). Пустая строка = «не задано».
 
-| Переменная                                                     | Дефолт                                                  | Что делает                                                          |
-| -------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------- |
-| `API_PORT`                                                     | `8081`                                                  | порт HTTP; значение `0` из env не принимается (fallback `8081`)     |
-| `MUZZLE_WEB_USERNAME`                                          | `operator`                                              | имя администратора                                                  |
-| `MUZZLE_WEB_PASSWORD`                                          | см. ниже                                                | пароль администратора                                               |
-| `MUZZLE_SERVER_PASSWORD`                                       | —                                                       | legacy-алиас `MUZZLE_WEB_PASSWORD`                                  |
-| `MUZZLE_DB_PATH`                                               | `./data/muzzle.db`                                      | файл SQLite                                                         |
-| `MUZZLE_ARTIFACT_DIR`                                          | `./data/artifacts`                                      | куда складываются собранные бинарники                               |
-| `MUZZLE_STATIC_DIR`                                            | `web/dist`                                              | статика SPA; нет каталога — API всё равно работает                  |
-| `MUZZLE_BUILD_SCRIPT`                                          | `<repo>/clients/basic/build.sh`                         | скрипт сборки артефакта                                             |
-| `MUZZLE_BUILD_MOCK`                                            | off                                                     | `1`/`true`/`yes` — build пишет JSON-манифест вместо бинарника       |
-| `MUZZLE_SEED_DEMO`                                             | off                                                     | засеять демо при пустой БД на старте                                |
-| `VAULT_SEED_FILE_PATH`                                         | —                                                       | плоский JSON-сид секретов; импорт только если секретов 0            |
-| `MUZZLE_CORS_ORIGIN`                                           | non-prod: `http://localhost:3000,http://localhost:5173` | allowlist origin'ов через запятую; в prod пусто                     |
-| `MUZZLE_TLS_CERT_PATH` / `_KEY_PATH`                           | —                                                       | PEM-пара для HTTPS/wss и mTLS-листенера; без неё — self-signed      |
-| `MUZZLE_TLS_CERT_ALG` / `_DAYS`                                | `ml-dsa-65` / `3650`                                    | `ed25519` — rollback; срок жизни сгенерированных сертификатов       |
-| `MUZZLE_EXCLAVE_CERT_ALG`                                      | `ml-dsa-65`                                             | алгоритм клиентского сертификата эксклава                           |
-| `MUZZLE_ROTATION_WINDOW_MS`                                    | `86400000`                                              | окно rotation-gate: не видели дольше — stale                        |
-| `MUZZLE_EXCLAVE_TCP_PORT` / `_HOST`                            | `8443` / `0.0.0.0`                                      | mTLS-листенер; порт `0` = эфемерный; legacy `MUZZLE_ENCLAVE_TCP_*`  |
-| `MUZZLE_EXCLAVE_MAX_CONNECTIONS` / `_MAX_PER_IP`               | `256` / `128`                                           | pre-auth caps сокетов: глобальный и на IP                           |
-| `MUZZLE_SESSION_HEARTBEAT_MS` / `_TIMEOUT_MS`                  | `30000` / `90000`                                       | ping-тик и порог молчания (`4408`); timeout — kernel `deadWindowMs` |
-| `MUZZLE_SESSION_STALE_MS`                                      | `heartbeat × 2`, не меньше `+1`                         | окно «живой, но stale» для 4409/4410 и `retryAfterMs` у 4409        |
-| `MUZZLE_OPS_LIMIT` / `_WINDOW_MS`                              | `20` / `10000`                                          | ops на окно на эксклав                                              |
-| `MUZZLE_OPS_FRAME_BYTES`                                       | `131072`                                                | клампится к 128 KiB wire-капа в `welcome.limits.maxBody`            |
-| `MUZZLE_OPS_MAX_CONCURRENT`                                    | `4`                                                     | `welcome.limits.maxInflight`                                        |
-| `MUZZLE_SOURCE_SYNC_MS`                                        | `60000`                                                 | период фонового прохода по источникам                               |
-| `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | операции на источник, бюджет одной операции, cap вывода субпроцесса |
+| Переменная                                                     | Дефолт                                                  | Что делает                                                           |
+| -------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------- |
+| `API_PORT`                                                     | `8081`                                                  | порт HTTP; значение `0` из env не принимается (fallback `8081`)      |
+| `MUZZLE_WEB_USERNAME`                                          | `operator`                                              | имя администратора                                                   |
+| `MUZZLE_WEB_PASSWORD`                                          | см. ниже                                                | пароль администратора                                                |
+| `MUZZLE_SERVER_PASSWORD`                                       | —                                                       | legacy-алиас `MUZZLE_WEB_PASSWORD`                                   |
+| `MUZZLE_DB_PATH`                                               | `./data/muzzle.db`                                      | файл SQLite                                                          |
+| `MUZZLE_ARTIFACT_DIR`                                          | `./data/artifacts`                                      | куда складываются собранные бинарники                                |
+| `MUZZLE_STATIC_DIR`                                            | `web/dist`                                              | статика SPA; нет каталога — API всё равно работает                   |
+| `MUZZLE_BUILD_SCRIPT`                                          | `<repo>/clients/basic/build.sh`                         | скрипт сборки артефакта                                              |
+| `MUZZLE_BUILD_MOCK`                                            | off                                                     | `1`/`true`/`yes` — build пишет JSON-манифест вместо бинарника        |
+| `MUZZLE_SEED_DEMO`                                             | off                                                     | засеять демо при пустой БД на старте                                 |
+| `VAULT_SEED_FILE_PATH`                                         | —                                                       | плоский JSON-сид секретов; импорт только если секретов 0             |
+| `MUZZLE_CORS_ORIGIN`                                           | non-prod: `http://localhost:3000,http://localhost:5173` | allowlist origin'ов через запятую; в prod пусто                      |
+| `MUZZLE_TLS_CERT_PATH` / `_KEY_PATH`                           | —                                                       | PEM-пара для HTTPS/wss и mTLS-листенера; без неё — self-signed       |
+| `MUZZLE_TLS_CERT_ALG` / `_DAYS`                                | `ml-dsa-65` / `3650`                                    | `ed25519` — rollback; срок жизни сгенерированных сертификатов        |
+| `MUZZLE_EXCLAVE_CERT_ALG`                                      | `ml-dsa-65`                                             | алгоритм клиентского сертификата эксклава                            |
+| `MUZZLE_ROTATION_WINDOW_MS`                                    | `86400000`                                              | окно rotation-gate: не видели дольше — stale                         |
+| `MUZZLE_EXCLAVE_TCP_PORT` / `_HOST`                            | `8443` / `0.0.0.0`                                      | mTLS-листенер; порт `0` = эфемерный; legacy `MUZZLE_ENCLAVE_TCP_*`   |
+| `MUZZLE_EXCLAVE_MAX_CONNECTIONS` / `_MAX_PER_IP`               | `256` / `128`                                           | pre-auth caps сокетов: глобальный и на IP                            |
+| `MUZZLE_SESSION_HEARTBEAT_MS` / `_TIMEOUT_MS`                  | `30000` / `90000`                                       | ping-тик и порог молчания (`4408`); timeout — kernel `deadWindowMs`  |
+| `MUZZLE_SESSION_STALE_MS`                                      | `heartbeat × 2`, не меньше `+1`                         | окно «живой, но stale» для 4409/4410 и `retryAfterMs` у 4409         |
+| `MUZZLE_OPS_LIMIT` / `_WINDOW_MS`                              | `20` / `10000`                                          | ops на окно на эксклав                                               |
+| `MUZZLE_OPS_FRAME_BYTES`                                       | `131072`                                                | клампится к 128 KiB wire-капа в `welcome.limits.maxBody`             |
+| `MUZZLE_OPS_MAX_CONCURRENT`                                    | `4`                                                     | `welcome.limits.maxInflight`                                         |
+| `MUZZLE_SUDO_SIGNING_KEY_PATH` / `_PUB_PATH`                   | `<dbDir>/sudo-grant-key.pem` / `sudo-grant-pub.pem`     | Ed25519 grant key pair (`0600`/`0644`); half pair aborts startup     |
+| `MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH` / `_PUB_NEXT_PATH`         | —                                                       | staged rotation pair; set both or neither                            |
+| `MUZZLE_SUDO_SIGNING_ALG`                                      | `ed25519`                                               | grant signature algorithm (`ed25519`/`ml-dsa-65`)                    |
+| `MUZZLE_SUDO_GRANT_TTL_SEC` / `_DEFAULT_TIMEOUT_MS`            | `60` / `60000`                                          | grant TTL (clamped 5..60) / default command timeout (1 000..600 000) |
+| `MUZZLE_SOURCE_SYNC_MS`                                        | `60000`                                                 | период фонового прохода по источникам                                |
+| `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | операции на источник, бюджет одной операции, cap вывода субпроцесса  |
 
 Пароль: `MUZZLE_WEB_PASSWORD` (или алиас) → `muzzle` в demo-режиме (`NODE_ENV` не `production`)
 → случайный, напечатанный в баннере вместе с источником.
@@ -208,39 +212,44 @@ token-аутентификации в проекте нет.
 Все маршруты, кроме `/api/health` и публичных шагов auth, требуют admin-credential. Ошибки —
 JSON `{ "error": "..." }`, тело — до 1 000 000 байт, ответы несут `cache-control: no-store`.
 
-| Метод и путь                            | Примечание                                                                               |
-| --------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `GET /api/health`                       | `{ok, mock}`; публичный, без auth                                                        |
-| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; cookie **не** ставится                        |
-| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                         |
-| `POST /api/auth/pair/redeem`            | публичный (код = credential); ставит HttpOnly cookie                                     |
-| `POST /api/auth/pair/consume`           | публичный; возвращает bearer token для CLI                                               |
-| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                       |
-| `POST /api/auth/logout`                 | удаляет сессию и чистит cookie                                                           |
-| `GET /api/exclaves`                     | список с presence                                                                        |
-| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` на имя                |
-| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}` |
-| `GET`/`DELETE /api/exclaves/:id`        | запись; hard delete (строка, артефакт, живой сокет) → `204`                              |
-| `GET /api/exclaves/:id/download`        | артефакт потоком; после revoke — `410`                                                   |
-| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; живая сессия закрывается `4403`                                         |
-| `GET /api/exclaves/:id/sessions`        | история сессий конкретного exclave                                                       |
-| `GET /api/secrets`                      | маскированные записи + provenance (origin, source, freshness, pending…)                  |
-| `POST /api/secrets`                     | `201`; `data` до 256 KiB, `note` до 4 KiB                                                |
-| `PATCH /api/secrets/:id`                | для bound-секрета `value`/`data`/`type` → `422 value_managed_by_source`                  |
-| `DELETE /api/secrets/:id`               | `204`                                                                                    |
-| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                             |
-| `POST /api/sources`                     | `201`                                                                                    |
-| `GET /api/sources/kinds`                | `{kinds}` — дескрипторы для формы; единственный драйвер — `vaultwarden`                  |
-| `GET`/`PATCH`/`DELETE /api/sources/:id` | запись, частичное обновление, удаление (`?force=1` — снять привязки)                     |
-| `POST /api/sources/:id/probe`           | проверка соединения/расшифровки; успех дёргает синк                                      |
-| `GET /api/sources/:id/items`            | элементы источника глазами провайдера                                                    |
-| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                             |
-| `POST /api/sources/:id/sync`            | `{report}`; ручной проход presence                                                       |
-| `GET /api/secrets/:id/binding`          | привязка секрета; `404`, если её нет                                                     |
-| `POST /api/secrets/:id/unbind`          | снять привязку → `{secretId}` (то же — `DELETE /api/bindings/:secretId`)                 |
-| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)            |
-| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id-курсор), `limit` 1..1000 (200)     |
-| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`     |
+| Метод и путь                            | Примечание                                                                                    |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `GET /api/health`                       | `{ok, mock}`; публичный, без auth                                                             |
+| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; cookie **не** ставится                             |
+| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                              |
+| `POST /api/auth/pair/redeem`            | публичный (код = credential); ставит HttpOnly cookie                                          |
+| `POST /api/auth/pair/consume`           | публичный; возвращает bearer token для CLI                                                    |
+| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                            |
+| `POST /api/auth/logout`                 | удаляет сессию и чистит cookie                                                                |
+| `GET /api/exclaves`                     | список с presence                                                                             |
+| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` на имя                     |
+| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`      |
+| `GET`/`DELETE /api/exclaves/:id`        | запись; hard delete (строка, артефакт, живой сокет) → `204`                                   |
+| `GET /api/exclaves/:id/download`        | артефакт потоком; после revoke — `410`                                                        |
+| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; живая сессия закрывается `4403`                                              |
+| `GET /api/exclaves/:id/sessions`        | история сессий конкретного exclave                                                            |
+| `GET /api/secrets`                      | маскированные записи + provenance (origin, source, freshness, pending…)                       |
+| `POST /api/secrets`                     | `201`; `data` до 256 KiB, `note` до 4 KiB                                                     |
+| `PATCH /api/secrets/:id`                | для bound-секрета `value`/`data`/`type` → `422 value_managed_by_source`                       |
+| `DELETE /api/secrets/:id`               | `204`                                                                                         |
+| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                                  |
+| `POST /api/sources`                     | `201`                                                                                         |
+| `GET /api/sources/kinds`                | `{kinds}` — дескрипторы для формы; единственный драйвер — `vaultwarden`                       |
+| `GET`/`PATCH`/`DELETE /api/sources/:id` | запись, частичное обновление, удаление (`?force=1` — снять привязки)                          |
+| `POST /api/sources/:id/probe`           | проверка соединения/расшифровки; успех дёргает синк                                           |
+| `GET /api/sources/:id/items`            | элементы источника глазами провайдера                                                         |
+| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                                  |
+| `POST /api/sources/:id/sync`            | `{report}`; ручной проход presence                                                            |
+| `GET /api/secrets/:id/binding`          | привязка секрета; `404`, если её нет                                                          |
+| `POST /api/secrets/:id/unbind`          | снять привязку → `{secretId}` (то же — `DELETE /api/bindings/:secretId`)                      |
+| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                 |
+| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id-курсор), `limit` 1..1000 (200)          |
+| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`          |
+| `PATCH /api/exclaves/:id/sudo`          | `{enabled?, allowedBins?, policy?}`; v1 policy only `always`; `409` without elevating posture |
+| `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                           |
+| `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit`)                                 |
+| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet                       |
+| `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                      |
 
 - `before` — эксклюзивный курсор: ответ содержит только строки с меньшим `id`; «есть ли ещё»
   вызывающий узнаёт, запросив `limit + 1`. Неизвестный `/api/*` → JSON-`404` (не SPA-fallback),
@@ -298,9 +307,12 @@ app-`pong` — `{type:"pong", ts, serverTime}`. Строк в ответах н�
   `maxBody` клампится к 128 KiB; `resume`/`sendWindowBytes`/`eventWindow` зарезервированы и
   всегда нулевые — resume-семантики нет.
 - `attest.pins` — fingerprint'ы серверных пинов, вшитых в бинарник; сервер хеширует их в
-  `exclaves.last_pins_hash` (опора rotation-gate), а `attest.posture` не читает.
-- `ready`: `capabilities`, `sudoEnabled: false` (всегда), `expiresAt` (+1 час), `trustEpoch: 0`.
-  `enroll`/`renew` сервер не обслуживает: неизвестный сертификат — это `4401`, а не enroll.
+  `exclaves.last_pins_hash` (опора rotation-gate). `attest.posture` сохраняется в
+  `exclaves.last_posture_json`/`last_posture_at` (кап 8 KiB; пустой `{}` не затирает прошлую
+  позу) и питает `Ready.sudoEnabled`.
+- `ready`: `capabilities`, `sudoEnabled` (вычисляется из `sudo_enabled` + elevating posture;
+  false по умолчанию), `expiresAt` (+1 час), `trustEpoch: 0`. `enroll`/`renew` сервер не
+  обслуживает: неизвестный сертификат — это `4401`, а не enroll.
 
 **Слот.** Один admitted-туннель на exclave (`slot-registry.ts`). Второе подключение при живом
 слоте (молчание меньше `MUZZLE_SESSION_STALE_MS`) — `4409 session_conflict` со структурным
@@ -308,8 +320,10 @@ app-`pong` — `{type:"pong", ts, serverTime}`. Строк в ответах н�
 Stale-слот вытесняется: старый закрывается `4410 superseded`, новый принимается. Текст причины
 — просто `session_conflict`, окно в тексте не кодируется.
 
-**Ops.** `capabilities` — три метода: `secrets.list {limit?, offset?}`, `secrets.get
-{key, field?}`, `secrets.inject {key, envVar, command, args?, field?}`. Rate-gate на эксклав
+**Ops.** `capabilities` — шесть методов: `secrets.list {limit?, offset?}`, `secrets.get
+{key, field?}`, `secrets.inject {key, envVar, command, args?, field?}`, `sudo.request`,
+`sudo.status`, `sudo.report`. Sudo возвращает подписанный one-shot grant в `OpResult`
+(`sudo.request`/`sudo.status`; никогда в `Event`). Rate-gate на эксклав
 (`MUZZLE_OPS_LIMIT` / `MUZZLE_OPS_WINDOW_MS`) срабатывает до валидации params, затем диспетчер.
 Ответы: `opResult {opId, result, durationMs}` и `error {opId, code, message, retryable,
 details?}` (`opId: null`, если в запросе не было валидного id). Коды: `unknown_op`,
@@ -332,9 +346,9 @@ certificate** (не токен); `4402` — untrusted server (клиентска
 `4408` — handshake или heartbeat timeout; `4409` — session_conflict (+ `retryAfterMs`);
 `4410` — superseded более новым подключением.
 
-**Не реализовано на сервере:** event-plane (`Event.build` нигде не вызывается, `onEventAck` не
-подключён), sudo (`sudoEnabled` всегда `false`, методов `sudo.*` нет), enroll/renew — это
-поверхность пакета, а не поведение сервера.
+**Не реализовано:** только `enroll`/`renew` — это поверхность пакета, а не поведение сервера
+(неизвестный сертификат всегда `4401`). Event-plane и sudo реализованы: `Event`/`EventAck`
+ходят в `ready`/`draining`, `onEventAck` подключён, `sudo.*` — шесть методов выше.
 
 **Shutdown.** Перед закрытием листенера каждому admitted-туннелю уходит `DRAIN` с дедлайном
 5 с; после `DRAIN_ACK` и опустошения in-flight пир закрывается `1000 drained`, не успевшие —

@@ -50,6 +50,12 @@ export interface ExclaveRouteDeps {
   exclaveTcpPort: number;
   /** Optional provider of source credential env var names to scrub from builds. */
   sourceCredentialNames?: () => string[];
+  /**
+   * Cascade hook after a successful soft revoke (the 4403 path): the sudo
+   * feature closes the exclave's gate and scrubs its grants here. The
+   * composition root injects it; the feature never imports sudo itself.
+   */
+  onRevoked?: (exclaveId: string) => void;
 }
 
 export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): void {
@@ -246,6 +252,10 @@ async function revokeExclave(id: string, deps: ExclaveRouteDeps): Promise<Exclav
 
   if (revokeExclaveRow(deps.db, id)) {
     deps.runtime.revokeExclave(id);
+    // The 4403 cascade: the sudo gate closes and grants scrub after the row
+    // and the live socket are already handled — the hook is injected, so this
+    // feature never imports the sudo one.
+    deps.onRevoked?.(id);
   }
 
   const record = getExclaveRecord(deps.db, id, deps.runtime);

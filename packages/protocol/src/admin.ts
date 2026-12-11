@@ -4,6 +4,7 @@
  * both sides to these shapes; the runtime guards live in the web (a record
  * crossing the wire is checked before it may touch page state).
  */
+import { type ExclaveSudoState, type SudoRequestRecord } from "./sudo";
 import {
   type BuildTarget,
   type OpLogStatus,
@@ -43,6 +44,11 @@ export interface ExclaveRecord {
   lastSeenAt: string | null;
   conflictCount: number;
   lastConflictAt: string | null;
+  /**
+   * The sudo gate projection of the exclave. Absent when sudo was never
+   * configured for it; present on every record once the sudo feature ships.
+   */
+  sudo?: ExclaveSudoState;
 }
 
 export interface BuildExclaveResponse {
@@ -323,6 +329,15 @@ export type AdminEvent =
       occurredAt: string;
     }
   | { type: "exclave.revoked"; exclave: ExclaveRecord }
+  /**
+   * Sudo gate: any exclave record mutation that is not a lifecycle edge (the
+   * sudo policy patch, a posture update). Carries the full record; the console
+   * may patch its row from it or refetch.
+   */
+  | { type: "exclave.updated"; exclave: ExclaveRecord }
+  /** Sudo audit nudges: a request was created, then approved/denied/resolved. */
+  | { type: "sudo.requested"; request: SudoRequestRecord }
+  | { type: "sudo.resolved"; request: SudoRequestRecord }
   // Secret mutations: the exclaves page ignores them, but they are part of
   // the admin contract (historical: docs/archive/protocol-v1.md, "Admin";
   // current: server/README.md §8) — the union must stay complete so
