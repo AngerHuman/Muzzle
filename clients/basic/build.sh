@@ -10,10 +10,6 @@ if [ -n "${BASE_URL:-}" ] && [ -z "${MUZZLE_EMBED_BASE_URL:-}" ]; then
   export MUZZLE_EMBED_BASE_URL="${BASE_URL}"
 fi
 
-if [ -n "${TOKEN:-}" ] && [ -z "${MUZZLE_EMBED_TOKEN:-}" ]; then
-  export MUZZLE_EMBED_TOKEN="${TOKEN}"
-fi
-
 set -- "${BUN_BIN}" build --compile \
   --no-compile-autoload-dotenv \
   --no-compile-autoload-bunfig \

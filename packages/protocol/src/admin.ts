@@ -324,8 +324,9 @@ export type AdminEvent =
     }
   | { type: "exclave.revoked"; exclave: ExclaveRecord }
   // Secret mutations: the exclaves page ignores them, but they are part of
-  // the frozen admin contract (docs/protocol-v1.md, "Admin") — the union
-  // must stay complete so exhaustiveness checks keep meaning something.
+  // the admin contract (historical: docs/archive/protocol-v1.md, "Admin";
+  // current: server/README.md §8) — the union must stay complete so
+  // exhaustiveness checks keep meaning something.
   | { type: "secret.created"; secret: SecretRecord }
   | { type: "secret.updated"; secret: SecretRecord }
   | { type: "secret.deleted"; secret: SecretRecord }

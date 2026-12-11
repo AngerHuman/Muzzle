@@ -1,10 +1,10 @@
 # Server certificate rotation runbook
 
-The exclave TCP channel (`muzzle-tcp-v1`) pins the **server certificate** inside
-every built binary. Rotating that certificate without coordination turns into a
-fleet-wide `4402` (untrusted server). This runbook rotates it safely using
-multi-pin (`MUZZLE_EMBED_SERVER_CERTS`) and the rotation gate
-(`GET /api/exclaves/rotation-status`).
+The exclave TCP+TLS channel (v2 wire — `docs/design/muzzle-tunnel.md`) pins the
+**server certificate** inside every built binary. Rotating that certificate
+without coordination turns into a fleet-wide `4402` (untrusted server). This
+runbook rotates it safely using multi-pin (`MUZZLE_EMBED_SERVER_CERTS`) and the
+rotation gate (`GET /api/exclaves/rotation-status`).
 
 Server identity is matched by certificate fingerprint **or** SPKI pin
 (RFC 7469), so a certificate reissued with the **same key** needs no client
@@ -25,10 +25,16 @@ the **only** rotation path that requires no rebuild of the exclave binaries.
 
 `GET /api/exclaves/rotation-status` (admin auth) reports every non-revoked
 exclave with `lastSeenAt` (stamped on each successful mTLS handshake),
-`lastPinsHash` (the server-pin set the connected binary attested in a `pins`
-frame right after `welcome`), `stale = now - lastSeenAt >
-MUZZLE_ROTATION_WINDOW_MS` (default 24 h) and, when the query carries
-`?pinsHash=<sha256 hex>`, `upgraded = lastPinsHash === pinsHash`.
+`lastPinsHash` (the server-pin set the connected binary attested in
+`ATTEST.pins`, hashed by `pinsHashOfFingerprints(attest.pins)`), `stale = now -
+lastSeenAt > MUZZLE_ROTATION_WINDOW_MS` (default 24 h) and, when the query
+carries `?pinsHash=<sha256 hex>`, `upgraded = lastPinsHash === pinsHash`.
+
+There is no separate `pins` frame: the attestation rides in `ATTEST`
+(`packages/wire/src/messages/handshake.ts:167-168`), and the hub hashes it in
+`onAttest` (`server/src/features/hub/ports-v2.ts:310-318`). An empty pin set,
+or a set that is not entirely sha256 hex, is dropped — `lastPinsHash` then
+stays `null` and the gate stays red.
 
 Two modes:
 
@@ -73,8 +79,12 @@ bun -e 'import { pinsHashOfCerts } from "@muzzle/protocol/x509";
 - If step 3 never reaches green, look at the per-exclave entries: `stale=true`
   means the exclave never connected within the window; `stale=false` but
   `upgraded=false` means it is online on an **old binary** — redeploy it
-  before switching the server. (Old binaries never send the `pins` frame, so
-  their `lastPinsHash` stays null.)
-- Binaries predating the `pins` frame can never satisfy a `pinsHash` gate; if
-  the fleet contains them, roll out at least one intermediate build that adds
-  the frame before rotating.
+  before switching the server. (A `null` `lastPinsHash` means the last
+  attestation carried no usable pin set: empty or malformed `ATTEST.pins`.)
+- **Binaries predating the v2 wire cannot satisfy this gate at all — they never
+  connect.** The v1 transport was removed, so a pre-v2 binary fails the frame
+  handshake against a v2 server and never gets to `ATTEST`; such an exclave
+  stays `stale=true` indefinitely. There is no intermediate build that bridges
+  this: v1 → v2 was a hard cutover, and the multi-pin runbook above only works
+  within v2. The gate endpoint and `pinsHashOfCerts` are unaffected by that
+  cutover — they compare pin sets of v2 binaries.
