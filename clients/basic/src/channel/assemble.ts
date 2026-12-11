@@ -7,7 +7,7 @@ import {
   type ExclaveSession as TunnelSession,
   type ExclaveSessionState as TunnelSessionState,
 } from "@muzzle/tunnel/exclave";
-import type { Welcome } from "@muzzle/wire";
+import type { Ready, Welcome } from "@muzzle/wire";
 import { Attest, Hello } from "@muzzle/wire";
 import {
   caBundle,
@@ -19,6 +19,7 @@ import {
 import { DEFAULT_LIMITS, parseLimits } from "./limits";
 import { createDefaultBackoff, createReconnectPolicy } from "./reconnect";
 import type {
+  ExclaveEvent,
   ExclaveLimits,
   ExclaveOpAnswer,
   ExclaveSession,
@@ -70,6 +71,8 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   let capabilities: string[] = [];
   let limits: ExclaveLimits = { ...DEFAULT_LIMITS };
   let stopRequested = false;
+  /** `Ready.sudoEnabled` of the live tunnel; reset on every drop below READY. */
+  let sudoEnabled = false;
   /** Set by the terminal decision of the reconnect policy; drives "terminal" vs "closed". */
   let terminalCode: number | undefined;
   /** True once the current attempt saw any server message (the welcome or later). */
@@ -77,12 +80,16 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
 
   const messageCallbacks: Array<(message: ExclaveOpAnswer) => void> = [];
   const stateCallbacks: Array<(change: ExclaveSessionStateChange) => void> = [];
+  const eventCallbacks = new Set<(event: ExclaveEvent) => void>();
 
   const log = options.log ?? ((message: string) => console.error(message));
 
   function setState(next: ExclaveSessionState, closeCode?: number): void {
     if (state === next) return;
     state = next;
+    // The sudo flag describes the live tunnel only: every transition out of
+    // READY (including the first connecting state) drops it.
+    if (next !== "ready") sudoEnabled = false;
     for (const callback of stateCallbacks) {
       try {
         callback({ state: next, closeCode });
@@ -186,16 +193,31 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         capabilities: [...helloCapabilities],
         clientTime: new Date().toISOString(),
       }),
-    buildAttest: () =>
-      Attest.build({
+    buildAttest: async () => {
+      // A lazy posture is a per-attempt probe: re-run on every handshake so a
+      // reconnect re-attests the live local state. A throwing probe (the
+      // `execd` socket down, a slow store) falls back to `{}` — the secrets
+      // handshake must survive it.
+      let attestedPosture: Record<string, unknown>;
+      if (typeof posture === "function") {
+        try {
+          attestedPosture = await posture();
+        } catch {
+          attestedPosture = {};
+        }
+      } else {
+        attestedPosture = posture;
+      }
+      return Attest.build({
         // The rotation-gate attestation: the fingerprints of the server-pin
         // set baked into this binary; the hub hashes them like the v1
         // `pins` frame hash was hashed.
         pins: [...fingerprints],
-        posture,
+        posture: attestedPosture,
         binaryVersion,
         ...(inventory === undefined ? {} : { inventory }),
-      }),
+      });
+    },
     handlers: {
       onStateChange(tunnelState: TunnelSessionState): void {
         if (stopRequested) return;
@@ -222,15 +244,19 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
         sawServerBytes = true;
       },
 
-      onReady(): void {
+      onReady(ready: Ready): void {
         // A successful admission (READY) is the fresh-host signal; WELCOME
         // alone is not, because a duplicate loses the slot at ATTEST, after
         // WELCOME. Resetting on WELCOME would let a duplicate binary
         // reconnect forever instead of going terminal after 3 × 4409.
+        sudoEnabled = ready.sudoEnabled;
         policy.resetDuplicates();
       },
 
       onDisconnected(info: TunnelCloseInfo): void {
+        // The sudo flag dies with the tunnel; the reconnect policy owns the
+        // retry decision.
+        sudoEnabled = false;
         // Diagnostics only; the reconnect policy owns the retry decision.
         if (sawServerBytes) return;
         if (info.code === 4408) {
@@ -258,6 +284,19 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       onOpError(error) {
         deliverMessage(error);
       },
+
+      onEvent(event) {
+        // Synchronous on purpose: the kernel's read-loop awaits this handler
+        // before sending the EventAck, so an async fan-out would delay the
+        // ack and the next frame behind every subscriber.
+        for (const callback of Array.from(eventCallbacks)) {
+          try {
+            callback({ eventId: event.eventId, kind: event.kind, payload: event.payload });
+          } catch {
+            // A throwing subscriber must never trip the tunnel's 1011 port failure.
+          }
+        }
+      },
     },
   });
 
@@ -271,12 +310,20 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     capabilities: () => [...capabilities],
     limits: () => ({ ...limits }),
 
+    sudoEnabled: () => sudoEnabled,
+
     send(message: ExclaveOutboundMessage): boolean {
       return session.send(message);
     },
 
     onMessage(callback) {
       messageCallbacks.push(callback);
+    },
+    onEvent(callback) {
+      eventCallbacks.add(callback);
+      return () => {
+        eventCallbacks.delete(callback);
+      };
     },
     onStateChange(callback) {
       stateCallbacks.push(callback);

@@ -37,6 +37,10 @@ export interface ExclaveRow {
    * frame (rotation gate upgrade check).
    */
   last_pins_hash: string | null;
+  /** Last non-empty `Attest.posture` accepted from the exclave, serialized; null when never attested. */
+  last_posture_json: string | null;
+  /** ISO timestamp of the posture write; null when never attested. */
+  last_posture_at: string | null;
 }
 
 export interface PresenceSource {

@@ -16,6 +16,10 @@ const MODERN_SERVER_INFO_META = "io.modelcontextprotocol/serverInfo";
 const MODERN_LIST_TTL_MS = 60_000;
 const MODERN_LIST_CACHE_SCOPE = "private";
 
+// Upper bound on simultaneously running tools/call requests; guards the
+// in-flight map against unbounded growth when a client floods the pipe.
+export const MAX_CONCURRENT_TOOL_CALLS = 32;
+
 export interface JsonRpcRequest {
   id?: JsonRpcId;
   method: string;
@@ -32,6 +36,11 @@ export type McpResponse =
 
 export interface McpHandler {
   handle(request: JsonRpcRequest): Promise<McpResponse | undefined>;
+  /**
+   * Aborts every in-flight `tools/call` (via its `AbortController`) and
+   * clears the in-flight map, so the same request ids can be reused.
+   */
+  abortAll(reason?: string): void;
 }
 
 interface HandlerState {
@@ -53,6 +62,10 @@ interface HandlerState {
  */
 export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => void }): McpHandler {
   const state: HandlerState = { era: "unknown", legacyInitialized: false };
+
+  // In-flight `tools/call` requests by id, so `notifications/cancelled` and
+  // `abortAll` can reach the running tool's AbortSignal.
+  const inFlight = new Map<JsonRpcId, AbortController>();
 
   function isModern(params: JsonRpcRequest["params"]): boolean {
     if (state.era === "modern") return true;
@@ -132,15 +145,38 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
 
         const tool = deps.tools.find((t) => t.name === name);
 
+        if (inFlight.size >= MAX_CONCURRENT_TOOL_CALLS) {
+          return { id, error: { code: -32000, message: "Too many concurrent tool calls" } };
+        }
+
+        // Only id-bearing requests occupy a slot: they can be cancelled while
+        // running. Notifications run fire-and-forget, as before.
+        let controller: AbortController | undefined;
+        if (id !== undefined) {
+          if (inFlight.has(id)) {
+            return { id, error: { code: -32600, message: "Duplicate request id" } };
+          }
+          controller = new AbortController();
+          inFlight.set(id, controller);
+        }
+
         try {
           if (!tool) throw new Error(`Tool ${name} not found`);
-          // TODO: add tool abort logic with pending tool calls
-          const result = await tool.execute(args);
+          const result = await tool.execute(args, controller?.signal);
           const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+          // Per the MCP spec a cancelled request must not send a result.
+          if (controller?.signal.aborted) return undefined;
           return { id, result: formatResult({ content: [{ type: "text", text }] }, modern) };
         } catch (error) {
+          if (controller?.signal.aborted) return undefined;
           if (!(error instanceof Error)) throw error;
           return { id, error: { code: -32000, message: error.message } };
+        } finally {
+          // `notifications/cancelled` may already have removed the entry; only
+          // delete when the map still holds our own controller.
+          if (id !== undefined && inFlight.get(id) === controller) {
+            inFlight.delete(id);
+          }
         }
       }
 
@@ -156,9 +192,19 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
         if (id !== undefined) return { id, result: formatListResult({ prompts: [] }, modern) };
         return undefined;
 
-      case "notifications/cancelled":
+      case "notifications/cancelled": {
+        const requestId = params?.requestId;
+        if (typeof requestId === "string" || typeof requestId === "number") {
+          const controller = inFlight.get(requestId);
+          if (controller) {
+            controller.abort(params?.reason);
+            inFlight.delete(requestId);
+          }
+        }
+        // Requests keep answering for compatibility; plain notifications do not.
         if (id !== undefined) return { id, result: formatResult({}, modern) };
         return undefined;
+      }
 
       default:
         if (id !== undefined) {
@@ -168,5 +214,12 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
     }
   }
 
-  return { handle };
+  function abortAll(reason?: string): void {
+    for (const controller of inFlight.values()) {
+      controller.abort(reason);
+    }
+    inFlight.clear();
+  }
+
+  return { handle, abortAll };
 }

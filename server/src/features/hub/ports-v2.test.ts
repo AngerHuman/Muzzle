@@ -22,13 +22,13 @@ import type {
   WireMessage,
 } from "@muzzle/tunnel";
 import { MESSAGE_TYPE } from "@muzzle/tunnel";
-import type { PeerIdentity } from "@muzzle/tunnel/hub";
+import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import { Auth } from "../auth";
 import { createVaultOpsHandler } from "../vault";
 import type { AdminChannel, ExclaveOpsHandler } from "./ports";
-import { createHubPortsV2, type HubPortsV2 } from "./ports-v2";
+import { createHubPortsV2, type HubPortsV2, type HubPortsV2Deps } from "./ports-v2";
 import { Hub } from "./service";
 
 const FP_A = "a".repeat(64);
@@ -111,13 +111,18 @@ interface Rig {
 
 let rig: Rig | undefined;
 
-function makeRig(overrides: Partial<ServerConfig> = {}): Rig {
+function makeRig(
+  overrides: Partial<ServerConfig> = {},
+  portDeps: Partial<HubPortsV2Deps> = {},
+): Rig {
   const config = loadConfig(overrides, {});
   const db = openDatabase(":memory:");
   const auth = new Auth(db, config);
   const ops = createVaultOpsHandler(db, config);
   const hub = new Hub(db, config, ops);
-  const ports = createHubPortsV2({ auth, db, hub, config, ops });
+  // `portDeps` layers optional hooks (or an ops override) on top of the
+  // vault handler the domain objects use.
+  const ports = createHubPortsV2({ auth, db, hub, config, ops, ...portDeps });
 
   rig = {
     config,
@@ -142,6 +147,8 @@ afterEach(() => {
 interface ExclaveRowLite {
   last_seen_at: string | null;
   last_pins_hash: string | null;
+  last_posture_json: string | null;
+  last_posture_at: string | null;
   conflict_count: number;
 }
 
@@ -149,7 +156,11 @@ interface ExclaveRowLite {
 function getExclaveRow(db: Database, id: string): ExclaveRowLite | undefined {
   return (
     (db
-      .query("SELECT last_seen_at, last_pins_hash, conflict_count FROM exclaves WHERE id = ?")
+      .query(
+        `SELECT last_seen_at, last_pins_hash, last_posture_json, last_posture_at,
+                conflict_count
+         FROM exclaves WHERE id = ?`,
+      )
       .get(id) as ExclaveRowLite | null) ?? undefined
   );
 }
@@ -405,6 +416,137 @@ describe("onAttest", () => {
     // Liveness is still stamped: only the pin hash is dropped.
     expect(getExclaveRow(rig.db, "ex_1")?.last_seen_at).not.toBeNull();
   });
+
+  // -------------------------------------------------------------------------
+  // Step 0.3: Attest.posture persistence
+  // -------------------------------------------------------------------------
+
+  test("a non-empty posture is persisted as last_posture_json with a timestamp", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const posture = { execd: { reachable: true }, load: 0.5 };
+    const decision = await rig.ports.authPort.onAttest("ex_1", {
+      ...makeAttest([FP_A]),
+      posture,
+    });
+    expect(decision.ok).toBe(true);
+
+    const row = getExclaveRow(rig.db, "ex_1");
+    expect(row?.last_posture_json).toBe(JSON.stringify(posture));
+    expect(row?.last_posture_at).not.toBeNull();
+    expect(Number.isNaN(Date.parse(row?.last_posture_at ?? ""))).toBe(false);
+  });
+
+  test("an empty posture {} leaves the stored posture untouched", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    await rig.ports.authPort.onAttest("ex_1", { ...makeAttest([FP_A]), posture: { a: 1 } });
+    const stored = getExclaveRow(rig.db, "ex_1");
+    expect(stored?.last_posture_json).toBe(JSON.stringify({ a: 1 }));
+    expect(stored?.last_posture_at).not.toBeNull();
+
+    // A second handshake with the current binaries' empty posture must not
+    // wipe what the first one recorded.
+    await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]));
+    const after = getExclaveRow(rig.db, "ex_1");
+    expect(after?.last_posture_json).toBe(stored?.last_posture_json);
+    expect(after?.last_posture_at).toBe(stored?.last_posture_at);
+  });
+
+  test("a posture of exactly the cap is still persisted (<= is inclusive)", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    // `{"blob":"` + fill + `"}` — 11 bytes of JSON overhead around the fill.
+    const posture = { blob: "x".repeat(8 * 1024 - 11) };
+    expect(Buffer.byteLength(JSON.stringify(posture), "utf8")).toBe(8 * 1024);
+
+    const decision = await rig.ports.authPort.onAttest("ex_1", { ...makeAttest([FP_A]), posture });
+    expect(decision.ok).toBe(true);
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBe(JSON.stringify(posture));
+  });
+
+  test("an oversize posture warns and is dropped without breaking the handshake", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => {
+      warnings.push(String(message));
+    };
+    let decision: Awaited<ReturnType<HubAuthPort["onAttest"]>>;
+    try {
+      decision = await rig.ports.authPort.onAttest("ex_1", {
+        ...makeAttest([FP_A]),
+        posture: { blob: "x".repeat(9 * 1024) },
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    // The handshake completes with READY; only the persistence is dropped.
+    expect(decision.ok).toBe(true);
+    if (!decision.ok) return;
+    expect(decision.ready.type).toBe(MESSAGE_TYPE.READY);
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_json).toBeNull();
+    expect(getExclaveRow(rig.db, "ex_1")?.last_posture_at).toBeNull();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("posture");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ready.sudoEnabled (Step 0.3)
+// ---------------------------------------------------------------------------
+
+describe("Ready.sudoEnabled", () => {
+  test("defaults to false when no resolveSudoEnabled hook is wired", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const decision = await rig.ports.authPort.onAttest("ex_1", makeAttest([FP_A]));
+    expect(decision.ok).toBe(true);
+    if (!decision.ok) return;
+    expect(decision.ready.sudoEnabled).toBe(false);
+  });
+
+  test("resolveSudoEnabled drives sudoEnabled and receives the attested posture", async () => {
+    const seen: Array<{ exclaveId: string; posture: Record<string, unknown> }> = [];
+    const rig = makeRig(
+      {},
+      {
+        resolveSudoEnabled: (exclaveId, posture) => {
+          seen.push({ exclaveId, posture });
+          return exclaveId === "ex_1";
+        },
+      },
+    );
+    seedExclave(rig.db, "ex_1", FP_A);
+    seedExclave(rig.db, "ex_2", FP_B);
+
+    const posture = { sudo: { policy: "gate" } };
+    const admitted = await rig.ports.authPort.onAttest("ex_1", {
+      ...makeAttest([FP_A]),
+      posture,
+    });
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) return;
+    expect(admitted.ready.sudoEnabled).toBe(true);
+
+    // The hook decides per exclave: the other one stays sudo-less.
+    const rejected = await rig.ports.authPort.onAttest("ex_2", makeAttest([FP_B]));
+    expect(rejected.ok).toBe(true);
+    if (!rejected.ok) return;
+    expect(rejected.ready.sudoEnabled).toBe(false);
+
+    expect(seen).toEqual([
+      { exclaveId: "ex_1", posture },
+      { exclaveId: "ex_2", posture: {} },
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -485,6 +627,102 @@ describe("opsPort.onOp", () => {
     const rows = opLogRows(rig.db);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: "err", error_code: "bad_request" });
+  });
+
+  test("onOp forwards deadlineMs and idempotencyKey into the handler payload", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const capturing: ExclaveOpsHandler = {
+      describe: () => ({
+        protocolVersion: 1,
+        capabilities: [],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+      }),
+      handle: async (_conn, payload) => {
+        seen.push(payload);
+        return { status: "ok", errorCode: null };
+      },
+      oversize: () => {},
+    };
+    const rig = makeRig({}, { ops: capturing });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, {
+      ...makeOp(11, "secrets.list", {}),
+      idempotencyKey: "idem-11",
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ opId: 11, deadlineMs: 5_000, idempotencyKey: "idem-11" });
+
+    // Without an idempotency key the field stays absent — not `undefined`:
+    // the payload mirrors the v1 wire shape plus the present v2 metadata.
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(12, "secrets.list", {}));
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toMatchObject({ opId: 12, deadlineMs: 5_000 });
+    expect("idempotencyKey" in (seen[1] ?? {})).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// opsPort.onEventAck (Step 0.3)
+// ---------------------------------------------------------------------------
+
+describe("opsPort.onEventAck", () => {
+  /** Admits a tunnel through the notify port so the slot/session exist. */
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  test("notifies deps.onEventAck with the exclave id and the acked event id", () => {
+    const acks: Array<{ exclaveId: string; eventId: number }> = [];
+    const rig = makeRig(
+      {},
+      { onEventAck: (exclaveId, eventId) => acks.push({ exclaveId, eventId }) },
+    );
+    admittedTunnel(rig, "ex_1");
+
+    rig.ports.opsPort.onEventAck?.("ex_1", { type: MESSAGE_TYPE.EVENT_ACK, eventId: 7 });
+    expect(acks).toEqual([{ exclaveId: "ex_1", eventId: 7 }]);
+  });
+
+  test("the ack refreshes the live connection's liveness", () => {
+    const rig = makeRig();
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // Age BOTH liveness sources the connection reads (the domain activity and
+    // the kernel's last-inbound frame), so only the ack's heartbeat can move
+    // presence back.
+    rig.hub.ageConnectionsForTest(rig.config.sessionStaleMs + 1_000);
+    tunnel.lastActivityAt = Date.now() - rig.config.sessionStaleMs - 1_000;
+    const stale = rig.hub.getPresence("ex_1").lastSeenAt;
+
+    rig.ports.opsPort.onEventAck?.("ex_1", { type: MESSAGE_TYPE.EVENT_ACK, eventId: 1 });
+
+    const fresh = rig.hub.getPresence("ex_1").lastSeenAt;
+    expect(Date.parse(fresh ?? "")).toBeGreaterThan(Date.parse(stale ?? ""));
+  });
+
+  test("an ack for a disconnected exclave is a safe no-op for the hook", () => {
+    const acks: number[] = [];
+    const rig = makeRig({}, { onEventAck: (_exclaveId, eventId) => acks.push(eventId) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    // The tunnel disconnects: the reverse index drops, the hook still fires.
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
+      code: 1000,
+      reason: "exclave_closed",
+      initiatedBy: "peer",
+    });
+    rig.ports.opsPort.onEventAck?.("ex_1", { type: MESSAGE_TYPE.EVENT_ACK, eventId: 3 });
+    expect(acks).toEqual([3]);
   });
 });
 

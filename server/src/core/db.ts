@@ -153,7 +153,9 @@ CREATE TABLE IF NOT EXISTS exclaves (
   created_at TEXT NOT NULL,
   revoked_at TEXT,
   last_seen_at TEXT,
-  last_pins_hash TEXT
+  last_pins_hash TEXT,
+  last_posture_json TEXT,
+  last_posture_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -448,6 +450,25 @@ function migrateExclavesRotationColumns(db: Database): void {
   }
 }
 
+/**
+ * Adds the posture-attestation columns `exclaves.last_posture_json` (the last
+ * non-empty `Attest.posture` this build accepted, serialized) and
+ * `exclaves.last_posture_at` (its ISO timestamp) to databases created before
+ * they existed. Fresh databases get them from SCHEMA. The sudo-domain columns
+ * (`sudo_enabled`, `sudo_policy`) and `sudo_requests` stay out of this
+ * migration on purpose — Phase 1 owns them.
+ */
+function migrateExclavesPostureColumns(db: Database): void {
+  if (!tableNames(db).has("exclaves")) return;
+  const cols = columnNames(db, "exclaves");
+  if (!cols.has("last_posture_json")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_json TEXT;");
+  }
+  if (!cols.has("last_posture_at")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN last_posture_at TEXT;");
+  }
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -459,6 +480,7 @@ export function openDatabase(path: string): Database {
   db.exec("PRAGMA busy_timeout = 5000;");
   migrateExclavesTable(db);
   migrateExclavesRotationColumns(db);
+  migrateExclavesPostureColumns(db);
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);
