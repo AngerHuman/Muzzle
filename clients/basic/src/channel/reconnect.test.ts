@@ -33,7 +33,7 @@ describe("duplicateDelay", () => {
 
 describe("createReconnectPolicy", () => {
   test("consecutive 4409s are stale-paced and the third is terminal", () => {
-    const retries: Array<[number, number, boolean]> = [];
+    const retries: Array<[number, number]> = [];
     const terminals: Array<[number, string]> = [];
     let backoffCalls = 0;
     const policy = createReconnectPolicy({
@@ -41,7 +41,7 @@ describe("createReconnectPolicy", () => {
         backoffCalls += 1;
         return 5;
       },
-      onRetry: (code, delayMs, gracefulPeer) => retries.push([code, delayMs, gracefulPeer]),
+      onRetry: (code, delayMs) => retries.push([code, delayMs]),
       onTerminal: (code, message) => terminals.push([code, message]),
     });
 
@@ -51,10 +51,9 @@ describe("createReconnectPolicy", () => {
     expect(first).not.toBeNull();
     expect(second).not.toBeNull();
     expect(backoffCalls).toBe(0);
-    for (const [, delayMs, gracefulPeer] of retries) {
+    for (const [, delayMs] of retries) {
       expect(delayMs).toBeGreaterThanOrEqual(530);
       expect(delayMs).toBeLessThanOrEqual(780);
-      expect(gracefulPeer).toBe(false);
     }
 
     expect(policy.nextDelayMs(3, closeInfo({ retryAfterMs: 30 }))).toBeNull();
@@ -78,19 +77,19 @@ describe("createReconnectPolicy", () => {
     expect(terminals).toHaveLength(0);
   });
 
-  test("a planned peer BYE paces on the backoff and is flagged graceful", () => {
-    const retries: Array<[number, number, boolean]> = [];
+  test("a planned peer BYE paces on the reconnect backoff", () => {
+    const retries: Array<[number, number]> = [];
     const policy = createReconnectPolicy({
       backoff: () => 7,
-      onRetry: (code, delayMs, gracefulPeer) => retries.push([code, delayMs, gracefulPeer]),
+      onRetry: (code, delayMs) => retries.push([code, delayMs]),
       onTerminal: () => {},
     });
 
     expect(policy.nextDelayMs(1, closeInfo({ code: 1000 }))).toBe(7);
     expect(policy.nextDelayMs(2, closeInfo({ code: 1001 }))).toBe(7);
     expect(retries).toEqual([
-      [1000, 7, true],
-      [1001, 7, true],
+      [1000, 7],
+      [1001, 7],
     ]);
   });
 });

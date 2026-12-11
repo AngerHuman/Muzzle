@@ -677,8 +677,6 @@ describe("exclave session", () => {
     expect(session.limits()).toEqual({
       maxOpFrameBytes: 131_072,
       maxConcurrentOps: 3,
-      opsPerWindow: 20,
-      windowMs: 10_000,
     });
   });
 
@@ -915,7 +913,6 @@ describe("TcpApi over the exclave session", () => {
     await waitFor(() => session.isReady());
 
     expect(session.protocolVersion()).toBe(1);
-    expect(session.hasSecretsProtocol()).toBe(true);
     expect(await api.get("my_token")).toBe("fake-secret-value");
   });
 

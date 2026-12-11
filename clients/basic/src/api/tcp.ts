@@ -105,9 +105,6 @@ export class TcpApi extends Api {
     if (state !== "ready") {
       return Promise.reject(new Error(`muzzle: exclave session down (state=${state})`));
     }
-    if (!this.session.hasSecretsProtocol()) {
-      return Promise.reject(new Error("muzzle: server has no secrets protocol"));
-    }
 
     // The catalog is static; the advertised capabilities gate each call. An
     // empty list means a welcome that already passed the protocol gate.

@@ -4,8 +4,6 @@ import type { ExclaveLimits } from "./types";
 export const DEFAULT_LIMITS: ExclaveLimits = {
   maxOpFrameBytes: 131_072,
   maxConcurrentOps: 4,
-  opsPerWindow: 20,
-  windowMs: 10_000,
 };
 
 export function positiveNumber(value: unknown, fallback: number): number {
@@ -26,7 +24,5 @@ export function parseLimits(raw: unknown): ExclaveLimits {
   return {
     maxOpFrameBytes: positiveNumber(source.maxBody, DEFAULT_LIMITS.maxOpFrameBytes),
     maxConcurrentOps: positiveNumber(source.maxInflight, DEFAULT_LIMITS.maxConcurrentOps),
-    opsPerWindow: positiveNumber(source.opsPerWindow, DEFAULT_LIMITS.opsPerWindow),
-    windowMs: positiveNumber(source.windowMs, DEFAULT_LIMITS.windowMs),
   };
 }
