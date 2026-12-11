@@ -273,7 +273,11 @@ export function createBunListener(options: BunListenerOptions = {}): BunListener
               preTlsTimers.set(
                 socket,
                 setTimeout(() => {
-                  socket.terminate();
+                  try {
+                    socket.terminate();
+                  } catch {
+                    // Already gone; the close path owns the rest.
+                  }
                 }, preTlsTimeoutMs),
               );
             }
@@ -431,14 +435,22 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
               handshakeError = error;
               // The pin is the identity: check it even when Bun reports a
               // hostname/SAN verdict, because that verdict is irrelevant under
-              // `rejectUnauthorized: false` + pins. A pin counts only when it
-              // positively matched; a failed handshake never sets
-              // pinMismatch — the handshake error owns that outcome.
-              if (pinning && matchesPins(socket, fingerprints, spkiPins)) {
-                pinVerified = true;
-              } else if (pinning && success) {
-                pinMismatch = true;
-                socket.terminate();
+              // `rejectUnauthorized: false` + pins. A wrong pin is a mismatch
+              // even when Bun already failed the handshake (a SAN verdict can
+              // come back as `success: false` while the certificate is still
+              // available): the certificate is the identity we compare. With
+              // no certificate at all the handshake error owns the outcome.
+              if (pinning) {
+                const certificate = peerCertificate(socket);
+                if (certificate !== null) {
+                  if (matchesPins(socket, fingerprints, spkiPins)) {
+                    pinVerified = true;
+                  } else {
+                    pinMismatch = true;
+                    socket.terminate();
+                  }
+                }
+                // No certificate at all: the handshake error owns the outcome.
               }
               settleHandshake?.();
             },
@@ -469,17 +481,29 @@ export function createBunDialer(options: BunDialerOptions): ExclaveDialer {
         if (aborted || signal.aborted) throw new Error("dial aborted");
         // The pin is the identity and it is mandatory under `pinning`: a
         // handshake that never produced a matching certificate is an error,
-        // not a "connected" dead socket. Chain/hostname verification only
-        // applies when the host explicitly asked for it (`enforceChain`).
+        // not a "connected" dead socket. Chain/hostname verification applies
+        // when the host explicitly asked for it (`enforceChain`); Bun can
+        // report `success: true` together with an authorization error, so the
+        // error is checked alongside the boolean. Every failure terminates the
+        // socket before the throw — a rejected dial must not leak it.
+        const terminateFailedTls = (): void => {
+          // Assigned in `open`, which control-flow analysis cannot see.
+          (socketRef as Bun.Socket<undefined> | null)?.terminate();
+        };
         if (useTls) {
           if (pinning) {
             if (!pinVerified) {
+              terminateFailedTls();
               throw pinMismatch
                 ? new ExclavePinError("TLS certificate pin mismatch")
                 : (handshakeError ?? new Error("TLS handshake failed"));
             }
-            if (enforceChain && handshakeError !== null) throw handshakeError;
-          } else if (!handshakeOk) {
+            if (enforceChain && handshakeError !== null) {
+              terminateFailedTls();
+              throw handshakeError;
+            }
+          } else if (!handshakeOk || (enforceChain && handshakeError !== null)) {
+            terminateFailedTls();
             throw handshakeError ?? new Error("TLS handshake failed");
           }
         }

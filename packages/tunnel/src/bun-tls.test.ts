@@ -370,6 +370,32 @@ describe("Bun TLS adapters", () => {
   });
 
   test.skipIf(!hasOpenssl)(
+    "a wrong pin on a SAN-mismatched certificate is ExclavePinError",
+    async () => {
+      const listener = createBunListener({
+        port: 0,
+        tls: { cert: certs.mismatchServerCert, key: certs.mismatchServerKey },
+      });
+      const handle = await listener.listen(() => {});
+
+      // Bun reports this handshake with `success: false` (the SAN does not
+      // include 127.0.0.1), but the peer certificate is still available. The
+      // pin is the identity: a non-matching certificate is a pin mismatch, not
+      // a generic TLS error, and the socket must not be handed back.
+      const dialer = createBunDialer({
+        port: listener.port as number,
+        tls: { rejectUnauthorized: false },
+        pins: ["00".repeat(32)],
+      });
+      await expect(dialer.dial(new AbortController().signal)).rejects.toBeInstanceOf(
+        ExclavePinError,
+      );
+
+      await handle.close();
+    },
+  );
+
+  test.skipIf(!hasOpenssl)(
     "preTlsTimeoutMs terminates a client that never handshakes",
     async () => {
       const listener = createBunListener({

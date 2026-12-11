@@ -410,7 +410,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
               attest = await options.buildAttest(msg);
             } catch {
               tunnel.close(1011, "handshake build failed", { hard: true });
-              break;
+              break readLoop;
             }
             if (gen === connectGen && tunnel.state === "open") tunnel.send(attest);
             handshakeStep = "await_ready";
@@ -477,7 +477,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
               await handlers.onEvent?.(msg);
             } catch {
               tunnel.close(1011, "port failure", { hard: true });
-              break;
+              break readLoop;
             }
             if (gen === connectGen && tunnel.state === "open") {
               tunnel.send(EventAck.build({ eventId: msg.eventId }));
@@ -506,6 +506,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
               await options.autoRenew?.onCertNext(msg);
             } catch {
               tunnel.close(1011, "port failure", { hard: true });
+              break readLoop;
             }
             break;
           }
