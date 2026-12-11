@@ -64,7 +64,7 @@
 
 - **`docs/protocol-v1.md`** — смесь живого (admin WS, REST `/api/logs`,
   конфликт сессий) и мёртвого (весь v1-wire). Кандидат: баннер «historical»
-  + вынести живые части в отдельный ops/admin-док, либо переписать поверх v2.
+  - вынести живые части в отдельный ops/admin-док, либо переписать поверх v2.
 - **`docs/plan-admin-live.md`** (882 строки) — superseded
   `plan-admin-live-rethink.md`; держит старый дизайн и неверное утверждение
   про LogsPage. В архив.
@@ -111,7 +111,7 @@
 ## 4. Правила для sudo-доков
 
 1. Ссылаться только на `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`
-   + `server/src/**`; **никогда** на `docs/protocol-v1.md`.
+   - `server/src/**`; **никогда** на `docs/protocol-v1.md`.
 2. Первый абзац — status: sudo не реализован, `sudoEnabled=false`, posture
    игнорируется, `onEventAck`/`Event.build`/`sudo.*` отсутствуют (с file:line).
 3. Grant — в `OpResult` (128 KiB), не в `Event` (8 KiB); Event — только nudge.
