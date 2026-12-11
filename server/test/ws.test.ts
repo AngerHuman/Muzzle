@@ -6,7 +6,7 @@ import { FIELD_MARKERS } from "@muzzle/protocol";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import { openDatabase } from "../src/core/db";
 import type { ExclaveRecord } from "../src/features/exclaves";
-import { CLOSE_CODES } from "../src/features/hub/transport-tcp-exclave";
+import { CLOSE_CODES } from "../src/features/hub/close";
 import type { CloseReason } from "../src/features/hub/types";
 import type { SessionRecord } from "../src/features/sessions";
 import { startMuzzleServer } from "../src/index";
@@ -1585,7 +1585,10 @@ describe("restart and persistence", () => {
       );
       sessionId = String(welcome.sessionId);
 
-      // The socket must observe the graceful shutdown, not just the DB row.
+      // The socket must observe the graceful shutdown, not just the DB row:
+      // the DRAIN settles the tunnel first, so the BYE the peer sees is the
+      // kernel's drained farewell (the session row still records
+      // `server_shutdown` — see `closeReasonFor`).
       const closed = connection.closed;
       await instance.stop();
       socketClose = await closed;
@@ -1593,7 +1596,7 @@ describe("restart and persistence", () => {
       await instance.stop();
     }
 
-    expect(socketClose).toEqual({ code: 1001, reason: "server_shutdown" });
+    expect(socketClose).toEqual({ code: 1000, reason: "drained" });
 
     const db = openDatabase(options.dbPath);
     try {

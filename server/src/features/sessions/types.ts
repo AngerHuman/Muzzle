@@ -16,6 +16,12 @@ export interface SessionRow {
 }
 
 export interface NewSession {
+  /**
+   * Reused when the transport already minted the id (the v2 WELCOME carries
+   * it, so the client and the domain agree on one session id); a fresh UUID
+   * is generated when it is absent.
+   */
+  id?: string;
   exclaveId: string;
   remoteAddr: string | null;
   userAgent: string | null;

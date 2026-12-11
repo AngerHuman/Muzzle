@@ -22,8 +22,7 @@
 
 import type { Database } from "bun:sqlite";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
-import type { Tunnel, TunnelCloseCode } from "@muzzle/tunnel";
-import { MESSAGE_TYPE } from "@muzzle/tunnel";
+import type { Hello, Tunnel } from "@muzzle/tunnel";
 import type {
   ExclaveId,
   HubAuthPort,
@@ -32,6 +31,7 @@ import type {
   HubServerOptions,
   PeerIdentity,
 } from "@muzzle/tunnel/hub";
+import { ErrorMessage, OpResult, Ready, Welcome } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
@@ -45,6 +45,7 @@ import {
   touchExclaveSeen,
 } from "../exclaves";
 import { insertOpLog } from "../logs";
+import { CLOSE_CODES, closeReasonFor } from "./close";
 import type { ExclaveConnection, ExclaveIdentity, ExclaveOpsHandler } from "./ports";
 import type { Hub } from "./service";
 import type { CloseReason } from "./types";
@@ -63,41 +64,6 @@ export interface HubPortsV2 {
   opsPort: HubOpsPort;
   notifyPort: HubNotifyPort;
   slotPolicy: NonNullable<HubServerOptions["slotPolicy"]>;
-}
-
-/**
- * The frozen `CloseReason` table mapped onto wire close codes — the same
- * table `transport-tcp-exclave.ts` carries, kept local so this module stays
- * independent of the v1 adapter it replaces.
- */
-const TUNNEL_CLOSE: Record<CloseReason, { code: TunnelCloseCode; reason: string }> = {
-  exclave_closed: { code: 1000, reason: "exclave_closed" },
-  error: { code: 1011, reason: "session_failed" },
-  heartbeat_timeout: { code: 4408, reason: "heartbeat_timeout" },
-  revoked: { code: 4403, reason: "revoked" },
-  server_restart: { code: 1001, reason: "server_restart" },
-  server_shutdown: { code: 1001, reason: "server_shutdown" },
-  superseded: { code: 4410, reason: "superseded" },
-};
-
-/** The observed close code/reason back to the frozen `CloseReason` vocabulary. */
-function closeReasonFor(code: TunnelCloseCode, reason: string): CloseReason {
-  switch (code) {
-    case 4403:
-      return "revoked";
-    case 4408:
-      return "heartbeat_timeout";
-    case 4410:
-      return "superseded";
-    case 1011:
-      return "error";
-    // 1001 is shared by a planned restart and a shutdown; the BYE reason is
-    // the only thing that separates them.
-    case 1001:
-      return reason === "server_restart" ? "server_restart" : "server_shutdown";
-    default:
-      return "exclave_closed";
-  }
 }
 
 /** Op error codes a peer may legitimately retry (the v1 table has no such flag). */
@@ -129,6 +95,7 @@ class TunnelExclaveConnection implements ExclaveConnection {
   constructor(
     private readonly tunnel: Tunnel,
     readonly identity: ExclaveIdentity,
+    private readonly hub: Hub,
   ) {}
 
   /**
@@ -150,6 +117,15 @@ class TunnelExclaveConnection implements ExclaveConnection {
     this.opStartedAt.set(opId, performance.now());
   }
 
+  /**
+   * Drops the op's timing entry when it settled WITHOUT an `ok`/`err` frame —
+   * the handler crashed before `send()` ran (`opsPort.onOp`'s catch). The
+   * `ok`/`err` branches of {@link send} consume the entry themselves.
+   */
+  noteOpAbort(opId: number): void {
+    this.opStartedAt.delete(opId);
+  }
+
   send(payload: unknown): boolean {
     if (typeof payload !== "object" || payload === null) return true;
     const frame = payload as Record<string, unknown>;
@@ -161,25 +137,31 @@ class TunnelExclaveConnection implements ExclaveConnection {
       if (opId === undefined) return true;
       const startedAt = this.opStartedAt.get(opId);
       this.opStartedAt.delete(opId);
-      return this.tunnel.send({
-        type: MESSAGE_TYPE.RESULT,
-        opId,
-        result: frame.result,
-        durationMs:
-          startedAt === undefined ? 0 : Math.max(0, Math.round(performance.now() - startedAt)),
-      });
+      return this.tunnel.send(
+        OpResult.build({
+          opId,
+          result: frame.result,
+          durationMs:
+            startedAt === undefined ? 0 : Math.max(0, Math.round(performance.now() - startedAt)),
+        }),
+      );
     }
 
     if (frame.type === "err") {
       const code = typeof frame.code === "string" ? frame.code : "server_error";
-      return this.tunnel.send({
-        type: MESSAGE_TYPE.ERROR,
-        opId: typeof frame.opId === "number" ? frame.opId : null,
-        code,
-        message: typeof frame.message === "string" ? frame.message : code,
-        retryable: RETRYABLE_OP_ERRORS.has(code),
-        ...(frame.details === undefined ? {} : { details: frame.details }),
-      });
+      const opId = typeof frame.opId === "number" ? frame.opId : null;
+      // The err branch consumes the timing entry exactly like the ok one;
+      // without this a failed op would leak its start time forever.
+      if (opId !== null) this.opStartedAt.delete(opId);
+      return this.tunnel.send(
+        ErrorMessage.build({
+          opId,
+          code,
+          message: typeof frame.message === "string" ? frame.message : code,
+          retryable: RETRYABLE_OP_ERRORS.has(code),
+          ...(frame.details === undefined ? {} : { details: frame.details }),
+        }),
+      );
     }
 
     // v1 frames with no v2 counterpart (`welcome`/`pong` from the domain
@@ -188,13 +170,17 @@ class TunnelExclaveConnection implements ExclaveConnection {
   }
 
   close(reason: CloseReason): void {
-    const { code, reason: text } = TUNNEL_CLOSE[reason];
+    const { code, reason: text } = CLOSE_CODES[reason];
     this.tunnel.close(code, text);
   }
 
   ping(): void {
-    // The kernel owns keepalive on its own ping/pong plane; a domain ping
-    // would only add a redundant frame.
+    // The kernel owns keepalive on its own ping/pong plane, so no frame is
+    // sent here; the domain ping refreshes presence — the slot's
+    // `lastActivity` and the session row's heartbeat — so an idle exclave
+    // never looks stale. `hub.heartbeat` never calls `ping` back: no
+    // recursion.
+    this.hub.heartbeat(this);
   }
 }
 
@@ -204,29 +190,36 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   /** Live domain connections, keyed by the tunnel they ride on. */
   const connections = new Map<Tunnel, TunnelExclaveConnection>();
   /**
-   * Last resolved remote address per exclave. The port callbacks never carry
-   * the `PeerIdentity`, so the address captured in `resolvePeer` (which runs
-   * immediately before the tunnel exists) is the closest available source for
-   * session rows and conflict events.
+   * The session id minted per tunnel in `onHello` — the WELCOME carries it,
+   * so the client only ever knows this id. `onAdmitted` hands it to the
+   * session row (via the connection), keeping the client's id and the domain
+   * id one and the same. Cleaned up on close and on a rejected conflict.
    */
-  const remoteAddrByExclave = new Map<ExclaveId, string>();
+  const sessionIdsByTunnel = new Map<Tunnel, string>();
 
-  function connectionFor(exclaveId: ExclaveId, tunnel: Tunnel): TunnelExclaveConnection {
+  function connectionFor(
+    exclaveId: ExclaveId,
+    tunnel: Tunnel,
+    remoteAddr: string | null,
+  ): TunnelExclaveConnection {
     const existing = connections.get(tunnel);
     if (existing) return existing;
 
+    // Empty when the tunnel was admitted without a hello (a test rig does
+    // exactly that): `SessionLifecycle.accept` then mints the row id itself.
+    const sessionId = sessionIdsByTunnel.get(tunnel) ?? "";
     const ctx: AppContext = {
       kind: "ws",
       requestId: newRequestId(),
       exclaveId,
-      sessionId: crypto.randomUUID(),
+      ...(sessionId ? { sessionId } : {}),
     };
-    const connection = new TunnelExclaveConnection(tunnel, {
-      exclaveId,
-      remoteAddr: remoteAddrByExclave.get(exclaveId) ?? "",
-      userAgent: null,
-      ctx,
-    });
+    const connection = new TunnelExclaveConnection(
+      tunnel,
+      { exclaveId, remoteAddr, userAgent: null, ctx },
+      hub,
+    );
+    connection.sessionId = sessionId;
     connections.set(tunnel, connection);
     return connection;
   }
@@ -254,20 +247,24 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       }
 
       // Stamped only after the revoked check: a revoked exclave must not
-      // update last_seen_at (the same rule the v1 transport followed).
-      remoteAddrByExclave.set(exclave.id, ip);
+      // update last_seen_at (the same rule the v1 transport followed). The
+      // remote address travels with the `PeerIdentity` the kernel hands to
+      // `onAdmitted`/`onConflict`, so no side table is needed here.
       touchExclaveSeen(db, exclave.id);
       return { ok: true, exclaveId: exclave.id };
     },
 
-    async onHello(_exclaveId: ExclaveId) {
+    async onHello(_exclaveId: ExclaveId, _hello: Hello, tunnel: Tunnel) {
       const descriptor = ops.describe();
+      // One id per tunnel, minted exactly once: the WELCOME carries it and
+      // `onAdmitted` reuses it for the session row.
+      const sessionId = crypto.randomUUID();
+      sessionIdsByTunnel.set(tunnel, sessionId);
       return {
         ok: true as const,
-        welcome: {
-          type: MESSAGE_TYPE.WELCOME,
+        welcome: Welcome.build({
           version: descriptor.protocolVersion,
-          sessionId: crypto.randomUUID(),
+          sessionId,
           serverNonce: crypto.randomUUID(),
           heartbeatMs: config.heartbeatIntervalMs,
           ackEvery: 1,
@@ -283,7 +280,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           },
           capabilities: [...descriptor.capabilities],
           serverTime: new Date().toISOString(),
-        },
+        }),
       };
     },
 
@@ -299,13 +296,12 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
 
       return {
         ok: true as const,
-        ready: {
-          type: MESSAGE_TYPE.READY,
+        ready: Ready.build({
           capabilities: [...ops.describe().capabilities],
           sudoEnabled: false,
           expiresAt: new Date(Date.now() + READY_TTL_MS).toISOString(),
           trustEpoch: 0,
-        },
+        }),
       };
     },
     // onEnroll/onRenew intentionally absent: client certificates stay baked
@@ -318,7 +314,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
 
   const opsPort: HubOpsPort = {
     async onOp(exclaveId: ExclaveId, tunnel: Tunnel, op) {
-      const connection = connectionFor(exclaveId, tunnel);
+      // The connection always exists here: the kernel dispatches ops only
+      // after READY, and `onAdmitted` (which carries the peer identity) ran
+      // first. The lookup is the defensive path only.
+      const connection = connectionFor(
+        exclaveId,
+        tunnel,
+        connections.get(tunnel)?.identity.remoteAddr ?? null,
+      );
       connection.noteOpStart(op.opId);
       const startedAt = performance.now();
       const ts = new Date().toISOString();
@@ -359,6 +362,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         try {
           record(await ops.handle(connection, payload));
         } catch {
+          // The handler crashed before any frame went out: consume the
+          // timing entry the `ok`/`err` frames would have consumed.
+          connection.noteOpAbort(op.opId);
           record({ status: "err", errorCode: "server_error" });
         }
       });
@@ -371,8 +377,11 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   // ---------------------------------------------------------------------------
 
   const notifyPort: HubNotifyPort = {
-    onAdmitted(exclaveId: ExclaveId, tunnel: Tunnel) {
-      const connection = connectionFor(exclaveId, tunnel);
+    onAdmitted(exclaveId: ExclaveId, tunnel: Tunnel, _ready: Ready, peer: PeerIdentity) {
+      // The address comes from the kernel's accepted-socket identity, not
+      // from a resolvePeer side table: a concurrent peer resolution for the
+      // same exclave cannot overwrite it before the admit lands.
+      const connection = connectionFor(exclaveId, tunnel, peer.remoteAddress ?? null);
       appContext.run(connection.identity.ctx, () => {
         let decision = hub.admit(connection);
         if (decision.type === "conflict") {
@@ -398,22 +407,27 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // stale slot exactly like `SessionLifecycle.admit` does. Nothing to do.
     },
 
-    onConflict(exclaveId: ExclaveId, _existing: Tunnel, challenger: Tunnel) {
+    onConflict(exclaveId: ExclaveId, _existing: Tunnel, challenger: Tunnel, peer: PeerIdentity) {
       const occurredAt = new Date().toISOString();
       recordConflict(db, exclaveId, occurredAt);
+      // The challenger lost the slot and never admitted a session: drop the
+      // welcome id it minted, so the map holds live tunnels only.
+      sessionIdsByTunnel.delete(challenger);
 
       const record = getExclaveRecord(db, exclaveId, hub);
       if (!record) return;
-      const remoteAddr =
-        connections.get(challenger)?.identity.remoteAddr ??
-        remoteAddrByExclave.get(exclaveId) ??
-        null;
-      hub.broadcast({ type: "session.conflict", exclave: record, remoteAddr, occurredAt });
+      hub.broadcast({
+        type: "session.conflict",
+        exclave: record,
+        remoteAddr: peer.remoteAddress ?? null,
+        occurredAt,
+      });
     },
 
     onClosed(_exclaveId: ExclaveId, tunnel: Tunnel, info) {
       const connection = connections.get(tunnel);
       connections.delete(tunnel);
+      sessionIdsByTunnel.delete(tunnel);
       if (!connection) return;
       // `hub.closed` no-ops via `slotHolder` when the slot was already
       // released (supersede/evict), so a late close never double-closes.

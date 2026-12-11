@@ -42,7 +42,12 @@ import { BoundedWriter } from "./writer";
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_DEAD_WINDOW_MS = 45_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
-const DEFAULT_INBOUND_QUEUE_BYTES = 8 * 1024 * 1024;
+/**
+ * Exported so hosts size the queue against it (the server adapter raises it
+ * for oversized frames) instead of mirroring the number; this is the single
+ * source.
+ */
+export const DEFAULT_INBOUND_QUEUE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Stand-in code for a `bye` when the requested close code cannot travel on the

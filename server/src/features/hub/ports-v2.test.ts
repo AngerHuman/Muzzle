@@ -22,6 +22,7 @@ import type {
   WireMessage,
 } from "@muzzle/tunnel";
 import { MESSAGE_TYPE } from "@muzzle/tunnel";
+import type { PeerIdentity } from "@muzzle/tunnel/hub";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import { Auth } from "../auth";
@@ -225,6 +226,11 @@ function makeAttest(pins: string[]): Attest {
   return { type: MESSAGE_TYPE.ATTEST, pins, posture: {}, binaryVersion: "1.0.0" };
 }
 
+/** The `PeerIdentity` the kernel hands the notify port for an accepted socket. */
+function makePeer(remoteAddress = "10.0.0.1"): PeerIdentity {
+  return { fingerprint: FP_A, remoteAddress };
+}
+
 function makeOp(opId: number, method: string, params: unknown): Op {
   return { type: MESSAGE_TYPE.OP, opId, method, params, deadlineMs: 5_000 };
 }
@@ -307,7 +313,7 @@ describe("onHello", () => {
   test("returns a full welcome: config limits, ops capabilities, fresh ids", async () => {
     const rig = makeRig();
 
-    const decision = await rig.ports.authPort.onHello("ex_1", makeHello());
+    const decision = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
     expect(decision.ok).toBe(true);
     if (!decision.ok) return;
 
@@ -336,8 +342,10 @@ describe("onHello", () => {
 
   test("every handshake mints unique session and server nonces", async () => {
     const rig = makeRig();
-    const first = await rig.ports.authPort.onHello("ex_1", makeHello());
-    const second = await rig.ports.authPort.onHello("ex_1", makeHello());
+    // One hello per tunnel: the kernel hands the same object to `onAdmitted`,
+    // so the ports key the minted session id by the tunnel.
+    const first = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
+    const second = await rig.ports.authPort.onHello("ex_1", makeHello(), new FakeTunnel());
     if (!first.ok || !second.ok) throw new Error("welcome expected");
 
     expect(first.welcome.sessionId).not.toBe(second.welcome.sessionId);
@@ -388,7 +396,7 @@ describe("opsPort.onOp", () => {
   function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
     seedExclave(rig.db, exclaveId, FP_A);
     const tunnel = new FakeTunnel();
-    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady());
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
     return tunnel;
   }
 
@@ -469,7 +477,7 @@ describe("slotPolicy", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
     const tunnel = new FakeTunnel();
-    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady());
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
 
     const policy = rig.ports.slotPolicy;
     expect(typeof policy).toBe("function");
@@ -492,7 +500,7 @@ describe("notifyPort", () => {
     seedExclave(rig.db, "ex_1", FP_A);
     const tunnel = new FakeTunnel();
 
-    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady());
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer());
     expect(rig.hub.connectedExclaveCount()).toBe(1);
     const open = rig.db
       .query("SELECT id, disconnected_at, close_reason FROM sessions WHERE exclave_id = 'ex_1'")
@@ -521,6 +529,31 @@ describe("notifyPort", () => {
     expect(rig.hub.connectedExclaveCount()).toBe(0);
   });
 
+  test("the welcome session id becomes the session row id", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+    const tunnel = new FakeTunnel();
+
+    // The hello mints the id the client will know (it rides the WELCOME);
+    // the admit must reuse it, never generate a second one.
+    const hello = await rig.ports.authPort.onHello("ex_1", makeHello(), tunnel);
+    if (!hello.ok) throw new Error("welcome expected");
+    const welcomeSessionId = hello.welcome.sessionId;
+
+    rig.ports.notifyPort.onAdmitted?.("ex_1", tunnel, makeReady(), makePeer("10.0.0.7"));
+
+    const sessions = rig.db
+      .query("SELECT id, remote_addr FROM sessions WHERE exclave_id = 'ex_1'")
+      .all() as Array<{ id: string; remote_addr: string | null }>;
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.id).toBe(welcomeSessionId);
+    // The row carries the address of the accepted socket, not a side table's.
+    expect(sessions[0]?.remote_addr).toBe("10.0.0.7");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(3, "secrets.list", {}));
+    expect(opLogRows(rig.db)[0]?.session_id).toBe(welcomeSessionId);
+  });
+
   test("onConflict counts the incident and broadcasts session.conflict", () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);
@@ -528,15 +561,17 @@ describe("notifyPort", () => {
     rig.hub.subscribe(channel);
 
     const live = new FakeTunnel();
-    rig.ports.notifyPort.onAdmitted?.("ex_1", live, makeReady());
+    rig.ports.notifyPort.onAdmitted?.("ex_1", live, makeReady(), makePeer("10.0.0.1"));
     const challenger = new FakeTunnel();
-    rig.ports.notifyPort.onConflict?.("ex_1", live, challenger);
+    rig.ports.notifyPort.onConflict?.("ex_1", live, challenger, makePeer("10.9.0.2"));
 
     expect(getExclaveRow(rig.db, "ex_1")?.conflict_count).toBe(1);
     const conflicts = channel.ofType("session.conflict");
     expect(conflicts).toHaveLength(1);
     if (conflicts[0]?.type !== "session.conflict") return;
     expect(conflicts[0].exclave.id).toBe("ex_1");
+    // The rejected challenger's own address, from the kernel's peer identity.
+    expect(conflicts[0].remoteAddr).toBe("10.9.0.2");
     expect(conflicts[0].occurredAt).toBeTruthy();
   });
 
@@ -545,12 +580,12 @@ describe("notifyPort", () => {
     seedExclave(rig.db, "ex_1", FP_A);
 
     const oldTunnel = new FakeTunnel();
-    rig.ports.notifyPort.onAdmitted?.("ex_1", oldTunnel, makeReady());
+    rig.ports.notifyPort.onAdmitted?.("ex_1", oldTunnel, makeReady(), makePeer());
     rig.hub.ageConnectionsForTest(rig.config.sessionStaleMs + 1_000);
     oldTunnel.lastActivityAt = Date.now() - rig.config.sessionStaleMs - 1_000;
 
     const newTunnel = new FakeTunnel();
-    rig.ports.notifyPort.onAdmitted?.("ex_1", newTunnel, makeReady());
+    rig.ports.notifyPort.onAdmitted?.("ex_1", newTunnel, makeReady(), makePeer("10.0.0.2"));
 
     expect(rig.hub.connectedExclaveCount()).toBe(1);
     // rowid keeps the insert order: `connected_at` alone can collide on the

@@ -277,10 +277,10 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
       const impl = overrides.auth?.resolvePeer;
       return impl !== undefined ? impl(peer) : { ok: true, exclaveId: "exclave-1" };
     },
-    onHello: async (id, hello) => {
+    onHello: async (id, hello, tunnel) => {
       counters.onHello++;
       const impl = overrides.auth?.onHello;
-      return impl !== undefined ? impl(id, hello) : { ok: true, welcome: makeWelcome() };
+      return impl !== undefined ? impl(id, hello, tunnel) : { ok: true, welcome: makeWelcome() };
     },
     onAttest: async (id, attest) => {
       counters.onAttest++;
@@ -319,17 +319,17 @@ function createTestHub(overrides: TestHubOverrides = {}): TestHub {
   };
 
   const notify: HubNotifyPort = {
-    onAdmitted: (id, tunnel, ready) => {
+    onAdmitted: (id, tunnel, ready, peer) => {
       admittedCalls.push({ id, tunnel, ready });
-      overrides.notify?.onAdmitted?.(id, tunnel, ready);
+      overrides.notify?.onAdmitted?.(id, tunnel, ready, peer);
     },
     onEvicted: (id, oldTunnel, newTunnel) => {
       evictedCalls.push({ id, oldTunnel, newTunnel });
       overrides.notify?.onEvicted?.(id, oldTunnel, newTunnel);
     },
-    onConflict: (id, existingTunnel, challenger) => {
+    onConflict: (id, existingTunnel, challenger, peer) => {
       conflictCalls.push({ id, existingTunnel, challenger });
-      overrides.notify?.onConflict?.(id, existingTunnel, challenger);
+      overrides.notify?.onConflict?.(id, existingTunnel, challenger, peer);
     },
     onClosed: (id, tunnel, info) => {
       closedCalls.push({ id, tunnel, info });
