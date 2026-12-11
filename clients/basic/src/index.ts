@@ -54,18 +54,46 @@ function getState() {
 const { session, tools } = getState();
 const handler = createMcpHandler({ tools, log });
 
+// Concurrent tools/call tasks, awaited (with a grace period) on stdin EOF.
+const pendingCalls = new Set<Promise<void>>();
+
 for await (const line of readLines(Bun.stdin.stream(), {
   onOversized: (bytes) => log(`Incoming message exceeded ${bytes} bytes, discarding`),
 })) {
   const msg = safeParse<JsonRpcRequest>(line, log);
   if (!msg) continue;
 
+  // tools/call runs the tool concurrently: a slow command must not freeze
+  // ping, tools/list or other calls behind it. Everything else — including
+  // the initialize handshake — stays awaited in stdin order, so
+  // notifications/initialized can never race the tools/call that follows it.
+  if (msg.method === "tools/call") {
+    const task = handler
+      .handle(msg)
+      .then((response) => {
+        if (response) console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
+      })
+      .catch((error) => {
+        log(
+          `Unhandled tools/call error: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      })
+      .finally(() => {
+        pendingCalls.delete(task);
+      });
+    pendingCalls.add(task);
+    continue;
+  }
+
   const response = await handler.handle(msg);
   if (response) console.log(JSON.stringify({ jsonrpc: "2.0", ...response }));
 }
 
-// stdin closed: the agent is gone. Stop the session so its timers and sockets
-// do not keep the process alive, and wait for the closing BYE to leave the
-// kernel before exiting.
+// stdin closed: the agent is gone. Abort the in-flight tools/call and give
+// them a grace period to wind down, then stop the session so its timers and
+// sockets do not keep the process alive, and wait for the closing BYE to
+// leave the kernel before exiting.
+handler.abortAll("stdin_closed");
+await Promise.race([Promise.allSettled(pendingCalls), Bun.sleep(1_000)]);
 await session.stop();
 process.exit(0);

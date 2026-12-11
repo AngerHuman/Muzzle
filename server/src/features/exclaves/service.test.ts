@@ -19,6 +19,8 @@ const ROW: ExclaveRow = {
   revoked_at: null,
   last_seen_at: null,
   last_pins_hash: null,
+  last_posture_json: null,
+  last_posture_at: null,
 };
 
 describe("exclave records", () => {

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
+import { updateExclavePosture } from "../src/features/exclaves/repository";
 
 const dirs: string[] = [];
 
@@ -485,6 +486,81 @@ describe("default modes and binding bookkeeping migration", () => {
       ).toEqual({ default_inject: 1 });
     } finally {
       again.close();
+    }
+  });
+});
+
+describe("exclave posture columns migration", () => {
+  /** Rewrites the current schema back to the pre-posture state. */
+  function dropPostureColumns(path: string): void {
+    const raw = new Database(path);
+    raw.exec("ALTER TABLE exclaves DROP COLUMN last_posture_json;");
+    raw.exec("ALTER TABLE exclaves DROP COLUMN last_posture_at;");
+    raw.close();
+  }
+
+  test("adds both posture columns as NULL for a database created before them, idempotently", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    dropPostureColumns(path);
+
+    const db = openDatabase(path);
+    try {
+      const cols = columns(db, "exclaves");
+      expect(cols).toContain("last_posture_json");
+      expect(cols).toContain("last_posture_at");
+      expect(
+        db
+          .query("SELECT last_posture_json, last_posture_at FROM exclaves WHERE id = 'cl_abc'")
+          .get(),
+      ).toEqual({ last_posture_json: null, last_posture_at: null });
+    } finally {
+      db.close();
+    }
+
+    // Second start: the columns exist exactly once and the rows are untouched.
+    const again = openDatabase(path);
+    try {
+      const cols = columns(again, "exclaves");
+      expect(cols.filter((name) => name === "last_posture_json")).toEqual(["last_posture_json"]);
+      expect(cols.filter((name) => name === "last_posture_at")).toEqual(["last_posture_at"]);
+      expect(
+        again
+          .query("SELECT last_posture_json, last_posture_at FROM exclaves WHERE id = 'cl_abc'")
+          .get(),
+      ).toEqual({ last_posture_json: null, last_posture_at: null });
+    } finally {
+      again.close();
+    }
+  });
+
+  test("updateExclavePosture persists the JSON and timestamp; unknown id is a no-op", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    try {
+      db.exec(`
+        INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at)
+        VALUES ('cl_abc', 'laptop', 'hash-1', 'ag_live_x', 'http://host:8081', '/app', '2026-01-01');
+      `);
+
+      updateExclavePosture(db, "cl_abc", '{"os":"linux"}', "2026-01-02T03:04:05.000Z");
+      expect(
+        db
+          .query("SELECT last_posture_json, last_posture_at FROM exclaves WHERE id = 'cl_abc'")
+          .get(),
+      ).toEqual({
+        last_posture_json: '{"os":"linux"}',
+        last_posture_at: "2026-01-02T03:04:05.000Z",
+      });
+
+      // An unknown id matches zero rows: no error, no row created, nothing moved.
+      updateExclavePosture(db, "cl_missing", '{"os":"windows"}', "2026-01-03T00:00:00.000Z");
+      expect((db.query("SELECT COUNT(*) AS n FROM exclaves").get() as { n: number }).n).toBe(1);
+      expect(db.query("SELECT last_posture_at FROM exclaves WHERE id = 'cl_abc'").get()).toEqual({
+        last_posture_at: "2026-01-02T03:04:05.000Z",
+      });
+    } finally {
+      db.close();
     }
   });
 });

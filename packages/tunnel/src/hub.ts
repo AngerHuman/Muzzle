@@ -19,8 +19,10 @@ import {
   Bye,
   Drain,
   ErrorMessage,
+  Event,
   encodeWireMessage,
   isWireCloseCode,
+  MAX_OP_ID,
   MESSAGE_TYPE,
 } from "@muzzle/wire";
 import { createTunnel } from "./tunnel";
@@ -197,6 +199,14 @@ export interface HubServer {
    * (already draining or closing), or the write failed.
    */
   drain(exclaveId: ExclaveId, drain: Omit<Drain, "type">): boolean;
+  /**
+   * Sends an `EVENT` on the admitted tunnel (allowed in `ready` and
+   * `draining`). Allocates a per-tunnel monotonic `eventId` (1..MAX_OP_ID,
+   * wrapping to 1); a fresh tunnel after reconnect/eviction starts at 1.
+   * Returns the sent `eventId`, or `null` when no admitted tunnel is in an
+   * eligible phase or the write failed.
+   */
+  sendEvent(exclaveId: ExclaveId, event: { kind: string; payload: unknown }): number | null;
   listen(): Promise<void>;
   close(code?: TunnelCloseCode, reason?: string): Promise<void>;
 }
@@ -262,6 +272,12 @@ export function createHubServer(options: HubServerOptions): HubServer {
    * from outside the loop, which is why it lives here instead of inside it.
    */
   const phases = new Map<Tunnel, { phase: ProtocolPhase }>();
+  /**
+   * Per-tunnel monotonic `eventId` for `sendEvent`. A WeakMap so the counter
+   * dies with the tunnel: a fresh connection after reconnect/eviction starts
+   * its ids at 1, and superseded tunnels need no explicit cleanup.
+   */
+  const eventSeqByTunnel = new WeakMap<Tunnel, number>();
   /** Safety net for a peer that never answers DRAIN. */
   const drainTimers = new Map<Tunnel, ReturnType<typeof setTimeout>>();
 
@@ -808,10 +824,35 @@ export function createHubServer(options: HubServerOptions): HubServer {
     return admitted.get(exclaveId);
   }
 
+  function sendEvent(
+    exclaveId: ExclaveId,
+    event: { kind: string; payload: unknown },
+  ): number | null {
+    const tunnel = admitted.get(exclaveId);
+    if (tunnel === undefined) return null;
+    const phaseState = phases.get(tunnel);
+    // Eligibility matrix: events travel in `ready` and `draining` (a future
+    // `sudo.revoke` must reach a draining peer too), never in `handshaking`.
+    if (phaseState === undefined) return null;
+    if (phaseState.phase !== "ready" && phaseState.phase !== "draining") return null;
+    // 1..MAX_OP_ID, wrapping to 1 — the same window op ids share. The counter
+    // advances only with a delivered event: a failed write allocates nothing.
+    const prev = eventSeqByTunnel.get(tunnel) ?? 0;
+    const eventId = prev >= MAX_OP_ID ? 1 : prev + 1;
+    // Callers must keep payloads compact: an oversized body fails the encode
+    // and the kernel closes the tunnel (the 8 KiB `Event` cap).
+    if (!tunnel.send(Event.build({ eventId, kind: event.kind, payload: event.payload }))) {
+      return null;
+    }
+    eventSeqByTunnel.set(tunnel, eventId);
+    return eventId;
+  }
+
   return {
     tunnels: admitted,
     getTunnel,
     drain,
+    sendEvent,
     listen,
     close,
   };

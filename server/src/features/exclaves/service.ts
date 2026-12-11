@@ -118,4 +118,5 @@ export {
   recordConflict,
   revokeExclave,
   touchExclaveSeen,
+  updateExclavePosture,
 } from "./repository";

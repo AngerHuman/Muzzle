@@ -13,6 +13,12 @@ import type { OpLogStatus } from "@muzzle/protocol";
 export interface OpsPeer {
   readonly identity: { readonly exclaveId: string };
   /**
+   * Transport session id when the peer is session-based (e.g. a v2 tunnel
+   * session); absent for peers without one. Declared here so feature op
+   * handlers can read it without casting to hub-specific types.
+   */
+  readonly sessionId?: string;
+  /**
    * Sends a JSON payload; false ⇒ the frame did not leave whole (the socket is gone
    * or its send window is full). Never throws. Not an ack: true means the transport
    * accepted the bytes, not that the exclave received them.
@@ -53,4 +59,13 @@ export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
   /** An oversized frame; the handler owns the error code/message. */
   oversize(conn: Peer, bytes: number): void;
+}
+
+/**
+ * Narrow hub push port so downstream features (e.g. sudo) never import
+ * `features/hub`. Returns the allocated `eventId`, or `null` when no admitted
+ * tunnel was in an eligible phase or the write failed.
+ */
+export interface ExclaveEventPort {
+  sendEvent(exclaveId: string, kind: string, payload: unknown): number | null;
 }

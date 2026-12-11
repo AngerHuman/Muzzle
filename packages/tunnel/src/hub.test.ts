@@ -9,6 +9,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   decodeFrame,
+  EventAck,
   MESSAGE_TYPE,
   WireFrameReader,
   type WireMessage as WireFrameUnion,
@@ -173,7 +174,14 @@ function makeConn(): Conn {
       pair.connect(hooks, handle.hooks);
       handle.tunnel.start();
       void (async () => {
-        for await (const message of handle.tunnel.listen()) received.push(message);
+        for await (const message of handle.tunnel.listen()) {
+          received.push(message);
+          // Mirror the exclave session (`exclave.ts`): an EVENT is acked
+          // right away, so hub tests observe the onEventAck dispatch for free.
+          if (message.type === MESSAGE_TYPE.EVENT) {
+            handle.tunnel.send(EventAck.build({ eventId: message.eventId }));
+          }
+        }
       })();
     },
   };
@@ -1285,6 +1293,172 @@ describe("createHubServer", () => {
 
     await sleep(20); // the read loop gets every chance to misdispatch the OP
     expect(hub.counters.onOp).toBe(0);
+
+    await teardown(hub);
+  });
+
+  test("31. sendEvent in ready allocates eventIds 1, 2 and every event is acked", async () => {
+    const acks: Array<{ id: ExclaveId; eventId: number }> = [];
+    const hub = createTestHub({
+      ops: {
+        onEventAck: (id, ack) => {
+          acks.push({ id, eventId: ack.eventId });
+        },
+      },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    await handshakeToReady(conn);
+
+    expect(hub.server.sendEvent("exclave-1", { kind: "sudo.requested", payload: { n: 1 } })).toBe(
+      1,
+    );
+    expect(hub.server.sendEvent("exclave-1", { kind: "sudo.requested", payload: { n: 2 } })).toBe(
+      2,
+    );
+
+    await waitFor(
+      "both events arrive",
+      () => conn.received.filter((m) => m.type === MESSAGE_TYPE.EVENT).length === 2,
+    );
+    const events = conn.received.filter((m) => m.type === MESSAGE_TYPE.EVENT);
+    expect(events[0]).toMatchObject({ eventId: 1, kind: "sudo.requested", payload: { n: 1 } });
+    expect(events[1]).toMatchObject({ eventId: 2, kind: "sudo.requested", payload: { n: 2 } });
+
+    // The harness client acks every Event like the exclave session does; the
+    // acks reach the ops port inline, in order.
+    await waitFor("both acks are dispatched", () => acks.length === 2);
+    expect(acks).toEqual([
+      { id: "exclave-1", eventId: 1 },
+      { id: "exclave-1", eventId: 2 },
+    ]);
+    expect(hub.counters.onEventAck).toBe(2);
+
+    await teardown(hub);
+  });
+
+  test("32. sendEvent is delivered while draining", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    expect(hub.server.drain("exclave-1", { deadlineMs: 5000, reason: "maintenance" })).toBe(true);
+    await waitFor("the client sees DRAIN", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.DRAIN),
+    );
+
+    // A draining peer still needs nudges (the future `sudo.revoke` case).
+    expect(hub.server.sendEvent("exclave-1", { kind: "sudo.revoke", payload: null })).toBe(1);
+    await waitFor("the event arrives while draining", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.EVENT),
+    );
+    expect(conn.received.find((m) => m.type === MESSAGE_TYPE.EVENT)).toMatchObject({
+      eventId: 1,
+      kind: "sudo.revoke",
+    });
+
+    // The drain itself completes as usual: DRAIN_ACK closes the tunnel.
+    client.send(makeDrainAck());
+    const info = await client.closed;
+    expect(info.code).toBe(1000);
+    expect(info.reason).toBe("drained");
+
+    await teardown(hub);
+  });
+
+  test("33. sendEvent returns null in handshaking and for an unknown exclave", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await clientOf(conn);
+
+    // No admitted tunnel yet: nothing is eligible, known id or not.
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBeNull();
+    expect(hub.server.sendEvent("nope", { kind: "nudge", payload: null })).toBeNull();
+
+    // After the welcome the tunnel is still handshaking: events wait for
+    // admission (an EVENT must never reach a pre-admission peer).
+    client.send(makeHello());
+    await waitFor("welcome arrives", () =>
+      conn.received.some((m) => m.type === MESSAGE_TYPE.WELCOME),
+    );
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBeNull();
+
+    client.send(makeAttest());
+    await waitFor("ready arrives", () => conn.received.some((m) => m.type === MESSAGE_TYPE.READY));
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBe(1);
+
+    await teardown(hub);
+  });
+
+  test("34. after eviction the replacement tunnel's eventIds start at 1", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+
+    const first = hub.accept();
+    await handshakeToReady(first);
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBe(1);
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBe(2);
+    await waitFor(
+      "the first tunnel's events arrive",
+      () => first.received.filter((m) => m.type === MESSAGE_TYPE.EVENT).length === 2,
+    );
+
+    const second = hub.accept();
+    await handshakeToReady(second);
+    expect(hub.evictedCalls).toHaveLength(1);
+
+    // The counter is keyed by the tunnel object (WeakMap): the fresh tunnel
+    // has no history, so its sequence starts over at 1.
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBe(1);
+    await waitFor("the replacement's event arrives", () =>
+      second.received.some((m) => m.type === MESSAGE_TYPE.EVENT),
+    );
+    expect(second.received.find((m) => m.type === MESSAGE_TYPE.EVENT)).toMatchObject({
+      eventId: 1,
+      kind: "nudge",
+    });
+
+    await teardown(hub);
+  });
+
+  test("35. sendEvent returns null once the tunnel's socket is gone", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    const client = await handshakeToReady(conn);
+
+    // A hard close kills the hub tunnel synchronously (the peer's onClose is
+    // delivered inline), while the registry cleanup runs later on the
+    // `closed` promise: the exclave is still "admitted", but the write
+    // cannot happen anymore.
+    client.close(1000, "gone", { hard: true });
+    expect(hub.server.getTunnel("exclave-1")).toBeDefined();
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBeNull();
+
+    await waitFor("the tunnel leaves the registry", () => hub.server.tunnels.size === 0);
+    expect(hub.server.sendEvent("exclave-1", { kind: "nudge", payload: null })).toBeNull();
+
+    await teardown(hub);
+  });
+
+  test("36. sendEvent returns null and closes 1011 on an oversize payload", async () => {
+    const hub = createTestHub();
+    await hub.server.listen();
+    const conn = hub.accept();
+    await handshakeToReady(conn);
+
+    // The `Event` body is capped at 8 KiB: the encode failure is a hub bug
+    // path — the kernel closes the tunnel with 1011 and no eventId goes out.
+    const tunnel = hub.server.getTunnel("exclave-1");
+    expect(tunnel).toBeDefined();
+    expect(
+      hub.server.sendEvent("exclave-1", { kind: "nudge", payload: "x".repeat(9 * 1024) }),
+    ).toBeNull();
+
+    const info = await tunnel?.closed;
+    expect(info?.code).toBe(1011);
 
     await teardown(hub);
   });

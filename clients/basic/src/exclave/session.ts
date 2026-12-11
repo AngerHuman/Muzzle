@@ -16,6 +16,7 @@
 export { createExclaveSession } from "../channel/assemble";
 export { createDefaultBackoff } from "../channel/reconnect";
 export type {
+  ExclaveEvent,
   ExclaveIdentityOptions,
   ExclaveLimits,
   ExclaveOpAnswer,
