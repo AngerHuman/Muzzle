@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import {
   closeTrackedConnections,
   connectExclave,
@@ -32,9 +33,9 @@ describe("op rate window", () => {
     const connection = await connect();
 
     sendOp(connection, 1, "secrets.list");
-    expect((await opResponse<OkFrame>(connection, 1)).type).toBe("ok");
+    expect((await opResponse<OkFrame>(connection, 1)).type).toBe(MESSAGE_TYPE.RESULT);
     sendOp(connection, 2, "secrets.list");
-    expect((await opResponse<OkFrame>(connection, 2)).type).toBe("ok");
+    expect((await opResponse<OkFrame>(connection, 2)).type).toBe(MESSAGE_TYPE.RESULT);
 
     sendOp(connection, 3, "secrets.list");
     const first = await opResponse<ErrFrame>(connection, 3);
@@ -56,7 +57,7 @@ describe("op rate window", () => {
     await Bun.sleep(200);
     sendOp(connection, 5, "secrets.list");
     const afterWindow = await opResponse<OkFrame>(connection, 5);
-    expect(afterWindow.type).toBe("ok");
+    expect(afterWindow.type).toBe(MESSAGE_TYPE.RESULT);
   });
 
   test("exhausting one exclave leaves another exclave unaffected", async () => {
@@ -73,6 +74,6 @@ describe("op rate window", () => {
     // The second exclave has its own budget keyed by exclave id.
     sendOp(second, 1, "secrets.list");
     const frame = await opResponse<OkFrame>(second, 1);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
   });
 });

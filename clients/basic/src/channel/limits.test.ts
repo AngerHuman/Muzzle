@@ -18,7 +18,6 @@ describe("parseLimits", () => {
       maxConcurrentOps: 4,
       opsPerWindow: 20,
       windowMs: 10_000,
-      sessionStaleMs: 60_000,
     });
     expect(parseLimits(undefined)).toEqual(DEFAULT_LIMITS);
     expect(parseLimits(null)).toEqual(DEFAULT_LIMITS);
@@ -26,36 +25,43 @@ describe("parseLimits", () => {
     expect(parseLimits("nonsense")).toEqual(DEFAULT_LIMITS);
   });
 
-  test("a full advertised set is adopted verbatim", () => {
+  test("a full welcome.limits set is adopted under the v2 names", () => {
     const advertised = {
+      maxBody: 1_024,
+      maxInflight: 2,
+      opsPerWindow: 5,
+      windowMs: 2_000,
+      sendWindowBytes: 0,
+      eventWindow: 0,
+    };
+    expect(parseLimits(advertised)).toEqual({
       maxOpFrameBytes: 1_024,
       maxConcurrentOps: 2,
       opsPerWindow: 5,
       windowMs: 2_000,
-      sessionStaleMs: 30_000,
-    };
-    expect(parseLimits(advertised)).toEqual(advertised);
+    });
   });
 
   test("each field validates on its own: a bad one falls back, the rest stick", () => {
     expect(
       parseLimits({
-        maxOpFrameBytes: 2_048,
-        maxConcurrentOps: 0,
+        maxBody: 2_048,
+        maxInflight: 0,
         opsPerWindow: "9",
         windowMs: Number.NaN,
-        sessionStaleMs: 12_000,
       }),
     ).toEqual({
       maxOpFrameBytes: 2_048,
       maxConcurrentOps: DEFAULT_LIMITS.maxConcurrentOps,
       opsPerWindow: DEFAULT_LIMITS.opsPerWindow,
       windowMs: DEFAULT_LIMITS.windowMs,
-      sessionStaleMs: 12_000,
     });
   });
 
   test("unknown fields are ignored", () => {
-    expect(parseLimits({ ...DEFAULT_LIMITS, surprise: true })).toEqual(DEFAULT_LIMITS);
+    expect(parseLimits({ maxBody: 4_096, surprise: true })).toEqual({
+      ...DEFAULT_LIMITS,
+      maxOpFrameBytes: 4_096,
+    });
   });
 });

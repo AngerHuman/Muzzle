@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import {
   closeTrackedConnections,
   connectExclave,
@@ -7,13 +8,14 @@ import {
   opResponse,
   sendOp,
   type TcpConnection,
+  TEST_OP_DEADLINE_MS,
   trackConnection,
   useTestServer,
 } from "./helpers";
 
 /**
- * Request-shape edge cases and the exact frame-size boundary: the transport
- * guards on the serialized byte length before JSON.parse, so the boundary must
+ * Request-shape edge cases and the exact frame-size boundary: the wire guards
+ * on the serialized body length before the schema runs, so the boundary must
  * match `Buffer.byteLength`, not the string length.
  */
 
@@ -28,16 +30,21 @@ async function connect(): Promise<TcpConnection> {
   return trackConnection(connection);
 }
 
-/** Serializes a `secrets.list` frame whose UTF-8 length is exactly `bytes`. */
-function listFrameOfSize(bytes: number): string {
-  const base = { type: "op", opId: 1, method: "secrets.list", params: { pad: "" } };
+/** Serializes a `secrets.list` OP body (the wire drops the `type` key) of exactly `bytes`. */
+function listBodyOfSize(bytes: number): string {
+  const base = {
+    opId: 1,
+    method: "secrets.list",
+    params: { pad: "" },
+    deadlineMs: TEST_OP_DEADLINE_MS,
+  };
   const emptyLength = Buffer.byteLength(JSON.stringify(base), "utf8");
   const padLength = bytes - emptyLength;
-  if (padLength < 0) throw new Error(`Frame cannot shrink below ${emptyLength} bytes`);
+  if (padLength < 0) throw new Error(`Body cannot shrink below ${emptyLength} bytes`);
 
-  const frame = JSON.stringify({ ...base, params: { pad: "x".repeat(padLength) } });
-  expect(Buffer.byteLength(frame, "utf8")).toBe(bytes);
-  return frame;
+  const body = JSON.stringify({ ...base, params: { pad: "x".repeat(padLength) } });
+  expect(Buffer.byteLength(body, "utf8")).toBe(bytes);
+  return body;
 }
 
 describe("op request forms", () => {
@@ -46,7 +53,7 @@ describe("op request forms", () => {
 
     sendOp(connection, 1, "secrets.get", { key: 42 });
     const frame = await opResponse<ErrFrame>(connection, 1);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("bad_request");
   });
 
@@ -72,7 +79,7 @@ describe("op request forms", () => {
       command: "sh",
     });
     const frame = await opResponse<ErrFrame>(connection, 1);
-    expect(frame.type).toBe("err");
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
     expect(frame.code).toBe("not_found");
     expect(JSON.stringify(frame)).not.toContain("value");
   });
@@ -81,27 +88,21 @@ describe("op request forms", () => {
     const connection = await connect();
     const max = ctx.instance.config.opsFrameBytes;
 
-    connection.sendRaw(listFrameOfSize(max));
+    connection.sendRaw(listBodyOfSize(max), MESSAGE_TYPE.OP);
     const frame = await opResponse<OkFrame>(connection, 1);
-    expect(frame.type).toBe("ok");
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
     expect(frame.opId).toBe(1);
   });
 
-  test("one byte over maxOpFrameBytes is bad_request/too_large", async () => {
+  test("one byte over maxOpFrameBytes closes the tunnel", async () => {
     const connection = await connect();
     const max = ctx.instance.config.opsFrameBytes;
 
-    connection.sendRaw(listFrameOfSize(max + 1));
-    const frame = await connection.waitFor<ErrFrame>(
-      (message) =>
-        typeof message === "object" &&
-        message !== null &&
-        (message as { type?: unknown }).type === "err",
-    );
-    expect(frame.code).toBe("bad_request");
-    expect(frame.details?.reason).toBe("too_large");
-    expect(frame.details?.maxBytes).toBe(max);
-    expect(frame.opId).toBeNull();
+    connection.sendRaw(listBodyOfSize(max + 1), MESSAGE_TYPE.OP);
+    // The reader's too_large verdict is a hard close: no bye, no op response,
+    // so the client only observes the dropped socket.
+    const closed = await connection.closed;
+    expect(closed.code).toBe(1006);
   });
 
   test("list paging is limit 1..512 and offset 0..2^31-1, absent means default", async () => {
@@ -114,7 +115,7 @@ describe("op request forms", () => {
       [4, { offset: 2 ** 31 - 1 }],
     ] as const) {
       sendOp(connection, opId, "secrets.list", params);
-      expect((await opResponse<OkFrame>(connection, opId)).type).toBe("ok");
+      expect((await opResponse<OkFrame>(connection, opId)).type).toBe(MESSAGE_TYPE.RESULT);
     }
 
     for (const [opId, params] of [

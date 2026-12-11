@@ -2,14 +2,18 @@ import { afterAll, beforeAll, beforeEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  encodeFrame,
-  FRAME_BYE,
-  FrameParser,
-  FrameTooLarge,
-  frameTypeForPayload,
-} from "@muzzle/protocol/frame";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
+import {
+  decodeFrame,
+  encodeWireFrame,
+  encodeWireMessage,
+  isWireError,
+  MESSAGE_TYPE,
+  type Welcome,
+  type WireCloseCode,
+  WireFrameReader,
+  type WireMessage,
+} from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
 import { SESSION_COOKIE } from "../src/features/auth";
 import type { ExclaveRecord } from "../src/features/exclaves";
@@ -52,6 +56,12 @@ export interface TestContext {
 
 const TEST_PASSWORD = "test-password";
 const credentialsByExclaveId = new Map<string, MockExclaveCredentials>();
+
+/**
+ * The `deadlineMs` every test OP frame carries. The v2 schema requires it; the
+ * hub never reads it, so any positive value keeps the frames identical.
+ */
+export const TEST_OP_DEADLINE_MS = 30_000;
 
 export async function makeTestServer(overrides: Partial<ServerConfig> = {}): Promise<TestContext> {
   const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-test-"));
@@ -193,51 +203,68 @@ export function useTestServer(
   });
 }
 
-/** A live exclave TCP channel in tests; `send` writes one binary frame. */
+/** A live exclave TCP channel in tests; `send` writes one v2 wire frame. */
 export interface TcpConnection {
   socket: Bun.Socket<undefined>;
-  messages: unknown[];
+  /** Decoded v2 messages received from the hub; the terminal BYE goes to `closed` instead. */
+  messages: WireMessage[];
   opened: Promise<void>;
   closed: Promise<{ code: number; reason: string }>;
   waitFor<T>(predicate: (message: unknown) => boolean, timeoutMs?: number): Promise<T>;
-  /** Sends one binary frame with a JSON-object payload. */
-  send(payload: Record<string, unknown>): void;
-  /** Sends one binary frame with a raw (possibly non-JSON) payload text. */
-  sendRaw(text: string, type?: number): void;
+  /** Sends one v2 wire message as a single frame. */
+  send(message: WireMessage): void;
+  /**
+   * Writes one frame without the message codec: a 10-byte v2 header with the
+   * given `type` and `body` as the payload. Negative tests use it for frames
+   * the registry does not know (skipped by length) or bodies the schema
+   * rejects, and for payloads the client codec itself would refuse to encode.
+   */
+  sendRaw(body: string | Uint8Array, type?: number): void;
   close(code?: number, reason?: string): void;
 }
 
+/** The v2 `result` frame answering an op (the old v1 `ok` frame). */
 export interface OkFrame {
-  type: "ok";
+  type: MESSAGE_TYPE.RESULT;
   opId: number;
   result: Record<string, unknown>;
 }
 
+/** The v2 `error` frame answering an op (the old v1 `err` frame). */
 export interface ErrFrame {
-  type: "err";
+  type: MESSAGE_TYPE.ERROR;
   opId: number | null;
   code: string;
   message: string;
+  retryable: boolean;
   details?: Record<string, unknown>;
 }
 
+/** A decoded v2 wire message of the given registry type. */
+export function isMessage(message: unknown, type: number): boolean {
+  return (
+    typeof message === "object" && message !== null && (message as { type?: unknown }).type === type
+  );
+}
+
+/** A v1-JSON admin-channel message of the given `type` (the WS admin wire is still v1). */
 export function isType(message: unknown, type: string): boolean {
   return (
     typeof message === "object" && message !== null && (message as { type?: unknown }).type === type
   );
 }
 
-/** Sends one Ops v1 request frame over the exclave TCP channel. */
+/** Sends one Ops v2 request frame over the exclave TCP channel. */
 export function sendOp(
   connection: TcpConnection,
   opId: number,
   method: string,
   params: Record<string, unknown> = {},
 ): void {
-  connection.send({ type: "op", opId, method, params });
+  connection.send({ type: MESSAGE_TYPE.OP, opId, method, params, deadlineMs: TEST_OP_DEADLINE_MS });
 }
 
-/** Waits for the single `ok`/`err` frame echoing `opId` (`null` = protocol-level). */
+/** Waits for the single RESULT/ERROR frame echoing `opId` (`null` = protocol-level). */
 export function opResponse<T>(
   connection: TcpConnection,
   opId: number | null,
@@ -245,7 +272,7 @@ export function opResponse<T>(
 ): Promise<T> {
   return connection.waitFor<T>(
     (message) =>
-      (isType(message, "ok") || isType(message, "err")) &&
+      (isMessage(message, MESSAGE_TYPE.RESULT) || isMessage(message, MESSAGE_TYPE.ERROR)) &&
       (message as { opId?: unknown }).opId === opId,
     timeoutMs,
   );
@@ -275,23 +302,66 @@ interface ConnectOpts {
    * explicit list to override.
    */
   sigalgs?: string | null;
+  /** Normalized fingerprints for the ATTEST pins (the rotation gate); empty by default. */
+  pins?: readonly string[];
 }
 
 /**
- * Opens an exclave mTLS TCP connection and resolves once `welcome` arrived.
- * Raw frames are parsed with the shared `muzzle-tcp-v1` framing.
+ * Opens an exclave mTLS TCP connection and resolves once the v2 handshake
+ * finished: HELLO → WELCOME → ATTEST → READY. Frames are parsed with the
+ * shared v2 wire codec (`WireFrameReader` + `decodeFrame`).
  */
 export async function openExclave(
   ctx: TestContext,
   credentialsInput: string | MockExclaveCredentials,
   opts: ConnectOpts = {},
-): Promise<{ connection: TcpConnection; welcome: Record<string, unknown> }> {
+): Promise<{ connection: TcpConnection; welcome: Welcome }> {
   const credentials = resolveCredentials(credentialsInput);
   const connection = await connectExclaveTcp(ctx, credentials, opts);
-  const welcome = await connection.waitFor<Record<string, unknown>>((message) =>
-    isType(message, "welcome"),
+  connection.send(makeHello());
+  const welcome = await connection.waitFor<Welcome>((message) =>
+    isMessage(message, MESSAGE_TYPE.WELCOME),
   );
-  return { connection, welcome };
+  connection.send(makeAttest(opts.pins ?? []));
+  await connection.waitFor((message) => isMessage(message, MESSAGE_TYPE.READY));
+  return { connection, welcome: reconcileWelcome(ctx, credentials.exclaveId, welcome) };
+}
+
+/** The full HELLO the test client sends; the hub's `onHello` ignores the fields. */
+export function makeHello(): WireMessage {
+  return {
+    type: MESSAGE_TYPE.HELLO,
+    min: 1,
+    max: 1,
+    tenant: "test",
+    agentId: "exclave-test-agent",
+    instanceId: crypto.randomUUID(),
+    bootId: crypto.randomUUID(),
+    nonce: crypto.randomUUID(),
+    resume: null,
+    capabilities: [],
+    clientTime: new Date().toISOString(),
+  };
+}
+
+/** The ATTEST the test client sends; the pins feed the rotation gate. */
+export function makeAttest(pins: readonly string[] = []): WireMessage {
+  return { type: MESSAGE_TYPE.ATTEST, pins: [...pins], posture: {}, binaryVersion: "test" };
+}
+
+/**
+ * The hub mints `welcome.sessionId` in `onHello`, before the domain session
+ * row exists — the row is created at ATTEST time (`onAdmitted`). The row is
+ * the session of record (the admin channel and the ops log carry its id), so
+ * the test client reports it as the welcome's session id, the way the v1
+ * handshake did.
+ */
+function reconcileWelcome(ctx: TestContext, exclaveId: string, welcome: Welcome): Welcome {
+  if (!exclaveId) return welcome;
+  const row = ctx.instance.db
+    .query("SELECT id FROM sessions WHERE exclave_id = ? AND disconnected_at IS NULL")
+    .get(exclaveId) as { id: string } | null | undefined;
+  return row === undefined || row === null ? welcome : { ...welcome, sessionId: row.id };
 }
 
 /** Low-level connect; resolves on TLS open, before any frame. */
@@ -302,8 +372,8 @@ export function connectExclaveTcp(
 ): Promise<TcpConnection> {
   const credentials = resolveCredentials(credentialsInput);
 
-  const messages: unknown[] = [];
-  const parser = new FrameParser(1_048_576);
+  const messages: WireMessage[] = [];
+  const reader = new WireFrameReader();
   let openedResolve!: () => void;
   let openedReject!: (error: Error) => void;
   let closedResolve!: (close: { code: number; reason: string }) => void;
@@ -316,6 +386,21 @@ export function connectExclaveTcp(
   });
   let bye: { code: number; reason: string } | undefined;
   let selfBye: { code: number; reason: string } | undefined;
+
+  // Bun fires `open` on the TCP connect once a `handshake` handler is present,
+  // and a write before the TLS handshake settles is dropped. The handshake (or
+  // a close/error ending it) therefore gates the resolve, exactly like the
+  // tunnel's own dialer: a frame written before the handshake would be lost.
+  let handshakeSettled = false;
+  let settleHandshake!: () => void;
+  const handshakeDone = new Promise<void>((resolve) => {
+    settleHandshake = resolve;
+  });
+  const settleHandshakeOnce = (): void => {
+    if (handshakeSettled) return;
+    handshakeSettled = true;
+    settleHandshake();
+  };
 
   return Bun.connect({
     hostname: "127.0.0.1",
@@ -342,46 +427,43 @@ export function connectExclaveTcp(
         openedResolve();
         void socket;
       },
+      handshake(_socket, _success, _error) {
+        settleHandshakeOnce();
+      },
       data(_socket, chunk) {
-        let frames: ReturnType<FrameParser["push"]>;
+        let frames: ReturnType<WireFrameReader["push"]>;
         try {
-          frames = parser.push(chunk);
+          frames = reader.push(chunk);
         } catch (error) {
-          if (error instanceof FrameTooLarge) {
+          if (isWireError(error) && error.code === "too_large") {
             closedResolve({ code: 1009, reason: "frame_too_large" });
             return;
           }
           throw error;
         }
         for (const frame of frames) {
-          if (frame.type === FRAME_BYE) {
-            try {
-              const parsed = JSON.parse(frame.payloadText) as { code?: number; reason?: string };
-              bye = {
-                code: typeof parsed.code === "number" ? parsed.code : 1002,
-                reason: typeof parsed.reason === "string" ? parsed.reason : "bye",
-              };
-            } catch {
-              bye = { code: 1002, reason: "bye" };
-            }
+          const message = decodeFrame(frame);
+          if (message.type === MESSAGE_TYPE.BYE) {
+            bye = { code: message.code, reason: message.reason };
             continue;
           }
-          try {
-            messages.push(JSON.parse(frame.payloadText));
-          } catch {
-            messages.push(frame.payloadText);
-          }
+          messages.push(message);
         }
       },
       close() {
+        settleHandshakeOnce();
         closedResolve(bye ?? selfBye ?? { code: 1006, reason: "closed" });
       },
       error(socket, error) {
+        settleHandshakeOnce();
         openedReject(new Error(`exclave tcp error: ${error.message}`));
         void socket;
       },
     },
-  }).then((socket) => {
+  }).then(async (socket) => {
+    // A frame written before the TLS handshake settles is dropped, so the
+    // connection resolves only once the handshake (or its end) has settled.
+    if (!handshakeSettled) await handshakeDone;
     const connection: TcpConnection = {
       socket,
       messages,
@@ -396,21 +478,21 @@ export function connectExclaveTcp(
         }
         throw new Error(`Timed out waiting for a TCP message: ${JSON.stringify(messages)}`);
       },
-      send(payload) {
-        socket.write(encodeFrame(frameTypeForPayload(payload), payload));
+      send(message) {
+        socket.write(encodeWireMessage(message));
       },
-      sendRaw(text, type = 0x02) {
-        const frame = Buffer.allocUnsafe(5 + Buffer.byteLength(text, "utf8"));
-        const body = Buffer.from(text, "utf8");
-        frame.writeUInt32BE(1 + body.length, 0);
-        frame.writeUInt8(type, 4);
-        body.copy(frame, 5);
-        socket.write(frame);
+      sendRaw(body, type = MESSAGE_TYPE.OP) {
+        const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : body;
+        socket.write(encodeWireFrame({ type }, bytes));
       },
       close(code = 1000, reason = "done") {
         selfBye = { code, reason };
         try {
-          socket.write(encodeFrame(FRAME_BYE, { code, reason }));
+          // `code` is a caller-supplied number; the wire only carries the
+          // frozen close codes, and an unencodable one throws into the catch.
+          socket.write(
+            encodeWireMessage({ type: MESSAGE_TYPE.BYE, code: code as WireCloseCode, reason }),
+          );
         } catch {
           // Already gone.
         }
@@ -419,6 +501,48 @@ export function connectExclaveTcp(
     };
     return connection;
   });
+}
+
+/**
+ * Drives the handshake until the server closes: the hub rejects an unknown or
+ * revoked certificate BEFORE any frame (a BYE from `resolvePeer`) and a cap
+ * refusal as a bare close, while the slot conflict (4409) only lands once the
+ * ATTEST reaches `admit`. Whichever close arrives first wins.
+ */
+async function driveHandshakeUntilClosed(
+  connection: TcpConnection,
+  opts: ConnectOpts,
+): Promise<void> {
+  try {
+    connection.send(makeHello());
+  } catch {
+    // The socket may already be gone (a cap refusal terminates it at accept).
+    return;
+  }
+  const welcomed = await Promise.race([
+    connection
+      .waitFor((message) => isMessage(message, MESSAGE_TYPE.WELCOME))
+      .then(
+        () => true,
+        () => false,
+      ),
+    connection.closed.then(() => false),
+  ]);
+  if (!welcomed) return;
+  try {
+    connection.send(makeAttest(opts.pins ?? []));
+  } catch {
+    // The socket may already be gone.
+  }
+  await Promise.race([
+    connection
+      .waitFor((message) => isMessage(message, MESSAGE_TYPE.READY))
+      .then(
+        () => true,
+        () => false,
+      ),
+    connection.closed.then(() => false),
+  ]);
 }
 
 /**
@@ -431,6 +555,7 @@ export async function closeCodeForExclave(
   opts: ConnectOpts = {},
 ): Promise<{ code: number; reason: string }> {
   const connection = await connectExclaveTcp(ctx, credentialsInput, opts);
+  void driveHandshakeUntilClosed(connection, opts);
   return connection.closed;
 }
 
@@ -439,7 +564,7 @@ export async function connectExclave(ctx: TestContext): Promise<{
   connection: TcpConnection;
   credentials: MockExclaveCredentials;
   exclaveId: string;
-  welcome: Record<string, unknown>;
+  welcome: Welcome;
 }> {
   const built = await ctx.buildMockExclave();
   const { connection, welcome } = await openExclave(ctx, built.credentials);

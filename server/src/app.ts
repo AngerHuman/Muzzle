@@ -151,7 +151,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
-  handle.exclaveTransport.shutdown();
+  await handle.exclaveTransport.shutdown();
   handle.hub.shutdown();
   try {
     await handle.server.stop(true);
@@ -300,7 +300,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const exclaveTransport = new ExclaveTcpTransport({
     auth,
     db,
-    events: hub,
+    hub,
     serverCertPem: serverCertificate.certPem,
     serverKeyPem: serverCertificate.keyPem,
     host: config.exclaveTcpHost,
@@ -309,6 +309,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     sessionStaleMs: config.sessionStaleMs,
     maxConnections: config.exclaveMaxConnections,
     maxPerIp: config.exclaveMaxPerIp,
+    config,
+    ops,
   });
   const adminTransport = new AdminWsTransport({ auth, notifications: hub });
   const buildQueue = new BuildQueue(2);
@@ -390,9 +392,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // the HTTP server so a bind failure shuts everything down cleanly.
   let exclaveTcpPort: number;
   try {
-    exclaveTcpPort = exclaveTransport.start();
+    exclaveTcpPort = await exclaveTransport.start();
   } catch (error) {
-    exclaveTransport.shutdown();
+    await exclaveTransport.shutdown();
     hub.shutdown();
     void server.stop(true);
     db.close();

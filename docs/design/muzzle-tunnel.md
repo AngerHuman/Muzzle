@@ -14,7 +14,7 @@ Step 0: дизайн-документ и публичные типы (`packages/
 
 1. **Нет `role` и нет двух фабрик.** `Tunnel` не имеет поля `role`, нет `ExclaveTunnel`/`HubTunnel`, нет `createExclaveTunnel`/`createHubTunnel`. Есть один `createTunnel(options)`, одинаковый для обеих сторон.
 2. **Нет `sendOp`/`sendResult`/`sendEvent`/`sendDrainAck`.** Наружу торчит один `send(message: WireMessage)`: `op`, `result`, `error`, `event`, `eventAck`, `drain`, `drainAck`, `enroll`, `renew`, `certNext`, `hello`, `welcome`, `attest`, `ready` — всё это сообщения одного union-типа. Kernel не разбирает их семантику: он их кодирует, кадрирует и доставляет.
-3. **Протокольной фазы в туннеле нет.** `TunnelState` — только транспортное состояние (`idle`/`open`/`closing`/`closed`). Фазы `handshaking`/`ready`/`draining`, порядок `hello → welcome → attest → ready` и whitelist допустимых сообщений по фазе живут в хостах: `ExclaveSession` (инициатор handshake) и `HubServer` (ответчик + admit).
+3. **Протокольной фазы в туннеле нет.** `TunnelState` — только транспортное состояние (`idle`/`open`/`closing`/`closed`). Фазы `handshaking`/`ready`/`draining` (`ProtocolPhase`), порядок `hello → welcome → attest → ready` и inline-проверка допустимых сообщений по фазе живут в хостах: `ExclaveSession` (инициатор handshake) и `HubServer` (ответчик + admit).
 
 Практический выигрыш: kernel нельзя «перепутать стороной», одна реализация и один набор тестов на framing/keepalive/close, а любая доменная асимметрия видна там, где ей место — в двух хостах.
 
@@ -54,26 +54,26 @@ Bun-адаптеры (`@muzzle/tunnel/bun`) — Step 5a (plain TCP) и Step 5b (
 
 ## Что в kernel, что в хостах
 
-| Обязанность                                                            | Где                                                          |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------ |
-| framing, encode/decode сообщения                                       | kernel (поверх `@muzzle/wire`)                               |
-| atomic write: partial-write, backlog, BYE поверх backlog               | kernel                                                       |
-| keepalive: ping/pong (`ack`/`window` — reserved), `deadWindowMs`       | kernel — **наружу не торчит**                                |
-| таймауты `closeTimeoutMs` / `deadWindowMs`                             | kernel                                                       |
-| таймаут `handshakeTimeoutMs`                                           | **хост** (kernel не знает фазу)                              |
-| транспортное состояние `idle/open/closing/closed`                      | kernel                                                       |
-| фаза протокола `handshaking/ready/draining`                            | **хост**                                                     |
-| порядок `hello → welcome → attest → ready`                             | **хост** (`ExclaveSession` инициирует, `HubServer` отвечает) |
-| whitelist сообщений по фазе                                            | **хост**, единая таблица — `packages/tunnel/src/phases.ts`   |
-| диспатч сообщений в операции/события/порты                             | **хост**                                                     |
-| dial / TLS pin / connectGen / reconnect / auto-renew                   | exclave host                                                 |
-| listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                     |
+| Обязанность                                                            | Где                                                              |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| framing, encode/decode сообщения                                       | kernel (поверх `@muzzle/wire`)                                   |
+| atomic write: partial-write, backlog, BYE поверх backlog               | kernel                                                           |
+| keepalive: ping/pong (`ack`/`window` — reserved), `deadWindowMs`       | kernel — **наружу не торчит**                                    |
+| таймауты `closeTimeoutMs` / `deadWindowMs`                             | kernel                                                           |
+| таймаут `handshakeTimeoutMs`                                           | **хост** (kernel не знает фазу)                                  |
+| транспортное состояние `idle/open/closing/closed`                      | kernel                                                           |
+| фаза протокола `handshaking/ready/draining`                            | **хост**                                                         |
+| порядок `hello → welcome → attest → ready`                             | **хост** (`ExclaveSession` инициирует, `HubServer` отвечает)     |
+| проверка сообщений по фазе                                             | **хост**, inline по `ProtocolPhase` (нормативная матрица — ниже) |
+| диспатч сообщений в операции/события/порты                             | **хост**                                                         |
+| dial / TLS pin / connectGen / reconnect / auto-renew                   | exclave host                                                     |
+| listen / fingerprint→exclaveId / auth / slot arbitration / уведомления | hub host                                                         |
 
 Kernel гарантирует ровно три вещи: **framing**, **atomic write** и **keepalive/close**. Всё, что говорит о смысле сообщения, — в хостах.
 
 ## Wire-контракт v2 (kernel view)
 
-Полный реестр и схемы тел — `@muzzle/wire` (Step 1); фазовые таблицы — `packages/tunnel/src/phases.ts` (Step 4), не в кодеке. Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
+Полный реестр и схемы тел — `@muzzle/wire` (Step 1); нормативная матрица фаз и направлений — ниже в этом документе (отдельной TS-таблицы в коде нет). Здесь только то, что ядро обязано знать, чтобы фреймить и не путать плоскости.
 
 Фиксированный хедер — 10 байт, big-endian, в **каждом** кадре:
 
@@ -110,6 +110,75 @@ Kernel гарантирует ровно три вещи: **framing**, **atomic 
 - **Тело** обязательно для всех известных типов: нулевое тело → `bad_frame` (дефолтов у схем нет). Reserved-иды (`ack`/`window`/`rotate`) не имеют entry и приходят как unknown; unknown-типы из диапазона `0x80+` пропускаются по длине, не парсятся.
 - **Kernel-plane тела** — тот же UTF-8 JSON: `ping {ts}`, `pong {ts, echo}`, `bye {code, reason, retryAfterMs?}`. `pong.ts` — собственные часы ответившего, `pong.echo` — `ts` пинга, на который отвечают: по нему отправитель сопоставляет ответ и может посчитать RTT по своим часам. Ядро парсит `bye` жёстко: `code` — из `WireCloseCode` (таблица валидных на проводе кодов живёт в `@muzzle/wire`; `TunnelCloseCode = WireCloseCode | 1006` определён в `types.ts`, и 1006 по проводу не ходит), `reason` — ≤ 1024 байт UTF-8, `retryAfterMs` — необязательное неотрицательное u32.
 - **Маппинг ошибок в close-коды:** `bad_frame`, `bad_version`, `bad_schema`, `unknown_type` → **1002**; `too_large` → **1009**; переполнение inbound-очереди → **1009** (`inbound_overflow`).
+
+### Модель сообщений (`@muzzle/wire`)
+
+Все 18 классов сообщений наследуются от `WireMessageBase` и служат **единственным источником истины** для схемы, дискриминанта и метаданных реестра (`@WireMessage` + `messageFor` выводят `type`, `name`, `maxBody`, `validate` и `ctor` прямо из класса):
+
+- **Конструирование через `WireMessageBase.build`:** `static build<T extends WireMessageBase>(this: new () => T, fields: MessageFields<T>): T` выполняет `Object.assign(new this(), fields)`, где `MessageFields<T> = Omit<T, "type">`. Никаких позиционных аргументов, конструкторов с параметрами или ручных списков полей — все обязательные, опциональные и вложенные поля выводятся из самого класса.
+- **Литеральный `type`:** каждый класс объявляет `readonly type = MESSAGE_TYPE.X` без аннотации (без widening), что сохраняет narrowing union'а.
+- **Симметрия с `decodeFrame`:** `decodeFrame` возвращает **инстансы классов** (`Object.assign(new entry.ctor(), value, { type: entry.type })`), симметрично `build`. `encodeWireMessage` по-прежнему валидирует сообщение через `entry.validate`.
+
+Примеры создания сообщений:
+
+```ts
+Hello.build({
+  min: 2,
+  max: 2,
+  tenant,
+  agentId,
+  instanceId,
+  bootId,
+  nonce,
+  resume: null,
+  capabilities: [],
+  clientTime,
+});
+Welcome.build({
+  version: 2,
+  sessionId,
+  serverNonce,
+  heartbeatMs,
+  ackEvery,
+  trustEpoch,
+  resume: false,
+  limits: { maxBody, maxInflight, opsPerWindow, windowMs, sendWindowBytes, eventWindow },
+  capabilities: [],
+  serverTime,
+});
+ErrorMessage.build({ opId: null, code: "auth_failed", message: "denied", retryable: false });
+EventAck.build({ eventId: 42 });
+```
+
+### Нормативная матрица фаз и направлений (15 domain-сообщений)
+
+Отдельная TS-таблица фаз (`phases.ts` / `phases.test.ts`) удалена: TS-таблица не является кросс-языковой спецификацией для будущих эксклавов на Go/Rust/Python. Нормативной спецификацией служит таблица ниже (заготовка для будущей language-agnostic JSON state machine, когда появятся другие языки). `ProtocolPhase` (`"handshaking" | "ready" | "draining"`) остаётся host-owned типом состояния соединения; enforcement — inline в хостах.
+
+| `type`                   | `direction`   |    `handshaking`     | `ready` |     `draining`     |
+| ------------------------ | ------------- | :------------------: | :-----: | :----------------: |
+| `HELLO` (`0x01`)         | exclave → hub |        allow         |    —    |         —          |
+| `WELCOME` (`0x02`)       | hub → exclave |        allow         |    —    |         —          |
+| `ATTEST` (`0x03`)        | exclave → hub |        allow         |    —    |         —          |
+| `READY` (`0x04`)         | hub → exclave |        allow         |    —    |         —          |
+| `ENROLL` (`0x50`)        | exclave → hub |        allow         |    —    |         —          |
+| `ENROLL_RESULT` (`0x51`) | hub → exclave |        allow         |    —    |         —          |
+| `OP` (`0x10`)            | exclave → hub |          —           |  allow  | allow (tolerance*) |
+| `RESULT` (`0x11`)        | hub → exclave |          —           |  allow  |       allow        |
+| `ERROR` (`0x12`)         | hub → exclave | allow (`opId: null`) |  allow  |       allow        |
+| `EVENT` (`0x20`)         | hub → exclave |          —           |  allow  |       allow        |
+| `EVENT_ACK` (`0x21`)     | exclave → hub |          —           |  allow  |       allow        |
+| `DRAIN` (`0x40`)         | hub → exclave |          —           |  allow  |       allow        |
+| `DRAIN_ACK` (`0x41`)     | exclave → hub |          —           |    —    |       allow        |
+| `RENEW` (`0x52`)         | exclave → hub |          —           |  allow  | allow (tolerance*) |
+| `CERT_NEXT` (`0x53`)     | hub → exclave |          —           |  allow  |       allow        |
+
+Примечания:
+
+- **`DRAIN_ACK`** допустим **только в `draining`**; приход в `ready` — нарушение протокола (`1002`).
+- _*`OP` и `RENEW` в `draining` (tolerance*):_* допустимы на проводе из-за TCP-гонки с `DRAIN`; hub не закрывает соединение `1002`, а отвечает retryable `ERROR { code: "draining", retryable: true }`.
+- **`ERROR`** допустим во всех фазах (`opId: null` в `handshaking` несёт причину отказа до `BYE`).
+- **`EVENT`, `EVENT_ACK`, `RESULT`, `DRAIN`, `CERT_NEXT`** допустимы в `ready` и `draining`; **`ENROLL`, `ENROLL_RESULT`** — только в `handshaking`.
+- **Kernel-plane (`PING`, `PONG`, `BYE`)** обрабатываются ядром до очереди и в матрицу не входят; **reserved (`ACK`, `WINDOW`, `ROTATE`)** отклоняются ядром как `unknown_type` (`1002`), а `0x80–0xFF` пропускаются по длине.
 
 ## Четыре entrypoint'а (B-lite)
 
@@ -153,7 +222,7 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 - **Наружу — шесть членов API:** `send`, `listen`, `state`, `close` — рабочие; `start` и `closed` — вспомогательные. Метода на операцию протокола нет: операция — тип сообщения, роль — у хоста.
 - **У хостов ровно один протокольный метод — `HubServer.drain()`.** Остальное (включая `hello`/`welcome`/`attest`/`ready`, `renew`, ack'и) хост отправляет через `send` или автоматически внутри handshake/dispatch. `drain` существует потому, что только hub владеет фазой и таймером дедлайна.
 - **Транспортный шов симметричен.** `HubListener` отдаёт `AcceptedSocket { socket, attach }`, `ExclaveDialer.dial(signal)` возвращает `ConnectedSocket { socket, attach }`. Хост создаёт `Tunnel`, вызывает `attach(hooks)` и только потом `tunnel.start()`; адаптер обязан не доставлять входящие байты до `attach` (буферизовать). Никакого relay в сессии нет.
-- **`send(message)`, а не набор методов.** Отправитель — хост — знает, какое сообщение шлёт; kernel не должен иметь по методу на каждую операцию протокола. У exclave-хоста тип сужен до `ExclaveOutboundMessage`, так что «отправить `welcome` с эксклава» не компилируется. `send` возвращает `boolean`, потому что «сокет уже мёртв / переполнен backlog» — единственное, что kernel может сообщить отправителю синхронно.
+- **`send(message)`, а не набор методов.** Отправитель — хост — знает, какое сообщение шлёт; kernel не должен иметь по методу на каждую операцию протокола. У exclave-хоста тип сужен до `ExclaveOutboundMessage` (направление проверяется компилятором, без runtime `isOutboundAllowed`), а runtime-гейт в `ExclaveSession.send()` — `state === "connected"`. `send` возвращает `boolean`, потому что «сокет уже мёртв / переполнен backlog» — единственное, что kernel может сообщить отправителю синхронно.
 - **`listen()` — async iterator, а не колбэк.** Один потребитель, `for await`, естественное завершение при close, отсутствие `onMessage`-регистрации и гонки «данные пришли раньше, чем подписались». Второй одновременный потребитель — ошибка программиста.
 - **Close-инфо — через `closed: Promise<TunnelCloseInfo>`.** Кто хочет узнать код и причину — ждёт промис; кто не хочет — не подписывается. Раньше это был `AbortSignal`, который нёс только «закрыто», без кода.
 - **`state` — только транспорт.** Ни `handshaking`, ни `ready`, ни `draining` в ядре нет. Хост, которому нужна фаза, хранит её у себя.
@@ -165,7 +234,7 @@ Root не импортирует Node/Bun и не тянет ни один хо�
 | ----------------------------------------------------------------- | -------------------------------------------------------------- |
 | codec / framing / atomic write / keepalive / close-policy         | shared (kernel), **идентично обеим сторонам**                  |
 | `send` / `listen` / `state` / `close`                             | shared (kernel), **идентично обеим сторонам**                  |
-| фаза протокола и whitelist сообщений                              | хосты                                                          |
+| фаза протокола и inline-проверка сообщений                        | хосты                                                          |
 | порядок handshake (кто инициирует, кто отвечает)                  | хосты                                                          |
 | диспатч сообщений в операции/события/порты                        | хосты                                                          |
 | dial / TLS pin / connectGen / reconnect / auto-renew              | exclave host (`@muzzle/tunnel/exclave`)                        |
@@ -277,6 +346,6 @@ Kernel и хосты резервируют точки расширения дл
 
 **(c) Control-кадр поверх backlog.** Если в backlog нет места под BYE, ядро не ждёт `closeTimeoutMs`, а немедленно terminates: обещание «BYE уйдёт» не должно превращаться в пятисекундное зависание.
 
-**(d) Whitelist — в хостах, не в туннеле.** Единый источник — `packages/tunnel/src/phases.ts`: `MESSAGE_PHASE_RULES` на все domain-сообщения плюс производные per-role `inboundSet`/`outboundSet`. Каждый хост проверяет свой inbound-набор перед диспатчем; сообщение вне таблицы закрывает соединение 1002 силами хоста. `@muzzle/wire` остаётся phase-blind. Kernel по-прежнему отклоняет битые кадры (1002), но не судит о смысле сообщения.
+**(d) Фазы и inline-enforcement — в хостах, не в туннеле.** `ProtocolPhase` (`handshaking` / `ready` / `draining`) — host-owned тип состояния соединения (переносится в `types.ts`); отдельной TS-таблицы фаз нет. Каждый хост проверяет фазу inline в своём `switch`: каждый `case` проверяет допустимую фазу, нарушение или `default` закрывает соединение `1002` силами хоста, а порядок handshake остаётся на флагах хоста (`handshakeStep`/`welcomeSent`/`enrollOnly`). Нормативная матрица сообщений живёт в этом документе. `@muzzle/wire` и kernel остаются phase-blind (kernel по-прежнему отклоняет битые кадры кодом `1002`, не судя о смысле сообщения).
 
 **(e) Тестовый in-memory ByteSocket.** Должен доставлять данные **асинхронно** (через microtask/queue, а не синхронно внутри `write`) и иметь настраиваемый `maxWindowBytes` (сколько байт может принять буфер; сверх того `write` возвращает partial/false). Фиксируем это в дизайне и типах сейчас, реализация — на шаге тестов.

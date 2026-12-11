@@ -910,9 +910,8 @@
       "missing": "opId"
     },
     "expect": {
-      "type": "err",
-      "opId": null,
-      "code": "bad_request"
+      "socketAlive": false,
+      "closeCode": 1006
     }
   },
   {
@@ -924,9 +923,8 @@
       "missing": "method"
     },
     "expect": {
-      "type": "err",
-      "opId": 41,
-      "code": "bad_request"
+      "socketAlive": false,
+      "closeCode": 1006
     }
   },
   {
@@ -938,9 +936,8 @@
       "missing": "params"
     },
     "expect": {
-      "type": "err",
-      "opId": 42,
-      "code": "bad_request"
+      "socketAlive": false,
+      "closeCode": 1006
     }
   },
   {
@@ -975,13 +972,8 @@
       "pad": 131072
     },
     "expect": {
-      "type": "err",
-      "opId": null,
-      "code": "bad_request",
-      "details": {
-        "reason": "too_large",
-        "maxBytes": 131072
-      }
+      "socketAlive": false,
+      "closeCode": 1006
     }
   },
   {

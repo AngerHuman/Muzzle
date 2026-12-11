@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { TLS_SIGALGS_WITH_MLDSA } from "@muzzle/protocol/x509";
+import { MESSAGE_TYPE } from "@muzzle/wire";
 import { TcpApi } from "../../clients/basic/src/api/tcp";
 import { createExclaveSession, type ExclaveSession } from "../../clients/basic/src/exclave/session";
 import { generateSelfSignedCert } from "../src/core/tls";
@@ -8,7 +9,7 @@ import {
   closeCodeForExclave,
   closeTrackedConnections,
   connectExclaveTcp,
-  isType,
+  isMessage,
   type MockExclaveCredentials,
   openExclave,
   type TestContext,
@@ -63,17 +64,23 @@ async function expectRawChannelServesOps(
   server: TestContext,
   credentials: MockExclaveCredentials,
   opId: number,
-  exclaveId: string,
 ): Promise<void> {
   const { connection, welcome } = await openExclave(server, credentials, {
     sigalgs: TLS_SIGALGS_WITH_MLDSA,
   });
   trackConnection(connection);
-  expect(welcome.type).toBe("welcome");
-  expect(welcome.exclaveId).toBe(exclaveId);
-  connection.send({ type: "op", opId, method: "secrets.list", params: {} });
-  const ok = await connection.waitFor<{ type: string; opId: number; result: unknown }>(
-    (message) => isType(message, "ok") && (message as { opId?: unknown }).opId === opId,
+  expect(welcome.type).toBe(MESSAGE_TYPE.WELCOME);
+  expect(typeof welcome.sessionId).toBe("string");
+  connection.send({
+    type: MESSAGE_TYPE.OP,
+    opId,
+    method: "secrets.list",
+    params: {},
+    deadlineMs: 30_000,
+  });
+  const ok = await connection.waitFor<{ type: number; opId: number; result: unknown }>(
+    (message) =>
+      isMessage(message, MESSAGE_TYPE.RESULT) && (message as { opId?: unknown }).opId === opId,
   );
   expect(Array.isArray((ok.result as { secrets?: unknown }).secrets)).toBe(true);
 }
@@ -136,7 +143,7 @@ describe("all four certificate algorithm combinations carry data", () => {
     test(`raw channel and ExclaveSession serve ops (${name})`, async () => {
       // Separate builds: the raw channel holds the exclave session while open.
       const raw = await server.buildMockExclave();
-      await expectRawChannelServesOps(server, raw.credentials, 100 + index, raw.exclave.id);
+      await expectRawChannelServesOps(server, raw.credentials, 100 + index);
       const sessionBuild = await server.buildMockExclave();
       await expectSessionServesOps(server, sessionBuild.credentials);
     });
@@ -160,15 +167,21 @@ describe("mTLS with an ML-DSA-65 server certificate (Ed25519 exclave client)", (
     const connection = await connectExclaveTcp(pqcServer, built.credentials, { sigalgs: null });
     trackConnection(connection);
     try {
-      connection.send({ type: "op", opId: 31, method: "secrets.list", params: {} });
+      connection.send({
+        type: MESSAGE_TYPE.OP,
+        opId: 31,
+        method: "secrets.list",
+        params: {},
+        deadlineMs: 30_000,
+      });
     } catch {
       // Socket may already be gone — either way no data may come back.
     }
     expect((await connection.closed).code).toBe(1006);
     expect(connection.messages).toEqual([]);
-    await expect(connection.waitFor((message) => isType(message, "welcome"), 300)).rejects.toThrow(
-      /Timed out/,
-    );
+    await expect(
+      connection.waitFor((message) => isMessage(message, MESSAGE_TYPE.WELCOME), 300),
+    ).rejects.toThrow(/Timed out/);
   });
 
   test("multi-pin [Ed25519, ML-DSA-65] (rotation) accepts the server; a wrong-only list is terminal 4402", async () => {
@@ -188,7 +201,7 @@ describe("default certificate algorithm (no overrides)", () => {
     expect(new X509Certificate(built.credentials.clientCert).publicKey.asymmetricKeyType).toBe(
       "ml-dsa-65",
     );
-    await expectRawChannelServesOps(pqcDefault, built.credentials, 200, built.exclave.id);
+    await expectRawChannelServesOps(pqcDefault, built.credentials, 200);
   });
 });
 

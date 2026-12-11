@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSelfSignedCert, pinsHashOfCerts, spkiPinOfPem } from "@muzzle/protocol/x509";
+import {
+  createSelfSignedCert,
+  fingerprintOfPem,
+  pinsHashOfCerts,
+  spkiPinOfPem,
+} from "@muzzle/protocol/x509";
 import { createExclaveSession, type ExclaveSession } from "../../clients/basic/src/exclave/session";
 import { generateSelfSignedCert } from "../src/core/tls";
 import {
@@ -126,9 +131,12 @@ describe("rotation gate: /api/exclaves/rotation-status", () => {
         algorithm: "ml-dsa-65",
       });
       const built = await ctx.buildMockExclave("pins-gate");
-      // A "new generation" binary embedding BOTH certificates.
-      const session = newSession(ctx, built.credentials, [certA, certB.certPem]);
-      await waitFor(() => session.isReady(), 5_000);
+      // A "new generation" binary embedding BOTH certificates: the v2 ATTEST
+      // carries their fingerprints as pins (the v1 client sent a `pins` frame).
+      const { connection } = await openExclave(ctx, built.credentials, {
+        pins: [fingerprintOfPem(certA), fingerprintOfPem(certB.certPem)],
+      });
+      trackConnection(connection);
 
       const hashAB = pinsHashOfCerts([certA, certB.certPem]);
       const hashA = pinsHashOfCerts([certA]);
@@ -311,10 +319,12 @@ describe("server certificate rotation lifecycle (multi-pin + SPKI)", () => {
       await waitFor(() => session.isReady(), 5_000);
       expect(session.isReady()).toBe(true);
 
-      // Rotate: stop the old server, start a new one on the same exclave port with the same DB.
+      // Rotate: stop the old server, start a new one on the same exclave port
+      // with the same DB. `cleanup()` would delete the dir/DB, so stop the
+      // instance and keep the files.
       const tcpPort = first.tcpPort;
       const dbPath = join(first.dir, "muzzle.db");
-      await first.cleanup();
+      await first.instance.stop();
 
       const second = await makeTestServer({
         tlsCertPath: certBPath,
@@ -336,7 +346,9 @@ describe("server certificate rotation lifecycle (multi-pin + SPKI)", () => {
         rmSync(certDir, { recursive: true, force: true });
       }
     } finally {
-      // first.cleanup() already ran inside the test body.
+      // The first server was stopped (not cleaned) inside the body so its DB
+      // could be reused; remove its directory here.
+      rmSync(first.dir, { recursive: true, force: true });
     }
   });
 
