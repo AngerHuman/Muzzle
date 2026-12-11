@@ -61,8 +61,9 @@ ENV MUZZLE_DB_PATH=/app/data/muzzle.db
 ENV MUZZLE_ARTIFACT_DIR=/app/data/artifacts
 ENV MUZZLE_STATIC_DIR=/app/web/dist
 
-# 8081 = HTTP/REST + /ws/admin; 8443 = exclave mTLS TCP channel (muzzle-tcp-v1).
-# No openssl needed: self-signed Ed25519 certs are generated in-process.
+# 8081 = HTTP/REST + /ws/admin; 8443 = exclave mTLS TCP channel (muzzle-tcp-v2).
+# No openssl needed: self-signed ML-DSA-65 certs are generated in-process
+# (MUZZLE_TLS_CERT_ALG can override; see server/src/core/config.ts).
 EXPOSE 8081 8443
 
 CMD ["bun", "server/src/index.ts"]
