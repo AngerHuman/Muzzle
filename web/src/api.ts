@@ -11,6 +11,8 @@ import type {
   SessionUser,
   SourceKindDescriptor,
   SourceSummary,
+  SudoRequestStatus,
+  SudoRequestsResponse,
   SudoRevokeResponse,
   SudoSigningKeysResponse,
 } from "./shared/types";
@@ -385,4 +387,30 @@ export function revokeExclaveSudo(id: string, killInFlight = true): Promise<Sudo
 /** The Hub's grant-signing keys plus the ready `grant-keys.json` payload. */
 export function fetchSudoSigningKeys(): Promise<SudoSigningKeysResponse> {
   return request<SudoSigningKeysResponse>("/api/sudo/signing-keys");
+}
+
+export interface SudoRequestsQuery {
+  exclaveId?: string;
+  status?: SudoRequestStatus;
+  /** Exclusive opaque cursor: a previous page's `nextBefore`, sent verbatim. */
+  before?: string;
+  limit?: number;
+}
+
+/**
+ * Sudo request history (`GET /api/sudo/requests`), newest first. Paging is
+ * cursor-based: `before` is the opaque `nextBefore` of the previous page, not
+ * an ops_log id. Only set fields are sent; the server applies its own
+ * defaults and validates the rest.
+ */
+export function listSudoRequests(query: SudoRequestsQuery = {}): Promise<SudoRequestsResponse> {
+  const params = new URLSearchParams();
+  if (query.exclaveId) params.set("exclaveId", query.exclaveId);
+  if (query.status) params.set("status", query.status);
+  if (query.before) params.set("before", query.before);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  return request<SudoRequestsResponse>(
+    qs === "" ? "/api/sudo/requests" : `/api/sudo/requests?${qs}`,
+  );
 }

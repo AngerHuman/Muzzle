@@ -1168,6 +1168,49 @@ code {
   box-shadow: none;
 }
 
+/* --- Ops | Sudo tabs ------------------------------------------------------
+   A segmented switcher under the page header. The active tab is styled from
+   `aria-selected`, so the attribute carries the look and can never drift out
+   of sync with the selection. The inset shadow (not a border) keeps the
+   selected and unselected tabs the same size — no layout jump on switch. */
+
+.logs-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.02);
+  width: fit-content;
+  margin-bottom: 12px;
+}
+
+.logs-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.logs-tab:hover {
+  color: var(--text-soft);
+}
+
+.logs-tab[aria-selected="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.logs-tab:focus-visible {
+  outline: 2px solid rgba(200, 247, 90, 0.6);
+  outline-offset: 2px;
+}
+
 .logs-filters {
   display: flex;
   flex-wrap: wrap;
@@ -3804,5 +3847,72 @@ code {
   .sudo-field .sudo-row {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+
+/* --- Sudo requests panel ---------------------------------------------------
+   Everything here is scoped to the sudo table's own classes so nothing
+   reaches the ops table or the detail dialog. The LogsPage tabs that host
+   this panel arrive in a later wave; these classes stand alone. */
+
+/* Commands run long; the badge clips and the title carries the full text. */
+.sudo-table .col-command {
+  max-width: 340px;
+}
+
+.sudo-table .col-command .token-badge {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+/* The clipped args preview: exclave-supplied mono text, quieter than the
+   badge, allowed to wrap inside the cell instead of widening the column. */
+.sudo-args {
+  margin-left: 7px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/* The outcome cell's tones: a signal is amber, exit 0 green, any other exit
+   red. Same palette as the status pills, without the pill chrome. */
+.sudo-signal {
+  color: var(--warn);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.sudo-exit--ok {
+  color: var(--green);
+}
+
+.sudo-exit--err {
+  color: var(--danger);
+}
+
+/* Byte counts stay on one line; the truncated tag rides after them. */
+.sudo-table .col-output {
+  white-space: nowrap;
+}
+
+.sudo-truncated-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid rgba(255, 200, 97, 0.2);
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 9px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+@media (max-width: 760px) {
+  /* Narrow: the clipped preview earns its space back — the badge's tooltip
+     still carries the full command and args. */
+  .sudo-table .sudo-args {
+    display: none;
   }
 }

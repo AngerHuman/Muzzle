@@ -5,12 +5,13 @@ import {
   buildExclave,
   fetchHealth,
   fetchSudoSigningKeys,
+  listSudoRequests,
   probeSession,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
 } from "./api";
-import type { SudoSigningKeysResponse } from "./shared/types";
+import type { SudoRequestRecord, SudoSigningKeysResponse } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -153,5 +154,40 @@ describe("sudo endpoints", () => {
     expect(calls[0]?.url).toBe("/api/sudo/signing-keys");
     expect(calls[0]?.init?.method).toBeUndefined();
     expect(calls[0]?.init?.credentials).toBe("include");
+  });
+
+  test("listSudoRequests GETs /api/sudo/requests with only the set filters", async () => {
+    const payload = { requests: [], nextBefore: "eyJjIjoxLCJpIjoifQ" };
+    const calls = mockFetch(() => Response.json(payload));
+    const result = await listSudoRequests({
+      exclaveId: "ex_1",
+      status: "approved",
+      before: "2026-12-12T09:59:00.000Z|sreq_01",
+      limit: 50,
+    });
+    expect(result).toEqual(payload);
+    // The opaque cursor travels verbatim; URLSearchParams does the encoding.
+    expect(calls[0]?.url).toBe(
+      "/api/sudo/requests?exclaveId=ex_1&status=approved" +
+        "&before=2026-12-12T09%3A59%3A00.000Z%7Csreq_01&limit=50",
+    );
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.credentials).toBe("include");
+  });
+
+  test("listSudoRequests sends no parameters for an empty query", async () => {
+    const calls = mockFetch(() => Response.json({ requests: [], nextBefore: null }));
+    const result = await listSudoRequests();
+    expect(result).toEqual({ requests: [], nextBefore: null });
+    expect(calls[0]?.url).toBe("/api/sudo/requests");
+  });
+
+  test("listSudoRequests passes rows and the cursor through untouched", async () => {
+    const row = { id: "sreq_01", command: "uname", status: "approved" } as SudoRequestRecord;
+    const calls = mockFetch(() => Response.json({ requests: [row], nextBefore: null }));
+    const result = await listSudoRequests({ limit: 200 });
+    expect(result.requests).toEqual([row]);
+    expect(result.nextBefore).toBeNull();
+    expect(calls[0]?.url).toBe("/api/sudo/requests?limit=200");
   });
 });

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { apiErrorMessage, listLogs } from "../api";
 import { Button } from "../components/Button";
 import { DateCell, IdentityCell, TokenBadge } from "../components/cells";
 import { type Column, DataTable } from "../components/DataTable";
 import { Panel, PanelError, PanelHead, PanelPadded } from "../components/Panel";
 import { SelectWrap } from "../components/SelectWrap";
+import { SudoRequestsPanel } from "../components/SudoRequestsPanel";
 import { EmptyState, PageHeader, PhasePill } from "../components/Ui";
 import { Icon } from "../icons";
 import { useAdminLive } from "../shared/admin-live";
@@ -29,6 +30,9 @@ const PAGE_LIMIT = 200;
 /** Hard ceiling on kept rows: the history is deep, the browser is not. */
 const MAX_ROWS = 2_000;
 
+/** Which history the page shows: the raw gateway ops stream or sudo lifecycle. */
+type LogTab = "ops" | "sudo";
+
 /** Every filter empty: the honest "show me everything" state. */
 const EMPTY_FILTER: Readonly<LogFilter> = { exclaveId: "", method: "", status: "" };
 
@@ -46,8 +50,15 @@ function matchesFilter(filter: LogFilter, entry: OpLogEntry): boolean {
 }
 
 /**
- * Recent-ops tab: ops an exclave made against the gateway — which exclave,
- * which method, with what params, and the outcome.
+ * Ops and sudo history in one place, behind an `Ops | Sudo` tab switcher:
+ * ops an exclave made against the gateway — which exclave, which method,
+ * with what params, and the outcome — and the sudo elevation lifecycle
+ * (`sudo_requests`) that goes with them.
+ *
+ * The Ops tab stays mounted while Sudo is active (hidden, not unmounted):
+ * its loaded rows and its `logs.watch` tail survive the switch. The Sudo
+ * panel mounts lazily — only while its tab is active — so nothing fetches
+ * for it until an operator asks for it.
  *
  * Reads are REST (`GET /api/logs`, newest first, exclusive `before` cursor),
  * so a page loads and pages even when the socket is down; the admin socket
@@ -68,6 +79,9 @@ export function LogsPage() {
   const live = useAdminLive();
   const exclaves = live.exclaves;
   const phase = live.phase;
+
+  // Default: Ops — the page's original job, and the tab that loads first.
+  const [tab, setTab] = useState<LogTab>("ops");
 
   const [logs, setLogs] = useState<OpLogEntry[] | null>(null);
   const [loading, setLoading] = useState(true);
@@ -274,6 +288,44 @@ export function LogsPage() {
     setError(null);
   }, []);
 
+  // --- Ops | Sudo tabs ------------------------------------------------------
+
+  // The header's Refresh belongs to the active tab. The Sudo panel hands
+  // its own refresh here on mount and takes it back (null) on unmount; the
+  // Ops side keeps its own `refresh`.
+  const sudoRefresh = useRef<(() => void) | null>(null);
+  const handleSudoRefresh = useCallback((refresh: (() => void) | null) => {
+    sudoRefresh.current = refresh;
+  }, []);
+
+  /**
+   * The detail dialog's cross-link: back to the Ops tab, filtered to the
+   * exclave the request came from. `method` stays empty so `sudo.request`,
+   * `sudo.status` and `sudo.report` all appear together, chronologically.
+   */
+  const handleViewExclaveOps = useCallback(
+    (exclaveId: string) => {
+      setTab("ops");
+      changeFilter({ exclaveId, method: "", status: "" });
+    },
+    [changeFilter],
+  );
+
+  const opsTabRef = useRef<HTMLButtonElement | null>(null);
+  const sudoTabRef = useRef<HTMLButtonElement | null>(null);
+
+  /** Arrow keys move the selection — and the focus — between the two tabs. */
+  const handleTabKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const next: LogTab = tab === "ops" ? "sudo" : "ops";
+      setTab(next);
+      (next === "ops" ? opsTabRef : sudoTabRef).current?.focus();
+    },
+    [tab],
+  );
+
   const shown = logs ?? [];
 
   const columns: Column<OpLogEntry>[] = [
@@ -337,112 +389,167 @@ export function LogsPage() {
       <PageHeader
         eyebrow="Activity"
         title="Logs"
-        description="Recent ops requests from exclaves — method, params and outcome; secret (secrets.*) and sudo (sudo.*) ops are visually separated. History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored; params are shown as sent, up to 4 KiB."
+        description="Recent ops requests and sudo elevation history from exclaves. Ops history is kept for 30 days (up to 1 GB) per exclave; secret values and command output are never stored."
         actions={
-          <Button variant="quiet" size="small" icon="refresh" onClick={refresh} disabled={loading}>
+          <Button
+            variant="quiet"
+            size="small"
+            icon="refresh"
+            onClick={tab === "sudo" ? () => sudoRefresh.current?.() : refresh}
+            disabled={tab === "ops" && loading}
+          >
             Refresh
           </Button>
         }
       />
 
-      <Panel>
-        <PanelHead
-          title="Recent ops"
-          count={logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
-          status={
-            <PhasePill
-              phase={phase}
-              connectingTitle="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
-              offlineTitle="The live tail is down; the table keeps the last read and pages still load over REST."
-            />
-          }
-          toolbar
+      <div className="logs-tabs" role="tablist" aria-label="Log views" onKeyDown={handleTabKeyDown}>
+        <button
+          type="button"
+          role="tab"
+          id="logs-tab-ops"
+          ref={opsTabRef}
+          aria-selected={tab === "ops"}
+          aria-controls="logs-panel-ops"
+          className="logs-tab"
+          onClick={() => setTab("ops")}
         >
-          <div className="logs-filters">
-            <SelectWrap
-              iconSize={14}
-              aria-label="Filter by exclave"
-              value={filter.exclaveId}
-              onChange={(event) => changeFilter({ exclaveId: event.target.value })}
-            >
-              <option value="">All exclaves</option>
-              {(exclaves ?? []).map((exclave) => (
-                <option key={exclave.id} value={exclave.id}>
-                  {exclave.name}
-                </option>
-              ))}
-            </SelectWrap>
-            <SelectWrap
-              iconSize={14}
-              aria-label="Filter by method"
-              value={filter.method}
-              onChange={(event) => changeFilter({ method: event.target.value })}
-            >
-              <option value="">All methods</option>
-              {OPS_METHOD_NAMES.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </SelectWrap>
-            <SelectWrap
-              iconSize={14}
-              aria-label="Filter by status"
-              value={filter.status}
-              onChange={(event) => changeFilter({ status: event.target.value as "" | OpLogStatus })}
-            >
-              <option value="">All statuses</option>
-              <option value="ok">ok</option>
-              <option value="err">err</option>
-            </SelectWrap>
-          </div>
-        </PanelHead>
+          Ops
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="logs-tab-sudo"
+          ref={sudoTabRef}
+          aria-selected={tab === "sudo"}
+          aria-controls="logs-panel-sudo"
+          className="logs-tab"
+          onClick={() => setTab("sudo")}
+        >
+          Sudo
+        </button>
+      </div>
 
-        {error ? <PanelError message={error} onRetry={refresh} stale={shown.length > 0} /> : null}
-
-        <DataTable
-          tableClassName="logs-table"
-          columns={columns}
-          rows={shown}
-          rowKey={(entry) => String(entry.id)}
-          rowClassName={(entry) => {
-            const category = logCategory(entry.method);
-            return category === "secrets"
-              ? "log-row--secrets"
-              : category === "sudo"
-                ? "log-row--sudo"
-                : undefined;
-          }}
-          loading={loading && !logs}
-          loadingRows={5}
-          empty={
-            /* With an error the panel above already says what is wrong;
-               claiming "no ops logged" underneath a failure would be two
-               stories at once. */
-            !error ? (
-              <EmptyState
-                icon="clock"
-                title="No ops logged yet"
-                description="When an exclave calls the gateway (secrets.* or sudo.*), the request shows up here."
+      {/* Ops stays mounted while Sudo is active — hidden, not unmounted: its
+          loaded rows and its watch subscription survive the tab switch. */}
+      <div
+        role="tabpanel"
+        id="logs-panel-ops"
+        aria-labelledby="logs-tab-ops"
+        hidden={tab !== "ops"}
+      >
+        <Panel>
+          <PanelHead
+            title="Recent ops"
+            count={logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
+            status={
+              <PhasePill
+                phase={phase}
+                connectingTitle="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
+                offlineTitle="The live tail is down; the table keeps the last read and pages still load over REST."
               />
-            ) : null
-          }
-        />
+            }
+            toolbar
+          >
+            <div className="logs-filters">
+              <SelectWrap
+                iconSize={14}
+                aria-label="Filter by exclave"
+                value={filter.exclaveId}
+                onChange={(event) => changeFilter({ exclaveId: event.target.value })}
+              >
+                <option value="">All exclaves</option>
+                {(exclaves ?? []).map((exclave) => (
+                  <option key={exclave.id} value={exclave.id}>
+                    {exclave.name}
+                  </option>
+                ))}
+              </SelectWrap>
+              <SelectWrap
+                iconSize={14}
+                aria-label="Filter by method"
+                value={filter.method}
+                onChange={(event) => changeFilter({ method: event.target.value })}
+              >
+                <option value="">All methods</option>
+                {OPS_METHOD_NAMES.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </SelectWrap>
+              <SelectWrap
+                iconSize={14}
+                aria-label="Filter by status"
+                value={filter.status}
+                onChange={(event) =>
+                  changeFilter({ status: event.target.value as "" | OpLogStatus })
+                }
+              >
+                <option value="">All statuses</option>
+                <option value="ok">ok</option>
+                <option value="err">err</option>
+              </SelectWrap>
+            </div>
+          </PanelHead>
 
-        {hasMore && shown.length < MAX_ROWS ? (
-          <PanelPadded>
-            <Button
-              variant="quiet"
-              size="small"
-              icon="chevron-down"
-              loading={paging}
-              onClick={loadMore}
-            >
-              {paging ? "Loading…" : "Load older"}
-            </Button>
-          </PanelPadded>
-        ) : null}
-      </Panel>
+          {error ? <PanelError message={error} onRetry={refresh} stale={shown.length > 0} /> : null}
+
+          <DataTable
+            tableClassName="logs-table"
+            columns={columns}
+            rows={shown}
+            rowKey={(entry) => String(entry.id)}
+            rowClassName={(entry) => {
+              const category = logCategory(entry.method);
+              return category === "secrets"
+                ? "log-row--secrets"
+                : category === "sudo"
+                  ? "log-row--sudo"
+                  : undefined;
+            }}
+            loading={loading && !logs}
+            loadingRows={5}
+            empty={
+              /* With an error the panel above already says what is wrong;
+                 claiming "no ops logged" underneath a failure would be two
+                 stories at once. */
+              !error ? (
+                <EmptyState
+                  icon="clock"
+                  title="No ops logged yet"
+                  description="When an exclave calls the gateway (secrets.* or sudo.*), the request shows up here."
+                />
+              ) : null
+            }
+          />
+
+          {hasMore && shown.length < MAX_ROWS ? (
+            <PanelPadded>
+              <Button
+                variant="quiet"
+                size="small"
+                icon="chevron-down"
+                loading={paging}
+                onClick={loadMore}
+              >
+                {paging ? "Loading…" : "Load older"}
+              </Button>
+            </PanelPadded>
+          ) : null}
+        </Panel>
+      </div>
+
+      {/* Sudo mounts lazily: nothing fetches for it until the tab is active,
+          and unmounting it takes its refresh hand-off (and its dialog) with it. */}
+      {tab === "sudo" ? (
+        <div role="tabpanel" id="logs-panel-sudo" aria-labelledby="logs-tab-sudo">
+          <SudoRequestsPanel
+            onViewExclaveOps={handleViewExclaveOps}
+            onRefreshChange={handleSudoRefresh}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
