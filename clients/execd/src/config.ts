@@ -43,6 +43,22 @@ const KID_RE = /^[0-9a-f]{16}$/;
 
 const MAX_PATH_LENGTH = 1024;
 
+// --- defaults for the optional executor.json knobs ------------------------------------
+//
+// The core ceilings have no defaults (a missing one is an operator decision),
+// but these three were added after the v1 config froze: an existing
+// `executor.json` must keep loading, so the loader fills them in. Exported so
+// `runner.ts` resolves the same values for config literals built in tests.
+
+/** Default `TasksMax` for a systemd scope when `executor.json` omits it. */
+export const DEFAULT_MAX_TASKS_PER_EXEC = 256;
+
+/** Default per-scope memory ceiling (512 MiB) when `executor.json` omits it. */
+export const DEFAULT_MAX_MEMORY_BYTES_PER_EXEC = 512 * 1024 * 1024;
+
+/** Root profiles demand a systemd scope unless the operator opts out. */
+export const DEFAULT_REQUIRE_SYSTEMD_SCOPE_FOR_ROOT = true;
+
 /**
  * The rule every `/etc/muzzle/` file must satisfy: a regular file (never a
  * symlink — a symlink could point outside the directory the operator pinned),
@@ -161,10 +177,26 @@ export interface ExecdConfig {
   clockSkewSec: number;
   maxConcurrentExecs: number;
   maxConcurrentPerUid: number;
+  /** Global cap on accepted UDS connections; default 64. */
+  maxConnections?: number;
   defaultTimeoutMs: number;
   maxTimeoutMs: number;
   maxOutputBytes: number;
   useSystemdScope: boolean;
+  /**
+   * `TasksMax` for every systemd scope. Default 256, range 16..4096; the
+   * loader always fills a value in, so the runner can read it unconditionally.
+   */
+  maxTasksPerExec?: number;
+  /**
+   * `MemoryMax` for every systemd scope. Default 512 MiB, range 64 MiB..16 GiB.
+   */
+  maxMemoryBytesPerExec?: number;
+  /**
+   * Fail-closed switch: a `runAsUid: 0` profile refuses (`exec_failed`,
+   * `scope_required`) when no systemd scope is available. Default true.
+   */
+  requireSystemdScopeForRoot?: boolean;
 }
 
 /**
@@ -198,9 +230,12 @@ function requireAllowedUids(record: Record<string, unknown>, path: string): numb
 }
 
 /**
- * Loads and validates `/etc/muzzle/executor.json`. Every field is required —
- * there are no defaults: a missing ceiling is a decision the operator must
- * make, not one the daemon takes silently. The cross-field ceilings
+ * Loads and validates `/etc/muzzle/executor.json`. The core fields are all
+ * required — a missing ceiling is a decision the operator must make, not one
+ * the daemon takes silently; the optional knobs (`maxConnections`,
+ * `maxTasksPerExec`, `maxMemoryBytesPerExec`, `requireSystemdScopeForRoot`)
+ * fall back to the exported defaults when absent and are range-checked when
+ * present. The cross-field ceilings
  * (`maxConcurrentPerUid <= maxConcurrentExecs`, `maxTimeoutMs >=
  * defaultTimeoutMs`) are checked after the ranges, since both values have to
  * exist for them to mean anything. Unknown fields are ignored, so a future
@@ -239,10 +274,30 @@ export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): E
   const clockSkewSec = requireInt(record, path, "clockSkewSec", 0, 60);
   const maxConcurrentExecs = requireInt(record, path, "maxConcurrentExecs", 1, 64);
   const maxConcurrentPerUid = requireInt(record, path, "maxConcurrentPerUid", 1, 64);
+  const maxConnections =
+    record.maxConnections === undefined ? 64 : requireInt(record, path, "maxConnections", 1, 1_024);
   const defaultTimeoutMs = requireInt(record, path, "defaultTimeoutMs", 1_000, 600_000);
   const maxTimeoutMs = requireInt(record, path, "maxTimeoutMs", 1_000, 600_000);
   const maxOutputBytes = requireInt(record, path, "maxOutputBytes", 1_024, 1_048_576);
   const useSystemdScope = requireBoolean(record, path, "useSystemdScope");
+  const maxTasksPerExec =
+    record.maxTasksPerExec === undefined
+      ? DEFAULT_MAX_TASKS_PER_EXEC
+      : requireInt(record, path, "maxTasksPerExec", 16, 4_096);
+  const maxMemoryBytesPerExec =
+    record.maxMemoryBytesPerExec === undefined
+      ? DEFAULT_MAX_MEMORY_BYTES_PER_EXEC
+      : requireInt(
+          record,
+          path,
+          "maxMemoryBytesPerExec",
+          64 * 1024 * 1024,
+          16 * 1024 * 1024 * 1024,
+        );
+  const requireSystemdScopeForRoot =
+    record.requireSystemdScopeForRoot === undefined
+      ? DEFAULT_REQUIRE_SYSTEMD_SCOPE_FOR_ROOT
+      : requireBoolean(record, path, "requireSystemdScopeForRoot");
 
   if (maxConcurrentPerUid > maxConcurrentExecs) {
     throw new ExecdStartupError(
@@ -268,10 +323,14 @@ export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): E
     clockSkewSec,
     maxConcurrentExecs,
     maxConcurrentPerUid,
+    maxConnections,
     defaultTimeoutMs,
     maxTimeoutMs,
     maxOutputBytes,
     useSystemdScope,
+    maxTasksPerExec,
+    maxMemoryBytesPerExec,
+    requireSystemdScopeForRoot,
   };
 }
 

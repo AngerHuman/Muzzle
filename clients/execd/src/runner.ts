@@ -7,6 +7,7 @@ import {
   type Stats,
   statSync,
 } from "node:fs";
+import { dirname } from "node:path";
 import {
   type ExecdErrorCode,
   type ExecdExecResult,
@@ -18,7 +19,12 @@ import {
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
 import { type AuditEvent, type AuditSink, type AuditStatus } from "./audit";
-import { type ExecdConfig, type GrantKeySet } from "./config";
+import {
+  DEFAULT_MAX_MEMORY_BYTES_PER_EXEC,
+  DEFAULT_MAX_TASKS_PER_EXEC,
+  type ExecdConfig,
+  type GrantKeySet,
+} from "./config";
 import { type JtiStore } from "./jti-store";
 import { type LoadedPolicy, type SudoProfile, selectProfile } from "./policy";
 import { verifyGrant } from "./verify";
@@ -33,9 +39,13 @@ import { verifyGrant } from "./verify";
  *
  * Isolation is `systemd-run --scope` when the option AND the config enable
  * it and a real systemd is present; otherwise a detached PGID killed through
- * `process.kill(-pid, ...)`. The residual TOCTOU window between the sha256
- * re-check and `execve` is accepted in v1 (§0.4): the pilot runs one host
- * behind narrow profiles.
+ * `process.kill(-pid, ...)` — and a root profile refuses outright when no
+ * scope is available (`requireSystemdScopeForRoot`). The TOCTOU window
+ * between the sha256 re-check and `execve` is mitigated, not closed: the
+ * binary's whole directory chain must be root-owned and non-writable
+ * (`assertRootOwnedPathChain`), so only a root writer inside the chain can
+ * still swap the file; the full fd-exec fix is TODO v2
+ * (`docs/design/spike-fexecve-result.md`).
  */
 
 /** The one PATH the executor resolves commands through — never `process.env.PATH`. */
@@ -121,6 +131,102 @@ async function sha256File(path: string): Promise<string> {
     );
   }
   return hash.digest("hex");
+}
+
+/**
+ * TOCTOU mitigation without fd-exec (the spike in
+ * `docs/design/spike-fexecve-result.md` §1 specced the full `open(O_PATH)` +
+ * `execveat` fix; this is the cheap half that ships now). Every directory
+ * from `dirname(execPath)` up to and including `/` must be root-owned and
+ * free of the group/world write bits: a user-writable parent would let the
+ * caller swap the binary (or shadow a path component) between the sha256
+ * re-check and `execve`, which is the practical vector for an unprivileged
+ * agent. What remains is only a root writer inside the chain — the residual
+ * window the fd-exec TODO v2 would close completely.
+ *
+ * The caller must have `realpathSync`'d `execPath` already, so the chain is
+ * walked with `statSync` (never `lstat`): every component is resolved, and a
+ * symlinked directory component must not smuggle in an unresolved target.
+ */
+export function assertRootOwnedPathChain(execPath: string): void {
+  let directory = dirname(execPath);
+  for (;;) {
+    let stats: Stats;
+    try {
+      stats = statSync(directory);
+    } catch {
+      throw new RunnerError(
+        "binary_unsafe",
+        `\`${directory}\` on the binary path cannot be stat'd.`,
+        { path: execPath, directory },
+      );
+    }
+    if (!stats.isDirectory() || stats.uid !== 0 || (stats.mode & 0o022) !== 0) {
+      throw new RunnerError("binary_unsafe", "binary path is writable by a non-root user", {
+        path: execPath,
+        directory,
+      });
+    }
+    if (directory === "/") return;
+    directory = dirname(directory);
+  }
+}
+
+/** The pure result of building a `systemd-run --scope` invocation. */
+export interface SystemdScopeSpawn {
+  /** The unit name `systemd-run` gets; `signalTree` appends `.scope` to it. */
+  unitName: string;
+  /** The full argv after the `systemd-run` binary: flags, properties, `--`, payload. */
+  args: string[];
+}
+
+/**
+ * Builds the `systemd-run --scope` argv for one exec. Pure and exported so
+ * the property set (`KillMode` + the P1 ceilings `TasksMax`/`MemoryMax`) and
+ * the unit naming are testable without a spawn; `spawnProcess` is the only
+ * caller. Missing config values fall back to the loader defaults, so a
+ * hand-built `ExecdConfig` literal behaves like a loaded one.
+ *
+ * Why only these properties: on systemd 255+ a scope unit exposes `KillMode`,
+ * `Tasks*`, `Memory*` and `OOM*` — `LimitCORE`/`PrivateTmp` are `[Service]`
+ * properties and `systemd-run --scope` rejects them with "Unknown assignment"
+ * (verified on the pilot host). The transient-service mode that does accept
+ * them was measured worse for this runner: after a `systemctl kill` the
+ * `--wait` wrapper exits 0 instead of forwarding the payload's 143, which
+ * would flatten every cancelled exec to a success in the result and the audit
+ * line. Core dumps and `/tmp` privacy therefore stay host-managed for now.
+ */
+export function systemdScopeArgs(
+  payload: SudoGrantPayload,
+  env: Record<string, string>,
+  config: Pick<ExecdConfig, "maxTasksPerExec" | "maxMemoryBytesPerExec">,
+): SystemdScopeSpawn {
+  // The full jti, not a prefix: two concurrent execs must never share a unit
+  // name (a shared name makes systemctl kill reach the wrong process).
+  const unitName = `muzzle-exec-${payload.jti.replaceAll("-", "")}`;
+  return {
+    unitName,
+    args: [
+      // `--scope` already runs the payload in the foreground and
+      // forwards its stdio; `--pipe`/`--wait` are rejected as
+      // incompatible with `--scope` (verified on systemd 255).
+      "--quiet",
+      "--collect",
+      "--scope",
+      `--unit=${unitName}`,
+      "--property=KillMode=control-group",
+      // P1 resource ceilings: a runaway command is capped by the scope.
+      `--property=TasksMax=${config.maxTasksPerExec ?? DEFAULT_MAX_TASKS_PER_EXEC}`,
+      `--property=MemoryMax=${config.maxMemoryBytesPerExec ?? DEFAULT_MAX_MEMORY_BYTES_PER_EXEC}`,
+      `--working-directory=${payload.cwd}`,
+      `--uid=${payload.runAsUid}`,
+      `--gid=${payload.runAsGid}`,
+      ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
+      "--",
+      payload.execPath,
+      ...payload.argv,
+    ],
+  };
 }
 
 /** One reserved exec slot: who owns it and how to kill its tree. */
@@ -236,6 +342,11 @@ export class Executor {
         { command, execPath },
       );
     }
+    // The file is safe; now the ground it stands on: a user-writable parent
+    // directory would let the caller swap the binary before any grant is
+    // spent (residual root-writer TOCTOU and the fd-exec TODO: see
+    // `assertRootOwnedPathChain`).
+    assertRootOwnedPathChain(execPath);
 
     const binarySha256 = await sha256File(execPath);
 
@@ -430,6 +541,11 @@ export class Executor {
           execPath: payload.execPath,
         });
       }
+      // Same path-chain check as `prepare`: the directories above the binary
+      // must still be root-owned and non-writable — the grant was minted
+      // against a snapshot of the host, and a user-writable parent could have
+      // been made writable (or the file swapped) since.
+      assertRootOwnedPathChain(payload.execPath);
       const actualSha256 = await sha256File(payload.execPath);
       const expected = Buffer.from(payload.binarySha256, "hex");
       const actual = Buffer.from(actualSha256, "hex");
@@ -438,6 +554,21 @@ export class Executor {
           execPath: payload.execPath,
           expected: payload.binarySha256,
           actual: actualSha256,
+        });
+      }
+
+      // Fail-closed for root: without a scope a root command would run
+      // unconflicted — no control-group tree for `systemctl kill`, no
+      // TasksMax/MemoryMax ceilings. Checked before `jti.claim` so a host
+      // that lost systemd refuses without spending the grant: the jti stays
+      // valid for a restart that brings the scope back.
+      if (
+        payload.runAsUid === 0 &&
+        this.config.requireSystemdScopeForRoot !== false &&
+        !this.systemdScopeAvailable()
+      ) {
+        throw new RunnerError("exec_failed", "systemd scope is required for root profiles", {
+          reason: "scope_required",
         });
       }
 
@@ -749,42 +880,22 @@ export class Executor {
       });
 
     if (this.systemdScopeAvailable()) {
-      const unitName = `muzzle-exec-${payload.jti.replaceAll("-", "").slice(0, 8)}`;
+      const { unitName, args } = systemdScopeArgs(payload, env, this.config);
       try {
         const systemdRun = Bun.which("systemd-run", { PATH: FIXED_PATH }) ?? "/usr/bin/systemd-run";
         return {
-          proc: Bun.spawn(
-            [
-              systemdRun,
-              // `--scope` already runs the payload in the foreground and
-              // forwards its stdio; `--pipe`/`--wait` are rejected as
-              // incompatible with `--scope` (verified on systemd 255).
-              "--quiet",
-              "--collect",
-              "--scope",
-              `--unit=${unitName}`,
-              "--property=KillMode=control-group",
-              `--working-directory=${payload.cwd}`,
-              `--uid=${payload.runAsUid}`,
-              `--gid=${payload.runAsGid}`,
-              ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
-              "--",
-              payload.execPath,
-              ...payload.argv,
-            ],
-            {
-              stdin: "ignore",
-              stdout: "pipe",
-              stderr: "pipe",
-              // `systemd-run` only wraps the payload; the payload's environment
-              // is built from `--setenv`. Besides that, `detached: true` makes
-              // `-pid` a real process group, so the PGID fallback in
-              // `signalTree` can reach the wrapper even if `systemctl kill`
-              // fails.
-              env: { PATH: FIXED_PATH },
-              detached: true,
-            },
-          ),
+          proc: Bun.spawn([systemdRun, ...args], {
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+            // `systemd-run` only wraps the payload; the payload's environment
+            // is built from `--setenv`. Besides that, `detached: true` makes
+            // `-pid` a real process group, so the PGID fallback in
+            // `signalTree` can reach the wrapper even if `systemctl kill`
+            // fails.
+            env: { PATH: FIXED_PATH },
+            detached: true,
+          }),
           unitName,
         };
       } catch {

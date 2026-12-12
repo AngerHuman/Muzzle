@@ -284,7 +284,10 @@ describe("posture states", () => {
 // --- 2. allow sudo switch -------------------------------------------------------------------------------
 
 describe("allow sudo switch", () => {
-  test("success PATCHes {enabled:true} and applies the server's sudo through patchSudo", async () => {
+  test("success PATCHes {enabled:true} and applies only that field through patchSudo", async () => {
+    // The server answers with a full sudo record, but only the mutated field
+    // may reach patchSudo: the record has no revision, so a stale posture in
+    // the response must not roll back a fresher WS frame.
     const resultSudo = sudoState({ enabled: true });
     const { deps, updates, patches } = makeDeps({
       updateExclaveSudo: async (id, patch) => {
@@ -294,11 +297,13 @@ describe("allow sudo switch", () => {
     });
     const { container } = renderSection(exclave({ sudo: sudoState({ enabled: false }) }), deps);
 
+    // Enabling is one click — no confirmation dialog.
     click(".sudo-switch", container);
     await settle();
 
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     expect(updates).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
-    expect(patches).toEqual([{ id: "ex_1", patch: resultSudo }]);
+    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
   });
 
   test("a 409 keeps the switch off, patches nothing and shows the server error", async () => {
@@ -338,6 +343,11 @@ describe("allow sudo switch", () => {
     click(".sudo-switch", container);
     await settle();
 
+    // The destructive close asks for confirmation first.
+    expect(updates).toEqual([]);
+    click('[role="alertdialog"] .button--danger');
+    await settle();
+
     expect(updates).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
   });
 
@@ -361,6 +371,66 @@ describe("allow sudo switch", () => {
     release(exclave({ sudo: sudoState({ enabled: true }) }));
     await settle();
     expect(updates).toHaveLength(1);
+  });
+
+  test("switching off opens a confirmation; cancel leaves the gate on", async () => {
+    const { deps, updates, patches } = makeDeps();
+    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+
+    click(".sudo-switch", container);
+    await settle();
+
+    const dialog = document.querySelector('[role="alertdialog"]');
+    expect(dialog?.textContent).toContain("Turn off sudo?");
+    expect(dialog?.textContent).toContain(
+      "This closes the gate now: pending requests are revoked and any running sudo command is killed. You can enable sudo again later.",
+    );
+    // Nothing flies before the confirmation.
+    expect(updates).toEqual([]);
+    expect(patches).toEqual([]);
+
+    click('[role="alertdialog"] .button--ghost');
+    await settle();
+
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(updates).toEqual([]);
+    expect(patches).toEqual([]);
+    expect(switchButton(container)?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("confirming the close PATCHes {enabled:false} and patches only that field", async () => {
+    const { deps, updates, patches } = makeDeps();
+    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+
+    click(".sudo-switch", container);
+    await settle();
+    click('[role="alertdialog"] .button--danger');
+    await settle();
+
+    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
+    // Per-field patch: not the full sudo record the server answered with.
+    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  test("a failed close keeps the dialog open with the server's wording", async () => {
+    const { deps, patches } = makeDeps({
+      updateExclaveSudo: async () => {
+        throw new ApiError("Hub unreachable", 500);
+      },
+    });
+    const { container } = renderSection(exclave({ sudo: sudoState({ enabled: true }) }), deps);
+
+    click(".sudo-switch", container);
+    await settle();
+    click('[role="alertdialog"] .button--danger');
+    await settle();
+
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(document.querySelector('[role="alertdialog"] .form-error')?.textContent).toContain(
+      "Hub unreachable",
+    );
+    expect(patches).toEqual([]);
   });
 
   test("the refresh button asks for a fresh posture and locks while in flight", async () => {
@@ -408,8 +478,11 @@ describe("allowed binaries", () => {
     await settle();
 
     expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: ["uname", "dpkg", "ls"] } }]);
-    expect(patches).toHaveLength(1);
-    expect(patches[0]?.patch.allowedBins).toEqual(["uname", "dpkg", "ls"]);
+    // Per-field patch: the owned fields plus the corruption repair, never the
+    // full `result.sudo` the server answered with.
+    expect(patches).toEqual([
+      { id: "ex_1", patch: { allowedBins: ["uname", "dpkg", "ls"], allowedBinsCorrupt: false } },
+    ]);
 
     // lastSynced moved with the server truth: a no-change blur is a no-op.
     blurBins(container);
@@ -496,6 +569,55 @@ describe("allowed binaries", () => {
     expect(container.textContent).toContain(
       "Allow all binaries (still capped by host sudo-policy.json).",
     );
+  });
+});
+
+// --- 3b. bins on a degraded gate -----------------------------------------------------------------------
+
+describe("bins on a degraded gate", () => {
+  test("an enabled gate keeps the bins visible and saveable without a ready executor", async () => {
+    const { deps, updates } = makeDeps();
+    const { container } = renderSection(
+      exclave({
+        sudo: sudoState({ enabled: true, posture: posture({ executor: NO_EXECUTOR }) }),
+      }),
+      deps,
+    );
+
+    // The gate is on, the posture degraded: the operator must still see the
+    // list and be able to fix it.
+    expect(binsInput(container)).not.toBeNull();
+
+    type("#sudo-allowed-bins", "dpkg");
+    saveBins(container);
+    await settle();
+
+    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: ["dpkg"] } }]);
+  });
+
+  test("a corrupt list is visible and repairable even when the posture cannot elevate", async () => {
+    const { deps, updates } = makeDeps();
+    const { container } = renderSection(
+      exclave({
+        sudo: sudoState({
+          enabled: false,
+          posture: posture({ executor: NO_EXECUTOR }),
+          allowedBins: [],
+          allowedBinsCorrupt: true,
+        }),
+      }),
+      deps,
+    );
+
+    expect(binsInput(container)).not.toBeNull();
+    expect(container.querySelector(".callout--warn")?.textContent).toContain(
+      "Stored allowed binaries list is corrupt.",
+    );
+
+    // Saving the (empty) list is the repair — no elevatable posture needed.
+    saveBins(container);
+    await settle();
+    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: [] } }]);
   });
 });
 

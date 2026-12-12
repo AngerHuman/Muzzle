@@ -60,6 +60,12 @@ export interface ExecdServerOptions {
   socketPath?: string;
   /** Skip the chown/chmod dance (non-root tests); production never sets it. */
   skipSocketOwnership?: boolean;
+  /**
+   * Test seam for the fail-closed `SO_PEERCRED` check: defaults to the real
+   * `peerCredSupported()` so production behaviour is untouched, but a test can
+   * simulate a platform without peer credentials.
+   */
+  peerCredSupported?: () => boolean;
 }
 
 /** The live server handle; `reload` swaps the key set and policy atomically. */
@@ -88,11 +94,17 @@ async function clearStaleSocket(socketPath: string): Promise<void> {
 
   const alive = await new Promise<boolean>((resolve) => {
     const probe = connect(socketPath);
+    const timer = setTimeout(() => probe.destroy(), 2_000);
+    timer.unref?.();
     probe.once("connect", () => {
+      clearTimeout(timer);
       probe.destroy();
       resolve(true);
     });
-    probe.once("error", () => resolve(false));
+    probe.once("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
   });
   if (alive) {
     throw new Error(`[muzzle-execd] another instance is listening on ${socketPath}.`);
@@ -439,13 +451,17 @@ class RunningServer implements ExecdServer {
  * identity and every `allowedUids` check would be theatre.
  */
 export async function startExecdServer(options: ExecdServerOptions): Promise<ExecdServer> {
-  if (!peerCredSupported()) {
+  const canReadPeerCred = options.peerCredSupported ?? peerCredSupported;
+  if (!canReadPeerCred()) {
     throw new Error("[muzzle-execd] SO_PEERCRED is unavailable; refusing to start.");
   }
 
   const socketPath = options.socketPath ?? options.config.socketPath;
   await clearStaleSocket(socketPath);
   const net = createServer({ allowHalfOpen: false });
+  // Bun's node:net typings omit the option; the runtime honours the property.
+  (net as unknown as { maxConnections: number }).maxConnections =
+    options.config.maxConnections ?? 64;
   const server = new RunningServer(socketPath, options.keys, options.policy, net);
   net.on("connection", (socket: Socket) => {
     server.attach(socket, options);

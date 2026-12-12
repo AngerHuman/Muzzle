@@ -28,7 +28,7 @@ import {
   toSudoRequestRecord,
   updateSudoPolicy,
 } from "./repository";
-import { type ExclaveSudoRow, SudoError, type SudoServiceDeps } from "./types";
+import { type ExclaveSudoRow, SudoError, type SudoRequestRow, type SudoServiceDeps } from "./types";
 
 /**
  * The sudo domain service: the gate verdict, the one-shot grant mint and the
@@ -67,6 +67,14 @@ function isPrimaryKeyViolation(error: unknown): boolean {
   return (
     error instanceof SQLiteError &&
     (error.code === "SQLITE_CONSTRAINT_PRIMARYKEY" || error.errno === 1555)
+  );
+}
+
+/** The `(exclave_id, idempotency_key)` unique index: a concurrent replay. */
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    error instanceof SQLiteError &&
+    (error.code === "SQLITE_CONSTRAINT_UNIQUE" || error.errno === 2067)
   );
 }
 
@@ -160,6 +168,55 @@ export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: n
  * the grant blob persisted, the row broadcast as `sudo.resolved` and the expiry
  * coordinator re-armed.
  */
+/** Replays the stored grant of an idempotent retry, or reports why it cannot. */
+function replayExistingRequest(
+  existing: SudoRequestRow,
+  params: SudoRequestParams,
+  nowMs: number,
+): SudoRequestResult {
+  const argsJson = JSON.stringify(params.args ?? []);
+  const sameParams =
+    existing.host_id === params.hostId &&
+    existing.caller_uid === params.callerUid &&
+    existing.exec_path === params.execPath &&
+    existing.binary_sha256 === params.binarySha256 &&
+    existing.args_json === argsJson &&
+    existing.cwd === params.cwd &&
+    // The profile is signed into the grant, so a replay with a different one
+    // must not ride the old envelope back.
+    (existing.profile ?? null) === (params.profile ?? null);
+  if (!sameParams) {
+    throw new SudoError("bad_request", "idempotency mismatch", {
+      reason: "idempotency_mismatch",
+      requestId: existing.id,
+    });
+  }
+  if (
+    existing.status === "approved" &&
+    existing.grant_payload_b64 !== null &&
+    existing.grant_sig_b64 !== null &&
+    existing.reported_at === null &&
+    existing.grant_expires_at !== null &&
+    nowMs < Date.parse(existing.grant_expires_at)
+  ) {
+    // The same one-shot grant rides back verbatim; no new jti is minted.
+    return {
+      status: "approved",
+      requestId: existing.id,
+      grant: {
+        payloadB64: existing.grant_payload_b64,
+        sigB64: existing.grant_sig_b64,
+      },
+      timeoutMs: existing.timeout_ms,
+      grantExpiresAt: existing.grant_expires_at,
+    };
+  }
+  throw new SudoError("sudo_expired", "grant expired", {
+    reason: "grant_expired",
+    requestId: existing.id,
+  });
+}
+
 export async function handleSudoRequest(
   deps: SudoServiceDeps,
   exclaveId: string,
@@ -189,49 +246,7 @@ export async function handleSudoRequest(
   const idemKey = idempotencyKey ?? params.requestId ?? null;
   if (idemKey !== null) {
     const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
-    if (existing !== undefined) {
-      const argsJson = JSON.stringify(params.args ?? []);
-      const sameParams =
-        existing.host_id === params.hostId &&
-        existing.caller_uid === params.callerUid &&
-        existing.exec_path === params.execPath &&
-        existing.binary_sha256 === params.binarySha256 &&
-        existing.args_json === argsJson &&
-        existing.cwd === params.cwd &&
-        // The profile is signed into the grant, so a replay with a different
-        // one must not ride the old envelope back.
-        (existing.profile ?? null) === (params.profile ?? null);
-      if (!sameParams) {
-        throw new SudoError("bad_request", "idempotency mismatch", {
-          reason: "idempotency_mismatch",
-          requestId: existing.id,
-        });
-      }
-      if (
-        existing.status === "approved" &&
-        existing.grant_payload_b64 !== null &&
-        existing.grant_sig_b64 !== null &&
-        existing.reported_at === null &&
-        existing.grant_expires_at !== null &&
-        nowMs < Date.parse(existing.grant_expires_at)
-      ) {
-        // The same one-shot grant rides back verbatim; no new jti is minted.
-        return {
-          status: "approved",
-          requestId: existing.id,
-          grant: {
-            payloadB64: existing.grant_payload_b64,
-            sigB64: existing.grant_sig_b64,
-          },
-          timeoutMs: existing.timeout_ms,
-          grantExpiresAt: existing.grant_expires_at,
-        };
-      }
-      throw new SudoError("sudo_expired", "grant expired", {
-        reason: "grant_expired",
-        requestId: existing.id,
-      });
-    }
+    if (existing !== undefined) return replayExistingRequest(existing, params, nowMs);
   }
 
   // `sudo_requests.id` is the global PK, so a client-provided requestId must
@@ -323,6 +338,12 @@ export async function handleSudoRequest(
       });
       minted = { envelope, grantExpiresAt };
     } catch (error) {
+      if (isUniqueViolation(error) && idemKey !== null) {
+        // A concurrent retry won the insert between our pre-check and this
+        // one: the idempotent answer is the row it wrote.
+        const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
+        if (existing !== undefined) return replayExistingRequest(existing, params, nowMs);
+      }
       if (!isPrimaryKeyViolation(error)) throw error;
       if (requestedId !== undefined) throw requestIdConflict(requestedId);
       requestId = "";
@@ -495,7 +516,8 @@ interface GateCloseOutcome {
  * The operator/policy half of the gate lifecycle: every mutation that closes
  * the gate (or reshapes its scope) runs the same triple — policy write,
  * grant scrub, pending revoke — on one caller clock, then pushes the
- * `sudo.revoke` nudge and broadcasts the refreshed admin record.
+ * `sudo.revoke` nudge, the final `sudo.state` and broadcasts the refreshed
+ * admin record.
  */
 function closeGateAndBroadcast(
   deps: SudoServiceDeps,
@@ -505,11 +527,18 @@ function closeGateAndBroadcast(
   nowIso: string,
   presence: PresenceSource | undefined,
 ): GateCloseOutcome {
-  updateSudoPolicy(deps.db, exclaveId, patch, nowIso);
+  // Crash-consistency: a half-done revoke would leave an enabled-looking row
+  // with un-scrubbed grants. The three writes share one transaction; the push
+  // stays outside it (it is not transactional).
+  deps.db.transaction(() => {
+    updateSudoPolicy(deps.db, exclaveId, patch, nowIso);
+    if (revoke !== null) {
+      scrubGrantsForExclave(deps.db, exclaveId);
+      revokePendingForExclave(deps.db, exclaveId, nowIso);
+    }
+  })();
   let pushed = false;
   if (revoke !== null) {
-    scrubGrantsForExclave(deps.db, exclaveId);
-    revokePendingForExclave(deps.db, exclaveId, nowIso);
     pushed =
       deps.eventPort.sendEvent(exclaveId, "sudo.revoke", {
         reason: revoke.reason,
@@ -524,6 +553,15 @@ function closeGateAndBroadcast(
       exclaveId,
     });
   }
+  // The live session learns the gate's final state through the event plane:
+  // `Ready.sudoEnabled` is fixed at handshake time, so without this push a
+  // PATCH would only take effect on the next connect. Sent after the revoke
+  // nudge so a client that sees `sudo.revoke` first also sees the closed
+  // state; `sendEvent` answers `null` without a live socket — an honest
+  // no-op, never an error.
+  deps.eventPort.sendEvent(exclaveId, "sudo.state", {
+    enabled: record.sudo?.enabled ?? false,
+  });
   deps.adminEvents.broadcast({ type: "exclave.updated", exclave: record });
   return { record, pushed };
 }
@@ -619,13 +657,19 @@ export function revokeExclaveSudo(
 /**
  * The `4403` cascade hook: the exclave session is already gone, so this is
  * the silent half of the revoke triple — gate closed, grants wiped,
- * pendings `revoked`. No event, no record, no broadcast.
+ * pendings `revoked`. No record, no broadcast; the `sudo.state` sync is
+ * best-effort for a socket that outlives the cascade.
  */
 export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void {
   const nowIso = new Date().toISOString();
-  updateSudoPolicy(deps.db, exclaveId, { enabled: false }, nowIso);
-  scrubGrantsForExclave(deps.db, exclaveId);
-  revokePendingForExclave(deps.db, exclaveId, nowIso);
+  deps.db.transaction(() => {
+    updateSudoPolicy(deps.db, exclaveId, { enabled: false }, nowIso);
+    scrubGrantsForExclave(deps.db, exclaveId);
+    revokePendingForExclave(deps.db, exclaveId, nowIso);
+  })();
+  // Best-effort state sync: a live socket learns the gate is closed; the
+  // usual 4403 case has no session left, and `sendEvent` answers `null`.
+  deps.eventPort.sendEvent(exclaveId, "sudo.state", { enabled: false });
 }
 
 /** One exclave in the rotation-status audit: liveness plus upgrade state. */

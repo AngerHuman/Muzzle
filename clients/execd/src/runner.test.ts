@@ -8,6 +8,8 @@ import {
 } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -27,7 +29,7 @@ import { type AuditEntry, createAuditSink } from "./audit";
 import { type ExecdConfig, type GrantKeySet } from "./config";
 import { JtiStore } from "./jti-store";
 import { type LoadedPolicy, type SudoProfile } from "./policy";
-import { Executor, RunnerError } from "./runner";
+import { assertRootOwnedPathChain, Executor, RunnerError, systemdScopeArgs } from "./runner";
 
 /**
  * The runner pipeline against real binaries: no mocks for spawn, clocks and
@@ -121,6 +123,10 @@ function config(overrides: Partial<ExecdConfig> = {}): ExecdConfig {
     maxTimeoutMs: 10_000,
     maxOutputBytes: 65_536,
     useSystemdScope: false,
+    // Pinned to `false` so the suite is deterministic on root hosts too (the
+    // base profiles run as the test uid); the `scope_required` test opts in
+    // explicitly. The loader default (`true`) is covered in `config.test.ts`.
+    requireSystemdScopeForRoot: false,
     ...overrides,
   };
 }
@@ -194,7 +200,8 @@ function setup(
   const audit = createAuditSink((line) => auditLines.push(line));
   const currentPolicy: LoadedPolicy = {
     policyHash: options.policyHash === undefined ? "b".repeat(64) : options.policyHash,
-    allowedExclaves: null,
+    // Every grant the harness signs rides `ex_test`; an empty list is deny-all.
+    allowedExclaves: ["ex_test"],
     profiles,
     error: null,
   };
@@ -254,6 +261,30 @@ async function expectRunnerError(
     return error;
   }
   throw new Error(`expected a RunnerError with code ${code}`);
+}
+
+/**
+ * True while `pid` still exists. `process.kill(pid, 0)` throws ESRCH once the
+ * child is reaped, so a `false` here proves the process is gone even on a
+ * platform that does not surface `SIGKILL` through `signalCode`.
+ */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The SIGKILL-escalation fixture: `sh` traps SIGTERM to ignore it, and dash
+ * propagates the ignored disposition to `sleep`, so the WHOLE tree survives
+ * SIGTERM — only the `KILL_GRACE_MS` escalation can end it. The `echo $$`
+ * lets the test read the spawned pid and check ESRCH directly.
+ */
+function trapTermScript(pidFile: string): string {
+  return `echo $$ > ${pidFile}; trap "" TERM; sleep 60`;
 }
 
 // --- prepare ---------------------------------------------------------------------------
@@ -476,6 +507,84 @@ describe("Executor.exec", () => {
     await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_changed");
   });
 
+  test("refuses a user-owned binary in a user-writable directory", async () => {
+    // The P1 fixture: a user-owned executable under a mkdtemp parent. The
+    // file check and the path-chain check both answer `binary_unsafe`, and
+    // the refusal lands before `jti.claim`: the retry must refuse identically
+    // instead of spending the grant into `grant_replayed`.
+    const dir = tempDir();
+    const binary = join(dir, "muzzle-user-owned");
+    writeFileSync(binary, "#!/bin/sh\nexit 0\n");
+    chmodSync(binary, 0o755);
+    const harness = setup([testProfile(binary, "user-owned-bin")]);
+    const claim = grantPayload(harness.keys, {
+      execPath: binary,
+      binarySha256: sha256Of(binary),
+      argv: ["hi"],
+    });
+    const envelope = signGrant(claim, harness.keys.privateKey);
+
+    await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+    await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+  });
+
+  testWithBinary("refuses a root-owned binary under a user-writable parent", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    // The substitution vector the path-chain check closes: a root-owned file
+    // (a hardlink shares the inode, so the file check passes) inside a
+    // user-owned 0700 directory. The parent must share the binary's
+    // filesystem; where the link fails (EXDEV) the copy fallback still lands
+    // on `binary_unsafe` through the file check, so only the hardlink path
+    // pins `details.directory`.
+    const parent = realpathSync(mkdtempSync(join(process.cwd(), "muzzle-chain-")));
+    dirs.push(parent);
+    const linked = join(parent, target.command);
+    let viaHardlink = true;
+    try {
+      linkSync(target.execPath, linked);
+    } catch {
+      viaHardlink = false;
+      copyFileSync(target.execPath, linked);
+      chmodSync(linked, 0o755);
+    }
+    const harness = setup([testProfile(linked, "chain-test")]);
+    const claim = grantPayload(harness.keys, {
+      execPath: linked,
+      binarySha256: sha256Of(linked),
+      argv: ["hi"],
+    });
+
+    const error = await expectRunnerError(
+      harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
+      "binary_unsafe",
+    );
+    if (viaHardlink) {
+      expect(error.details).toMatchObject({ directory: parent });
+    }
+  });
+
+  testWithBinary("root profiles fail closed without a systemd scope", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup(
+      [testProfile(target.execPath, "root-test", { runAsUid: 0, runAsGid: 0 })],
+      { configOverrides: { requireSystemdScopeForRoot: true } },
+    );
+    const claim = grantPayload(harness.keys, {
+      execPath: target.execPath,
+      binarySha256: sha256Of(target.execPath),
+      runAsUid: 0,
+      runAsGid: 0,
+    });
+    const envelope = signGrant(claim, harness.keys.privateKey);
+
+    const error = await expectRunnerError(harness.executor.exec(envelope, CALLER), "exec_failed");
+    expect(error.details).toMatchObject({ reason: "scope_required" });
+    // The refusal must not spend the grant: the retry refuses identically
+    // instead of `grant_replayed`.
+    const retry = await expectRunnerError(harness.executor.exec(envelope, CALLER), "exec_failed");
+    expect(retry.details).toMatchObject({ reason: "scope_required" });
+  });
+
   test("refuses a grant minted for another uid (peer_unauthorized)", async () => {
     const harness = setup([]);
     const claim = grantPayload(harness.keys, { callerUid: CALLER_UID + 1 });
@@ -665,5 +774,266 @@ describe("Executor.exec", () => {
     expect(harness.executor.inFlight).toBe(0);
     // Idempotent: a second shutdown resolves instead of double-signalling.
     await harness.executor.shutdown();
+  });
+});
+
+// --- SIGKILL escalation --------------------------------------------------------------------
+
+describe("SIGKILL escalation", () => {
+  /**
+   * The shared shape of the three escalation cases: a child that ignores
+   * SIGTERM, one of timeout / cancel / shutdown, and the proof that the
+   * `KILL_GRACE_MS` timer actually fired. A missing killTimer would leave the
+   * child sleeping forever, so every case must fail loudly (test timeout or
+   * the < 6s bound) rather than pass quietly. The bound is timeout-or-cancel
+   * latency + KILL_GRACE_MS + slack; KILL_GRACE_MS itself stays 3s.
+   */
+  testWithSh(
+    "timeout escalates SIGTERM to SIGKILL and audits `timeout`",
+    async () => {
+      const sh = requireTarget(shTarget, "sh binary");
+      const dir = tempDir();
+      const pidFile = join(dir, "child.pid");
+      const harness = setup([shTestProfile(sh.execPath)]);
+      const claim = grantPayload(harness.keys, {
+        execPath: sh.execPath,
+        binarySha256: sha256Of(sh.execPath),
+        argv: ["-c", trapTermScript(pidFile)],
+        timeoutMs: 1_000,
+      });
+
+      const started = Date.now();
+      const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+
+      expect(Date.now() - started).toBeLessThan(6_000);
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(childPid).toBeGreaterThan(0);
+      // The escalation must be visible: either the kernel reports SIGKILL as
+      // the death signal, or the process is simply gone (ESRCH).
+      expect(result.signal === "SIGKILL" || !processAlive(childPid)).toBe(true);
+      const entry = harness.entries().find((item) => item.event === "timeout");
+      expect(entry?.status).toBe("timeout");
+      expect(entry?.jti).toBe(claim.jti);
+    },
+    10_000,
+  );
+
+  testWithSh(
+    "cancel escalates SIGTERM to SIGKILL against a TERM-ignoring child",
+    async () => {
+      const sh = requireTarget(shTarget, "sh binary");
+      const dir = tempDir();
+      const pidFile = join(dir, "child.pid");
+      const harness = setup([shTestProfile(sh.execPath)]);
+      const claim = grantPayload(harness.keys, {
+        execPath: sh.execPath,
+        binarySha256: sha256Of(sh.execPath),
+        argv: ["-c", trapTermScript(pidFile)],
+        timeoutMs: 10_000,
+      });
+
+      const started = Date.now();
+      const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+      await Bun.sleep(200);
+      expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
+
+      const result = await running;
+      expect(Date.now() - started).toBeLessThan(6_000);
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(childPid).toBeGreaterThan(0);
+      expect(result.signal === "SIGKILL" || !processAlive(childPid)).toBe(true);
+      expect(harness.entries().some((entry) => entry.event === "cancelled")).toBe(true);
+      expect(harness.executor.inFlight).toBe(0);
+    },
+    10_000,
+  );
+
+  testWithSh(
+    "shutdown escalates SIGTERM to SIGKILL against a TERM-ignoring child",
+    async () => {
+      const sh = requireTarget(shTarget, "sh binary");
+      const dir = tempDir();
+      const pidFile = join(dir, "child.pid");
+      const harness = setup([shTestProfile(sh.execPath)]);
+      const claim = grantPayload(harness.keys, {
+        execPath: sh.execPath,
+        binarySha256: sha256Of(sh.execPath),
+        argv: ["-c", trapTermScript(pidFile)],
+        timeoutMs: 10_000,
+      });
+
+      const started = Date.now();
+      const running = harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+      await Bun.sleep(200);
+      await harness.executor.shutdown();
+
+      const result = await running;
+      expect(Date.now() - started).toBeLessThan(6_000);
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(childPid).toBeGreaterThan(0);
+      expect(result.signal === "SIGKILL" || !processAlive(childPid)).toBe(true);
+      expect(harness.executor.inFlight).toBe(0);
+    },
+    10_000,
+  );
+});
+
+// --- global concurrency ceiling --------------------------------------------------------------
+
+describe("Executor.exec concurrency ceilings", () => {
+  testWithSh("the global maxConcurrentExecs refuses another uid while a slot is busy", async () => {
+    const sh = requireTarget(shTarget, "sh binary");
+    // Per-uid allows 2, so the per-uid ceiling would admit a second uid; the
+    // GLOBAL ceiling of 1 must be the one that refuses.
+    const harness = setup([shTestProfile(sh.execPath)], {
+      configOverrides: { maxConcurrentExecs: 1, maxConcurrentPerUid: 2 },
+    });
+    const firstClaim = grantPayload(harness.keys, {
+      execPath: sh.execPath,
+      binarySha256: sha256Of(sh.execPath),
+      argv: ["-c", "sleep 5"],
+      timeoutMs: 10_000,
+    });
+    const first = harness.executor.exec(signGrant(firstClaim, harness.keys.privateKey), CALLER);
+    await Bun.sleep(200); // let the first call reserve its slot and spawn
+
+    const otherCaller = { uid: CALLER_UID + 1, pid: process.pid };
+    const secondClaim = grantPayload(harness.keys, {
+      callerUid: CALLER_UID + 1,
+      execPath: sh.execPath,
+      binarySha256: sha256Of(sh.execPath),
+      argv: ["-c", "true"],
+    });
+    const secondEnvelope = signGrant(secondClaim, harness.keys.privateKey);
+
+    const error = await expectRunnerError(
+      harness.executor.exec(secondEnvelope, otherCaller),
+      "executor_busy",
+    );
+    // The refusal names the slot ceiling, not the per-uid one.
+    expect(error.message).toContain("slot");
+    expect(harness.executor.inFlight).toBe(1);
+
+    harness.executor.cancel(firstClaim.jti, CALLER_UID);
+    const firstResult = await first;
+    expect(firstResult.signal).not.toBeNull();
+    expect(harness.executor.inFlight).toBe(0);
+
+    // The refused call never spent its jti: with the slot free, the same
+    // envelope runs instead of replaying.
+    const retry = await harness.executor.exec(secondEnvelope, otherCaller);
+    expect(retry.exitCode).toBe(0);
+    expect(harness.executor.inFlight).toBe(0);
+  });
+});
+
+// --- path-chain helper -------------------------------------------------------------------
+
+function chainError(execPath: string): RunnerError {
+  try {
+    assertRootOwnedPathChain(execPath);
+  } catch (error) {
+    if (error instanceof RunnerError) return error;
+    throw error;
+  }
+  throw new Error("expected assertRootOwnedPathChain to refuse");
+}
+
+describe("assertRootOwnedPathChain", () => {
+  testWithBinary("accepts the chain of a real fixed-PATH binary", () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    expect(() => assertRootOwnedPathChain(target.execPath)).not.toThrow();
+  });
+
+  test("refuses a user-owned parent directory (the mkdtemp case)", () => {
+    const dir = tempDir();
+    const binary = join(dir, "muzzle-probe");
+    writeFileSync(binary, "x");
+    chmodSync(binary, 0o755);
+    const error = chainError(binary);
+    expect(error.code).toBe("binary_unsafe");
+    expect(error.details).toMatchObject({ path: binary, directory: dir });
+  });
+
+  test("refuses a root-owned but group/world-writable parent", () => {
+    // The temp root is world-writable on every Linux host (`/tmp` is
+    // root-owned 1777): this pins the write-bit branch independently of the
+    // test uid — the mkdtemp case above fails on ownership first. The file
+    // itself need not exist; only the directories are stat'd.
+    const error = chainError(join(tmpdir(), "muzzle-chain-probe"));
+    expect(error.code).toBe("binary_unsafe");
+    expect(error.details).toMatchObject({ directory: tmpdir() });
+  });
+});
+
+// --- systemd scope argv --------------------------------------------------------------------
+
+describe("systemdScopeArgs", () => {
+  const jti = "0f9c1e2a-3b4c-4d5e-8f60-718293a4b5c6";
+
+  function scopePayload(): SudoGrantPayload {
+    return {
+      v: 1,
+      kid: "k".repeat(16),
+      alg: "ed25519",
+      jti,
+      requestId: "sr_scope_args",
+      exclaveId: "ex_test",
+      hostId: "host_test",
+      callerUid: CALLER_UID,
+      profile: null,
+      execPath: "/usr/bin/uname",
+      binarySha256: "ab".repeat(32),
+      argv: ["-a"],
+      cwd: "/",
+      runAsUid: 0,
+      runAsGid: 0,
+      timeoutMs: 5_000,
+      maxOutputBytes: 65_536,
+      iat: 0,
+      exp: 30,
+    } satisfies SudoGrantPayload;
+  }
+
+  test("pins the P1 ceilings and names the unit after the full jti", () => {
+    const env = { PATH: FIXED_PATH, HOME: "/root", LANG: "C.UTF-8" };
+    const spawn = systemdScopeArgs(scopePayload(), env, {});
+
+    expect(spawn.unitName).toBe(`muzzle-exec-${jti.replaceAll("-", "")}`);
+    expect(spawn.args).toContain("--quiet");
+    expect(spawn.args).toContain("--collect");
+    expect(spawn.args).toContain("--scope");
+    expect(spawn.args).toContain(`--unit=${spawn.unitName}`);
+    expect(spawn.args).toContain("--property=KillMode=control-group");
+    expect(spawn.args).toContain("--property=TasksMax=256");
+    expect(spawn.args).toContain("--property=MemoryMax=536870912");
+    // Scope units expose no `Limit*`/`PrivateTmp` on systemd 255+ (they are
+    // `[Service]` properties; `systemd-run --scope` answers "Unknown
+    // assignment"), so the argv must not carry them. See `systemdScopeArgs`.
+    expect(
+      spawn.args.some(
+        (arg) => arg.startsWith("--property=LimitCORE") || arg.startsWith("--property=PrivateTmp"),
+      ),
+    ).toBe(false);
+    expect(spawn.args).toContain("--working-directory=/");
+    expect(spawn.args).toContain("--uid=0");
+    expect(spawn.args).toContain("--gid=0");
+    expect(spawn.args).toContain(`--setenv=PATH=${FIXED_PATH}`);
+    // The payload rides after `--`, verbatim.
+    const dash = spawn.args.indexOf("--");
+    expect(spawn.args.slice(dash + 1)).toEqual(["/usr/bin/uname", "-a"]);
+  });
+
+  test("honours explicit ceilings from the config", () => {
+    const spawn = systemdScopeArgs(
+      scopePayload(),
+      {},
+      {
+        maxTasksPerExec: 4_096,
+        maxMemoryBytesPerExec: 67_108_864,
+      },
+    );
+    expect(spawn.args).toContain("--property=TasksMax=4096");
+    expect(spawn.args).toContain("--property=MemoryMax=67108864");
   });
 });

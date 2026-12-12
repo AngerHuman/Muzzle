@@ -27,6 +27,7 @@
 import { connect } from "node:net";
 import {
   EXECD_ERROR_CODES,
+  EXECD_PROTOCOL_VERSION,
   type ExecdErrorCode,
   type ExecdExecResult,
   type ExecdOp,
@@ -163,6 +164,10 @@ function malformed(detail: string): ExecdError {
 
 function asProbeResult(value: unknown): ExecdProbeResult | null {
   if (!isRecord(value) || value.available !== true) return null;
+  // A major-version skew would otherwise surface later as malformed_response:
+  // treat an incompatible executor as unavailable so posture says so up front.
+  if (typeof value.version !== "string") return null;
+  if (value.version.split(".")[0] !== EXECD_PROTOCOL_VERSION.split(".")[0]) return null;
   if (!isString(value.version) || !isString(value.os) || !isString(value.arch)) return null;
   if (!isString(value.hostId) || !isNullableString(value.policyHash)) return null;
   if (!isStringArray(value.pinnedGrantKids) || !isSafeInteger(value.callerUid)) return null;

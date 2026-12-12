@@ -62,7 +62,9 @@ function badRequest(message: string): Error {
  * every verdict-shaped error are terminal — a recovery read cannot change them.
  */
 function isRecoverable(error: unknown): boolean {
-  return error instanceof ApiTransportError;
+  // Terminal transport verdicts (4401/4402/4403) carry recoverable=false:
+  // waiting for a session that will never return only delays the real cause.
+  return error instanceof ApiTransportError && error.recoverable !== false;
 }
 
 /**

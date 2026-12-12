@@ -415,6 +415,15 @@ describe("createExecdClient", () => {
     await execd.close();
   });
 
+  test("an executor with a different protocol major reads as unavailable", async () => {
+    const execd = await startFakeExecd((request, socket) => {
+      socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "2.0.0" }));
+    });
+    const client = createExecdClient({ socketPath: execd.socketPath });
+    expect(await client.probe()).toBeNull();
+    await execd.close();
+  });
+
   test("a malformed frame rejects with malformed_response", async () => {
     const execd = await startFakeExecd((_request, socket) => {
       socket.write("not-json\n");

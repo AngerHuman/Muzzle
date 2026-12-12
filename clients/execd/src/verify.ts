@@ -207,6 +207,9 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   if (nowSec >= payload.exp) {
     return refuse("grant_expired", "Grant has expired.", { reason: "exp" });
   }
+  if (payload.exp <= payload.iat) {
+    return refuse("grant_expired", "Grant expires before it was issued.", { reason: "ttl" });
+  }
   if (payload.exp - payload.iat > input.config.maxGrantTtlSec) {
     return refuse("grant_expired", "Grant TTL exceeds the host ceiling.", { reason: "ttl" });
   }
@@ -215,8 +218,7 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   if (input.policy.policyHash === null) {
     return refuse("policy_unavailable", "Host sudo policy is unavailable.");
   }
-  const allowedExclaves = input.policy.allowedExclaves;
-  if (allowedExclaves !== null && !allowedExclaves.includes(payload.exclaveId)) {
+  if (!input.policy.allowedExclaves.includes(payload.exclaveId)) {
     return refuse("policy_denied", "Exclave is not allowed by the host policy.", {
       reason: "exclave",
       exclaveId: payload.exclaveId,

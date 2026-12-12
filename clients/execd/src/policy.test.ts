@@ -97,7 +97,7 @@ describe("loadSudoPolicy", () => {
       const policy = load(file);
       expect(policy.error).not.toBeNull();
       expect(policy.policyHash).toBeNull();
-      expect(policy.allowedExclaves).toBeNull();
+      expect(policy.allowedExclaves).toEqual([]);
       expect(policy.profiles).toEqual([]);
     }
   });
@@ -121,7 +121,7 @@ describe("loadSudoPolicy", () => {
     ).toBeNull();
   });
 
-  test("allowedExclaves: [] stays an explicit deny-all; absent reads as null", () => {
+  test("allowedExclaves: [] and absent both mean deny-all", () => {
     const empty = load(writePolicy(validPolicy({ allowedExclaves: [] })));
     expect(empty.error).toBeNull();
     expect(empty.allowedExclaves).toEqual([]);
@@ -129,7 +129,7 @@ describe("loadSudoPolicy", () => {
     // `undefined` overrides disappear through JSON.stringify: the field absent.
     const absent = load(writePolicy(validPolicy({ allowedExclaves: undefined })));
     expect(absent.error).toBeNull();
-    expect(absent.allowedExclaves).toBeNull();
+    expect(absent.allowedExclaves).toEqual([]);
   });
 
   test("rejects schema violations as whole-file deny-all", () => {
@@ -304,6 +304,52 @@ describe("selectProfile", () => {
       }),
     );
   }
+
+  test("rest rejects a leading-dash tail unless the profile opts in", () => {
+    const strict = load(
+      writePolicy({
+        v: 1,
+        allowedExclaves: ["ex"],
+        profiles: [
+          validProfile({
+            name: "apt",
+            execPath: "/usr/bin/apt-get",
+            argv: [{ literal: "install" }],
+            rest: { regex: "^.*$", maxItems: 4 },
+          }),
+        ],
+      }),
+    );
+    expect(
+      selectProfile(strict, {
+        execPath: "/usr/bin/apt-get",
+        argv: ["install", "-o", "APT::Update::Pre-Invoke=/bin/sh"],
+        cwd: "/",
+      }),
+    ).toBeNull();
+
+    const permissive = load(
+      writePolicy({
+        v: 1,
+        allowedExclaves: ["ex"],
+        profiles: [
+          validProfile({
+            name: "apt",
+            execPath: "/usr/bin/apt-get",
+            argv: [{ literal: "install" }],
+            rest: { regex: "^.*$", maxItems: 4, allowLeadingDash: true },
+          }),
+        ],
+      }),
+    );
+    expect(
+      selectProfile(permissive, {
+        execPath: "/usr/bin/apt-get",
+        argv: ["install", "-o", "x"],
+        cwd: "/",
+      }),
+    ).not.toBeNull();
+  });
 
   test("matches literal, enum and regex rules (regex = full match)", () => {
     const policy = load(

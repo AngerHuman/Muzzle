@@ -1,5 +1,5 @@
 import { sign as cryptoSign, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -20,6 +20,10 @@ const REPO_ROOT = resolve(import.meta.dir, "../..");
 
 export function rootAvailable(): boolean {
   if (process.platform !== "linux") return false;
+  // The root profiles run as uid 0 and fail closed without a systemd scope
+  // (`requireSystemdScopeForRoot`): a host without a real systemd would
+  // refuse every root exec, so the suite skips there instead of failing.
+  if (!existsSync("/run/systemd/system")) return false;
   const probe = Bun.spawnSync(["sudo", "-n", "true"], {
     stdin: "ignore",
     stdout: "ignore",
@@ -122,7 +126,12 @@ export class RootExecd {
       defaultTimeoutMs: 60_000,
       maxTimeoutMs: 600_000,
       maxOutputBytes: 1_048_576,
-      useSystemdScope: false,
+      // The root profiles are `runAsUid: 0` and fail closed without a scope:
+      // `rootAvailable()` already requires a real systemd, so the scope is
+      // there — and the fail-closed switch must not silently opt the suite
+      // out of it.
+      useSystemdScope: true,
+      requireSystemdScopeForRoot: true,
     };
     const uname = Bun.which("uname", { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" }) ?? "/usr/bin/uname";
     const sleep = Bun.which("sleep", { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" }) ?? "/usr/bin/sleep";
