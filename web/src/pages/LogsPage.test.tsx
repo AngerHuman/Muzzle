@@ -967,6 +967,38 @@ describe("LogsPage", () => {
     expect(document.activeElement).toBe(opsTab);
   });
 
+  test("the tabs rove: only the active one is tabbable and names a panel", async () => {
+    stubLogs();
+    const container = await openPage();
+    const opsTab = tabButton(container, "logs-tab-ops");
+    const sudoTab = tabButton(container, "logs-tab-sudo");
+
+    // Ops is active: it is the only tab in the tab order, and only it carries
+    // aria-controls — the inactive Sudo tab's would dangle over a panel that
+    // is not even mounted.
+    expect(opsTab.tabIndex).toBe(0);
+    expect(sudoTab.tabIndex).toBe(-1);
+    expect(opsTab.getAttribute("aria-controls")).toBe("logs-panel-ops");
+    expect(sudoTab.getAttribute("aria-controls")).toBeNull();
+
+    interact(() => sudoTab.click());
+    await settle();
+
+    expect(sudoTab.tabIndex).toBe(0);
+    expect(opsTab.tabIndex).toBe(-1);
+    expect(sudoTab.getAttribute("aria-controls")).toBe("logs-panel-sudo");
+    expect(opsTab.getAttribute("aria-controls")).toBeNull();
+
+    // The roving order follows the arrow keys: the focused tab is the tabbable
+    // one, so Tab lands on the selection, not on a dead neighbour.
+    interact(() => {
+      sudoTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    await settle();
+    expect(opsTab.tabIndex).toBe(0);
+    expect(document.activeElement).toBe(opsTab);
+  });
+
   test("Refresh on the Sudo tab re-reads sudo requests, not the ops log", async () => {
     const stub = stubLogs();
     const container = await openPage();
