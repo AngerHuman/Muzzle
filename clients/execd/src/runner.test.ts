@@ -20,11 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  encodeExecdOk,
-  type ExecdErrorCode,
-  MAX_UDS_RESPONSE_BYTES,
-} from "@muzzle/protocol/execd";
+import { type ExecdErrorCode, encodeExecdOk, MAX_UDS_RESPONSE_BYTES } from "@muzzle/protocol/execd";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
@@ -37,8 +33,8 @@ import { type LoadedPolicy, type SudoProfile } from "./policy";
 import {
   assertRootOwnedPathChain,
   Executor,
+  type ExecutorSeams,
   RunnerError,
-  type RunnerOptions,
   systemdScopeArgs,
 } from "./runner";
 
@@ -95,12 +91,13 @@ const shTarget = findTarget(["sh"]);
  * is slow enough to separate "hashed" from "not hashed" and one hash from
  * two, without mocks. Hosts without one ≥ 20 MiB on the fixed PATH skip.
  */
-const bigTarget = ["dockerd", "containerd", "gh", "docker"]
-  .map((command) => findTarget([command]))
-  .find(
-    (target): target is Target =>
-      target !== null && statSync(target.execPath).size >= 20 * 1024 * 1024,
-  );
+const bigTarget =
+  (["dockerd", "containerd", "gh", "docker"]
+    .map((command) => findTarget([command]))
+    .find(
+      (target): target is Target =>
+        target !== null && statSync(target.execPath).size >= 20 * 1024 * 1024,
+    ) ?? null);
 
 /**
  * A root-owned binary carrying a setuid/setgid bit (F08): where the host has
@@ -237,8 +234,8 @@ function setup(
   options: {
     configOverrides?: Partial<ExecdConfig>;
     policyHash?: string | null;
-    /** Test seams on the `Executor` itself (clock, systemd scope, spawn). */
-    runnerOverrides?: Partial<RunnerOptions>;
+    /** The internal spawn seam (F05); production never sets it. */
+    seams?: ExecutorSeams;
   } = {},
 ): Harness {
   const dir = tempDir();
@@ -254,14 +251,16 @@ function setup(
   };
   const jti = JtiStore.open(join(dir, "jti.db"));
   stores.push(jti);
-  const executor = new Executor({
-    config: config(options.configOverrides),
-    keys: () => keys.keys,
-    policy: () => currentPolicy,
-    jti,
-    audit,
-    ...options.runnerOverrides,
-  });
+  const executor = new Executor(
+    {
+      config: config(options.configOverrides),
+      keys: () => keys.keys,
+      policy: () => currentPolicy,
+      jti,
+      audit,
+    },
+    options.seams,
+  );
   executors.push(executor);
   return {
     keys,
@@ -505,7 +504,10 @@ describe("Executor.prepare", () => {
     // clearly cheaper than the successful (hashing) prepare above (F03).
     const deniedStarted = Date.now();
     await expectRunnerError(
-      harness.executor.prepare({ command: target.command, args: ["x"], profile: "other" }, CALLER_UID),
+      harness.executor.prepare(
+        { command: target.command, args: ["x"], profile: "other" },
+        CALLER_UID,
+      ),
       "policy_denied",
     );
     const deniedMs = Date.now() - deniedStarted;
@@ -516,7 +518,8 @@ describe("Executor.prepare", () => {
   testWithBigBinary("single-flights concurrent prepares of one binary", async () => {
     const target = requireTarget(bigTarget, "big binary");
     const harness = setup([testProfile(target.execPath, "big-test")]);
-    const prepareOnce = () => harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+    const prepareOnce = () =>
+      harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
 
     await prepareOnce(); // warm
 
@@ -563,23 +566,26 @@ describe("setuid/setgid bits", () => {
     expect(result.profile).toBe("setuid-root");
   });
 
-  testWithSetuid("exec refuses the setuid binary for a non-root runAs before spending the jti", async () => {
-    const target = requireTarget(setuidTarget, "setuid binary");
-    const harness = setup([testProfile(target.execPath, "setuid-test")]);
-    const envelope = signGrant(
-      grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["x"],
-      }),
-      harness.keys.privateKey,
-    );
+  testWithSetuid(
+    "exec refuses the setuid binary for a non-root runAs before spending the jti",
+    async () => {
+      const target = requireTarget(setuidTarget, "setuid binary");
+      const harness = setup([testProfile(target.execPath, "setuid-test")]);
+      const envelope = signGrant(
+        grantPayload(harness.keys, {
+          execPath: target.execPath,
+          binarySha256: sha256Of(target.execPath),
+          argv: ["x"],
+        }),
+        harness.keys.privateKey,
+      );
 
-    await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
-    // The refusal lands before `jti.claim`: the retry refuses identically
-    // instead of `grant_replayed`.
-    await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
-  });
+      await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+      // The refusal lands before `jti.claim`: the retry refuses identically
+      // instead of `grant_replayed`.
+      await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+    },
+  );
 });
 
 // --- exec ----------------------------------------------------------------------------
@@ -1038,7 +1044,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
         [testProfile(target.execPath, "root-test", { runAsUid: 0, runAsGid: 0 })],
         {
           configOverrides: { useSystemdScope: true, requireSystemdScopeForRoot: true },
-          runnerOverrides: { spawn: failingSystemdRun },
+          seams: { spawn: failingSystemdRun },
         },
       );
       const claim = grantPayload(harness.keys, {
@@ -1060,7 +1066,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
     const target = requireTarget(echoTarget, "echo binary");
     const harness = setup([testProfile(target.execPath, "echo-test")], {
       configOverrides: { useSystemdScope: true },
-      runnerOverrides: { spawn: failingSystemdRun },
+      seams: { spawn: failingSystemdRun },
     });
     const claim = grantPayload(harness.keys, {
       execPath: target.execPath,

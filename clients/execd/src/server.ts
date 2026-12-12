@@ -58,16 +58,24 @@ export interface ExecdServerOptions {
   audit: AuditSink;
   /** Overrides `config.socketPath` (tests use a temp path). */
   socketPath?: string;
+}
+
+/**
+ * The test-only seams (F05), kept out of `ExecdServerOptions` so the
+ * production options carry no test DI: production calls
+ * `startExecdServer(options)` without a second argument, unit tests pass the
+ * literals here.
+ */
+export interface ExecdServerSeams {
   /** Skip the chown/chmod dance (non-root tests); production never sets it. */
   skipSocketOwnership?: boolean;
   /**
-   * Test seam for the fail-closed `SO_PEERCRED` check: defaults to the real
-   * `peerCredSupported()` so production behaviour is untouched, but a test can
-   * simulate a platform without peer credentials.
+   * Simulate a platform without peer credentials: defaults to the real
+   * `peerCredSupported()`, so production behaviour is untouched.
    */
   peerCredSupported?: () => boolean;
   /**
-   * Test seam for the stale-socket probe: defaults to `connect(socketPath)`.
+   * The stale-socket probe connect; defaults to `connect(socketPath)`.
    * A test can hand back a socket that never reports `connect` or `error`,
    * which is the only way to make the 2 s probe timer fire on a host where
    * every real connect either completes or refuses quickly.
@@ -498,14 +506,17 @@ class RunningServer implements ExecdServer {
  * unavailable (non-Linux or missing libc): without it there is no caller
  * identity and every `allowedUids` check would be theatre.
  */
-export async function startExecdServer(options: ExecdServerOptions): Promise<ExecdServer> {
-  const canReadPeerCred = options.peerCredSupported ?? peerCredSupported;
+export async function startExecdServer(
+  options: ExecdServerOptions,
+  seams: ExecdServerSeams = {},
+): Promise<ExecdServer> {
+  const canReadPeerCred = seams.peerCredSupported ?? peerCredSupported;
   if (!canReadPeerCred()) {
     throw new Error("[muzzle-execd] SO_PEERCRED is unavailable; refusing to start.");
   }
 
   const socketPath = options.socketPath ?? options.config.socketPath;
-  await clearStaleSocket(socketPath, options.probeConnect ?? connect);
+  await clearStaleSocket(socketPath, seams.probeConnect ?? connect);
   const net = createServer({ allowHalfOpen: false });
   // Bun's node:net typings omit the option; the runtime honours the property.
   (net as unknown as { maxConnections: number }).maxConnections =
@@ -523,7 +534,7 @@ export async function startExecdServer(options: ExecdServerOptions): Promise<Exe
     });
   });
 
-  if (!options.skipSocketOwnership) {
+  if (!seams.skipSocketOwnership) {
     try {
       const gid = lookupGroupGid(options.config.socketGroup);
       if (gid === null) {

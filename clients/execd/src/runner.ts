@@ -10,10 +10,9 @@ import {
 import { dirname } from "node:path";
 import {
   type ExecdErrorCode,
-  encodeExecdOk,
-  MAX_UDS_RESPONSE_BYTES,
   type ExecdExecResult,
   type ExecdPrepareResult,
+  MAX_UDS_RESPONSE_BYTES,
 } from "@muzzle/protocol/execd";
 import {
   SUDO_REQUEST_LIMITS,
@@ -312,6 +311,14 @@ export interface RunnerOptions {
   policy: () => LoadedPolicy;
   jti: JtiStore;
   audit: AuditSink;
+}
+
+/**
+ * The test-only seams (F05), kept out of `RunnerOptions` so the production
+ * options carry no test DI: production constructs `new Executor(options)`,
+ * unit tests pass the literals as the second argument.
+ */
+export interface ExecutorSeams {
   /**
    * Test seam for the spawn itself; defaults to `Bun.spawn`. Lets a test make
    * `systemd-run` fail to start, which is the only way to reach the
@@ -338,13 +345,13 @@ export class Executor {
    */
   private readonly preparingHashes = new Map<string, Promise<string>>();
 
-  constructor(options: RunnerOptions) {
+  constructor(options: RunnerOptions, seams: ExecutorSeams = {}) {
     this.config = options.config;
     this.keys = options.keys;
     this.policy = options.policy;
     this.jti = options.jti;
     this.audit = options.audit;
-    this.spawnFn = options.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
+    this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
   }
 
   /** The live number of reserved exec slots (tests, server-side ceiling). */
@@ -670,7 +677,9 @@ export class Executor {
       // never started (F02).
       if (activeEntry.cancelled || this.shutdownPromise !== null) {
         const cancelledDurationMs = Math.max(0, Date.now() - startedAt);
-        const cancelledSha256 = createHash("sha256").update(Buffer.from([0x00])).digest("hex");
+        const cancelledSha256 = createHash("sha256")
+          .update(Buffer.from([0x00]))
+          .digest("hex");
         this.audit.write({
           ts: new Date().toISOString(),
           event: "cancelled",
