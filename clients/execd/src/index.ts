@@ -270,7 +270,6 @@ async function run(options: CliOptions): Promise<number> {
     policy: () => currentPolicy,
     jti,
     audit,
-    useSystemdScope: config.useSystemdScope,
   });
 
   let server: ExecdServer;
