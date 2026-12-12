@@ -6,10 +6,12 @@
  * the same shapes from `@muzzle/protocol/sudo`.
  */
 
+import { MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
+
 // --- enums -------------------------------------------------------------------
 
 /** The OSes an exclave host reports; only `linux` has a sudo elevation path. */
-export const POSTURE_OSES = ["linux", "darwin", "win32"] as const;
+const POSTURE_OSES = ["linux", "darwin", "win32"] as const;
 export type PostureOs = (typeof POSTURE_OSES)[number];
 
 /**
@@ -58,11 +60,14 @@ export const SUDO_GRANT_DOMAIN_PREFIX = "muzzle-sudo-grant-v1\0";
  * Bounds every sudo param and row must satisfy. The server validates against
  * them (clamping `timeoutMs` into range instead of rejecting it); the client
  * reads the same numbers, so a frame can never drift past a cap silently.
+ * The command/arg caps come from the shared vocabulary; the bin-scope caps and
+ * the grant-envelope cap live here because the Hub, the web console and the
+ * executor all enforce them.
  */
 export const SUDO_REQUEST_LIMITS = {
-  maxCommandLength: 1024,
+  maxCommandLength: MAX_COMMAND_LENGTH,
   maxExecPathLength: 1024,
-  maxArgs: 128,
+  maxArgs: MAX_ARGS,
   maxArgLength: 1024,
   maxCwdLength: 1024,
   maxReasonLength: 512,
@@ -74,6 +79,11 @@ export const SUDO_REQUEST_LIMITS = {
   minGrantTtlSec: 5,
   maxGrantTtlSec: 60,
   maxOutputBytes: 1_048_576,
+  /** `allowedBins` caps: at most 64 names, 128 chars each (`"*"` is the wildcard). */
+  maxAllowedBins: 64,
+  maxAllowedBinLength: 128,
+  /** One grant envelope (`payloadB64` + `sigB64`) is a short claim plus a signature. */
+  maxGrantEnvelopeBytes: 16 * 1024,
 } as const;
 
 // --- posture ---------------------------------------------------------------------
