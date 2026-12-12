@@ -112,6 +112,9 @@ for await (const line of readLines(Bun.stdin.stream(), {
 // sockets do not keep the process alive, and wait for the closing BYE to
 // leave the kernel before exiting.
 handler.abortAll("stdin_closed");
-await Promise.race([Promise.allSettled(pendingCalls), Bun.sleep(1_000)]);
+// The grace matches the executor's own SIGTERM→SIGKILL window plus the
+// abort backstop, so a cancelled sudo_exec can still be reaped (and its
+// final result reported) before the process exits.
+await Promise.race([Promise.allSettled(pendingCalls), Bun.sleep(6_000)]);
 await session.stop();
 process.exit(0);

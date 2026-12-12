@@ -19,6 +19,7 @@ import type {
 } from "../exclave/session";
 import {
   Api,
+  ApiTransportError,
   assertValidField,
   type SecretListPaging,
   type SecretSummary,
@@ -51,6 +52,8 @@ export interface TcpApiOptions {
 export class TcpApi extends Api {
   private nextOpId = 1;
   private readonly pending = new Map<number, PendingOp>();
+  /** Waiters registered by `waitForReady`, driven by the single state listener. */
+  private readonly readyWaiters = new Set<(ready: boolean) => void>();
   private readonly timeoutMs: number;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
   private readonly correlator = new SudoDecisionCorrelator();
@@ -66,10 +69,18 @@ export class TcpApi extends Api {
     session.onMessage((answer) => this.handleOpAnswer(answer));
     session.onEvent((event) => this.handleEvent(event));
     session.onStateChange((change) => {
-      if (change.state === "ready") return;
+      if (change.state === "ready") {
+        for (const waiter of Array.from(this.readyWaiters)) waiter(true);
+        this.readyWaiters.clear();
+        return;
+      }
       const reason =
         change.closeCode !== undefined ? `close ${change.closeCode}` : `state=${change.state}`;
       this.rejectAll(`muzzle: exclave session lost (${reason})`);
+      if (change.state === "terminal" || change.state === "closed") {
+        for (const waiter of Array.from(this.readyWaiters)) waiter(false);
+        this.readyWaiters.clear();
+      }
       // A transient drop is not a revoke: revokeListeners stay silent (no
       // revokeEpoch here either) — the running execd command is governed by
       // its timeout/cancel, and `sudo.status` recovery re-reads the grant
@@ -165,24 +176,22 @@ export class TcpApi extends Api {
     if (signal?.aborted === true) return false;
     return new Promise<boolean>((resolve) => {
       let settled = false;
+      const waiter = (ready: boolean): void => finish(ready);
       const finish = (ready: boolean): void => {
         if (settled) return;
         settled = true;
+        this.readyWaiters.delete(waiter);
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         resolve(ready);
-      };
-      // `onStateChange` has no unsubscribe: the settled flag makes a late
-      // transition inert instead of leaking state into a second resolve.
-      const onStateChange = (change: ExclaveSessionStateChange): void => {
-        if (change.state === "ready") finish(true);
-        else if (change.state === "terminal" || change.state === "closed") finish(false);
       };
       const onAbort = (): void => finish(false);
       const timer = setTimeout(() => finish(false), timeoutMs);
       // Never keep the process alive just to time a reconnect wait.
       timer.unref?.();
-      this.session.onStateChange(onStateChange);
+      // The single constructor listener dispatches `ready`/terminal to this
+      // set; no per-call subscription is ever left behind in the session.
+      this.readyWaiters.add(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
       // Close the window between the early check and listener registration.
       if (signal?.aborted === true) finish(false);
@@ -196,7 +205,7 @@ export class TcpApi extends Api {
   ): Promise<Record<string, unknown>> {
     const state = this.session.state();
     if (state !== "ready") {
-      return Promise.reject(new Error(`muzzle: exclave session down (state=${state})`));
+      return Promise.reject(new ApiTransportError(`muzzle: exclave session down (state=${state})`));
     }
 
     // The catalog is static; the advertised capabilities gate each call. An
@@ -248,15 +257,16 @@ export class TcpApi extends Api {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(opId);
-        reject(new Error(`muzzle: op ${method} timed out after ${this.timeoutMs}ms`));
+        reject(new ApiTransportError(`muzzle: op ${method} timed out after ${this.timeoutMs}ms`));
       }, this.timeoutMs);
+      timer.unref?.();
 
       this.pending.set(opId, { resolve, reject, timer });
 
       if (!this.session.send(op)) {
         clearTimeout(timer);
         this.pending.delete(opId);
-        reject(new Error("muzzle: exclave session lost (send failed)"));
+        reject(new ApiTransportError("muzzle: exclave session lost (send failed)"));
       }
     });
   }
@@ -314,7 +324,7 @@ export class TcpApi extends Api {
     for (const [opId, op] of Array.from(this.pending)) {
       this.pending.delete(opId);
       clearTimeout(op.timer);
-      op.reject(new Error(reason));
+      op.reject(new ApiTransportError(reason));
     }
   }
 }
