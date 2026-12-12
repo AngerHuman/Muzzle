@@ -115,6 +115,15 @@ handler.abortAll("stdin_closed");
 // The grace matches the executor's own SIGTERM→SIGKILL window plus the
 // abort backstop, so a cancelled sudo_exec can still be reaped (and its
 // final result reported) before the process exits.
-await Promise.race([Promise.allSettled(pendingCalls), Bun.sleep(6_000)]);
+// F29: `sudo.report` rows are fire-and-forget and outlive the tools/call
+// tasks that spawned them; drain them inside the same window, or the audit
+// row dies with the process while its op is still waiting for the Hub.
+const reportDrains = tools
+  .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
+  .map((tool) => tool.drainPendingReports());
+await Promise.race([
+  Promise.allSettled([Promise.allSettled(pendingCalls), ...reportDrains]),
+  Bun.sleep(6_000),
+]);
 await session.stop();
 process.exit(0);

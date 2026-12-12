@@ -45,6 +45,8 @@ class FakeApi extends Api {
   readonly statusCalls: string[] = [];
   readonly reportCalls: SudoReportParams[] = [];
   readonly readyCalls: number[] = [];
+  /** When set, every `sudoReport` waits for this promise first (F29). */
+  reportGate?: Promise<void>;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
 
   constructor(grant: SudoGrantEnvelope) {
@@ -91,6 +93,7 @@ class FakeApi extends Api {
 
   async sudoReport(params: SudoReportParams): Promise<void> {
     this.reportCalls.push(params);
+    if (this.reportGate !== undefined) await this.reportGate;
     if (this.reportError !== undefined) throw this.reportError;
   }
 
@@ -541,6 +544,31 @@ describe("SudoExecTool", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("sudo.report failed");
     expect(errors[0]).toContain("report lost");
+  });
+
+  test("an in-flight sudo.report stays trackable and drainable (F29)", async () => {
+    const { api, tool } = harness();
+    const gate = Promise.withResolvers<void>();
+    api.reportGate = gate.promise;
+
+    await tool.execute(VALID_INPUT);
+    // The command answered, but its audit row is still on the wire: the
+    // fire-and-forget report must stay trackable, not vanish with the task
+    // (the stdin-EOF shutdown drains exactly this set).
+    expect(api.reportCalls).toHaveLength(1);
+    expect(tool.pendingReportCount).toBe(1);
+
+    let drained = false;
+    const drain = tool.drainPendingReports().then(() => {
+      drained = true;
+    });
+    await Bun.sleep(20);
+    expect(drained).toBe(false);
+
+    gate.resolve();
+    await drain;
+    expect(drained).toBe(true);
+    expect(tool.pendingReportCount).toBe(0);
   });
 
   test("input validation rejects bad shapes before any round-trip", async () => {
