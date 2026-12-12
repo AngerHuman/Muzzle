@@ -261,7 +261,9 @@ describe("loadSudoPolicy", () => {
     expect(mixed.profiles).toEqual([]);
   });
 
-  test("allowUnsafeInterpreter: true lifts the denylist for one profile", () => {
+  test("allowUnsafeInterpreter is a deprecated no-op: the denylist still applies", () => {
+    // The loader ignores unknown keys, so an old policy carrying the removed
+    // flag keeps loading — but the bypass is gone and the file is denied.
     const policy = load(
       writePolicy(
         validPolicy({
@@ -269,16 +271,8 @@ describe("loadSudoPolicy", () => {
         }),
       ),
     );
-    expect(policy.error).toBeNull();
-    expect(policy.profiles).toHaveLength(1);
-    expect(policy.profiles[0]?.execPath).toBe("/bin/bash");
-  });
-
-  test("allowUnsafeInterpreter must be a boolean when present", () => {
-    const policy = load(
-      writePolicy(validPolicy({ profiles: [validProfile({ allowUnsafeInterpreter: "yes" })] })),
-    );
     expect(policy.error).not.toBeNull();
+    expect(policy.profiles).toEqual([]);
   });
 });
 
