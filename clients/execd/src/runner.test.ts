@@ -944,7 +944,9 @@ describe("Executor.exec", () => {
     expect(entry?.profile).toBe("echo-test");
     expect(entry?.execPath).toBe(target.execPath);
     expect(entry?.binarySha256).toBe(sha256Of(target.execPath));
-    expect(entry?.argv).toEqual(["hi"]);
+    // The raw argv stays out of the line: count + digest only (F24).
+    expect(entry?.argvCount).toBe(1);
+    expect(entry?.argvSha256).toBe(createHash("sha256").update("hi").digest("hex"));
     expect(entry?.cwd).toBe("/");
     expect(entry?.exitCode).toBe(0);
     expect(entry?.signal).toBeNull();
@@ -957,6 +959,7 @@ describe("Executor.exec", () => {
     expect(keys).not.toContain("stdout");
     expect(keys).not.toContain("stderr");
     expect(keys).not.toContain("env");
+    expect(keys).not.toContain("argv");
   });
 
   testWithSh(
