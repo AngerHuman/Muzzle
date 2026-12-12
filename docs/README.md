@@ -6,11 +6,18 @@
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | [`../README.md`](../README.md)                       | Project overview: quick start, repository map, commands, terminology                                            |
 | [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md) | **The** wire protocol contract: v2 exclave ↔ hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`) |
+| [`design/sudo-gate.md`](design/sudo-gate.md)         | Sudo Gate v2 design: host root executor, signed one-shot grants, gate states, key rotation                      |
+| [`ops/sudo-execd.md`](ops/sudo-execd.md)             | `muzzle-execd` operator runbook: install, `/etc/muzzle` config, signing-key backup, diagnostics                 |
 | [`cert-rotation.md`](cert-rotation.md)               | Server certificate rotation runbook (multi-pin, rotation gate)                                                  |
 | [`../server/README.md`](../server/README.md)         | Server internals: architecture, config, auth, REST API, WS, SQLite, build                                       |
 | [`../web/README.md`](../web/README.md)               | Web console: pages, API, auth, dev/build                                                                        |
 
-Upcoming `sudo-*` design docs go to `docs/design/`, next to `muzzle-tunnel.md`.
+Design docs live in `docs/design/` next to `muzzle-tunnel.md`; operational
+runbooks live in `docs/ops/` next to `cert-rotation.md`. The `sudo-phase-*.md`
+plans and [`design/spike-fexecve-result.md`](design/spike-fexecve-result.md)
+in `docs/design/` are the phase-by-phase implementation record of the sudo
+feature and the `fexecve`/`systemd-run` spike — read them for history; the
+live behavior is the design doc and the code.
 
 ## Historical / archive
 
@@ -25,9 +32,10 @@ git.
 
 ## Rules
 
-- New design docs go to `docs/design/`; reference material goes to `docs/reference/`
-  (create it if needed).
-- Do **not** create `plan-*` files in the `docs/` root anymore — plans are historical
-  and belong in `docs/archive/`.
+- New design docs go to `docs/design/`; operational runbooks go to
+  `docs/ops/`; reference material goes to `docs/reference/` (create it if
+  needed).
+- Do **not** create `plan-*` files in the `docs/` root anymore — plans are
+  historical and belong in `docs/archive/`.
 - For protocol facts cite `docs/design/muzzle-tunnel.md` + `packages/wire/src` +
   server code — never anything under `docs/archive/`.
