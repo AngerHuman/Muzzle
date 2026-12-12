@@ -65,7 +65,18 @@ const MAX_OUTPUT_BYTES = 1_048_576;
 const MAX_REST_ITEMS = 128;
 
 /** Env keys the dynamic loader would otherwise act on (or re-execute through). */
-const FORBIDDEN_ENV_KEYS = new Set(["BASH_ENV", "ENV", "PYTHONPATH", "PYTHONHOME"]);
+// PATH/HOME/LANG are set by the runner itself; letting a profile override
+// them would silently re-point command lookup or the child's home. LD_* is
+// banned by prefix below (loader injection).
+const FORBIDDEN_ENV_KEYS = new Set([
+  "BASH_ENV",
+  "ENV",
+  "PYTHONPATH",
+  "PYTHONHOME",
+  "PATH",
+  "HOME",
+  "LANG",
+]);
 
 /**
  * Basenames that can never be a sudo binary: shells and interpreters that
@@ -261,8 +272,8 @@ function parseAllowedCwd(raw: unknown, path: string, index: number): string[] {
   }
   const cwds: string[] = [];
   for (const entry of raw as unknown[]) {
-    if (typeof entry !== "string" || !entry.startsWith("/")) {
-      fail(`${where} entries must be absolute paths.`);
+    if (typeof entry !== "string" || !isAbsolutePathWithoutDotDot(entry)) {
+      fail(`${where} entries must be absolute paths without "..".`);
     }
     cwds.push(entry);
   }

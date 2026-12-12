@@ -131,6 +131,45 @@ function log(message: string): void {
   process.stderr.write(`[muzzle-execd] ${message}\n`);
 }
 
+/** The state a SIGHUP produces: reloaded keys/policy plus any journald lines. */
+export interface ReloadResult {
+  keys: GrantKeySet;
+  policy: LoadedPolicy;
+  errors: string[];
+}
+
+/**
+ * Pure SIGHUP decision, extracted so the keep-old / deny-all rules are
+ * testable without a live socket or root:
+ * - broken `grant-keys.json` keeps the previous key set (a typo must not take a
+ *   working host offline);
+ * - a deleted `grant-keys.json` becomes the empty set (explicit deny-all);
+ * - any `sudo-policy.json` problem becomes deny-all via the loader itself.
+ */
+export function reloadState(
+  options: Pick<CliOptions, "keysPath" | "policyPath">,
+  current: { keys: GrantKeySet },
+  loaderOptions?: { enforcePermissions?: boolean },
+): ReloadResult {
+  const errors: string[] = [];
+  let keys = current.keys;
+  try {
+    keys = existsSync(options.keysPath)
+      ? loadGrantKeys(options.keysPath, loaderOptions)
+      : { keys: [], byKid: new Map() };
+  } catch (error) {
+    errors.push(
+      `grant-keys.json rejected, keeping previous keys: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const policy = loadSudoPolicy(options.policyPath, loaderOptions);
+  if (policy.error !== null) {
+    errors.push(`sudo-policy.json unusable, deny-all: ${policy.error}`);
+  }
+  return { keys, policy, errors };
+}
+
 function loadPolicyOrDenyAll(path: string): LoadedPolicy {
   const policy = loadSudoPolicy(path);
   if (policy.error !== null) {
@@ -255,31 +294,29 @@ async function run(options: CliOptions): Promise<number> {
 
   log(`listening on ${server.socketPath} as host ${config.hostId}`);
 
+  // The jti table is append-only between restarts; without this timer it grows
+  // for the lifetime of the daemon. `unref` keeps shutdown independent of it.
+  const pruneTimer = setInterval(() => jti.prune(Date.now()), 5 * 60 * 1000);
+  pruneTimer.unref?.();
+
   const reload = (): void => {
-    try {
-      currentKeys = existsSync(options.keysPath)
-        ? loadGrantKeys(options.keysPath)
-        : { keys: [], byKid: new Map() };
-    } catch (error) {
-      // A typo in grant-keys.json must not take a working host offline: keep
-      // the old keys, shout in journald, and let the operator fix it.
-      log(
-        `SIGHUP: grant-keys.json rejected, keeping previous keys: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    const nextPolicy = loadSudoPolicy(options.policyPath);
-    if (nextPolicy.error !== null) {
-      log(`SIGHUP: sudo-policy.json unusable, deny-all: ${nextPolicy.error}`);
-    }
-    currentPolicy = nextPolicy;
+    const next = reloadState(options, { keys: currentKeys });
+    for (const error of next.errors) log(`SIGHUP: ${error}`);
+    currentKeys = next.keys;
+    currentPolicy = next.policy;
     server.reload(currentKeys, currentPolicy);
     log(
-      `SIGHUP: reloaded ${currentKeys.keys.length} key(s), ${nextPolicy.profiles.length} profile(s)`,
+      `SIGHUP: reloaded ${currentKeys.keys.length} key(s), ${currentPolicy.profiles.length} profile(s)`,
     );
   };
 
+  let stopping = false;
   const shutdown = async (signal: string): Promise<void> => {
+    // SIGTERM followed by SIGINT must not close the database twice.
+    if (stopping) return;
+    stopping = true;
     log(`${signal}: draining`);
+    clearInterval(pruneTimer);
     await server.close();
     await executor.shutdown();
     jti.close();

@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import type { Socket } from "node:net";
 
 /**
  * Linux `SO_PEERCRED` over `bun:ffi`.
@@ -86,4 +87,14 @@ export function readPeerCred(fd: number): PeerCred | null {
   const gid = view.getInt32(8, true);
   if (pid < 0 || uid < 0 || gid < 0) return null;
   return { pid, uid, gid };
+}
+
+/**
+ * Reads the credentials of a node:net socket's accepted fd. Bun exposes the fd
+ * only on the internal handle, so the lookup lives here — the one module that
+ * owns the FFI detail — and fails closed (`null`) when the shape changes.
+ */
+export function readSocketPeerCred(socket: Socket): PeerCred | null {
+  const fd = (socket as unknown as { _handle?: { fd?: number } })._handle?.fd;
+  return typeof fd === "number" ? readPeerCred(fd) : null;
 }

@@ -3,16 +3,16 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
-import type { AuditEntry } from "./audit";
-import type { ExecdConfig, GrantKeySet } from "./config";
-import type { LoadedPolicy } from "./policy";
 import {
   type ExecdErrorFrame,
   type ExecdExecResult,
   type ExecdPrepareResult,
   type ExecdRequest,
-} from "./protocol";
+} from "@muzzle/protocol/execd";
+import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import type { AuditEntry } from "./audit";
+import type { ExecdConfig, GrantKeySet } from "./config";
+import type { LoadedPolicy } from "./policy";
 import { RunnerError } from "./runner";
 import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
 
@@ -341,8 +341,71 @@ describe("execd UDS server", () => {
     const { server, socketPath } = await start();
     await open(socketPath);
     expect(existsSync(socketPath)).toBe(true);
+    expect(server.connectionCount).toBe(1);
     await server.close();
     expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("a disconnected client is forgotten", async () => {
+    if (!linux) return;
+    const { server, socketPath } = await start();
+    const socket = await open(socketPath);
+    await request(socket, { id: 20, op: "probe", params: {} });
+    expect(server.connectionCount).toBe(1);
+    socket.destroy();
+    for (let i = 0; i < 50 && server.connectionCount > 0; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(0);
+  });
+
+  test("starts over a stale socket left by a crash", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // A SIGKILLed listener is the real crash shape: the socket file survives,
+    // nobody answers on it. `server.close()` would unlink the path itself.
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `Bun.listen({ unix: process.argv[1], socket: { data() {}, open() {}, close() {} } });
+         setInterval(() => {}, 1 << 30);`,
+        socketPath,
+      ],
+      { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+    );
+    for (let i = 0; i < 100 && !existsSync(socketPath); i += 1) await Bun.sleep(10);
+    expect(existsSync(socketPath)).toBe(true);
+    child.kill("SIGKILL");
+    await child.exited;
+
+    const server = await startExecdServer({
+      config: config(),
+      keys: keys(),
+      policy: policy(),
+      executor: new StubExecutor(),
+      audit: { write: () => {} },
+      socketPath,
+      skipSocketOwnership: true,
+    });
+    servers.push(server);
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, { id: 21, op: "probe", params: {} });
+    expect(frame).toMatchObject({ id: 21, ok: true });
+  });
+
+  test("refuses to start when another instance is listening", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    await expect(
+      startExecdServer({
+        config: config(),
+        keys: keys(),
+        policy: policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+        skipSocketOwnership: true,
+      }),
+    ).rejects.toThrow("another instance");
   });
 
   test("reload swaps the policy probe reports", async () => {

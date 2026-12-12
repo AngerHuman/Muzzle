@@ -172,6 +172,11 @@ describe("loadSudoPolicy", () => {
       validPolicy({ profiles: [validProfile({ env: { ENV: "/x" } })] }),
       validPolicy({ profiles: [validProfile({ env: { PYTHONPATH: "/x" } })] }),
       validPolicy({ profiles: [validProfile({ env: { PYTHONHOME: "/x" } })] }),
+      // Runner-owned variables: a profile must not re-point lookup or home.
+      validPolicy({ profiles: [validProfile({ allowedCwd: ["/../etc"] })] }),
+      validPolicy({ profiles: [validProfile({ env: { PATH: "/tmp" } })] }),
+      validPolicy({ profiles: [validProfile({ env: { HOME: "/tmp" } })] }),
+      validPolicy({ profiles: [validProfile({ env: { LANG: "x" } })] }),
       validPolicy({ profiles: [validProfile({ env: { lowercase: "x" } })] }),
       validPolicy({ profiles: [validProfile({ env: { X: "y".repeat(4097) } })] }),
       validPolicy({ profiles: [validProfile({ env: { X: 42 } })] }),
