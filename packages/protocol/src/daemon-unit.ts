@@ -8,6 +8,8 @@
  * with a directory no agent group can traverse.
  */
 
+import { DEFAULT_EXECD_SOCKET_PATH } from "./execd";
+
 /** Where the unit belongs on a systemd host. */
 export const EXECD_UNIT_PATH = "/etc/systemd/system/muzzle-execd.service";
 
@@ -103,7 +105,7 @@ export function executorJsonExample(options: ExecdExecutorConfigOptions = {}): s
   const payload = {
     v: 1,
     hostId: options.hostId ?? "host_0194f0c0-1111-7222-8333-444455556666",
-    socketPath: "/run/muzzle/exec.sock",
+    socketPath: DEFAULT_EXECD_SOCKET_PATH,
     socketGroup: "muzzle-sudo",
     jtiDbPath: "/var/lib/muzzle-execd/jti.db",
     allowedUids: options.allowedUids ?? [1000],
