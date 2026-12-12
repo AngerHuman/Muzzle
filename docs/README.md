@@ -19,8 +19,9 @@ for history only, never as current behavior. This includes
 [`archive/protocol-v1.md`](archive/protocol-v1.md) (the removed v1 wire — the live
 contract is [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md)).
 
-`docs/audit/` contains the one-off audit reports (2026-12) that motivated the
-docs cleanup; see `audit/CONSOLIDATED.md` for the summary.
+`docs/audit/` contained the one-off audit reports (2026-12) that motivated the
+docs cleanup; they were removed after the cleanup landed — the history lives in
+git.
 
 ## Rules
 

@@ -379,8 +379,10 @@ WantedBy=multi-user.target
 >   в journald — только размеры/хеши. Редакция root-вывода — TODO, тот же класс,
 >   что `inject_secret` (не containment).
 
-- **Спайк `fexecve`/`execveat` (выполняется в Фазе 2, внедрение — TODO до расширения пилота):**
-  - Отдельный исследовательский скрипт `scripts/spike-fexecve.ts` (или запись результата в `docs/design/spike-fexecve-result.md`): проверить на Linux Bun 1.4.5 два варианта: (a) `open(O_RDONLY|O_NOFOLLOW)` + передача FD без `O_CLOEXEC` в `Bun.spawn(["/proc/self/fd/<N>", ...])` vs (b) минимальный C-shim (~40 строк) с `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` + `close_range`. Зафиксировать артефакт спайка, но не блокировать v1-пилот.
+- **Спайк `fexecve`/`execveat` (выполнен в Фазе 2, внедрение — TODO до расширения пилота):**
+  - Запись результата — в [`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md)
+    (одноразовый исследовательский скрипт удалён после записи, история — в git):
+    проверить на Linux Bun 1.4.5 два варианта: (a) `open(O_RDONLY|O_NOFOLLOW)` + передача FD без `O_CLOEXEC` в `Bun.spawn(["/proc/self/fd/<N>", ...])` vs (b) минимальный C-shim (~40 строк) с `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` + `close_range`. Зафиксировать артефакт спайка, но не блокировать v1-пилот.
 
 ---
 

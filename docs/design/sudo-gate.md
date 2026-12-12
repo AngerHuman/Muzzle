@@ -322,8 +322,8 @@ signingInput = "muzzle-sudo-grant-v1\0" || ascii(payloadB64)
 
 ## 7. Docs prerequisites (audit 2026-12-11)
 
-Три независимых аудита (`Muzzle-worktrees/docs-audit/docs/audit/`, сводка —
-`CONSOLIDATED.md`) нашли ~85 расхождений. Для sudo-доков обязательны:
+Три независимых аудита (отчёты удалены из репо — история в git) нашли ~85
+расхождений. Для sudo-доков обязательны:
 
 1. **Не ссылаться на `docs/protocol-v1.md`.** Он описывает удалённый v1-wire;
    нормативный источник — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.

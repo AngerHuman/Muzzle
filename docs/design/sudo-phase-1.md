@@ -8,7 +8,7 @@
 
 ---
 
-## 0. Ограничения из docs-audit (`CONSOLIDATED.md`), влияющие на Фазу 1
+## 0. Ограничения из docs-audit (2026-12), влияющие на Фазу 1
 
 1. **Никаких ссылок и допущений из `docs/protocol-v1.md`:** только v2 wire (`MZ2\0`, `docs/design/muzzle-tunnel.md`, `packages/wire/src/*`). Фреймов `0x08`/`0x09`/`0x0a` из старого `5b0672f` нет — используются `Attest.posture` (`0x03`), `Ready.sudoEnabled` (`0x04`), `Op`/`OpResult`/`ErrorMessage` (`0x10..0x12`), `Event`/`EventAck` (`0x20..0x21`).
 2. **Лимиты кадров и доставка гранта:**
