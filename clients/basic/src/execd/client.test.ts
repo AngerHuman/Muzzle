@@ -339,6 +339,31 @@ describe("createExecdClient", () => {
     expect((rejected as Error).message).toBe("muzzle: execd: cancelled: aborted before start");
   });
 
+  test("an abort during connect never sends the frame, so the jti stays unspent (F01)", async () => {
+    const execd = await startFakeExecd((request, socket) => {
+      socket.write(okFrame(request.id, EXEC_RESULT));
+    });
+    const client = createExecdClient({ socketPath: execd.socketPath });
+    const controller = new AbortController();
+    // The abort lands while `connect()` is still in flight: the request frame
+    // has not gone out, so neither `exec` nor the cancel side channel may
+    // ride the wire — the root command must not start after its own cancel.
+    const pending = client.exec(GRANT, 30_000, controller.signal);
+    controller.abort();
+
+    let rejected: unknown;
+    try {
+      await pending;
+    } catch (error) {
+      rejected = error;
+    }
+    expect(rejected).toBeInstanceOf(Error);
+    expect((rejected as Error).message).toBe("muzzle: execd: cancelled: no response after abort");
+    // No exec frame, no cancel frame: the grant was never spent.
+    expect(execd.requests).toEqual([]);
+    await execd.close();
+  });
+
   test("an abort sends cancel on a side connection and returns the late result", async () => {
     let resolveExecSeen: () => void = () => {};
     const execSeen = new Promise<void>((resolve) => {

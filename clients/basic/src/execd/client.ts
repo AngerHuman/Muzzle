@@ -172,7 +172,9 @@ class UdsExecdClient implements ExecdClient {
    *
    * `signal`/`onAbort` implement the exec cancellation: the first abort runs
    * `onAbort` (the cancel side channel) and arms the grace timer that
-   * destroys the socket when `muzzle-execd` never answers.
+   * destroys the socket when `muzzle-execd` never answers. An abort before
+   * the request frame went out (F01) instead tears the connection down: the
+   * `exec` must never start after its own `cancel(jti)`.
    */
   private async exchange(
     op: ExecdOp,
@@ -189,6 +191,8 @@ class UdsExecdClient implements ExecdClient {
     let timedOut = false;
     let aborted = false;
     let oversized = false;
+    /** True once the request frame is on the wire — the cancel point (F01). */
+    let written = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const deadlineTimer = setTimeout(() => {
@@ -200,6 +204,14 @@ class UdsExecdClient implements ExecdClient {
     const onAbortEvent = (): void => {
       if (aborted) return;
       aborted = true;
+      if (!written) {
+        // F01: the frame has not gone out, so there is nothing to cancel —
+        // the jti is still unspent. Tear the connection down instead of
+        // firing the cancel side channel; the read loop below observes the
+        // close and classifies the outcome as `aborted`.
+        socket.destroy();
+        return;
+      }
       onAbort?.();
       graceTimer = setTimeout(() => socket.destroy(), this.abortGraceMs);
       graceTimer.unref?.();
@@ -233,7 +245,13 @@ class UdsExecdClient implements ExecdClient {
         socket.once("close", () => reject(new Error("closed")));
       });
 
+      // F01: an abort that landed while `connect()` was in flight already
+      // destroyed the socket — writing now would send the frame after the
+      // cancel, starting the root command the caller had cancelled.
+      if (aborted) return { kind: "aborted" };
+
       const id = this.nextId++;
+      written = true;
       socket.write(`${JSON.stringify({ id, op, params })}\n`);
 
       for await (const line of readLines(socket, {
