@@ -529,10 +529,9 @@ describe("handleSudoRequest", () => {
       ),
     );
     expect(conflict.code).toBe("bad_request");
-    expect(conflict.details).toMatchObject({
-      reason: "request_id_conflict",
-      requestId: "sr_custom",
-    });
+    // Neutral conflict (F48): the machine reason is there, the id is not echoed.
+    expect(conflict.details).toEqual({ reason: "request_id_conflict" });
+    expect(conflict.message).not.toContain("sr_custom");
     expect(harness.broadcasts).toHaveLength(1);
   });
 
@@ -562,10 +561,10 @@ describe("handleSudoRequest", () => {
       ),
     );
     expect(conflict.code).toBe("bad_request");
-    expect(conflict.details).toMatchObject({
-      reason: "request_id_conflict",
-      requestId: "sr_shared",
-    });
+    // The cross-tenant oracle is closed (F48): the foreign exclave probing
+    // "sr_shared" gets the same neutral conflict, no id echo.
+    expect(conflict.details).toEqual({ reason: "request_id_conflict" });
+    expect(conflict.message).not.toContain("sr_shared");
     // ex_2 minted nothing: one row, one broadcast, one arm.
     expect(getSudoRequestForExclave(db, "ex_2", "sr_shared")).toBeUndefined();
     expect(harness.broadcasts).toHaveLength(1);
