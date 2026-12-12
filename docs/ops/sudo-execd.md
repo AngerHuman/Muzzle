@@ -31,8 +31,8 @@ The binary embeds no configuration: every path is a root-owned file under
    sudo usermod -aG muzzle-sudo <agent-user>
    ```
 
-2. **Binary.** Build it anywhere (`bun run build:execd` → `dist/muzzle-execd`)
-   and install:
+2. **Binary.** Build it from the repository root (`bun run build:execd` →
+   `dist/muzzle-execd`) and install:
 
    ```bash
    sudo install -m 0755 -o root -g root dist/muzzle-execd /usr/local/sbin/muzzle-execd
@@ -48,13 +48,22 @@ The binary embeds no configuration: every path is a root-owned file under
 
    ```bash
    sudo /usr/local/sbin/muzzle-execd --check-config   # validates all three files, exits 0 or diagnoses
-   sudo /usr/local/sbin/muzzle-execd --print-unit > /etc/systemd/system/muzzle-execd.service
+   sudo /usr/local/sbin/muzzle-execd --print-unit     # unit + the three /etc/muzzle snippets
+   ```
+
+   `--print-unit` prints the canonical unit followed by the three config
+   snippets, each under a `#`-comment with its target path (the same strings
+   the console's Host-setup block shows — `@muzzle/protocol/daemon-unit` is
+   the single source of truth). Save the `[Unit]…[Install]` block as
+   `/etc/systemd/system/muzzle-execd.service` — the JSON lines after it
+   belong to the config files, not the unit — then:
+
+   ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable --now muzzle-execd
    ```
 
-   `--print-unit` emits the canonical unit (it is the single source of truth
-   shared with the console's Host-setup block, `@muzzle/protocol/daemon-unit`):
+   The unit itself:
    `User=root`, `Group=muzzle-sudo`, `RuntimeDirectory=muzzle` (`0750`),
    `StateDirectory=muzzle-execd` (`0700`), `ConfigurationDirectory=muzzle`
    (`0755`), `ExecReload=/bin/kill -HUP $MAINPID`, `UMask=0027`,
