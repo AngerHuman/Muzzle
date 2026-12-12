@@ -1,8 +1,8 @@
 import { SQLiteError } from "bun:sqlite";
+import type { SudoRotationExclave, SudoRotationStatus } from "@muzzle/protocol/admin";
 import {
   canPostureElevate,
-  type ExclavePosture,
-  parseExclaveSudoState,
+  type ExclaveSudoState,
   SUDO_REQUEST_LIMITS,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
@@ -13,6 +13,7 @@ import {
   type SudoRevokeReason,
   type SudoStatusResult,
 } from "@muzzle/protocol/sudo";
+import { parseExclaveSudoState } from "../../core/sudo-state";
 import { type ExclaveRecord, getExclaveRecord, type PresenceSource } from "../exclaves";
 import {
   createSudoRequest,
@@ -42,16 +43,14 @@ import { type ExclaveSudoRow, SudoError, type SudoRequestRow, type SudoServiceDe
  * rotation-status gate are implemented here.
  */
 
-/** The gate state of one exclave, decoded from its `exclaves` row. */
-export interface SudoGateState {
-  enabled: boolean;
-  policy: SudoPolicy;
-  allowedBins: string[];
+/**
+ * The gate state of one exclave, decoded from its `exclaves` row: the
+ * `ExclaveSudoState` wire projection plus the required corrupt-scope flag the
+ * gate answers `server_error` on.
+ */
+export interface SudoGateState extends ExclaveSudoState {
   /** `sudo_allowed_bins` was not a string array: the gate answers `server_error`. */
   allowedBinsCorrupt: boolean;
-  leaseExpiresAt: string | null;
-  posture: ExclavePosture | null;
-  lastPostureAt: string | null;
 }
 
 /** Attempts to allocate a fresh request id before giving up (PK collisions). */
@@ -88,7 +87,7 @@ function requestIdConflict(requestId: string): SudoError {
 
 /**
  * Decodes the sudo-gate columns of an `exclaves` row through the shared
- * `@muzzle/protocol/sudo` parser. Nothing here throws: a corrupt
+ * `core/sudo-state` decoder. Nothing here throws: a corrupt
  * `sudo_allowed_bins` blob degrades to an empty scope flagged
  * `allowedBinsCorrupt` (the gate answers `server_error` on it), an unknown
  * policy falls back to `always` (the v1 default), and an absent or malformed
@@ -103,15 +102,7 @@ export function parseSudoGateState(row: ExclaveSudoRow): SudoGateState {
     postureJson: row.last_posture_json,
     postureAt: row.last_posture_at,
   });
-  return {
-    enabled: parsed.state.enabled,
-    policy: parsed.state.policy,
-    allowedBins: parsed.state.allowedBins,
-    allowedBinsCorrupt: parsed.allowedBinsCorrupt,
-    leaseExpiresAt: parsed.state.leaseExpiresAt,
-    posture: parsed.state.posture,
-    lastPostureAt: parsed.state.lastPostureAt,
-  };
+  return { ...parsed.state, allowedBinsCorrupt: parsed.allowedBinsCorrupt };
 }
 
 /**
@@ -670,29 +661,6 @@ export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void
   // Best-effort state sync: a live socket learns the gate is closed; the
   // usual 4403 case has no session left, and `sendEvent` answers `null`.
   deps.eventPort.sendEvent(exclaveId, "sudo.state", { enabled: false });
-}
-
-/** One exclave in the rotation-status audit: liveness plus upgrade state. */
-export interface SudoRotationExclave {
-  id: string;
-  lastSeenAt: string | null;
-  /** Never seen (or seen outside the rotation window): it cannot block rotation. */
-  stale: boolean;
-  /** Its executor posture already pins the `expectKid` signing key. */
-  upgraded: boolean;
-}
-
-/**
- * The `GET /api/sudo/rotation-status` answer: whether a key rotation is safe.
- * Every non-revoked, gate-enabled exclave must either be stale (outside the
- * `rotationWindowMs` liveness window, so it cannot run a stale-pin command
- * right now) or already pinned to the `expectKid` key.
- */
-export interface SudoRotationStatus {
-  rotationWindowMs: number;
-  expectKid: string;
-  safeToRotate: boolean;
-  exclaves: SudoRotationExclave[];
 }
 
 /**

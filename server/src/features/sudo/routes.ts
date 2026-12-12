@@ -1,4 +1,9 @@
 import type { Database } from "bun:sqlite";
+import type {
+  SudoRequestsResponse,
+  SudoRevokeResponse,
+  SudoSigningKeysResponse,
+} from "@muzzle/protocol/admin";
 import type { ServerConfig } from "../../core/config";
 import { readJsonObject } from "../../core/http/body";
 import { errorJson, json } from "../../core/http/response";
@@ -65,7 +70,8 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
           await readJsonObject(req, { allowEmpty: true }),
         );
         const result = revokeExclaveSudo(deps.sudo, id, killInFlight, deps.presence);
-        return json({ revoked: true, pushed: result.pushed });
+        const body: SudoRevokeResponse = { revoked: true, pushed: result.pushed };
+        return json(body);
       }),
   });
 
@@ -81,7 +87,8 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
         const last = rows.length === query.limit ? rows.at(-1) : undefined;
         const nextBefore =
           last === undefined ? null : encodeCursor({ createdAt: last.created_at, id: last.id });
-        return json({ requests, nextBefore });
+        const body: SudoRequestsResponse = { requests, nextBefore };
+        return json(body);
       }),
   });
 
@@ -89,11 +96,12 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     GET: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const { signer } = deps.sudo;
-      return json({
+      const body: SudoSigningKeysResponse = {
         active: signer.active,
         staged: signer.staged ?? null,
         grantKeysJson: signer.grantKeysJson(),
-      });
+      };
+      return json(body);
     },
   });
 

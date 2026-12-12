@@ -1,3 +1,4 @@
+import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 
@@ -31,9 +32,6 @@ export interface ConfigInput {
   serverCerts?: string[];
   execdSocketPath?: string;
 }
-
-/** The system-wide `muzzle-execd` socket; the fallback for every input source. */
-const DEFAULT_EXECD_SOCKET_PATH = "/run/muzzle/exec.sock";
 
 /** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
 export interface ServerCertsEnvResult {

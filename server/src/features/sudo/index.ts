@@ -1,60 +1,13 @@
-export type { ExpiryCoordinator } from "./expiry";
+/**
+ * The sudo feature's composition-root API: exactly what `app.ts` wires and
+ * what `server/test/sudo.test.ts` verifies grants with. Everything else is
+ * internal to the feature — a consumer that needs more imports the concrete
+ * module (`./service`, `./repository`, …), never a widened barrel.
+ */
 export { createExpiryCoordinator } from "./expiry";
 export { createSudoOpsHandler } from "./ops";
-export type { SudoPolicyPatch, SudoReport } from "./repository";
-export {
-  createSudoRequest,
-  findSudoRequestByIdempotency,
-  getExclaveSudoRow,
-  getNextSudoDeadlines,
-  getSudoRequestForExclave,
-  listSudoEnabledExclaveRows,
-  listSudoRequestRows,
-  pruneSudoRequests,
-  recordSudoReportAndScrubGrant,
-  revokePendingForExclave,
-  SUDO_REQUESTS_RETENTION_DAYS,
-  scrubExpiredGrants,
-  scrubGrantsForExclave,
-  toSudoRequestRecord,
-  updateSudoPolicy,
-} from "./repository";
-export type { SudoRouteDeps } from "./routes";
+export { pruneSudoRequests } from "./repository";
 export { registerSudoRoutes } from "./routes";
-export type {
-  SudoGateState,
-  SudoRevokeResult,
-  SudoRotationExclave,
-  SudoRotationStatus,
-} from "./service";
-export {
-  evaluateSudoGate,
-  getSudoRotationStatus,
-  handleSudoReport,
-  handleSudoRequest,
-  handleSudoStatus,
-  isExclaveSudoReady,
-  onExclaveRevoked,
-  parseSudoGateState,
-  revokeExclaveSudo,
-  updateExclaveSudoPolicy,
-} from "./service";
-export type { SudoGrantSigner, SudoPublicKeyInfo } from "./signing";
+export { isExclaveSudoReady, onExclaveRevoked } from "./service";
 export { ensureSudoSigningKeys, verifyGrantSignature } from "./signing";
-export type {
-  ExclaveSudoRow,
-  NewSudoRequestRow,
-  SudoErrorCode,
-  SudoRequestRow,
-  SudoServiceDeps,
-} from "./types";
-export { SudoError } from "./types";
-export type { SudoRequestsQuery, ValidatedPolicyPatch } from "./validation";
-export {
-  parseRequestsQuery,
-  validatePolicyPatch,
-  validateRevokeBody,
-  validateSudoReportParams,
-  validateSudoRequestParams,
-  validateSudoStatusParams,
-} from "./validation";
+export type { SudoServiceDeps } from "./types";

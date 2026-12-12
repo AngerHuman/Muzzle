@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import type { SudoSigningKeysResponse } from "@muzzle/protocol/admin";
 import { ExecdError } from "../clients/basic/src/execd/client";
-import type { SudoSigningKeysResponse } from "../web/src/shared/types";
 import { RootExecd, readServerSigningKey, rootAvailable, signTestGrant } from "./helpers/execd";
 import { McpProcess } from "./helpers/mcp";
 import { type BuiltExclave, E2eServer } from "./helpers/server";

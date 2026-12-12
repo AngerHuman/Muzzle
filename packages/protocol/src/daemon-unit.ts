@@ -8,6 +8,8 @@
  * with a directory no agent group can traverse.
  */
 
+import { DEFAULT_EXECD_SOCKET_PATH } from "./execd";
+
 /** Where the unit belongs on a systemd host. */
 export const EXECD_UNIT_PATH = "/etc/systemd/system/muzzle-execd.service";
 
@@ -80,17 +82,32 @@ export interface ExecdGrantKey {
   pubPem: string;
 }
 
+export interface GrantKeysJsonOptions {
+  /**
+   * Append the trailing newline of the on-disk file format (default `true`).
+   * REST callers (`GET /api/sudo/signing-keys` → `grantKeysJson`) pass
+   * `false`: the public field carries the JSON without the newline, and a
+   * refactor that lets the `\n` leak into the REST payload breaks the
+   * characterization test, not the operators.
+   */
+  trailingNewline?: boolean;
+}
+
 /**
  * `/etc/muzzle/grant-keys.json`. Order is preserved so an operator can keep
  * `[old, new]` during the two-step rotation; comments are impossible in JSON,
  * so the README carries the explanation.
  */
-export function grantKeysJson(keys: readonly ExecdGrantKey[]): string {
+export function grantKeysJson(
+  keys: readonly ExecdGrantKey[],
+  options: GrantKeysJsonOptions = {},
+): string {
   const payload = {
     v: 1,
     keys: keys.map((key) => ({ kid: key.kid, alg: key.alg, pubPem: key.pubPem })),
   };
-  return `${JSON.stringify(payload, null, 2)}\n`;
+  const json = JSON.stringify(payload, null, 2);
+  return options.trailingNewline === false ? json : `${json}\n`;
 }
 
 export interface ExecdExecutorConfigOptions {
@@ -103,7 +120,7 @@ export function executorJsonExample(options: ExecdExecutorConfigOptions = {}): s
   const payload = {
     v: 1,
     hostId: options.hostId ?? "host_0194f0c0-1111-7222-8333-444455556666",
-    socketPath: "/run/muzzle/exec.sock",
+    socketPath: DEFAULT_EXECD_SOCKET_PATH,
     socketGroup: "muzzle-sudo",
     jtiDbPath: "/var/lib/muzzle-execd/jti.db",
     allowedUids: options.allowedUids ?? [1000],

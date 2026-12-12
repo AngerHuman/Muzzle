@@ -1,10 +1,11 @@
 /**
  * The admin wire contract: the record shapes the server produces over REST and
  * the admin WS, plus the admin event union. The web console and the tests pin
- * both sides to these shapes; the runtime guards live in the web (a record
- * crossing the wire is checked before it may touch page state).
+ * both sides to these shapes; wire-crossing guards live next to their types
+ * (see `isSudoRequestsResponse`) or in the web (a record crossing the wire is
+ * checked before it may touch page state).
  */
-import { type ExclaveSudoState, type SudoRequestRecord } from "./sudo";
+import { type ExclaveSudoState, type SudoGrantAlg, type SudoRequestRecord } from "./sudo";
 import {
   type BuildTarget,
   type OpLogStatus,
@@ -361,3 +362,76 @@ export type AdminEvent =
       reqId?: AdminReqId;
     }
   | { type: "pong"; ts: number | null; serverTime: string };
+
+// --- sudo gate REST ---------------------------------------------------------------------
+
+/** One grant-signing public key, as served by `GET /api/sudo/signing-keys`. */
+export interface SudoPublicKeyInfo {
+  /** First 16 hex chars of `sha256(spkiDer)` — what exclave postures pin. */
+  kid: string;
+  /** Signature algorithm the key actually produces (truthful after drift). */
+  alg: SudoGrantAlg;
+  /** SPKI PEM of the public key. */
+  pubPem: string;
+  /** Full 64-hex `sha256` of the SPKI DER. */
+  spkiSha256: string;
+}
+
+/** The `GET /api/sudo/signing-keys` answer: the active/staged key pair plus the keys file. */
+export interface SudoSigningKeysResponse {
+  active: SudoPublicKeyInfo;
+  /** Present but null when no rotation key is staged. */
+  staged: SudoPublicKeyInfo | null;
+  /**
+   * The `/etc/muzzle/grant-keys.json` content as served over REST:
+   * pretty-printed JSON WITHOUT a trailing newline (the `\n` belongs to the
+   * on-disk file format, not to this field).
+   */
+  grantKeysJson: string;
+}
+
+/** The `POST /api/exclaves/:id/sudo/revoke` answer. */
+export interface SudoRevokeResponse {
+  revoked: true;
+  /** Whether the `sudo.revoke` nudge reached a live exclave socket. */
+  pushed: boolean;
+}
+
+/** The `GET /api/sudo/requests` envelope: one page of the sudo audit history. */
+export interface SudoRequestsResponse {
+  requests: SudoRequestRecord[];
+  /** Opaque cursor for the next (older) page; `null` ends the history. */
+  nextBefore: string | null;
+}
+
+/** One exclave in the rotation-status audit: liveness plus upgrade state. */
+export interface SudoRotationExclave {
+  id: string;
+  lastSeenAt: string | null;
+  /** Never seen (or seen outside the rotation window): it cannot block rotation. */
+  stale: boolean;
+  /** Its executor posture already pins the `expectKid` signing key. */
+  upgraded: boolean;
+}
+
+/** The `GET /api/sudo/rotation-status` answer: whether a key rotation is safe. */
+export interface SudoRotationStatus {
+  rotationWindowMs: number;
+  expectKid: string;
+  safeToRotate: boolean;
+  exclaves: SudoRotationExclave[];
+}
+
+/**
+ * Runtime guard for the requests envelope crossing the wire. Deliberately
+ * shallow: individual rows are filtered through `isSudoRequestRecord` at the
+ * consumer level, so a malformed row costs one row, not the whole page.
+ */
+export function isSudoRequestsResponse(value: unknown): value is SudoRequestsResponse {
+  if (value === null || typeof value !== "object") return false;
+  const payload = value as Record<string, unknown>;
+  return (
+    Array.isArray(payload.requests) &&
+    (payload.nextBefore === null || typeof payload.nextBefore === "string")
+  );
+}

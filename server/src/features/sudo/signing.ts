@@ -9,9 +9,12 @@ import {
 } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { SudoPublicKeyInfo } from "@muzzle/protocol/admin";
+import { grantKeysJson as grantKeysJsonFile } from "@muzzle/protocol/daemon-unit";
 import {
   SUDO_GRANT_ALGS,
   SUDO_GRANT_DOMAIN_PREFIX,
+  SUDO_REQUEST_LIMITS,
   type SudoGrantAlg,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
@@ -34,17 +37,8 @@ import type { ServerConfig } from "../../core/config";
  * never signs: the two-step rotation swaps it in as `active`.
  */
 
-/** One grant-signing public key, as served by `GET /api/sudo/signing-keys`. */
-export interface SudoPublicKeyInfo {
-  /** First 16 hex chars of `sha256(spkiDer)` — what exclave postures pin. */
-  kid: string;
-  /** Signature algorithm the key actually produces (truthful after drift). */
-  alg: SudoGrantAlg;
-  /** SPKI PEM of the public key. */
-  pubPem: string;
-  /** Full 64-hex `sha256` of the SPKI DER. */
-  spkiSha256: string;
-}
+// `SudoPublicKeyInfo` is the admin REST contract and lives in
+// `@muzzle/protocol/admin`; the signer produces and consumes it.
 
 /** Signs `sudo.request` grants and verifies envelopes against the known keys. */
 export interface SudoGrantSigner {
@@ -65,9 +59,11 @@ const PUB_FILE_NAME = "sudo-grant-pub.pem";
 /**
  * Wire-size cap for one grant envelope (`payloadB64` + `sigB64` together): a
  * grant is one short JSON claim plus a small signature, so anything larger is
- * a corrupt or hostile frame, not a grant.
+ * a corrupt or hostile frame, not a grant. Alias of the shared
+ * `SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes` (the executor enforces the same
+ * cap via `EXECD_MAX_GRANT_ENVELOPE_BYTES`).
  */
-export const MAX_GRANT_ENVELOPE_BYTES = 16 * 1024;
+export const MAX_GRANT_ENVELOPE_BYTES = SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes;
 
 /** Strict base64url alphabet; `Buffer.from(..., "base64url")` drops anything else silently. */
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
@@ -376,11 +372,10 @@ export function ensureSudoSigningKeys(config: SudoSigningConfig): SudoGrantSigne
       return [...keys];
     },
     grantKeysJson() {
-      return JSON.stringify(
-        { v: 1, keys: keys.map(({ kid, alg, pubPem }) => ({ kid, alg, pubPem })) },
-        null,
-        2,
-      );
+      // The REST field carries the JSON WITHOUT the trailing newline (the
+      // `\n` belongs to the on-disk grant-keys.json file format); the
+      // characterization test pins this byte-exactly.
+      return grantKeysJsonFile(keys, { trailingNewline: false });
     },
   };
 }
