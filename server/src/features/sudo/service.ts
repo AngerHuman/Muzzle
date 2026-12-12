@@ -64,6 +64,16 @@ export interface SudoGateState extends ExclaveSudoState {
 const REQUEST_ID_ATTEMPTS = 3;
 
 /**
+ * One structured server-side log line for the sudo domain (F53): the gate was
+ * previously silent about mints, refusals and failed pushes. Fields are
+ * JSON so the line stays greppable and never interpolates raw user text into
+ * the message part.
+ */
+function warnSudo(event: string, fields: Record<string, unknown>): void {
+  console.warn(`[sudo] ${event} ${JSON.stringify(fields)}`);
+}
+
+/**
  * The bun:sqlite primary-key violation: `sudo_requests.id` is the global PK,
  * so a concurrent writer taking the same id surfaces as
  * `SQLITE_CONSTRAINT_PRIMARYKEY` (errno 1555) at the insert, never as a
@@ -258,18 +268,30 @@ export async function handleSudoRequest(
     });
   }
   const gateState = parseSudoGateState(exclaveRow);
-  evaluateSudoGate(gateState, params.command, nowMs);
-  // The executor pins the grant-signing kids it accepts, so mint only when
-  // the active kid is among them: after a rotation a stale posture would
-  // otherwise buy grants the executor refuses as an unknown kid — the
-  // refusal is named here, not masked as a bad signature downstream (F47).
-  const posture = gateState.posture;
-  if (posture === null || !posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
-    throw new SudoError(
-      "sudo_unavailable",
-      "executor does not pin the active grant signing kid.",
-      { reason: "kid_not_pinned" },
-    );
+  try {
+    evaluateSudoGate(gateState, params.command, nowMs);
+    // The executor pins the grant-signing kids it accepts, so mint only when
+    // the active kid is among them: after a rotation a stale posture would
+    // otherwise buy grants the executor refuses as an unknown kid — the
+    // refusal is named here, not masked as a bad signature downstream (F47).
+    const posture = gateState.posture;
+    if (posture === null || !posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
+      throw new SudoError(
+        "sudo_unavailable",
+        "executor does not pin the active grant signing kid.",
+        { reason: "kid_not_pinned" },
+      );
+    }
+  } catch (error) {
+    // Every gate refusal is logged with its machine reason (F53).
+    if (error instanceof SudoError) {
+      warnSudo("gate refused", {
+        exclaveId,
+        reason: error.details?.reason ?? error.code,
+        command: params.command,
+      });
+    }
+    throw error;
   }
 
   const nowIso = new Date(nowMs).toISOString();
@@ -389,6 +411,14 @@ export async function handleSudoRequest(
   deps.adminEvents.broadcast({
     type: "sudo.resolved",
     request: toSudoRequestRecord(newRowAsStored(minted.row)),
+  });
+  // The mint is the security-relevant event of this feature: one structured
+  // line per grant (F53).
+  warnSudo("grant minted", {
+    exclaveId,
+    requestId,
+    jti: minted.row.jti,
+    kid: deps.signer.active.kid,
   });
   deps.expiry?.arm();
 
@@ -567,6 +597,11 @@ function closeGateAndBroadcast(
         reason: revoke.reason,
         killInFlight: revoke.killInFlight,
       }) !== null;
+    if (!pushed) {
+      // An offline exclave answers pushed:false honestly; the log says the
+      // nudge was NOT delivered (F53).
+      warnSudo("revoke nudge not pushed", { exclaveId, reason: revoke.reason });
+    }
   }
 
   const record = getExclaveRecord(deps.db, exclaveId, presence);
@@ -695,10 +730,10 @@ export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void
     // The cascade must never take the revoke route down with it (F52): the
     // transaction rolled back, so log and leave the row to the startup
     // reconcile (reconcileRevokedSudoGates) instead of answering 500.
-    console.warn(
-      `[sudo] 4403 cascade failed for exclave "${exclaveId}": ` +
-        (error instanceof Error ? error.message : String(error)),
-    );
+    warnSudo("4403 cascade failed", {
+      exclaveId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return;
   }
   // Best-effort state sync: a live socket learns the gate is closed; the

@@ -472,7 +472,13 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   const logPruneTimer = setInterval(
     () => {
       pruneOpLogs(db);
-      pruneSudoRequests(db, new Date().toISOString());
+      // The prune counter is logged, not silent (F53).
+      const prunedSudoRequests = pruneSudoRequests(db, new Date().toISOString());
+      if (prunedSudoRequests > 0) {
+        console.log(
+          `[muzzle-server] pruned ${prunedSudoRequests} sudo request row(s) past the retention window`,
+        );
+      }
     },
     5 * 60 * 1000,
   );
