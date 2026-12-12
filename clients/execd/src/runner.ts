@@ -576,6 +576,53 @@ export class Executor {
         });
       }
 
+      // Cancel/shutdown may have landed while the re-check and the sha256
+      // streamed above: the slot exists from the reservation on, so
+      // `cancel()` (or `drain()`) can flag the entry even before the spawn.
+      // Settle without spending the jti and without spawning — the grant
+      // stays valid for a retry, and `drain()` cannot hang on a command that
+      // never started (F02).
+      if (activeEntry.cancelled || this.shutdownPromise !== null) {
+        const cancelledDurationMs = Math.max(0, this.now() - startedAt);
+        const cancelledSha256 = createHash("sha256").update(Buffer.from([0x00])).digest("hex");
+        this.audit.write({
+          ts: new Date(this.now()).toISOString(),
+          event: "cancelled",
+          hostId: this.config.hostId,
+          status: "cancelled",
+          exclaveId: payload.exclaveId,
+          requestId: payload.requestId,
+          jti: payload.jti,
+          callerUid: caller.uid,
+          ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
+          profile: profile.name,
+          execPath: payload.execPath,
+          binarySha256: payload.binarySha256,
+          argv: payload.argv,
+          cwd: payload.cwd,
+          exitCode: null,
+          signal: "SIGTERM",
+          durationMs: cancelledDurationMs,
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          outputSha256: cancelledSha256,
+        });
+        return {
+          jti: payload.jti,
+          requestId: payload.requestId,
+          exitCode: null,
+          signal: "SIGTERM",
+          durationMs: cancelledDurationMs,
+          stdout: "",
+          stderr: "",
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          outputSha256: cancelledSha256,
+        };
+      }
+
       // Fail-closed for root: without a scope a root command would run
       // unconflicted — no control-group tree for `systemctl kill`, no
       // TasksMax/MemoryMax ceilings. Checked before `jti.claim` so a host
@@ -808,6 +855,10 @@ export class Executor {
 
   private async drain(): Promise<void> {
     for (const entry of this.active.values()) {
+      // Flag BEFORE signalling: an exec still in the re-check/sha256 phase
+      // has no tree to signal, and this flag is what its pre-spawn check
+      // reads to settle without spawning (F02).
+      entry.cancelled = true;
       this.signalTree(entry, "SIGTERM");
     }
     const killer = setTimeout(() => {

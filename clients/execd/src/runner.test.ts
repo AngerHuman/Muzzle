@@ -664,6 +664,35 @@ describe("Executor.exec", () => {
     expect(harness.executor.inFlight).toBe(0);
   });
 
+  test("cancel during the binary re-check leaves the jti unspent and spawns nothing", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup([testProfile(target.execPath, "echo-test")]);
+    const claim = grantPayload(harness.keys, {
+      execPath: target.execPath,
+      binarySha256: sha256Of(target.execPath),
+      argv: ["hi"],
+    });
+    const envelope = signGrant(claim, harness.keys.privateKey);
+
+    // `exec` runs synchronously up to `sha256File`, so the slot exists and
+    // the cancel lands while the binary is still being hashed (F02): the
+    // entry is flagged before the spawn, the grant stays unspent.
+    const running = harness.executor.exec(envelope, CALLER);
+    expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
+
+    const result = await running;
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBeNull();
+    expect(result.signal).toBe("SIGTERM");
+    expect(harness.entries().some((entry) => entry.event === "cancelled")).toBe(true);
+
+    // The jti was never claimed: the same envelope runs instead of replaying.
+    const retry = await harness.executor.exec(envelope, CALLER);
+    expect(retry.stdout).toBe("hi\n");
+    expect(harness.executor.inFlight).toBe(0);
+  });
+
   testWithSh("a concurrent replay of an in-flight jti keeps the running slot", async () => {
     const sh = requireTarget(shTarget, "sh binary");
     const harness = setup([shTestProfile(sh.execPath)], {
@@ -778,6 +807,36 @@ describe("Executor.exec", () => {
     expect(keys).not.toContain("stderr");
     expect(keys).not.toContain("env");
   });
+
+  testWithSh(
+    "shutdown during the binary re-check does not wait for the command timeout",
+    async () => {
+      const sh = requireTarget(shTarget, "sh binary");
+      const harness = setup([shTestProfile(sh.execPath)]);
+      const claim = grantPayload(harness.keys, {
+        execPath: sh.execPath,
+        binarySha256: sha256Of(sh.execPath),
+        argv: ["-c", "sleep 30"],
+        timeoutMs: 10_000,
+      });
+      const envelope = signGrant(claim, harness.keys.privateKey);
+
+      // `shutdown()` lands while `sha256File` is still streaming: pre-fix the
+      // exec spawned `sleep 30` anyway and `drain()` only settled when the
+      // SIGKILL escalation killed it (seconds later). The flag `drain()` sets
+      // must stop the exec before the spawn (F02).
+      const running = harness.executor.exec(envelope, CALLER);
+      const started = Date.now();
+      await harness.executor.shutdown();
+      const elapsed = Date.now() - started;
+
+      const result = await running;
+      expect(result.stdout).toBe("");
+      expect(result.signal).toBe("SIGTERM");
+      expect(elapsed).toBeLessThan(2_000);
+      expect(harness.executor.inFlight).toBe(0);
+    },
+  );
 
   testWithSh("shutdown kills the running tree and is idempotent", async () => {
     const sh = requireTarget(shTarget, "sh binary");
