@@ -23,16 +23,20 @@ export interface ExpiryCoordinator {
  * The expiry coordinator over one database. `now` is injectable for tests;
  * the production default is the real clock. `arm()` clears any previous
  * timer first, so repeated arms are idempotent, and `stop()` on an idle
- * coordinator is a no-op.
+ * coordinator is a no-op. `stop()` is final: a later `arm()` (a sudo op
+ * still draining during shutdown) does nothing, so no timer can outlive the
+ * database that closes behind the shutdown.
  */
 export function createExpiryCoordinator(deps: {
   db: Database;
   now?: () => Date;
 }): ExpiryCoordinator {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
 
   const coordinator: ExpiryCoordinator = {
     arm() {
+      if (stopped) return;
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
 
@@ -49,6 +53,7 @@ export function createExpiryCoordinator(deps: {
       timer.unref?.();
     },
     stop() {
+      stopped = true;
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
     },
