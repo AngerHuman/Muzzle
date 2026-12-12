@@ -220,9 +220,77 @@ export interface ExclaveSudoState {
   enabled: boolean;
   policy: SudoPolicy;
   allowedBins: string[];
+  /** Present only when `sudo_allowed_bins` was not a string array. */
+  allowedBinsCorrupt?: boolean;
   leaseExpiresAt: string | null;
   posture: ExclavePosture | null;
   lastPostureAt: string | null;
+}
+
+/** The raw sudo-gate columns of one `exclaves` row, as the row decoders read them. */
+export interface ExclaveSudoColumns {
+  enabled: boolean | number;
+  policy: string;
+  allowedBinsJson: string;
+  leaseExpiresAt: string | null;
+  postureJson: string | null;
+  postureAt: string | null;
+}
+
+/** The shared decoder output: the projected state plus the corrupt-scope flag. */
+export interface ParsedExclaveSudo {
+  state: ExclaveSudoState;
+  allowedBinsCorrupt: boolean;
+}
+
+/**
+ * The one decoder of the `exclaves` sudo columns, shared by the sudo gate and
+ * the admin record projection. Nothing throws: a corrupt `allowedBinsJson`
+ * degrades to an empty scope flagged `allowedBinsCorrupt` (the gate answers
+ * `server_error` on it), an unknown policy falls back to `always` (the v1
+ * default), `enabled` accepts the DB `1` or a boolean, and an absent or
+ * malformed posture reads as `null` — the fail-closed shape of "no sudo yet".
+ */
+export function parseExclaveSudoState(input: ExclaveSudoColumns): ParsedExclaveSudo {
+  const policy: SudoPolicy = (SUDO_POLICIES as readonly string[]).includes(input.policy)
+    ? (input.policy as SudoPolicy)
+    : "always";
+
+  let allowedBins: string[] = [];
+  let allowedBinsCorrupt = false;
+  try {
+    const parsed: unknown = JSON.parse(input.allowedBinsJson);
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+      allowedBins = parsed as string[];
+    } else {
+      allowedBinsCorrupt = true;
+    }
+  } catch {
+    allowedBinsCorrupt = true;
+  }
+
+  let posture: ExclavePosture | null = null;
+  if (input.postureJson !== null) {
+    try {
+      const parsed: unknown = JSON.parse(input.postureJson);
+      if (isValidPosture(parsed)) posture = parsed;
+    } catch {
+      posture = null;
+    }
+  }
+
+  return {
+    state: {
+      enabled: input.enabled === 1 || input.enabled === true,
+      policy,
+      allowedBins,
+      ...(allowedBinsCorrupt ? { allowedBinsCorrupt: true } : {}),
+      leaseExpiresAt: input.leaseExpiresAt,
+      posture,
+      lastPostureAt: input.postureAt,
+    },
+    allowedBinsCorrupt,
+  };
 }
 
 /** One row of `sudo_requests`: the full audit trail of a sudo request. */
@@ -321,6 +389,7 @@ export function isExclaveSudoState(value: unknown): value is ExclaveSudoState {
     typeof state.enabled === "boolean" &&
     isOneOf(SUDO_POLICIES, state.policy) &&
     isStringArray(state.allowedBins) &&
+    (state.allowedBinsCorrupt === undefined || typeof state.allowedBinsCorrupt === "boolean") &&
     isNullableString(state.leaseExpiresAt) &&
     (state.posture === null || isValidPosture(state.posture)) &&
     isNullableString(state.lastPostureAt)

@@ -205,6 +205,38 @@ describe("sudo.request op", () => {
     expect(secondResult.payloadB64).toBe(firstResult.payloadB64);
   });
 
+  test("an empty or whitespace-only idempotencyKey is no key: every request mints fresh", async () => {
+    // `""` used to be a valid key: the second keyless request would replay
+    // (or mismatch) against the first instead of minting its own grant.
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler(deps);
+
+    const first = makePeer();
+    await handler.handle(first, requestPayload({ idempotencyKey: "" }));
+    const second = makePeer();
+    await handler.handle(second, requestPayload({ idempotencyKey: "" }));
+    const whitespace = makePeer();
+    await handler.handle(whitespace, requestPayload({ idempotencyKey: "   " }));
+
+    const firstId = (onlyFrame(first).result as { requestId: string }).requestId;
+    const secondId = (onlyFrame(second).result as { requestId: string }).requestId;
+    const whitespaceId = (onlyFrame(whitespace).result as { requestId: string }).requestId;
+
+    // Every request minted its own row: none collides on the empty key and
+    // none replays another's grant.
+    expect(firstId).toMatch(/^sr_/u);
+    expect(secondId).not.toBe(firstId);
+    expect(whitespaceId).not.toBe(firstId);
+    expect(whitespaceId).not.toBe(secondId);
+
+    // No row stores the empty/whitespace key.
+    for (const id of [firstId, secondId, whitespaceId]) {
+      expect(getSudoRequestForExclave(db, EXCLAVE_ID, id)?.idempotency_key).toBeNull();
+    }
+  });
+
   test("invalid params answer a bad_request frame with the field reason", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);

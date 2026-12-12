@@ -14,12 +14,14 @@ import {
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
 import { ensureSudoSigningKeys, verifyGrantSignature } from "./index";
+import { MAX_GRANT_ENVELOPE_BYTES } from "./signing";
 
 /**
  * The fail-closed key storage of `ensureSudoSigningKeys` (generation, reload
- * stability, half pairs, broken PEMs, SPKI mismatch, algorithm drift) and the
- * grant sign/verify contract (domain prefix, tamper detection, staged
- * rotation). Mirrors the posture of `server/test/tls-cert.test.ts`.
+ * stability, half pairs, broken PEMs, SPKI mismatch, unsupported key types,
+ * algorithm drift) and the grant sign/verify contract (domain prefix, tamper
+ * detection, envelope hardening, staged rotation). Mirrors the posture of
+ * `server/test/tls-cert.test.ts`.
  */
 
 const dirs: string[] = [];
@@ -282,6 +284,25 @@ describe("ensureSudoSigningKeys: broken persistence", () => {
       /sudo-grant-key\.pem and .*sudo-grant-pub\.pem are not a matching pair/s,
     );
   });
+
+  test("a pair of an unsupported key algorithm (EC) stops startup naming both files", () => {
+    const dbPath = tmpDbDir();
+    const dir = dirname(dbPath);
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    writeFileSync(
+      join(dir, "sudo-grant-key.pem"),
+      privateKey.export({ type: "pkcs8", format: "pem" }),
+    );
+    writeFileSync(
+      join(dir, "sudo-grant-pub.pem"),
+      publicKey.export({ type: "spki", format: "pem" }),
+    );
+    // Fail-closed at startup: an EC pair could never sign a sudo grant, so it
+    // is a configuration error naming both files — not drift to warn about.
+    expect(() => ensureSudoSigningKeys({ dbPath, sudoSigningAlg: "ed25519" })).toThrow(
+      /sudo-grant-key\.pem carries a "ec" key.*not one of the grant algorithms \(ed25519, ml-dsa-65\).*Delete or replace the pair .*sudo-grant-pub\.pem/s,
+    );
+  });
 });
 
 describe("grant signing", () => {
@@ -324,6 +345,42 @@ describe("grant signing", () => {
 
     const tamperedSig = { ...envelope, sigB64: Buffer.alloc(64, 0x01).toString("base64url") };
     expect(signer.verifyGrant(tamperedSig)).toBeNull();
+  });
+
+  test("an oversize envelope (payloadB64 + sigB64 over 16 KiB) verifies to null", () => {
+    const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
+    const envelope = signer.signGrant(samplePayload(signer.active.kid));
+
+    const oversizedPayload = { ...envelope, payloadB64: "A".repeat(MAX_GRANT_ENVELOPE_BYTES) };
+    expect(verifyGrantSignature(oversizedPayload, [signer.active])).toBeNull();
+
+    const oversizedSig = { ...envelope, sigB64: "A".repeat(MAX_GRANT_ENVELOPE_BYTES) };
+    expect(verifyGrantSignature(oversizedSig, [signer.active])).toBeNull();
+  });
+
+  test("non-base64url characters in either half verify to null", () => {
+    const signer = ensureSudoSigningKeys({ dbPath: tmpDbDir(), sudoSigningAlg: "ed25519" });
+    const envelope = signer.signGrant(samplePayload(signer.active.kid));
+
+    // Standard-base64 characters: the lenient decoder dropped them silently.
+    expect(
+      verifyGrantSignature({ ...envelope, payloadB64: `ab+${envelope.payloadB64}` }, [
+        signer.active,
+      ]),
+    ).toBeNull();
+    expect(
+      verifyGrantSignature({ ...envelope, payloadB64: `ab/${envelope.payloadB64}` }, [
+        signer.active,
+      ]),
+    ).toBeNull();
+    // Padding and whitespace: a padded signature used to verify once the
+    // dropped characters were ignored; the strict alphabet rejects it instead.
+    expect(
+      verifyGrantSignature({ ...envelope, sigB64: `${envelope.sigB64}=` }, [signer.active]),
+    ).toBeNull();
+    expect(
+      verifyGrantSignature({ ...envelope, sigB64: `${envelope.sigB64} ` }, [signer.active]),
+    ).toBeNull();
   });
 
   test("unknown kid, alg mismatch, v !== 1 and garbage all verify to null", () => {

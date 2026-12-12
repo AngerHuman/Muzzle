@@ -13,6 +13,9 @@ import type { ServerConfig } from "./config";
 import { recentInWindow } from "./ratelimit";
 import { isRecord } from "./validation";
 
+/** The wire protocol version every ops handler advertises in `describe()`. */
+export const EXCLAVE_PROTOCOL_VERSION = 1;
+
 /** The slice of a live connection an ops handler is allowed to touch. */
 export interface OpsPeer {
   readonly identity: { readonly exclaveId: string };
@@ -84,11 +87,42 @@ const COMPOSE_ERROR_MESSAGES = {
 
 type ComposeErrorCode = keyof typeof COMPOSE_ERROR_MESSAGES;
 
-/** Frame admission stays hand-written, like the feature handlers: `opId` echoes `null` when unusable. */
-function parseOpId(raw: unknown): number | null {
+/**
+ * Frame admission stays hand-written, like the feature handlers: `opId` echoes `null` when unusable.
+ */
+export function parseOpId(raw: unknown): number | null {
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
     ? raw
     : null;
+}
+
+/** The limits every ops handler advertises: the shared wire-contract slice of the config. */
+export function buildOpsLimits(config: ServerConfig): ExclaveOpsLimits {
+  return {
+    maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
+    maxConcurrentOps: config.opsMaxConcurrent,
+    opsPerWindow: config.opsLimit,
+    windowMs: config.opsWindowMs,
+    sessionStaleMs: config.sessionStaleMs,
+  };
+}
+
+/** Sends an `ok` frame; the exact shape the ops wire contract expects. */
+export function sendOpsOk(conn: OpsPeer, opId: number, result: unknown): void {
+  conn.send({ type: "ok", opId, result });
+}
+
+/** Sends an `err` frame; `details` is omitted from the frame entirely when absent. */
+export function sendOpsError(
+  conn: OpsPeer,
+  opId: number | null,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): void {
+  const frame: Record<string, unknown> = { type: "err", opId, code, message };
+  if (details) frame.details = details;
+  conn.send(frame);
 }
 
 function sendComposeErr(
@@ -97,14 +131,7 @@ function sendComposeErr(
   code: ComposeErrorCode,
   details?: Record<string, unknown>,
 ): OpOutcome {
-  const frame: Record<string, unknown> = {
-    type: "err",
-    opId,
-    code,
-    message: COMPOSE_ERROR_MESSAGES[code],
-  };
-  if (details) frame.details = details;
-  conn.send(frame);
+  sendOpsError(conn, opId, code, COMPOSE_ERROR_MESSAGES[code], details);
   return { status: "err", errorCode: code };
 }
 
@@ -162,17 +189,9 @@ export function composeExclaveOps(
       const [first] = handlers;
       const base = first?.describe();
       return {
-        protocolVersion: base?.protocolVersion ?? 1,
+        protocolVersion: base?.protocolVersion ?? EXCLAVE_PROTOCOL_VERSION,
         capabilities: [...capabilities],
-        limits:
-          base?.limits ??
-          ({
-            maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-            maxConcurrentOps: config.opsMaxConcurrent,
-            opsPerWindow: config.opsLimit,
-            windowMs: config.opsWindowMs,
-            sessionStaleMs: config.sessionStaleMs,
-          } satisfies ExclaveOpsLimits),
+        limits: base?.limits ?? buildOpsLimits(config),
       };
     },
     async handle(conn, payload): Promise<OpOutcome> {
@@ -210,7 +229,7 @@ export function composeExclaveOps(
       }
       sendComposeErr(conn, null, "bad_request", {
         reason: "too_large",
-        maxBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
+        maxBytes: buildOpsLimits(config).maxOpFrameBytes,
         bytes,
       });
     },

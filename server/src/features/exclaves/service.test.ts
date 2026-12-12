@@ -107,6 +107,8 @@ describe("exclave records", () => {
       },
       lastPostureAt: "2026-01-02T00:00:00.000Z",
     });
+    // A healthy (empty) bin list carries no corrupt flag.
+    expect(record.sudo?.allowedBinsCorrupt).toBeUndefined();
   });
 
   test("the sudo projection degrades corrupt data instead of throwing", () => {
@@ -126,10 +128,13 @@ describe("exclave records", () => {
       enabled: true,
       policy: "always",
       allowedBins: [],
+      allowedBinsCorrupt: true,
       leaseExpiresAt: "2026-01-03T00:00:00.000Z",
       posture: null,
       lastPostureAt: "2026-01-02T00:00:00.000Z",
     });
+    expect(record.sudo?.allowedBins).toEqual([]);
+    expect(record.sudo?.allowedBinsCorrupt).toBe(true);
   });
 
   test("an enabled exclave projects its gate state verbatim", () => {

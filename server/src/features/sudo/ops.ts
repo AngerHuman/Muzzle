@@ -1,5 +1,12 @@
-import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
+import {
+  buildOpsLimits,
+  EXCLAVE_PROTOCOL_VERSION,
+  parseOpId,
+  sendOpsError,
+  sendOpsOk,
+} from "../../core/ops";
 import { isRecord } from "../../core/validation";
 import { handleSudoReport, handleSudoRequest, handleSudoStatus } from "./service";
 import { SudoError, type SudoServiceDeps } from "./types";
@@ -20,12 +27,10 @@ import {
  * - **No `retryable` flag.** The hub's error matrix (`ports-v2.ts`) stamps it
  *   on every `ErrorMessage`; the frame here carries code + message + details.
  *
- * The `EXCLAVE_PROTOCOL_VERSION` mirror: the vault handler keeps its own
- * module-local constant, so this feature does the same rather than importing
- * across the feature boundary for one number.
+ * The wire contract (protocol version, op-id admission, advertised limits,
+ * frame shape) is shared from `core/ops`, so this feature cannot drift from
+ * the vault handler's without the shared helpers changing.
  */
-
-const EXCLAVE_PROTOCOL_VERSION = 1;
 
 /** Exactly the methods this handler dispatches; `composeExclaveOps` unions them into `welcome`. */
 const SUDO_OP_METHODS = ["sudo.request", "sudo.status", "sudo.report"] as const;
@@ -41,15 +46,9 @@ const CODE_MESSAGES = {
   server_error: "Internal server error.",
 } as const;
 
-/** Frame admission stays hand-written, like the vault handler: `opId` echoes `null` when unusable. */
-function parseOpId(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
-    ? raw
-    : null;
-}
-
+/** Thin wrappers over the shared `core/ops` frame senders: they add the `OpOutcome` the hub logs. */
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown): OpOutcome {
-  conn.send({ type: "ok", opId, result });
+  sendOpsOk(conn, opId, result);
   return { status: "ok", errorCode: null };
 }
 
@@ -60,9 +59,7 @@ function sendOpErr(
   message: string,
   details?: Record<string, unknown>,
 ): OpOutcome {
-  const frame: Record<string, unknown> = { type: "err", opId, code, message };
-  if (details) frame.details = details;
-  conn.send(frame);
+  sendOpsError(conn, opId, code, message, details);
   return { status: "err", errorCode: code };
 }
 
@@ -80,13 +77,7 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
       return {
         protocolVersion: EXCLAVE_PROTOCOL_VERSION,
         capabilities: [...SUDO_OP_METHODS],
-        limits: {
-          maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-          maxConcurrentOps: config.opsMaxConcurrent,
-          opsPerWindow: config.opsLimit,
-          windowMs: config.opsWindowMs,
-          sessionStaleMs: config.sessionStaleMs,
-        },
+        limits: buildOpsLimits(config),
       };
     },
     async handle(conn, payload): Promise<OpOutcome> {
@@ -101,8 +92,14 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         switch (method) {
           case "sudo.request": {
             const validated = validateSudoRequestParams(params);
+            // An empty or whitespace-only key is no key at all: `""` must not
+            // become the replay bucket every keyless request of an exclave
+            // would share.
+            const rawIdempotencyKey = payload.idempotencyKey;
             const idempotencyKey =
-              typeof payload.idempotencyKey === "string" ? payload.idempotencyKey : null;
+              typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== ""
+                ? rawIdempotencyKey
+                : null;
             const result = await handleSudoRequest(
               deps,
               conn.identity.exclaveId,

@@ -1,9 +1,10 @@
+import { SQLiteError } from "bun:sqlite";
 import {
   canPostureElevate,
   type ExclavePosture,
-  isValidPosture,
-  SUDO_POLICIES,
+  parseExclaveSudoState,
   SUDO_REQUEST_LIMITS,
+  type SudoGrantEnvelope,
   type SudoGrantPayload,
   type SudoPolicy,
   type SudoReportParams,
@@ -17,6 +18,7 @@ import {
   createSudoRequest,
   findSudoRequestByIdempotency,
   getExclaveSudoRow,
+  getSudoRequestById,
   getSudoRequestForExclave,
   listSudoEnabledExclaveRows,
   recordSudoReportAndScrubGrant,
@@ -56,48 +58,51 @@ export interface SudoGateState {
 const REQUEST_ID_ATTEMPTS = 3;
 
 /**
- * Decodes the sudo-gate columns of an `exclaves` row. Nothing here throws: a
- * corrupt `sudo_allowed_bins` blob degrades to an empty scope flagged
+ * The bun:sqlite primary-key violation: `sudo_requests.id` is the global PK,
+ * so a concurrent writer taking the same id surfaces as
+ * `SQLITE_CONSTRAINT_PRIMARYKEY` (errno 1555) at the insert, never as a
+ * pre-checked miss.
+ */
+function isPrimaryKeyViolation(error: unknown): boolean {
+  return (
+    error instanceof SQLiteError &&
+    (error.code === "SQLITE_CONSTRAINT_PRIMARYKEY" || error.errno === 1555)
+  );
+}
+
+/** The client-`requestId` conflict: the global PK already carries this id. */
+function requestIdConflict(requestId: string): SudoError {
+  return new SudoError("bad_request", `request id "${requestId}" already exists.`, {
+    reason: "request_id_conflict",
+    requestId,
+  });
+}
+
+/**
+ * Decodes the sudo-gate columns of an `exclaves` row through the shared
+ * `@muzzle/protocol/sudo` parser. Nothing here throws: a corrupt
+ * `sudo_allowed_bins` blob degrades to an empty scope flagged
  * `allowedBinsCorrupt` (the gate answers `server_error` on it), an unknown
  * policy falls back to `always` (the v1 default), and an absent or malformed
  * posture reads as `null` — the fail-closed shape of "no sudo yet".
  */
 export function parseSudoGateState(row: ExclaveSudoRow): SudoGateState {
-  const policy = (SUDO_POLICIES as readonly string[]).includes(row.sudo_policy)
-    ? (row.sudo_policy as SudoPolicy)
-    : "always";
-
-  let allowedBins: string[] = [];
-  let allowedBinsCorrupt = false;
-  try {
-    const parsed: unknown = JSON.parse(row.sudo_allowed_bins);
-    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      allowedBins = parsed;
-    } else {
-      allowedBinsCorrupt = true;
-    }
-  } catch {
-    allowedBinsCorrupt = true;
-  }
-
-  let posture: ExclavePosture | null = null;
-  if (row.last_posture_json !== null) {
-    try {
-      const parsed: unknown = JSON.parse(row.last_posture_json);
-      if (isValidPosture(parsed)) posture = parsed;
-    } catch {
-      posture = null;
-    }
-  }
-
-  return {
-    enabled: row.sudo_enabled === 1,
-    policy,
-    allowedBins,
-    allowedBinsCorrupt,
+  const parsed = parseExclaveSudoState({
+    enabled: row.sudo_enabled,
+    policy: row.sudo_policy,
+    allowedBinsJson: row.sudo_allowed_bins,
     leaseExpiresAt: row.sudo_lease_expires_at,
-    posture,
-    lastPostureAt: row.last_posture_at,
+    postureJson: row.last_posture_json,
+    postureAt: row.last_posture_at,
+  });
+  return {
+    enabled: parsed.state.enabled,
+    policy: parsed.state.policy,
+    allowedBins: parsed.state.allowedBins,
+    allowedBinsCorrupt: parsed.allowedBinsCorrupt,
+    leaseExpiresAt: parsed.state.leaseExpiresAt,
+    posture: parsed.state.posture,
+    lastPostureAt: parsed.state.lastPostureAt,
   };
 }
 
@@ -147,12 +152,12 @@ export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: n
  * `sudo.request`: the gate verdict, then one-shot grant minting.
  *
  * Idempotency is `(exclaveId, idempotencyKey ?? params.requestId)`: a replay
- * with the same host/uid/exec/sha/args/cwd returns the very same grant (never
- * a new `jti`), a replay with different params is a `bad_request`, and a
- * replay whose grant has expired, been reported or been wiped is
- * `sudo_expired` — the client mints a fresh request instead. A new request is
- * approved behind the v1 `always` policy: `decision_actor = "auto"`, the grant
- * blob persisted, the row broadcast as `sudo.resolved` and the expiry
+ * with the same host/uid/profile/exec/sha/args/cwd returns the very same
+ * grant (never a new `jti`), a replay with different params is a
+ * `bad_request`, and a replay whose grant has expired, been reported or been
+ * wiped is `sudo_expired` — the client mints a fresh request instead. A new
+ * request is approved behind the v1 `always` policy: `decision_actor = "auto"`,
+ * the grant blob persisted, the row broadcast as `sudo.resolved` and the expiry
  * coordinator re-armed.
  */
 export async function handleSudoRequest(
@@ -184,7 +189,10 @@ export async function handleSudoRequest(
         existing.exec_path === params.execPath &&
         existing.binary_sha256 === params.binarySha256 &&
         existing.args_json === argsJson &&
-        existing.cwd === params.cwd;
+        existing.cwd === params.cwd &&
+        // The profile is signed into the grant, so a replay with a different
+        // one must not ride the old envelope back.
+        (existing.profile ?? null) === (params.profile ?? null);
       if (!sameParams) {
         throw new SudoError("bad_request", "idempotency mismatch", {
           reason: "idempotency_mismatch",
@@ -218,36 +226,14 @@ export async function handleSudoRequest(
     }
   }
 
-  // A client-provided requestId must not collide with an existing row of this
-  // exclave; a generated one retries a few times on the (practically impossible)
-  // id collision before answering a server error.
+  // `sudo_requests.id` is the global PK, so a client-provided requestId must
+  // not collide with ANY existing row — not even another exclave's. A
+  // generated one pre-checks the same global scope before taking a candidate.
   const requestedId = params.requestId;
-  let requestId = "";
-  if (requestedId !== undefined) {
-    if (getSudoRequestForExclave(deps.db, exclaveId, requestedId) !== undefined) {
-      throw new SudoError("bad_request", `request id "${requestedId}" already exists.`, {
-        reason: "request_id_conflict",
-        requestId: requestedId,
-      });
-    }
-    requestId = requestedId;
-  } else {
-    for (let attempt = 0; attempt < REQUEST_ID_ATTEMPTS; attempt += 1) {
-      const candidate = `sr_${crypto.randomUUID()}`;
-      if (getSudoRequestForExclave(deps.db, exclaveId, candidate) === undefined) {
-        requestId = candidate;
-        break;
-      }
-    }
-    if (requestId === "") {
-      throw new SudoError("server_error", "could not allocate a request id.", {
-        reason: "request_id_collision",
-      });
-    }
+  if (requestedId !== undefined && getSudoRequestById(deps.db, requestedId) !== undefined) {
+    throw requestIdConflict(requestedId);
   }
 
-  const iat = Math.floor(Date.now() / 1000);
-  const exp = iat + deps.config.sudoGrantTtlSec;
   const nowIso = new Date(nowMs).toISOString();
   // Validation already clamps `timeoutMs`; the clamp here keeps the grant
   // inside the wire bounds even if a future caller skips validation.
@@ -258,56 +244,87 @@ export async function handleSudoRequest(
     ),
     SUDO_REQUEST_LIMITS.maxTimeoutMs,
   );
-  const jti = crypto.randomUUID();
-  const payload: SudoGrantPayload = {
-    v: 1,
-    kid: deps.signer.active.kid,
-    alg: deps.signer.active.alg,
-    jti,
-    requestId,
-    exclaveId,
-    hostId: params.hostId,
-    callerUid: params.callerUid,
-    profile: params.profile ?? null,
-    execPath: params.execPath,
-    binarySha256: params.binarySha256,
-    argv: params.args ?? [],
-    cwd: params.cwd,
-    runAsUid: 0,
-    runAsGid: 0,
-    timeoutMs,
-    maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes,
-    iat,
-    exp,
-  };
-  const envelope = deps.signer.signGrant(payload);
-  const grantExpiresAt = new Date(exp * 1000).toISOString();
 
-  createSudoRequest(deps.db, {
-    id: requestId,
-    exclaveId,
-    sessionId,
-    idempotencyKey: idemKey,
-    hostId: params.hostId,
-    callerUid: params.callerUid,
-    profile: params.profile ?? null,
-    command: params.command,
-    execPath: params.execPath,
-    binarySha256: params.binarySha256,
-    args: params.args ?? [],
-    cwd: params.cwd,
-    reason: params.reason,
-    status: "approved",
-    decisionActor: "auto",
-    decidedAt: nowIso,
-    expiresAt: null,
-    timeoutMs,
-    jti,
-    grantPayloadB64: envelope.payloadB64,
-    grantSigB64: envelope.sigB64,
-    grantExpiresAt,
-    createdAt: nowIso,
-  });
+  // The grant payload carries the requestId, so allocation, signing and the
+  // insert are one retry unit: a generated id that loses the PK race at the
+  // insert re-allocates and re-signs (up to REQUEST_ID_ATTEMPTS), while a
+  // client id that collides anyway (only a concurrent writer can take it
+  // between the check and the insert) answers the same conflict error — the
+  // raw SQLiteError never escapes the service.
+  let requestId = requestedId ?? "";
+  let minted: { envelope: SudoGrantEnvelope; grantExpiresAt: string } | null = null;
+  for (let attempt = 0; attempt < REQUEST_ID_ATTEMPTS && minted === null; attempt += 1) {
+    if (requestId === "") {
+      const candidate = `sr_${crypto.randomUUID()}`;
+      if (getSudoRequestById(deps.db, candidate) !== undefined) continue;
+      requestId = candidate;
+    }
+
+    const iat = Math.floor(Date.now() / 1000);
+    const exp = iat + deps.config.sudoGrantTtlSec;
+    const jti = crypto.randomUUID();
+    const payload: SudoGrantPayload = {
+      v: 1,
+      kid: deps.signer.active.kid,
+      alg: deps.signer.active.alg,
+      jti,
+      requestId,
+      exclaveId,
+      hostId: params.hostId,
+      callerUid: params.callerUid,
+      profile: params.profile ?? null,
+      execPath: params.execPath,
+      binarySha256: params.binarySha256,
+      argv: params.args ?? [],
+      cwd: params.cwd,
+      runAsUid: 0,
+      runAsGid: 0,
+      timeoutMs,
+      maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes,
+      iat,
+      exp,
+    };
+    const envelope = deps.signer.signGrant(payload);
+    const grantExpiresAt = new Date(exp * 1000).toISOString();
+
+    try {
+      createSudoRequest(deps.db, {
+        id: requestId,
+        exclaveId,
+        sessionId,
+        idempotencyKey: idemKey,
+        hostId: params.hostId,
+        callerUid: params.callerUid,
+        profile: params.profile ?? null,
+        command: params.command,
+        execPath: params.execPath,
+        binarySha256: params.binarySha256,
+        args: params.args ?? [],
+        cwd: params.cwd,
+        reason: params.reason,
+        status: "approved",
+        decisionActor: "auto",
+        decidedAt: nowIso,
+        expiresAt: null,
+        timeoutMs,
+        jti,
+        grantPayloadB64: envelope.payloadB64,
+        grantSigB64: envelope.sigB64,
+        grantExpiresAt,
+        createdAt: nowIso,
+      });
+      minted = { envelope, grantExpiresAt };
+    } catch (error) {
+      if (!isPrimaryKeyViolation(error)) throw error;
+      if (requestedId !== undefined) throw requestIdConflict(requestedId);
+      requestId = "";
+    }
+  }
+  if (minted === null) {
+    throw new SudoError("server_error", "could not allocate a request id.", {
+      reason: "request_id_collision",
+    });
+  }
 
   const persisted = getSudoRequestForExclave(deps.db, exclaveId, requestId);
   if (persisted !== undefined) {
@@ -318,7 +335,13 @@ export async function handleSudoRequest(
   }
   deps.expiry?.arm();
 
-  return { status: "approved", requestId, grant: envelope, timeoutMs, grantExpiresAt };
+  return {
+    status: "approved",
+    requestId,
+    grant: minted.envelope,
+    timeoutMs,
+    grantExpiresAt: minted.grantExpiresAt,
+  };
 }
 
 /**
@@ -372,11 +395,13 @@ export function handleSudoStatus(
 }
 
 /**
- * `sudo.report`: the audit half of the lifecycle. One report per request
- * (`already_reported` afterwards), and when the client echoes its `jti` the
- * row must carry exactly that grant — a stale report cannot land on a
- * re-minted request. The repository write stamps `reported_at` and wipes the
- * grant blob in the same statement.
+ * `sudo.report`: the audit half of the lifecycle. Only an approved request is
+ * reportable (`not_approved` on a pending/revoked row), one report per request
+ * (`already_reported` afterwards — the repository's `reported_at IS NULL`
+ * stamp is the atomic guard, the pre-check the friendly error), and when the
+ * client echoes its `jti` the row must carry exactly that grant — a stale
+ * report cannot land on a re-minted request. The repository write stamps
+ * `reported_at` and wipes the grant blob in the same statement.
  */
 export function handleSudoReport(
   deps: SudoServiceDeps,
@@ -396,6 +421,12 @@ export function handleSudoReport(
       requestId: row.id,
     });
   }
+  if (row.status !== "approved") {
+    throw new SudoError("bad_request", "report requires an approved request", {
+      reason: "not_approved",
+      requestId: row.id,
+    });
+  }
   if (report.jti !== undefined && row.jti !== report.jti) {
     throw new SudoError("bad_request", "jti mismatch", {
       reason: "jti_mismatch",
@@ -403,7 +434,7 @@ export function handleSudoReport(
     });
   }
 
-  recordSudoReportAndScrubGrant(
+  const reported = recordSudoReportAndScrubGrant(
     deps.db,
     exclaveId,
     report.requestId,
@@ -419,6 +450,14 @@ export function handleSudoReport(
     },
     new Date().toISOString(),
   );
+  // The pre-checks above read the row; only the stamping UPDATE is atomic.
+  // A zero-change write here is the lost race against a concurrent report.
+  if (reported === undefined) {
+    throw new SudoError("bad_request", "already reported", {
+      reason: "already_reported",
+      requestId: row.id,
+    });
+  }
 }
 
 /**

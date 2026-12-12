@@ -237,11 +237,13 @@ describe("sudo_requests audit lifecycle", () => {
       "sr_2",
       "sr_1",
     ]);
-    // The cursor is `created_at < before`: the boundary row itself drops out.
-    expect(listSudoRequestRows(db, { before: T3, limit: 10 }).map((row) => row.id)).toEqual([
-      "sr_2",
-      "sr_1",
-    ]);
+    // The cursor is the `(created_at, id)` keyset: the boundary row itself
+    // drops out, its id breaking ties at a shared timestamp.
+    expect(
+      listSudoRequestRows(db, { before: { createdAt: T3, id: "sr_3" }, limit: 10 }).map(
+        (row) => row.id,
+      ),
+    ).toEqual(["sr_2", "sr_1"]);
     expect(listSudoRequestRows(db, { status: "pending", limit: 10 }).map((row) => row.id)).toEqual([
       "sr_2",
     ]);
@@ -255,7 +257,57 @@ describe("sudo_requests audit lifecycle", () => {
     expect(listSudoRequestRows(db, { limit: 2 })).toHaveLength(2);
   });
 
-  test("recordSudoReportAndScrubGrant writes the audit and always wipes the grant blob", () => {
+  test("the before cursor tie-breaks on id, so rows sharing a timestamp page without loss", () => {
+    const db = memoryDb();
+    insertExclave(db, "ex_1");
+
+    // Both rows share one millisecond (ms ISO resolution is coarse enough):
+    // only the id breaks the tie between them.
+    createSudoRequest(db, newRequestRow({ id: "sr_a", createdAt: T2, status: "approved" }));
+    createSudoRequest(db, newRequestRow({ id: "sr_b", createdAt: T2, status: "approved" }));
+    createSudoRequest(db, newRequestRow({ id: "sr_z", createdAt: T1, status: "denied" }));
+
+    // Page 1: newest first, id DESC within one timestamp — sr_b leads.
+    expect(listSudoRequestRows(db, { limit: 1 }).map((row) => row.id)).toEqual(["sr_b"]);
+
+    // Page 2: the cursor (T2, sr_b) keeps the tie-boundary row sr_a alive.
+    expect(
+      listSudoRequestRows(db, { before: { createdAt: T2, id: "sr_b" }, limit: 1 }).map(
+        (row) => row.id,
+      ),
+    ).toEqual(["sr_a"]);
+
+    // Page 3: the walk continues past the tie down to the older row.
+    expect(
+      listSudoRequestRows(db, { before: { createdAt: T2, id: "sr_a" }, limit: 1 }).map(
+        (row) => row.id,
+      ),
+    ).toEqual(["sr_z"]);
+
+    // Page 4: nothing is older than (T1, sr_z) — the walk ends empty.
+    expect(
+      listSudoRequestRows(db, { before: { createdAt: T1, id: "sr_z" }, limit: 1 }),
+    ).toHaveLength(0);
+
+    // The filters compose with the cursor: sr_z (older, different status)
+    // survives only the filter that admits it.
+    expect(
+      listSudoRequestRows(db, {
+        status: "approved",
+        before: { createdAt: T2, id: "sr_b" },
+        limit: 10,
+      }).map((row) => row.id),
+    ).toEqual(["sr_a"]);
+    expect(
+      listSudoRequestRows(db, {
+        status: "denied",
+        before: { createdAt: T2, id: "sr_b" },
+        limit: 10,
+      }).map((row) => row.id),
+    ).toEqual(["sr_z"]);
+  });
+
+  test("recordSudoReportAndScrubGrant writes the audit, wipes the grant blob and is one-shot", () => {
     const db = memoryDb();
     insertExclave(db, "ex_1");
     insertExclave(db, "ex_2");
@@ -309,6 +361,14 @@ describe("sudo_requests audit lifecycle", () => {
     const second = recordSudoReportAndScrubGrant(db, "ex_1", "sr_2", null, REPORT, T5);
     expect(second?.reported_at).toBe(T5);
     expect(second?.grant_payload_b64).toBeNull();
+
+    // The stamp is one-shot at the statement level: once `reported_at` is
+    // set the WHERE matches nothing, so a second report reads as undefined
+    // (with or without the jti) and the first audit is never overwritten.
+    expect(recordSudoReportAndScrubGrant(db, "ex_1", "sr_2", null, REPORT, T5)).toBeUndefined();
+    expect(recordSudoReportAndScrubGrant(db, "ex_1", "sr_1", "jti-1", REPORT, T5)).toBeUndefined();
+    expect(getSudoRequestForExclave(db, "ex_1", "sr_1")?.reported_at).toBe(T4);
+    expect(getSudoRequestForExclave(db, "ex_1", "sr_2")?.reported_at).toBe(T5);
 
     // Unknown request and foreign exclave read as undefined.
     expect(
