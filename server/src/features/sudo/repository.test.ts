@@ -591,7 +591,9 @@ describe("reconcileRevokedSudoGates", () => {
     const db = memoryDb();
     insertExclave(db, "ex_revoked");
     insertExclave(db, "ex_active");
-    db.query("UPDATE exclaves SET sudo_enabled = 1, revoked_at = ? WHERE id = 'ex_revoked'").run(T1);
+    db.query("UPDATE exclaves SET sudo_enabled = 1, revoked_at = ? WHERE id = 'ex_revoked'").run(
+      T1,
+    );
     db.query("UPDATE exclaves SET sudo_enabled = 1 WHERE id = 'ex_active'").run();
     createSudoRequest(
       db,
@@ -607,7 +609,13 @@ describe("reconcileRevokedSudoGates", () => {
     );
     createSudoRequest(
       db,
-      newRequestRow({ id: "sr_pending", exclaveId: "ex_revoked", status: "pending", expiresAt: T2, createdAt: T0 }),
+      newRequestRow({
+        id: "sr_pending",
+        exclaveId: "ex_revoked",
+        status: "pending",
+        expiresAt: T2,
+        createdAt: T0,
+      }),
     );
     createSudoRequest(
       db,
@@ -661,6 +669,8 @@ describe("toSudoRequestRecord", () => {
       command: "systemctl",
       execPath: "/usr/bin/systemctl",
       binarySha256: "ab".repeat(32),
+      argsCount: 2,
+      argsPreview: "--no-pager status",
       args: ["--no-pager", "status"],
       cwd: "/home/operator",
       reason: "restart the service",

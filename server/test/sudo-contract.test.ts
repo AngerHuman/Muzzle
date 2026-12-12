@@ -78,7 +78,7 @@ interface ContractSend {
 /** One exclave's gate state, written straight into the `exclaves` row. */
 interface ContractExclaveFixture {
   /** The persisted `Attest.posture`; `null` (or absent) leaves the row posture-less. */
-  posture?: Record<string, unknown> | null;
+  posture?: ExclavePosture | Record<string, unknown> | null;
   sudoEnabled?: number;
   /**
    * An array is stored as JSON (the normal scope); a bare string is stored
@@ -251,17 +251,15 @@ async function activeSigningKid(context: TestContext): Promise<string> {
  * active kid: the mint gate refuses a posture that does not pin it (F47),
  * and the test servers generate a fresh key per run.
  */
-async function resolvePosture(
-  context: TestContext,
-  posture: Record<string, unknown> | null,
-): Promise<Record<string, unknown> | null> {
-  if (posture === null) return null;
-  const executor = posture.executor as { pinnedGrantKids?: unknown } | undefined;
+async function resolvePosture(context: TestContext, posture: unknown): Promise<unknown> {
+  if (posture === null || typeof posture !== "object") return posture;
+  const record = posture as Record<string, unknown>;
+  const executor = record.executor as { pinnedGrantKids?: unknown } | undefined;
   const kids = executor?.pinnedGrantKids;
   if (!Array.isArray(kids) || !kids.includes("$signingKid")) return posture;
   const kid = await activeSigningKid(context);
   return {
-    ...posture,
+    ...record,
     executor: {
       ...executor,
       pinnedGrantKids: kids.map((entry) => (entry === "$signingKid" ? kid : entry)),

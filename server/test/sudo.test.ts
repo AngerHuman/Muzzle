@@ -105,7 +105,7 @@ function sudoRequestParams(overrides: Record<string, unknown> = {}): Record<stri
 /** Builds a mock exclave, attests the posture and returns the live channel. */
 async function connectWithPosture(
   context: TestContext,
-  posture: Record<string, unknown>,
+  posture: ExclavePosture,
 ): Promise<{ exclaveId: string; connection: TcpConnection }> {
   const built = await context.buildMockExclave();
   const { connection } = await openExclave(context, built.credentials, { posture });

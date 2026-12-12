@@ -11,9 +11,11 @@ import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
 import {
+  getSudoRequestById,
   getSudoRotationStatus,
   listSudoRequestRows,
   revokeExclaveSudo,
+  toSudoRequestListItem,
   toSudoRequestRecord,
   updateExclaveSudoPolicy,
 } from "./service";
@@ -80,8 +82,26 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       withSudoErrors(async () => {
         await requireAdmin(req, deps.auth, ctx.ip);
         const query = parseRequestsQuery(ctx.url.searchParams);
+        // Detail read (F63): one full record — the only surface carrying the
+        // complete argv — answered in the same envelope.
+        if (query.requestId !== undefined) {
+          const row = getSudoRequestById(deps.db, query.requestId);
+          if (row === undefined) {
+            throw new SudoError("not_found", "Unknown sudo request.", {
+              reason: "request",
+              requestId: query.requestId,
+            });
+          }
+          const body: SudoRequestsResponse = {
+            requests: [toSudoRequestRecord(row)],
+            nextBefore: null,
+          };
+          return json(body);
+        }
         const rows = listSudoRequestRows(deps.db, query);
-        const requests = rows.map(toSudoRequestRecord);
+        // List rows carry argsCount + a bounded argsPreview, never the full
+        // argv (F63), so a full page stays a small response.
+        const requests = rows.map(toSudoRequestListItem);
         // A full page means the walk may continue: the cursor of its last row
         // is the next page's `before`. A short page ends the history.
         const last = rows.length === query.limit ? rows.at(-1) : undefined;

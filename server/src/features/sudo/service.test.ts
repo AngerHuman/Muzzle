@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AdminEvent, type ExclavePosture, isSudoRequestRecord } from "@muzzle/protocol";
+import { type AdminEvent, type ExclavePosture } from "@muzzle/protocol";
 import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
@@ -43,10 +43,7 @@ const EXCLAVE_ID = "ex_1";
  * One shared on-disk key pair for the whole file, so the fixtures can pin
  * the signer's real active kid (the mint gate refuses an unpinned kid, F47).
  */
-const SHARED_KEYS_DB = join(
-  mkdtempSync(join(tmpdir(), "muzzle-sudo-service-test-")),
-  "db.sqlite",
-);
+const SHARED_KEYS_DB = join(mkdtempSync(join(tmpdir(), "muzzle-sudo-service-test-")), "db.sqlite");
 const PINNED_KID = ensureSudoSigningKeys({
   dbPath: SHARED_KEYS_DB,
   sudoSigningAlg: "ed25519",
@@ -446,15 +443,11 @@ describe("handleSudoRequest", () => {
     expect(row.grant_expires_at).toBe(result.grantExpiresAt);
     expect(row.grant_expires_at).toBe(new Date(payload.exp * 1000).toISOString());
 
-    // One `sudo.resolved` admin event with the full audit record...
+    // One `sudo.resolved` admin event with the minimal nudge payload (F63)...
     expect(harness.broadcasts).toHaveLength(1);
     const event = harness.broadcasts[0];
     if (event === undefined) throw new Error("expected one broadcast");
-    expect(event.type).toBe("sudo.resolved");
-    if (event.type !== "sudo.resolved") throw new Error("expected a sudo.resolved event");
-    expect(event.request.id).toBe(result.requestId);
-    expect(event.request.status).toBe("approved");
-    expect(isSudoRequestRecord(event.request)).toBe(true);
+    expect(event).toEqual({ type: "sudo.resolved", id: result.requestId, status: "approved" });
 
     // ...and the expiry coordinator is re-armed for the new deadline.
     expect(harness.armedCount()).toBe(1);
@@ -970,8 +963,9 @@ describe("handleSudoStatus", () => {
     if (mine.status !== "approved" || theirs.status !== "approved") {
       throw new Error("expected approved results");
     }
-    db.query("UPDATE sudo_requests SET grant_expires_at = ? WHERE grant_expires_at IS NOT NULL")
-      .run("2026-01-01T00:00:00.000Z");
+    db.query(
+      "UPDATE sudo_requests SET grant_expires_at = ? WHERE grant_expires_at IS NOT NULL",
+    ).run("2026-01-01T00:00:00.000Z");
 
     // ex_1's status read scrubs its own expired row...
     const status = handleSudoStatus(harness.deps, EXCLAVE_ID, mine.requestId);
@@ -1489,7 +1483,7 @@ describe("structured logging (F53)", () => {
     console.warn = (...args: unknown[]) => {
       lines.push(args.map(String).join(" "));
     };
-    let result;
+    let result: Awaited<ReturnType<typeof handleSudoRequest>>;
     try {
       result = await handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null);
     } finally {
@@ -1542,7 +1536,9 @@ describe("structured logging (F53)", () => {
     });
     const notPushed = lines.filter((line) => line.startsWith("[sudo] revoke nudge not pushed "));
     expect(notPushed).toHaveLength(1);
-    expect(JSON.parse(notPushed[0]?.replace("[sudo] revoke nudge not pushed ", "") ?? "{}")).toEqual({
+    expect(
+      JSON.parse(notPushed[0]?.replace("[sudo] revoke nudge not pushed ", "") ?? "{}"),
+    ).toEqual({
       exclaveId: EXCLAVE_ID,
       reason: "operator_revoked",
     });

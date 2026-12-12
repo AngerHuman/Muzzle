@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { SudoPolicy, SudoRequestRecord } from "@muzzle/protocol";
+import type { SudoPolicy, SudoRequestListItem, SudoRequestRecord } from "@muzzle/protocol";
 import type {
   ExclaveSudoRow,
   NewSudoRequestRow,
@@ -137,47 +137,6 @@ export function createSudoRequest(db: Database, row: NewSudoRequestRow): void {
     row.grantExpiresAt,
     row.createdAt,
   );
-}
-
-/**
- * The insert shape re-read as a stored row: the service builds the
- * broadcast record from memory (no post-INSERT SELECT, F42). The audit
- * columns an insert never sets read as their NULL/0 defaults.
- */
-export function newRowAsStored(row: NewSudoRequestRow): SudoRequestRow {
-  return {
-    id: row.id,
-    exclave_id: row.exclaveId,
-    session_id: row.sessionId,
-    idempotency_key: row.idempotencyKey,
-    host_id: row.hostId,
-    caller_uid: row.callerUid,
-    profile: row.profile,
-    command: row.command,
-    exec_path: row.execPath,
-    binary_sha256: row.binarySha256,
-    args_json: JSON.stringify(row.args),
-    cwd: row.cwd,
-    reason: row.reason,
-    status: row.status,
-    decision_actor: row.decisionActor,
-    decided_at: row.decidedAt,
-    expires_at: row.expiresAt,
-    timeout_ms: row.timeoutMs,
-    jti: row.jti,
-    grant_payload_b64: row.grantPayloadB64,
-    grant_sig_b64: row.grantSigB64,
-    grant_expires_at: row.grantExpiresAt,
-    exit_code: null,
-    signal: null,
-    duration_ms: null,
-    stdout_bytes: null,
-    stderr_bytes: null,
-    truncated: 0,
-    output_sha256: null,
-    reported_at: null,
-    created_at: row.createdAt,
-  };
 }
 
 /** The idempotency replay of one exclave's key (`(exclave_id, idempotency_key)` is unique). */
@@ -428,20 +387,33 @@ export function pruneSudoRequests(db: Database, now: string): number {
 }
 
 /**
- * The admin-wire projection of one audit row. A corrupt `args_json` blob
- * degrades to `[]` (the command/reason audit stays intact) instead of
- * throwing, matching the sudo projection in `features/exclaves`.
+ * Decodes the `args_json` blob of one row. A corrupt blob degrades to `[]`
+ * (the command/reason audit stays intact) instead of throwing, matching the
+ * sudo projection in `features/exclaves`.
  */
-export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
-  let args: string[] = [];
+function parseArgsJson(argsJson: string): string[] {
   try {
-    const parsed: unknown = JSON.parse(row.args_json);
+    const parsed: unknown = JSON.parse(argsJson);
     if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      args = parsed as string[];
+      return parsed as string[];
     }
   } catch {
     // A corrupt args blob reads as empty; nothing else about the row is lost.
   }
+  return [];
+}
+
+/** Cap for the list projection's joined-args preview (F63): the full argv never leaves the detail read. */
+const ARGS_PREVIEW_CHARS = 200;
+
+/**
+ * The admin-wire LIST projection of one audit row (F63): the full argv is
+ * replaced by `argsCount` + a bounded `argsPreview`, so a page of rows cannot
+ * carry megabytes of exclave-supplied text.
+ */
+export function toSudoRequestListItem(row: SudoRequestRow): SudoRequestListItem {
+  const args = parseArgsJson(row.args_json);
+  const joined = args.join(" ");
   return {
     id: row.id,
     exclaveId: row.exclave_id,
@@ -452,7 +424,9 @@ export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
     command: row.command,
     execPath: row.exec_path,
     binarySha256: row.binary_sha256,
-    args,
+    argsCount: args.length,
+    argsPreview:
+      joined.length > ARGS_PREVIEW_CHARS ? `${joined.slice(0, ARGS_PREVIEW_CHARS)}…` : joined,
     cwd: row.cwd,
     reason: row.reason,
     status: row.status,
@@ -469,4 +443,12 @@ export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
     createdAt: row.created_at,
     reportedAt: row.reported_at,
   };
+}
+
+/**
+ * The admin-wire DETAIL projection of one audit row: the list item plus the
+ * full `args` argv, served only for a single-request read (F63).
+ */
+export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
+  return { ...toSudoRequestListItem(row), args: parseArgsJson(row.args_json) };
 }
