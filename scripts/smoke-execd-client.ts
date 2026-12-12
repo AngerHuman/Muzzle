@@ -13,7 +13,8 @@
  *   6. cancel from the same uid interrupts a long-running exec.
  *
  * Exits non-zero on the first failed assertion. It is driven by
- * `scripts/smoke-execd-root.sh`; not part of `bun test`.
+ * `scripts/smoke-execd-root.sh` (or `bun run smoke:execd-client` with the
+ * same arguments); not part of `bun test`.
  */
 
 import { sign as cryptoSign, randomUUID } from "node:crypto";
