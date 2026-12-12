@@ -102,9 +102,16 @@ const bigTarget = ["dockerd", "containerd", "gh", "docker"]
       target !== null && statSync(target.execPath).size >= 20 * 1024 * 1024,
   );
 
+/**
+ * A root-owned binary carrying a setuid/setgid bit (F08): where the host has
+ * none on the fixed PATH the tests skip themselves.
+ */
+const setuidTarget = findTarget(["passwd", "mount", "su"]);
+
 const testWithBinary = echoTarget === null ? test.skip : test;
 const testWithSh = shTarget === null ? test.skip : test;
 const testWithBigBinary = bigTarget === null ? test.skip : test;
+const testWithSetuid = setuidTarget === null ? test.skip : test;
 
 /**
  * True when the host can reach `spawnProcess`'s systemd branch at all (the
@@ -526,6 +533,52 @@ describe("Executor.prepare", () => {
     expect(a.binarySha256).toBe(b.binarySha256);
     // ... and the pair costs one stream, not two (F03).
     expect(concurrentMs).toBeLessThan(sequentialMs);
+  });
+});
+
+// --- setuid/setgid bits (F08) ----------------------------------------------------------------
+
+describe("setuid/setgid bits", () => {
+  testWithSetuid("a non-root profile refuses a setuid binary in prepare", async () => {
+    const target = requireTarget(setuidTarget, "setuid binary");
+    const harness = setup([testProfile(target.execPath, "setuid-test")]);
+
+    const error = await expectRunnerError(
+      harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID),
+      "binary_unsafe",
+    );
+    expect(error.details).toMatchObject({ execPath: target.execPath });
+  });
+
+  testWithSetuid("a root profile may keep a setuid binary", async () => {
+    const target = requireTarget(setuidTarget, "setuid binary");
+    const harness = setup([
+      testProfile(target.execPath, "setuid-root", { runAsUid: 0, runAsGid: 0 }),
+    ]);
+
+    const result = await harness.executor.prepare(
+      { command: target.command, args: ["x"] },
+      CALLER_UID,
+    );
+    expect(result.profile).toBe("setuid-root");
+  });
+
+  testWithSetuid("exec refuses the setuid binary for a non-root runAs before spending the jti", async () => {
+    const target = requireTarget(setuidTarget, "setuid binary");
+    const harness = setup([testProfile(target.execPath, "setuid-test")]);
+    const envelope = signGrant(
+      grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+        argv: ["x"],
+      }),
+      harness.keys.privateKey,
+    );
+
+    await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+    // The refusal lands before `jti.claim`: the retry refuses identically
+    // instead of `grant_replayed`.
+    await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
   });
 });
 
