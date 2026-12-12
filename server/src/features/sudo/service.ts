@@ -25,7 +25,7 @@ import {
   newRowAsStored,
   recordSudoReportAndScrubGrant,
   revokePendingForExclave,
-  scrubExpiredGrants,
+  scrubExpiredGrantsForExclave,
   scrubGrantsForExclave,
   toSudoRequestRecord,
   updateSudoPolicy,
@@ -428,7 +428,9 @@ export function handleSudoStatus(
     row.grant_expires_at !== null &&
     row.grant_expires_at <= nowIso
   ) {
-    scrubExpiredGrants(deps.db, nowIso);
+    // Lazy scrub scoped to this exclave's rows only (F50): a status read
+    // must not wipe other exclaves' grants.
+    scrubExpiredGrantsForExclave(deps.db, exclaveId, nowIso);
     const reread = getSudoRequestForExclave(deps.db, exclaveId, requestId);
     if (reread !== undefined) row = reread;
   }
