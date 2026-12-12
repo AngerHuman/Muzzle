@@ -20,7 +20,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ExecdErrorCode } from "@muzzle/protocol/execd";
+import {
+  encodeExecdOk,
+  type ExecdErrorCode,
+  MAX_UDS_RESPONSE_BYTES,
+} from "@muzzle/protocol/execd";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
@@ -824,6 +828,42 @@ describe("Executor.exec", () => {
     expect(Buffer.byteLength(result.stdout, "utf8")).toBe(4_096);
     expect(result.stderrBytes).toBe(0);
     expect(result.outputSha256).toBe(outputSha256("\0".repeat(4_096), ""));
+  });
+
+  testWithSh("shares one output budget so the frame fits the 4 MiB response cap", async () => {
+    const sh = requireTarget(shTarget, "sh binary");
+    const harness = setup([shTestProfile(sh.execPath, { maxOutputBytes: 1_048_576 })], {
+      configOverrides: { maxOutputBytes: 1_048_576 },
+    });
+    // 1 MiB of NUL bytes on EACH stream — the worst-case JSON inflation
+    // (every raw byte escapes to six chars). Pre-fix each stream kept the
+    // full 1 MiB cap, so the frame blew past 4 MiB and the caller got
+    // `too_large` AFTER the root command had already run (F15).
+    const claim = grantPayload(harness.keys, {
+      execPath: sh.execPath,
+      binarySha256: sha256Of(sh.execPath),
+      argv: ["-c", "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2"],
+      maxOutputBytes: 1_048_576,
+    });
+
+    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+
+    expect(result.exitCode).toBe(0);
+    // Both streams produced their full 1 MiB; both are cut by the budget.
+    expect(result.stdoutBytes).toBe(1_048_576);
+    expect(result.stderrBytes).toBe(1_048_576);
+    expect(result.stdoutTruncated).toBe(true);
+    expect(result.stderrTruncated).toBe(true);
+    // The retained pool is shared: together the two prefixes stay inside the
+    // frame budget ...
+    const retained =
+      Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
+    expect(retained).toBeGreaterThan(0);
+    expect(retained).toBeLessThanOrEqual(Math.floor((MAX_UDS_RESPONSE_BYTES - 8 * 1024) / 6));
+    // ... so the ok frame fits `MAX_UDS_RESPONSE_BYTES` verbatim.
+    expect(Buffer.byteLength(encodeExecdOk(1, result), "utf8")).toBeLessThanOrEqual(
+      MAX_UDS_RESPONSE_BYTES,
+    );
   });
 
   testWithBinary("audits one compact line per exec without raw output", async () => {
