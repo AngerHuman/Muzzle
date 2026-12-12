@@ -32,6 +32,15 @@ import { selectProfile } from "./policy";
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
+/**
+ * The jti is interpolated into the systemd scope unit name
+ * (`muzzle-exec-<jti>` in `runner.ts`): only the unit-safe alphabet survives
+ * — a space, `/`, `.` or `@` would break the unit name or collide with
+ * systemd's own naming, so the shape is rejected here, at the trust boundary
+ * (F10), rather than discovered by `systemd-run` at spawn time.
+ */
+const JTI_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
 export type VerifyGrantOutcome =
   | { ok: true; payload: SudoGrantPayload; profile: SudoProfile }
   | { ok: false; code: ExecdErrorCode; message: string; details?: Record<string, unknown> };
@@ -79,7 +88,8 @@ function isGrantPayload(value: unknown): value is SudoGrantPayload {
   if (!stringIn("kid", 64) || !(SUDO_GRANT_ALGS as readonly string[]).includes(p.alg as string)) {
     return false;
   }
-  if (!stringIn("jti", 128) || !stringIn("requestId", SUDO_REQUEST_LIMITS.maxRequestIdLength)) {
+  if (typeof p.jti !== "string" || !JTI_RE.test(p.jti)) return false;
+  if (!stringIn("requestId", SUDO_REQUEST_LIMITS.maxRequestIdLength)) {
     return false;
   }
   if (!stringIn("exclaveId", 128) || !stringIn("hostId", SUDO_REQUEST_LIMITS.maxHostIdLength)) {
