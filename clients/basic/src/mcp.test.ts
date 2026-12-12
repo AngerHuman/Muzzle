@@ -400,13 +400,62 @@ describe("concurrent tools/call and cancellation", () => {
     tool.calls[0]?.resolve({ late: true });
     expect(await call).toBeUndefined();
 
-    // Cancellation freed the slot: id 1 can be reused.
+    // The settled (cancelled) call's finally freed the slot: id 1 is reusable.
     const again = handler.handle({ id: 1, method: "tools/call", params: { name: "controlled" } });
     tool.resolveLatest({ fresh: true });
     expect(resultOf(await again)).toEqual({
       resultType: "complete",
       content: [{ type: "text", text: JSON.stringify({ fresh: true }, null, 2) }],
     });
+  });
+
+  test("cancelling a running call keeps its in-flight entry until the tool settles", async () => {
+    const tool = new ControlledTool("controlled");
+    const handler = makeHandlerWith([tool]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+
+    const running: Promise<McpResponse | undefined>[] = [];
+    for (let id = 1; id <= MAX_CONCURRENT_TOOL_CALLS; id += 1) {
+      running.push(handler.handle({ id, method: "tools/call", params: { name: "controlled" } }));
+    }
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
+
+    // Cancel the first call: the tool sees the abort…
+    await handler.handle({ method: "notifications/cancelled", params: { requestId: 1 } });
+    expect(tool.calls[0]?.signal?.aborted).toBe(true);
+
+    // …but the entry stays until the execution settles, so the id is not free
+    // for reuse…
+    const duplicate = await handler.handle({
+      id: 1,
+      method: "tools/call",
+      params: { name: "controlled" },
+    });
+    expect(errorOf(duplicate)).toEqual({ code: -32600, message: "Duplicate request id" });
+
+    // …and the cap is not bypassed: a fresh call queues instead of starting.
+    const fresh = handler.handle({
+      id: 100,
+      method: "tools/call",
+      params: { name: "controlled" },
+    });
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
+
+    // The cancelled tool settles: the slot frees for the queued call, and only
+    // then can the cancelled id be reused.
+    tool.calls[0]?.resolve({ late: true });
+    expect(await running[0]).toBeUndefined();
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS + 1);
+
+    tool.calls[MAX_CONCURRENT_TOOL_CALLS]?.resolve({ fresh: true });
+    expect(resultOf(await fresh)).toEqual({
+      resultType: "complete",
+      content: [{ type: "text", text: JSON.stringify({ fresh: true }, null, 2) }],
+    });
+
+    const reuse = handler.handle({ id: 1, method: "tools/call", params: { name: "controlled" } });
+    tool.resolveLatest({ again: true });
+    expect((await reuse)?.id).toBe(1);
   });
 
   test("cancelling an unknown requestId is a safe no-op", async () => {
