@@ -98,13 +98,16 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
           };
           return json(body);
         }
-        const rows = listSudoRequestRows(deps.db, query);
+        // Fetch limit+1 to learn whether another page exists (F64): the
+        // cursor is only sent when the history actually continues past this
+        // page, so an exactly-full last page answers nextBefore: null.
+        const rows = listSudoRequestRows(deps.db, { ...query, limit: query.limit + 1 });
+        const hasMore = rows.length > query.limit;
+        const page = hasMore ? rows.slice(0, query.limit) : rows;
         // List rows carry argsCount + a bounded argsPreview, never the full
         // argv (F63), so a full page stays a small response.
-        const requests = rows.map(toSudoRequestListItem);
-        // A full page means the walk may continue: the cursor of its last row
-        // is the next page's `before`. A short page ends the history.
-        const last = rows.length === query.limit ? rows.at(-1) : undefined;
+        const requests = page.map(toSudoRequestListItem);
+        const last = hasMore ? page.at(-1) : undefined;
         const nextBefore =
           last === undefined ? null : encodeCursor({ createdAt: last.created_at, id: last.id });
         const body: SudoRequestsResponse = { requests, nextBefore };
