@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act } from "react";
-import { exclave } from "../../test/fixtures";
+import { exclave, posture, sudoState } from "../../test/fixtures";
 import { cleanup, render } from "../../test/render";
 import {
   installStubWebSocket,
@@ -9,7 +9,7 @@ import {
   StubWebSocket,
 } from "../../test/stub-websocket";
 import { type AdminLive, AdminLiveProvider, useAdminLive } from "./admin-live";
-import type { ExclaveRecord } from "./types";
+import { type ExclaveRecord, LEGACY_SUDO, type SudoRequestRecord } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -18,6 +18,38 @@ afterEach(() => {
 
 const record = (overrides: Partial<ExclaveRecord> = {}): ExclaveRecord =>
   exclave({ downloads: 0, connected: false, activeSessions: 0, lastSeenAt: null, ...overrides });
+
+/** One `sudo_requests` row, as the audit nudges carry it. */
+function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRecord {
+  return {
+    id: "sr_1",
+    exclaveId: "ex_1",
+    sessionId: null,
+    hostId: "host_test_0001",
+    callerUid: 1000,
+    profile: null,
+    command: "uname -a",
+    execPath: "/usr/bin/uname",
+    binarySha256: "a".repeat(64),
+    args: ["-a"],
+    cwd: "/home/agent",
+    reason: "kernel info",
+    status: "pending",
+    timeoutMs: 5_000,
+    jti: null,
+    grantExpiresAt: null,
+    exitCode: null,
+    signal: null,
+    durationMs: null,
+    stdoutBytes: null,
+    stderrBytes: null,
+    truncated: false,
+    outputSha256: null,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    reportedAt: null,
+    ...overrides,
+  };
+}
 
 function snapshot(exclaves: unknown[]): unknown {
   return { type: "snapshot", stats: {}, exclaves, sessions: [] };
@@ -280,5 +312,138 @@ describe("AdminLiveProvider", () => {
     unsubscribe();
     fire({ type: "exclave.deleted", exclaveId: "ex_1" });
     expect(seen).toHaveLength(2);
+  });
+});
+
+describe("AdminLiveProvider sudo gate", () => {
+  test("exclave.updated merges the sudo gate into the table", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record({ sudo: sudoState({ enabled: false, allowedBins: ["uname"] }) })]));
+    await tick();
+    expect(live().exclaves?.[0]?.sudo?.enabled).toBe(false);
+
+    fire({
+      type: "exclave.updated",
+      exclave: record({ sudo: sudoState({ enabled: true, allowedBins: ["uname", "dpkg"] }) }),
+    });
+    await tick();
+
+    const row = live().exclaves?.find((item) => item.id === "ex_1");
+    expect(row?.sudo?.enabled).toBe(true);
+    expect(row?.sudo?.allowedBins).toEqual(["uname", "dpkg"]);
+    // The row is merged, not replaced: its identity survives the refresh.
+    expect(row?.token).toBe("ex_live_abcdef1234567890");
+  });
+
+  test("patchSudo merges onto an existing sudo state and never touches presence (H29)", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(
+      snapshot([
+        record({
+          connected: false,
+          lastSeenAt: null,
+          conflictCount: 0,
+          sudo: sudoState({ enabled: false, allowedBins: ["uname"], posture: posture() }),
+        }),
+      ]),
+    );
+    await tick();
+
+    // A fresher presence frame lands between the snapshot and the mutation.
+    fire({
+      type: "exclave.connected",
+      exclave: record({
+        connected: true,
+        lastSeenAt: "2026-12-01T00:00:00.000Z",
+        conflictCount: 3,
+      }),
+      session: {},
+    });
+    await tick();
+
+    act(() => {
+      live().patchSudo("ex_1", { enabled: true, allowedBins: ["uname", "dpkg"] });
+    });
+    await tick();
+
+    const row = live().exclaves?.find((item) => item.id === "ex_1");
+    // The sudo section took the patch; the rest of the gate survived.
+    expect(row?.sudo?.enabled).toBe(true);
+    expect(row?.sudo?.allowedBins).toEqual(["uname", "dpkg"]);
+    expect(row?.sudo?.policy).toBe("always");
+    expect(row?.sudo?.posture).toEqual(posture());
+    // Presence fields are exactly the fresher frame's — never rolled back.
+    expect(row?.connected).toBe(true);
+    expect(row?.lastSeenAt).toBe("2026-12-01T00:00:00.000Z");
+    expect(row?.conflictCount).toBe(3);
+  });
+
+  test("patchSudo on a legacy row builds its sudo from LEGACY_SUDO", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()])); // the fixture carries no `sudo`: legacy shape
+    await tick();
+    expect(live().exclaves?.[0]?.sudo).toBeUndefined();
+
+    act(() => {
+      live().patchSudo("ex_1", { enabled: true, allowedBins: ["uname"] });
+    });
+    await tick();
+
+    expect(live().exclaves?.[0]?.sudo).toEqual({
+      ...LEGACY_SUDO,
+      enabled: true,
+      allowedBins: ["uname"],
+    });
+  });
+
+  test("patchSudo on a missing id is a no-op", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+
+    act(() => {
+      live().patchSudo("ex_missing", { enabled: true });
+    });
+    await tick();
+
+    expect(live().exclaves?.map((item) => item.id)).toEqual(["ex_1"]);
+    expect(live().exclaves?.[0]?.sudo).toBeUndefined();
+  });
+
+  test("sudo.requested and sudo.resolved reach subscribers without touching the fleet", async () => {
+    installStubWebSocket();
+    const { live } = mountProvider();
+    const seen: string[] = [];
+    live().subscribe((event) => seen.push(event.type));
+    act(() => {
+      lastSocket().fireOpen();
+    });
+    fire(snapshot([record()]));
+    await tick();
+    const before = live().exclaves;
+
+    fire({ type: "sudo.requested", request: sudoRequest() });
+    fire({ type: "sudo.resolved", request: sudoRequest({ status: "approved" }) });
+    await tick();
+
+    expect(seen).toEqual(["snapshot", "sudo.requested", "sudo.resolved"]);
+    // Audit nudges are Logs material: the fleet table keeps its exact paint.
+    expect(live().exclaves).toBe(before);
   });
 });

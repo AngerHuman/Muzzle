@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { exclave } from "../../test/fixtures";
-import type { ExclaveRecord, SecretDraft } from "./types";
+import { exclave, posture, sudoState } from "../../test/fixtures";
+import type { ExclaveRecord, ExclaveSudoState, SecretDraft } from "./types";
 import {
+  canPostureElevate,
   deriveExclavePresence,
   draftToCreateBody,
   draftToPatchBody,
+  isExclaveRecord,
+  isExclaveSudoState,
   isSecretRecord,
+  LEGACY_SUDO,
   requiredFieldsFor,
+  SUDO_MAX_ALLOWED_BIN_LENGTH,
+  SUDO_MAX_ALLOWED_BINS,
 } from "./types";
 
 function draft(overrides: Partial<SecretDraft> = {}): SecretDraft {
@@ -194,5 +200,43 @@ describe("isSecretRecord", () => {
     expect(isSecretRecord(row({ externalDeletedAt: "not a date" }))).toBe(true);
     expect(isSecretRecord(null)).toBe(false);
     expect(isSecretRecord("row")).toBe(false);
+  });
+});
+
+describe("sudo gate shapes", () => {
+  test("LEGACY_SUDO is a valid sudo state (the fail-closed fallback)", () => {
+    expect(isExclaveSudoState(LEGACY_SUDO)).toBe(true);
+    expect(LEGACY_SUDO.enabled).toBe(false);
+    expect(LEGACY_SUDO.policy).toBe("always");
+    expect(LEGACY_SUDO.allowedBins).toEqual([]);
+    expect(LEGACY_SUDO.leaseExpiresAt).toBeNull();
+    expect(LEGACY_SUDO.posture).toBeNull();
+    expect(LEGACY_SUDO.lastPostureAt).toBeNull();
+  });
+
+  test("the server caps are mirrored for client-side feedback", () => {
+    expect(SUDO_MAX_ALLOWED_BINS).toBe(64);
+    expect(SUDO_MAX_ALLOWED_BIN_LENGTH).toBe(128);
+  });
+
+  test("isExclaveRecord does not drop a row over a broken sudo field", () => {
+    // The sudo guard belongs to the section, not to the row: a half-built
+    // sudo object must not cost the operator the whole exclave row.
+    expect(isExclaveRecord(exclave())).toBe(true);
+    expect(isExclaveRecord(exclave({ sudo: sudoState() }))).toBe(true);
+    expect(
+      isExclaveRecord(exclave({ sudo: { enabled: "yes" } as unknown as ExclaveSudoState })),
+    ).toBe(true);
+  });
+
+  test("canPostureElevate gates on the linux executor posture", () => {
+    expect(canPostureElevate(posture())).toBe(true);
+    expect(canPostureElevate(posture({ os: "darwin" }))).toBe(false);
+    expect(
+      canPostureElevate(posture({ executor: { ...posture().executor, available: false } })),
+    ).toBe(false);
+    expect(canPostureElevate(posture({ executor: { ...posture().executor, callerUid: 0 } }))).toBe(
+      false,
+    );
   });
 });

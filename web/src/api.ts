@@ -11,6 +11,8 @@ import type {
   SessionUser,
   SourceKindDescriptor,
   SourceSummary,
+  SudoRevokeResponse,
+  SudoSigningKeysResponse,
 } from "./shared/types";
 import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
 
@@ -350,4 +352,37 @@ export async function downloadExclaveArtifact(id: string): Promise<string> {
 
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   return fileName;
+}
+
+// --- sudo gate -----------------------------------------------------------------------
+
+/**
+ * Operator mutation of one exclave's sudo gate (v1 opens only `enabled` and
+ * the `allowedBins` allowlist). The server confirms with the full record; the
+ * caller applies its `sudo` projection through `AdminLive.patchSudo`.
+ */
+export function updateExclaveSudo(
+  id: string,
+  patch: { enabled?: boolean; allowedBins?: string[] },
+): Promise<ExclaveRecord> {
+  return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+/**
+ * Revokes every grant of one exclave, killing the in-flight run by default.
+ * `pushed` is honest about whether the hub's WS delivered the revocation.
+ */
+export function revokeExclaveSudo(id: string, killInFlight = true): Promise<SudoRevokeResponse> {
+  return request<SudoRevokeResponse>(`/api/exclaves/${encodeURIComponent(id)}/sudo/revoke`, {
+    method: "POST",
+    body: JSON.stringify({ killInFlight }),
+  });
+}
+
+/** The Hub's grant-signing keys plus the ready `grant-keys.json` payload. */
+export function fetchSudoSigningKeys(): Promise<SudoSigningKeysResponse> {
+  return request<SudoSigningKeysResponse>("/api/sudo/signing-keys");
 }

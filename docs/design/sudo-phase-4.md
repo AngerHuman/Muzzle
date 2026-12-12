@@ -1,5 +1,16 @@
 # Sudo Gate v2 — План Фазы 4 (Web Console `web/` — минимальный v1)
 
+> **Planning synthesis (2026-12-12):** два независимых планировщика (Antigravity + Vibe Mistral) сверили этот план с кодом Фаз 1–3. Итоговые решения, обязательные к реализации:
+> - **Posture не пушится по WS** (`updateExclavePosture` пишет только в БД): показывать `Posture as of …` и кнопку Refresh (`resync` / REST list), иначе бейдж stale после re-attest.
+> - **`sudo.requested` в v1 не рассылается** (есть только `sudo.resolved` при idempotent replay): UI не строит на них состояние; `notify` pass-through, аудит — Logs.
+> - **410 на sudo-REST не существует**: обрабатывать 400/404/409/422/500 + network, 401 — глобально.
+> - `GET /api/sudo/signing-keys` → `{ active, staged: … | null, grantKeysJson }`; `grant-keys.json` брать готовым `grantKeysJson`, не собирать вручную.
+> - `isExclaveRecord`: невалидный `sudo` не должен ронять всю строку — UI падает на `LEGACY_SUDO` (guard в секции).
+> - `Revoke & Kill` — с `ConfirmDialog` (не step-up), `pushed:false` показывать честно.
+> - `rotation-status` UI и `/api/sudo/requests` UI — НЕ в v1 (Phase 5).
+> - Мутации гейта — только server-confirmed; после PATCH применять `record.sudo` через `patchSudo`, не полный `upsert` (H29).
+> - Posture-состояния: active / Linux no-executor / Linux executor-not-ready / macOS-Windows unsupported / legacy null / revoked.
+
 > **Status (на базе `main@6ba1e13`):** в Web Console sudo UI **не реализован**. В `main@6ba1e13` `ExclaveDetailDialog.tsx` показывает только присутствие, метаданные и историю сессий, `AdminLiveProvider` (`web/src/shared/admin-live.tsx:135-156`) не обрабатывает `exclave.updated` и не имеет `patchSudo`, а `web/src/api.ts` не содержит `/api/sudo/*` вызовов. Этот документ описывает **план Фазы 4**, выполняемой **после Фаз 0 и 1** (и параллельно или после Фаз 2–3). Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–1 (ветка `feat/sudo-gate-v2`).  
