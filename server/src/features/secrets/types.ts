@@ -3,12 +3,39 @@ import {
   FIELD_RE,
   SECRET_FIELD_NAMES_BY_TYPE,
   SECRET_TYPES,
+  type SecretModes,
   type SecretType,
   type UriMatch,
 } from "@muzzle/protocol";
 
 export type { SecretModes, SecretRecord, SecretType, UriMatch } from "@muzzle/protocol";
 export { ALL_SECRET_FIELD_NAMES, SECRET_TYPES, URI_MATCHES } from "@muzzle/protocol";
+
+/**
+ * The create body after validation: every field final. Lives in `types.ts`
+ * (not `validation.ts`) so the repository layer can take it without
+ * importing the validation layer.
+ */
+export interface ValidatedSecretCreate {
+  key: string;
+  type: SecretType;
+  data: SecretData;
+  modes: SecretModes;
+  allowedDomains: string[];
+  allowedBins: string[];
+  note: string;
+}
+
+/** Resolved patch handed to the repository: type and data are final. */
+export interface ResolvedSecretPatch {
+  key?: string;
+  type: SecretType;
+  data: SecretData;
+  modes?: Partial<SecretModes>;
+  allowedDomains?: string[];
+  allowedBins?: string[];
+  note?: string;
+}
 
 /** Row values may predate the enum or come from outside: keep known types, fall back otherwise. */
 export function asSecretType(value: string, fallback: SecretType): SecretType {

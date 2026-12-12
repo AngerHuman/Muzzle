@@ -33,8 +33,8 @@ import { SudoDecisionCorrelator } from "./sudo-correlation";
 
 const DEFAULT_OP_TIMEOUT_MS = 10_000;
 
-/** Close codes that end the session for good (bad/revoked identity). */
-const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403]);
+/** Close codes that end the session for good (bad/revoked identity, session conflict). */
+const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403, 4409]);
 
 interface PendingOp {
   resolve(result: Record<string, unknown>): void;
@@ -87,8 +87,9 @@ export class TcpApi extends Api {
       }
       const reason =
         change.closeCode !== undefined ? `close ${change.closeCode}` : `state=${change.state}`;
-      // 4401/4402/4403 are terminal identity verdicts: retrying `sudo.status`
-      // on a reconnect that will never come only delays the real diagnosis.
+      // 4401/4402/4403/4409 are terminal verdicts for this session: retrying
+      // `sudo.status` on a reconnect that will never come only delays the
+      // real diagnosis.
       const terminalCode = TERMINAL_CLOSE_CODES.has(change.closeCode ?? -1);
       this.rejectAll(`muzzle: exclave session lost (${reason})`, !terminalCode);
       if (change.state === "terminal" || change.state === "closed") {

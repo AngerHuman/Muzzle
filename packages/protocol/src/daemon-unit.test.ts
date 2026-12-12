@@ -69,6 +69,16 @@ describe("grantKeysJson", () => {
   test("an empty list is still valid JSON (deny-all on the host)", () => {
     expect(JSON.parse(grantKeysJson([]))).toEqual({ v: 1, keys: [] });
   });
+
+  test("trailingNewline: false serves the REST shape (no final \\n)", () => {
+    const keys = [{ kid: "kid1", alg: "ed25519", pubPem: "-----BEGIN PUBLIC KEY-----\nk\n" }];
+    const withNewline = grantKeysJson(keys);
+    const rest = grantKeysJson(keys, { trailingNewline: false });
+    expect(withNewline.endsWith("\n")).toBe(true);
+    expect(rest.endsWith("\n")).toBe(false);
+    expect(rest).toBe(withNewline.slice(0, -1));
+    expect(JSON.parse(rest)).toEqual(JSON.parse(withNewline));
+  });
 });
 
 describe("executorJsonExample", () => {

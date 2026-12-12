@@ -2,13 +2,13 @@ import { describe, expect, test } from "bun:test";
 import {
   canPostureElevate,
   type ExclavePosture,
-  type ExclaveSudoColumns,
   type ExclaveSudoState,
   isExclaveSudoState,
   isSudoRequestRecord,
   isValidPosture,
-  parseExclaveSudoState,
+  readGrantJti,
   SUDO_REQUEST_LIMITS,
+  type SudoGrantEnvelope,
   type SudoRequestRecord,
 } from "./sudo";
 import { OPS_METHOD_NAMES } from "./vocabulary";
@@ -87,6 +87,42 @@ describe("sudo vocabulary", () => {
     expect(SUDO_REQUEST_LIMITS.minGrantTtlSec).toBe(5);
     expect(SUDO_REQUEST_LIMITS.maxGrantTtlSec).toBe(60);
     expect(SUDO_REQUEST_LIMITS.maxOutputBytes).toBe(1_048_576);
+  });
+
+  test("the request limits pin the scope and envelope caps", () => {
+    expect(SUDO_REQUEST_LIMITS.maxAllowedBins).toBe(64);
+    expect(SUDO_REQUEST_LIMITS.maxAllowedBinLength).toBe(128);
+    expect(SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes).toBe(16 * 1024);
+  });
+});
+
+describe("readGrantJti", () => {
+  function grantWith(payload: unknown): SudoGrantEnvelope {
+    return {
+      payloadB64: Buffer.from(JSON.stringify(payload), "utf8").toString("base64url"),
+      sigB64: "c2ln",
+    };
+  }
+
+  test("reads the jti out of a valid base64url payload", () => {
+    expect(readGrantJti(grantWith({ v: 1, kid: "kid-1", jti: "jti-1" }))).toBe("jti-1");
+  });
+
+  test("returns null for broken JSON or a non-base64url payload", () => {
+    expect(readGrantJti({ payloadB64: "!!!not-base64!!!", sigB64: "c2ln" })).toBeNull();
+    expect(
+      readGrantJti({
+        payloadB64: Buffer.from("{not json", "utf8").toString("base64url"),
+        sigB64: "c2ln",
+      }),
+    ).toBeNull();
+  });
+
+  test("returns null for a missing, empty or non-string jti", () => {
+    expect(readGrantJti(grantWith({ v: 1, kid: "kid-1" }))).toBeNull();
+    expect(readGrantJti(grantWith({ jti: "" }))).toBeNull();
+    expect(readGrantJti(grantWith({ jti: 42 }))).toBeNull();
+    expect(readGrantJti(grantWith(["jti-1"]))).toBeNull();
   });
 });
 
@@ -193,85 +229,6 @@ describe("isExclaveSudoState", () => {
     expect(isExclaveSudoState(sudoState({ allowedBinsCorrupt: true }))).toBe(true);
     expect(isExclaveSudoState(sudoState({ allowedBinsCorrupt: false }))).toBe(true);
     expect(isExclaveSudoState(sudoState({ allowedBinsCorrupt: "yes" }))).toBe(false);
-  });
-});
-
-describe("parseExclaveSudoState", () => {
-  const POSTURE_JSON = JSON.stringify({
-    os: "linux",
-    arch: "x64",
-    executor: {
-      available: true,
-      version: "1.0.0",
-      hostId: "host_1",
-      policyHash: "a".repeat(64),
-      pinnedGrantKids: ["kid1"],
-      callerUid: 1000,
-    },
-  });
-
-  function columns(overrides: Partial<ExclaveSudoColumns> = {}): ExclaveSudoColumns {
-    return {
-      enabled: 1,
-      policy: "always",
-      allowedBinsJson: '["echo","*"]',
-      leaseExpiresAt: null,
-      postureJson: null,
-      postureAt: null,
-      ...overrides,
-    };
-  }
-
-  test("decodes a healthy row without the corrupt flag", () => {
-    const parsed = parseExclaveSudoState(
-      columns({ postureJson: POSTURE_JSON, postureAt: "2026-12-11T00:00:00.000Z" }),
-    );
-
-    expect(parsed.allowedBinsCorrupt).toBe(false);
-    expect(parsed.state).toEqual({
-      enabled: true,
-      policy: "always",
-      allowedBins: ["echo", "*"],
-      leaseExpiresAt: null,
-      posture: linuxPosture(),
-      lastPostureAt: "2026-12-11T00:00:00.000Z",
-    });
-    expect("allowedBinsCorrupt" in parsed.state).toBe(false);
-  });
-
-  test("an unknown policy falls back to always; a known one rides through", () => {
-    expect(parseExclaveSudoState(columns({ policy: "whenever" })).state.policy).toBe("always");
-    expect(parseExclaveSudoState(columns({ policy: "lease" })).state.policy).toBe("lease");
-  });
-
-  test("a corrupt bins blob degrades to [] and flags the corrupt scope", () => {
-    // Not a JSON array at all, an array with a non-string entry, and broken
-    // JSON: all three degrade to the empty scope, flagged on both levels.
-    for (const blob of ['{"broken": true}', '["echo", 1]', "{not json"]) {
-      const parsed = parseExclaveSudoState(columns({ allowedBinsJson: blob }));
-      expect(parsed.allowedBinsCorrupt).toBe(true);
-      expect(parsed.state.allowedBins).toEqual([]);
-      expect(parsed.state.allowedBinsCorrupt).toBe(true);
-    }
-  });
-
-  test("an absent or malformed posture reads as null", () => {
-    expect(parseExclaveSudoState(columns({ postureJson: null })).state.posture).toBeNull();
-    expect(parseExclaveSudoState(columns({ postureJson: "{broken" })).state.posture).toBeNull();
-    // Valid JSON, wrong shape: dropped by the runtime guard.
-    expect(
-      parseExclaveSudoState(columns({ postureJson: '{"os":"linux"}' })).state.posture,
-    ).toBeNull();
-    expect(parseExclaveSudoState(columns({ postureJson: POSTURE_JSON })).state.posture).toEqual(
-      linuxPosture(),
-    );
-  });
-
-  test("enabled accepts the DB number and a boolean alike", () => {
-    expect(parseExclaveSudoState(columns({ enabled: 1 })).state.enabled).toBe(true);
-    expect(parseExclaveSudoState(columns({ enabled: 0 })).state.enabled).toBe(false);
-    expect(parseExclaveSudoState(columns({ enabled: true })).state.enabled).toBe(true);
-    expect(parseExclaveSudoState(columns({ enabled: false })).state.enabled).toBe(false);
   });
 });
 

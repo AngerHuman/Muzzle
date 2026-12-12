@@ -30,7 +30,7 @@ import {
   type ValidationIssue,
 } from "@muzzle/validator";
 import { compileDto } from "../../core/validation";
-import { SudoError } from "./types";
+import { SudoError, type SudoRequestsCursor } from "./types";
 
 /**
  * The sudo gate's validation: one compiled DTO per op params shape and one per
@@ -58,11 +58,9 @@ const {
   maxProfileLength: MAX_PROFILE_LENGTH,
   minTimeoutMs: MIN_TIMEOUT_MS,
   maxTimeoutMs: MAX_TIMEOUT_MS,
+  maxAllowedBins: MAX_ALLOWED_BINS,
+  maxAllowedBinLength: MAX_ALLOWED_BIN_LENGTH,
 } = SUDO_REQUEST_LIMITS;
-
-/** `allowedBins` caps: at most 64 names, 128 chars each (`"*"` is the wildcard). */
-export const MAX_ALLOWED_BINS = 64;
-export const MAX_ALLOWED_BIN_LENGTH = 128;
 
 /** Audit-history query caps (`GET /api/sudo/requests`, cursor paging, no COUNT). */
 export const DEFAULT_REQUESTS_LIMIT = 200;
@@ -370,18 +368,6 @@ export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
 /** Validates the revoke body: `killInFlight` optional, default true. */
 export function validateRevokeBody(body: unknown): { killInFlight: boolean } {
   return parseSudoDto(SudoRevokeBodyDto.validator, body);
-}
-
-/**
- * The audit history's paging cursor: the `(created_at, id)` pair of a page's
- * last row, carried as opaque base64url JSON. The id is the tiebreaker —
- * `created_at` has millisecond resolution and two requests can share one
- * timestamp, so a timestamp-only cursor would drop or duplicate the boundary
- * row on every page break.
- */
-export interface SudoRequestsCursor {
-  createdAt: string;
-  id: string;
 }
 
 const BEFORE_CURSOR_MESSAGE =

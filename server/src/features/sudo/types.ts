@@ -11,6 +11,19 @@ import type { SudoGrantSigner } from "./signing";
  * no transport.
  */
 
+/**
+ * The audit history's paging cursor: the `(created_at, id)` pair of a page's
+ * last row, carried as opaque base64url JSON. The id is the tiebreaker —
+ * `created_at` has millisecond resolution and two requests can share one
+ * timestamp, so a timestamp-only cursor would drop or duplicate the boundary
+ * row on every page break. It lives in `types.ts` (not `validation.ts`) so
+ * the repository layer can read it without importing the validation layer.
+ */
+export interface SudoRequestsCursor {
+  createdAt: string;
+  id: string;
+}
+
 /** Every error code the sudo feature can answer with (the op/REST error matrix). */
 export type SudoErrorCode =
   | "bad_request"

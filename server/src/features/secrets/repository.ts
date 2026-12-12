@@ -1,7 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { randomHex } from "../../core/crypto";
-import type { SecretModes, SecretRow, SecretType } from "./types";
-import type { ResolvedSecretPatch, ValidatedSecretCreate } from "./validation";
+import type {
+  ResolvedSecretPatch,
+  SecretModes,
+  SecretRow,
+  SecretType,
+  ValidatedSecretCreate,
+} from "./types";
 
 const SECRET_SELECT = `
   SELECT s.id, s.key, s.type, sv.data AS data, s.plain, s.inject, s.rest,
