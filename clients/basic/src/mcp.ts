@@ -269,8 +269,10 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
         if (typeof requestId === "string" || typeof requestId === "number") {
           const controller = inFlight.get(requestId);
           if (controller) {
+            // Abort the running tool, but keep the in-flight entry: `tools/call`
+            // removes it when the execution settles, so the cap is not bypassed
+            // and the id is not reused while the tool still owes an answer.
             controller.abort(params?.reason);
-            inFlight.delete(requestId);
           } else {
             // Not running: it may still be queued. A cancelled request sends
             // no result, so drop the queue entry without spending a slot.
