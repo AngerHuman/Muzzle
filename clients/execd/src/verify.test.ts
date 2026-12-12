@@ -209,6 +209,25 @@ describe("verifyGrant", () => {
     expect(notJson.code).toBe("grant_invalid_signature");
   });
 
+  test("rejects a jti that is not systemd-unit safe (F10)", () => {
+    const keys = makeKeys();
+    // The jti rides into the scope unit name: space, "/", ".", "@" and the
+    // over-length/empty shapes all break the unit or the naming rules.
+    for (const jti of ["has space", "with/slash", "dot.dot", "at@sign", "", "x".repeat(129)]) {
+      const outcome = verifyGrant(
+        input(keys, sign(payload({ kid: keys.kid, jti }), keys.privateKey)),
+      );
+      expect(outcome.ok, JSON.stringify(jti)).toBe(false);
+      if (outcome.ok) throw new Error("expected refusal");
+      expect(outcome.code).toBe("grant_invalid_signature");
+    }
+    // The unit-safe alphabet (UUID, base64url chars) passes.
+    const accepted = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, jti: "0f9c1e2a-3b4c_4d5e" }), keys.privateKey)),
+    );
+    expect(accepted.ok).toBe(true);
+  });
+
   test("binds the grant to the host and the connected uid", () => {
     const keys = makeKeys();
     const wrongHost = verifyGrant(
