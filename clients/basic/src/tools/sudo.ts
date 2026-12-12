@@ -30,6 +30,7 @@ import {
   readGrantJti,
   SUDO_REQUEST_LIMITS,
   type SudoGrantEnvelope,
+  type SudoReportParams,
   type SudoRequestParams,
   type SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
@@ -222,12 +223,50 @@ export class SudoExecTool extends Tool {
   /** Active grant `jti`s, cancelled by a `sudo.revoke { killInFlight: true }`. */
   private readonly activeExecs = new Set<string>();
 
+  /**
+   * In-flight `sudo.report` promises (F29). The reports are fire-and-forget
+   * during the run — a broken report never breaks the answer — but they
+   * outlive the `tools/call` task that spawned them: the stdin-EOF shutdown
+   * in `index.ts` drains this set inside its grace window, before
+   * `session.stop()` would close the session under an in-flight report and
+   * lose the audit row.
+   */
+  private readonly pendingReports = new Set<Promise<void>>();
+
+  /** `sudo.report` calls still on the wire (the shutdown drain, F29). */
+  get pendingReportCount(): number {
+    return this.pendingReports.size;
+  }
+
   constructor(
     api: Api,
     private readonly execd: ExecdClient,
   ) {
     super(api);
     this.api.onSudoRevoke((event) => this.handleRevoke(event));
+  }
+
+  /** Fires one `sudo.report` and tracks it until it settles (F29). */
+  private trackReport(params: SudoReportParams): void {
+    const report: Promise<void> = this.api.sudoReport(params).catch((error: unknown) => {
+      console.error(`[muzzle-mcp] sudo.report failed: ${messageOnly(error)}`);
+    });
+    this.pendingReports.add(report);
+    // Self-removing: the drain only ever waits on promises still on the wire.
+    void report.finally(() => this.pendingReports.delete(report));
+  }
+
+  /**
+   * Waits until every in-flight `sudo.report` has settled (F29). Reports
+   * spawned while draining are waited on too; a report that never settles is
+   * cut off by the caller's grace window, not by this loop.
+   */
+  async drainPendingReports(): Promise<void> {
+    for (;;) {
+      const inFlight = Array.from(this.pendingReports);
+      if (inFlight.length === 0) return;
+      await Promise.allSettled(inFlight);
+    }
   }
 
   async execute(input: unknown, signal?: AbortSignal): Promise<unknown> {
@@ -341,22 +380,19 @@ export class SudoExecTool extends Tool {
       // The grant was approved but never produced a result (execd refused,
       // the binary changed, the run was abandoned). Report the terminal
       // outcome so the Hub row does not keep a live-looking grant until exp;
-      // duration/bytes are unknown, exit/signal are honestly null.
-      void this.api
-        .sudoReport({
-          requestId,
-          jti,
-          exitCode: null,
-          signal: null,
-          durationMs: 0,
-          stdoutBytes: 0,
-          stderrBytes: 0,
-          truncated: false,
-          outputSha256: null,
-        })
-        .catch((reportError: unknown) => {
-          console.error(`[muzzle-mcp] sudo.report failed: ${messageOnly(reportError)}`);
-        });
+      // duration/bytes are unknown, exit/signal are honestly null. The report
+      // is tracked, not lost: the shutdown drains it before the session goes.
+      this.trackReport({
+        requestId,
+        jti,
+        exitCode: null,
+        signal: null,
+        durationMs: 0,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        truncated: false,
+        outputSha256: null,
+      });
       throw error;
     } finally {
       this.activeExecs.delete(jti);
@@ -365,21 +401,19 @@ export class SudoExecTool extends Tool {
     // Step 5 — fire-and-forget audit: the server records the real outcome
     // against the row the request created. A broken report never changes
     // what the agent sees, and the command's output never rides the log.
-    void this.api
-      .sudoReport({
-        requestId,
-        jti,
-        exitCode: result.exitCode,
-        signal: result.signal,
-        durationMs: result.durationMs,
-        stdoutBytes: result.stdoutBytes,
-        stderrBytes: result.stderrBytes,
-        truncated: result.stdoutTruncated || result.stderrTruncated,
-        outputSha256: result.outputSha256,
-      })
-      .catch((error: unknown) => {
-        console.error(`[muzzle-mcp] sudo.report failed: ${messageOnly(error)}`);
-      });
+    // Tracked for the shutdown drain (F29), so a stdin EOF right after the
+    // answer cannot drop the row while its op is still waiting for the Hub.
+    this.trackReport({
+      requestId,
+      jti,
+      exitCode: result.exitCode,
+      signal: result.signal,
+      durationMs: result.durationMs,
+      stdoutBytes: result.stdoutBytes,
+      stderrBytes: result.stderrBytes,
+      truncated: result.stdoutTruncated || result.stderrTruncated,
+      outputSha256: result.outputSha256,
+    });
 
     return {
       exitCode: result.exitCode,
