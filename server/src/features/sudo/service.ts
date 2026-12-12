@@ -77,11 +77,14 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-/** The client-`requestId` conflict: the global PK already carries this id. */
-function requestIdConflict(requestId: string): SudoError {
-  return new SudoError("bad_request", `request id "${requestId}" already exists.`, {
+/**
+ * The client-`requestId` conflict: the global PK already carries this id.
+ * The answer is deliberately neutral — the id is not echoed back, so a
+ * foreign exclave probing ids learns nothing beyond "taken" (F48).
+ */
+function requestIdConflict(): SudoError {
+  return new SudoError("bad_request", "A request with this id already exists.", {
     reason: "request_id_conflict",
-    requestId,
   });
 }
 
@@ -258,7 +261,7 @@ export async function handleSudoRequest(
   // generated one pre-checks the same global scope before taking a candidate.
   const requestedId = params.requestId;
   if (requestedId !== undefined && getSudoRequestById(deps.db, requestedId) !== undefined) {
-    throw requestIdConflict(requestedId);
+    throw requestIdConflict();
   }
 
   const nowIso = new Date(nowMs).toISOString();
@@ -349,7 +352,7 @@ export async function handleSudoRequest(
         if (existing !== undefined) return replayExistingRequest(existing, params, nowMs);
       }
       if (!isPrimaryKeyViolation(error)) throw error;
-      if (requestedId !== undefined) throw requestIdConflict(requestedId);
+      if (requestedId !== undefined) throw requestIdConflict();
       requestId = "";
     }
   }
