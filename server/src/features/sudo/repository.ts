@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 import type { SudoPolicy, SudoRequestRecord } from "@muzzle/protocol";
-import type { ExclaveSudoRow, NewSudoRequestRow, SudoRequestRow } from "./types";
-import type { SudoRequestsCursor } from "./validation";
+import type {
+  ExclaveSudoRow,
+  NewSudoRequestRow,
+  SudoRequestRow,
+  SudoRequestsCursor,
+} from "./types";
 
 /**
  * Every SQL statement of the sudo feature (the architecture test confines
