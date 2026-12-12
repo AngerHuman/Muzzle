@@ -225,6 +225,10 @@ CREATE TABLE IF NOT EXISTS sudo_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_sudo_requests_exclave ON sudo_requests(exclave_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sudo_requests_status ON sudo_requests(status, expires_at);
+-- Newest-first audit listing and the retention prune both lead with
+-- \`created_at\`; the id tiebreaks a shared millisecond exactly like the
+-- keyset cursor.
+CREATE INDEX IF NOT EXISTS idx_sudo_requests_created ON sudo_requests(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sudo_requests_grant_exp
   ON sudo_requests(grant_expires_at) WHERE grant_payload_b64 IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sudo_requests_idempotency

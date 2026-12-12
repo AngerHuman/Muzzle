@@ -698,12 +698,41 @@ describe("sudo gate schema migration", () => {
         expect.arrayContaining([
           "idx_sudo_requests_exclave",
           "idx_sudo_requests_status",
+          "idx_sudo_requests_created",
           "idx_sudo_requests_grant_exp",
           "idx_sudo_requests_idempotency",
         ]),
       );
     } finally {
       db.close();
+    }
+  });
+
+  test("recreates the created_at index on a database that predates it", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    // A pre-index database: the schema is additive, so the next open recreates
+    // the index from SCHEMA and the rows are untouched.
+    db.exec("DROP INDEX idx_sudo_requests_created;");
+    insertSudoRequest(db, { id: "sr_created" });
+    db.close();
+
+    const again = openDatabase(path);
+    try {
+      const indexes = sudoRequestIndexes(again);
+      expect(indexes.filter((name) => name === "idx_sudo_requests_created")).toEqual([
+        "idx_sudo_requests_created",
+      ]);
+      expect(
+        (again.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n,
+      ).toBe(1);
+      // And the listing/prune order it serves is index-backed.
+      const plan = again
+        .query("EXPLAIN QUERY PLAN SELECT id FROM sudo_requests ORDER BY created_at DESC, id DESC")
+        .all() as { detail: string }[];
+      expect(plan[0]?.detail).toContain("idx_sudo_requests_created");
+    } finally {
+      again.close();
     }
   });
 
