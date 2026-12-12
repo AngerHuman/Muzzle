@@ -1,0 +1,750 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  type Stats,
+  statSync,
+} from "node:fs";
+import {
+  SUDO_REQUEST_LIMITS,
+  type SudoGrantEnvelope,
+  type SudoGrantPayload,
+} from "@muzzle/protocol/sudo";
+import { type AuditEvent, type AuditSink, type AuditStatus } from "./audit";
+import { type ExecdConfig, type GrantKeySet } from "./config";
+import { type JtiStore } from "./jti-store";
+import { type LoadedPolicy, type SudoProfile, selectProfile } from "./policy";
+import { type ExecdErrorCode, type ExecdExecResult, type ExecdPrepareResult } from "./protocol";
+import { verifyGrant } from "./verify";
+
+/**
+ * The v1 execution half of the sudo gate (Phase 2 plan §4.2). `prepare` is
+ * the read-only pre-flight (fixed-PATH resolution, root-owned binary check,
+ * streaming sha256, caller-writable cwd check, argv limits, policy match);
+ * `exec` is the verified spawn (re-check the binary, spend the jti, clean
+ * env, timeout SIGTERM -> SIGKILL, capped reads with draining); `cancel` and
+ * `shutdown` kill process trees.
+ *
+ * Isolation is `systemd-run --scope` when the option AND the config enable
+ * it and a real systemd is present; otherwise a detached PGID killed through
+ * `process.kill(-pid, ...)`. The residual TOCTOU window between the sha256
+ * re-check and `execve` is accepted in v1 (§0.4): the pilot runs one host
+ * behind narrow profiles.
+ */
+
+/** The one PATH the executor resolves commands through — never `process.env.PATH`. */
+const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/** SIGTERM -> SIGKILL grace window shared by timeout, cancel and shutdown. */
+const KILL_GRACE_MS = 3_000;
+
+/** Present only when a real systemd manages the host; otherwise no scopes. */
+const SYSTEMD_SYSTEM_DIR = "/run/systemd/system";
+
+/** A typed refusal: the server maps `code` onto the UDS error vocabulary. */
+export class RunnerError extends Error {
+  readonly code: ExecdErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: ExecdErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "RunnerError";
+    this.code = code;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+interface CappedOutput {
+  /** The retained prefix: at most `byteLimit` bytes, no truncation marker. */
+  bytes: Uint8Array;
+  /** Every byte the stream produced, kept or drained. */
+  totalBytes: number;
+  truncated: boolean;
+}
+
+/**
+ * Reads a stream up to `byteLimit`, then DRAINS the remainder instead of
+ * cancelling: a cancelled pipe would SIGPIPE the child and turn its exit code
+ * into noise (the pattern from `clients/basic/src/tools/inject.ts`). Memory
+ * stays bounded either way — past the cap every chunk is discarded, not kept.
+ */
+async function readCapped(
+  stream: ReadableStream<Uint8Array> | undefined,
+  byteLimit: number,
+): Promise<CappedOutput> {
+  if (stream === undefined) {
+    return { bytes: new Uint8Array(0), totalBytes: 0, truncated: false };
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let kept = 0;
+  let totalBytes = 0;
+  let truncated = false;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.length;
+    if (truncated) continue;
+    if (kept + value.length > byteLimit) {
+      const keep = byteLimit - kept;
+      if (keep > 0) chunks.push(value.subarray(0, keep));
+      kept = byteLimit;
+      truncated = true;
+      continue;
+    }
+    chunks.push(value);
+    kept += value.length;
+  }
+
+  return { bytes: Buffer.concat(chunks), totalBytes, truncated };
+}
+
+/** Streams one file through sha256 and returns 64 lowercase hex chars. */
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  try {
+    for await (const chunk of createReadStream(path)) {
+      hash.update(chunk);
+    }
+  } catch (error) {
+    throw new RunnerError(
+      "internal_error",
+      `sha256 of ${path} failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return hash.digest("hex");
+}
+
+/** One reserved exec slot: who owns it and how to kill its tree. */
+interface InFlightEntry {
+  uid: number;
+  /** PGID of the spawned process; `null` until the spawn lands. */
+  pid: number | null;
+  /** systemd scope unit, when the spawn went through `systemd-run`. */
+  unitName: string | null;
+  /** Set by `cancel()`; the audit maps it to the `cancelled` event. */
+  cancelled: boolean;
+}
+
+export interface RunnerOptions {
+  config: ExecdConfig;
+  /** Актуальный набор: SIGHUP перечитывает grant-keys.json под работающим executor. */
+  keys: () => GrantKeySet;
+  /** SIGHUP reload читает актуальную политику; каждый вызов видит свежую. */
+  policy: () => LoadedPolicy;
+  jti: JtiStore;
+  audit: AuditSink;
+  /** Только для тестов: подменить разрешение команды/спавн нельзя, но часы можно. */
+  now?: () => number;
+  /** true → пробовать systemd-run (если есть), false/undefined → PGID fallback. */
+  useSystemdScope?: boolean;
+}
+
+export class Executor {
+  private readonly config: ExecdConfig;
+  private readonly keys: () => GrantKeySet;
+  private readonly policy: () => LoadedPolicy;
+  private readonly jti: JtiStore;
+  private readonly audit: AuditSink;
+  private readonly now: () => number;
+  private readonly useSystemdScope: boolean;
+
+  private readonly active = new Map<string, InFlightEntry>();
+  private readonly pending = new Set<Promise<unknown>>();
+  private shutdownPromise: Promise<void> | null = null;
+
+  constructor(options: RunnerOptions) {
+    this.config = options.config;
+    this.keys = options.keys;
+    this.policy = options.policy;
+    this.jti = options.jti;
+    this.audit = options.audit;
+    this.now = options.now ?? (() => Date.now());
+    this.useSystemdScope = options.useSystemdScope === true;
+  }
+
+  /** The live number of reserved exec slots (tests, server-side ceiling). */
+  get inFlight(): number {
+    return this.active.size;
+  }
+
+  // --- prepare ---------------------------------------------------------------------
+
+  /**
+   * Read-only pre-flight (§3.2): fixed-PATH resolution, root-owned binary
+   * check, streaming sha256, caller-writable cwd check, argv limits and the
+   * policy match. Never audits — a refused prepare is not worth a journald
+   * line, and a successful one writes nothing.
+   */
+  async prepare(
+    request: { command: string; args?: string[]; cwd?: string; profile?: string },
+    callerUid: number,
+  ): Promise<ExecdPrepareResult> {
+    const command = request.command;
+    if (
+      typeof command !== "string" ||
+      command.length === 0 ||
+      command.length > SUDO_REQUEST_LIMITS.maxCommandLength ||
+      command.includes("/") ||
+      command.includes("\0") ||
+      command === "." ||
+      command === ".."
+    ) {
+      throw new RunnerError("policy_denied", "`command` must be a bare command name.", {
+        reason: "command",
+      });
+    }
+
+    const resolved = Bun.which(command, { PATH: FIXED_PATH });
+    if (resolved === null) {
+      throw new RunnerError("binary_not_found", `\`${command}\` is not on the fixed PATH.`, {
+        command,
+      });
+    }
+
+    let execPath: string;
+    try {
+      execPath = realpathSync(resolved);
+    } catch {
+      throw new RunnerError("binary_not_found", `\`${command}\` vanished while resolving.`, {
+        command,
+      });
+    }
+
+    let binaryStats: Stats;
+    try {
+      binaryStats = statSync(execPath);
+    } catch {
+      throw new RunnerError("binary_not_found", `\`${execPath}\` vanished while resolving.`, {
+        command,
+      });
+    }
+    if (!binaryStats.isFile() || binaryStats.uid !== 0 || (binaryStats.mode & 0o022) !== 0) {
+      throw new RunnerError(
+        "binary_unsafe",
+        `\`${execPath}\` is not a root-owned, non-writable regular file.`,
+        { command, execPath },
+      );
+    }
+
+    const binarySha256 = await sha256File(execPath);
+
+    let cwd: string;
+    let cwdStats: Stats;
+    try {
+      cwd = realpathSync(request.cwd ?? "/");
+      cwdStats = statSync(cwd);
+    } catch {
+      throw new RunnerError("policy_denied", "`cwd` does not resolve to an existing path.", {
+        reason: "cwd",
+      });
+    }
+    if (!cwdStats.isDirectory()) {
+      throw new RunnerError("policy_denied", "`cwd` is not a directory.", { reason: "cwd" });
+    }
+    // Caller groups are unknown here, so the check is conservative: an
+    // owner-writable cwd for the caller's own uid, or any group/world-write
+    // bit at all, lets the caller steer what root would execute inside it.
+    if (
+      (cwdStats.uid === callerUid && (cwdStats.mode & 0o200) !== 0) ||
+      (cwdStats.mode & 0o022) !== 0
+    ) {
+      throw new RunnerError("policy_denied", "`cwd` is writable by the caller.", {
+        reason: "cwd",
+      });
+    }
+
+    const args = request.args ?? [];
+    if (args.length > SUDO_REQUEST_LIMITS.maxArgs) {
+      throw new RunnerError("bad_request", `Too many args (max ${SUDO_REQUEST_LIMITS.maxArgs}).`);
+    }
+    for (const arg of args) {
+      if (
+        typeof arg !== "string" ||
+        arg.length > SUDO_REQUEST_LIMITS.maxArgLength ||
+        arg.includes("\0")
+      ) {
+        throw new RunnerError(
+          "bad_request",
+          `Every arg must be a NUL-free string of at most ${SUDO_REQUEST_LIMITS.maxArgLength} chars.`,
+        );
+      }
+    }
+
+    // The policy check comes before profile matching: a deny-all policy
+    // (`policyHash: null`) is `policy_unavailable`, never a generic
+    // "no profile matched" (§0.3, and the order `verify.ts` uses).
+    const currentPolicy = this.policy();
+    if (currentPolicy.policyHash === null) {
+      throw new RunnerError("policy_unavailable", "Host sudo policy is unavailable.");
+    }
+    const profile = selectProfile(currentPolicy, {
+      execPath,
+      argv: args,
+      cwd,
+      ...(request.profile === undefined ? {} : { profile: request.profile }),
+    });
+    if (profile === null) {
+      throw new RunnerError("policy_denied", "No policy profile matches the request.", {
+        reason: "profile",
+        command,
+        execPath,
+        ...(request.profile === undefined ? {} : { profile: request.profile }),
+      });
+    }
+
+    return {
+      hostId: this.config.hostId,
+      callerUid,
+      profile: profile.name,
+      command,
+      execPath,
+      binarySha256,
+      argv: args,
+      cwd,
+      maxTimeoutMs: profile.maxTimeoutMs,
+      maxOutputBytes: profile.maxOutputBytes,
+    };
+  }
+
+  // --- exec ------------------------------------------------------------------------
+
+  /**
+   * Verifies one envelope and runs it. The public wrapper exists so
+   * `shutdown` can await every in-flight exec; `runExec` carries the pipeline.
+   */
+  async exec(
+    envelope: SudoGrantEnvelope,
+    caller: { uid: number; pid?: number },
+  ): Promise<ExecdExecResult> {
+    const run = this.runExec(envelope, caller);
+    this.pending.add(run);
+    try {
+      return await run;
+    } finally {
+      this.pending.delete(run);
+    }
+  }
+
+  private async runExec(
+    envelope: SudoGrantEnvelope,
+    caller: { uid: number; pid?: number },
+  ): Promise<ExecdExecResult> {
+    const startedAt = this.now();
+    let payload: SudoGrantPayload | undefined;
+    let profile: SudoProfile | undefined;
+
+    try {
+      // 1. Verify — the only trust anchor; nothing is trusted before it
+      //    passes. The key set is read once and used for the whole call.
+      const outcome = verifyGrant({
+        envelope,
+        keys: this.keys(),
+        config: this.config,
+        callerUid: caller.uid,
+        policy: this.policy(),
+        nowMs: this.now(),
+      });
+      if (!outcome.ok) {
+        throw new RunnerError(outcome.code, outcome.message, outcome.details);
+      }
+      payload = outcome.payload;
+      profile = outcome.profile;
+
+      // 2. Concurrency ceilings — checked and reserved synchronously, before
+      //    the first await, so two connections cannot race for the last slot.
+      if (this.active.size >= this.config.maxConcurrentExecs) {
+        throw new RunnerError(
+          "executor_busy",
+          `All ${this.config.maxConcurrentExecs} exec slots are busy.`,
+        );
+      }
+      let perUid = 0;
+      for (const inFlight of this.active.values()) {
+        if (inFlight.uid === caller.uid) perUid += 1;
+      }
+      if (perUid >= this.config.maxConcurrentPerUid) {
+        throw new RunnerError(
+          "executor_busy",
+          `Uid ${caller.uid} already runs ${this.config.maxConcurrentPerUid} command(s).`,
+        );
+      }
+      if (this.active.has(payload.jti)) {
+        // The same jti is still in flight: a second spend of it is a replay
+        // even before the SQLite store sees it, and the slot map stays 1:1.
+        throw new RunnerError("grant_replayed", "Grant jti is already in flight.", {
+          jti: payload.jti,
+        });
+      }
+      const inFlight: InFlightEntry = {
+        uid: caller.uid,
+        pid: null,
+        unitName: null,
+        cancelled: false,
+      };
+      this.active.set(payload.jti, inFlight);
+
+      // 3. Binary re-check: the file must still be exactly what the grant
+      //    pinned (TOCTOU between prepare and exec, §4.2).
+      let real: string;
+      try {
+        real = realpathSync(payload.execPath);
+      } catch {
+        throw new RunnerError("binary_not_found", "`execPath` vanished.", {
+          execPath: payload.execPath,
+        });
+      }
+      if (real !== payload.execPath) {
+        throw new RunnerError("binary_changed", "`execPath` now resolves elsewhere.", {
+          execPath: payload.execPath,
+          real,
+        });
+      }
+      let binaryStats: Stats;
+      try {
+        binaryStats = lstatSync(payload.execPath);
+      } catch {
+        throw new RunnerError("binary_not_found", "`execPath` vanished.", {
+          execPath: payload.execPath,
+        });
+      }
+      if (!binaryStats.isFile() || binaryStats.uid !== 0 || (binaryStats.mode & 0o022) !== 0) {
+        throw new RunnerError("binary_unsafe", "`execPath` is no longer a safe binary.", {
+          execPath: payload.execPath,
+        });
+      }
+      const actualSha256 = await sha256File(payload.execPath);
+      const expected = Buffer.from(payload.binarySha256, "hex");
+      const actual = Buffer.from(actualSha256, "hex");
+      if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+        throw new RunnerError("binary_changed", "The binary differs from the pinned sha256.", {
+          execPath: payload.execPath,
+          expected: payload.binarySha256,
+          actual: actualSha256,
+        });
+      }
+
+      // The cwd passed `prepare`, but the filesystem can change between the
+      // two calls: re-apply the same conservative "not writable by the caller"
+      // predicate so root never runs inside a directory the caller just made
+      // writable.
+      let cwdStats: Stats;
+      try {
+        cwdStats = statSync(payload.cwd);
+      } catch {
+        throw new RunnerError("policy_denied", "`cwd` vanished.", { reason: "cwd" });
+      }
+      if (
+        !cwdStats.isDirectory() ||
+        (cwdStats.uid === caller.uid && (cwdStats.mode & 0o200) !== 0) ||
+        (cwdStats.mode & 0o022) !== 0
+      ) {
+        throw new RunnerError("policy_denied", "`cwd` is writable by the caller.", {
+          reason: "cwd",
+        });
+      }
+
+      // 4. Spend the jti before the spawn: a crash between here and the exit
+      //    must not re-admit the replay.
+      const claim = this.jti.claim(payload.jti, payload.exp, this.now());
+      if (!claim.ok) {
+        throw new RunnerError("grant_replayed", "Grant jti was already spent.", {
+          jti: payload.jti,
+        });
+      }
+
+      // 5-7. Clean env, spawn, timeout and capped reads.
+      const env: Record<string, string> = {
+        PATH: FIXED_PATH,
+        HOME: "/root",
+        LANG: "C.UTF-8",
+        ...profile.env,
+      };
+      const { proc, unitName } = this.spawnProcess(payload, env);
+      inFlight.pid = proc.pid;
+      inFlight.unitName = unitName;
+      if (inFlight.cancelled) {
+        // `cancel` landed while the re-check/hashing ran: finish the kill.
+        this.signalTree(inFlight, "SIGTERM");
+      }
+
+      const timeoutMs = Math.min(payload.timeoutMs, profile.maxTimeoutMs, this.config.maxTimeoutMs);
+      let timedOut = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        this.signalTree(inFlight, "SIGTERM");
+        killTimer = setTimeout(() => this.signalTree(inFlight, "SIGKILL"), KILL_GRACE_MS);
+        killTimer.unref();
+      }, timeoutMs);
+      timeoutTimer.unref();
+
+      try {
+        const limit = Math.min(
+          payload.maxOutputBytes,
+          profile.maxOutputBytes,
+          this.config.maxOutputBytes,
+        );
+        const [stdout, stderr] = await Promise.all([
+          readCapped(proc.stdout, limit),
+          readCapped(proc.stderr, limit),
+          proc.exited,
+        ]);
+
+        const exitCode = proc.exitCode;
+        const signal = proc.signalCode === null ? null : String(proc.signalCode);
+        const durationMs = Math.max(0, this.now() - startedAt);
+        const outputSha256 = createHash("sha256")
+          .update(stdout.bytes)
+          .update(Buffer.from([0x00]))
+          .update(stderr.bytes)
+          .digest("hex");
+
+        // 10. One audit line per finished exec; raw output stays out of it.
+        const event: AuditEvent = timedOut ? "timeout" : inFlight.cancelled ? "cancelled" : "exec";
+        const status: AuditStatus = timedOut ? "timeout" : inFlight.cancelled ? "cancelled" : "ok";
+        this.audit.write({
+          ts: new Date(this.now()).toISOString(),
+          event,
+          hostId: this.config.hostId,
+          status,
+          exclaveId: payload.exclaveId,
+          requestId: payload.requestId,
+          jti: payload.jti,
+          callerUid: caller.uid,
+          ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
+          profile: profile.name,
+          execPath: payload.execPath,
+          binarySha256: payload.binarySha256,
+          argv: payload.argv,
+          cwd: payload.cwd,
+          exitCode,
+          signal,
+          durationMs,
+          stdoutBytes: stdout.bytes.length,
+          stderrBytes: stderr.bytes.length,
+          outputSha256,
+        });
+
+        return {
+          jti: payload.jti,
+          requestId: payload.requestId,
+          exitCode,
+          signal,
+          durationMs,
+          stdout: Buffer.from(stdout.bytes).toString("utf8"),
+          stderr: Buffer.from(stderr.bytes).toString("utf8"),
+          stdoutBytes: stdout.bytes.length,
+          stderrBytes: stderr.bytes.length,
+          stdoutTruncated: stdout.truncated,
+          stderrTruncated: stderr.truncated,
+          outputSha256,
+        };
+      } finally {
+        clearTimeout(timeoutTimer);
+        if (killTimer !== undefined) clearTimeout(killTimer);
+      }
+    } catch (error) {
+      // 11. Every refusal is audited with whatever the pipeline knew; anything
+      //     that is not a typed refusal becomes `internal_error`.
+      if (error instanceof RunnerError) {
+        this.auditRefused(caller, payload, profile, error.code);
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      this.auditRefused(caller, payload, profile, `internal_error: ${message}`);
+      throw new RunnerError("internal_error", `Unexpected executor failure: ${message}`);
+    } finally {
+      if (payload !== undefined) this.active.delete(payload.jti);
+    }
+  }
+
+  private auditRefused(
+    caller: { uid: number; pid?: number },
+    payload: SudoGrantPayload | undefined,
+    profile: SudoProfile | undefined,
+    reason: string,
+  ): void {
+    this.audit.write({
+      ts: new Date(this.now()).toISOString(),
+      event: "refused",
+      hostId: this.config.hostId,
+      status: "error",
+      ...(payload !== undefined
+        ? {
+            exclaveId: payload.exclaveId,
+            requestId: payload.requestId,
+            jti: payload.jti,
+            ...(profile !== undefined ? { profile: profile.name } : {}),
+            execPath: payload.execPath,
+            binarySha256: payload.binarySha256,
+            argv: payload.argv,
+            cwd: payload.cwd,
+          }
+        : {}),
+      callerUid: caller.uid,
+      ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
+      reason,
+    });
+  }
+
+  // --- cancel / shutdown ------------------------------------------------------------
+
+  /**
+   * Interrupts one running exec. Only the owning uid may kill its own tree;
+   * SIGTERM goes to the whole group (or the scope unit), SIGKILL follows
+   * after the grace window. Never throws on an already-dead process.
+   */
+  cancel(jti: string, callerUid: number): boolean {
+    const entry = this.active.get(jti);
+    if (entry === undefined || entry.uid !== callerUid) return false;
+    entry.cancelled = true;
+    this.signalTree(entry, "SIGTERM");
+    const killer = setTimeout(() => this.signalTree(entry, "SIGKILL"), KILL_GRACE_MS);
+    killer.unref();
+    return true;
+  }
+
+  /** SIGTERM every live tree, SIGKILL after the grace window, await all execs. */
+  shutdown(): Promise<void> {
+    this.shutdownPromise ??= this.drain();
+    return this.shutdownPromise;
+  }
+
+  private async drain(): Promise<void> {
+    for (const entry of this.active.values()) {
+      this.signalTree(entry, "SIGTERM");
+    }
+    const killer = setTimeout(() => {
+      for (const entry of this.active.values()) this.signalTree(entry, "SIGKILL");
+    }, KILL_GRACE_MS);
+    killer.unref();
+    await Promise.allSettled([...this.pending]);
+    clearTimeout(killer);
+  }
+
+  /**
+   * Signals the whole tree: `systemctl kill --kill-who=all` for a scope unit,
+   * the process group for a detached spawn. An already-gone tree (ESRCH) is
+   * success, not failure.
+   */
+  private signalTree(entry: InFlightEntry, signal: "SIGTERM" | "SIGKILL"): void {
+    // Belt and braces: the scope unit is the authoritative tree, but the
+    // payload also lives in the spawned process's process group. Killing both
+    // means a transient `systemctl` failure (or a systemd-run that fell back
+    // to a plain spawn mid-flight) can never leave a command running.
+    if (entry.unitName !== null) {
+      try {
+        const proc = Bun.spawn(
+          // `systemctl` defaults a bare name to `.service`; the scope suffix is
+          // mandatory or every kill silently misses the unit.
+          ["systemctl", "kill", "--kill-who=all", `--signal=${signal}`, `${entry.unitName}.scope`],
+          { stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+        );
+        void proc.exited
+          .then(async (code) => {
+            if (code === 0) return;
+            const stderr = await new Response(proc.stderr).text();
+            this.audit.write({
+              ts: new Date(this.now()).toISOString(),
+              event: "refused",
+              hostId: this.config.hostId,
+              status: "error",
+              reason: `systemctl kill ${signal} ${entry.unitName} exited ${code}: ${stderr.trim()}`,
+            });
+          })
+          .catch(() => {});
+      } catch (error) {
+        this.audit.write({
+          ts: new Date(this.now()).toISOString(),
+          event: "refused",
+          hostId: this.config.hostId,
+          status: "error",
+          reason: `systemctl kill ${signal} failed to start: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+    if (entry.pid === null) return;
+    try {
+      process.kill(-entry.pid, signal);
+    } catch {
+      // ESRCH: the group is already gone — cancel/shutdown must not throw.
+    }
+  }
+
+  // --- spawning ----------------------------------------------------------------------
+
+  private systemdScopeAvailable(): boolean {
+    if (!this.useSystemdScope || !this.config.useSystemdScope) return false;
+    if (Bun.which("systemd-run") === null) return false;
+    return existsSync(SYSTEMD_SYSTEM_DIR);
+  }
+
+  /**
+   * Spawns one exec. With the systemd scope enabled (option AND config) and a
+   * real systemd present it runs through `systemd-run --scope`, so
+   * `systemctl kill --kill-who=all` reaches every descendant. ANY start
+   * failure falls back — silently, once, inside the same call — to the plain
+   * PGID spawn; the fallback is not audited because from the caller's side
+   * the exec either ran or refused, and which isolation delivered it is an
+   * implementation detail.
+   */
+  private spawnProcess(payload: SudoGrantPayload, env: Record<string, string>) {
+    const spawnPgid = () =>
+      Bun.spawn([payload.execPath, ...payload.argv], {
+        cwd: payload.cwd,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: true,
+        uid: payload.runAsUid,
+        gid: payload.runAsGid,
+      });
+
+    if (this.systemdScopeAvailable()) {
+      const unitName = `muzzle-exec-${payload.jti.replaceAll("-", "").slice(0, 8)}`;
+      try {
+        return {
+          proc: Bun.spawn(
+            [
+              "systemd-run",
+              // `--scope` already runs the payload in the foreground and
+              // forwards its stdio; `--pipe`/`--wait` are rejected as
+              // incompatible with `--scope` (verified on systemd 255).
+              "--quiet",
+              "--collect",
+              "--scope",
+              `--unit=${unitName}`,
+              "--property=KillMode=control-group",
+              `--working-directory=${payload.cwd}`,
+              `--uid=${payload.runAsUid}`,
+              `--gid=${payload.runAsGid}`,
+              ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
+              "--",
+              payload.execPath,
+              ...payload.argv,
+            ],
+            { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+          ),
+          unitName,
+        };
+      } catch {
+        // Silent one-shot fallback to the PGID spawn in the same call:
+        // systemd-run did not start (TZ §systemd scope). Not audited.
+      }
+    }
+    try {
+      return { proc: spawnPgid(), unitName: null };
+    } catch (error) {
+      throw new RunnerError(
+        "exec_failed",
+        `Spawn failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}

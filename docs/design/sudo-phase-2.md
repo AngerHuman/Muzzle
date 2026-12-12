@@ -405,6 +405,7 @@ WantedBy=multi-user.target
   - **Чекпоинт 2.5:** `bun test clients/execd && bun run build:execd && bun run typecheck && bun run check`.
 - **Шаг 2.6 — Спайк `fexecve`/`execveat` + root smoke-тест:**
   - Прогнать root-сценарий на Linux (реальный `SO_PEERCRED` чужой UID, реальный `0644 root:root` policy, реальный `systemd-run --scope` kill) и зафиксировать результаты спайка `fexecve` в TODO.
+  - **Результат:** [`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md) — fd+`execveat` дизайн подтверждён (v1 его не включает), `systemd-run --scope` не принимает `--pipe`/`--wait`, kill требует суффикс `.scope`; root smoke (`scripts/smoke-execd-root.sh`) прошёл в PGID и scope режимах.
 
 ---
 

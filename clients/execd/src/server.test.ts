@@ -1,0 +1,367 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { connect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import type { AuditEntry } from "./audit";
+import type { ExecdConfig, GrantKeySet } from "./config";
+import type { LoadedPolicy } from "./policy";
+import {
+  type ExecdErrorFrame,
+  type ExecdExecResult,
+  type ExecdPrepareResult,
+  type ExecdRequest,
+} from "./protocol";
+import { RunnerError } from "./runner";
+import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
+
+/**
+ * The UDS server is tested against a stub executor: peer credentials, frame
+ * framing, routing and error mapping are this file's contract; the spawn
+ * pipeline has its own suite in `runner.test.ts`. Both real halves meet in
+ * `clients/basic`'s Phase 3 integration.
+ */
+
+const linux = process.platform === "linux";
+const uid = process.getuid?.() ?? -1;
+const dirs: string[] = [];
+const servers: ExecdServer[] = [];
+const sockets: Socket[] = [];
+
+afterEach(async () => {
+  for (const socket of sockets.splice(0)) socket.destroy();
+  for (const server of servers.splice(0)) await server.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempSocket(): string {
+  const dir = mkdtempSync(join(tmpdir(), "muzzle-execd-server-"));
+  dirs.push(dir);
+  return join(dir, "exec.sock");
+}
+
+function config(overrides: Partial<ExecdConfig> = {}): ExecdConfig {
+  return {
+    v: 1,
+    hostId: "host_test_0001",
+    socketPath: "/run/muzzle/exec.sock",
+    socketGroup: "muzzle-sudo",
+    jtiDbPath: "/var/lib/muzzle-execd/jti.db",
+    allowedUids: [uid],
+    maxGrantTtlSec: 60,
+    clockSkewSec: 5,
+    maxConcurrentExecs: 2,
+    maxConcurrentPerUid: 1,
+    defaultTimeoutMs: 5_000,
+    maxTimeoutMs: 10_000,
+    maxOutputBytes: 65_536,
+    useSystemdScope: false,
+    ...overrides,
+  };
+}
+
+function keys(): GrantKeySet {
+  return { keys: [], byKid: new Map() };
+}
+
+function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
+  return {
+    policyHash: "a".repeat(64),
+    allowedExclaves: null,
+    profiles: [],
+    error: null,
+    ...overrides,
+  };
+}
+
+const PREPARE_RESULT: ExecdPrepareResult = {
+  hostId: "host_test_0001",
+  callerUid: 1000,
+  profile: "echo",
+  command: "echo",
+  execPath: "/bin/echo",
+  binarySha256: "ab".repeat(32),
+  argv: ["hi"],
+  cwd: "/",
+  maxTimeoutMs: 10_000,
+  maxOutputBytes: 65_536,
+};
+
+const EXEC_RESULT: ExecdExecResult = {
+  jti: "jti-1",
+  requestId: "sr_1",
+  exitCode: 0,
+  signal: null,
+  durationMs: 1,
+  stdout: "hi\n",
+  stderr: "",
+  stdoutBytes: 3,
+  stderrBytes: 0,
+  stdoutTruncated: false,
+  stderrTruncated: false,
+  outputSha256: "cd".repeat(32),
+};
+
+interface StubState {
+  prepareCalls: { request: unknown; callerUid: number }[];
+  execCalls: { envelope: SudoGrantEnvelope; caller: { uid: number; pid?: number } }[];
+  cancelCalls: { jti: string; callerUid: number }[];
+  shutdowns: number;
+}
+
+class StubExecutor implements ExecdExecutorPort {
+  readonly state: StubState = {
+    prepareCalls: [],
+    execCalls: [],
+    cancelCalls: [],
+    shutdowns: 0,
+  };
+  inFlight = 0;
+
+  async prepare(
+    request: { command: string; args?: string[]; cwd?: string; profile?: string },
+    callerUid: number,
+  ): Promise<ExecdPrepareResult> {
+    this.state.prepareCalls.push({ request, callerUid });
+    if (request.command === "denied") {
+      throw new RunnerError("policy_denied", "no profile", { reason: "profile" });
+    }
+    return PREPARE_RESULT;
+  }
+
+  async exec(
+    envelope: SudoGrantEnvelope,
+    caller: { uid: number; pid?: number },
+  ): Promise<ExecdExecResult> {
+    this.state.execCalls.push({ envelope, caller });
+    if (envelope.payloadB64 === "replayed") {
+      throw new RunnerError("grant_replayed", "grant already spent");
+    }
+    return EXEC_RESULT;
+  }
+
+  cancel(jti: string, callerUid: number): boolean {
+    this.state.cancelCalls.push({ jti, callerUid });
+    return jti === "jti-1" && callerUid === uid;
+  }
+
+  async shutdown(): Promise<void> {
+    this.state.shutdowns += 1;
+  }
+}
+
+async function start(): Promise<{
+  server: ExecdServer;
+  executor: StubExecutor;
+  socketPath: string;
+}> {
+  const socketPath = tempSocket();
+  const executor = new StubExecutor();
+  const server = await startExecdServer({
+    config: config(),
+    keys: keys(),
+    policy: policy(),
+    executor,
+    audit: { write: () => {} },
+    socketPath,
+    skipSocketOwnership: true,
+  });
+  servers.push(server);
+  return { server, executor, socketPath };
+}
+
+function open(socketPath: string): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(socketPath);
+    sockets.push(socket);
+    socket.once("connect", () => resolve(socket));
+    socket.once("error", reject);
+  });
+}
+
+/** Sends one NDJSON request and resolves with the first parsed response line. */
+function request(
+  socket: Socket,
+  body: ExecdRequest | string,
+): Promise<{ frame: Record<string, unknown>; raw: string }> {
+  const line = typeof body === "string" ? body : `${JSON.stringify(body)}\n`;
+  return new Promise((resolve, reject) => {
+    let buffer = "";
+    const onData = (chunk: Buffer): void => {
+      buffer += chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) return;
+      const raw = buffer.slice(0, newline);
+      socket.off("data", onData);
+      resolve({ frame: JSON.parse(raw), raw });
+    };
+    socket.on("data", onData);
+    socket.once("error", reject);
+    socket.write(line);
+  });
+}
+
+describe("execd UDS server", () => {
+  test("answers probe with the host posture and the connected uid", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, { id: 1, op: "probe", params: {} });
+    expect(frame).toMatchObject({
+      id: 1,
+      ok: true,
+      result: {
+        available: true,
+        version: "1.0.0",
+        hostId: "host_test_0001",
+        policyHash: "a".repeat(64),
+        pinnedGrantKids: [],
+        callerUid: uid,
+      },
+    });
+  });
+
+  test("routes prepare and maps a RunnerError to its UDS code", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+
+    const ok = await request(socket, {
+      id: 2,
+      op: "prepare",
+      params: { command: "echo", args: ["hi"] },
+    });
+    expect(ok.frame).toMatchObject({ id: 2, ok: true, result: PREPARE_RESULT });
+    expect(executor.state.prepareCalls[0]?.callerUid).toBe(uid);
+
+    const denied = await request(socket, {
+      id: 3,
+      op: "prepare",
+      params: { command: "denied" },
+    });
+    expect(denied.frame).toMatchObject({
+      id: 3,
+      ok: false,
+      code: "policy_denied",
+      retryable: false,
+      details: { reason: "profile" },
+    });
+  });
+
+  test("routes exec with the peer uid and pid", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+    const envelope: SudoGrantEnvelope = { payloadB64: "abc", sigB64: "def" };
+    const { frame } = await request(socket, {
+      id: 4,
+      op: "exec",
+      params: { grant: envelope },
+    });
+    expect(frame).toMatchObject({ id: 4, ok: true, result: EXEC_RESULT });
+    expect(executor.state.execCalls[0]?.caller.uid).toBe(uid);
+    expect(executor.state.execCalls[0]?.caller.pid).toBe(process.pid);
+
+    const replayed = await request(socket, {
+      id: 5,
+      op: "exec",
+      params: { grant: { payloadB64: "replayed", sigB64: "def" } },
+    });
+    expect(replayed.frame).toMatchObject({ id: 5, ok: false, code: "grant_replayed" });
+  });
+
+  test("routes cancel and keeps the peer uid", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, {
+      id: 6,
+      op: "cancel",
+      params: { jti: "jti-1" },
+    });
+    expect(frame).toMatchObject({ id: 6, ok: true, result: { cancelled: true } });
+    expect(executor.state.cancelCalls[0]).toEqual({ jti: "jti-1", callerUid: uid });
+  });
+
+  test("rejects malformed frames without dropping the connection", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+
+    const bad = await request(socket, "{\n");
+    expect(bad.frame).toMatchObject({ ok: false, code: "bad_request", retryable: false });
+
+    const unknownOp = await request(socket, {
+      id: 8,
+      op: "nope" as never,
+      params: {},
+    });
+    expect(unknownOp.frame).toMatchObject({ id: 8, ok: false, code: "bad_request" });
+
+    const probe = await request(socket, { id: 9, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 9, ok: true });
+  });
+
+  test("refuses an oversized request line and closes", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    const response = request(socket, `${"x".repeat(70 * 1024)}\n`);
+    // The server answers before closing; whichever lands first is asserted.
+    const frame = (await response).frame as unknown as ExecdErrorFrame;
+    expect(frame).toMatchObject({ ok: false, code: "bad_request" });
+    await closed;
+  });
+
+  test("drops a connection whose uid is not in allowedUids", async () => {
+    if (!linux || uid < 1) return;
+    const socketPath = tempSocket();
+    const server = await startExecdServer({
+      config: config({ allowedUids: [uid + 4242] }),
+      keys: keys(),
+      policy: policy(),
+      executor: new StubExecutor(),
+      audit: { write: (_entry: AuditEntry) => {} },
+      socketPath,
+      skipSocketOwnership: true,
+    });
+    servers.push(server);
+    const socket = await open(socketPath);
+    socket.on("error", () => {});
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    socket.write(`${JSON.stringify({ id: 1, op: "probe", params: {} })}\n`);
+    await closed;
+    expect(socket.read()).toBeNull();
+  });
+
+  test("close resolves with a live client attached and removes the socket", async () => {
+    if (!linux) return;
+    const { server, socketPath } = await start();
+    await open(socketPath);
+    expect(existsSync(socketPath)).toBe(true);
+    await server.close();
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("reload swaps the policy probe reports", async () => {
+    if (!linux) return;
+    const { server, socketPath } = await start();
+    const socket = await open(socketPath);
+    const before = await request(socket, { id: 10, op: "probe", params: {} });
+    expect((before.frame.result as { policyHash: string }).policyHash).toBe("a".repeat(64));
+
+    server.reload(keys(), policy({ policyHash: null, profiles: [] }));
+    const after = await request(socket, { id: 11, op: "probe", params: {} });
+    expect((after.frame.result as { policyHash: string | null }).policyHash).toBeNull();
+  });
+
+  test("rejects a probe frame whose params are not an object", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, '{"id":12,"op":"probe","params":[]}\n');
+    expect(frame).toMatchObject({ id: 12, ok: false, code: "bad_request" });
+  });
+});

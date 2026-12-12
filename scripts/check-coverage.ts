@@ -31,10 +31,11 @@ const lcovPath = resolve(process.cwd(), process.argv[2] ?? "coverage/lcov.info")
 const PRODUCT_ROOTS = [
   "server/src",
   "clients/basic/src",
+  "clients/execd/src",
   "packages/protocol/src",
   "packages/validator/src",
 ] as const;
-const E2E_ONLY = new Set(["clients/basic/src/index.ts"]);
+const E2E_ONLY = new Set(["clients/basic/src/index.ts", "clients/execd/src/index.ts"]);
 /**
  * Interfaces and type aliases only: the re-export is `export type { … }`, so
  * the module is erased at compile time and no test can ever load it.
