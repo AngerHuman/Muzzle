@@ -69,22 +69,44 @@ describe("createExpiryCoordinator", () => {
     // Nothing waiting: arm/stop must not throw on an empty database.
     coordinator.arm();
     coordinator.arm();
-    coordinator.stop();
-    coordinator.stop();
 
-    // With a future deadline: arming again replaces the timer, stopping twice
-    // is harmless, and the sweep still runs on every arm.
+    // With a future deadline: arming again replaces the timer, and the sweep
+    // still runs on every arm.
     insertApprovedRequest(db, "sr_live", "2026-06-02T00:00:00.000Z");
     coordinator.arm();
     coordinator.arm();
-    coordinator.stop();
     expect(mustGetRow(db, "sr_live").grant_payload_b64).toBe("blob-payload");
 
-    // An expired grant is still swept by the next arm after a stop.
+    // An expired grant is swept by the next arm — while the coordinator lives.
     insertApprovedRequest(db, "sr_expired", "2026-05-01T00:00:00.000Z");
     coordinator.arm();
     expect(mustGetRow(db, "sr_expired").grant_payload_b64).toBeNull();
+
+    // Stopping twice is harmless, and leaves the live grant's blob alone.
     coordinator.stop();
+    coordinator.stop();
+    expect(mustGetRow(db, "sr_live").grant_payload_b64).toBe("blob-payload");
+  });
+
+  test("arm() after stop() is a no-op: no sweep, no timer", () => {
+    const db = openDatabase(":memory:");
+    insertApprovedRequest(db, "sr_expired", "2026-05-01T00:00:00.000Z");
+    const coordinator = createExpiryCoordinator({
+      db,
+      now: () => NOW,
+    });
+
+    coordinator.stop();
+    // A sudo op draining during the transport shutdown can still reach arm():
+    // the stopped coordinator neither sweeps nor resurrects the timer — the
+    // database closes right behind stop(), and a late timer would fire into
+    // it. The past deadline would have been swept on a live arm.
+    expect(() => coordinator.arm()).not.toThrow();
+    expect(mustGetRow(db, "sr_expired").grant_payload_b64).toBe("blob-payload");
+
+    // Closing the database proves it: a resurrected timer (its deadline is in
+    // the past, so it would fire immediately) would query the closed database.
+    db.close();
   });
 
   test("a future deadline arms without waiting; arm() simply does not throw", () => {

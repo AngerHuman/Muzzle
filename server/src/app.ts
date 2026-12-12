@@ -163,9 +163,13 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   flag.stopped = true;
   handle.stopPairingBanner();
   handle.stopLogPrune();
-  handle.stopSudoExpiry();
   handle.stopSources();
   await handle.exclaveTransport.shutdown();
+  // The expiry coordinator stops after the transport drain, not before: sudo
+  // ops still draining can arm it, and a timer armed here would fire into
+  // the database that closes below. (The coordinator's own `stopped` flag is
+  // the backstop; this ordering keeps the drain from re-arming at all.)
+  handle.stopSudoExpiry();
   handle.hub.shutdown();
   try {
     await handle.server.stop(true);
