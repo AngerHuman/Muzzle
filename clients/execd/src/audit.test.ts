@@ -19,7 +19,9 @@ const ENTRY: AuditEntry = {
   profile: "echo",
   execPath: "/bin/echo",
   binarySha256: "ab".repeat(32),
-  argv: ["hi"],
+  // The digest of `["hi"]` (sha256 of "hi"): the raw arg stays out (F24).
+  argvCount: 1,
+  argvSha256: "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
   cwd: "/",
   exitCode: 0,
   signal: null,
@@ -75,6 +77,9 @@ describe("createAuditSink", () => {
     expect("stdout" in parsed).toBe(false);
     expect("stderr" in parsed).toBe(false);
     expect("env" in parsed).toBe(false);
+    // The raw argv is gone too: only the count and the digest survive (F24).
+    expect("argv" in parsed).toBe(false);
+    expect(parsed.argvCount).toBe(1);
     // Only sizes and the hash of the output survive.
     expect(parsed.stdoutBytes).toBe(3);
     expect(parsed.stderrBytes).toBe(0);

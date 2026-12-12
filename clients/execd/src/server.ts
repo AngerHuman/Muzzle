@@ -52,22 +52,37 @@ export interface ExecdExecutorPort {
 
 export interface ExecdServerOptions {
   config: ExecdConfig;
-  keys: GrantKeySet;
-  policy: LoadedPolicy;
+  /**
+   * The CURRENT grant keys: SIGHUP rebinds them under the running server and
+   * `probe` reads through this getter, so the key set lives in exactly one
+   * place (the reload closure in `index.ts`) instead of a closure AND a
+   * `RunningServer` copy kept in sync by `reload()` (F07).
+   */
+  keys: () => GrantKeySet;
+  /** The current policy: the same reload contract as `keys` (F07). */
+  policy: () => LoadedPolicy;
   executor: ExecdExecutorPort;
   audit: AuditSink;
   /** Overrides `config.socketPath` (tests use a temp path). */
   socketPath?: string;
+}
+
+/**
+ * The test-only seams (F05), kept out of `ExecdServerOptions` so the
+ * production options carry no test DI: production calls
+ * `startExecdServer(options)` without a second argument, unit tests pass the
+ * literals here.
+ */
+export interface ExecdServerSeams {
   /** Skip the chown/chmod dance (non-root tests); production never sets it. */
   skipSocketOwnership?: boolean;
   /**
-   * Test seam for the fail-closed `SO_PEERCRED` check: defaults to the real
-   * `peerCredSupported()` so production behaviour is untouched, but a test can
-   * simulate a platform without peer credentials.
+   * Simulate a platform without peer credentials: defaults to the real
+   * `peerCredSupported()`, so production behaviour is untouched.
    */
   peerCredSupported?: () => boolean;
   /**
-   * Test seam for the stale-socket probe: defaults to `connect(socketPath)`.
+   * The stale-socket probe connect; defaults to `connect(socketPath)`.
    * A test can hand back a socket that never reports `connect` or `error`,
    * which is the only way to make the 2 s probe timer fire on a host where
    * every real connect either completes or refuses quickly.
@@ -75,12 +90,11 @@ export interface ExecdServerOptions {
   probeConnect?: (socketPath: string) => Socket;
 }
 
-/** The live server handle; `reload` swaps the key set and policy atomically. */
+/** The live server handle; keys/policy are reloaded through the options getters. */
 export interface ExecdServer {
   readonly socketPath: string;
   /** Accepted connections currently open; `close()` removes them all. */
   readonly connectionCount: number;
-  reload(keys: GrantKeySet, policy: LoadedPolicy): void;
   close(): Promise<void>;
 }
 
@@ -157,6 +171,12 @@ class Connection {
   private pending = 0;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
+  /**
+   * Oversize failure in flight: the refusal frame is being flushed via
+   * `end()`; the connection stays tracked until the socket really closes
+   * (F13), so `RunningServer.close()` can still reach it.
+   */
+  private ending = false;
   private readonly cred: PeerCred;
 
   constructor(
@@ -179,7 +199,7 @@ class Connection {
     this.cred = cred;
     if (!serverOptions.config.allowedUids.includes(cred.uid)) {
       this.closed = true;
-      this.auditRefused(`uid ${cred.uid} is not in allowedUids`);
+      this.auditRefused(`uid ${cred.uid} is not in allowedUids`, cred);
       socket.destroy();
       return;
     }
@@ -191,12 +211,17 @@ class Connection {
     this.armIdle();
   }
 
-  private auditRefused(reason: string): void {
+  private auditRefused(reason: string, cred?: PeerCred): void {
     this.serverOptions.audit.write({
       ts: new Date().toISOString(),
       event: "refused",
       hostId: this.serverOptions.config.hostId,
       status: "error",
+      // The constructor already read the peer credentials: a refusal that
+      // knows them must name the caller instead of reporting an anonymous
+      // refusal (F25). The `SO_PEERCRED unavailable` branch has no identity
+      // to pass and stays anonymous by necessity.
+      ...(cred !== undefined ? { callerUid: cred.uid, callerPid: cred.pid } : {}),
       reason,
     });
   }
@@ -214,7 +239,7 @@ class Connection {
   }
 
   private armIdle(): void {
-    if (this.closed) return;
+    if (this.closed || this.ending) return;
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     // An in-flight `exec` may legitimately outlive the idle window; re-arm when
     // it settles instead of cutting a running command's socket.
@@ -224,7 +249,7 @@ class Connection {
   }
 
   private onData(chunk: Buffer): void {
-    if (this.closed) return;
+    if (this.closed || this.ending) return;
     this.buffer = Buffer.concat([this.buffer, chunk]);
 
     while (true) {
@@ -255,14 +280,16 @@ class Connection {
   }
 
   private failOversize(id: number | null): void {
-    if (this.closed || this.socket.destroyed) return;
-    // Detach and mark closed BEFORE ending the write: `destroy()` right after
-    // `write()` can drop the buffered frame, so the `bad_request` answer must
-    // never depend on the fast path. `end()` flushes the frame before the FIN;
-    // the close listener then hits the `closed` guard and cannot double-detach
-    // or leave the connection in `connections`.
-    this.closed = true;
-    this.server.detach(this);
+    if (this.closed || this.ending || this.socket.destroyed) return;
+    // `end()` flushes the refusal frame before the FIN — a bare `destroy()`
+    // right after `write()` can drop it — but the connection stays TRACKED
+    // until the socket really closes: `RunningServer.close()` only destroys
+    // the tracked connections, and an `end()` that cannot flush (a client
+    // that stopped reading with a full send buffer) would otherwise leave an
+    // untracked socket hanging `net.close()` forever (F13). The `close`
+    // event runs the normal detach path; the `end()` callback destroys once
+    // the frame is out.
+    this.ending = true;
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
     this.socket.end(
@@ -278,7 +305,7 @@ class Connection {
 
   /** Writes one frame, substituting a `too_large` error when it cannot fit. */
   private send(line: string, id?: number): void {
-    if (this.closed || this.socket.destroyed) return;
+    if (this.closed || this.ending || this.socket.destroyed) return;
     // A reader that stops draining must not grow root's socket buffer without
     // bound; one response is at most 4 MiB, so anything past that is a stuck
     // client, not a burst.
@@ -343,8 +370,10 @@ class Connection {
 
   private probe(): ExecdProbeResult {
     const config = this.serverOptions.config;
-    const keys = this.server.currentKeys();
-    const policy = this.server.currentPolicy();
+    // The getters, not stored copies: a SIGHUP reload rebinds them and the
+    // next probe sees the new set without any `server.reload()` (F07).
+    const keys = this.serverOptions.keys();
+    const policy = this.serverOptions.policy();
     return {
       available: true,
       version: EXECD_PROTOCOL_VERSION,
@@ -410,44 +439,27 @@ class Connection {
   }
 }
 
-/** The mutable half of the server: keys/policy swapped by SIGHUP, connections tracked. */
+/**
+ * The mutable half of the server: accepted connections tracked for `close()`.
+ * The keys/policy are NOT stored here — `probe` reads them through the
+ * options getters the SIGHUP reload rebinds, so there is a single storage
+ * (F07) and no `reload()` to keep in sync.
+ */
 class RunningServer implements ExecdServer {
-  private keys: GrantKeySet;
-  private policy: LoadedPolicy;
   private readonly connections = new Set<Connection>();
   private readonly net: Server;
   closed = false;
 
   constructor(
     readonly socketPath: string,
-    keys: GrantKeySet,
-    policy: LoadedPolicy,
     net: Server,
   ) {
-    this.keys = keys;
-    this.policy = policy;
     this.net = net;
   }
 
-  /** The policy `probe` and `Executor` see; reload swaps it under one reference. */
+  /** Accepted connections currently open; `close()` removes them all. */
   get connectionCount(): number {
     return this.connections.size;
-  }
-
-  currentPolicy(): LoadedPolicy {
-    return this.policy;
-  }
-
-  currentKeys(): GrantKeySet {
-    return this.keys;
-  }
-
-  reload(keys: GrantKeySet, policy: LoadedPolicy): void {
-    // Two assignments, each atomic; a connection either sees both new values
-    // or neither, and an in-flight grant still verifies against the old set
-    // only if it already read it.
-    this.keys = keys;
-    this.policy = policy;
   }
 
   attach(socket: Socket, options: ExecdServerOptions): void {
@@ -485,19 +497,22 @@ class RunningServer implements ExecdServer {
  * unavailable (non-Linux or missing libc): without it there is no caller
  * identity and every `allowedUids` check would be theatre.
  */
-export async function startExecdServer(options: ExecdServerOptions): Promise<ExecdServer> {
-  const canReadPeerCred = options.peerCredSupported ?? peerCredSupported;
+export async function startExecdServer(
+  options: ExecdServerOptions,
+  seams: ExecdServerSeams = {},
+): Promise<ExecdServer> {
+  const canReadPeerCred = seams.peerCredSupported ?? peerCredSupported;
   if (!canReadPeerCred()) {
     throw new Error("[muzzle-execd] SO_PEERCRED is unavailable; refusing to start.");
   }
 
   const socketPath = options.socketPath ?? options.config.socketPath;
-  await clearStaleSocket(socketPath, options.probeConnect ?? connect);
+  await clearStaleSocket(socketPath, seams.probeConnect ?? connect);
   const net = createServer({ allowHalfOpen: false });
   // Bun's node:net typings omit the option; the runtime honours the property.
   (net as unknown as { maxConnections: number }).maxConnections =
     options.config.maxConnections ?? 64;
-  const server = new RunningServer(socketPath, options.keys, options.policy, net);
+  const server = new RunningServer(socketPath, net);
   net.on("connection", (socket: Socket) => {
     server.attach(socket, options);
   });
@@ -510,7 +525,7 @@ export async function startExecdServer(options: ExecdServerOptions): Promise<Exe
     });
   });
 
-  if (!options.skipSocketOwnership) {
+  if (!seams.skipSocketOwnership) {
     try {
       const gid = lookupGroupGid(options.config.socketGroup);
       if (gid === null) {

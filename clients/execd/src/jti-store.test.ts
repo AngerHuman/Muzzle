@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { JtiStore } from "./jti-store";
 
 /**
@@ -80,6 +80,19 @@ describe("JtiStore", () => {
     const path = makeDbPath();
     const store = JtiStore.open(path);
     expect(statSync(path).mode & 0o777).toBe(0o600);
+    store.close();
+  });
+
+  test("pins the database directory and the WAL sidecars (F18)", () => {
+    const path = makeDbPath();
+    const store = JtiStore.open(path);
+    // `makeDbPath` nests the database one level down, so `open()` creates the
+    // parent: it must land 0700, not the umask-masked 0755 a mode-less
+    // mkdir produces outside systemd.
+    expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
+    // The WAL sidecars carry the same 0600 as the database itself.
+    expect(statSync(`${path}-wal`).mode & 0o777).toBe(0o600);
+    expect(statSync(`${path}-shm`).mode & 0o777).toBe(0o600);
     store.close();
   });
 });

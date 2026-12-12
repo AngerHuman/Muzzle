@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { assertRootOwnedConfigFile, type ConfigLoadOptions } from "./config";
+import { type ConfigLoadOptions, readRootOwnedConfigFile } from "./config";
 
 /**
  * The local sudo policy (`/etc/muzzle/sudo-policy.json`): the hard ceiling a
@@ -33,6 +32,12 @@ export interface SudoProfile {
   allowedCwd: string[];
   runAsUid: number;
   runAsGid: number;
+  /**
+   * Extra environment for the command. NOT for secrets (F22): the runner
+   * passes them through `--setenv=` on the systemd-run wrapper's
+   * world-readable cmdline (ps/journald), and the scope unit rejects
+   * `EnvironmentFile=`, so there is no private channel to hide values in.
+   */
   env: Record<string, string>;
   maxTimeoutMs: number;
   maxOutputBytes: number;
@@ -396,10 +401,10 @@ function parseProfiles(record: Record<string, unknown>, path: string): SudoProfi
  */
 export function loadSudoPolicy(path: string, options?: ConfigLoadOptions): LoadedPolicy {
   try {
-    assertRootOwnedConfigFile(path, options?.enforcePermissions ?? true);
-    // The hash must cover the exact bytes on disk, so read the buffer once and
-    // parse from it — never re-serialise for hashing.
-    const raw = readFileSync(path);
+    // O_NOFOLLOW + fstat on the read descriptor (F09), and the hash must
+    // cover the exact bytes on disk, so read the buffer once and parse from
+    // it — never re-serialise for hashing.
+    const raw = readRootOwnedConfigFile(path, options?.enforcePermissions ?? true);
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw.toString("utf8"));

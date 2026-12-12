@@ -47,18 +47,30 @@ export class JtiStore {
   private constructor(private readonly db: Database) {}
 
   /**
-   * Opens (creating when needed) the store: `mkdir -p` the parent, apply the
-   * schema, pin the file to `0600` (the write modes are umask-masked, so the
-   * chmod is what makes it exact) and prune on open — a restart must not carry
-   * stale jtis into the new session.
+   * Opens (creating when needed) the store: `mkdir -p` the parent at `0700`
+   * (the umask only masks bits inside it, and outside systemd's `ProtectHome`
+   * a mode-less mkdir would land 0755), apply the schema, pin the file and
+   * its WAL sidecars to `0600` (the write modes are umask-masked, so the
+   * chmod is what makes it exact) and prune on open — a restart must not
+   * carry stale jtis into the new session.
    */
   static open(path: string): JtiStore {
-    mkdirSync(dirname(path), { recursive: true });
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const db = new Database(path, { create: true });
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = FULL;");
     db.exec(SCHEMA);
     chmodSync(path, 0o600);
+    // `-wal`/`-shm` are created by SQLite with umask-masked modes; pin them
+    // like the database itself. A checkpointed store may lack either one —
+    // ENOENT there is fine (F18).
+    for (const suffix of ["-wal", "-shm"]) {
+      try {
+        chmodSync(`${path}${suffix}`, 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
     const store = new JtiStore(db);
     store.prune(Date.now());
     return store;

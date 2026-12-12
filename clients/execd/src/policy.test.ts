@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LoadedPolicy, loadSudoPolicy, type SudoProfile, selectProfile } from "./policy";
@@ -109,6 +109,18 @@ describe("loadSudoPolicy", () => {
     expect(denied.policyHash).toBeNull();
     expect(denied.profiles).toEqual([]);
     expect(load(file).error).toBeNull();
+  });
+
+  test("a symlinked file denies the whole file (O_NOFOLLOW, F09)", () => {
+    const dir = makeDir();
+    const target = writePolicy(validPolicy());
+    const link = join(dir, "sudo-policy-link.json");
+    symlinkSync(target, link);
+    const policy = load(link);
+    expect(policy.error).toContain("symlink");
+    expect(policy.policyHash).toBeNull();
+    expect(policy.allowedExclaves).toEqual([]);
+    expect(policy.profiles).toEqual([]);
   });
 
   test("profiles: [] is a healthy deny-all, not an error", () => {
