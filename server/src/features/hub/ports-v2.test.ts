@@ -25,6 +25,7 @@ import { MESSAGE_TYPE } from "@muzzle/tunnel";
 import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
+import { composeExclaveOps } from "../../core/ops";
 import { Auth } from "../auth";
 import { createVaultOpsHandler } from "../vault";
 import type { AdminChannel, ExclaveOpsHandler } from "./ports";
@@ -118,7 +119,9 @@ function makeRig(
   const config = loadConfig(overrides, {});
   const db = openDatabase(":memory:");
   const auth = new Auth(db, config);
-  const ops = createVaultOpsHandler(db, config);
+  // Composed exactly like the production wiring (app.ts): the rate gate lives
+  // in `composeExclaveOps`, not in the vault handler.
+  const ops = composeExclaveOps([createVaultOpsHandler(db, config)], config);
   const hub = new Hub(db, config, ops);
   // `portDeps` layers optional hooks (or an ops override) on top of the
   // vault handler the domain objects use.

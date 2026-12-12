@@ -346,13 +346,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     adminEvents,
     expiry: sudoExpiry,
   };
-  // The vault handler's own rate gate is skipped: `composeExclaveOps` applies
-  // one shared `opsLimit / opsWindowMs` window across the composed handlers,
-  // so `sudo.*` spends from the same budget as `secrets.*` instead of
-  // doubling it.
-  const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight, {
-    skipRateGate: true,
-  });
+  // One shared op-rate window: `composeExclaveOps` applies a single
+  // `opsLimit / opsWindowMs` window across the composed handlers, so
+  // `sudo.*` spends from the same budget as `secrets.*`.
+  const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight);
   const sudoOps = createSudoOpsHandler(sudoDeps);
   const ops = composeExclaveOps([vaultOps, sudoOps], config);
   hub = new Hub(db, config, ops);
