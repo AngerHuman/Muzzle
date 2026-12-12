@@ -2,6 +2,13 @@ import type { Database } from "bun:sqlite";
 import { getNextSudoDeadlines, scrubExpiredGrants } from "./repository";
 
 /**
+ * `setTimeout`'s 32-bit signed maximum (~24.8 days). A deadline further out
+ * would overflow the timer, which fires immediately: a hot loop of re-arms.
+ * Clamped, the deadline simply waits one range and re-arms on the remainder.
+ */
+const TIMER_MAX_DELAY_MS = 2_147_483_647;
+
+/**
  * The active expiry half of the sudo lifecycle: one `setTimeout` per arm,
  * re-armed on the nearest un-swept grant deadline. Every fire sweeps the
  * expired grant blobs (`scrubExpiredGrants`) and re-arms on the next one, so
@@ -49,7 +56,7 @@ export function createExpiryCoordinator(deps: {
       if (nextGrantExpiry === null) return;
 
       const delay = Math.max(0, Date.parse(nextGrantExpiry) - currentDate.getTime());
-      timer = setTimeout(() => coordinator.arm(), delay);
+      timer = setTimeout(() => coordinator.arm(), Math.min(delay, TIMER_MAX_DELAY_MS));
       timer.unref?.();
     },
     stop() {
