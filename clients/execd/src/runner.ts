@@ -10,6 +10,8 @@ import {
 import { dirname } from "node:path";
 import {
   type ExecdErrorCode,
+  encodeExecdOk,
+  MAX_UDS_RESPONSE_BYTES,
   type ExecdExecResult,
   type ExecdPrepareResult,
 } from "@muzzle/protocol/execd";
@@ -55,6 +57,20 @@ const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 /** SIGTERM -> SIGKILL grace window shared by timeout, cancel and shutdown. */
 const KILL_GRACE_MS = 3_000;
 
+/**
+ * Reserve for the JSON envelope around the output strings (frame keys, jti,
+ * request/exclave ids, hashes, exit metadata): the bounded string fields are
+ * a few KiB in the worst case, so 8 KiB covers them with slack (F15).
+ */
+const FRAME_RESERVE_BYTES = 8 * 1024;
+
+/**
+ * Worst-case JSON growth of one raw byte: a control character escapes to
+ * `\u00XX` — six chars. UTF-8 re-decoding can inflate an invalid byte to
+ * U+FFFD (three chars), so six dominates both (F15).
+ */
+const MAX_JSON_BYTES_PER_RAW_BYTE = 6;
+
 /** Present only when a real systemd manages the host; otherwise no scopes. */
 const SYSTEMD_SYSTEM_DIR = "/run/systemd/system";
 
@@ -72,7 +88,7 @@ export class RunnerError extends Error {
 }
 
 interface CappedOutput {
-  /** The retained prefix: at most `byteLimit` bytes, no truncation marker. */
+  /** The retained prefix: at most `budget.limit` bytes, no truncation marker. */
   bytes: Uint8Array;
   /** Every byte the stream produced, kept or drained. */
   totalBytes: number;
@@ -80,14 +96,31 @@ interface CappedOutput {
 }
 
 /**
- * Reads a stream up to `byteLimit`, then DRAINS the remainder instead of
- * cancelling: a cancelled pipe would SIGPIPE the child and turn its exit code
- * into noise (the pattern from `clients/basic/src/tools/inject.ts`). Memory
- * stays bounded either way — past the cap every chunk is discarded, not kept.
+ * The retained-bytes budget shared by stdout AND stderr of one exec (F15):
+ * the response frame must fit `MAX_UDS_RESPONSE_BYTES` after JSON escaping,
+ * so the two streams compete for one pool instead of each getting the full
+ * cap (2 × 1 MiB of control characters would inflate to 12 MiB of JSON and
+ * answer `too_large` after the root command had already run).
+ */
+interface OutputBudget {
+  /** Total raw bytes the frame may retain across both streams. */
+  limit: number;
+  /** Bytes retained so far; mutated as each stream fills. */
+  kept: number;
+}
+
+/**
+ * Reads a stream up to the shared `budget`, then DRAINS the remainder instead
+ * of cancelling: a cancelled pipe would SIGPIPE the child and turn its exit
+ * code into noise (the pattern from `clients/basic/src/tools/inject.ts`).
+ * Memory stays bounded either way — past the cap every chunk is discarded,
+ * not kept. A stream that finds the budget already spent is `truncated` with
+ * nothing retained; the sibling stream that filled it reports its own
+ * `totalBytes` unchanged.
  */
 async function readCapped(
   stream: ReadableStream<Uint8Array> | undefined,
-  byteLimit: number,
+  budget: OutputBudget,
 ): Promise<CappedOutput> {
   if (stream === undefined) {
     return { bytes: new Uint8Array(0), totalBytes: 0, truncated: false };
@@ -95,7 +128,6 @@ async function readCapped(
 
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
-  let kept = 0;
   let totalBytes = 0;
   let truncated = false;
 
@@ -104,15 +136,15 @@ async function readCapped(
     if (done) break;
     totalBytes += value.length;
     if (truncated) continue;
-    if (kept + value.length > byteLimit) {
-      const keep = byteLimit - kept;
+    if (budget.kept + value.length > budget.limit) {
+      const keep = budget.limit - budget.kept;
       if (keep > 0) chunks.push(value.subarray(0, keep));
-      kept = byteLimit;
+      budget.kept = budget.limit;
       truncated = true;
       continue;
     }
     chunks.push(value);
-    kept += value.length;
+    budget.kept += value.length;
   }
 
   return { bytes: Buffer.concat(chunks), totalBytes, truncated };
@@ -734,14 +766,22 @@ export class Executor {
       timeoutTimer.unref();
 
       try {
-        const limit = Math.min(
+        const perStreamCap = Math.min(
           payload.maxOutputBytes,
           profile.maxOutputBytes,
           this.config.maxOutputBytes,
         );
+        // The retained pool is shared by both streams and sized so the
+        // worst-case JSON inflation of the output still fits
+        // `MAX_UDS_RESPONSE_BYTES` — `too_large` can no longer fire after
+        // the root command already ran (F15).
+        const frameBudget = Math.floor(
+          (MAX_UDS_RESPONSE_BYTES - FRAME_RESERVE_BYTES) / MAX_JSON_BYTES_PER_RAW_BYTE,
+        );
+        const budget: OutputBudget = { limit: Math.min(perStreamCap, frameBudget), kept: 0 };
         const [stdout, stderr] = await Promise.all([
-          readCapped(proc.stdout, limit),
-          readCapped(proc.stderr, limit),
+          readCapped(proc.stdout, budget),
+          readCapped(proc.stderr, budget),
           proc.exited,
         ]);
 
