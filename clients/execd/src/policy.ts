@@ -93,8 +93,8 @@ const FORBIDDEN_ENV_KEYS = new Set([
  * turn a fixed argv into an arbitrary program (`-c`), privilege wrappers that
  * re-execute (`env`, `sudo`, `su`, `doas`) and context movers that relocate
  * the whole world (`chroot`, `nsenter`, `unshare`). Compared
- * case-insensitively; `allowUnsafeInterpreter: true` lifts it per profile,
- * but v1 never sets it.
+ * case-insensitively; the list applies unconditionally (the old
+ * `allowUnsafeInterpreter` key is a deprecated no-op, ignored by the loader).
  */
 const INTERPRETER_DENYLIST: ReadonlySet<string> = new Set([
   "sh",
@@ -336,18 +336,8 @@ function parseProfile(raw: unknown, path: string, index: number): SudoProfile {
     );
   }
 
-  const allowUnsafeInterpreter = raw.allowUnsafeInterpreter;
-  if (allowUnsafeInterpreter !== undefined && typeof allowUnsafeInterpreter !== "boolean") {
-    fail(`${where}.allowUnsafeInterpreter must be a boolean.`);
-  }
-  if (
-    allowUnsafeInterpreter !== true &&
-    INTERPRETER_DENYLIST.has(basename(execPathValue).toLowerCase())
-  ) {
-    fail(
-      `${where}.execPath "${execPathValue}" is a denied interpreter/shell ` +
-        `(set allowUnsafeInterpreter to lift the denylist; unused in v1).`,
-    );
+  if (INTERPRETER_DENYLIST.has(basename(execPathValue).toLowerCase())) {
+    fail(`${where}.execPath "${execPathValue}" is a denied interpreter/shell.`);
   }
 
   const argv = parseArgvRules(raw.argv, where);
