@@ -26,6 +26,7 @@
 
 import { connect, type Socket } from "node:net";
 import {
+  EXECD_ERROR_CODES,
   type ExecdErrorCode,
   type ExecdExecResult,
   type ExecdOp,
@@ -150,6 +151,10 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isExecdErrorCode(value: string): value is ExecdErrorCode {
+  return (EXECD_ERROR_CODES as readonly string[]).includes(value);
+}
+
 function malformed(detail: string): ExecdError {
   return new ExecdError("internal_error", `muzzle: execd: malformed_response: ${detail}`, false);
 }
@@ -222,20 +227,6 @@ class UdsExecdClient implements ExecdClient {
     return this.options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
   }
 
-  private connect(): Promise<Socket> {
-    return new Promise((resolve, reject) => {
-      const socket = connect(this.options.socketPath);
-      socket.once("connect", () => resolve(socket));
-      // The error listener stays attached after a successful connect on
-      // purpose: a later socket error (mid-stream reset, EPIPE) must not
-      // crash the process as an unhandled event — the read loop simply ends.
-      socket.once("error", (error: NodeJS.ErrnoException) => {
-        socket.destroy();
-        reject(error);
-      });
-    });
-  }
-
   /**
    * One request over one fresh connection: write `{id, op, params}`, read
    * lines until the frame with the matching `id` arrives (foreign ids are
@@ -254,19 +245,10 @@ class UdsExecdClient implements ExecdClient {
     onAbort?: () => void,
   ): Promise<ExchangeOutcome> {
     if (signal?.aborted) return { kind: "aborted" };
-    let socket: Socket;
-    try {
-      socket = await this.connect();
-    } catch {
-      return { kind: "closed" };
-    }
-    if (signal?.aborted) {
-      // Aborted while connecting: nothing was written, but the socket exists.
-      socket.destroy();
-      return { kind: "aborted" };
-    }
 
-    const id = this.nextId++;
+    // The socket is created before the timers on purpose: the deadline and
+    // the abort must cover `connect()` itself, not just the frame exchange.
+    const socket = connect(this.options.socketPath);
     let timedOut = false;
     let aborted = false;
     let oversized = false;
@@ -286,8 +268,32 @@ class UdsExecdClient implements ExecdClient {
       graceTimer.unref?.();
     };
     signal?.addEventListener("abort", onAbortEvent, { once: true });
+    // Close the window between the top-of-call check and the subscription.
+    if (signal?.aborted === true) onAbortEvent();
+
+    // A late socket error after a successful connect must not crash the
+    // process; the read loop observes the close and classifies it below.
+    socket.on("error", () => {});
+
+    const classify = (): ExchangeOutcome => {
+      if (oversized) {
+        return {
+          kind: "malformed",
+          detail: `response exceeds the ${MAX_UDS_RESPONSE_BYTES / (1024 * 1024)} MiB cap`,
+        };
+      }
+      if (aborted) return { kind: "aborted" };
+      if (timedOut) return { kind: "timeout" };
+      return { kind: "closed" };
+    };
 
     try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("error", reject);
+      });
+
+      const id = this.nextId++;
       socket.write(`${JSON.stringify({ id, op, params })}\n`);
 
       for await (const line of readLines(socket, {
@@ -309,6 +315,7 @@ class UdsExecdClient implements ExecdClient {
         if (frame.ok === false) {
           if (
             !isString(frame.code) ||
+            !isExecdErrorCode(frame.code) ||
             !isString(frame.message) ||
             typeof frame.retryable !== "boolean"
           ) {
@@ -316,7 +323,7 @@ class UdsExecdClient implements ExecdClient {
           }
           return {
             kind: "error",
-            code: frame.code as ExecdErrorCode,
+            code: frame.code,
             message: frame.message,
             retryable: frame.retryable,
             ...(isRecord(frame.details) ? { details: frame.details } : {}),
@@ -325,18 +332,11 @@ class UdsExecdClient implements ExecdClient {
         return { kind: "malformed", detail: "invalid frame" };
       }
 
-      if (oversized) {
-        return {
-          kind: "malformed",
-          detail: `response exceeds the ${MAX_UDS_RESPONSE_BYTES / (1024 * 1024)} MiB cap`,
-        };
-      }
-      if (aborted) return { kind: "aborted" };
-      if (timedOut) return { kind: "timeout" };
-      return { kind: "closed" };
+      return classify();
     } catch {
-      // A stream that errors mid-read ends the same way an EOF does.
-      return { kind: "closed" };
+      // Connect refused, stream reset, or a timer destroyed the socket: the
+      // flags say whether that was a timeout/abort/oversize, not a bare EOF.
+      return classify();
     } finally {
       clearTimeout(deadlineTimer);
       if (graceTimer !== undefined) clearTimeout(graceTimer);

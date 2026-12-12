@@ -13,7 +13,7 @@ import type {
   SudoRevokeEventPayload,
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
-import { Api, type SecretSummaryList } from "../api";
+import { Api, ApiTransportError, type SecretSummaryList } from "../api";
 import { type ExecdClient, ExecdError } from "../execd/client";
 import { SudoExecTool } from "./sudo";
 
@@ -392,7 +392,7 @@ describe("SudoExecTool", () => {
   test("a lost session recovers through sudo.status with the same grant", async () => {
     const grant = makeGrant("jti_1");
     const { api, execd, tool } = harness({ grant });
-    api.requestError = new Error("muzzle: exclave session lost (close 4408)");
+    api.requestError = new ApiTransportError("muzzle: exclave session lost (close 4408)");
 
     const result = await tool.execute(VALID_INPUT);
 
@@ -409,7 +409,7 @@ describe("SudoExecTool", () => {
 
   test("recovery fails when the session does not come back", async () => {
     const { api, execd, tool } = harness();
-    api.requestError = new Error("muzzle: exclave session lost (close 4408)");
+    api.requestError = new ApiTransportError("muzzle: exclave session lost (close 4408)");
     api.ready = false;
 
     await expect(tool.execute(VALID_INPUT)).rejects.toThrow("muzzle: sudo_recovery_failed");
@@ -419,7 +419,7 @@ describe("SudoExecTool", () => {
 
   test("recovery fails when sudo.status has no approved grant", async () => {
     const { api, execd, tool } = harness();
-    api.requestError = new Error("muzzle: op sudo.request timed out after 10000ms");
+    api.requestError = new ApiTransportError("muzzle: op sudo.request timed out after 10000ms");
     // The row aged out during the outage: an enum status without a grant.
     api.statusResult = {
       requestId: "sr_test",
@@ -437,7 +437,7 @@ describe("SudoExecTool", () => {
 
   test("an op timeout without a matching status still recovers the grant", async () => {
     const { api, execd, tool } = harness();
-    api.requestError = new Error("muzzle: op sudo.request timed out after 10000ms");
+    api.requestError = new ApiTransportError("muzzle: op sudo.request timed out after 10000ms");
 
     await tool.execute(VALID_INPUT);
     expect(execd.execCalls).toHaveLength(1);

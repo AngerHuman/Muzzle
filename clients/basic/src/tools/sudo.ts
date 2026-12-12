@@ -32,7 +32,7 @@ import {
   type SudoRequestParams,
   type SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
-import type { Api } from "../api";
+import { type Api, ApiTransportError } from "../api";
 import type { ExecdClient } from "../execd/client";
 import { Tool } from ".";
 
@@ -62,8 +62,7 @@ function badRequest(message: string): Error {
  * every verdict-shaped error are terminal — a recovery read cannot change them.
  */
 function isRecoverable(error: unknown): boolean {
-  const message = messageOnly(error);
-  return message.includes("session lost") || message.includes("timed out");
+  return error instanceof ApiTransportError;
 }
 
 /**
@@ -252,6 +251,8 @@ export class SudoExecTool extends Tool {
       throw new Error("muzzle: sudo_disabled: sudo is not enabled for this exclave");
     }
 
+    // Captured before ANY round-trip: a revoke during prepare, the Hub call or
+    // the recovery wait must still refuse the exec (H1, Race B).
     const epochBefore = this.revokeEpoch;
 
     // Step 1 — local fail-closed prepare: the executor resolves the binary
@@ -273,13 +274,16 @@ export class SudoExecTool extends Tool {
 
     // The grant always stays within the profile's budget: a Hub default
     // (60 s) must not break a profile with a narrower maxTimeoutMs.
+    // The profile budget itself is clamped to the shared wire bounds: a bad
+    // (or future) executor must not push an out-of-range default into the Hub.
+    const profileBudget = Math.min(
+      Math.max(prepared.maxTimeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs),
+      SUDO_REQUEST_LIMITS.maxTimeoutMs,
+    );
     const timeoutMs =
       request.timeoutMs === undefined
-        ? prepared.maxTimeoutMs
-        : Math.min(
-            Math.max(request.timeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs),
-            prepared.maxTimeoutMs,
-          );
+        ? profileBudget
+        : Math.min(Math.max(request.timeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs), profileBudget);
 
     const params: SudoRequestParams = {
       requestId,

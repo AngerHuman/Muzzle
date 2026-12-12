@@ -57,6 +57,21 @@ export interface SecretListPaging {
   offset?: number;
 }
 
+/**
+ * A transport-level failure (session down, op timeout, send failure, session
+ * lost). `SudoExecTool` recovers only these through `sudo.status`; verdict
+ * errors (`policy_denied`, `sudo_disabled`, `grant_expired`) stay plain
+ * `Error`s. The class is the contract — never match message text.
+ */
+export class ApiTransportError extends Error {
+  readonly recoverable = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ApiTransportError";
+  }
+}
+
 export abstract class Api {
   abstract get(key: string, field?: string): Promise<string>;
 

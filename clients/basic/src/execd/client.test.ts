@@ -434,6 +434,24 @@ describe("createExecdClient", () => {
     await execd.close();
   });
 
+  test("an unknown error code is malformed, never an unchecked ExecdErrorCode", async () => {
+    const execd = await startFakeExecd((request, socket) => {
+      socket.write(errorFrame(request.id, "definitely_not_a_code", "x"));
+    });
+    const client = createExecdClient({ socketPath: execd.socketPath });
+
+    let rejected: unknown;
+    try {
+      await client.prepare({ command: "true" });
+    } catch (error) {
+      rejected = error;
+    }
+    expect(rejected).toBeInstanceOf(ExecdError);
+    expect((rejected as ExecdError).code).toBe("internal_error");
+    expect((rejected as Error).message).toBe("muzzle: execd: malformed_response: invalid frame");
+    await execd.close();
+  });
+
   test("frames with a foreign id are ignored", async () => {
     const execd = await startFakeExecd((request, socket) => {
       socket.write(`${JSON.stringify({ id: 99, ok: true, result: "ignored" })}\n`);
