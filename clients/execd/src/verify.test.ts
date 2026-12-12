@@ -1,0 +1,318 @@
+import { describe, expect, test } from "bun:test";
+import { createHash, sign as cryptoSign, generateKeyPairSync, type KeyObject } from "node:crypto";
+import {
+  SUDO_GRANT_DOMAIN_PREFIX,
+  type SudoGrantEnvelope,
+  type SudoGrantPayload,
+} from "@muzzle/protocol/sudo";
+import type { GrantKeySet } from "./config";
+import type { LoadedPolicy, SudoProfile } from "./policy";
+import { verifyGrant } from "./verify";
+
+/**
+ * The executor side of the grant contract. Mirrors
+ * `server/src/features/sudo/signing.test.ts`: the signer here reimplements
+ * only the two lines the server signs, so a drift in the domain prefix or the
+ * base64url handling fails this suite, not a pilot host.
+ */
+
+const NOW_SEC = 1_765_000_000;
+const NOW_MS = NOW_SEC * 1000;
+
+interface TestKeys {
+  keys: GrantKeySet;
+  kid: string;
+  privateKey: KeyObject;
+}
+
+function makeKeys(): TestKeys {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const spkiDer = publicKey.export({ type: "spki", format: "der" });
+  const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
+  const kid = spkiSha256.slice(0, 16);
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256 };
+  return { keys: { keys: [entry], byKid: new Map([[kid, entry]]) }, kid, privateKey };
+}
+
+function profile(overrides: Partial<SudoProfile> = {}): SudoProfile {
+  return {
+    name: "git-status",
+    execPath: "/usr/bin/git",
+    argv: [{ literal: "status" }],
+    allowedCwd: ["/repo"],
+    runAsUid: 0,
+    runAsGid: 0,
+    env: {},
+    maxTimeoutMs: 60_000,
+    maxOutputBytes: 1_048_576,
+    ...overrides,
+  };
+}
+
+function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
+  return {
+    policyHash: "a".repeat(64),
+    allowedExclaves: null,
+    profiles: [profile()],
+    error: null,
+    ...overrides,
+  };
+}
+
+function payload(overrides: Partial<SudoGrantPayload> = {}): SudoGrantPayload {
+  return {
+    v: 1,
+    kid: "",
+    alg: "ed25519",
+    jti: "0194f0c0-1111-7222-8333-444455556666",
+    requestId: "sr_test",
+    exclaveId: "ex_test",
+    hostId: "host_test",
+    callerUid: 1000,
+    profile: null,
+    execPath: "/usr/bin/git",
+    binarySha256: "ab".repeat(32),
+    argv: ["status"],
+    cwd: "/repo",
+    runAsUid: 0,
+    runAsGid: 0,
+    timeoutMs: 30_000,
+    maxOutputBytes: 262_144,
+    iat: NOW_SEC - 1,
+    exp: NOW_SEC + 30,
+    ...overrides,
+  };
+}
+
+function sign(claim: SudoGrantPayload, privateKey: TestKeys["privateKey"]): SudoGrantEnvelope {
+  const payloadB64 = Buffer.from(JSON.stringify(claim), "utf8").toString("base64url");
+  const signature = cryptoSign(
+    null,
+    Buffer.concat([
+      Buffer.from(SUDO_GRANT_DOMAIN_PREFIX, "utf8"),
+      Buffer.from(payloadB64, "ascii"),
+    ]),
+    privateKey,
+  );
+  return { payloadB64, sigB64: signature.toString("base64url") };
+}
+
+function input(
+  keys: TestKeys,
+  envelope: SudoGrantEnvelope,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    envelope,
+    keys: keys.keys,
+    config: {
+      hostId: "host_test",
+      maxGrantTtlSec: 60,
+      clockSkewSec: 5,
+      maxTimeoutMs: 600_000,
+      maxOutputBytes: 1_048_576,
+    },
+    callerUid: 1000,
+    policy: policy(),
+    nowMs: NOW_MS,
+    ...overrides,
+  };
+}
+
+describe("verifyGrant", () => {
+  test("accepts a valid Ed25519 grant and returns the matching profile", () => {
+    const keys = makeKeys();
+    const outcome = verifyGrant(input(keys, sign(payload({ kid: keys.kid }), keys.privateKey)));
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) throw new Error("expected a verified grant");
+    expect(outcome.payload.exclaveId).toBe("ex_test");
+    expect(outcome.profile.name).toBe("git-status");
+  });
+
+  test("observes the exact signing input the Hub produces", () => {
+    const keys = makeKeys();
+    // Signing input is `domainPrefix || payloadB64` verbatim. Here the
+    // envelope carries pretty-printed JSON while the signature covers the
+    // compact bytes: same JSON value, different bytes, must not verify.
+    const claim = payload({ kid: keys.kid });
+    const canonical = sign(claim, keys.privateKey);
+    const prettyPayloadB64 = Buffer.from(JSON.stringify(claim, null, 2)).toString("base64url");
+    const outcome = verifyGrant(
+      input(keys, { payloadB64: prettyPayloadB64, sigB64: canonical.sigB64 }),
+    );
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) throw new Error("expected refusal");
+    expect(outcome.code).toBe("grant_invalid_signature");
+  });
+
+  test("rejects tampered payloadB64", () => {
+    const keys = makeKeys();
+    const good = sign(payload({ kid: keys.kid }), keys.privateKey);
+    const decoded = JSON.parse(Buffer.from(good.payloadB64, "base64url").toString("utf8"));
+    decoded.argv = ["push"];
+    const envelope = {
+      payloadB64: Buffer.from(JSON.stringify(decoded)).toString("base64url"),
+      sigB64: good.sigB64,
+    };
+    const outcome = verifyGrant(input(keys, envelope));
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) throw new Error("expected refusal");
+    expect(outcome.code).toBe("grant_invalid_signature");
+  });
+
+  test("rejects an unknown kid and an alg mismatch", () => {
+    const keys = makeKeys();
+    const unknownKid = verifyGrant(
+      input(keys, sign(payload({ kid: "0".repeat(16) }), keys.privateKey)),
+    );
+    expect(unknownKid.ok).toBe(false);
+    if (unknownKid.ok) throw new Error("expected refusal");
+    expect(unknownKid.code).toBe("grant_invalid_signature");
+
+    const algMismatch = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, alg: "ml-dsa-65" }), keys.privateKey)),
+    );
+    expect(algMismatch.ok).toBe(false);
+    if (algMismatch.ok) throw new Error("expected refusal");
+    expect(algMismatch.code).toBe("grant_invalid_signature");
+  });
+
+  test("hardens the envelope before decoding", () => {
+    const keys = makeKeys();
+    const oversize = verifyGrant(
+      input(keys, { payloadB64: "a".repeat(16 * 1024), sigB64: "a".repeat(16 * 1024) }),
+    );
+    expect(oversize.ok).toBe(false);
+    if (oversize.ok) throw new Error("expected refusal");
+    expect(oversize.code).toBe("grant_invalid_signature");
+
+    const badAlphabet = verifyGrant(input(keys, { payloadB64: "not base64url!", sigB64: "abc" }));
+    expect(badAlphabet.ok).toBe(false);
+    if (badAlphabet.ok) throw new Error("expected refusal");
+    expect(badAlphabet.code).toBe("grant_invalid_signature");
+
+    const notJson = verifyGrant(input(keys, { payloadB64: "bm90LWpzb24", sigB64: "abc" }));
+    expect(notJson.ok).toBe(false);
+    if (notJson.ok) throw new Error("expected refusal");
+    expect(notJson.code).toBe("grant_invalid_signature");
+  });
+
+  test("binds the grant to the host and the connected uid", () => {
+    const keys = makeKeys();
+    const wrongHost = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, hostId: "host_other" }), keys.privateKey)),
+    );
+    expect(wrongHost.ok).toBe(false);
+    if (wrongHost.ok) throw new Error("expected refusal");
+    expect(wrongHost.code).toBe("grant_host_mismatch");
+
+    const wrongUid = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, callerUid: 1001 }), keys.privateKey)),
+    );
+    expect(wrongUid.ok).toBe(false);
+    if (wrongUid.ok) throw new Error("expected refusal");
+    expect(wrongUid.code).toBe("peer_unauthorized");
+  });
+
+  test("enforces exp, future iat and the host TTL ceiling", () => {
+    const keys = makeKeys();
+    const expired = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, exp: NOW_SEC }), keys.privateKey)),
+    );
+    expect(expired.ok).toBe(false);
+    if (expired.ok) throw new Error("expected refusal");
+    expect(expired.code).toBe("grant_expired");
+
+    const future = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, iat: NOW_SEC + 30 }), keys.privateKey)),
+    );
+    expect(future.ok).toBe(false);
+    if (future.ok) throw new Error("expected refusal");
+    expect(future.code).toBe("grant_expired");
+
+    const longTtl = verifyGrant(
+      input(
+        keys,
+        sign(payload({ kid: keys.kid, iat: NOW_SEC, exp: NOW_SEC + 120 }), keys.privateKey),
+      ),
+    );
+    expect(longTtl.ok).toBe(false);
+    if (longTtl.ok) throw new Error("expected refusal");
+    expect(longTtl.code).toBe("grant_expired");
+  });
+
+  test("refuses when the host policy is unavailable or excludes the exclave", () => {
+    const keys = makeKeys();
+    const envelope = sign(payload({ kid: keys.kid }), keys.privateKey);
+
+    const unavailable = verifyGrant(
+      input(keys, envelope, { policy: policy({ policyHash: null, profiles: [] }) }),
+    );
+    expect(unavailable.ok).toBe(false);
+    if (unavailable.ok) throw new Error("expected refusal");
+    expect(unavailable.code).toBe("policy_unavailable");
+
+    const excluded = verifyGrant(
+      input(keys, envelope, { policy: policy({ allowedExclaves: ["ex_other"] }) }),
+    );
+    expect(excluded.ok).toBe(false);
+    if (excluded.ok) throw new Error("expected refusal");
+    expect(excluded.code).toBe("policy_denied");
+
+    const denyAll = verifyGrant(input(keys, envelope, { policy: policy({ allowedExclaves: [] }) }));
+    expect(denyAll.ok).toBe(false);
+    if (denyAll.ok) throw new Error("expected refusal");
+    expect(denyAll.code).toBe("policy_denied");
+  });
+
+  test("the local profile is a hard ceiling (argv, runAs, caps)", () => {
+    const keys = makeKeys();
+    const wrongArgv = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, argv: ["push"] }), keys.privateKey)),
+    );
+    expect(wrongArgv.ok).toBe(false);
+    if (wrongArgv.ok) throw new Error("expected refusal");
+    expect(wrongArgv.code).toBe("policy_denied");
+
+    const wrongUid = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, runAsUid: 1000 }), keys.privateKey)),
+    );
+    expect(wrongUid.ok).toBe(false);
+    if (wrongUid.ok) throw new Error("expected refusal");
+    expect(wrongUid.code).toBe("policy_denied");
+
+    const longTimeout = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, timeoutMs: 120_000 }), keys.privateKey), {
+        policy: policy({ profiles: [profile({ maxTimeoutMs: 30_000 })] }),
+      }),
+    );
+    expect(longTimeout.ok).toBe(false);
+    if (longTimeout.ok) throw new Error("expected refusal");
+    expect(longTimeout.code).toBe("policy_denied");
+
+    const bigOutput = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, maxOutputBytes: 1_048_576 }), keys.privateKey), {
+        policy: policy({ profiles: [profile({ maxOutputBytes: 262_144 })] }),
+      }),
+    );
+    expect(bigOutput.ok).toBe(false);
+    if (bigOutput.ok) throw new Error("expected refusal");
+    expect(bigOutput.code).toBe("policy_denied");
+  });
+
+  test("a named profile must exist and match", () => {
+    const keys = makeKeys();
+    const named = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, profile: "git-status" }), keys.privateKey)),
+    );
+    expect(named.ok).toBe(true);
+
+    const missing = verifyGrant(
+      input(keys, sign(payload({ kid: keys.kid, profile: "other" }), keys.privateKey)),
+    );
+    expect(missing.ok).toBe(false);
+    if (missing.ok) throw new Error("expected refusal");
+    expect(missing.code).toBe("policy_denied");
+  });
+});
