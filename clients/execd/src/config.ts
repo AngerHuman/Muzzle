@@ -60,6 +60,16 @@ export const DEFAULT_MAX_MEMORY_BYTES_PER_EXEC = 512 * 1024 * 1024;
 export const DEFAULT_REQUIRE_SYSTEMD_SCOPE_FOR_ROOT = true;
 
 /**
+ * Default global cap on concurrently served UDS connections (F23). The MCP
+ * side admits 32 concurrent `tools/call`s and every op opens its own
+ * connection (plus the cancel side channel), so the default keeps headroom
+ * over `32 × 2`; a saturated daemon answers `executor_busy` instead of
+ * dropping the socket silently. Exported so `server.ts` resolves the same
+ * value for config literals built in tests.
+ */
+export const DEFAULT_MAX_CONNECTIONS = 128;
+
+/**
  * The rule every `/etc/muzzle/` file must satisfy, applied through the open
  * descriptor (F09): `openSync(O_RDONLY | O_NOFOLLOW)` — the kernel refuses a
  * symlinked final component instead of a `lstatSync` that a swap could sneak
@@ -187,7 +197,11 @@ export interface ExecdConfig {
   clockSkewSec: number;
   maxConcurrentExecs: number;
   maxConcurrentPerUid: number;
-  /** Global cap on accepted UDS connections; default 64. */
+  /**
+   * Global cap on concurrently served UDS connections; default
+   * `DEFAULT_MAX_CONNECTIONS` (128, F23). An over-cap peer is answered with
+   * `executor_busy` instead of being dropped silently.
+   */
   maxConnections?: number;
   defaultTimeoutMs: number;
   maxTimeoutMs: number;
@@ -285,7 +299,9 @@ export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): E
   const maxConcurrentExecs = requireInt(record, path, "maxConcurrentExecs", 1, 64);
   const maxConcurrentPerUid = requireInt(record, path, "maxConcurrentPerUid", 1, 64);
   const maxConnections =
-    record.maxConnections === undefined ? 64 : requireInt(record, path, "maxConnections", 1, 1_024);
+    record.maxConnections === undefined
+      ? DEFAULT_MAX_CONNECTIONS
+      : requireInt(record, path, "maxConnections", 1, 1_024);
   const defaultTimeoutMs = requireInt(record, path, "defaultTimeoutMs", 1_000, 600_000);
   const maxTimeoutMs = requireInt(record, path, "maxTimeoutMs", 1_000, 600_000);
   const maxOutputBytes = requireInt(record, path, "maxOutputBytes", 1_024, 1_048_576);

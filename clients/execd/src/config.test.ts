@@ -94,7 +94,7 @@ describe("loadExecutorConfig", () => {
       clockSkewSec: 5,
       maxConcurrentExecs: 2,
       maxConcurrentPerUid: 2,
-      maxConnections: 64,
+      maxConnections: 128,
       defaultTimeoutMs: 60_000,
       maxTimeoutMs: 600_000,
       maxOutputBytes: 1_048_576,

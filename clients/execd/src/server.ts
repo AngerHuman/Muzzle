@@ -15,7 +15,7 @@ import {
 } from "@muzzle/protocol/execd";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import type { AuditSink } from "./audit";
-import type { ExecdConfig, GrantKeySet } from "./config";
+import { DEFAULT_MAX_CONNECTIONS, type ExecdConfig, type GrantKeySet } from "./config";
 import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
 import type { LoadedPolicy, SudoProfile } from "./policy";
 import { RunnerError } from "./runner";
@@ -93,7 +93,10 @@ export interface ExecdServerSeams {
 /** The live server handle; keys/policy are reloaded through the options getters. */
 export interface ExecdServer {
   readonly socketPath: string;
-  /** Accepted connections currently open; `close()` removes them all. */
+  /**
+   * Admitted connections currently open (F23: an over-cap peer is tracked
+   * for `close()` but never counted); `close()` removes them all.
+   */
   readonly connectionCount: number;
   close(): Promise<void>;
 }
@@ -179,11 +182,21 @@ class Connection {
   private ending = false;
   private readonly cred: PeerCred;
 
+  /**
+   * F23: the admission cap was saturated at connect time — this connection's
+   * frames are answered with `executor_busy` instead of a dispatch slot, and
+   * it never counts against the cap. Admission is decided once, here: a slot
+   * that frees later belongs to the next connect, not to an already-queued
+   * peer — that queueing is exactly what made the old overload silent.
+   */
+  readonly overCap: boolean;
+
   constructor(
     private readonly socket: Socket,
     private readonly server: RunningServer,
     private readonly serverOptions: ExecdServerOptions,
   ) {
+    this.overCap = server.isOverCapacity();
     const cred = readSocketPeerCred(socket);
     if (cred === null) {
       // No credentials means no identity; never fall back to "the socket mode
@@ -333,6 +346,21 @@ class Connection {
       return;
     }
 
+    // F23: an over-cap peer gets the saturation verdict per frame — a clear,
+    // retryable `executor_busy` — instead of a dispatch slot it would never
+    // run. Nothing here spawns or hashes; the client shows the frame.
+    if (this.overCap) {
+      this.send(
+        encodeExecdError(
+          request.id,
+          "executor_busy",
+          `All ${this.server.maxConnections} connection slots are busy.`,
+        ),
+        request.id,
+      );
+      return;
+    }
+
     try {
       const result = await this.dispatch(request.op, request.params);
       this.send(encodeExecdOk(request.id, result), request.id);
@@ -446,6 +474,7 @@ class Connection {
  * (F07) and no `reload()` to keep in sync.
  */
 class RunningServer implements ExecdServer {
+  /** Every accepted connection, admitted or over-cap; `close()` drains them all. */
   private readonly connections = new Set<Connection>();
   private readonly net: Server;
   closed = false;
@@ -453,13 +482,28 @@ class RunningServer implements ExecdServer {
   constructor(
     readonly socketPath: string,
     net: Server,
+    /** F23: the admission cap — `config.maxConnections`. */
+    readonly maxConnections: number,
   ) {
     this.net = net;
   }
 
-  /** Accepted connections currently open; `close()` removes them all. */
+  /**
+   * Admitted connections — what the cap limits and what `connectionCount`
+   * reports. An over-cap peer is tracked so `close()` can drain it, but it
+   * never counts (F23).
+   */
   get connectionCount(): number {
-    return this.connections.size;
+    let admitted = 0;
+    for (const connection of this.connections) {
+      if (!connection.overCap) admitted += 1;
+    }
+    return admitted;
+  }
+
+  /** True when the admission cap is saturated: the next attach is over cap. */
+  isOverCapacity(): boolean {
+    return this.connectionCount >= this.maxConnections;
   }
 
   attach(socket: Socket, options: ExecdServerOptions): void {
@@ -509,10 +553,15 @@ export async function startExecdServer(
   const socketPath = options.socketPath ?? options.config.socketPath;
   await clearStaleSocket(socketPath, seams.probeConnect ?? connect);
   const net = createServer({ allowHalfOpen: false });
-  // Bun's node:net typings omit the option; the runtime honours the property.
-  (net as unknown as { maxConnections: number }).maxConnections =
-    options.config.maxConnections ?? 64;
-  const server = new RunningServer(socketPath, net);
+  // No `net.maxConnections` (F23): node rejects an over-cap socket with an
+  // EPIPE before the client's frame can arrive, so the client reads the
+  // saturation as "executor is not reachable" instead of "busy". The cap is
+  // an admission cap served through frames — see `Connection.overCap`.
+  const server = new RunningServer(
+    socketPath,
+    net,
+    options.config.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
+  );
   net.on("connection", (socket: Socket) => {
     server.attach(socket, options);
   });
