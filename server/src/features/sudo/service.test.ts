@@ -1085,8 +1085,12 @@ describe("updateExclaveSudoPolicy", () => {
     expect(event.type).toBe("exclave.updated");
     if (event.type !== "exclave.updated") throw new Error("expected an exclave.updated event");
     expect(event.exclave.id).toBe(EXCLAVE_ID);
-    // No revoke nudge on an open: grants and pendings are untouched.
-    expect(harness.events).toHaveLength(0);
+    // No revoke nudge on an open: grants and pendings are untouched. The
+    // live session does hear the final gate state through `sudo.state`, so
+    // the PATCH takes effect without a reconnect.
+    expect(harness.events).toEqual([
+      { exclaveId: EXCLAVE_ID, kind: "sudo.state", payload: { enabled: true } },
+    ]);
   });
 
   test("a scope-only patch reshapes the bins without a revoke event", () => {
@@ -1100,7 +1104,11 @@ describe("updateExclaveSudoPolicy", () => {
 
     expect(record.sudo?.allowedBins).toEqual(["echo", "cat"]);
     expect(parseSudoGateState(mustGetGateRow(db, EXCLAVE_ID)).allowedBins).toEqual(["echo", "cat"]);
-    expect(harness.events).toHaveLength(0);
+    // A scope patch carries no revoke nudge — only the `sudo.state` sync of
+    // the (unchanged) gate.
+    expect(harness.events).toEqual([
+      { exclaveId: EXCLAVE_ID, kind: "sudo.state", payload: { enabled: true } },
+    ]);
     expect(harness.broadcasts).toHaveLength(1);
     expect(harness.broadcasts[0]?.type).toBe("exclave.updated");
   });
@@ -1130,13 +1138,15 @@ describe("updateExclaveSudoPolicy disable", () => {
     expect(pending.decision_actor).toBe("system");
     expect(pending.decided_at).not.toBeNull();
 
-    // One `sudo.revoke` nudge with the policy-disable reason, kill forced.
+    // The `sudo.revoke` nudge with the policy-disable reason, kill forced —
+    // then the final `sudo.state` the live session adopts (no restart).
     expect(harness.events).toEqual([
       {
         exclaveId: EXCLAVE_ID,
         kind: "sudo.revoke",
         payload: { reason: "policy_disabled", killInFlight: true },
       },
+      { exclaveId: EXCLAVE_ID, kind: "sudo.state", payload: { enabled: false } },
     ]);
     // ...and the refreshed admin record.
     expect(harness.broadcasts).toHaveLength(1);
@@ -1165,13 +1175,15 @@ describe("revokeExclaveSudo", () => {
     expect(mustGetRow(db, EXCLAVE_ID, result.requestId).grant_payload_b64).toBeNull();
     expect(mustGetRow(db, EXCLAVE_ID, "sr_pending").status).toBe("revoked");
 
-    // The operator chose not to kill the in-flight run: the nudge says so.
+    // The operator chose not to kill the in-flight run: the nudge says so,
+    // followed by the final `sudo.state` of the closed gate.
     expect(harness.events).toEqual([
       {
         exclaveId: EXCLAVE_ID,
         kind: "sudo.revoke",
         payload: { reason: "operator_revoked", killInFlight: false },
       },
+      { exclaveId: EXCLAVE_ID, kind: "sudo.state", payload: { enabled: false } },
     ]);
     expect(harness.broadcasts).toHaveLength(1);
     expect(harness.broadcasts[0]?.type).toBe("exclave.updated");
@@ -1233,8 +1245,13 @@ describe("onExclaveRevoked", () => {
     const pending = mustGetRow(db, EXCLAVE_ID, "sr_pending");
     expect(pending.status).toBe("revoked");
     expect(pending.decision_actor).toBe("system");
-    // The session is already gone (4403): no nudge, no broadcast, no record.
-    expect(harness.events).toHaveLength(0);
+    // The session is already gone (4403): no revoke nudge, no broadcast, no
+    // record. The only push is the best-effort `sudo.state` sync — a real
+    // hub answers `null` without a live socket; the harness port always
+    // records it.
+    expect(harness.events).toEqual([
+      { exclaveId: EXCLAVE_ID, kind: "sudo.state", payload: { enabled: false } },
+    ]);
     expect(harness.broadcasts).toHaveLength(0);
   });
 });

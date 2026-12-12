@@ -55,6 +55,14 @@ export class TcpApi extends Api {
   private readonly timeoutMs: number;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
   private readonly correlator = new SudoDecisionCorrelator();
+  /**
+   * The gate state the hub pushed over the live session (`sudo.state` events),
+   * overriding the READY-fixed flag until the next state transition resets it.
+   * An override, not a session mutation: the `ExclaveSession` façade exposes
+   * `sudoEnabled()` as read-only (the flag is the tunnel's own), and the
+   * interface is not extended for a mid-session gate flip.
+   */
+  private sudoStateOverride: boolean | null = null;
 
   constructor(
     config: Config,
@@ -67,6 +75,11 @@ export class TcpApi extends Api {
     session.onMessage((answer) => this.handleOpAnswer(answer));
     session.onEvent((event) => this.handleEvent(event));
     session.onStateChange((change) => {
+      // Every transition — `ready` included, because READY carries the fresh
+      // flag itself — makes the session's flag authoritative again: a pushed
+      // `sudo.state` override describes the tunnel it arrived on and dies
+      // with it.
+      this.sudoStateOverride = null;
       if (change.state === "ready") {
         for (const waiter of Array.from(this.readyWaiters)) waiter(true);
         this.readyWaiters.clear();
@@ -135,7 +148,7 @@ export class TcpApi extends Api {
   // --- sudo gate ----------------------------------------------------------------
 
   sudoEnabled(): boolean {
-    return this.session.sudoEnabled();
+    return this.sudoStateOverride ?? this.session.sudoEnabled();
   }
 
   onSudoRevoke(listener: (event: SudoRevokeEventPayload) => void): () => void {
@@ -146,9 +159,11 @@ export class TcpApi extends Api {
   }
 
   async sudoRequest(params: SudoRequestParams, idempotencyKey: string): Promise<SudoRequestResult> {
-    // Fast local refuse: the live READY said sudo is off (or the drop killed
-    // the flag). The server validates the strict limits; this is a cheap trip.
-    if (!this.session.sudoEnabled()) {
+    // Fast local refuse: the gate is closed — the live READY flag or a
+    // pushed `sudo.state` both count (the override is the gate truth until
+    // the next transition). The server validates the strict limits; this is
+    // a cheap trip.
+    if (!this.sudoEnabled()) {
       throw new Error("muzzle: sudo_disabled: sudo is not enabled for this exclave");
     }
     if (!isValidSudoRequestParams(params)) {
@@ -300,13 +315,27 @@ export class TcpApi extends Api {
   }
 
   /**
-   * The hub's event plane (Phase 0): `sudo.revoke` wipes the grants (and may
-   * kill the in-flight run), `sudo.decision` is the TODO-approve nudge. A
-   * malformed payload or an unknown kind is ignored — deny-by-default.
+   * The hub's event plane (Phase 0): `sudo.state` flips the gate on the live
+   * session (the operator toggle without a reconnect), `sudo.revoke` wipes
+   * the grants (and may kill the in-flight run) and closes the gate, and
+   * `sudo.decision` is the TODO-approve nudge. A malformed payload or an
+   * unknown kind is ignored — deny-by-default.
    */
   private handleEvent(event: ExclaveEvent): void {
+    if (event.kind === "sudo.state") {
+      // The gate's live truth: adopt it without waiting for the next READY.
+      // A payload that is not `{ enabled: boolean }` is ignored like every
+      // other malformed event.
+      if (!isStatePayload(event.payload)) return;
+      this.sudoStateOverride = event.payload.enabled;
+      return;
+    }
+
     if (event.kind === "sudo.revoke") {
       if (!isRevokePayload(event.payload)) return;
+      // The gate is closed: the override must not keep the flag open past
+      // the revoke (the next READY will carry the authoritative flag).
+      this.sudoStateOverride = false;
       this.correlator.rejectAll(`muzzle: sudo_revoked: ${event.payload.reason}`);
       // Snapshot the set: a listener may unsubscribe itself mid-walk.
       for (const listener of Array.from(this.revokeListeners)) {
@@ -445,6 +474,11 @@ function parseSudoStatusResult(result: Record<string, unknown>): SudoStatusResul
 }
 
 // --- event payload guards --------------------------------------------------------
+
+/** The `sudo.state` push: `{ enabled: boolean }`, nothing else counts. */
+function isStatePayload(value: unknown): value is { enabled: boolean } {
+  return isRecord(value) && typeof value.enabled === "boolean";
+}
 
 function isRevokePayload(value: unknown): value is SudoRevokeEventPayload {
   return (

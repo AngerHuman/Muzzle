@@ -169,8 +169,10 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
           return { id, result: formatResult({ content: [{ type: "text", text }] }, modern) };
         } catch (error) {
           if (controller?.signal.aborted) return undefined;
-          if (!(error instanceof Error)) throw error;
-          return { id, error: { code: -32000, message: error.message } };
+          // Every id-bearing request gets an answer: a thrown string must not
+          // escape as an unhandled rejection and leave the client waiting.
+          const message = error instanceof Error ? error.message : String(error);
+          return { id, error: { code: -32000, message } };
         } finally {
           // `notifications/cancelled` may already have removed the entry; only
           // delete when the map still holds our own controller.

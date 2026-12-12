@@ -492,6 +492,90 @@ describe("TcpApi sudo event plane", () => {
   });
 });
 
+describe("TcpApi sudo.state gate push", () => {
+  test("a sudo.state event flips sudoEnabled on the live session, no reconnect", () => {
+    const session = new FakeExclaveSession();
+    // READY carried the closed gate; the operator flips it over REST.
+    session.sudoFlag = false;
+    const api = new TcpApi(CONFIG, session);
+    expect(api.sudoEnabled()).toBe(false);
+
+    session.emitEvent({ eventId: 1, kind: "sudo.state", payload: { enabled: true } });
+    expect(api.sudoEnabled()).toBe(true);
+    // The session's own flag is untouched — the override lives in the api.
+    expect(session.sudoFlag).toBe(false);
+
+    session.emitEvent({ eventId: 2, kind: "sudo.state", payload: { enabled: false } });
+    expect(api.sudoEnabled()).toBe(false);
+  });
+
+  test("a pushed gate-open rides sudoRequest past the local fast-refuse", async () => {
+    const session = new FakeExclaveSession();
+    session.sudoFlag = false;
+    const api = new TcpApi(CONFIG, session);
+
+    await expect(api.sudoRequest(SUDO_PARAMS, "idem-1")).rejects.toThrow(
+      "muzzle: sudo_disabled: sudo is not enabled for this exclave",
+    );
+
+    session.emitEvent({ eventId: 1, kind: "sudo.state", payload: { enabled: true } });
+    const pending = api.sudoRequest(SUDO_PARAMS, "idem-1");
+    const op = session.lastOp();
+    expect(op.method).toBe("sudo.request");
+    session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result: APPROVED_RESULT }));
+    expect(await pending).toEqual(APPROVED_RESULT);
+  });
+
+  test("a malformed sudo.state payload is ignored", () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    // Wrong shapes leave the flag exactly where it was (deny-by-default).
+    session.emitEvent({ eventId: 1, kind: "sudo.state", payload: { enabled: "yes" } });
+    session.emitEvent({ eventId: 2, kind: "sudo.state", payload: null });
+    session.emitEvent({ eventId: 3, kind: "sudo.state", payload: {} });
+    session.emitEvent({ eventId: 4, kind: "sudo.state", payload: ["enabled"] });
+    expect(api.sudoEnabled()).toBe(true);
+
+    // A valid payload after junk still lands.
+    session.emitEvent({ eventId: 5, kind: "sudo.state", payload: { enabled: false } });
+    expect(api.sudoEnabled()).toBe(false);
+  });
+
+  test("sudo.revoke closes the gate even over an open override", () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+    session.emitEvent({ eventId: 1, kind: "sudo.state", payload: { enabled: true } });
+    expect(api.sudoEnabled()).toBe(true);
+
+    session.emitEvent({
+      eventId: 2,
+      kind: "sudo.revoke",
+      payload: { reason: "policy_disabled", killInFlight: true },
+    });
+    expect(api.sudoEnabled()).toBe(false);
+  });
+
+  test("a session state transition drops the override (READY is authoritative again)", () => {
+    const session = new FakeExclaveSession();
+    session.sudoFlag = false;
+    const api = new TcpApi(CONFIG, session);
+    session.emitEvent({ eventId: 1, kind: "sudo.state", payload: { enabled: true } });
+    expect(api.sudoEnabled()).toBe(true);
+
+    // A transient drop: the override described the dead tunnel and dies with it.
+    session.emitState({ state: "backoff" });
+    expect(api.sudoEnabled()).toBe(false);
+
+    // A `ready` transition resets too — the fresh READY carries the flag.
+    session.emitEvent({ eventId: 2, kind: "sudo.state", payload: { enabled: false } });
+    expect(api.sudoEnabled()).toBe(false);
+    session.sudoFlag = true;
+    session.emitState({ state: "ready" });
+    expect(api.sudoEnabled()).toBe(true);
+  });
+});
+
 describe("TcpApi waitForReady", () => {
   test("resolves true immediately when the session is ready", async () => {
     const session = new FakeExclaveSession();

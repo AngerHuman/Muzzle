@@ -341,13 +341,19 @@ describe("the operator revoke", () => {
 
     // The nudge rides a compact Event (the grant never rides it); the test
     // double auto-acked it with EVENT_ACK, exactly like the real client.
+    // The gate-open PATCH pushed its own `sudo.state` event earlier on the
+    // same connection, so the wait matches the revoke kind, not the first
+    // event.
     const event = await connection.waitFor<{
       type: number;
       eventId: number;
       kind: string;
       payload: unknown;
-    }>((message) => isMessage(message, MESSAGE_TYPE.EVENT));
-    expect(event.kind).toBe("sudo.revoke");
+    }>(
+      (message) =>
+        isMessage(message, MESSAGE_TYPE.EVENT) &&
+        (message as { kind?: unknown }).kind === "sudo.revoke",
+    );
     expect(event.payload).toEqual({ reason: "operator_revoked", killInFlight: true });
 
     const row = ctx.instance.db

@@ -63,7 +63,8 @@ function profile(overrides: Partial<SudoProfile> = {}): SudoProfile {
 function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
   return {
     policyHash: "a".repeat(64),
-    allowedExclaves: null,
+    // The fixture grants all ride `ex_test`; an empty list is deny-all.
+    allowedExclaves: ["ex_test"],
     profiles: [profile()],
     error: null,
     ...overrides,
@@ -223,6 +224,19 @@ describe("verifyGrant", () => {
     expect(wrongUid.ok).toBe(false);
     if (wrongUid.ok) throw new Error("expected refusal");
     expect(wrongUid.code).toBe("peer_unauthorized");
+  });
+
+  test("rejects a grant that expires before it was issued", () => {
+    const keys = makeKeys();
+    const outcome = verifyGrant(
+      input(
+        keys,
+        sign(payload({ kid: keys.kid, iat: NOW_SEC + 30, exp: NOW_SEC + 10 }), keys.privateKey),
+      ),
+    );
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) throw new Error("expected refusal");
+    expect(outcome.code).toBe("grant_expired");
   });
 
   test("enforces exp, future iat and the host TTL ceiling", () => {

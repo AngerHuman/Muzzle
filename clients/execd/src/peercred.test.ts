@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { peerCredSupported, readPeerCred } from "./peercred";
+import { type PeerCred, peerCredSupported, readPeerCred } from "./peercred";
 
 const linux = process.platform === "linux";
 const dirs: string[] = [];
@@ -51,6 +51,63 @@ describe("readPeerCred", () => {
     expect(cred.peer?.pid).toBe(process.pid);
     expect(cred.peer?.uid).toBe(process.getuid?.() ?? -1);
     expect(cred.peer?.gid).toBe(process.getgid?.() ?? -1);
+  });
+
+  test("reads pid/uid/gid of a DIFFERENT process, not our own", async () => {
+    if (!linux) return; // SO_PEERCRED is Linux-only; the executor refuses to start elsewhere.
+
+    // The in-process test above would also pass if the implementation naively
+    // reported the local process; a real cross-process peer proves the creds
+    // come from the kernel's `ucred` on the accepted fd.
+    const path = socketPath();
+    const childScript = `
+      const { connect } = require("node:net");
+      const socket = connect(${JSON.stringify(path)});
+      socket.on("error", () => process.exit(1));
+      socket.on("connect", () => setInterval(() => {}, 1 << 30));
+    `;
+    const child = Bun.spawn([process.execPath, "-e", childScript], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+
+    try {
+      const peer = await new Promise<PeerCred | null>((resolve, reject) => {
+        const server: Server = createServer((socket: Socket) => {
+          // Bun exposes the accepted fd on the node:net handle; that is the
+          // only handle the FFI call needs. Read the creds BEFORE tearing the
+          // socket down — destroy() releases the fd.
+          const fd = (socket as unknown as { _handle?: { fd?: number } })._handle?.fd;
+          const cred = typeof fd === "number" ? readPeerCred(fd) : null;
+          server.close();
+          socket.destroy();
+          if (typeof fd !== "number") {
+            reject(new Error("accepted socket has no fd"));
+            return;
+          }
+          resolve(cred);
+        });
+        server.on("error", reject);
+        server.listen(path);
+      });
+
+      expect(peer).not.toBeNull();
+      expect(peer?.pid).toBe(child.pid);
+      // The proof it is not a self-returned cred: the peer is not us.
+      expect(peer?.pid).not.toBe(process.pid);
+      // Same uid/gid (the child inherits them), which is exactly what
+      // `allowedUids` and the per-uid ceilings consume.
+      expect(peer?.uid).toBe(process.getuid?.() ?? -1);
+      expect(peer?.gid).toBe(process.getgid?.() ?? -1);
+    } finally {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Already gone (error path).
+      }
+      await child.exited;
+    }
   });
 
   test("returns null for a bad fd instead of guessing", () => {

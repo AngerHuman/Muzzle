@@ -306,8 +306,10 @@ function HostSetupBlock({
  *
  * Pure view — every side effect goes through `deps`, so the tests render this
  * directly with fakes and no provider. All mutations are server-confirmed:
- * nothing is optimistically applied, and the server's own `sudo` projection is
- * the only thing `patchSudo` ever receives (H29).
+ * nothing is optimistically applied, and `patchSudo` only ever receives the
+ * fields the mutation owns (H29) — posture and the rest keep whatever the
+ * freshest WS frame said instead of being rolled back by a revision-less
+ * PATCH response.
  */
 export function SudoGateSectionView({
   exclave,
@@ -432,12 +434,12 @@ export function SudoGateSectionView({
       // A failure keeps the draft and lastSynced as they are: the operator
       // can correct the text and retry without retyping from scratch.
       if (!result) return;
-      deps.patchSudo(
-        exclave.id,
-        isExclaveSudoState(result.sudo)
-          ? result.sudo
-          : { allowedBins: parsedBins, allowedBinsCorrupt: false },
-      );
+      // Per-field patch, not the whole `result.sudo`: `ExclaveRecord` carries
+      // no revision, so a fresher `exclave.updated` that landed mid-request
+      // must not be overwritten by the PATCH response's stale posture fields.
+      // The rest of the sudo state arrives through the WS frame. (Deliberate
+      // until `revision`/`updatedAt` exist on `ExclaveRecord`.)
+      deps.patchSudo(exclave.id, { allowedBins: parsedBins, allowedBinsCorrupt: false });
       lastSyncedRef.current = JSON.stringify(parsedBins);
       setBinsValidation(null);
       flashSaved();
@@ -499,18 +501,44 @@ export function SudoGateSectionView({
   const switchDisabled = revoked || (!sudo.enabled && !elevatable) || toggle.pending || gone;
   const toggleBusy = useRef(false);
 
-  const handleToggle = () => {
-    if (switchDisabled || toggleBusy.current) return;
-    const next = !sudo.enabled;
+  /**
+   * Switching the gate off is a destructive revoke-triple on the server
+   * (pending requests revoked + any running command killed), so it gets the
+   * same confirmation as Revoke & Kill. Enabling stays one click.
+   */
+  const [disableOpen, setDisableOpen] = useState(false);
+
+  const runToggle = (next: boolean) => {
     toggleBusy.current = true;
     bins.reset();
     setBinsValidation(null);
     void toggle.run(exclave.id, next).then((result) => {
       toggleBusy.current = false;
       if (!result) return;
-      // Server truth wins; a legacy or malformed answer falls back to the intent.
-      deps.patchSudo(exclave.id, isExclaveSudoState(result.sudo) ? result.sudo : { enabled: next });
+      // Per-field patch, not the whole `result.sudo`: `ExclaveRecord` carries
+      // no revision, so a fresher `exclave.updated` that landed mid-request
+      // must not be overwritten by the PATCH response's stale posture fields.
+      // The rest of the sudo state arrives through the WS frame. (Deliberate
+      // until `revision`/`updatedAt` exist on `ExclaveRecord`.)
+      deps.patchSudo(exclave.id, { enabled: next });
+      // A failed close leaves the dialog open with the server's wording.
+      if (!next) setDisableOpen(false);
     });
+  };
+
+  const handleToggle = () => {
+    if (switchDisabled || toggleBusy.current) return;
+    if (sudo.enabled) {
+      toggle.reset();
+      setDisableOpen(true);
+      return;
+    }
+    runToggle(true);
+  };
+
+  const confirmDisable = () => {
+    if (toggleBusy.current) return;
+    runToggle(false);
   };
 
   // --- derived render data ------------------------------------------------------------------
@@ -540,7 +568,10 @@ export function SudoGateSectionView({
         ? AUTO_APPROVE_CAPTION
         : NO_EXECD_CAPTION;
 
-  const showBins = elevatable && !revoked;
+  // A degraded posture must not hide the list: with the gate enabled (or the
+  // stored list corrupt) the operator still has to see and repair it. Saving
+  // works the same either way; only *enabling* the gate needs `elevatable`.
+  const showBins = (elevatable || sudo.enabled || sudo.allowedBinsCorrupt === true) && !revoked;
   const showRevoke = sudo.enabled && !revoked;
   const showHostSetup = !revoked && posture?.os !== "darwin" && posture?.os !== "win32";
 
@@ -707,6 +738,17 @@ export function SudoGateSectionView({
         error={revoke.error}
         onConfirm={confirmRevoke}
         onClose={() => setRevokeOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={disableOpen}
+        title="Turn off sudo?"
+        description="This closes the gate now: pending requests are revoked and any running sudo command is killed. You can enable sudo again later."
+        confirmLabel="Turn off sudo"
+        pending={toggle.pending}
+        error={toggle.error}
+        onConfirm={confirmDisable}
+        onClose={() => setDisableOpen(false)}
       />
     </section>
   );

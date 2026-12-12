@@ -190,12 +190,15 @@ describe("POST /api/exclaves/:id/sudo/revoke", () => {
     expect(response.status).toBe(200);
     // The harness port always delivers: an honest pushed: true.
     expect(await response.json()).toEqual({ revoked: true, pushed: true });
+    // The revoke nudge is followed by the final `sudo.state` of the closed
+    // gate — the live session adopts it without a restart.
     expect(harness.pushes).toEqual([
       {
         exclaveId: "ex_revoke",
         kind: "sudo.revoke",
         payload: { reason: "operator_revoked", killInFlight: true },
       },
+      { exclaveId: "ex_revoke", kind: "sudo.state", payload: { enabled: false } },
     ]);
   });
 

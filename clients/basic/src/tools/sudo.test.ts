@@ -513,6 +513,16 @@ describe("SudoExecTool", () => {
     expect(tool.inFlightCount).toBe(0);
   });
 
+  test("a terminal transport error (revoked) skips recovery and surfaces verbatim", async () => {
+    const { api, execd, tool } = harness();
+    api.requestError = new ApiTransportError("muzzle: exclave session lost (close 4403)", false);
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow("close 4403");
+    expect(api.readyCalls).toEqual([]);
+    expect(api.statusCalls).toEqual([]);
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
   test("a failing sudo.report never breaks the command answer", async () => {
     const { api, tool } = harness();
     api.reportError = new Error("muzzle: server_error: report lost");

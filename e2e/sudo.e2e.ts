@@ -194,18 +194,30 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
       return record.sudo?.posture?.executor.available === true;
     });
 
-    // Enable after the posture is attested, then restart so READY carries
-    // sudoEnabled=true (the flag is fixed at handshake time).
+    // Enable after the posture is attested. The live session picks the gate
+    // up through the pushed `sudo.state` event — no client restart: retry
+    // `sudo_exec` until the push has landed (the first success also proves
+    // the flag is live on the admitted tunnel).
     const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
       method: "PATCH",
       body: JSON.stringify({ enabled: true, allowedBins: ["uname", "sleep"] }),
     });
     expect(enable.status).toBe(200);
-    await stopClient(client);
-    client = spawnClient(built.binaryPath, execd.socketPath);
-    await client.initialize();
-    await server.waitForConnected(built.exclaveId);
-    await Bun.sleep(500);
+    await waitFor(async () => {
+      try {
+        const text = await client.callTool("sudo_exec", {
+          command: "uname",
+          args: ["-a"],
+          reason: "e2e live gate open",
+          timeoutMs: 10_000,
+        });
+        return (JSON.parse(text) as { exitCode: number }).exitCode === 0;
+      } catch {
+        // The event has not landed yet: the local gate still answers
+        // `sudo_disabled`. Retry until the deadline.
+        return false;
+      }
+    }, 5_000);
   }, SETUP_TIMEOUT);
 
   afterAll(async () => {

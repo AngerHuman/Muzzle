@@ -11,7 +11,7 @@ import { assertRootOwnedConfigFile, type ConfigLoadOptions } from "./config";
  * throws: the executor must boot and serve even with a missing, corrupt or
  * world-writable policy, answering `policy_unavailable` (deny-all) until the
  * operator fixes the file. Every failure degrades to the fail-closed shape
- * `{ policyHash: null, allowedExclaves: null, profiles: [], error }`; a
+ * `{ policyHash: null, allowedExclaves: [], profiles: [], error }`; a
  * healthy policy loads with its hash and `error: null`. The hash covers the
  * exact bytes on disk (`sha256(rawBytes)`), so the exclave postures attest to
  * the file as written, not to a re-serialisation of it.
@@ -29,8 +29,10 @@ export interface SudoProfile {
   name: string;
   execPath: string;
   argv: SudoArgRule[];
-  rest?: { regex: string; maxItems: number };
+  rest?: { regex: string; maxItems: number; allowLeadingDash?: boolean };
   allowedCwd: string[];
+  /** Optional caller-uid narrowing; absent means the UID allowlist is the only gate. */
+  allowedCallerUids?: number[];
   runAsUid: number;
   runAsGid: number;
   env: Record<string, string>;
@@ -40,13 +42,14 @@ export interface SudoProfile {
 
 /**
  * The loaded policy. `policyHash: null` together with `profiles: []` and a
- * non-null `error` is the deny-all shape. `allowedExclaves: null` means
- * unrestricted; `[]` is an explicit deny-all (a written empty scope, not a
- * missing one) and must survive loading as `[]`.
+ * non-null `error` is the deny-all shape. `allowedExclaves` is always an
+ * array: an omitted field loads as `[]` (deny-all); a written list is the
+ * only way to permit an exclave.
  */
 export interface LoadedPolicy {
   policyHash: string | null;
-  allowedExclaves: string[] | null;
+  /** Always explicit: an omitted field loads as `[]` (deny-all), never "any". */
+  allowedExclaves: string[];
   profiles: SudoProfile[];
   error: string | null;
 }
@@ -194,9 +197,11 @@ function requireAnchoredRegex(value: unknown, where: string): string {
 
 // --- schema parsing -------------------------------------------------------------------
 
-function parseAllowedExclaves(record: Record<string, unknown>, path: string): string[] | null {
+function parseAllowedExclaves(record: Record<string, unknown>, path: string): string[] {
   const value = record.allowedExclaves;
-  if (value === undefined) return null; // absent: unrestricted
+  // Fail closed: a policy that never names its exclaves gates nothing. The
+  // Helm/UI examples always write the list, so omission is an operator bug.
+  if (value === undefined) return [];
   if (!Array.isArray(value)) {
     fail(`${path}: allowedExclaves must be an array of non-empty strings.`);
   }
@@ -249,20 +254,25 @@ function parseRest(
   raw: unknown,
   path: string,
   index: number,
-): { regex: string; maxItems: number } | undefined {
+): { regex: string; maxItems: number; allowLeadingDash?: boolean } | undefined {
   if (raw === undefined) return undefined;
   const where = `${path}: profiles[${index}].rest`;
   if (!isObject(raw)) fail(`${where} must be an object.`);
+  const allowLeadingDash = raw.allowLeadingDash;
+  if (allowLeadingDash !== undefined && typeof allowLeadingDash !== "boolean") {
+    fail(`${where}.allowLeadingDash must be a boolean.`);
+  }
   return {
     regex: requireAnchoredRegex(raw.regex, `${where}.regex`),
     maxItems: requireInt(raw, where, "maxItems", 1, MAX_REST_ITEMS),
+    ...(allowLeadingDash === true ? { allowLeadingDash: true } : {}),
   };
 }
 
 /**
- * `allowedCwd` is the one field with a default: an operator who omits it
- * means "run anywhere", and `["/"]` is the canonical spelling of that. When
- * present it must be a non-empty array of absolute paths.
+ * `allowedCwd` defaults to `["/"]`, which — because matching is an exact
+ * string membership test — permits exactly `cwd = "/"`, not "anywhere".
+ * When present it must be a non-empty array of absolute paths.
  */
 function parseAllowedCwd(raw: unknown, path: string, index: number): string[] {
   if (raw === undefined) return ["/"];
@@ -412,7 +422,7 @@ export function loadSudoPolicy(path: string, options?: ConfigLoadOptions): Loade
   } catch (error) {
     return {
       policyHash: null,
-      allowedExclaves: null,
+      allowedExclaves: [],
       profiles: [],
       error: error instanceof Error ? error.message : String(error),
     };
@@ -420,8 +430,19 @@ export function loadSudoPolicy(path: string, options?: ConfigLoadOptions): Loade
 }
 
 /** A full match: `exec` must consume the whole argument, not a fragment. */
+/** Compiled once per pattern: matching runs in the root daemon on agent input. */
+const REGEX_CACHE = new Map<string, RegExp>();
+
+function compiledRegex(source: string): RegExp {
+  const cached = REGEX_CACHE.get(source);
+  if (cached !== undefined) return cached;
+  const compiled = new RegExp(source);
+  REGEX_CACHE.set(source, compiled);
+  return compiled;
+}
+
 function matchesFullRegex(regex: string, value: string): boolean {
-  const match = new RegExp(regex).exec(value);
+  const match = compiledRegex(regex).exec(value);
   return match !== null && match[0] === value;
 }
 
@@ -449,7 +470,14 @@ function matchesArgv(profile: SudoProfile, argv: string[]): boolean {
   if (rest === undefined) return true;
   // The tail (possibly empty) is matched entry by entry, fully, within the cap.
   const tail = argv.slice(rules.length);
-  return tail.length <= rest.maxItems && tail.every((entry) => matchesFullRegex(rest.regex, entry));
+  if (tail.length > rest.maxItems) return false;
+  for (const entry of tail) {
+    // Options are where argument-injection lives (`apt -o ...Pre-Invoke=...`):
+    // a wildcard tail must not smuggle them unless the profile opts in.
+    if (rest.allowLeadingDash !== true && entry.startsWith("-")) return false;
+    if (!matchesFullRegex(rest.regex, entry)) return false;
+  }
+  return true;
 }
 
 /**

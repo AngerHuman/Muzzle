@@ -94,10 +94,14 @@ describe("loadExecutorConfig", () => {
       clockSkewSec: 5,
       maxConcurrentExecs: 2,
       maxConcurrentPerUid: 2,
+      maxConnections: 64,
       defaultTimeoutMs: 60_000,
       maxTimeoutMs: 600_000,
       maxOutputBytes: 1_048_576,
       useSystemdScope: true,
+      maxTasksPerExec: 256,
+      maxMemoryBytesPerExec: 536_870_912,
+      requireSystemdScopeForRoot: true,
     });
   });
 
@@ -168,6 +172,14 @@ describe("loadExecutorConfig", () => {
       { maxOutputBytes: 2_097_152 },
       { useSystemdScope: "yes" },
       { useSystemdScope: undefined }, // required, no default
+      { maxTasksPerExec: 15 }, // below the 16 floor
+      { maxTasksPerExec: 4_097 }, // above the 4096 ceiling
+      { maxTasksPerExec: 256.5 }, // not a whole number
+      { maxTasksPerExec: "256" }, // not a number
+      { maxMemoryBytesPerExec: 64 * 1024 * 1024 - 1 }, // below 64 MiB
+      { maxMemoryBytesPerExec: 16 * 1024 * 1024 * 1024 + 1 }, // above 16 GiB
+      { maxMemoryBytesPerExec: 0 },
+      { requireSystemdScopeForRoot: "yes" }, // not a boolean
     ];
     for (const [index, overrides] of cases.entries()) {
       const file = writeJson(dir, `executor-${index}.json`, validExecutor(overrides));
@@ -179,6 +191,41 @@ describe("loadExecutorConfig", () => {
     const dir = makeDir();
     const file = writeJson(dir, "executor.json", validExecutor({ allowedUids: [] }));
     expect(() => loadExecutorConfig(file, NO_PERMISSIONS)).toThrow(/allowedUids/);
+  });
+
+  test("the optional ceiling knobs default when absent", () => {
+    const file = writeJson(makeDir(), "executor.json", validExecutor());
+    const config = loadExecutorConfig(file, NO_PERMISSIONS);
+    expect(config.maxTasksPerExec).toBe(256);
+    expect(config.maxMemoryBytesPerExec).toBe(536_870_912);
+    expect(config.requireSystemdScopeForRoot).toBe(true);
+  });
+
+  test("the optional ceiling knobs accept explicit in-range values", () => {
+    const dir = makeDir();
+    const file = writeJson(
+      dir,
+      "executor.json",
+      validExecutor({
+        // Both integer extremes are valid; the range is inclusive.
+        maxTasksPerExec: 4_096,
+        maxMemoryBytesPerExec: 16 * 1024 * 1024 * 1024,
+        requireSystemdScopeForRoot: false,
+      }),
+    );
+    const config = loadExecutorConfig(file, NO_PERMISSIONS);
+    expect(config.maxTasksPerExec).toBe(4_096);
+    expect(config.maxMemoryBytesPerExec).toBe(17_179_869_184);
+    expect(config.requireSystemdScopeForRoot).toBe(false);
+
+    const narrow = writeJson(
+      dir,
+      "narrow.json",
+      validExecutor({ maxTasksPerExec: 16, maxMemoryBytesPerExec: 64 * 1024 * 1024 }),
+    );
+    const narrowConfig = loadExecutorConfig(narrow, NO_PERMISSIONS);
+    expect(narrowConfig.maxTasksPerExec).toBe(16);
+    expect(narrowConfig.maxMemoryBytesPerExec).toBe(67_108_864);
   });
 });
 

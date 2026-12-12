@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,7 +68,7 @@ function keys(): GrantKeySet {
 function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
   return {
     policyHash: "a".repeat(64),
-    allowedExclaves: null,
+    allowedExclaves: [],
     profiles: [],
     error: null,
     ...overrides,
@@ -408,6 +408,90 @@ describe("execd UDS server", () => {
         skipSocketOwnership: true,
       }),
     ).rejects.toThrow("another instance");
+  });
+
+  test("refuses to start when the socket path is a regular file", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // The non-crash shape of a stale path: something clobbered it with a file.
+    writeFileSync(socketPath, "not a socket");
+    await expect(
+      startExecdServer({
+        config: config(),
+        keys: keys(),
+        policy: policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+        skipSocketOwnership: true,
+      }),
+    ).rejects.toThrow("exists and is not a socket");
+    // The refusal happens before the bind: the file is left untouched.
+    expect(existsSync(socketPath)).toBe(true);
+  });
+
+  test("refuses to start when the socket group does not exist", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    await expect(
+      startExecdServer({
+        config: config({ socketGroup: "definitely-no-such-group" }),
+        keys: keys(),
+        policy: policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+        skipSocketOwnership: false,
+      }),
+    ).rejects.toThrow("cannot set socket ownership");
+    // Fail-closed: the half-bound socket is removed, not served unreachable.
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("refuses to start without SO_PEERCRED", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    await expect(
+      startExecdServer({
+        config: config(),
+        keys: keys(),
+        policy: policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+        skipSocketOwnership: true,
+        peerCredSupported: () => false,
+      }),
+    ).rejects.toThrow("SO_PEERCRED is unavailable");
+    // The check precedes the bind: no socket file was left behind.
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("caps accepted connections at config.maxConnections", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    const server = await startExecdServer({
+      config: config({ maxConnections: 1 }),
+      keys: keys(),
+      policy: policy(),
+      executor: new StubExecutor(),
+      audit: { write: () => {} },
+      socketPath,
+      skipSocketOwnership: true,
+    });
+    servers.push(server);
+
+    const first = await open(socketPath);
+    const second = await open(socketPath);
+    // The second connect completes at the kernel backlog but is NOT accepted
+    // while the one slot is busy: the server tracks exactly one connection,
+    // and the accepted one still serves.
+    for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(1);
+    const probe = await request(first, { id: 30, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 30, ok: true });
+    expect(server.connectionCount).toBe(1);
+    second.destroy();
   });
 
   test("reload swaps the policy probe reports", async () => {
