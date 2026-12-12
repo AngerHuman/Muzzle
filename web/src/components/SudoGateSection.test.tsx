@@ -191,7 +191,7 @@ describe("posture states", () => {
       record: exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) }),
       tone: "warn",
       label: "Linux · no executor detected",
-      switchDisabled: true,
+      switchDisabled: false,
       setup: "open",
       contains: "Install and start muzzle-execd on a Linux host to enable sudo.",
     },
@@ -204,7 +204,7 @@ describe("posture states", () => {
       }),
       tone: "warn",
       label: "Linux · executor not ready",
-      switchDisabled: true,
+      switchDisabled: false,
       setup: "open",
       contains: "Missing: sudo-policy.json",
     },
@@ -213,7 +213,7 @@ describe("posture states", () => {
       record: exclave({ sudo: sudoState({ posture: posture({ os: "darwin" }) }) }),
       tone: "offline",
       label: "macOS · unsupported in v1",
-      switchDisabled: true,
+      switchDisabled: false,
       setup: "hidden",
       contains: "Sudo gate v1 supports Linux hosts with systemd only.",
     },
@@ -222,7 +222,7 @@ describe("posture states", () => {
       record: exclave({ sudo: sudoState({ posture: null, lastPostureAt: null }) }),
       tone: "offline",
       label: "No posture reported (legacy binary)",
-      switchDisabled: true,
+      switchDisabled: false,
       setup: "open",
       contains: "Posture never reported",
     },
@@ -317,6 +317,28 @@ describe("allow sudo switch", () => {
     expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
       "Sudo gate busy",
     );
+  });
+
+  test("an enabled gate can be switched off while the executor is degraded", async () => {
+    const { deps, updates } = makeDeps({
+      updateExclaveSudo: async (id, patch) => {
+        updates.push({ id, patch });
+        return exclave({ sudo: sudoState({ enabled: false }) });
+      },
+    });
+    const { container } = renderSection(
+      exclave({
+        sudo: sudoState({ enabled: true, posture: posture({ executor: NO_EXECUTOR }) }),
+      }),
+      deps,
+    );
+
+    // Fail-closed blocks enabling on a broken host, not disabling.
+    expect(switchButton(container)?.disabled).toBe(false);
+    click(".sudo-switch", container);
+    await settle();
+
+    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: false } }]);
   });
 
   test("a double click sends a single request", async () => {
@@ -612,10 +634,10 @@ describe("host signing key mismatch", () => {
         }),
     });
     const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-
-    click(".sudo-setup-toggle", container);
     await settle();
 
+    // A stale pin auto-expands Host setup: the warning is never hidden behind
+    // a collapsed disclosure.
     expect(container.querySelector(".sudo-setup .callout--warn")?.textContent).toContain(
       "does not pin the Hub's active signing key (other_kid)",
     );
@@ -624,8 +646,6 @@ describe("host signing key mismatch", () => {
   test("stays quiet when the kid matches", async () => {
     const { deps } = makeDeps();
     const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-
-    click(".sudo-setup-toggle", container);
     await settle();
 
     expect(container.querySelector(".sudo-setup .callout--warn")).toBeNull();
