@@ -68,7 +68,6 @@ cat >"${CONF}/executor.json" <<JSON
   "clockSkewSec": 5,
   "maxConcurrentExecs": 2,
   "maxConcurrentPerUid": 1,
-  "defaultTimeoutMs": 10000,
   "maxTimeoutMs": 60000,
   "maxOutputBytes": 65536,
   "useSystemdScope": ${SMOKE_SCOPE:-false}

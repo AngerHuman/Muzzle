@@ -237,7 +237,7 @@ describe("composeExclaveOps oversize", () => {
     const composed = composeExclaveOps([vault, sudo], testConfig());
     const peer = makePeer();
 
-    composed.oversize(peer, 4096);
+    composed.oversize?.(peer, 4096);
 
     expect(vault.oversizes).toEqual([4096]);
     expect(sudo.oversizes).toEqual([]);
@@ -247,7 +247,7 @@ describe("composeExclaveOps oversize", () => {
     const composed = composeExclaveOps([], testConfig());
     const peer = makePeer();
 
-    composed.oversize(peer, 4096);
+    composed.oversize?.(peer, 4096);
 
     expect(onlyFrame(peer)).toMatchObject({
       type: "err",

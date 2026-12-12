@@ -72,6 +72,8 @@ export interface ExecdClient {
   abstract waitForReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
   ```
 - **`clients/basic/src/api/sudo-correlation.ts`:** порт `SudoDecisionCorrelator` из `5b0672f` с обновлением типа на `SudoDecisionEventPayload` (`{ requestId, decision }`, **без гранта** — каркас готов под будущий TODO `approve`, в v1 auto-approve не активируется, но покрывается unit-тестами).
+
+  > **Примечание (pre-merge cleanup, F31):** этот каркас (`sudo-correlation.ts`, `SUDO_DECISIONS`/`SudoDecision`/`SudoDecisionEventPayload`, wiring `sudo.decision` в `tcp.ts`) удалён как мёртвый — в v1 `wait()` никто не вызывает. Nudge `sudo.decision` вернётся вместе с реализацией `approve`.
 - **`clients/basic/src/api/tcp.ts`:**
   - Расширить `private request(method, params, options?: { idempotencyKey?: string })`: прокинуть `idempotencyKey` в `Op.build({ opId, method, params, deadlineMs: this.timeoutMs, ...(idempotencyKey ? { idempotencyKey } : {}) })` (`packages/wire/src/messages/ops.ts:50`).
   - В конструкторе подписаться на `session.onEvent((event) => this.handleEvent(event))` (Фаза 0):

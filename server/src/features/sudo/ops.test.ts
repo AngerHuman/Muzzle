@@ -16,7 +16,7 @@ import type { SudoServiceDeps } from "./types";
 /**
  * The sudo ops handler against an in-memory database: the happy `sudo.request`
  * (frame shape, grant verifies, row persisted, admin broadcast), the error
- * frames (`bad_request`, `sudo_disabled`, `unknown_op`, oversize), the
+ * frames (`bad_request`, `sudo_disabled`, `unknown_op`), the
  * idempotent replay and the `sudo.status`/`sudo.report` lifecycle. The
  * per-method validation is already covered by `validation.test.ts`, so these
  * tests assert the frame contract and the wiring to the domain service —
@@ -450,28 +450,6 @@ describe("sudo.status and sudo.report ops", () => {
       type: "err",
       code: "bad_request",
       details: { reason: "already_reported" },
-    });
-  });
-});
-
-describe("sudo ops oversize", () => {
-  test("answers bad_request too_large with the frame cap and the actual size", () => {
-    const db = openDatabase(":memory:");
-    const { deps } = makeHarness(db);
-    const handler = createSudoOpsHandler(deps);
-    const peer = makePeer();
-
-    handler.oversize(peer, 999_999);
-
-    expect(onlyFrame(peer)).toMatchObject({
-      type: "err",
-      opId: null,
-      code: "bad_request",
-      details: {
-        reason: "too_large",
-        maxBytes: Math.min(deps.config.opsFrameBytes, 131_072),
-        bytes: 999_999,
-      },
     });
   });
 });

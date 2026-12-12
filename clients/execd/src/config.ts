@@ -203,7 +203,6 @@ export interface ExecdConfig {
    * `executor_busy` instead of being dropped silently.
    */
   maxConnections?: number;
-  defaultTimeoutMs: number;
   maxTimeoutMs: number;
   maxOutputBytes: number;
   useSystemdScope: boolean;
@@ -259,11 +258,11 @@ function requireAllowedUids(record: Record<string, unknown>, path: string): numb
  * the daemon takes silently; the optional knobs (`maxConnections`,
  * `maxTasksPerExec`, `maxMemoryBytesPerExec`, `requireSystemdScopeForRoot`)
  * fall back to the exported defaults when absent and are range-checked when
- * present. The cross-field ceilings
- * (`maxConcurrentPerUid <= maxConcurrentExecs`, `maxTimeoutMs >=
- * defaultTimeoutMs`) are checked after the ranges, since both values have to
- * exist for them to mean anything. Unknown fields are ignored, so a future
- * schema can add keys without breaking an older binary.
+ * present. The cross-field ceiling `maxConcurrentPerUid <= maxConcurrentExecs`
+ * is checked after the ranges, since both values have to exist for it to mean
+ * anything. Unknown fields are ignored, so a future schema can add keys without
+ * breaking an older binary — and a removed key (the deprecated
+ * `defaultTimeoutMs`) keeps loading old configs as a no-op.
  */
 export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): ExecdConfig {
   const record = readConfigObject(path, options);
@@ -302,7 +301,6 @@ export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): E
     record.maxConnections === undefined
       ? DEFAULT_MAX_CONNECTIONS
       : requireInt(record, path, "maxConnections", 1, 1_024);
-  const defaultTimeoutMs = requireInt(record, path, "defaultTimeoutMs", 1_000, 600_000);
   const maxTimeoutMs = requireInt(record, path, "maxTimeoutMs", 1_000, 600_000);
   const maxOutputBytes = requireInt(record, path, "maxOutputBytes", 1_024, 1_048_576);
   const useSystemdScope = requireBoolean(record, path, "useSystemdScope");
@@ -331,13 +329,6 @@ export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): E
         `maxConcurrentExecs (${maxConcurrentExecs}).`,
     );
   }
-  if (maxTimeoutMs < defaultTimeoutMs) {
-    throw new ExecdStartupError(
-      `[muzzle-execd] ${path}: maxTimeoutMs (${maxTimeoutMs}) must not be below ` +
-        `defaultTimeoutMs (${defaultTimeoutMs}).`,
-    );
-  }
-
   return {
     v: 1,
     hostId,
@@ -350,7 +341,6 @@ export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): E
     maxConcurrentExecs,
     maxConcurrentPerUid,
     maxConnections,
-    defaultTimeoutMs,
     maxTimeoutMs,
     maxOutputBytes,
     useSystemdScope,

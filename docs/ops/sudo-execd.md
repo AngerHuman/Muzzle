@@ -90,7 +90,6 @@ The binary embeds no configuration: every path is a root-owned file under
   "clockSkewSec": 5,
   "maxConcurrentExecs": 2,
   "maxConcurrentPerUid": 1,
-  "defaultTimeoutMs": 60000,
   "maxTimeoutMs": 600000,
   "maxOutputBytes": 1048576,
   "useSystemdScope": true
@@ -108,7 +107,7 @@ The binary embeds no configuration: every path is a root-owned file under
 | `clockSkewSec`                               | `0..60` — tolerated `iat` skew into the future                                                                                                                   |
 | `maxConcurrentExecs` / `maxConcurrentPerUid` | `1..64`; per-uid must not exceed the global cap; over the cap → `executor_busy` (retryable)                                                                      |
 | `maxConnections`                             | optional, default `64`, `1..1024`                                                                                                                                |
-| `defaultTimeoutMs` / `maxTimeoutMs`          | `1_000..600_000`; `maxTimeoutMs >= defaultTimeoutMs`                                                                                                             |
+| `maxTimeoutMs`                               | `1_000..600_000` — host ceiling on any grant's `timeoutMs`                                                                                                       |
 | `maxOutputBytes`                             | `1_024..1_048_576` — host ceiling; the runner applies `min(grant, profile, host)`                                                                                |
 | `useSystemdScope`                            | required boolean — run each command in a `systemd-run --scope` (see below)                                                                                       |
 | `maxTasksPerExec`                            | optional, default `256` (`TasksMax` per scope), `16..4096`                                                                                                       |
@@ -180,8 +179,8 @@ The console renders a ready-to-paste snippet from
   interpreters/shells/re-executors (`sh`, `bash`, `dash`, `zsh`, `ksh`,
   `fish`, `python`, `python2`, `python3`, `perl`, `ruby`, `node`, `nodejs`,
   `bun`, `deno`, `env`, `sudo`, `su`, `doas`, `chroot`, `nsenter`, `unshare`)
-  are denied by name (the per-profile
-  `allowUnsafeInterpreter` escape exists but v1 never sets it).
+  are denied by name, always. `defaultTimeoutMs` and `allowUnsafeInterpreter`
+  are deprecated no-ops: still accepted so an old config loads, but ignored.
 - `argv`: positional rules — `{ "literal": … }`, `{ "enum": [...] }`,
   `{ "regex": "^…$" }` (full match, no NUL/newline) — plus optional
   `rest: { regex, maxItems }` for trailing lists (package names, unit names).

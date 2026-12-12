@@ -138,7 +138,6 @@ WantedBy=multi-user.target
   "clockSkewSec": 5,
   "maxConcurrentExecs": 2,
   "maxConcurrentPerUid": 2,
-  "defaultTimeoutMs": 60000,
   "maxTimeoutMs": 600000,
   "maxOutputBytes": 1048576,
   "useSystemdScope": true
@@ -200,7 +199,7 @@ WantedBy=multi-user.target
 - `allowedExclaves`: отсутствие поля = deny-all (ни один exclave не разрешён); если задан — `grant.exclaveId` обязан входить в список; пустой массив `[]` тоже deny-all.
 - `profiles`: пустой массив `[]` = **deny-all**.
 - В каждом профиле:
-  - `execPath`: абсолютный путь без `..`; запрещены интерпретаторы/оболочки (`sh`, `bash`, `dash`, `zsh`, `python*`, `perl`, `ruby`, `node`, `bun`, `env`, `sudo`, `su`, `chroot`, `nsenter`) — встроенный denylist, отключаемый только явным `allowUnsafeInterpreter: true` (не используется в v1).
+  - `execPath`: абсолютный путь без `..`; запрещены интерпретаторы/оболочки (`sh`, `bash`, `dash`, `zsh`, `python*`, `perl`, `ruby`, `node`, `bun`, `env`, `sudo`, `su`, `chroot`, `nsenter`) — встроенный denylist применяется всегда (ключ `allowUnsafeInterpreter` удалён в pre-merge cleanup).
   - `argv`: массив позиционных правил (`{ literal }`, `{ enum: string[] }`, `{ regex: "^...$" }` с обязательным полным совпадением и запретом `\0`/`\n`/`\r`), опционально `rest?: { regex, maxItems }` для списков (например, имена пакетов). Никакого shell-раскрытия.
   - Запрещены дефолтные wildcard-профили без явных правил `argv` (чтобы нельзя было подсунуть `apt -o APT::Update::Pre-Invoke=...` или `systemctl edit`).
   - `allowedCwd`: непустой массив абсолютных путей (по умолчанию `["/"]`); при проверке путь дополнительно проверяется, что он не доступен на запись `callerUid`.

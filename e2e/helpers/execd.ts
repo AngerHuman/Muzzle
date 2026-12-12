@@ -123,7 +123,6 @@ export class RootExecd {
       clockSkewSec: 5,
       maxConcurrentExecs: 2,
       maxConcurrentPerUid: 2,
-      defaultTimeoutMs: 60_000,
       maxTimeoutMs: 600_000,
       maxOutputBytes: 1_048_576,
       // The root profiles are `runAsUid: 0` and fail closed without a scope:

@@ -64,8 +64,13 @@ export interface OpOutcome {
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
   handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
-  /** An oversized frame; the handler owns the error code/message. */
-  oversize(conn: Peer, bytes: number): void;
+  /**
+   * An oversized frame; the handler owns the error code/message. Optional:
+   * `composeExclaveOps` forwards it to the first composed handler only, so
+   * later handlers need not implement it (the composer answers itself when
+   * the first handler has none).
+   */
+  oversize?(conn: Peer, bytes: number): void;
 }
 
 /**
@@ -77,8 +82,13 @@ export interface ExclaveEventPort {
   sendEvent(exclaveId: string, kind: string, payload: unknown): number | null;
 }
 
-/** Messages for the errors the composer itself raises; sub-handlers own their own texts. */
-const COMPOSE_ERROR_MESSAGES = {
+/**
+ * The single copy of the shared ops error texts: the composer raises them
+ * itself and the feature handlers reuse them, so the wire wording cannot
+ * drift between copies. Vault-specific codes (not_found, upstream_*, …)
+ * stay in the vault handler's own table.
+ */
+export const COMPOSE_ERROR_MESSAGES = {
   unknown_op: "Unknown operation.",
   bad_request: "Malformed operation request.",
   rate_limited: "Operation rate limit exceeded.",
@@ -223,7 +233,7 @@ export function composeExclaveOps(
     },
     oversize(conn, bytes) {
       const [first] = handlers;
-      if (first !== undefined) {
+      if (first?.oversize !== undefined) {
         first.oversize(conn, bytes);
         return;
       }

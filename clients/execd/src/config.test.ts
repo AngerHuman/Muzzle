@@ -53,7 +53,6 @@ function validExecutor(overrides: Record<string, unknown> = {}): Record<string, 
     clockSkewSec: 5,
     maxConcurrentExecs: 2,
     maxConcurrentPerUid: 2,
-    defaultTimeoutMs: 60_000,
     maxTimeoutMs: 600_000,
     maxOutputBytes: 1_048_576,
     useSystemdScope: true,
@@ -95,7 +94,6 @@ describe("loadExecutorConfig", () => {
       maxConcurrentExecs: 2,
       maxConcurrentPerUid: 2,
       maxConnections: 128,
-      defaultTimeoutMs: 60_000,
       maxTimeoutMs: 600_000,
       maxOutputBytes: 1_048_576,
       useSystemdScope: true,
@@ -109,10 +107,13 @@ describe("loadExecutorConfig", () => {
     const file = writeJson(
       makeDir(),
       "executor.json",
-      validExecutor({ allowedUids: [1000, 1001], futureField: "x" }),
+      // `defaultTimeoutMs` is the removed key: still accepted as a deprecated
+      // no-op so existing executor.json files keep loading.
+      validExecutor({ allowedUids: [1000, 1001], futureField: "x", defaultTimeoutMs: 60_000 }),
     );
     const config = loadExecutorConfig(file, NO_PERMISSIONS);
     expect(config.allowedUids).toEqual([1000, 1001]);
+    expect("defaultTimeoutMs" in config).toBe(false);
   });
 
   test("rejects a missing file with a named ExecdStartupError", () => {
@@ -165,8 +166,7 @@ describe("loadExecutorConfig", () => {
       { maxConcurrentExecs: 0 },
       { maxConcurrentExecs: 65 },
       { maxConcurrentExecs: 2, maxConcurrentPerUid: 3 }, // above the global cap
-      { defaultTimeoutMs: 999 },
-      { defaultTimeoutMs: 120_000, maxTimeoutMs: 60_000 }, // below the default
+      { maxTimeoutMs: 999 },
       { maxTimeoutMs: 600_001 },
       { maxOutputBytes: 512 },
       { maxOutputBytes: 2_097_152 },

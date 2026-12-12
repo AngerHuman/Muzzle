@@ -296,11 +296,7 @@ describe("evaluateSudoGate", () => {
     // Posture, OS and executor outrank the switch and the scope: even a
     // disabled, deny-all gate answers no_posture first.
     const error = thrownError(() =>
-      evaluateSudoGate(
-        gateState({ posture: null, enabled: false, allowedBins: [] }),
-        "echo",
-        Date.now(),
-      ),
+      evaluateSudoGate(gateState({ posture: null, enabled: false, allowedBins: [] }), "echo"),
     );
     expect(error.code).toBe("sudo_unavailable");
     expect(error.details).toEqual({ reason: "no_posture" });
@@ -308,7 +304,7 @@ describe("evaluateSudoGate", () => {
 
   test("a non-linux posture is unsupported_os", () => {
     const error = thrownError(() =>
-      evaluateSudoGate(gateState({ posture: DARWIN_POSTURE }), "echo", Date.now()),
+      evaluateSudoGate(gateState({ posture: DARWIN_POSTURE }), "echo"),
     );
     expect(error.code).toBe("sudo_unavailable");
     expect(error.details).toEqual({ reason: "unsupported_os" });
@@ -324,7 +320,6 @@ describe("evaluateSudoGate", () => {
           },
         }),
         "echo",
-        Date.now(),
       ),
     );
     expect(unavailable.code).toBe("sudo_unavailable");
@@ -340,7 +335,6 @@ describe("evaluateSudoGate", () => {
           },
         }),
         "echo",
-        Date.now(),
       ),
     );
     expect(root.code).toBe("sudo_unavailable");
@@ -348,42 +342,30 @@ describe("evaluateSudoGate", () => {
   });
 
   test("a disabled gate is sudo_disabled", () => {
-    const error = thrownError(() =>
-      evaluateSudoGate(gateState({ enabled: false }), "echo", Date.now()),
-    );
+    const error = thrownError(() => evaluateSudoGate(gateState({ enabled: false }), "echo"));
     expect(error.code).toBe("sudo_disabled");
     expect(error.details).toEqual({ reason: "disabled" });
   });
 
   test("an empty scope denies everything; a corrupt scope is server_error", () => {
-    const empty = thrownError(() =>
-      evaluateSudoGate(gateState({ allowedBins: [] }), "echo", Date.now()),
-    );
+    const empty = thrownError(() => evaluateSudoGate(gateState({ allowedBins: [] }), "echo"));
     expect(empty.code).toBe("bin_not_allowed");
     expect(empty.details).toEqual({ reason: "scope", scope: "sudo_bins", command: "echo" });
 
     const corrupt = thrownError(() =>
-      evaluateSudoGate(
-        gateState({ allowedBinsCorrupt: true, allowedBins: [] }),
-        "echo",
-        Date.now(),
-      ),
+      evaluateSudoGate(gateState({ allowedBinsCorrupt: true, allowedBins: [] }), "echo"),
     );
     expect(corrupt.code).toBe("server_error");
     expect(corrupt.details).toEqual({ reason: "scope_corrupt", scope: "sudo_bins" });
   });
 
   test("the wildcard allows any command; a listed bin passes; another bin does not", () => {
+    expect(() => evaluateSudoGate(gateState({ allowedBins: ["*"] }), "cat")).not.toThrow();
     expect(() =>
-      evaluateSudoGate(gateState({ allowedBins: ["*"] }), "cat", Date.now()),
-    ).not.toThrow();
-    expect(() =>
-      evaluateSudoGate(gateState({ allowedBins: ["echo", "cat"] }), "cat", Date.now()),
+      evaluateSudoGate(gateState({ allowedBins: ["echo", "cat"] }), "cat"),
     ).not.toThrow();
 
-    const denied = thrownError(() =>
-      evaluateSudoGate(gateState({ allowedBins: ["echo"] }), "cat", Date.now()),
-    );
+    const denied = thrownError(() => evaluateSudoGate(gateState({ allowedBins: ["echo"] }), "cat"));
     expect(denied.code).toBe("bin_not_allowed");
     expect(denied.details).toEqual({ reason: "scope", scope: "sudo_bins", command: "cat" });
   });
