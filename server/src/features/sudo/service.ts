@@ -166,6 +166,7 @@ export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: n
 function replayExistingRequest(
   existing: SudoRequestRow,
   params: SudoRequestParams,
+  timeoutMs: number,
   nowMs: number,
 ): SudoRequestResult {
   const argsJson = JSON.stringify(params.args ?? []);
@@ -176,6 +177,9 @@ function replayExistingRequest(
     existing.binary_sha256 === params.binarySha256 &&
     existing.args_json === argsJson &&
     existing.cwd === params.cwd &&
+    // The timeout rides into the grant, so a replay with a different one is
+    // a different request (F49), not a ride on the old envelope.
+    existing.timeout_ms === timeoutMs &&
     // The profile is signed into the grant, so a replay with a different one
     // must not ride the old envelope back.
     (existing.profile ?? null) === (params.profile ?? null);
@@ -250,23 +254,11 @@ export async function handleSudoRequest(
     );
   }
 
-  const idemKey = idempotencyKey ?? params.requestId ?? null;
-  if (idemKey !== null) {
-    const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
-    if (existing !== undefined) return replayExistingRequest(existing, params, nowMs);
-  }
-
-  // `sudo_requests.id` is the global PK, so a client-provided requestId must
-  // not collide with ANY existing row — not even another exclave's. A
-  // generated one pre-checks the same global scope before taking a candidate.
-  const requestedId = params.requestId;
-  if (requestedId !== undefined && getSudoRequestById(deps.db, requestedId) !== undefined) {
-    throw requestIdConflict();
-  }
-
   const nowIso = new Date(nowMs).toISOString();
   // Validation already clamps `timeoutMs`; the clamp here keeps the grant
-  // inside the wire bounds even if a future caller skips validation.
+  // inside the wire bounds even if a future caller skips validation. It is
+  // computed before the idempotency replay so the replay compares the very
+  // timeout the re-mint would have used (F49).
   const timeoutMs = Math.min(
     Math.max(
       params.timeoutMs ?? deps.config.sudoDefaultTimeoutMs,
@@ -274,6 +266,20 @@ export async function handleSudoRequest(
     ),
     SUDO_REQUEST_LIMITS.maxTimeoutMs,
   );
+
+  const idemKey = idempotencyKey ?? params.requestId ?? null;
+  if (idemKey !== null) {
+    const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
+    if (existing !== undefined) return replayExistingRequest(existing, params, timeoutMs, nowMs);
+  }
+
+  // `sudo_requests.id` is the global PK, so a client-provided requestId must
+  // not collide with ANY existing row — not even another exclave's. The
+  // insert's PK-catch answers the same neutral conflict for the race window.
+  const requestedId = params.requestId;
+  if (requestedId !== undefined && getSudoRequestById(deps.db, requestedId) !== undefined) {
+    throw requestIdConflict();
+  }
 
   // The grant payload carries the requestId, so allocation, signing and the
   // insert are one retry unit: a generated id that loses the PK race at the
@@ -349,7 +355,7 @@ export async function handleSudoRequest(
         // A concurrent retry won the insert between our pre-check and this
         // one: the idempotent answer is the row it wrote.
         const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
-        if (existing !== undefined) return replayExistingRequest(existing, params, nowMs);
+        if (existing !== undefined) return replayExistingRequest(existing, params, timeoutMs, nowMs);
       }
       if (!isPrimaryKeyViolation(error)) throw error;
       if (requestedId !== undefined) throw requestIdConflict();

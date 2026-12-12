@@ -759,6 +759,47 @@ describe("handleSudoRequest idempotency", () => {
     expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
   });
 
+  test("a different timeoutMs under the same key is a mismatch, not a silent replay (F49)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const first = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ timeoutMs: 5_000 }),
+      "idem-timeout",
+    );
+    if (first.status !== "approved") throw new Error("expected an approved result");
+    expect(first.timeoutMs).toBe(5_000);
+
+    // The same key with another timeout must not ride the old grant back.
+    const mismatch = await rejectedError(
+      handleSudoRequest(
+        harness.deps,
+        EXCLAVE_ID,
+        null,
+        requestParams({ timeoutMs: 30_000 }),
+        "idem-timeout",
+      ),
+    );
+    expect(mismatch.code).toBe("bad_request");
+    expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
+
+    // The same timeout replays the very same grant.
+    const replay = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ timeoutMs: 5_000 }),
+      "idem-timeout",
+    );
+    if (replay.status !== "approved") throw new Error("expected an approved result");
+    expect(replay.grant).toEqual(first.grant);
+    expect(replay.timeoutMs).toBe(5_000);
+  });
+
   test("the profile is signed into the grant: a different profile under the same key mismatches", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
