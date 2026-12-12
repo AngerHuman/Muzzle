@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { SudoPolicy, SudoRequestRecord } from "@muzzle/protocol";
+import type { SudoPolicy, SudoRequestListItem, SudoRequestRecord } from "@muzzle/protocol";
 import type {
   ExclaveSudoRow,
   NewSudoRequestRow,
@@ -250,6 +250,21 @@ export function scrubExpiredGrants(db: Database, now: string): number {
     .run(now).changes;
 }
 
+/**
+ * Wipes the expired grant blobs of ONE exclave only (the lazy scrub
+ * `sudo.status` runs): a status read must not touch other exclaves' rows
+ * (F50).
+ */
+export function scrubExpiredGrantsForExclave(db: Database, exclaveId: string, now: string): number {
+  return db
+    .query(
+      `UPDATE sudo_requests
+       SET grant_payload_b64 = NULL, grant_sig_b64 = NULL
+       WHERE exclave_id = ? AND grant_payload_b64 IS NOT NULL AND grant_expires_at <= ?`,
+    )
+    .run(exclaveId, now).changes;
+}
+
 /** Wipes every unused grant blob of one exclave (operator/policy revoke, 4403 cascade). */
 export function scrubGrantsForExclave(db: Database, exclaveId: string): number {
   return db
@@ -343,6 +358,28 @@ export function listSudoRequestRows(
     .all(...values) as SudoRequestRow[];
 }
 
+/**
+ * Startup reconcile of the 4403 cascade (F52): an exclave whose row is
+ * revoked but whose gate is still flagged enabled — a crashed run between
+ * the row write and the cascade — gets its gate closed, its unused grants
+ * scrubbed and its pendings revoked, in one transaction per exclave.
+ * Idempotent: an already-reconciled database answers an empty list.
+ * Returns the affected exclave ids (for the startup log).
+ */
+export function reconcileRevokedSudoGates(db: Database, now: string): string[] {
+  const rows = db
+    .query("SELECT id FROM exclaves WHERE revoked_at IS NOT NULL AND sudo_enabled = 1")
+    .all() as Array<{ id: string }>;
+  for (const row of rows) {
+    db.transaction(() => {
+      updateSudoPolicy(db, row.id, { enabled: false }, now);
+      scrubGrantsForExclave(db, row.id);
+      revokePendingForExclave(db, row.id, now);
+    })();
+  }
+  return rows.map((row) => row.id);
+}
+
 /** Deletes audit rows older than the retention window; returns the deleted count. */
 export function pruneSudoRequests(db: Database, now: string): number {
   const cutoff = new Date(Date.parse(now) - SUDO_REQUESTS_RETENTION_MS).toISOString();
@@ -350,20 +387,33 @@ export function pruneSudoRequests(db: Database, now: string): number {
 }
 
 /**
- * The admin-wire projection of one audit row. A corrupt `args_json` blob
- * degrades to `[]` (the command/reason audit stays intact) instead of
- * throwing, matching the sudo projection in `features/exclaves`.
+ * Decodes the `args_json` blob of one row. A corrupt blob degrades to `[]`
+ * (the command/reason audit stays intact) instead of throwing, matching the
+ * sudo projection in `features/exclaves`.
  */
-export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
-  let args: string[] = [];
+function parseArgsJson(argsJson: string): string[] {
   try {
-    const parsed: unknown = JSON.parse(row.args_json);
+    const parsed: unknown = JSON.parse(argsJson);
     if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      args = parsed as string[];
+      return parsed as string[];
     }
   } catch {
     // A corrupt args blob reads as empty; nothing else about the row is lost.
   }
+  return [];
+}
+
+/** Cap for the list projection's joined-args preview (F63): the full argv never leaves the detail read. */
+const ARGS_PREVIEW_CHARS = 200;
+
+/**
+ * The admin-wire LIST projection of one audit row (F63): the full argv is
+ * replaced by `argsCount` + a bounded `argsPreview`, so a page of rows cannot
+ * carry megabytes of exclave-supplied text.
+ */
+export function toSudoRequestListItem(row: SudoRequestRow): SudoRequestListItem {
+  const args = parseArgsJson(row.args_json);
+  const joined = args.join(" ");
   return {
     id: row.id,
     exclaveId: row.exclave_id,
@@ -374,7 +424,9 @@ export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
     command: row.command,
     execPath: row.exec_path,
     binarySha256: row.binary_sha256,
-    args,
+    argsCount: args.length,
+    argsPreview:
+      joined.length > ARGS_PREVIEW_CHARS ? `${joined.slice(0, ARGS_PREVIEW_CHARS)}…` : joined,
     cwd: row.cwd,
     reason: row.reason,
     status: row.status,
@@ -391,4 +443,12 @@ export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
     createdAt: row.created_at,
     reportedAt: row.reported_at,
   };
+}
+
+/**
+ * The admin-wire DETAIL projection of one audit row: the list item plus the
+ * full `args` argv, served only for a single-request read (F63).
+ */
+export function toSudoRequestRecord(row: SudoRequestRow): SudoRequestRecord {
+  return { ...toSudoRequestListItem(row), args: parseArgsJson(row.args_json) };
 }

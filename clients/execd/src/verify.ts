@@ -24,8 +24,9 @@ import { selectProfile } from "./policy";
  * 4. the local policy ceiling (profile, argv, cwd, runAs, caps).
  *
  * Any failure is a typed refusal — never an exception — so the server can
- * answer a stable UDS error code and the caller cannot distinguish "malformed"
- * from "not signed by us" beyond the code.
+ * answer a stable UDS error code; the message/details still distinguish the
+ * failure modes (unknown kid vs algorithm drift vs bad signature) without
+ * widening the code vocabulary.
  */
 
 /** Strict base64url alphabet; `Buffer.from(..., "base64url")` silently drops anything else. */
@@ -173,10 +174,23 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   const payload: SudoGrantPayload = decoded;
 
   // 2. Signature over the envelope's payloadB64 verbatim — re-serialising the
-  // claim could shift bytes and would prove nothing.
+  // claim could shift bytes and would prove nothing. The failure modes keep
+  // one UDS code (`grant_invalid_signature`) but are distinguishable in the
+  // message/details: an unpinned kid, an algorithm drift and a bad signature
+  // are different operator actions (F47).
   const key = input.keys.byKid.get(payload.kid);
-  if (key === undefined || payload.alg !== key.alg) {
-    return refuse("grant_invalid_signature", "Unknown grant kid or algorithm.");
+  if (key === undefined) {
+    return refuse("grant_invalid_signature", "Grant kid is not pinned on this host.", {
+      reason: "unknown_kid",
+      kid: payload.kid,
+    });
+  }
+  if (payload.alg !== key.alg) {
+    return refuse("grant_invalid_signature", "Grant algorithm does not match the pinned kid.", {
+      reason: "alg_mismatch",
+      kid: payload.kid,
+      alg: payload.alg,
+    });
   }
   let signatureValid = false;
   try {
@@ -193,7 +207,10 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
     signatureValid = false;
   }
   if (!signatureValid) {
-    return refuse("grant_invalid_signature", "Grant signature does not verify.");
+    return refuse("grant_invalid_signature", "Grant signature does not verify.", {
+      reason: "bad_signature",
+      kid: payload.kid,
+    });
   }
 
   // 3. Local claims.

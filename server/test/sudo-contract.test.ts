@@ -78,7 +78,7 @@ interface ContractSend {
 /** One exclave's gate state, written straight into the `exclaves` row. */
 interface ContractExclaveFixture {
   /** The persisted `Attest.posture`; `null` (or absent) leaves the row posture-less. */
-  posture?: Record<string, unknown> | null;
+  posture?: ExclavePosture | Record<string, unknown> | null;
   sudoEnabled?: number;
   /**
    * An array is stored as JSON (the normal scope); a bare string is stored
@@ -123,19 +123,21 @@ afterEach(async () => {
 
 // --- the fixtures the explicit sequence tests seed --------------------------------------
 
-/** The elevating Linux posture a real executor would attest. */
-const LINUX_POSTURE = {
-  os: "linux",
-  arch: "x86_64",
-  executor: {
-    available: true,
-    version: "0.2.0",
-    hostId: "host-1234",
-    policyHash: "ph-abc123",
-    pinnedGrantKids: ["0123456789abcdef"],
-    callerUid: 1000,
-  },
-} satisfies ExclavePosture;
+/** The elevating Linux posture, pinned to the server's active signing kid (F47). */
+async function linuxPosture(context: TestContext): Promise<ExclavePosture> {
+  return {
+    os: "linux",
+    arch: "x86_64",
+    executor: {
+      available: true,
+      version: "0.2.0",
+      hostId: "host-1234",
+      policyHash: "ph-abc123",
+      pinnedGrantKids: [await activeSigningKid(context)],
+      callerUid: 1000,
+    },
+  };
+}
 
 /** The `sudo.request` params every matrix request starts from (`echo ok`). */
 const BASE_PARAMS: Record<string, unknown> = {
@@ -232,13 +234,46 @@ async function pingPong(connection: TcpConnection, ts: number): Promise<void> {
   );
 }
 
+/** The active signing kid per test server, fetched once over REST. */
+const activeKidByContext = new Map<TestContext, string>();
+
+async function activeSigningKid(context: TestContext): Promise<string> {
+  const cached = activeKidByContext.get(context);
+  if (cached !== undefined) return cached;
+  const response = await context.api("/api/sudo/signing-keys");
+  const body = (await response.json()) as { active: { kid: string } };
+  activeKidByContext.set(context, body.active.kid);
+  return body.active.kid;
+}
+
+/**
+ * Resolves the `$signingKid` marker in a fixture posture to the server's
+ * active kid: the mint gate refuses a posture that does not pin it (F47),
+ * and the test servers generate a fresh key per run.
+ */
+async function resolvePosture(context: TestContext, posture: unknown): Promise<unknown> {
+  if (posture === null || typeof posture !== "object") return posture;
+  const record = posture as Record<string, unknown>;
+  const executor = record.executor as { pinnedGrantKids?: unknown } | undefined;
+  const kids = executor?.pinnedGrantKids;
+  if (!Array.isArray(kids) || !kids.includes("$signingKid")) return posture;
+  const kid = await activeSigningKid(context);
+  return {
+    ...record,
+    executor: {
+      ...executor,
+      pinnedGrantKids: kids.map((entry) => (entry === "$signingKid" ? kid : entry)),
+    },
+  };
+}
+
 /** Writes one vector's gate state into its exclave row (the fixtures own their state). */
-function seedGateState(
+async function seedGateState(
   context: TestContext,
   exclaveId: string,
   fixture: ContractExclaveFixture,
-): void {
-  const posture = fixture.posture ?? null;
+): Promise<void> {
+  const posture = await resolvePosture(context, fixture.posture ?? null);
   const allowedBins =
     typeof fixture.allowedBins === "string"
       ? fixture.allowedBins
@@ -303,7 +338,7 @@ async function runStep(
 async function runVector(vector: ContractVector): Promise<void> {
   const context = vector.server === "limited" ? ctxLimited : ctx;
   const built = await context.buildMockExclave();
-  seedGateState(context, built.exclave.id, vector.exclave);
+  await seedGateState(context, built.exclave.id, vector.exclave);
   // The empty attested posture leaves the seeded `last_posture_json` untouched.
   const { connection } = await openExclave(context, built.credentials);
   trackConnection(connection);
@@ -349,8 +384,8 @@ function jtiOf(grant: { payloadB64: string }): string {
 describe("sudo.report lifecycle", () => {
   test("report answers {reported:true}; status then reports it with no grant", async () => {
     const built = await ctx.buildMockExclave();
-    seedGateState(ctx, built.exclave.id, {
-      posture: LINUX_POSTURE,
+    await seedGateState(ctx, built.exclave.id, {
+      posture: await linuxPosture(ctx),
       sudoEnabled: 1,
       allowedBins: ["echo"],
     });
@@ -387,8 +422,8 @@ describe("sudo.report lifecycle", () => {
 
   test("a second sudo.report is bad_request/already_reported and the socket survives", async () => {
     const built = await ctx.buildMockExclave();
-    seedGateState(ctx, built.exclave.id, {
-      posture: LINUX_POSTURE,
+    await seedGateState(ctx, built.exclave.id, {
+      posture: await linuxPosture(ctx),
       sudoEnabled: 1,
       allowedBins: ["echo"],
     });

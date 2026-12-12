@@ -318,7 +318,7 @@ interface ConnectOpts {
    * default — the posture-less handshake that leaves `last_posture_json`
    * untouched.
    */
-  posture?: Record<string, unknown>;
+  posture?: object;
 }
 
 /**
@@ -368,11 +368,13 @@ export function makeHello(): WireMessage {
  * The ATTEST the test client sends; the pins feed the rotation gate and the
  * posture the sudo gate (an empty posture leaves the persisted one untouched).
  */
-export function makeAttest(
-  pins: readonly string[] = [],
-  posture: Record<string, unknown> = {},
-): WireMessage {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [...pins], posture, binaryVersion: "test" };
+export function makeAttest(pins: readonly string[] = [], posture: object = {}): WireMessage {
+  return {
+    type: MESSAGE_TYPE.ATTEST,
+    pins: [...pins],
+    posture: posture as Record<string, unknown>,
+    binaryVersion: "test",
+  };
 }
 
 /**

@@ -31,6 +31,8 @@ function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRec
     command: "uname -a",
     execPath: "/usr/bin/uname",
     binarySha256: "a".repeat(64),
+    argsCount: 1,
+    argsPreview: "-a",
     args: ["-a"],
     cwd: "/home/agent",
     reason: "kernel info",
@@ -439,7 +441,7 @@ describe("AdminLiveProvider sudo gate", () => {
     const before = live().exclaves;
 
     fire({ type: "sudo.requested", request: sudoRequest() });
-    fire({ type: "sudo.resolved", request: sudoRequest({ status: "approved" }) });
+    fire({ type: "sudo.resolved", id: "sr_1", status: "approved" });
     await tick();
 
     expect(seen).toEqual(["snapshot", "sudo.requested", "sudo.resolved"]);

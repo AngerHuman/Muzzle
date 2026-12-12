@@ -1,6 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { type AdminEvent, type ExclavePosture, isSudoRequestRecord } from "@muzzle/protocol";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AdminEvent, type ExclavePosture } from "@muzzle/protocol";
 import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
@@ -36,6 +39,16 @@ import { SudoError, type SudoServiceDeps } from "./types";
 
 const EXCLAVE_ID = "ex_1";
 
+/**
+ * One shared on-disk key pair for the whole file, so the fixtures can pin
+ * the signer's real active kid (the mint gate refuses an unpinned kid, F47).
+ */
+const SHARED_KEYS_DB = join(mkdtempSync(join(tmpdir(), "muzzle-sudo-service-test-")), "db.sqlite");
+const PINNED_KID = ensureSudoSigningKeys({
+  dbPath: SHARED_KEYS_DB,
+  sudoSigningAlg: "ed25519",
+}).active.kid;
+
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
@@ -44,7 +57,7 @@ const LINUX_POSTURE: ExclavePosture = {
     version: "0.2.0",
     hostId: "host-1234",
     policyHash: "ph-abc123",
-    pinnedGrantKids: ["0123456789abcdef"],
+    pinnedGrantKids: [PINNED_KID],
     callerUid: 1000,
   },
 };
@@ -93,7 +106,7 @@ interface TestHarness {
 
 /** The deps bag: in-memory signer, fixed config, recorded event sinks. */
 function makeHarness(db: Database): TestHarness {
-  const signer = ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: "ed25519" });
+  const signer = ensureSudoSigningKeys({ dbPath: SHARED_KEYS_DB, sudoSigningAlg: "ed25519" });
   const config = loadConfig(
     { dbPath: ":memory:", sudoGrantTtlSec: 60, sudoDefaultTimeoutMs: 60_000 },
     {},
@@ -430,15 +443,11 @@ describe("handleSudoRequest", () => {
     expect(row.grant_expires_at).toBe(result.grantExpiresAt);
     expect(row.grant_expires_at).toBe(new Date(payload.exp * 1000).toISOString());
 
-    // One `sudo.resolved` admin event with the full audit record...
+    // One `sudo.resolved` admin event with the minimal nudge payload (F63)...
     expect(harness.broadcasts).toHaveLength(1);
     const event = harness.broadcasts[0];
     if (event === undefined) throw new Error("expected one broadcast");
-    expect(event.type).toBe("sudo.resolved");
-    if (event.type !== "sudo.resolved") throw new Error("expected a sudo.resolved event");
-    expect(event.request.id).toBe(result.requestId);
-    expect(event.request.status).toBe("approved");
-    expect(isSudoRequestRecord(event.request)).toBe(true);
+    expect(event).toEqual({ type: "sudo.resolved", id: result.requestId, status: "approved" });
 
     // ...and the expiry coordinator is re-armed for the new deadline.
     expect(harness.armedCount()).toBe(1);
@@ -457,6 +466,32 @@ describe("handleSudoRequest", () => {
     expect(error.details).toEqual({ reason: "revoked", exclaveId: EXCLAVE_ID });
 
     // Nothing was minted, persisted or announced.
+    expect(harness.broadcasts).toHaveLength(0);
+    expect(harness.armedCount()).toBe(0);
+  });
+
+  test("an executor that does not pin the active signing kid gets kid_not_pinned, not a masked mint (F47)", async () => {
+    const db = openDatabase(":memory:");
+    // A posture pinning only a stale kid: the gate's elevate check passes
+    // (some kid is pinned), but the mint must refuse.
+    insertExclave(db, EXCLAVE_ID, {
+      posture: {
+        ...LINUX_POSTURE,
+        executor: { ...LINUX_POSTURE.executor, pinnedGrantKids: ["stale-kid-0000000"] },
+      },
+    });
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "kid_not_pinned" });
+
+    // Nothing was minted, persisted or announced.
+    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
+      n: 0,
+    });
     expect(harness.broadcasts).toHaveLength(0);
     expect(harness.armedCount()).toBe(0);
   });
@@ -487,10 +522,9 @@ describe("handleSudoRequest", () => {
       ),
     );
     expect(conflict.code).toBe("bad_request");
-    expect(conflict.details).toMatchObject({
-      reason: "request_id_conflict",
-      requestId: "sr_custom",
-    });
+    // Neutral conflict (F48): the machine reason is there, the id is not echoed.
+    expect(conflict.details).toEqual({ reason: "request_id_conflict" });
+    expect(conflict.message).not.toContain("sr_custom");
     expect(harness.broadcasts).toHaveLength(1);
   });
 
@@ -520,10 +554,10 @@ describe("handleSudoRequest", () => {
       ),
     );
     expect(conflict.code).toBe("bad_request");
-    expect(conflict.details).toMatchObject({
-      reason: "request_id_conflict",
-      requestId: "sr_shared",
-    });
+    // The cross-tenant oracle is closed (F48): the foreign exclave probing
+    // "sr_shared" gets the same neutral conflict, no id echo.
+    expect(conflict.details).toEqual({ reason: "request_id_conflict" });
+    expect(conflict.message).not.toContain("sr_shared");
     // ex_2 minted nothing: one row, one broadcast, one arm.
     expect(getSudoRequestForExclave(db, "ex_2", "sr_shared")).toBeUndefined();
     expect(harness.broadcasts).toHaveLength(1);
@@ -545,10 +579,11 @@ describe("handleSudoRequest", () => {
       null,
     );
 
-    // Drive the generator: the first candidate is taken, the second is free,
-    // the third call is the jti of the retry mint.
-    const realUUID = crypto.randomUUID;
-    const sequence = ["taken", "fresh", "jti-a"];
+    // Drive the generator (F42: no pre-SELECT, so the PK violation at the
+    // insert is the collision signal): attempt 0 picks the taken id and
+    // spends a jti on the failed insert, attempt 1 picks the fresh id.
+    const realUUID = crypto.randomUUID.bind(crypto);
+    const sequence = ["taken", "jti-spent", "fresh", "jti-a"];
     let index = 0;
     crypto.randomUUID = () => {
       const next = sequence[index];
@@ -560,6 +595,7 @@ describe("handleSudoRequest", () => {
       if (result.status !== "approved") throw new Error("expected an approved result");
       expect(result.requestId).toBe("sr_fresh");
       expect(mustGetRow(db, "ex_2", "sr_fresh").exclave_id).toBe("ex_2");
+      expect(mustGetRow(db, "ex_2", "sr_fresh").jti).toBe("jti-a");
       expect(mustGetRow(db, EXCLAVE_ID, "sr_taken").exclave_id).toBe(EXCLAVE_ID);
     } finally {
       crypto.randomUUID = realUUID;
@@ -718,6 +754,47 @@ describe("handleSudoRequest idempotency", () => {
     expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
   });
 
+  test("a different timeoutMs under the same key is a mismatch, not a silent replay (F49)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const first = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ timeoutMs: 5_000 }),
+      "idem-timeout",
+    );
+    if (first.status !== "approved") throw new Error("expected an approved result");
+    expect(first.timeoutMs).toBe(5_000);
+
+    // The same key with another timeout must not ride the old grant back.
+    const mismatch = await rejectedError(
+      handleSudoRequest(
+        harness.deps,
+        EXCLAVE_ID,
+        null,
+        requestParams({ timeoutMs: 30_000 }),
+        "idem-timeout",
+      ),
+    );
+    expect(mismatch.code).toBe("bad_request");
+    expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
+
+    // The same timeout replays the very same grant.
+    const replay = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ timeoutMs: 5_000 }),
+      "idem-timeout",
+    );
+    if (replay.status !== "approved") throw new Error("expected an approved result");
+    expect(replay.grant).toEqual(first.grant);
+    expect(replay.timeoutMs).toBe(5_000);
+  });
+
   test("the profile is signed into the grant: a different profile under the same key mismatches", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
@@ -872,6 +949,30 @@ describe("handleSudoStatus", () => {
     insertExclave(db, "ex_2");
     const foreign = thrownError(() => handleSudoStatus(harness.deps, "ex_2", result.requestId));
     expect(foreign.code).toBe("not_found");
+  });
+
+  test("the lazy scrub touches only the caller's exclave rows (F50)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    insertExclave(db, "ex_2");
+    const harness = makeHarness(db);
+
+    // Both exclaves hold a grant whose deadline is already past.
+    const mine = await handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null);
+    const theirs = await handleSudoRequest(harness.deps, "ex_2", null, requestParams(), null);
+    if (mine.status !== "approved" || theirs.status !== "approved") {
+      throw new Error("expected approved results");
+    }
+    db.query(
+      "UPDATE sudo_requests SET grant_expires_at = ? WHERE grant_expires_at IS NOT NULL",
+    ).run("2026-01-01T00:00:00.000Z");
+
+    // ex_1's status read scrubs its own expired row...
+    const status = handleSudoStatus(harness.deps, EXCLAVE_ID, mine.requestId);
+    expect(status.grant).toBeNull();
+    expect(mustGetRow(db, EXCLAVE_ID, mine.requestId).grant_payload_b64).toBeNull();
+    // ...and leaves ex_2's expired blob alone.
+    expect(mustGetRow(db, "ex_2", theirs.requestId).grant_payload_b64).not.toBeNull();
   });
 });
 
@@ -1254,6 +1355,21 @@ describe("onExclaveRevoked", () => {
     ]);
     expect(harness.broadcasts).toHaveLength(0);
   });
+
+  test("the cascade is idempotent on an already-revoked exclave and never throws (F52)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    setRevokedAt(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    // The row is already revoked and the gate already closed: the cascade
+    // runs again (a crashed predecessor may have died mid-way) and answers
+    // normally instead of throwing into the revoke route.
+    onExclaveRevoked(harness.deps, EXCLAVE_ID);
+    onExclaveRevoked(harness.deps, EXCLAVE_ID);
+    expect(getExclaveSudoRow(db, EXCLAVE_ID)?.sudo_enabled).toBe(0);
+    expect(getExclaveSudoRow(db, EXCLAVE_ID)?.revoked_at).not.toBeNull();
+  });
 });
 
 describe("getSudoRotationStatus", () => {
@@ -1339,5 +1455,113 @@ describe("getSudoRotationStatus", () => {
       { id: "ex_no_posture", lastSeenAt: now, stale: false, upgraded: false },
     ]);
     expect(status.safeToRotate).toBe(false);
+  });
+});
+
+describe("structured logging (F53)", () => {
+  /** Captures console.warn lines for the duration of `fn`. */
+  function captureWarns<T>(fn: () => T): { result: T; lines: string[] } {
+    const original = console.warn;
+    const lines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      return { result: fn(), lines };
+    } finally {
+      console.warn = original;
+    }
+  }
+
+  test("a mint logs one structured line with exclaveId, requestId, jti and kid", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const original = console.warn;
+    const lines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    let result: Awaited<ReturnType<typeof handleSudoRequest>>;
+    try {
+      result = await handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null);
+    } finally {
+      console.warn = original;
+    }
+    if (result.status !== "approved") throw new Error("expected an approved result");
+    const mint = lines.filter((line) => line.startsWith("[sudo] grant minted "));
+    expect(mint).toHaveLength(1);
+    expect(JSON.parse(mint[0]?.replace("[sudo] grant minted ", "") ?? "{}")).toEqual({
+      exclaveId: EXCLAVE_ID,
+      requestId: result.requestId,
+      jti: harness.signer.verifyGrant(result.grant)?.jti,
+      kid: harness.signer.active.kid,
+    });
+  });
+
+  test("a gate refusal logs the machine reason", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, "ex_off", { sudoEnabled: 0 });
+    const harness = makeHarness(db);
+
+    const { lines } = captureWarns(() => {
+      expect(
+        handleSudoRequest(harness.deps, "ex_off", null, requestParams(), null),
+      ).rejects.toMatchObject({ code: "sudo_disabled" });
+    });
+    // The async rejection logs inside the handler; await a tick for it.
+    await handleSudoRequest(harness.deps, "ex_off", null, requestParams(), null).catch(() => {});
+    const refusal = lines.filter((line) => line.startsWith("[sudo] gate refused "));
+    expect(refusal.length).toBeGreaterThan(0);
+    expect(JSON.parse(refusal[0]?.replace("[sudo] gate refused ", "") ?? "{}")).toMatchObject({
+      exclaveId: "ex_off",
+      reason: "disabled",
+      command: "echo",
+    });
+  });
+
+  test("a revoke nudge that reaches no live socket logs pushed:false with the reason", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+    const offlineDeps: SudoServiceDeps = {
+      ...harness.deps,
+      eventPort: { sendEvent: () => null },
+    };
+
+    const { lines } = captureWarns(() => {
+      const outcome = revokeExclaveSudo(offlineDeps, EXCLAVE_ID, true);
+      expect(outcome.pushed).toBe(false);
+    });
+    const notPushed = lines.filter((line) => line.startsWith("[sudo] revoke nudge not pushed "));
+    expect(notPushed).toHaveLength(1);
+    expect(
+      JSON.parse(notPushed[0]?.replace("[sudo] revoke nudge not pushed ", "") ?? "{}"),
+    ).toEqual({
+      exclaveId: EXCLAVE_ID,
+      reason: "operator_revoked",
+    });
+  });
+
+  test("a cascade exception logs the exclaveId instead of throwing", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+    const brokenDb = Object.create(db) as Database;
+    brokenDb.transaction = () => {
+      throw new Error("disk gone");
+    };
+    const brokenDeps: SudoServiceDeps = { ...harness.deps, db: brokenDb };
+
+    const { lines } = captureWarns(() => {
+      onExclaveRevoked(brokenDeps, EXCLAVE_ID); // must not throw
+    });
+    const failed = lines.filter((line) => line.startsWith("[sudo] 4403 cascade failed "));
+    expect(failed).toHaveLength(1);
+    expect(JSON.parse(failed[0]?.replace("[sudo] 4403 cascade failed ", "") ?? "{}")).toEqual({
+      exclaveId: EXCLAVE_ID,
+      error: "disk gone",
+    });
   });
 });

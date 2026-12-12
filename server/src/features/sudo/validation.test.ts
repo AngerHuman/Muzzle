@@ -405,14 +405,24 @@ describe("parseRequestsQuery", () => {
     }
   });
 
-  test("limit is 1..1000 and an out-of-range value is a bad_request, not a default", () => {
+  test("limit is 1..200 (the page cap doubles as the payload cap, F63) and an out-of-range value is a bad_request, not a default", () => {
     expect(parseRequestsQuery(new URLSearchParams("limit=1")).limit).toBe(1);
-    expect(parseRequestsQuery(new URLSearchParams("limit=1000")).limit).toBe(1000);
+    expect(parseRequestsQuery(new URLSearchParams("limit=200")).limit).toBe(200);
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=0")), "limit");
-    expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=1001")), "limit");
+    expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=201")), "limit");
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=10.5")), "limit");
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=abc")), "limit");
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("status=zombie")), "status");
+  });
+
+  test("requestId is the detail-read param: bounded, anything else is a named bad_request (F63)", () => {
+    expect(parseRequestsQuery(new URLSearchParams("requestId=sr_1")).requestId).toBe("sr_1");
+    expect(parseRequestsQuery(new URLSearchParams("")).requestId).toBeUndefined();
+    expect(parseRequestsQuery(new URLSearchParams("requestId=")).requestId).toBeUndefined();
+    expectSudoError(
+      () => parseRequestsQuery(new URLSearchParams(`requestId=${"x".repeat(129)}`)),
+      "requestId",
+    );
   });
 });
 

@@ -68,6 +68,38 @@ describe("hub admin channel failures", () => {
     }
   });
 
+  test("an oversized broadcast event is dropped with a log, not sent — no size-induced eviction (F63)", () => {
+    const hub = makeHub();
+    const original = console.warn;
+    const lines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      const channel = new FakeAdminChannel();
+      hub.subscribe(channel);
+      channel.frames = [];
+
+      // A payload beyond the admin frame cap: `send` would answer false on a
+      // real socket and evict the channel; the guard drops it first.
+      // The minimal sudo.resolved nudge is small and goes through...
+      hub.broadcast({ type: "sudo.resolved", id: "sr_1", status: "approved" });
+      // ...but a payload beyond the admin frame cap is dropped, not sent.
+      hub.broadcast({ type: "exclave.deleted", exclaveId: "x".repeat(70_000) } as never);
+
+      expect(channel.types()).toEqual(["sudo.resolved"]);
+      expect(channel.closed).toBeNull();
+      expect(lines.some((line) => line.startsWith("[admin] dropping oversized"))).toBe(true);
+
+      // A small event still goes through on the same channel afterwards.
+      hub.broadcast({ type: "exclave.deleted", exclaveId: "ex_1" });
+      expect(channel.types()).toEqual(["sudo.resolved", "exclave.deleted"]);
+    } finally {
+      console.warn = original;
+      hub.shutdown();
+    }
+  });
+
   test("requests after an eviction are answered, not swallowed", () => {
     const hub = makeHub();
     try {

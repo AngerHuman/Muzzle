@@ -6,7 +6,7 @@
  */
 export { createExpiryCoordinator } from "./expiry";
 export { createSudoOpsHandler } from "./ops";
-export { pruneSudoRequests } from "./repository";
+export { pruneSudoRequests, reconcileRevokedSudoGates } from "./repository";
 export { registerSudoRoutes } from "./routes";
 export { isExclaveSudoReady, onExclaveRevoked } from "./service";
 export { ensureSudoSigningKeys, verifyGrantSignature } from "./signing";

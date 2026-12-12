@@ -51,12 +51,14 @@ export type {
   ExclaveSudoState,
   SudoGrantAlg,
   SudoPolicy,
+  SudoRequestListItem,
   SudoRequestRecord,
   SudoRequestStatus,
 } from "@muzzle/protocol/sudo";
 export {
   canPostureElevate,
   isExclaveSudoState,
+  isSudoRequestListItem,
   isSudoRequestRecord,
   isValidPosture,
   SUDO_REQUEST_STATUSES,

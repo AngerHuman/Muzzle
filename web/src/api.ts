@@ -395,6 +395,8 @@ export interface SudoRequestsQuery {
   /** Exclusive opaque cursor: a previous page's `nextBefore`, sent verbatim. */
   before?: string;
   limit?: number;
+  /** Detail read: one full record (with the complete argv) for this id. */
+  requestId?: string;
 }
 
 /**
@@ -409,6 +411,7 @@ export function listSudoRequests(query: SudoRequestsQuery = {}): Promise<SudoReq
   if (query.status) params.set("status", query.status);
   if (query.before) params.set("before", query.before);
   if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.requestId) params.set("requestId", query.requestId);
   const qs = params.toString();
   return request<SudoRequestsResponse>(
     qs === "" ? "/api/sudo/requests" : `/api/sudo/requests?${qs}`,
