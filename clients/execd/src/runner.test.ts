@@ -590,7 +590,9 @@ describe("Executor.exec", () => {
       execPath: sh.execPath,
       binarySha256: sha256Of(sh.execPath),
       argv: ["-c", "head -c 200000 /dev/zero"],
-      maxOutputBytes: 4_096,
+      // The Hub mints its 1 MiB default; the narrow profile must clamp it,
+      // not refuse the grant (regression for the Phase 3 planning P0).
+      maxOutputBytes: 1_048_576,
     });
 
     const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
