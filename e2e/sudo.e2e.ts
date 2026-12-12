@@ -12,6 +12,8 @@ import { type BuiltExclave, E2eServer } from "./helpers/server";
  *
  * - A1 always runs: a compiled client with no `muzzle-execd` must degrade to
  *   `sudo_disabled`/`executor.available=false` while secrets keep working.
+ *   Its Linux-only assertions (the os attestation, the `sudo_exec` tool) are
+ *   guarded by `process.platform` — the tool does not exist elsewhere (F88).
  * - The real-root suite runs only where `sudo -n true` works. It starts the
  *   *compiled* `muzzle-execd` as root with real `0644 root:root` config, so
  *   `SO_PEERCRED`, the `0750`/`0660` socket, grant verification and the
@@ -137,12 +139,15 @@ describe("A1: unprivileged client without muzzle-execd", () => {
     });
 
     const record = await server.exclave(built.exclaveId);
-    expect(record.sudo?.posture?.os).toBe("linux");
+    // F88: the os attestation and the `sudo_exec` tool are Linux-only — the
+    // tool is absent from `tools/list` on every other platform.
+    if (process.platform === "linux") {
+      expect(record.sudo?.posture?.os).toBe("linux");
+      const tools = await client.toolsList();
+      expect(tools.map((tool) => tool.name)).toContain("sudo_exec");
+    }
     expect(record.sudo?.posture?.executor.available).toBe(false);
     expect(record.sudo?.enabled).toBe(false);
-
-    const tools = await client.toolsList();
-    expect(tools.map((tool) => tool.name)).toContain("sudo_exec");
 
     const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
       method: "PATCH",
@@ -152,9 +157,13 @@ describe("A1: unprivileged client without muzzle-execd", () => {
   });
 
   test("sudo_exec refuses locally; secrets keep working", async () => {
-    await expect(
-      client.callTool("sudo_exec", { command: "uname", args: ["-a"], reason: "e2e" }),
-    ).rejects.toThrow(/sudo_disabled|execd_unavailable/);
+    // F88: `sudo_exec` only exists on Linux; elsewhere the call would fail
+    // with "Tool sudo_exec not found" before the gate is ever consulted.
+    if (process.platform === "linux") {
+      await expect(
+        client.callTool("sudo_exec", { command: "uname", args: ["-a"], reason: "e2e" }),
+      ).rejects.toThrow(/sudo_disabled|execd_unavailable/);
+    }
 
     const text = await client.callTool("get_plain_secret", { key: "e2e_plain" });
     expect(text).toBe("plain");
