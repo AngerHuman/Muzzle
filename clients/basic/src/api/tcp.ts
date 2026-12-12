@@ -1,7 +1,22 @@
+import type {
+  SudoDecisionEventPayload,
+  SudoGrantEnvelope,
+  SudoReportParams,
+  SudoRequestParams,
+  SudoRequestResult,
+  SudoRevokeEventPayload,
+  SudoStatusResult,
+} from "@muzzle/protocol/sudo";
+import { SUDO_DECISIONS, SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
-import type { ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
+import type {
+  ExclaveEvent,
+  ExclaveOpAnswer,
+  ExclaveSession,
+  ExclaveSessionStateChange,
+} from "../exclave/session";
 import {
   Api,
   assertValidField,
@@ -9,6 +24,7 @@ import {
   type SecretSummary,
   type SecretSummaryList,
 } from ".";
+import { SudoDecisionCorrelator } from "./sudo-correlation";
 
 /**
  * Secrets ops over the live exclave TCP session (`docs/design/muzzle-tunnel.md`,
@@ -36,6 +52,8 @@ export class TcpApi extends Api {
   private nextOpId = 1;
   private readonly pending = new Map<number, PendingOp>();
   private readonly timeoutMs: number;
+  private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
+  private readonly correlator = new SudoDecisionCorrelator();
 
   constructor(
     config: Config,
@@ -46,11 +64,17 @@ export class TcpApi extends Api {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
 
     session.onMessage((answer) => this.handleOpAnswer(answer));
+    session.onEvent((event) => this.handleEvent(event));
     session.onStateChange((change) => {
       if (change.state === "ready") return;
       const reason =
         change.closeCode !== undefined ? `close ${change.closeCode}` : `state=${change.state}`;
       this.rejectAll(`muzzle: exclave session lost (${reason})`);
+      // A transient drop is not a revoke: revokeListeners stay silent (no
+      // revokeEpoch here either) — the running execd command is governed by
+      // its timeout/cancel, and `sudo.status` recovery re-reads the grant
+      // after the reconnect. Only the waiters die, fail-closed.
+      this.correlator.rejectAll("muzzle: exclave session lost");
     });
   }
 
@@ -96,9 +120,79 @@ export class TcpApi extends Api {
     return readValue(result, "secrets.inject");
   }
 
+  // --- sudo gate ----------------------------------------------------------------
+
+  sudoEnabled(): boolean {
+    return this.session.sudoEnabled();
+  }
+
+  onSudoRevoke(listener: (event: SudoRevokeEventPayload) => void): () => void {
+    this.revokeListeners.add(listener);
+    return () => {
+      this.revokeListeners.delete(listener);
+    };
+  }
+
+  async sudoRequest(params: SudoRequestParams, idempotencyKey: string): Promise<SudoRequestResult> {
+    // Fast local refuse: the live READY said sudo is off (or the drop killed
+    // the flag). The server validates the strict limits; this is a cheap trip.
+    if (!this.session.sudoEnabled()) {
+      throw new Error("muzzle: sudo_disabled: sudo is not enabled for this exclave");
+    }
+    if (!isValidSudoRequestParams(params)) {
+      throw new Error("muzzle: bad_request: invalid sudo.request params");
+    }
+    const result = await this.request("sudo.request", { ...params }, { idempotencyKey });
+    return parseSudoRequestResult(result);
+  }
+
+  async sudoStatus(requestId: string): Promise<SudoStatusResult> {
+    const result = await this.request("sudo.status", { requestId });
+    return parseSudoStatusResult(result);
+  }
+
+  /**
+   * The audit half of the lifecycle. The result is irrelevant (void); errors
+   * propagate verbatim — the tool catches and logs them so a broken report
+   * never breaks the command answer.
+   */
+  async sudoReport(params: SudoReportParams): Promise<void> {
+    await this.request("sudo.report", { ...params });
+  }
+
+  async waitForReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (this.session.isReady()) return true;
+    if (signal?.aborted === true) return false;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ready: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(ready);
+      };
+      // `onStateChange` has no unsubscribe: the settled flag makes a late
+      // transition inert instead of leaking state into a second resolve.
+      const onStateChange = (change: ExclaveSessionStateChange): void => {
+        if (change.state === "ready") finish(true);
+        else if (change.state === "terminal" || change.state === "closed") finish(false);
+      };
+      const onAbort = (): void => finish(false);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      // Never keep the process alive just to time a reconnect wait.
+      timer.unref?.();
+      this.session.onStateChange(onStateChange);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      // Close the window between the early check and listener registration.
+      if (signal?.aborted === true) finish(false);
+    });
+  }
+
   private request(
     method: string,
     params: Record<string, unknown>,
+    options?: { idempotencyKey?: string },
   ): Promise<Record<string, unknown>> {
     const state = this.session.state();
     if (state !== "ready") {
@@ -122,7 +216,13 @@ export class TcpApi extends Api {
     const opId = this.nextOpId;
     this.nextOpId = opId >= MAX_OP_ID ? 1 : opId + 1;
 
-    const op = Op.build({ opId, method, params, deadlineMs: this.timeoutMs });
+    const op = Op.build({
+      opId,
+      method,
+      params,
+      deadlineMs: this.timeoutMs,
+      ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    });
     // Encode once here: the wire bytes prove the op is schema-valid before it
     // ever reaches the tunnel (the tunnel re-encodes on send), and the frame
     // size is measured from them so an oversized op is denied with the
@@ -188,6 +288,28 @@ export class TcpApi extends Api {
     op.reject(new Error(formatServerError(answer)));
   }
 
+  /**
+   * The hub's event plane (Phase 0): `sudo.revoke` wipes the grants (and may
+   * kill the in-flight run), `sudo.decision` is the TODO-approve nudge. A
+   * malformed payload or an unknown kind is ignored — deny-by-default.
+   */
+  private handleEvent(event: ExclaveEvent): void {
+    if (event.kind === "sudo.revoke") {
+      if (!isRevokePayload(event.payload)) return;
+      this.correlator.rejectAll(`muzzle: sudo_revoked: ${event.payload.reason}`);
+      // Snapshot the set: a listener may unsubscribe itself mid-walk.
+      for (const listener of Array.from(this.revokeListeners)) {
+        listener(event.payload);
+      }
+      return;
+    }
+
+    if (event.kind === "sudo.decision") {
+      if (!isDecisionPayload(event.payload)) return;
+      this.correlator.resolve(event.payload);
+    }
+  }
+
   private rejectAll(reason: string): void {
     for (const [opId, op] of Array.from(this.pending)) {
       this.pending.delete(opId);
@@ -229,4 +351,102 @@ function isSecretSummary(value: unknown): value is SecretSummary {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T =>
+  typeof value === "string" && (values as readonly string[]).includes(value);
+
+const isNullableString = (value: unknown): value is string | null =>
+  value === null || typeof value === "string";
+
+// --- sudo param and result validation -----------------------------------------
+
+function isGrantEnvelope(value: unknown): value is SudoGrantEnvelope {
+  return (
+    isRecord(value) && typeof value.payloadB64 === "string" && typeof value.sigB64 === "string"
+  );
+}
+
+/**
+ * The light pre-flight trip on `sudo.request` params: wrong shapes and empty
+ * strings die here, the strict limits (`SUDO_REQUEST_LIMITS`) stay the
+ * server's job.
+ */
+function isValidSudoRequestParams(params: SudoRequestParams): boolean {
+  const nonEmpty = (value: string): boolean => value.length > 0;
+  return (
+    nonEmpty(params.command) &&
+    nonEmpty(params.execPath) &&
+    nonEmpty(params.binarySha256) &&
+    nonEmpty(params.hostId) &&
+    nonEmpty(params.cwd) &&
+    nonEmpty(params.reason) &&
+    Number.isSafeInteger(params.callerUid) &&
+    params.callerUid >= 1 &&
+    (params.args === undefined ||
+      (Array.isArray(params.args) && params.args.every((arg) => typeof arg === "string"))) &&
+    (params.profile === undefined || typeof params.profile === "string") &&
+    (params.timeoutMs === undefined ||
+      (Number.isInteger(params.timeoutMs) && params.timeoutMs > 0)) &&
+    (params.requestId === undefined || typeof params.requestId === "string")
+  );
+}
+
+function parseSudoRequestResult(result: Record<string, unknown>): SudoRequestResult {
+  if (result.status === "approved") {
+    const grant = result.grant;
+    if (
+      typeof result.requestId !== "string" ||
+      !isGrantEnvelope(grant) ||
+      !(typeof result.timeoutMs === "number" && result.timeoutMs > 0) ||
+      typeof result.grantExpiresAt !== "string"
+    ) {
+      throw new Error("muzzle: sudo.request returned a malformed result");
+    }
+    return {
+      status: "approved",
+      requestId: result.requestId,
+      grant,
+      timeoutMs: result.timeoutMs,
+      grantExpiresAt: result.grantExpiresAt,
+    };
+  }
+  if (result.status === "pending") {
+    if (typeof result.requestId !== "string" || typeof result.expiresAt !== "string") {
+      throw new Error("muzzle: sudo.request returned a malformed result");
+    }
+    return { status: "pending", requestId: result.requestId, expiresAt: result.expiresAt };
+  }
+  throw new Error("muzzle: sudo.request returned a malformed result");
+}
+
+function parseSudoStatusResult(result: Record<string, unknown>): SudoStatusResult {
+  const { requestId, status, grant, timeoutMs, grantExpiresAt, expiresAt, reported } = result;
+  const malformed = new Error("muzzle: sudo.status returned a malformed result");
+  if (typeof requestId !== "string") throw malformed;
+  if (!isOneOf(SUDO_REQUEST_STATUSES, status)) throw malformed;
+  if (grant !== null && !isGrantEnvelope(grant)) throw malformed;
+  if (timeoutMs !== null && !(typeof timeoutMs === "number" && timeoutMs > 0)) throw malformed;
+  if (!isNullableString(grantExpiresAt)) throw malformed;
+  if (!isNullableString(expiresAt)) throw malformed;
+  if (typeof reported !== "boolean") throw malformed;
+  return { requestId, status, grant, timeoutMs, grantExpiresAt, expiresAt, reported };
+}
+
+// --- event payload guards --------------------------------------------------------
+
+function isRevokePayload(value: unknown): value is SudoRevokeEventPayload {
+  return (
+    isRecord(value) &&
+    isOneOf(SUDO_REVOKE_REASONS, value.reason) &&
+    typeof value.killInFlight === "boolean"
+  );
+}
+
+function isDecisionPayload(value: unknown): value is SudoDecisionEventPayload {
+  return (
+    isRecord(value) &&
+    typeof value.requestId === "string" &&
+    isOneOf(SUDO_DECISIONS, value.decision)
+  );
 }

@@ -24,6 +24,7 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
+import { createExecdClient } from "../clients/basic/src/execd/client";
 
 interface Args {
   socket: string;
@@ -298,6 +299,42 @@ async function main(): Promise<void> {
   socket.destroy();
   execSocket.destroy();
   cancelSocket.destroy();
+
+  // Phase 3 wire compatibility: the shipped clients/basic client against the
+  // real root executor (not a fake server).
+  const execd = createExecdClient({ socketPath: args.socket });
+  const probed = await execd.probe();
+  expect(probed !== null, "ExecdClient.probe returned null");
+  expect(probed?.hostId === args.hostId, `probe host ${probed?.hostId}`);
+  const planned = await execd.prepare({
+    command: "uname",
+    args: ["-a"],
+    cwd: "/",
+    profile: args.profile,
+  });
+  const clientNow = Math.floor(Date.now() / 1000);
+  const clientGrant = signGrant(args, {
+    jti: randomUUID(),
+    requestId: `sr_smoke_client_${clientNow}`,
+    exclaveId: args.exclaveId,
+    hostId: args.hostId,
+    callerUid: args.uid,
+    profile: args.profile,
+    execPath: planned.execPath,
+    binarySha256: planned.binarySha256,
+    argv: planned.argv,
+    cwd: planned.cwd,
+    runAsUid: args.runAsUid,
+    runAsGid: args.runAsGid,
+    timeoutMs: Math.min(10_000, planned.maxTimeoutMs),
+    maxOutputBytes: Math.min(65_536, planned.maxOutputBytes),
+    iat: clientNow,
+    exp: clientNow + 30,
+  });
+  const clientResult = await execd.exec(clientGrant, 10_000);
+  expect(clientResult.stdout.includes("Linux"), "ExecdClient exec stdout");
+  console.log(`ok clients/basic execd client: ${planned.execPath}`);
+
   console.log("SMOKE PASS");
 }
 

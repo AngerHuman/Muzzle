@@ -1,0 +1,559 @@
+import { describe, expect, test } from "bun:test";
+import type {
+  ExecdExecResult,
+  ExecdPrepareParams,
+  ExecdPrepareResult,
+  ExecdProbeResult,
+} from "@muzzle/protocol/execd";
+import type {
+  SudoGrantEnvelope,
+  SudoReportParams,
+  SudoRequestParams,
+  SudoRequestResult,
+  SudoRevokeEventPayload,
+  SudoStatusResult,
+} from "@muzzle/protocol/sudo";
+import { Api, type SecretSummaryList } from "../api";
+import { type ExecdClient, ExecdError } from "../execd/client";
+import { SudoExecTool } from "./sudo";
+
+// --- fakes ----------------------------------------------------------------------------
+
+function makeConfig() {
+  return {
+    baseUrl: "http://mock",
+    tcpPort: 8443,
+    clientCert: "mock-cert",
+    clientKey: "mock-key",
+    serverCert: "mock-server-cert",
+    serverCerts: ["mock-server-cert"],
+    execdSocketPath: "/run/muzzle/exec.sock",
+  };
+}
+
+class FakeApi extends Api {
+  enabled = true;
+  requestResult: SudoRequestResult;
+  requestError?: Error;
+  /** Runs right before `sudoRequest` answers — the hook for mid-flight revokes. */
+  onRequest?: () => void;
+  statusResult: SudoStatusResult;
+  reportError?: Error;
+  ready = true;
+
+  readonly requestCalls: { params: SudoRequestParams; idempotencyKey: string }[] = [];
+  readonly statusCalls: string[] = [];
+  readonly reportCalls: SudoReportParams[] = [];
+  readonly readyCalls: number[] = [];
+  private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
+
+  constructor(grant: SudoGrantEnvelope) {
+    super(makeConfig());
+    this.requestResult = {
+      status: "approved",
+      requestId: "sr_test",
+      grant,
+      timeoutMs: 30_000,
+      grantExpiresAt: "2026-01-01T00:01:00Z",
+    };
+    this.statusResult = {
+      requestId: "sr_test",
+      status: "approved",
+      grant,
+      timeoutMs: 30_000,
+      grantExpiresAt: "2026-01-01T00:01:00Z",
+      expiresAt: null,
+      reported: false,
+    };
+  }
+
+  async get(): Promise<string> {
+    throw new Error("muzzle: not wired");
+  }
+  async list(): Promise<SecretSummaryList> {
+    throw new Error("muzzle: not wired");
+  }
+  async getForInject(): Promise<string> {
+    throw new Error("muzzle: not wired");
+  }
+
+  async sudoRequest(params: SudoRequestParams, idempotencyKey: string): Promise<SudoRequestResult> {
+    this.requestCalls.push({ params, idempotencyKey });
+    this.onRequest?.();
+    if (this.requestError !== undefined) throw this.requestError;
+    return this.requestResult;
+  }
+
+  async sudoStatus(requestId: string): Promise<SudoStatusResult> {
+    this.statusCalls.push(requestId);
+    return this.statusResult;
+  }
+
+  async sudoReport(params: SudoReportParams): Promise<void> {
+    this.reportCalls.push(params);
+    if (this.reportError !== undefined) throw this.reportError;
+  }
+
+  onSudoRevoke(listener: (event: SudoRevokeEventPayload) => void): () => void {
+    this.revokeListeners.add(listener);
+    return () => {
+      this.revokeListeners.delete(listener);
+    };
+  }
+
+  sudoEnabled(): boolean {
+    return this.enabled;
+  }
+
+  async waitForReady(timeoutMs: number, _signal?: AbortSignal): Promise<boolean> {
+    this.readyCalls.push(timeoutMs);
+    return this.ready;
+  }
+
+  emitRevoke(event: SudoRevokeEventPayload): void {
+    for (const listener of Array.from(this.revokeListeners)) listener(event);
+  }
+}
+
+class FakeExecd implements ExecdClient {
+  readonly prepareCalls: ExecdPrepareParams[] = [];
+  prepareResult: ExecdPrepareResult;
+  prepareError?: Error;
+
+  readonly execCalls: { grant: SudoGrantEnvelope; timeoutMs: number }[] = [];
+  execResult: ExecdExecResult;
+  /** When set, `exec` delegates to it — the hook for deferred/parked runs. */
+  execHandler?: (grant: SudoGrantEnvelope, timeoutMs: number) => Promise<ExecdExecResult>;
+
+  readonly cancelCalls: { jti: string; reason?: string }[] = [];
+  probeResult: ExecdProbeResult | null = null;
+
+  constructor(prepareResult: ExecdPrepareResult, execResult: ExecdExecResult) {
+    this.prepareResult = prepareResult;
+    this.execResult = execResult;
+  }
+
+  async probe(): Promise<ExecdProbeResult | null> {
+    return this.probeResult;
+  }
+
+  async prepare(input: ExecdPrepareParams, _signal?: AbortSignal): Promise<ExecdPrepareResult> {
+    this.prepareCalls.push(input);
+    if (this.prepareError !== undefined) throw this.prepareError;
+    return this.prepareResult;
+  }
+
+  async exec(
+    grant: SudoGrantEnvelope,
+    timeoutMs: number,
+    _signal?: AbortSignal,
+  ): Promise<ExecdExecResult> {
+    this.execCalls.push({ grant, timeoutMs });
+    if (this.execHandler !== undefined) return this.execHandler(grant, timeoutMs);
+    return this.execResult;
+  }
+
+  async cancel(jti: string, reason?: string): Promise<boolean> {
+    this.cancelCalls.push({ jti, reason });
+    return true;
+  }
+}
+
+// --- fixtures ---------------------------------------------------------------------------
+
+function makeGrant(jti: string): SudoGrantEnvelope {
+  const payload = {
+    v: 1,
+    kid: "kid_test",
+    alg: "ed25519",
+    jti,
+    requestId: "sr_test",
+    exclaveId: "ex_test",
+    hostId: "host_test",
+    callerUid: 1000,
+    profile: "readonly",
+    execPath: "/usr/bin/id",
+    binarySha256: "ab".repeat(32),
+    argv: ["id", "-u"],
+    cwd: "/tmp",
+    runAsUid: 0,
+    runAsGid: 0,
+    timeoutMs: 30_000,
+    maxOutputBytes: 1_048_576,
+    iat: 0,
+    exp: 60,
+  };
+  return {
+    payloadB64: Buffer.from(JSON.stringify(payload)).toString("base64url"),
+    sigB64: Buffer.from("test-signature").toString("base64url"),
+  };
+}
+
+function makePrepareResult(overrides?: Partial<ExecdPrepareResult>): ExecdPrepareResult {
+  return {
+    hostId: "host_test",
+    callerUid: 1000,
+    profile: "readonly",
+    command: "id",
+    execPath: "/usr/bin/id",
+    binarySha256: "ab".repeat(32),
+    argv: ["id", "-u"],
+    cwd: "/tmp",
+    maxTimeoutMs: 30_000,
+    maxOutputBytes: 1_048_576,
+    ...overrides,
+  };
+}
+
+function makeExecResult(overrides?: Partial<ExecdExecResult>): ExecdExecResult {
+  return {
+    jti: "jti_1",
+    requestId: "sr_test",
+    exitCode: 0,
+    signal: null,
+    durationMs: 42,
+    stdout: "uid=0(root)\n",
+    stderr: "",
+    stdoutBytes: 12,
+    stderrBytes: 0,
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    outputSha256: "cd".repeat(32),
+    ...overrides,
+  };
+}
+
+const VALID_INPUT = {
+  command: "id",
+  args: ["-u"],
+  cwd: "/tmp",
+  profile: "readonly",
+  reason: "check",
+};
+
+/** Builds a full harness: fake Api + fake execd + the tool under test. */
+function harness(options?: {
+  prepare?: Partial<ExecdPrepareResult>;
+  exec?: Partial<ExecdExecResult>;
+  grant?: SudoGrantEnvelope;
+}) {
+  const grant = options?.grant ?? makeGrant("jti_1");
+  const api = new FakeApi(grant);
+  const execd = new FakeExecd(makePrepareResult(options?.prepare), makeExecResult(options?.exec));
+  const tool = new SudoExecTool(api, execd);
+  return { api, execd, tool };
+}
+
+// --- tests --------------------------------------------------------------------------------
+
+describe("SudoExecTool", () => {
+  test("happy path: prepare → sudo.request(approved) → exec → sudo.report", async () => {
+    const { api, execd, tool } = harness();
+
+    const result = await tool.execute(VALID_INPUT);
+
+    // The prepared facts ride the request; requestId doubles as idempotency key.
+    const call = api.requestCalls[0];
+    expect(call).toBeDefined();
+    expect(call?.params.requestId).toBe(call?.idempotencyKey);
+    expect(call?.idempotencyKey).toMatch(/^sr_/);
+    expect(call?.params.command).toBe("id");
+    expect(call?.params.execPath).toBe("/usr/bin/id");
+    expect(call?.params.binarySha256).toBe("ab".repeat(32));
+    expect(call?.params.hostId).toBe("host_test");
+    expect(call?.params.callerUid).toBe(1000);
+    expect(call?.params.profile).toBe("readonly");
+    expect(call?.params.args).toEqual(["id", "-u"]);
+    expect(call?.params.cwd).toBe("/tmp");
+    expect(call?.params.reason).toBe("check");
+    expect(call?.params.timeoutMs).toBe(30_000);
+
+    // The exec ran once under the granted envelope; the result is the exec's.
+    expect(execd.execCalls).toHaveLength(1);
+    expect(result).toEqual({
+      exitCode: 0,
+      signal: null,
+      durationMs: 42,
+      stdout: "uid=0(root)\n",
+      stderr: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    });
+
+    // The audit row carries the jti and the byte accounting — never the output.
+    expect(api.reportCalls).toHaveLength(1);
+    const report = api.reportCalls[0];
+    expect(report?.requestId).toBe(call?.idempotencyKey);
+    expect(report?.jti).toBe("jti_1");
+    expect(report?.exitCode).toBe(0);
+    expect(report?.signal).toBeNull();
+    expect(report?.durationMs).toBe(42);
+    expect(report?.stdoutBytes).toBe(12);
+    expect(report?.stderrBytes).toBe(0);
+    expect(report?.truncated).toBe(false);
+    expect(report?.outputSha256).toBe("cd".repeat(32));
+    expect(tool.inFlightCount).toBe(0);
+  });
+
+  test("sudo_enabled=false refuses locally without touching the executor", async () => {
+    const { api, execd, tool } = harness();
+    api.enabled = false;
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow(
+      "muzzle: sudo_disabled: sudo is not enabled for this exclave",
+    );
+    expect(execd.prepareCalls).toHaveLength(0);
+    expect(execd.execCalls).toHaveLength(0);
+    expect(api.requestCalls).toHaveLength(0);
+  });
+
+  test("an executor policy denial passes through without a Hub round-trip", async () => {
+    const { api, execd, tool } = harness();
+    const denial = new ExecdError(
+      "policy_denied",
+      "muzzle: execd: policy_denied: id not allowed",
+      false,
+    );
+    execd.prepareError = denial;
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toBe(denial);
+    expect(api.requestCalls).toHaveLength(0);
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("a revoke between prepare and sudo.request refuses the exec (Race B)", async () => {
+    const { api, execd, tool } = harness();
+    // The revoke lands while the Hub round-trip is in flight.
+    api.onRequest = () => api.emitRevoke({ reason: "operator_revoked", killInFlight: false });
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow(
+      "muzzle: sudo_denied: access revoked before the command started",
+    );
+    expect(execd.execCalls).toHaveLength(0);
+    expect(api.reportCalls).toHaveLength(0);
+  });
+
+  test("a killInFlight revoke during exec cancels the jti; a soft revoke does not", async () => {
+    // killInFlight: true → execd.cancel(jti, reason).
+    {
+      const { api, execd, tool } = harness();
+      const started = Promise.withResolvers<void>();
+      const done = Promise.withResolvers<ExecdExecResult>();
+      execd.execHandler = () => {
+        started.resolve();
+        return done.promise;
+      };
+
+      const running = tool.execute(VALID_INPUT);
+      await started.promise;
+      expect(tool.inFlightCount).toBe(1);
+      api.emitRevoke({ reason: "operator_revoked", killInFlight: true });
+      done.resolve(makeExecResult());
+      await running;
+
+      expect(execd.cancelCalls).toEqual([{ jti: "jti_1", reason: "operator_revoked" }]);
+      expect(tool.inFlightCount).toBe(0);
+    }
+
+    // killInFlight: false → the epoch bumps, but nothing is cancelled.
+    {
+      const { api, execd, tool } = harness();
+      const started = Promise.withResolvers<void>();
+      const done = Promise.withResolvers<ExecdExecResult>();
+      execd.execHandler = () => {
+        started.resolve();
+        return done.promise;
+      };
+
+      const running = tool.execute(VALID_INPUT);
+      await started.promise;
+      api.emitRevoke({ reason: "policy_disabled", killInFlight: false });
+      done.resolve(makeExecResult());
+      const result = await running;
+
+      expect(execd.cancelCalls).toHaveLength(0);
+      // A revoke during the exec does not poison the finished run.
+      expect(result).toMatchObject({ exitCode: 0 });
+    }
+  });
+
+  test("an aborted signal cancels before prepare", async () => {
+    const { api, execd, tool } = harness();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(tool.execute(VALID_INPUT, controller.signal)).rejects.toThrow(
+      "muzzle: sudo_denied: cancelled before execution",
+    );
+    expect(execd.prepareCalls).toHaveLength(0);
+    expect(api.requestCalls).toHaveLength(0);
+  });
+
+  test("a lost session recovers through sudo.status with the same grant", async () => {
+    const grant = makeGrant("jti_1");
+    const { api, execd, tool } = harness({ grant });
+    api.requestError = new Error("muzzle: exclave session lost (close 4408)");
+
+    const result = await tool.execute(VALID_INPUT);
+
+    // One request attempt, one recovery read, one exec, one report.
+    expect(api.requestCalls).toHaveLength(1);
+    expect(api.readyCalls).toEqual([10_000]);
+    expect(api.statusCalls).toHaveLength(1);
+    expect(execd.execCalls).toHaveLength(1);
+    // The recovery grant is the status grant — no re-mint, no second request.
+    expect(execd.execCalls[0]?.grant).toBe(grant);
+    expect(api.reportCalls).toHaveLength(1);
+    expect(result).toMatchObject({ exitCode: 0 });
+  });
+
+  test("recovery fails when the session does not come back", async () => {
+    const { api, execd, tool } = harness();
+    api.requestError = new Error("muzzle: exclave session lost (close 4408)");
+    api.ready = false;
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow("muzzle: sudo_recovery_failed");
+    expect(api.statusCalls).toHaveLength(0);
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("recovery fails when sudo.status has no approved grant", async () => {
+    const { api, execd, tool } = harness();
+    api.requestError = new Error("muzzle: op sudo.request timed out after 10000ms");
+    // The row aged out during the outage: an enum status without a grant.
+    api.statusResult = {
+      requestId: "sr_test",
+      status: "expired",
+      grant: null,
+      timeoutMs: null,
+      grantExpiresAt: null,
+      expiresAt: null,
+      reported: false,
+    };
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow("muzzle: sudo_recovery_failed");
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("an op timeout without a matching status still recovers the grant", async () => {
+    const { api, execd, tool } = harness();
+    api.requestError = new Error("muzzle: op sudo.request timed out after 10000ms");
+
+    await tool.execute(VALID_INPUT);
+    expect(execd.execCalls).toHaveLength(1);
+  });
+
+  test("a pending request refuses instead of waiting (not available in v1)", async () => {
+    const { api, execd, tool } = harness();
+    api.requestResult = {
+      status: "pending",
+      requestId: "sr_test",
+      expiresAt: "2026-01-01T00:01:00Z",
+    };
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow("muzzle: sudo_pending");
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("a malformed grant payload refuses before the exec", async () => {
+    const { api, execd, tool } = harness({ grant: { payloadB64: "not-json", sigB64: "x" } });
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow(
+      "muzzle: sudo_denied: grant is malformed",
+    );
+    // The Hub approved and the grant was spent — the executor never saw it.
+    expect(api.requestCalls).toHaveLength(1);
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("timeoutMs is clamped into the profile budget; absent means the profile cap", async () => {
+    // Input over the profile cap: the clamp wins, both on the request and on
+    // the exec the grant carries.
+    {
+      const { api, execd, tool } = harness();
+      await tool.execute({ ...VALID_INPUT, timeoutMs: 120_000 });
+      expect(api.requestCalls[0]?.params.timeoutMs).toBe(30_000);
+      expect(execd.execCalls[0]?.timeoutMs).toBe(30_000);
+    }
+
+    // Absent input: the profile's maxTimeoutMs is the budget.
+    {
+      const { api, execd, tool } = harness();
+      await tool.execute(VALID_INPUT);
+      expect(api.requestCalls[0]?.params.timeoutMs).toBe(30_000);
+      expect(execd.execCalls[0]?.timeoutMs).toBe(30_000);
+    }
+
+    // Under the cap: the clamp keeps the input value.
+    {
+      const { api, execd, tool } = harness();
+      await tool.execute({ ...VALID_INPUT, timeoutMs: 5_000 });
+      expect(api.requestCalls[0]?.params.timeoutMs).toBe(5_000);
+      expect(execd.execCalls[0]?.timeoutMs).toBe(30_000); // the Hub's approved budget
+    }
+  });
+
+  test("a failing sudo.report never breaks the command answer", async () => {
+    const { api, tool } = harness();
+    api.reportError = new Error("muzzle: server_error: report lost");
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (message: string) => {
+      errors.push(message);
+    };
+    try {
+      const result = await tool.execute(VALID_INPUT);
+      expect(result).toMatchObject({ exitCode: 0, stdout: "uid=0(root)\n" });
+    } finally {
+      console.error = originalError;
+    }
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("sudo.report failed");
+    expect(errors[0]).toContain("report lost");
+  });
+
+  test("input validation rejects bad shapes before any round-trip", async () => {
+    const { api, execd, tool } = harness();
+    const bad = [
+      [{ ...VALID_INPUT, command: "" }, "command is required"],
+      [{ ...VALID_INPUT, command: "x".repeat(1025) }, "command must be at most 1024"],
+      [{ ...VALID_INPUT, args: "id" }, "args must be an array"],
+      [
+        { ...VALID_INPUT, args: Array.from({ length: 129 }, (_, i) => `a${i}`) },
+        "args must be at most 128 entries",
+      ],
+      [{ ...VALID_INPUT, args: ["a".repeat(1025)] }, "args[0] must be at most 1024 characters"],
+      [{ ...VALID_INPUT, args: ["bad\0arg"] }, "args[0] must not contain NUL"],
+      [{ ...VALID_INPUT, cwd: 42 }, "cwd must be a string"],
+      [{ ...VALID_INPUT, cwd: "x".repeat(1025) }, "cwd must be at most 1024"],
+      [{ ...VALID_INPUT, profile: "" }, "profile must be a non-empty string"],
+      [{ ...VALID_INPUT, profile: "x".repeat(65) }, "profile must be at most 64"],
+      [{ ...VALID_INPUT, reason: "" }, "reason is required"],
+      [{ ...VALID_INPUT, reason: "x".repeat(513) }, "reason must be at most 512"],
+      [{ ...VALID_INPUT, timeoutMs: 500 }, "timeoutMs must be between 1000 and 600000"],
+      [{ ...VALID_INPUT, timeoutMs: 600_001 }, "timeoutMs must be between 1000 and 600000"],
+      [{ ...VALID_INPUT, timeoutMs: 1500.5 }, "timeoutMs must be an integer"],
+      ["not-an-object", "arguments must be an object"],
+    ] as const;
+
+    for (const [input, message] of bad) {
+      await expect(tool.execute(input)).rejects.toThrow(`muzzle: bad_request: ${message}`);
+    }
+    expect(api.requestCalls).toHaveLength(0);
+    expect(execd.prepareCalls).toHaveLength(0);
+    expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("empty args and empty profile stay optional and omit the field", async () => {
+    const { api, execd, tool } = harness({ prepare: { profile: "" } });
+
+    await tool.execute({ command: "id", reason: "check", args: [] });
+
+    // The empty args array reaches the executor; the request carries the
+    // prepared argv, and an empty profile is omitted from the params.
+    expect(execd.prepareCalls[0]?.args).toEqual([]);
+    expect(api.requestCalls[0]?.params.args).toEqual(["id", "-u"]);
+    expect("profile" in (api.requestCalls[0]?.params ?? {})).toBe(false);
+    expect(execd.execCalls).toHaveLength(1);
+  });
+});
