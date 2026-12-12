@@ -189,7 +189,13 @@ export class TcpApi extends Api {
   }
 
   async waitForReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
-    if (this.session.isReady()) return true;
+    const state = this.session.state();
+    if (state === "ready") return true;
+    // F30: a terminal/closed session will never come back — answer now instead
+    // of making the caller wait out the full timeout to learn what the state
+    // already says (the sudo recovery path would otherwise stall the whole
+    // 10 s to deliver a verdict the state machine had already handed it).
+    if (state === "terminal" || state === "closed") return false;
     if (signal?.aborted === true) return false;
     return new Promise<boolean>((resolve) => {
       let settled = false;

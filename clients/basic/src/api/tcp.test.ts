@@ -613,6 +613,28 @@ describe("TcpApi waitForReady", () => {
     expect(await waiting).toBe(false);
   });
 
+  test("an already-terminal session resolves false without waiting (F30)", async () => {
+    const session = new FakeExclaveSession();
+    session.currentState = "terminal";
+    const api = new TcpApi(CONFIG, session);
+
+    const started = Date.now();
+    expect(await api.waitForReady(2_000)).toBe(false);
+    // The verdict comes from the state, not the clock: without the fix the
+    // full 2 s timeout would pass first.
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  test("an already-closed session resolves false without waiting (F30)", async () => {
+    const session = new FakeExclaveSession();
+    session.currentState = "closed";
+    const api = new TcpApi(CONFIG, session);
+
+    const started = Date.now();
+    expect(await api.waitForReady(2_000)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
   test("resolves false when the signal aborts", async () => {
     const session = new FakeExclaveSession();
     session.currentState = "connecting";
