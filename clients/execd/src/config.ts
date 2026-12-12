@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, type KeyObject } from "node:crypto";
-import { lstatSync, readFileSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 
 /**
@@ -10,11 +10,11 @@ import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
  * startup failure the operator must read in journald: each error names the
  * file and the field that broke the contract.
  *
- * The ownership rule (`assertRootOwnedConfigFile`) is shared with
- * `policy.ts`: regular file, root-owned, not group/world writable. Unit
- * tests run as a non-root user and cannot produce root-owned files, so the
- * ownership half is switchable via `enforcePermissions` — the regular-file
- * half never is.
+ * The file rule (`readRootOwnedConfigFile`) is shared with `policy.ts`: the
+ * file is opened `O_NOFOLLOW` and checked through the read descriptor —
+ * regular file, root-owned, not group/world writable. Unit tests run as a
+ * non-root user and cannot produce root-owned files, so the ownership half is
+ * switchable via `enforcePermissions` — the regular-file half never is.
  */
 
 /** Every configuration problem that stops the executor at startup. */
@@ -60,50 +60,62 @@ export const DEFAULT_MAX_MEMORY_BYTES_PER_EXEC = 512 * 1024 * 1024;
 export const DEFAULT_REQUIRE_SYSTEMD_SCOPE_FOR_ROOT = true;
 
 /**
- * The rule every `/etc/muzzle/` file must satisfy: a regular file (never a
- * symlink — a symlink could point outside the directory the operator pinned),
- * owned by root, and not writable by group or other (a writable config would
- * let a non-root local user rewrite what root trusts). The ownership and
- * write-bit checks only run when `enforcePermissions` is set; the file-type
- * rule holds either way.
+ * The rule every `/etc/muzzle/` file must satisfy, applied through the open
+ * descriptor (F09): `openSync(O_RDONLY | O_NOFOLLOW)` — the kernel refuses a
+ * symlinked final component instead of a `lstatSync` that a swap could sneak
+ * between — then `fstatSync(fd)` checks the file type, ownership and write
+ * bits on the very descriptor the bytes are read from, so there is no
+ * lstat/read TOCTOU left. A symlink could point outside the directory the
+ * operator pinned; a writable config would let a non-root local user rewrite
+ * what root trusts. The ownership and write-bit checks only run when
+ * `enforcePermissions` is set; the file-type rule holds either way.
  */
-export function assertRootOwnedConfigFile(path: string, enforcePermissions: boolean): void {
-  let stats: Stats;
+export function readRootOwnedConfigFile(path: string, enforcePermissions: boolean): Buffer {
+  let fd: number;
   try {
-    stats = lstatSync(path);
-  } catch {
-    throw new ExecdStartupError(`[muzzle-execd] ${path} does not exist.`);
-  }
-  if (!stats.isFile()) {
-    throw new ExecdStartupError(
-      `[muzzle-execd] ${path} must be a regular file, not ` +
-        `${stats.isSymbolicLink() ? "a symlink" : "a non-file"}.`,
-    );
-  }
-  if (!enforcePermissions) return;
-  if (stats.uid !== 0) {
-    throw new ExecdStartupError(`[muzzle-execd] ${path} must be owned by root (uid ${stats.uid}).`);
-  }
-  if ((stats.mode & 0o022) !== 0) {
-    throw new ExecdStartupError(
-      `[muzzle-execd] ${path} must not be group/world writable ` +
-        `(mode 0${(stats.mode & 0o777).toString(8)}).`,
-    );
-  }
-}
-
-/** The shared prologue: permissions, read, JSON.parse, object shape. */
-function readConfigObject(path: string, options?: ConfigLoadOptions): Record<string, unknown> {
-  assertRootOwnedConfigFile(path, options?.enforcePermissions ?? true);
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") {
+      throw new ExecdStartupError(
+        `[muzzle-execd] ${path} must be a regular file, not a symlink.`,
+      );
+    }
+    if (code === "ENOENT") {
+      throw new ExecdStartupError(`[muzzle-execd] ${path} does not exist.`);
+    }
     throw new ExecdStartupError(
       `[muzzle-execd] ${path} could not be read: ` +
         `${error instanceof Error ? error.message : String(error)}.`,
     );
   }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new ExecdStartupError(
+        `[muzzle-execd] ${path} must be a regular file, not a non-file.`,
+      );
+    }
+    if (enforcePermissions) {
+      if (stats.uid !== 0) {
+        throw new ExecdStartupError(`[muzzle-execd] ${path} must be owned by root (uid ${stats.uid}).`);
+      }
+      if ((stats.mode & 0o022) !== 0) {
+        throw new ExecdStartupError(
+          `[muzzle-execd] ${path} must not be group/world writable ` +
+            `(mode 0${(stats.mode & 0o777).toString(8)}).`,
+        );
+      }
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The shared prologue: permissions, read, JSON.parse, object shape. */
+function readConfigObject(path: string, options?: ConfigLoadOptions): Record<string, unknown> {
+  const raw = readRootOwnedConfigFile(path, options?.enforcePermissions ?? true).toString("utf8");
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
