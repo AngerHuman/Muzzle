@@ -1,13 +1,16 @@
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
+import { collectPosture } from "./exclave/posture";
 import { createExclaveSession, type ExclaveSession } from "./exclave/session";
+import { createExecdClient } from "./execd/client";
 import { readLines } from "./framing";
 import { createMcpHandler, type JsonRpcRequest } from "./mcp";
 import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
+import { SudoExecTool } from "./tools/sudo";
 import { safeParse } from "./utils";
 
 // Tool results are private: they may contain a plain secret, so nothing from a
@@ -28,6 +31,10 @@ let state: State | undefined;
 function getState() {
   if (!state) {
     const config = getConfig();
+    // The execd client is a pure UDS façade (one short-lived connection per
+    // call, no timers), so it needs no home in `State`: it lives as long as
+    // the tools that hold it.
+    const execd = createExecdClient({ socketPath: config.execdSocketPath });
     const session = createExclaveSession({
       baseUrl: config.baseUrl,
       tcpPort: config.tcpPort,
@@ -36,6 +43,14 @@ function getState() {
       serverCert: config.serverCert,
       serverCerts: config.serverCerts,
       log,
+      identity: {
+        // Lazy posture: re-probed on every handshake, so a SIGHUP (grant-key
+        // rotation, policy change) or a reconnect attests with fresh
+        // `pinnedGrantKids`/`policyHash`. The spread satisfies the
+        // `Record<string, unknown>` identity type without touching the channel
+        // contract.
+        posture: async () => ({ ...(await collectPosture(execd)) }),
+      },
     });
     const api = new TcpApi(config, session);
     const tools: Tool[] = [
@@ -43,6 +58,9 @@ function getState() {
       new ListSecretsTool(api),
       new InjectSecretTool(api),
     ];
+    // Linux-only v1: every other platform has no executor socket, so the tool
+    // is absent from `tools/list` entirely and the catalog stays static.
+    if (process.platform === "linux") tools.push(new SudoExecTool(api, execd));
     state = { api, config, session, tools };
   }
 
