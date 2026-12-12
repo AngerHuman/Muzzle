@@ -212,47 +212,52 @@ token-аутентификации в проекте нет.
 Все маршруты, кроме `/api/health` и публичных шагов auth, требуют admin-credential. Ошибки —
 JSON `{ "error": "..." }`, тело — до 1 000 000 байт, ответы несут `cache-control: no-store`.
 
-| Метод и путь                            | Примечание                                                                                    |
-| --------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `GET /api/health`                       | `{ok, mock}`; публичный, без auth                                                             |
-| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; cookie **не** ставится                             |
-| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                              |
-| `POST /api/auth/pair/redeem`            | публичный (код = credential); ставит HttpOnly cookie                                          |
-| `POST /api/auth/pair/consume`           | публичный; возвращает bearer token для CLI                                                    |
-| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                            |
-| `POST /api/auth/logout`                 | удаляет сессию и чистит cookie                                                                |
-| `GET /api/exclaves`                     | список с presence                                                                             |
-| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` на имя                     |
-| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`      |
-| `GET`/`DELETE /api/exclaves/:id`        | запись; hard delete (строка, артефакт, живой сокет) → `204`                                   |
-| `GET /api/exclaves/:id/download`        | артефакт потоком; после revoke — `410`                                                        |
-| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; живая сессия закрывается `4403`                                              |
-| `GET /api/exclaves/:id/sessions`        | история сессий конкретного exclave                                                            |
-| `GET /api/secrets`                      | маскированные записи + provenance (origin, source, freshness, pending…)                       |
-| `POST /api/secrets`                     | `201`; `data` до 256 KiB, `note` до 4 KiB                                                     |
-| `PATCH /api/secrets/:id`                | для bound-секрета `value`/`data`/`type` → `422 value_managed_by_source`                       |
-| `DELETE /api/secrets/:id`               | `204`                                                                                         |
-| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                                  |
-| `POST /api/sources`                     | `201`                                                                                         |
-| `GET /api/sources/kinds`                | `{kinds}` — дескрипторы для формы; единственный драйвер — `vaultwarden`                       |
-| `GET`/`PATCH`/`DELETE /api/sources/:id` | запись, частичное обновление, удаление (`?force=1` — снять привязки)                          |
-| `POST /api/sources/:id/probe`           | проверка соединения/расшифровки; успех дёргает синк                                           |
-| `GET /api/sources/:id/items`            | элементы источника глазами провайдера                                                         |
-| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                                  |
-| `POST /api/sources/:id/sync`            | `{report}`; ручной проход presence                                                            |
-| `GET /api/secrets/:id/binding`          | привязка секрета; `404`, если её нет                                                          |
-| `POST /api/secrets/:id/unbind`          | снять привязку → `{secretId}` (то же — `DELETE /api/bindings/:secretId`)                      |
-| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                 |
-| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id-курсор), `limit` 1..1000 (200)          |
-| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`          |
-| `PATCH /api/exclaves/:id/sudo`          | `{enabled?, allowedBins?, policy?}`; v1 policy only `always`; `409` without elevating posture |
-| `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                           |
-| `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit`)                                 |
-| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet                       |
-| `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                      |
+| Метод и путь                            | Примечание                                                                                        |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                       | `{ok, mock}`; публичный, без auth                                                                 |
+| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; cookie **не** ставится                                 |
+| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                                  |
+| `POST /api/auth/pair/redeem`            | публичный (код = credential); ставит HttpOnly cookie                                              |
+| `POST /api/auth/pair/consume`           | публичный; возвращает bearer token для CLI                                                        |
+| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                                |
+| `POST /api/auth/logout`                 | удаляет сессию и чистит cookie                                                                    |
+| `GET /api/exclaves`                     | список с presence                                                                                 |
+| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` на имя                         |
+| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`          |
+| `GET`/`DELETE /api/exclaves/:id`        | запись; hard delete (строка, артефакт, живой сокет) → `204`                                       |
+| `GET /api/exclaves/:id/download`        | артефакт потоком; после revoke — `410`                                                            |
+| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; живая сессия закрывается `4403`                                                  |
+| `GET /api/exclaves/:id/sessions`        | история сессий конкретного exclave                                                                |
+| `GET /api/secrets`                      | маскированные записи + provenance (origin, source, freshness, pending…)                           |
+| `POST /api/secrets`                     | `201`; `data` до 256 KiB, `note` до 4 KiB                                                         |
+| `PATCH /api/secrets/:id`                | для bound-секрета `value`/`data`/`type` → `422 value_managed_by_source`                           |
+| `DELETE /api/secrets/:id`               | `204`                                                                                             |
+| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                                      |
+| `POST /api/sources`                     | `201`                                                                                             |
+| `GET /api/sources/kinds`                | `{kinds}` — дескрипторы для формы; единственный драйвер — `vaultwarden`                           |
+| `GET`/`PATCH`/`DELETE /api/sources/:id` | запись, частичное обновление, удаление (`?force=1` — снять привязки)                              |
+| `POST /api/sources/:id/probe`           | проверка соединения/расшифровки; успех дёргает синк                                               |
+| `GET /api/sources/:id/items`            | элементы источника глазами провайдера                                                             |
+| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                                      |
+| `POST /api/sources/:id/sync`            | `{report}`; ручной проход presence                                                                |
+| `GET /api/secrets/:id/binding`          | привязка секрета; `404`, если её нет                                                              |
+| `POST /api/secrets/:id/unbind`          | снять привязку → `{secretId}` (то же — `DELETE /api/bindings/:secretId`)                          |
+| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                     |
+| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id-курсор), `limit` 1..1000 (200)              |
+| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`              |
+| `PATCH /api/exclaves/:id/sudo`          | `{enabled?, allowedBins?, policy?}`; v1 policy only `always`; `409` without elevating posture     |
+| `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                               |
+| `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before` (opaque), `limit`) → `{requests, nextBefore}` |
+| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet                           |
+| `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                          |
 
-- `before` — эксклюзивный курсор: ответ содержит только строки с меньшим `id`; «есть ли ещё»
-  вызывающий узнаёт, запросив `limit + 1`. Неизвестный `/api/*` → JSON-`404` (не SPA-fallback),
+- `before` у `/api/logs` — эксклюзивный id-курсор: ответ содержит только строки с меньшим
+  `id`; «есть ли ещё» вызывающий узнаёт, запросив `limit + 1`.
+- `before` у `/api/sudo/requests` — непрозрачный base64url-курсор `(created_at, id)`; сервер
+  отдаёт его в `nextBefore` на полной странице (`null` — история кончилась), и вызывающий
+  возвращает его как `before`, не разбирая содержимое. Невалидный/неканонический курсор —
+  `400 {reason:"before"}` (`requestId`-курсоры прошлой версии больше не принимаются).
+- Неизвестный `/api/*` → JSON-`404` (не SPA-fallback),
   чужой метод → `405` + `allow`; `400` — битый запрос, `422` — валидация, `429` — лимит попыток
   с `retry-after`, `413` — слишком большое тело.
 
@@ -328,9 +333,11 @@ Stale-слот вытесняется: старый закрывается `4410
 Ответы: `opResult {opId, result, durationMs}` и `error {opId, code, message, retryable,
 details?}` (`opId: null`, если в запросе не было валидного id). Коды: `unknown_op`,
 `bad_request`, `not_found`, `mode_forbidden`, `bin_not_allowed`, `secret_pending`, `busy`,
-`rate_limited`, `server_error`, `upstream_unavailable`, `upstream_auth`, `upstream_timeout`,
-`upstream_rate_limited`; `retryable` сервер ставит `busy`, `rate_limited`, `server_error` и
-`upstream_*`, кроме `upstream_auth`. Сверх реестра ядро туннеля само шлёт `error
+`rate_limited`, `server_error`, `sudo_unavailable`, `sudo_disabled`, `sudo_expired`,
+`upstream_unavailable`, `upstream_auth`, `upstream_timeout`, `upstream_rate_limited`;
+`retryable` сервер ставит `busy`, `rate_limited`, `server_error` и `upstream_*`, кроме
+`upstream_auth`. `details.reason` у sudo уточняет отказ (`no_posture`, `unsupported_os`,
+`disabled`, `request_id_conflict`, `not_approved`, `already_reported`, …). Сверх реестра ядро туннеля само шлёт `error
 {code:"draining"|"overloaded", retryable:true}` — OP в drain-фазе или при полной очереди op.
 Каждый op пишется строкой в `ops_log` (запросная сторона, без результата).
 
