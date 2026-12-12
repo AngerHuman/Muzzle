@@ -30,6 +30,7 @@ import {
   isSafeFieldName,
   type LoginUri,
   parseStoredData,
+  type ResolvedSecretPatch,
   SECRET_FIELD_NAMES,
   type SecretData,
   type SecretModes,
@@ -39,13 +40,9 @@ import {
   type SecretType,
   URI_MATCHES,
   type UriMatch,
-} from "./types";
-import {
-  type ResolvedSecretPatch,
   type ValidatedSecretCreate,
-  type ValidatedSecretPatch,
-  validateSecretData,
-} from "./validation";
+} from "./types";
+import { type ValidatedSecretPatch, validateSecretData } from "./validation";
 
 const KNOWN_PREFIXES = ["sk-proj-", "sk-", "ghp_", "xoxb-"];
 
