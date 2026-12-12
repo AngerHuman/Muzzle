@@ -6,8 +6,23 @@ import { type Column, DataTable } from "../components/DataTable";
 import { Panel, PanelError, PanelHead, PanelPadded } from "../components/Panel";
 import { SelectWrap } from "../components/SelectWrap";
 import { EmptyState, PageHeader, PhasePill } from "../components/Ui";
+import { Icon } from "../icons";
 import { useAdminLive } from "../shared/admin-live";
 import { isOpLogEntry, OPS_METHOD_NAMES, type OpLogEntry, type OpLogStatus } from "../shared/types";
+
+/** Which visual family an op belongs to: secret reads, sudo elevation, or neither. */
+export type LogCategory = "secrets" | "sudo" | "other";
+
+/**
+ * The family a method belongs to, used for the row stripe and the kind badge.
+ * Prefix-based on purpose: a future `secrets.*`/`sudo.*` op is categorized
+ * without anyone touching this function.
+ */
+export function logCategory(method: string | null | undefined): LogCategory {
+  if (method?.startsWith("secrets.")) return "secrets";
+  if (method?.startsWith("sudo.")) return "sudo";
+  return "other";
+}
 
 /** Page size for `GET /api/logs`; the REST ceiling is 1000. */
 const PAGE_LIMIT = 200;
@@ -283,6 +298,7 @@ export function LogsPage() {
       header: "Method",
       render: (entry) => (
         <>
+          <LogKindBadge method={entry.method} />
           <span className="mono-muted">{entry.method ?? "—"}</span>
           {entry.opId !== null ? (
             <span className="mono-muted mono-muted--dim">#{entry.opId}</span>
@@ -292,8 +308,8 @@ export function LogsPage() {
     },
     {
       key: "key",
-      header: "Key",
-      headerTitle: "The secret key the op asked for",
+      header: "Key / command",
+      headerTitle: "Secret key for secrets ops; the command for sudo.request",
       className: "col-key",
       render: (entry) => <SecretKeyCell entry={entry} />,
     },
@@ -321,7 +337,7 @@ export function LogsPage() {
       <PageHeader
         eyebrow="Activity"
         title="Logs"
-        description="Recent ops requests from exclaves — method, params and outcome. History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored; params are shown as sent, up to 4 KiB."
+        description="Recent ops requests from exclaves — method, params and outcome; secret (secrets.*) and sudo (sudo.*) ops are visually separated. History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored; params are shown as sent, up to 4 KiB."
         actions={
           <Button variant="quiet" size="small" icon="refresh" onClick={refresh} disabled={loading}>
             Refresh
@@ -389,6 +405,14 @@ export function LogsPage() {
           columns={columns}
           rows={shown}
           rowKey={(entry) => String(entry.id)}
+          rowClassName={(entry) => {
+            const category = logCategory(entry.method);
+            return category === "secrets"
+              ? "log-row--secrets"
+              : category === "sudo"
+                ? "log-row--sudo"
+                : undefined;
+          }}
           loading={loading && !logs}
           loadingRows={5}
           empty={
@@ -399,7 +423,7 @@ export function LogsPage() {
               <EmptyState
                 icon="clock"
                 title="No ops logged yet"
-                description="When an exclave calls the gateway (secrets.list, secrets.get, secrets.inject), the request shows up here."
+                description="When an exclave calls the gateway (secrets.* or sudo.*), the request shows up here."
               />
             ) : null
           }
@@ -424,11 +448,47 @@ export function LogsPage() {
 }
 
 /**
- * The secret key an op asked for, as its own badge. `secrets.get` and
- * `secrets.inject` send `{ key, ... }` in params; `secrets.list` carries no
- * key at all.
+ * The compact kind badge that tells the two op families apart at a glance.
+ * Non-interactive, and the text sits right next to the method name it
+ * describes, so it carries no label or tooltip of its own.
+ */
+function LogKindBadge({ method }: { method: string | null }) {
+  const category = logCategory(method);
+  if (category === "secrets") {
+    return (
+      <span className="log-kind log-kind--secrets">
+        <Icon name="key" size={11} />
+        Secret
+      </span>
+    );
+  }
+  if (category === "sudo") {
+    return (
+      <span className="log-kind log-kind--sudo">
+        <Icon name="shield" size={11} />
+        Sudo
+      </span>
+    );
+  }
+  return null;
+}
+
+/**
+ * What the op asked for, as its own badge: the secret key for `secrets.*`
+ * ops, the command for `sudo.request`. `secrets.get` and `secrets.inject`
+ * send `{ key, ... }` in params; `secrets.list` carries no key at all;
+ * `sudo.status`/`sudo.report` carry no command.
  */
 function SecretKeyCell({ entry }: { entry: OpLogEntry }) {
+  if (entry.method === "sudo.request") {
+    const command = commandOf(entry);
+    if (command === null) return <span className="mono-muted">—</span>;
+    return (
+      <TokenBadge icon="shield" title={`sudo.request command "${command}"`}>
+        {command}
+      </TokenBadge>
+    );
+  }
   const secretKey = secretKeyOf(entry);
   if (secretKey === null) return <span className="mono-muted">—</span>;
   return (
@@ -457,6 +517,28 @@ function secretKeyOf(entry: OpLogEntry): string | null {
     return null;
   } catch {
     const match = /"key"\s*:\s*"([^"\\]*)"/.exec(text);
+    return match?.[1] ? match[1] : null;
+  }
+}
+
+/**
+ * The `command` field of an op's params, or `null` when the params carry
+ * none. Same parsing discipline as `secretKeyOf`: JSON first, and a clipped
+ * payload falls back to a regex for a *complete* `"command": "…"` pair — a
+ * command cut mid-string is not a command worth claiming.
+ */
+function commandOf(entry: OpLogEntry): string | null {
+  const text = entry.params;
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === "object") {
+      const command = (parsed as Record<string, unknown>).command;
+      return typeof command === "string" && command !== "" ? command : null;
+    }
+    return null;
+  } catch {
+    const match = /"command"\s*:\s*"([^"\\]*)"/.exec(text);
     return match?.[1] ? match[1] : null;
   }
 }
