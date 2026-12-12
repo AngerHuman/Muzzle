@@ -6,7 +6,7 @@ import type {
   SourceKindDescriptor,
   SourceRecord,
 } from "@muzzle/protocol/admin";
-import type { ExclaveSudoState, SudoGrantAlg, SudoRequestRecord } from "@muzzle/protocol/sudo";
+import { type ExclaveSudoState, SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import {
   type BuildTarget,
   DEFAULT_SOURCE_MODES,
@@ -34,7 +34,14 @@ export type {
   SecretOrigin,
   SessionUser,
   SourceConfigFieldDescriptor,
+  SudoPublicKeyInfo,
+  SudoRequestsResponse,
+  SudoRevokeResponse,
+  SudoRotationExclave,
+  SudoRotationStatus,
+  SudoSigningKeysResponse,
 } from "@muzzle/protocol/admin";
+export { isSudoRequestsResponse } from "@muzzle/protocol/admin";
 // The sudo gate contract itself lives in `@muzzle/protocol/sudo` (the same
 // pure-data module the server, the clients and the tests read); the web console
 // re-exports it so pages import one module for every wire shape.
@@ -91,50 +98,12 @@ export const LEGACY_SUDO: ExclaveSudoState = {
   lastPostureAt: null,
 };
 
-/** Server caps mirrored for client-side feedback (source: server validation.ts). */
-export const SUDO_MAX_ALLOWED_BINS = 64;
-export const SUDO_MAX_ALLOWED_BIN_LENGTH = 128;
-
-/** One grant-signing public key, as served by `GET /api/sudo/signing-keys`. */
-export interface SudoPublicKeyInfo {
-  kid: string;
-  alg: SudoGrantAlg;
-  pubPem: string;
-  spkiSha256: string;
-}
-
-export interface SudoSigningKeysResponse {
-  active: SudoPublicKeyInfo;
-  /** Present but null when no rotation key is staged. */
-  staged: SudoPublicKeyInfo | null;
-  grantKeysJson: string;
-}
-
-export interface SudoRevokeResponse {
-  revoked: true;
-  pushed: boolean;
-}
-
-/** The `GET /api/sudo/requests` envelope: one page of the sudo audit history. */
-export interface SudoRequestsResponse {
-  requests: SudoRequestRecord[];
-  /** Opaque cursor for the next (older) page; `null` ends the history. */
-  nextBefore: string | null;
-}
-
 /**
- * Runtime guard for the requests envelope crossing the wire. Deliberately
- * shallow: individual rows are filtered through `isSudoRequestRecord` at the
- * panel level, so a malformed row costs one row, not the whole page.
+ * Server caps mirrored for client-side feedback — aliases of the shared
+ * `SUDO_REQUEST_LIMITS` (the single source of truth in `@muzzle/protocol/sudo`).
  */
-export function isSudoRequestsResponse(value: unknown): value is SudoRequestsResponse {
-  if (value === null || typeof value !== "object") return false;
-  const payload = value as Record<string, unknown>;
-  return (
-    Array.isArray(payload.requests) &&
-    (payload.nextBefore === null || typeof payload.nextBefore === "string")
-  );
-}
+export const SUDO_MAX_ALLOWED_BINS = SUDO_REQUEST_LIMITS.maxAllowedBins;
+export const SUDO_MAX_ALLOWED_BIN_LENGTH = SUDO_REQUEST_LIMITS.maxAllowedBinLength;
 
 /** The presence vocabulary the UI derives from a record's live fields. */
 export type ExclavePresenceState = "connected" | "offline" | "revoked";
