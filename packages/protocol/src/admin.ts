@@ -9,7 +9,6 @@ import {
   type ExclaveSudoState,
   type SudoGrantAlg,
   type SudoRequestListItem,
-  type SudoRequestRecord,
   type SudoRequestStatus,
 } from "./sudo";
 import {
@@ -342,8 +341,6 @@ export type AdminEvent =
    * may patch its row from it or refetch.
    */
   | { type: "exclave.updated"; exclave: ExclaveRecord }
-  /** Sudo audit nudges: a request was created, then approved/denied/resolved. */
-  | { type: "sudo.requested"; request: SudoRequestRecord }
   /**
    * Sudo audit nudge (F63): a minimal payload — the console re-reads the
    * page over REST on this nudge, so the event carries only the id and the

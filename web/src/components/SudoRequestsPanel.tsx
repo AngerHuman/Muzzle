@@ -236,8 +236,8 @@ export function SudoRequestsPanel({
   // `sudo.resolved` is a nudge, not a payload: re-read the first page and
   // merge, so a resolved row's status and outcome fold in by id. It is
   // ignored while a read is already in flight — that answer contains the
-  // resolution. `sudo.requested` and `exclave.updated` are none of this
-  // table's business and fall through.
+  // resolution. Every other event is none of this table's business and
+  // falls through.
   useEffect(() => {
     return live.subscribe((event) => {
       if (event.type !== "sudo.resolved") return;

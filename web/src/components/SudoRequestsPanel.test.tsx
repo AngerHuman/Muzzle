@@ -469,23 +469,6 @@ describe("SudoRequestsPanel", () => {
     expect(cellText(container, 0, 7)).toContain("out 64 B / err 0 B");
   });
 
-  test("sudo.requested is ignored: no nudge, no re-read", async () => {
-    const stub = stubRequests([sudoRequest()]);
-    const container = await openPanel();
-    const callsBefore = stub.calls.length;
-
-    act(() => {
-      lastSocket().fireMessage({
-        type: "sudo.requested",
-        request: pendingRequest({ id: "sreq_99", createdAt: "2026-12-12T10:05:00.000Z" }),
-      });
-    });
-    await settle();
-
-    expect(stub.calls).toHaveLength(callsBefore);
-    expect(bodyRows(container)).toHaveLength(1);
-  });
-
   test("hands a stable refresh to the parent and takes it back on unmount", async () => {
     const stub = stubRequests([sudoRequest()]);
     const received: Array<(() => void) | null> = [];
