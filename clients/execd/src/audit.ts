@@ -2,8 +2,9 @@
  * Structured local audit for `muzzle-execd` (Phase 2 plan §4.2): one compact
  * JSON line per event, written synchronously so journald picks it up from
  * stderr. The shape is secret-free by construction — there is no field for
- * raw stdout/stderr or for env values, only identities, sizes and hashes —
- * so a verbose command can never bloat (or leak through) the audit trail.
+ * raw stdout/stderr, for env values, or for the raw argv (only its count and
+ * a hash, F24) — so a verbose or secret-carrying command can never bloat (or
+ * leak through) the audit trail.
  */
 
 /** What happened: a ran exec, a refusal, or an interrupted/elapsed one. */
@@ -32,7 +33,13 @@ export interface AuditEntry {
   profile?: string | null;
   execPath?: string;
   binarySha256?: string;
-  argv?: string[];
+  /**
+   * How many arguments the command carried, and `sha256(argv.join("\0"))` —
+   * the raw args stay out of journald (F24): an argument can carry a secret,
+   * a count and a hash cannot.
+   */
+  argvCount?: number;
+  argvSha256?: string;
   cwd?: string;
   exitCode?: number | null;
   signal?: string | null;

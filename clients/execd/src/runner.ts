@@ -167,6 +167,19 @@ async function sha256File(path: string): Promise<string> {
 }
 
 /**
+ * The audit digest of one argv (F24): the count and a hash of the NUL-joined
+ * args (NUL is validated out of every arg, so the join is unambiguous). The
+ * raw args stay out of journald, where a secret-carrying argument would
+ * otherwise leak verbatim.
+ */
+function argvDigest(argv: readonly string[]): { argvCount: number; argvSha256: string } {
+  return {
+    argvCount: argv.length,
+    argvSha256: createHash("sha256").update(argv.join("\u0000"), "utf8").digest("hex"),
+  };
+}
+
+/**
  * TOCTOU mitigation without fd-exec (the spike in
  * `docs/design/spike-fexecve-result.md` §1 specced the full `open(O_PATH)` +
  * `execveat` fix; this is the cheap half that ships now). Every directory
@@ -679,7 +692,7 @@ export class Executor {
           profile: profile.name,
           execPath: payload.execPath,
           binarySha256: payload.binarySha256,
-          argv: payload.argv,
+          ...argvDigest(payload.argv),
           cwd: payload.cwd,
           exitCode: null,
           signal: "SIGTERM",
@@ -847,7 +860,7 @@ export class Executor {
           profile: profile.name,
           execPath: payload.execPath,
           binarySha256: payload.binarySha256,
-          argv: payload.argv,
+          ...argvDigest(payload.argv),
           cwd: payload.cwd,
           exitCode,
           signal,
@@ -912,7 +925,7 @@ export class Executor {
             ...(profile !== undefined ? { profile: profile.name } : {}),
             execPath: payload.execPath,
             binarySha256: payload.binarySha256,
-            argv: payload.argv,
+            ...argvDigest(payload.argv),
             cwd: payload.cwd,
           }
         : {}),
