@@ -9,6 +9,7 @@ import {
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   linkSync,
   mkdtempSync,
   readFileSync,
@@ -29,7 +30,13 @@ import { type AuditEntry, createAuditSink } from "./audit";
 import { type ExecdConfig, type GrantKeySet } from "./config";
 import { JtiStore } from "./jti-store";
 import { type LoadedPolicy, type SudoProfile } from "./policy";
-import { assertRootOwnedPathChain, Executor, RunnerError, systemdScopeArgs } from "./runner";
+import {
+  assertRootOwnedPathChain,
+  Executor,
+  RunnerError,
+  type RunnerOptions,
+  systemdScopeArgs,
+} from "./runner";
 
 /**
  * The runner pipeline against real binaries: no mocks for spawn, clocks and
@@ -81,6 +88,17 @@ const shTarget = findTarget(["sh"]);
 
 const testWithBinary = echoTarget === null ? test.skip : test;
 const testWithSh = shTarget === null ? test.skip : test;
+
+/**
+ * True when the host can reach `spawnProcess`'s systemd branch at all (the
+ * same two inputs `runner.ts`'s `systemdScopeAvailable()` checks besides the
+ * flags: the `systemd-run` binary and the real-systemd directory, which is
+ * not exported — the literal mirrors `SYSTEMD_SYSTEM_DIR`). The spawn
+ * fallback tests skip themselves on hosts without one.
+ */
+const systemdHostReady =
+  Bun.which("systemd-run", { PATH: FIXED_PATH }) !== null && existsSync("/run/systemd/system");
+const testWithSystemdHost = systemdHostReady ? test : test.skip;
 
 function requireTarget(target: Target | null, what: string): Target {
   if (target === null) throw new Error(`test requires a root-owned ${what}`);
@@ -192,7 +210,12 @@ interface Harness {
 
 function setup(
   profiles: SudoProfile[],
-  options: { configOverrides?: Partial<ExecdConfig>; policyHash?: string | null } = {},
+  options: {
+    configOverrides?: Partial<ExecdConfig>;
+    policyHash?: string | null;
+    /** Test seams on the `Executor` itself (clock, systemd scope, spawn). */
+    runnerOverrides?: Partial<RunnerOptions>;
+  } = {},
 ): Harness {
   const dir = tempDir();
   const keys = makeKeys();
@@ -213,6 +236,7 @@ function setup(
     policy: () => currentPolicy,
     jti,
     audit,
+    ...options.runnerOverrides,
   });
   executors.push(executor);
   return {
@@ -774,6 +798,67 @@ describe("Executor.exec", () => {
     expect(harness.executor.inFlight).toBe(0);
     // Idempotent: a second shutdown resolves instead of double-signalling.
     await harness.executor.shutdown();
+  });
+});
+
+// --- systemd-run start failure (P1: no silent PGID fallback for root) ----------------------
+
+/**
+ * The spawn seam the two fallback tests inject: `systemd-run` fails to
+ * start; every other argv spawns for real. This is the only way to reach the
+ * `spawnProcess` catch off a host where `systemd-run` starts fine.
+ */
+const failingSystemdRun = (argv: string[]) => {
+  if (argv[0]?.endsWith("systemd-run")) throw new Error("systemd-run failed to start");
+  return Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+};
+
+describe("spawnProcess fallback on systemd-run failure", () => {
+  testWithSystemdHost(
+    "a root profile refuses with scope_required instead of demoting to the PGID spawn",
+    async () => {
+      const target = requireTarget(echoTarget, "echo binary");
+      // The pre-claim `systemdScopeAvailable()` check passes (the host has
+      // systemd-run), so the refusal can only come from the spawn failing —
+      // the exact silent-fallback hole this pins.
+      const harness = setup(
+        [testProfile(target.execPath, "root-test", { runAsUid: 0, runAsGid: 0 })],
+        {
+          configOverrides: { useSystemdScope: true, requireSystemdScopeForRoot: true },
+          runnerOverrides: { useSystemdScope: true, spawn: failingSystemdRun },
+        },
+      );
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+        runAsUid: 0,
+        runAsGid: 0,
+      });
+
+      const error = await expectRunnerError(
+        harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
+        "exec_failed",
+      );
+      expect(error.details).toMatchObject({ reason: "scope_required" });
+    },
+  );
+
+  testWithSystemdHost("a non-root profile still falls back to the PGID spawn", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup([testProfile(target.execPath, "echo-test")], {
+      configOverrides: { useSystemdScope: true },
+      runnerOverrides: { useSystemdScope: true, spawn: failingSystemdRun },
+    });
+    const claim = grantPayload(harness.keys, {
+      execPath: target.execPath,
+      binarySha256: sha256Of(target.execPath),
+      argv: ["hi"],
+    });
+
+    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("hi\n");
   });
 });
 

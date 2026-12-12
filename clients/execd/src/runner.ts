@@ -242,6 +242,17 @@ interface InFlightEntry {
   killTimer?: ReturnType<typeof setTimeout>;
 }
 
+/**
+ * The spawn seam `spawnProcess` runs through: production is `Bun.spawn`
+ * itself; a test swaps it to make `systemd-run` fail to start so the
+ * root-profile refusal is reachable without a real systemd host. The options
+ * type matches the runner's two spawn shapes (piped stdio, detached).
+ */
+export type ExecdSpawnFn = (
+  argv: string[],
+  options: Bun.Spawn.SpawnOptions<"ignore", "pipe", "pipe">,
+) => Bun.Subprocess<"ignore", "pipe", "pipe">;
+
 export interface RunnerOptions {
   config: ExecdConfig;
   /** Active key set: SIGHUP re-reads grant-keys.json under the running executor. */
@@ -254,6 +265,12 @@ export interface RunnerOptions {
   now?: () => number;
   /** true → try systemd-run (if available), false/undefined → PGID fallback. */
   useSystemdScope?: boolean;
+  /**
+   * Test seam for the spawn itself; defaults to `Bun.spawn`. Lets a test make
+   * `systemd-run` fail to start, which is the only way to reach the
+   * root-profile refusal in `spawnProcess` off a systemd host.
+   */
+  spawn?: ExecdSpawnFn;
 }
 
 export class Executor {
@@ -264,6 +281,7 @@ export class Executor {
   private readonly audit: AuditSink;
   private readonly now: () => number;
   private readonly useSystemdScope: boolean;
+  private readonly spawnFn: ExecdSpawnFn;
 
   private readonly active = new Map<string, InFlightEntry>();
   private readonly pending = new Set<Promise<unknown>>();
@@ -277,6 +295,7 @@ export class Executor {
     this.audit = options.audit;
     this.now = options.now ?? (() => Date.now());
     this.useSystemdScope = options.useSystemdScope === true;
+    this.spawnFn = options.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
   }
 
   /** The live number of reserved exec slots (tests, server-side ceiling). */
@@ -860,15 +879,18 @@ export class Executor {
   /**
    * Spawns one exec. With the systemd scope enabled (option AND config) and a
    * real systemd present it runs through `systemd-run --scope`, so
-   * `systemctl kill --kill-who=all` reaches every descendant. ANY start
-   * failure falls back — silently, once, inside the same call — to the plain
-   * PGID spawn; the fallback is not audited because from the caller's side
-   * the exec either ran or refused, and which isolation delivered it is an
+   * `systemctl kill --kill-who=all` reaches every descendant. A failed start
+   * falls back — silently, once, inside the same call — to the plain PGID
+   * spawn for NON-ROOT profiles only; a root profile with
+   * `requireSystemdScopeForRoot !== false` refuses with `scope_required`
+   * instead of silently losing the scope's kill tree and resource ceilings.
+   * The fallback is not audited because from the caller's side the exec
+   * either ran or refused, and which isolation delivered it is an
    * implementation detail.
    */
   private spawnProcess(payload: SudoGrantPayload, env: Record<string, string>) {
     const spawnPgid = () =>
-      Bun.spawn([payload.execPath, ...payload.argv], {
+      this.spawnFn([payload.execPath, ...payload.argv], {
         cwd: payload.cwd,
         env,
         stdin: "ignore",
@@ -884,7 +906,7 @@ export class Executor {
       try {
         const systemdRun = Bun.which("systemd-run", { PATH: FIXED_PATH }) ?? "/usr/bin/systemd-run";
         return {
-          proc: Bun.spawn([systemdRun, ...args], {
+          proc: this.spawnFn([systemdRun, ...args], {
             stdin: "ignore",
             stdout: "pipe",
             stderr: "pipe",
@@ -899,8 +921,19 @@ export class Executor {
           unitName,
         };
       } catch {
-        // Silent one-shot fallback to the PGID spawn in the same call:
-        // systemd-run did not start (TZ §systemd scope). Not audited.
+        // A root profile refuses instead of silently demoting: without the
+        // scope there is no control-group tree for `systemctl kill` and no
+        // TasksMax/MemoryMax ceilings — exactly what `requireSystemdScopeForRoot`
+        // exists to prevent. `spawnProcess` runs after `jti.claim`, so the
+        // grant is spent on the root attempt we just rejected; accepted, the
+        // retry re-mints a fresh one.
+        if (payload.runAsUid === 0 && this.config.requireSystemdScopeForRoot !== false) {
+          throw new RunnerError("exec_failed", "systemd scope is required for root profiles", {
+            reason: "scope_required",
+          });
+        }
+        // Non-root: silent one-shot fallback to the PGID spawn in the same
+        // call (systemd-run did not start, TZ §systemd scope). Not audited.
       }
     }
     try {
