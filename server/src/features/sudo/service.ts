@@ -685,11 +685,22 @@ export function revokeExclaveSudo(
  */
 export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void {
   const nowIso = new Date().toISOString();
-  deps.db.transaction(() => {
-    updateSudoPolicy(deps.db, exclaveId, { enabled: false }, nowIso);
-    scrubGrantsForExclave(deps.db, exclaveId);
-    revokePendingForExclave(deps.db, exclaveId, nowIso);
-  })();
+  try {
+    deps.db.transaction(() => {
+      updateSudoPolicy(deps.db, exclaveId, { enabled: false }, nowIso);
+      scrubGrantsForExclave(deps.db, exclaveId);
+      revokePendingForExclave(deps.db, exclaveId, nowIso);
+    })();
+  } catch (error) {
+    // The cascade must never take the revoke route down with it (F52): the
+    // transaction rolled back, so log and leave the row to the startup
+    // reconcile (reconcileRevokedSudoGates) instead of answering 500.
+    console.warn(
+      `[sudo] 4403 cascade failed for exclave "${exclaveId}": ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+    return;
+  }
   // Best-effort state sync: a live socket learns the gate is closed; the
   // usual 4403 case has no session left, and `sendEvent` answers `null`.
   deps.eventPort.sendEvent(exclaveId, "sudo.state", { enabled: false });

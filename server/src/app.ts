@@ -56,6 +56,7 @@ import {
   isExclaveSudoReady,
   onExclaveRevoked,
   pruneSudoRequests,
+  reconcileRevokedSudoGates,
   registerSudoRoutes,
   type SudoServiceDeps,
 } from "./features/sudo";
@@ -300,6 +301,16 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     await seedDemo(db);
   }
   pruneOpLogs(db);
+  // Idempotent 4403 reconcile (F52): a crashed run can leave a revoked
+  // exclave with its sudo gate still flagged enabled — close it, scrub its
+  // grants and revoke its pendings before the server accepts traffic.
+  const reconciledSudo = reconcileRevokedSudoGates(db, new Date().toISOString());
+  if (reconciledSudo.length > 0) {
+    console.warn(
+      `[muzzle-server] sudo reconcile: closed the gate of ${reconciledSudo.length} already-revoked exclave(s): ` +
+        reconciledSudo.join(", "),
+    );
+  }
 
   const serverCertificate = ensureServerCertificate(config);
   if (serverCertificate.source === "generated") {

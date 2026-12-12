@@ -399,6 +399,28 @@ export function listSudoRequestRows(
     .all(...values) as SudoRequestRow[];
 }
 
+/**
+ * Startup reconcile of the 4403 cascade (F52): an exclave whose row is
+ * revoked but whose gate is still flagged enabled — a crashed run between
+ * the row write and the cascade — gets its gate closed, its unused grants
+ * scrubbed and its pendings revoked, in one transaction per exclave.
+ * Idempotent: an already-reconciled database answers an empty list.
+ * Returns the affected exclave ids (for the startup log).
+ */
+export function reconcileRevokedSudoGates(db: Database, now: string): string[] {
+  const rows = db
+    .query("SELECT id FROM exclaves WHERE revoked_at IS NOT NULL AND sudo_enabled = 1")
+    .all() as Array<{ id: string }>;
+  for (const row of rows) {
+    db.transaction(() => {
+      updateSudoPolicy(db, row.id, { enabled: false }, now);
+      scrubGrantsForExclave(db, row.id);
+      revokePendingForExclave(db, row.id, now);
+    })();
+  }
+  return rows.map((row) => row.id);
+}
+
 /** Deletes audit rows older than the retention window; returns the deleted count. */
 export function pruneSudoRequests(db: Database, now: string): number {
   const cutoff = new Date(Date.parse(now) - SUDO_REQUESTS_RETENTION_MS).toISOString();

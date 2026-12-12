@@ -1361,6 +1361,21 @@ describe("onExclaveRevoked", () => {
     ]);
     expect(harness.broadcasts).toHaveLength(0);
   });
+
+  test("the cascade is idempotent on an already-revoked exclave and never throws (F52)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    setRevokedAt(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    // The row is already revoked and the gate already closed: the cascade
+    // runs again (a crashed predecessor may have died mid-way) and answers
+    // normally instead of throwing into the revoke route.
+    onExclaveRevoked(harness.deps, EXCLAVE_ID);
+    onExclaveRevoked(harness.deps, EXCLAVE_ID);
+    expect(getExclaveSudoRow(db, EXCLAVE_ID)?.sudo_enabled).toBe(0);
+    expect(getExclaveSudoRow(db, EXCLAVE_ID)?.revoked_at).not.toBeNull();
+  });
 });
 
 describe("getSudoRotationStatus", () => {
