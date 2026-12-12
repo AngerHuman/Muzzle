@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { connect, type Socket } from "node:net";
+import { connect, createServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type ExecdErrorFrame,
   type ExecdExecResult,
   type ExecdPrepareResult,
   type ExecdRequest,
@@ -303,16 +302,29 @@ describe("execd UDS server", () => {
     expect(probe.frame).toMatchObject({ id: 9, ok: true });
   });
 
-  test("refuses an oversized request line and closes", async () => {
+  test("refuses an oversized request line with a bad_request frame, then closes", async () => {
     if (!linux) return;
-    const { socketPath } = await start();
+    const { server, socketPath } = await start();
     const socket = await open(socketPath);
     const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
     const response = request(socket, `${"x".repeat(70 * 1024)}\n`);
-    // The server answers before closing; whichever lands first is asserted.
-    const frame = (await response).frame as unknown as ExecdErrorFrame;
-    expect(frame).toMatchObject({ ok: false, code: "bad_request" });
+    // The frame must ARRIVE as parseable NDJSON before the close: a bare
+    // `destroy()` after `write()` can drop it (the P1 this pins), leaving the
+    // client with a bare close/ECONNRESET instead of the refusal.
+    const { frame, raw } = await response;
+    expect(raw.length).toBeGreaterThan(0);
+    expect(frame).toMatchObject({
+      id: 0,
+      ok: false,
+      code: "bad_request",
+      retryable: false,
+      message: expect.stringContaining("64 KiB"),
+    });
     await closed;
+    // The dead connection is detached when it failed, not left to linger in
+    // `connections` behind a close event that already fired.
+    for (let i = 0; i < 50 && server.connectionCount > 0; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(0);
   });
 
   test("drops a connection whose uid is not in allowedUids", async () => {
@@ -392,6 +404,45 @@ describe("execd UDS server", () => {
     const socket = await open(socketPath);
     const { frame } = await request(socket, { id: 21, op: "probe", params: {} });
     expect(frame).toMatchObject({ id: 21, ok: true });
+  });
+
+  test("the stale-socket probe timer ends a connect that never answers", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // A live socket file stands in for the crash-leftover path. The probe
+    // seam hands back a socket that reports neither `connect` nor `error` —
+    // the only shape on which the 2 s probe timer fires (a real backlog-full
+    // connect refuses quickly on Linux, and a dead socket refuses too).
+    // Pre-fix the timer called `probe.destroy()` without `resolve(false)`,
+    // so `startExecdServer()` hung forever on it.
+    const stale = createServer();
+    await new Promise<void>((resolve) => stale.listen(socketPath, () => resolve()));
+
+    const started = Date.now();
+    const server = await startExecdServer({
+      config: config(),
+      keys: keys(),
+      policy: policy(),
+      executor: new StubExecutor(),
+      audit: { write: () => {} },
+      socketPath,
+      skipSocketOwnership: true,
+      probeConnect: () => new Socket(),
+    });
+    servers.push(server);
+    const elapsed = Date.now() - started;
+    // The 2 s probe timer must have fired and resolved: an answering probe
+    // resolves with "another instance" far sooner, a dead one far sooner too.
+    expect(elapsed).toBeGreaterThanOrEqual(1_500);
+    expect(elapsed).toBeLessThan(8_000);
+
+    // The stale path was unlinked and the fresh socket serves normally.
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, { id: 22, op: "probe", params: {} });
+    expect(frame).toMatchObject({ id: 22, ok: true });
+    // Close the stale listener LAST: Bun's net server unlinks the socket path
+    // on close, and by now the path belongs to the fresh server.
+    await new Promise<void>((resolve) => stale.close(() => resolve()));
   });
 
   test("refuses to start when another instance is listening", async () => {

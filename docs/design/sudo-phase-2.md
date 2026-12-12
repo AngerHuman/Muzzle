@@ -197,7 +197,7 @@ WantedBy=multi-user.target
 **Правила матчинга профилей (`policy.ts`):**
 
 - `policyHash = sha256(rawFileBytes)` (64 hex) — возвращается в `probe` и попадает в `Attest.posture`.
-- `allowedExclaves`: опционально (если задан — `grant.exclaveId` обязан входить; пустой массив `[]` = deny-all).
+- `allowedExclaves`: отсутствие поля = deny-all (ни один exclave не разрешён); если задан — `grant.exclaveId` обязан входить в список; пустой массив `[]` тоже deny-all.
 - `profiles`: пустой массив `[]` = **deny-all**.
 - В каждом профиле:
   - `execPath`: абсолютный путь без `..`; запрещены интерпретаторы/оболочки (`sh`, `bash`, `dash`, `zsh`, `python*`, `perl`, `ruby`, `node`, `bun`, `env`, `sudo`, `su`, `chroot`, `nsenter`) — встроенный denylist, отключаемый только явным `allowUnsafeInterpreter: true` (не используется в v1).

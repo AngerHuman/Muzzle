@@ -66,6 +66,13 @@ export interface ExecdServerOptions {
    * simulate a platform without peer credentials.
    */
   peerCredSupported?: () => boolean;
+  /**
+   * Test seam for the stale-socket probe: defaults to `connect(socketPath)`.
+   * A test can hand back a socket that never reports `connect` or `error`,
+   * which is the only way to make the 2 s probe timer fire on a host where
+   * every real connect either completes or refuses quickly.
+   */
+  probeConnect?: (socketPath: string) => Socket;
 }
 
 /** The live server handle; `reload` swaps the key set and policy atomically. */
@@ -82,7 +89,10 @@ export interface ExecdServer {
  * would then fail with EADDRINUSE forever under `Restart=on-failure`. Before
  * binding, remove a socket nobody answers on and refuse to clobber a live one.
  */
-async function clearStaleSocket(socketPath: string): Promise<void> {
+async function clearStaleSocket(
+  socketPath: string,
+  probeConnect: (socketPath: string) => Socket,
+): Promise<void> {
   try {
     if (!lstatSync(socketPath).isSocket()) {
       throw new Error(`[muzzle-execd] ${socketPath} exists and is not a socket.`);
@@ -93,16 +103,29 @@ async function clearStaleSocket(socketPath: string): Promise<void> {
   }
 
   const alive = await new Promise<boolean>((resolve) => {
-    const probe = connect(socketPath);
-    const timer = setTimeout(() => probe.destroy(), 2_000);
+    let settled = false;
+    const probe = probeConnect(socketPath);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      // A bare `destroy()` emits `close`, not `error`, so the timeout has to
+      // resolve the probe itself or `startExecdServer()` hangs forever.
+      probe.destroy();
+      resolve(false);
+    }, 2_000);
     timer.unref?.();
     probe.once("connect", () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       probe.destroy();
       resolve(true);
     });
     probe.once("error", () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      probe.destroy();
       resolve(false);
     });
   });
@@ -232,8 +255,20 @@ class Connection {
   }
 
   private failOversize(id: number | null): void {
-    this.send(encodeExecdError(id, "bad_request", "Request frame exceeds the 64 KiB cap."));
-    this.destroy();
+    if (this.closed || this.socket.destroyed) return;
+    // Detach and mark closed BEFORE ending the write: `destroy()` right after
+    // `write()` can drop the buffered frame, so the `bad_request` answer must
+    // never depend on the fast path. `end()` flushes the frame before the FIN;
+    // the close listener then hits the `closed` guard and cannot double-detach
+    // or leave the connection in `connections`.
+    this.closed = true;
+    this.server.detach(this);
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    this.socket.end(
+      encodeExecdError(id, "bad_request", "Request frame exceeds the 64 KiB cap."),
+      () => this.socket.destroy(),
+    );
   }
 
   /** True when the constructor refused the peer; such a connection is never tracked. */
@@ -457,7 +492,7 @@ export async function startExecdServer(options: ExecdServerOptions): Promise<Exe
   }
 
   const socketPath = options.socketPath ?? options.config.socketPath;
-  await clearStaleSocket(socketPath);
+  await clearStaleSocket(socketPath, options.probeConnect ?? connect);
   const net = createServer({ allowHalfOpen: false });
   // Bun's node:net typings omit the option; the runtime honours the property.
   (net as unknown as { maxConnections: number }).maxConnections =

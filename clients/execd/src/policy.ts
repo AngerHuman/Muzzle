@@ -31,8 +31,6 @@ export interface SudoProfile {
   argv: SudoArgRule[];
   rest?: { regex: string; maxItems: number; allowLeadingDash?: boolean };
   allowedCwd: string[];
-  /** Optional caller-uid narrowing; absent means the UID allowlist is the only gate. */
-  allowedCallerUids?: number[];
   runAsUid: number;
   runAsGid: number;
   env: Record<string, string>;
