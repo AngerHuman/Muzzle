@@ -24,6 +24,8 @@
     "dev:web": "bun --cwd web dev",
     "build:client": "./clients/basic/build.sh",
     "build:execd": "./clients/execd/build.sh",
+    "smoke:execd-root": "sudo ./scripts/smoke-execd-root.sh",
+    "smoke:execd-client": "bun scripts/smoke-execd-client.ts",
     "bench:server": "bun scripts/contract-bench.ts",
     "check": "biome check .",
     "check:fix": "biome check --write .",

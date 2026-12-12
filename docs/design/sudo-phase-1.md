@@ -8,7 +8,7 @@
 
 ---
 
-## 0. Ограничения из docs-audit (`CONSOLIDATED.md`), влияющие на Фазу 1
+## 0. Ограничения из docs-audit (2026-12), влияющие на Фазу 1
 
 1. **Никаких ссылок и допущений из `docs/protocol-v1.md`:** только v2 wire (`MZ2\0`, `docs/design/muzzle-tunnel.md`, `packages/wire/src/*`). Фреймов `0x08`/`0x09`/`0x0a` из старого `5b0672f` нет — используются `Attest.posture` (`0x03`), `Ready.sudoEnabled` (`0x04`), `Op`/`OpResult`/`ErrorMessage` (`0x10..0x12`), `Event`/`EventAck` (`0x20..0x21`).
 2. **Лимиты кадров и доставка гранта:**
@@ -197,7 +197,7 @@
     - Гейт `evaluateSudoGate`.
     - Определить `idemKey = idempotencyKey ?? params.requestId ?? null`.
     - Если `idemKey !== null` и строка `(exclaveId, idemKey)` уже существует:
-      - сравнить `(host_id, caller_uid, exec_path, binary_sha256, args_json, cwd)`; несовпадение → `bad_request { reason: "idempotency_mismatch" }`;
+      - сравнить `(host_id, caller_uid, exec_path, binary_sha256, args_json, cwd, profile)`; несовпадение → `bad_request { reason: "idempotency_mismatch" }`;
       - совпадение + `status === "approved"` + `grant_payload_b64 !== null` + `reported_at === null` + `now < grant_expires_at` → вернуть **тот же** `{ status: "approved", requestId, grant: { payloadB64, sigB64 }, timeoutMs, grantExpiresAt }` (без нового `jti`);
       - совпадение, но grant уже истёк/стёрт/использован → `sudo_expired { reason: "grant_expired", requestId }` (не минтить второй `jti`!).
     - Иначе (новый запрос в v1 `always`):

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Root smoke test for muzzle-execd (Phase 2 step 2.6). Must run as root:
 #
-#   sudo SMOKE_USER=hatgor ./scripts/smoke-execd-root.sh
+#   sudo ./scripts/smoke-execd-root.sh     # or: bun run smoke:execd-root
 #
+# SMOKE_USER defaults to SUDO_USER (the invoking login); set it explicitly
+# to drive the client from a different uid.
 # It creates throwaway root-owned config under a temp dir, starts the real
 # binary, then runs the client as SMOKE_USER so SO_PEERCRED has to distinguish
 # two uids for real. Nothing outside the temp dir is modified.

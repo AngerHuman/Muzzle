@@ -1,6 +1,6 @@
 # Sudo Gate v2 — План Фазы 3 (Клиент `clients/basic/`: UDS-клиент, Posture, `TcpApi`, `SudoExecTool`)
 
-> **Status: РЕАЛИЗОВАНО (шаги 3.0–3.4; e2e — Фаза 5).** База `feat/sudo-gate-v2` после Фаз 0–2. Фаза 0 уже пробросила ленивый `identity.posture`, `onEvent` и `sudoEnabled()` в `clients/basic/src/channel/assemble.ts`; Фаза 2 реализовала `muzzle-execd` и перенесла UDS-контракт в `@muzzle/protocol/execd`. Клиентская часть sudo (`execd`-клиент, posture, `TcpApi.sudo.*`, `SudoExecTool`) **не реализована** — это и есть Фаза 3. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (шаги 3.0–3.4; e2e — Фаза 5).** База `feat/sudo-gate-v2` после Фаз 0–2. Фаза 0 уже пробросила ленивый `identity.posture`, `onEvent` и `sudoEnabled()` в `clients/basic/src/channel/assemble.ts`; Фаза 2 реализовала `muzzle-execd` и перенесла UDS-контракт в `@muzzle/protocol/execd`. Клиентская часть sudo (`execd`-клиент, posture, `TcpApi.sudo.*`, `SudoExecTool`) реализована в этой Фазе. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–2 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  

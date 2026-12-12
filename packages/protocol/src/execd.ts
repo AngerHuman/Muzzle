@@ -25,7 +25,11 @@ export const MAX_UDS_REQUEST_BYTES = 64 * 1024;
  */
 export const MAX_UDS_RESPONSE_BYTES = 4 * 1024 * 1024;
 
-/** Keep-alive idle window; `exec` gets `timeoutMs + 10s` on top. */
+/**
+ * Keep-alive idle window. The server never idles a connection with an
+ * in-flight request (the timer re-arms when it settles); the client gives
+ * `exec` a `timeoutMs + 15s` deadline.
+ */
 export const EXECD_IDLE_TIMEOUT_MS = 30_000;
 
 /** Same cap as the Hub-side envelope check: anything larger is not a grant. */

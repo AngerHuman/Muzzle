@@ -220,7 +220,12 @@ WantedBy=multi-user.target
     в шаге 2.1 либо base64-кодировать потоки (предпочтительно), либо ограничить
     общий encoded-размер и отдавать `too_large`. Лимит в `ExecdClient` (Фаза 3)
     должен совпадать.
-  - Соединение короткоживущее или keep-alive с idle-таймаутом 30 s (для `exec` — `timeoutMs + 10 s`).
+  - Соединение keep-alive с idle-таймаутом 30 s (`EXECD_IDLE_TIMEOUT_MS`):
+    idle-таймер не вооружён, пока есть in-flight запрос, — запущенный `exec`
+    не обрывается, таймер перевзводится после его завершения. Клиентский
+    дедлайн `exec` — `timeoutMs + 15 s` (`EXEC_TIMEOUT_MARGIN_MS` в
+    `clients/basic/src/execd/client.ts`: запас на `SIGTERM → 3 s → SIGKILL` и
+    доставку фрейма).
   - `SO_PEERCRED` читается сразу в `open` сокета; если `peer.uid` не в `executor.allowedUids` → немедленное закрытие без ответа + запись в `journald`.
 
 ### 3.1. Конверт
@@ -312,21 +317,23 @@ WantedBy=multi-user.target
 
 ### 3.3. Коды ошибок UDS и `retryable`
 
-| `code`                    | Когда                                                               | `retryable` |
-| ------------------------- | ------------------------------------------------------------------- | ----------- |
-| `bad_request`             | невалидный JSON / схема / размер > 64 KiB                           | `false`     |
-| `peer_unauthorized`       | `SO_PEERCRED` не в `allowedUids` или `callerUid` не совпал          | `false`     |
-| `policy_unavailable`      | `sudo-policy.json` отсутствует/битый/плохие права                   | `false`     |
-| `policy_denied`           | команда, `argv`, `cwd`, `exclaveId` или `timeoutMs` вне профиля     | `false`     |
-| `binary_not_found`        | бинарь не найден в фиксированном `PATH`                             | `false`     |
-| `binary_unsafe`           | бинарь не regular file, не `uid=0` или group/world writable         | `false`     |
-| `binary_changed`          | `sha256` файла при `exec` не совпал с `grant.binarySha256` (TOCTOU) | `false`     |
-| `grant_invalid_signature` | неизвестный `kid`, невалидный формат или подпись                    | `false`     |
-| `grant_host_mismatch`     | `grant.hostId !== executor.hostId`                                  | `false`     |
-| `grant_expired`           | `now >= exp`, `iat > now + skew` или `exp - iat > maxGrantTtlSec`   | `false`     |
-| `grant_replayed`          | `jti` уже есть в `/var/lib/muzzle-execd/jti.db`                     | `false`     |
-| `executor_busy`           | достигнут `maxConcurrentExecs` или `maxConcurrentPerUid`            | `true`      |
-| `exec_failed`             | системная ошибка спавна (`EACCES`, `ENOENT`, `ENOMEM`)              | `false`     |
+| `code`                    | Когда                                                                                                 | `retryable` |
+| ------------------------- | ----------------------------------------------------------------------------------------------------- | ----------- |
+| `bad_request`             | невалидный JSON / схема / размер > 64 KiB                                                             | `false`     |
+| `peer_unauthorized`       | `SO_PEERCRED` не в `allowedUids` или `callerUid` не совпал                                            | `false`     |
+| `policy_unavailable`      | `sudo-policy.json` отсутствует/битый/плохие права                                                     | `false`     |
+| `policy_denied`           | команда, `argv`, `cwd`, `exclaveId` или `timeoutMs` вне профиля                                       | `false`     |
+| `binary_not_found`        | бинарь не найден в фиксированном `PATH`                                                               | `false`     |
+| `binary_unsafe`           | бинарь не regular file, не `uid=0` или group/world writable                                           | `false`     |
+| `binary_changed`          | `sha256` файла при `exec` не совпал с `grant.binarySha256` (TOCTOU)                                   | `false`     |
+| `grant_invalid_signature` | неизвестный `kid`, невалидный формат или подпись                                                      | `false`     |
+| `grant_host_mismatch`     | `grant.hostId !== executor.hostId`                                                                    | `false`     |
+| `grant_expired`           | `now >= exp`, `iat > now + skew` или `exp - iat > maxGrantTtlSec`                                     | `false`     |
+| `grant_replayed`          | `jti` уже есть в `/var/lib/muzzle-execd/jti.db`                                                       | `false`     |
+| `executor_busy`           | достигнут `maxConcurrentExecs` или `maxConcurrentPerUid`                                              | `true`      |
+| `exec_failed`             | системная ошибка спавна (`EACCES`, `ENOENT`, `ENOMEM`)                                                | `false`     |
+| `too_large`               | ответ не влезает в `MAX_UDS_RESPONSE_BYTES` (4 MiB); writer отвечает ошибкой, а не молча роняет байты | `false`     |
+| `internal_error`          | необработанная ошибка раннера или парсера                                                             | `false`     |
 
 ---
 
@@ -379,8 +386,10 @@ WantedBy=multi-user.target
 >   в journald — только размеры/хеши. Редакция root-вывода — TODO, тот же класс,
 >   что `inject_secret` (не containment).
 
-- **Спайк `fexecve`/`execveat` (выполняется в Фазе 2, внедрение — TODO до расширения пилота):**
-  - Отдельный исследовательский скрипт `scripts/spike-fexecve.ts` (или запись результата в `docs/design/spike-fexecve-result.md`): проверить на Linux Bun 1.4.5 два варианта: (a) `open(O_RDONLY|O_NOFOLLOW)` + передача FD без `O_CLOEXEC` в `Bun.spawn(["/proc/self/fd/<N>", ...])` vs (b) минимальный C-shim (~40 строк) с `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` + `close_range`. Зафиксировать артефакт спайка, но не блокировать v1-пилот.
+- **Спайк `fexecve`/`execveat` (выполнен в Фазе 2, внедрение — TODO до расширения пилота):**
+  - Запись результата — в [`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md)
+    (одноразовый исследовательский скрипт удалён после записи, история — в git):
+    проверить на Linux Bun 1.4.5 два варианта: (a) `open(O_RDONLY|O_NOFOLLOW)` + передача FD без `O_CLOEXEC` в `Bun.spawn(["/proc/self/fd/<N>", ...])` vs (b) минимальный C-shim (~40 строк) с `execveat(fd, "", argv, envp, AT_EMPTY_PATH)` + `close_range`. Зафиксировать артефакт спайка, но не блокировать v1-пилот.
 
 ---
 
