@@ -22,6 +22,7 @@ import {
   getSudoRequestById,
   getSudoRequestForExclave,
   listSudoEnabledExclaveRows,
+  newRowAsStored,
   recordSudoReportAndScrubGrant,
   revokePendingForExclave,
   scrubExpiredGrants,
@@ -29,7 +30,13 @@ import {
   toSudoRequestRecord,
   updateSudoPolicy,
 } from "./repository";
-import { type ExclaveSudoRow, SudoError, type SudoRequestRow, type SudoServiceDeps } from "./types";
+import {
+  type ExclaveSudoRow,
+  type NewSudoRequestRow,
+  SudoError,
+  type SudoRequestRow,
+  type SudoServiceDeps,
+} from "./types";
 
 /**
  * The sudo domain service: the gate verdict, the one-shot grant mint and the
@@ -294,18 +301,15 @@ export async function handleSudoRequest(
 
   // The grant payload carries the requestId, so allocation, signing and the
   // insert are one retry unit: a generated id that loses the PK race at the
-  // insert re-allocates and re-signs (up to REQUEST_ID_ATTEMPTS), while a
-  // client id that collides anyway (only a concurrent writer can take it
-  // between the check and the insert) answers the same conflict error — the
-  // raw SQLiteError never escapes the service.
+  // insert re-allocates and re-signs (up to REQUEST_ID_ATTEMPTS) — the PK
+  // violation itself is the collision signal, no pre-SELECT needed (F42) —
+  // while a client id that collides anyway answers the same neutral conflict
+  // error, so the raw SQLiteError never escapes the service.
   let requestId = requestedId ?? "";
-  let minted: { envelope: SudoGrantEnvelope; grantExpiresAt: string } | null = null;
+  let minted: { row: NewSudoRequestRow; envelope: SudoGrantEnvelope; grantExpiresAt: string } | null =
+    null;
   for (let attempt = 0; attempt < REQUEST_ID_ATTEMPTS && minted === null; attempt += 1) {
-    if (requestId === "") {
-      const candidate = `sr_${crypto.randomUUID()}`;
-      if (getSudoRequestById(deps.db, candidate) !== undefined) continue;
-      requestId = candidate;
-    }
+    if (requestId === "") requestId = `sr_${crypto.randomUUID()}`;
 
     const iat = Math.floor(Date.now() / 1000);
     const exp = iat + deps.config.sudoGrantTtlSec;
@@ -334,33 +338,34 @@ export async function handleSudoRequest(
     const envelope = deps.signer.signGrant(payload);
     const grantExpiresAt = new Date(exp * 1000).toISOString();
 
+    const row: NewSudoRequestRow = {
+      id: requestId,
+      exclaveId,
+      sessionId,
+      idempotencyKey: idemKey,
+      hostId: params.hostId,
+      callerUid: params.callerUid,
+      profile: params.profile ?? null,
+      command: params.command,
+      execPath: params.execPath,
+      binarySha256: params.binarySha256,
+      args: params.args ?? [],
+      cwd: params.cwd,
+      reason: params.reason,
+      status: "approved",
+      decisionActor: "auto",
+      decidedAt: nowIso,
+      expiresAt: null,
+      timeoutMs,
+      jti,
+      grantPayloadB64: envelope.payloadB64,
+      grantSigB64: envelope.sigB64,
+      grantExpiresAt,
+      createdAt: nowIso,
+    };
     try {
-      createSudoRequest(deps.db, {
-        id: requestId,
-        exclaveId,
-        sessionId,
-        idempotencyKey: idemKey,
-        hostId: params.hostId,
-        callerUid: params.callerUid,
-        profile: params.profile ?? null,
-        command: params.command,
-        execPath: params.execPath,
-        binarySha256: params.binarySha256,
-        args: params.args ?? [],
-        cwd: params.cwd,
-        reason: params.reason,
-        status: "approved",
-        decisionActor: "auto",
-        decidedAt: nowIso,
-        expiresAt: null,
-        timeoutMs,
-        jti,
-        grantPayloadB64: envelope.payloadB64,
-        grantSigB64: envelope.sigB64,
-        grantExpiresAt,
-        createdAt: nowIso,
-      });
-      minted = { envelope, grantExpiresAt };
+      createSudoRequest(deps.db, row);
+      minted = { row, envelope, grantExpiresAt };
     } catch (error) {
       if (isUniqueViolation(error) && idemKey !== null) {
         // A concurrent retry won the insert between our pre-check and this
@@ -379,13 +384,12 @@ export async function handleSudoRequest(
     });
   }
 
-  const persisted = getSudoRequestForExclave(deps.db, exclaveId, requestId);
-  if (persisted !== undefined) {
-    deps.adminEvents.broadcast({
-      type: "sudo.resolved",
-      request: toSudoRequestRecord(persisted),
-    });
-  }
+  // The broadcast record is assembled from the in-memory insert row — no
+  // post-INSERT SELECT (F42).
+  deps.adminEvents.broadcast({
+    type: "sudo.resolved",
+    request: toSudoRequestRecord(newRowAsStored(minted.row)),
+  });
   deps.expiry?.arm();
 
   return {
