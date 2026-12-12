@@ -52,8 +52,15 @@ export interface ExecdExecutorPort {
 
 export interface ExecdServerOptions {
   config: ExecdConfig;
-  keys: GrantKeySet;
-  policy: LoadedPolicy;
+  /**
+   * The CURRENT grant keys: SIGHUP rebinds them under the running server and
+   * `probe` reads through this getter, so the key set lives in exactly one
+   * place (the reload closure in `index.ts`) instead of a closure AND a
+   * `RunningServer` copy kept in sync by `reload()` (F07).
+   */
+  keys: () => GrantKeySet;
+  /** The current policy: the same reload contract as `keys` (F07). */
+  policy: () => LoadedPolicy;
   executor: ExecdExecutorPort;
   audit: AuditSink;
   /** Overrides `config.socketPath` (tests use a temp path). */
@@ -83,12 +90,11 @@ export interface ExecdServerSeams {
   probeConnect?: (socketPath: string) => Socket;
 }
 
-/** The live server handle; `reload` swaps the key set and policy atomically. */
+/** The live server handle; keys/policy are reloaded through the options getters. */
 export interface ExecdServer {
   readonly socketPath: string;
   /** Accepted connections currently open; `close()` removes them all. */
   readonly connectionCount: number;
-  reload(keys: GrantKeySet, policy: LoadedPolicy): void;
   close(): Promise<void>;
 }
 
@@ -364,8 +370,10 @@ class Connection {
 
   private probe(): ExecdProbeResult {
     const config = this.serverOptions.config;
-    const keys = this.server.currentKeys();
-    const policy = this.server.currentPolicy();
+    // The getters, not stored copies: a SIGHUP reload rebinds them and the
+    // next probe sees the new set without any `server.reload()` (F07).
+    const keys = this.serverOptions.keys();
+    const policy = this.serverOptions.policy();
     return {
       available: true,
       version: EXECD_PROTOCOL_VERSION,
@@ -431,44 +439,27 @@ class Connection {
   }
 }
 
-/** The mutable half of the server: keys/policy swapped by SIGHUP, connections tracked. */
+/**
+ * The mutable half of the server: accepted connections tracked for `close()`.
+ * The keys/policy are NOT stored here — `probe` reads them through the
+ * options getters the SIGHUP reload rebinds, so there is a single storage
+ * (F07) and no `reload()` to keep in sync.
+ */
 class RunningServer implements ExecdServer {
-  private keys: GrantKeySet;
-  private policy: LoadedPolicy;
   private readonly connections = new Set<Connection>();
   private readonly net: Server;
   closed = false;
 
   constructor(
     readonly socketPath: string,
-    keys: GrantKeySet,
-    policy: LoadedPolicy,
     net: Server,
   ) {
-    this.keys = keys;
-    this.policy = policy;
     this.net = net;
   }
 
-  /** The policy `probe` and `Executor` see; reload swaps it under one reference. */
+  /** Accepted connections currently open; `close()` removes them all. */
   get connectionCount(): number {
     return this.connections.size;
-  }
-
-  currentPolicy(): LoadedPolicy {
-    return this.policy;
-  }
-
-  currentKeys(): GrantKeySet {
-    return this.keys;
-  }
-
-  reload(keys: GrantKeySet, policy: LoadedPolicy): void {
-    // Two assignments, each atomic; a connection either sees both new values
-    // or neither, and an in-flight grant still verifies against the old set
-    // only if it already read it.
-    this.keys = keys;
-    this.policy = policy;
   }
 
   attach(socket: Socket, options: ExecdServerOptions): void {
@@ -521,7 +512,7 @@ export async function startExecdServer(
   // Bun's node:net typings omit the option; the runtime honours the property.
   (net as unknown as { maxConnections: number }).maxConnections =
     options.config.maxConnections ?? 64;
-  const server = new RunningServer(socketPath, options.keys, options.policy, net);
+  const server = new RunningServer(socketPath, net);
   net.on("connection", (socket: Socket) => {
     server.attach(socket, options);
   });
