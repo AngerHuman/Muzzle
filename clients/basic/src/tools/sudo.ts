@@ -27,6 +27,7 @@
 
 import type { ExecdExecResult } from "@muzzle/protocol/execd";
 import {
+  readGrantJti,
   SUDO_REQUEST_LIMITS,
   type SudoGrantEnvelope,
   type SudoRequestParams,
@@ -68,22 +69,15 @@ function isRecoverable(error: unknown): boolean {
 }
 
 /**
- * Reads the one-shot `jti` out of the grant payload (base64url JSON). The jti
- * only feeds the cancel side channel, but an unreadable payload means the
- * grant is not what the Hub signed — fail closed rather than exec blind.
+ * Reads the one-shot `jti` out of the grant payload through the shared
+ * `readGrantJti`. The jti only feeds the cancel side channel, but an
+ * unreadable payload means the grant is not what the Hub signed — fail
+ * closed rather than exec blind.
  */
 function grantJti(grant: SudoGrantEnvelope): string {
-  let payload: unknown;
-  try {
-    payload = JSON.parse(Buffer.from(grant.payloadB64, "base64url").toString("utf8"));
-  } catch {
-    throw new Error("muzzle: sudo_denied: grant is malformed");
-  }
-  if (typeof payload === "object" && payload !== null) {
-    const jti = (payload as { jti?: unknown }).jti;
-    if (typeof jti === "string") return jti;
-  }
-  throw new Error("muzzle: sudo_denied: grant is malformed");
+  const jti = readGrantJti(grant);
+  if (jti === null) throw new Error("muzzle: sudo_denied: grant is malformed");
+  return jti;
 }
 
 function requireNonEmpty(value: unknown, field: string, maxChars: number): string {
@@ -234,11 +228,6 @@ export class SudoExecTool extends Tool {
   ) {
     super(api);
     this.api.onSudoRevoke((event) => this.handleRevoke(event));
-  }
-
-  /** Number of privileged children currently running (diagnostics and tests). */
-  get inFlightCount(): number {
-    return this.activeExecs.size;
   }
 
   async execute(input: unknown, signal?: AbortSignal): Promise<unknown> {
