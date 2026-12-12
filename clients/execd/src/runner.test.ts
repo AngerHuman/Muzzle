@@ -1038,7 +1038,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
         [testProfile(target.execPath, "root-test", { runAsUid: 0, runAsGid: 0 })],
         {
           configOverrides: { useSystemdScope: true, requireSystemdScopeForRoot: true },
-          runnerOverrides: { useSystemdScope: true, spawn: failingSystemdRun },
+          runnerOverrides: { spawn: failingSystemdRun },
         },
       );
       const claim = grantPayload(harness.keys, {
@@ -1060,7 +1060,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
     const target = requireTarget(echoTarget, "echo binary");
     const harness = setup([testProfile(target.execPath, "echo-test")], {
       configOverrides: { useSystemdScope: true },
-      runnerOverrides: { useSystemdScope: true, spawn: failingSystemdRun },
+      runnerOverrides: { spawn: failingSystemdRun },
     });
     const claim = grantPayload(harness.keys, {
       execPath: target.execPath,

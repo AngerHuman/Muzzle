@@ -312,10 +312,6 @@ export interface RunnerOptions {
   policy: () => LoadedPolicy;
   jti: JtiStore;
   audit: AuditSink;
-  /** Test-only: cannot override command permission/spawn, but can override the clock. */
-  now?: () => number;
-  /** true → try systemd-run (if available), false/undefined → PGID fallback. */
-  useSystemdScope?: boolean;
   /**
    * Test seam for the spawn itself; defaults to `Bun.spawn`. Lets a test make
    * `systemd-run` fail to start, which is the only way to reach the
@@ -330,8 +326,6 @@ export class Executor {
   private readonly policy: () => LoadedPolicy;
   private readonly jti: JtiStore;
   private readonly audit: AuditSink;
-  private readonly now: () => number;
-  private readonly useSystemdScope: boolean;
   private readonly spawnFn: ExecdSpawnFn;
 
   private readonly active = new Map<string, InFlightEntry>();
@@ -350,8 +344,6 @@ export class Executor {
     this.policy = options.policy;
     this.jti = options.jti;
     this.audit = options.audit;
-    this.now = options.now ?? (() => Date.now());
-    this.useSystemdScope = options.useSystemdScope === true;
     this.spawnFn = options.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
   }
 
@@ -557,7 +549,7 @@ export class Executor {
     envelope: SudoGrantEnvelope,
     caller: { uid: number; pid?: number },
   ): Promise<ExecdExecResult> {
-    const startedAt = this.now();
+    const startedAt = Date.now();
     let payload: SudoGrantPayload | undefined;
     let profile: SudoProfile | undefined;
     // Only the call that actually inserted the slot may delete it in
@@ -575,7 +567,7 @@ export class Executor {
         config: this.config,
         callerUid: caller.uid,
         policy: this.policy(),
-        nowMs: this.now(),
+        nowMs: Date.now(),
       });
       if (!outcome.ok) {
         throw new RunnerError(outcome.code, outcome.message, outcome.details);
@@ -677,10 +669,10 @@ export class Executor {
       // stays valid for a retry, and `drain()` cannot hang on a command that
       // never started (F02).
       if (activeEntry.cancelled || this.shutdownPromise !== null) {
-        const cancelledDurationMs = Math.max(0, this.now() - startedAt);
+        const cancelledDurationMs = Math.max(0, Date.now() - startedAt);
         const cancelledSha256 = createHash("sha256").update(Buffer.from([0x00])).digest("hex");
         this.audit.write({
-          ts: new Date(this.now()).toISOString(),
+          ts: new Date().toISOString(),
           event: "cancelled",
           hostId: this.config.hostId,
           status: "cancelled",
@@ -766,7 +758,7 @@ export class Executor {
 
       // 4. Spend the jti before the spawn: a crash between here and the exit
       //    must not re-admit the replay.
-      const claim = this.jti.claim(payload.jti, payload.exp, this.now());
+      const claim = this.jti.claim(payload.jti, payload.exp, Date.now());
       if (!claim.ok) {
         throw new RunnerError("grant_replayed", "Grant jti was already spent.", {
           jti: payload.jti,
@@ -829,7 +821,7 @@ export class Executor {
 
         const exitCode = proc.exitCode;
         const signal = proc.signalCode === null ? null : String(proc.signalCode);
-        const durationMs = Math.max(0, this.now() - startedAt);
+        const durationMs = Math.max(0, Date.now() - startedAt);
         const outputSha256 = createHash("sha256")
           .update(stdout.bytes)
           .update(Buffer.from([0x00]))
@@ -848,7 +840,7 @@ export class Executor {
             ? "cancelled"
             : "ok";
         this.audit.write({
-          ts: new Date(this.now()).toISOString(),
+          ts: new Date().toISOString(),
           event,
           hostId: this.config.hostId,
           status,
@@ -913,7 +905,7 @@ export class Executor {
     reason: string,
   ): void {
     this.audit.write({
-      ts: new Date(this.now()).toISOString(),
+      ts: new Date().toISOString(),
       event: "refused",
       hostId: this.config.hostId,
       status: "error",
@@ -1001,7 +993,7 @@ export class Executor {
             if (code === 0) return;
             const stderr = await new Response(proc.stderr).text();
             this.audit.write({
-              ts: new Date(this.now()).toISOString(),
+              ts: new Date().toISOString(),
               event: "refused",
               hostId: this.config.hostId,
               status: "error",
@@ -1011,7 +1003,7 @@ export class Executor {
           .catch(() => {});
       } catch (error) {
         this.audit.write({
-          ts: new Date(this.now()).toISOString(),
+          ts: new Date().toISOString(),
           event: "refused",
           hostId: this.config.hostId,
           status: "error",
@@ -1030,7 +1022,10 @@ export class Executor {
   // --- spawning ----------------------------------------------------------------------
 
   private systemdScopeAvailable(): boolean {
-    if (!this.useSystemdScope || !this.config.useSystemdScope) return false;
+    // The one source of the switch (F06): `config.useSystemdScope`. The old
+    // `RunnerOptions.useSystemdScope` duplicate could only ever narrow it,
+    // and `index.ts` passed the config value through verbatim anyway.
+    if (!this.config.useSystemdScope) return false;
     if (Bun.which("systemd-run", { PATH: FIXED_PATH }) === null) return false;
     return existsSync(SYSTEMD_SYSTEM_DIR);
   }
