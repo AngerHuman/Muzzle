@@ -17,7 +17,8 @@ import { type BuiltExclave, E2eServer } from "./helpers/server";
  * - The real-root suite runs only where `sudo -n true` works. It starts the
  *   *compiled* `muzzle-execd` as root with real `0644 root:root` config, so
  *   `SO_PEERCRED`, the `0750`/`0660` socket, grant verification and the
- *   `sudo_exec` pipeline are exercised end to end.
+ *   `sudo_exec` pipeline are exercised end to end. The skip is counted and
+ *   printed, and `MUZZLE_E2E_REQUIRE_ROOT=1` fails instead of skipping (F89).
  *
  * Replay/policy tests sign grants with the Hub's own key file (the same bytes
  * `server/.../signing.ts` signs) and speak the UDS directly, because a grant
@@ -171,63 +172,106 @@ describe("A1: unprivileged client without muzzle-execd", () => {
   });
 });
 
-const rootSuite = rootAvailable() ? describe : describe.skip;
+/**
+ * F89: the root suite's skip must be visible. `rootAvailable()` spawns
+ * `sudo -n` (and stats `/run/systemd`) per call, so the answer is cached
+ * once; `MUZZLE_E2E_REQUIRE_ROOT=1` — the release gate — turns the skip
+ * into a failure instead of a silent pass.
+ */
+let rootReadyCache: boolean | undefined;
+function rootReady(): boolean {
+  if (rootReadyCache !== undefined) return rootReadyCache;
+  try {
+    rootReadyCache = rootAvailable();
+  } catch {
+    // A host where `sudo` is not even on PATH fails the same way as one
+    // where `sudo -n` needs a password: the suite skips (F89), it does not
+    // crash at collection time.
+    rootReadyCache = false;
+  }
+  return rootReadyCache;
+}
 
-rootSuite("B: real root muzzle-execd + real Hub", () => {
+/** Root-suite cases skipped on this host, counted for the run log (F89). */
+let skippedRootCases = 0;
+
+/**
+ * One root-suite case: a real test where `sudo -n` + a systemd scope exist,
+ * a counted skip where they do not. The counter lets a rootless host tell
+ * "0 of N ran" apart from "the suite never loaded" (F89).
+ */
+function rootTest(name: string, fn: () => Promise<void> | void, timeoutMs: number): void {
+  if (rootReady()) {
+    test(name, fn, timeoutMs);
+  } else {
+    skippedRootCases += 1;
+    test.skip(name, fn, timeoutMs);
+  }
+}
+
+/**
+ * F89: the suite is registered unconditionally so its skip decisions happen
+ * at module level — a `describe.skip` callback would run too late for the
+ * counter log below. `beforeAll` only registers where root actually runs;
+ * every case goes through `rootTest`, which counts the skips.
+ */
+describe("B: real root muzzle-execd + real Hub", () => {
   let server: E2eServer;
   let built: BuiltExclave;
   let execd: RootExecd;
   let client: McpProcess;
   let keys: SudoSigningKeysResponse;
 
-  beforeAll(async () => {
-    server = await E2eServer.start();
-    await server.createSecret({
-      key: "e2e_plain",
-      value: "root-suite-plain",
-      modes: { plain: true, inject: false, rest: false },
-    });
-    built = await server.buildExclave("rootsudo");
-    keys = await signingKeys(server);
-    execd = await RootExecd.start({
-      grantKeysJson: keys.grantKeysJson,
-      exclaveId: built.exclaveId,
-      allowedUid: uid,
-    });
+  if (rootReady()) {
+    beforeAll(async () => {
+      server = await E2eServer.start();
+      await server.createSecret({
+        key: "e2e_plain",
+        value: "root-suite-plain",
+        modes: { plain: true, inject: false, rest: false },
+      });
+      built = await server.buildExclave("rootsudo");
+      keys = await signingKeys(server);
+      execd = await RootExecd.start({
+        grantKeysJson: keys.grantKeysJson,
+        exclaveId: built.exclaveId,
+        allowedUid: uid,
+      });
 
-    client = spawnClient(built.binaryPath, execd.socketPath);
-    await client.initialize();
-    await server.waitForConnected(built.exclaveId);
-    await waitFor(async () => {
-      const record = await server.exclave(built.exclaveId);
-      return record.sudo?.posture?.executor.available === true;
-    });
+      client = spawnClient(built.binaryPath, execd.socketPath);
+      await client.initialize();
+      await server.waitForConnected(built.exclaveId);
+      await waitFor(async () => {
+        const record = await server.exclave(built.exclaveId);
+        return record.sudo?.posture?.executor.available === true;
+      });
 
-    // Enable after the posture is attested. The live session picks the gate
-    // up through the pushed `sudo.state` event — no client restart: retry
-    // `sudo_exec` until the push has landed (the first success also proves
-    // the flag is live on the admitted tunnel).
-    const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled: true, allowedBins: ["uname", "sleep"] }),
-    });
-    expect(enable.status).toBe(200);
-    await waitFor(async () => {
-      try {
-        const text = await client.callTool("sudo_exec", {
-          command: "uname",
-          args: ["-a"],
-          reason: "e2e live gate open",
-          timeoutMs: 10_000,
-        });
-        return (JSON.parse(text) as { exitCode: number }).exitCode === 0;
-      } catch {
-        // The event has not landed yet: the local gate still answers
-        // `sudo_disabled`. Retry until the deadline.
-        return false;
-      }
-    }, 5_000);
-  }, SETUP_TIMEOUT);
+      // Enable after the posture is attested. The live session picks the gate
+      // up through the pushed `sudo.state` event — no client restart: retry
+      // `sudo_exec` until the push has landed (the first success also proves
+      // the flag is live on the admitted tunnel).
+      const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: true, allowedBins: ["uname", "sleep"] }),
+      });
+      expect(enable.status).toBe(200);
+      await waitFor(async () => {
+        try {
+          const text = await client.callTool("sudo_exec", {
+            command: "uname",
+            args: ["-a"],
+            reason: "e2e live gate open",
+            timeoutMs: 10_000,
+          });
+          return (JSON.parse(text) as { exitCode: number }).exitCode === 0;
+        } catch {
+          // The event has not landed yet: the local gate still answers
+          // `sudo_disabled`. Retry until the deadline.
+          return false;
+        }
+      }, 5_000);
+    }, SETUP_TIMEOUT);
+  }
 
   afterAll(async () => {
     if (client) await stopClient(client);
@@ -235,7 +279,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     await server?.dispose();
   }, SETUP_TIMEOUT);
 
-  test(
+  rootTest(
     "full auto-approve cycle, audit row scrubbed after report",
     async () => {
       const text = await client.callTool("sudo_exec", {
@@ -285,7 +329,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  test(
+  rootTest(
     "a Hub-signed grant is one-shot on the real UDS",
     async () => {
       const plan = await execd.client.prepare({
@@ -335,7 +379,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  test(
+  rootTest(
     "local policy denies a command and a swapped binary is refused",
     async () => {
       let denied: unknown;
@@ -392,7 +436,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  test(
+  rootTest(
     "a restart keeps the jti replay guard",
     async () => {
       const scratch = await RootExecd.start({
@@ -422,7 +466,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  test(
+  rootTest(
     "a uid outside allowedUids gets no answer",
     async () => {
       const refused = await RootExecd.start({
@@ -441,7 +485,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  test(
+  rootTest(
     "v1 rejects approve/lease policy",
     async () => {
       for (const policy of ["approve", "lease"]) {
@@ -455,7 +499,7 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     TEST_TIMEOUT,
   );
 
-  test(
+  rootTest(
     "a running sudo_exec does not block ping/secrets; revoke kills it",
     async () => {
       const started = Date.now();
@@ -492,4 +536,25 @@ rootSuite("B: real root muzzle-execd + real Hub", () => {
     },
     TEST_TIMEOUT,
   );
+
+  // F89: every rootTest above has run — the counter is final here. Bun
+  // defers describe callbacks until after module evaluation, so the skip
+  // log cannot live at module level (it would always read 0).
+  if (!rootReady()) {
+    console.error(
+      `[muzzle-e2e] sudo root suite: skipping ${skippedRootCases} root case(s) ` +
+        "(no passwordless sudo or no systemd scope); " +
+        "set MUZZLE_E2E_REQUIRE_ROOT=1 to fail instead",
+    );
+  }
 });
+
+// F89: make the root-suite skip loud. A developer run stays green; the
+// release gate (MUZZLE_E2E_REQUIRE_ROOT=1) fails instead of silently
+// passing 0 of N cases. Module level: the skip decision is final there.
+if (!rootReady() && process.env.MUZZLE_E2E_REQUIRE_ROOT === "1") {
+  throw new Error(
+    "[muzzle-e2e] MUZZLE_E2E_REQUIRE_ROOT=1 but the sudo root suite is " +
+      "unavailable (needs Linux + passwordless `sudo -n` + a systemd scope)",
+  );
+}
