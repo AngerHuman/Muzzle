@@ -1189,6 +1189,50 @@ code {
   overflow: hidden;
 }
 
+/* Secret ops and sudo ops are told apart visually: an edge stripe on the
+   row's first cell, plus a compact kind badge next to the method name.
+   Scoped to .logs-table so the stripe selectors outrank the generic
+   .data-table cell rules that precede them. */
+.logs-table .log-row--secrets td:first-child {
+  box-shadow: inset 3px 0 rgba(132, 182, 255, 0.5);
+}
+
+.logs-table .log-row--sudo td:first-child {
+  box-shadow: inset 3px 0 rgba(183, 164, 255, 0.65);
+}
+
+.log-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 7px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.log-kind svg {
+  flex: none;
+}
+
+.log-kind--secrets {
+  border-color: rgba(132, 182, 255, 0.24);
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.log-kind--sudo {
+  border-color: var(--violet-border);
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
 .params-cell summary {
   cursor: pointer;
   max-width: 340px;

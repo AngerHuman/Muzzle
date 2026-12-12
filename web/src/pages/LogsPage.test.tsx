@@ -10,7 +10,7 @@ import {
   StubWebSocket,
 } from "../../test/stub-websocket";
 import type { ExclaveRecord, OpLogEntry } from "../shared/types";
-import { LogsPage } from "./LogsPage";
+import { LogsPage, logCategory } from "./LogsPage";
 
 const realFetch = globalThis.fetch;
 
@@ -253,6 +253,29 @@ function HideableLogs() {
   );
 }
 
+describe("logCategory", () => {
+  test("maps the secrets.* prefix to secrets", () => {
+    expect(logCategory("secrets.list")).toBe("secrets");
+    expect(logCategory("secrets.get")).toBe("secrets");
+    expect(logCategory("secrets.inject")).toBe("secrets");
+  });
+
+  test("maps the sudo.* prefix to sudo", () => {
+    expect(logCategory("sudo.request")).toBe("sudo");
+    expect(logCategory("sudo.status")).toBe("sudo");
+    expect(logCategory("sudo.report")).toBe("sudo");
+  });
+
+  test("null, empty and foreign methods are other", () => {
+    expect(logCategory(null)).toBe("other");
+    expect(logCategory(undefined)).toBe("other");
+    expect(logCategory("")).toBe("other");
+    expect(logCategory("secrets")).toBe("other");
+    expect(logCategory("sudo")).toBe("other");
+    expect(logCategory("exclave.connected")).toBe("other");
+  });
+});
+
 describe("LogsPage", () => {
   test("renders rows with exclave, method, params and outcome", async () => {
     stubLogs();
@@ -282,6 +305,58 @@ describe("LogsPage", () => {
     expect(rowKeys(container)[1]).toBe("—");
     // secrets.list carries no key at all.
     expect(rowKeys(container)[2]).toBe("—");
+  });
+
+  test("a secrets row gets the secrets stripe, the Secret badge and the key badge", async () => {
+    stubLogs([entry(1, { method: "secrets.get", params: '{"key":"worker_pass"}' })]);
+    const container = await openPage();
+
+    const row = container.querySelector(".logs-table tbody tr");
+    expect(row?.classList.contains("log-row--secrets")).toBe(true);
+    expect(row?.querySelector(".log-kind--secrets")?.textContent).toBe("Secret");
+    expect(rowKeys(container)[0]).toBe("worker_pass");
+  });
+
+  test("a sudo.request row gets the sudo stripe, the Sudo badge and the command badge", async () => {
+    stubLogs([entry(1, { method: "sudo.request", params: '{"command":"uname","args":["-a"]}' })]);
+    const container = await openPage();
+
+    const row = container.querySelector(".logs-table tbody tr");
+    expect(row?.classList.contains("log-row--sudo")).toBe(true);
+    expect(row?.querySelector(".log-kind--sudo")?.textContent).toBe("Sudo");
+
+    const badge = row?.querySelector(".col-key .token-badge");
+    expect(badge?.textContent).toBe("uname");
+    // The shield icon: its first path is the shield outline, not the key glyph.
+    expect(row?.querySelector(".col-key .token-badge svg path")?.getAttribute("d")).toContain(
+      "M12 3",
+    );
+  });
+
+  test("sudo.status and sudo.report carry the Sudo badge but no command", async () => {
+    stubLogs([
+      entry(2, { method: "sudo.report", params: '{"exitCode":0}' }),
+      entry(1, { method: "sudo.status" }),
+    ]);
+    const container = await openPage();
+
+    const rows = Array.from(container.querySelectorAll(".logs-table tbody tr"));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.classList.contains("log-row--sudo")).toBe(true);
+      expect(row.querySelector(".log-kind--sudo")?.textContent).toBe("Sudo");
+    }
+    expect(rowKeys(container)).toEqual(["—", "—"]);
+  });
+
+  test("a method outside the vocabulary stays neutral: no badge, no stripe", async () => {
+    stubLogs([entry(1, { method: "future.op" })]);
+    const container = await openPage();
+
+    const row = container.querySelector(".logs-table tbody tr");
+    expect(row?.querySelector(".log-kind")).toBeNull();
+    expect(row?.classList.contains("log-row--secrets")).toBe(false);
+    expect(row?.classList.contains("log-row--sudo")).toBe(false);
   });
 
   test("the clipped-payload regex rescues a key that survived the cut", async () => {
