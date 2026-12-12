@@ -374,12 +374,13 @@ describe("execd UDS server", () => {
   test("drops a connection whose uid is not in allowedUids", async () => {
     if (!linux || uid < 1) return;
     const socketPath = tempSocket();
+    const refused: AuditEntry[] = [];
     const server = await startExecdServer({
       config: config({ allowedUids: [uid + 4242] }),
       keys: keys(),
       policy: policy(),
       executor: new StubExecutor(),
-      audit: { write: (_entry: AuditEntry) => {} },
+      audit: { write: (entry: AuditEntry) => refused.push(entry) },
       socketPath,
       skipSocketOwnership: true,
     });
@@ -392,6 +393,11 @@ describe("execd UDS server", () => {
     expect(socket.read()).toBeNull();
     // A refused peer was never tracked; there is no close event to detach it.
     expect(server.connectionCount).toBe(0);
+    // The refusal names the caller whose credentials were already read
+    // instead of reporting an anonymous refusal (F25).
+    const entry = refused.find((item) => item.reason.includes("not in allowedUids"));
+    expect(entry?.callerUid).toBe(uid);
+    expect(entry?.callerPid).toBe(process.pid);
   });
 
   test("close resolves with a live client attached and removes the socket", async () => {

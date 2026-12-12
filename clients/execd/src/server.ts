@@ -185,7 +185,7 @@ class Connection {
     this.cred = cred;
     if (!serverOptions.config.allowedUids.includes(cred.uid)) {
       this.closed = true;
-      this.auditRefused(`uid ${cred.uid} is not in allowedUids`);
+      this.auditRefused(`uid ${cred.uid} is not in allowedUids`, cred);
       socket.destroy();
       return;
     }
@@ -197,12 +197,17 @@ class Connection {
     this.armIdle();
   }
 
-  private auditRefused(reason: string): void {
+  private auditRefused(reason: string, cred?: PeerCred): void {
     this.serverOptions.audit.write({
       ts: new Date().toISOString(),
       event: "refused",
       hostId: this.serverOptions.config.hostId,
       status: "error",
+      // The constructor already read the peer credentials: a refusal that
+      // knows them must name the caller instead of reporting an anonymous
+      // refusal (F25). The `SO_PEERCRED unavailable` branch has no identity
+      // to pass and stays anonymous by necessity.
+      ...(cred !== undefined ? { callerUid: cred.uid, callerPid: cred.pid } : {}),
       reason,
     });
   }
