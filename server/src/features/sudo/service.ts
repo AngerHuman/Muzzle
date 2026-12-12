@@ -127,11 +127,9 @@ export function parseSudoGateState(row: ExclaveSudoRow): SudoGateState {
  * The gate verdict, in order: posture first (the exclave must have attested
  * and the executor must be able to elevate), then the operator switch, then
  * the scope. Every failure is a `SudoError` with a machine `reason`; returning
- * normally means the command is allowed. `leaseExpiresAt` is idle in v1
- * (only the `always` policy is open), so `nowMs` parks it until the lease TODO.
+ * normally means the command is allowed.
  */
-export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: number): void {
-  void nowMs;
+export function evaluateSudoGate(state: SudoGateState, command: string): void {
   const posture = state.posture;
   if (posture === null) {
     throw new SudoError("sudo_unavailable", "no posture", { reason: "no_posture" });
@@ -273,7 +271,7 @@ export async function handleSudoRequest(
   }
   const gateState = parseSudoGateState(exclaveRow);
   try {
-    evaluateSudoGate(gateState, params.command, nowMs);
+    evaluateSudoGate(gateState, params.command);
     // The executor pins the grant-signing kids it accepts, so mint only when
     // the active kid is among them: after a rotation a stale posture would
     // otherwise buy grants the executor refuses as an unknown kid — the
@@ -586,7 +584,7 @@ function closeGateAndBroadcast(
   // with un-scrubbed grants. The three writes share one transaction; the push
   // stays outside it (it is not transactional).
   deps.db.transaction(() => {
-    updateSudoPolicy(deps.db, exclaveId, patch, nowIso);
+    updateSudoPolicy(deps.db, exclaveId, patch);
     if (revoke !== null) {
       scrubGrantsForExclave(deps.db, exclaveId);
       revokePendingForExclave(deps.db, exclaveId, nowIso);
@@ -724,7 +722,7 @@ export function onExclaveRevoked(deps: SudoServiceDeps, exclaveId: string): void
   const nowIso = new Date().toISOString();
   try {
     deps.db.transaction(() => {
-      updateSudoPolicy(deps.db, exclaveId, { enabled: false }, nowIso);
+      updateSudoPolicy(deps.db, exclaveId, { enabled: false });
       scrubGrantsForExclave(deps.db, exclaveId);
       revokePendingForExclave(deps.db, exclaveId, nowIso);
     })();

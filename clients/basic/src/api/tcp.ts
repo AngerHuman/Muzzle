@@ -1,5 +1,4 @@
 import type {
-  SudoDecisionEventPayload,
   SudoGrantEnvelope,
   SudoReportParams,
   SudoRequestParams,
@@ -7,7 +6,7 @@ import type {
   SudoRevokeEventPayload,
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
-import { SUDO_DECISIONS, SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
+import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
@@ -20,7 +19,6 @@ import {
   type SecretSummary,
   type SecretSummaryList,
 } from ".";
-import { SudoDecisionCorrelator } from "./sudo-correlation";
 
 /**
  * Secrets ops over the live exclave TCP session (`docs/design/muzzle-tunnel.md`,
@@ -54,7 +52,6 @@ export class TcpApi extends Api {
   private readonly readyWaiters = new Set<(ready: boolean) => void>();
   private readonly timeoutMs: number;
   private readonly revokeListeners = new Set<(event: SudoRevokeEventPayload) => void>();
-  private readonly correlator = new SudoDecisionCorrelator();
   /**
    * The gate state the hub pushed over the live session (`sudo.state` events),
    * overriding the READY-fixed flag until the next state transition resets it.
@@ -99,8 +96,7 @@ export class TcpApi extends Api {
       // A transient drop is not a revoke: revokeListeners stay silent (no
       // revokeEpoch here either) — the running execd command is governed by
       // its timeout/cancel, and `sudo.status` recovery re-reads the grant
-      // after the reconnect. Only the waiters die, fail-closed.
-      this.correlator.rejectAll("muzzle: exclave session lost");
+      // after the reconnect. Only the pending ops die, fail-closed.
     });
   }
 
@@ -323,10 +319,9 @@ export class TcpApi extends Api {
 
   /**
    * The hub's event plane (Phase 0): `sudo.state` flips the gate on the live
-   * session (the operator toggle without a reconnect), `sudo.revoke` wipes
-   * the grants (and may kill the in-flight run) and closes the gate, and
-   * `sudo.decision` is the TODO-approve nudge. A malformed payload or an
-   * unknown kind is ignored — deny-by-default.
+   * session (the operator toggle without a reconnect) and `sudo.revoke` wipes
+   * the grants (and may kill the in-flight run) and closes the gate. A
+   * malformed payload or an unknown kind is ignored — deny-by-default.
    */
   private handleEvent(event: ExclaveEvent): void {
     if (event.kind === "sudo.state") {
@@ -343,17 +338,11 @@ export class TcpApi extends Api {
       // The gate is closed: the override must not keep the flag open past
       // the revoke (the next READY will carry the authoritative flag).
       this.sudoStateOverride = false;
-      this.correlator.rejectAll(`muzzle: sudo_revoked: ${event.payload.reason}`);
       // Snapshot the set: a listener may unsubscribe itself mid-walk.
       for (const listener of Array.from(this.revokeListeners)) {
         listener(event.payload);
       }
       return;
-    }
-
-    if (event.kind === "sudo.decision") {
-      if (!isDecisionPayload(event.payload)) return;
-      this.correlator.resolve(event.payload);
     }
   }
 
@@ -492,13 +481,5 @@ function isRevokePayload(value: unknown): value is SudoRevokeEventPayload {
     isRecord(value) &&
     isOneOf(SUDO_REVOKE_REASONS, value.reason) &&
     typeof value.killInFlight === "boolean"
-  );
-}
-
-function isDecisionPayload(value: unknown): value is SudoDecisionEventPayload {
-  return (
-    isRecord(value) &&
-    typeof value.requestId === "string" &&
-    isOneOf(SUDO_DECISIONS, value.decision)
   );
 }

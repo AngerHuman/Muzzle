@@ -806,15 +806,15 @@ describe("exclave session event plane", () => {
     hub.broadcast({
       type: MESSAGE_TYPE.EVENT,
       eventId: 7,
-      kind: "sudo.decision",
-      payload: { requestId: "req-1", approved: true },
+      kind: "ops.ping",
+      payload: { note: "opaque to the session layer" },
     });
 
     await waitFor(() => events.length === 1);
     expect(events[0]).toEqual({
       eventId: 7,
-      kind: "sudo.decision",
-      payload: { requestId: "req-1", approved: true },
+      kind: "ops.ping",
+      payload: { note: "opaque to the session layer" },
     });
     // The kernel acks every delivered event on its own.
     await waitFor(() => hub.eventAcks().includes(7));

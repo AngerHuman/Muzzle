@@ -1,8 +1,8 @@
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
+  COMPOSE_ERROR_MESSAGES,
   EXCLAVE_PROTOCOL_VERSION,
   parseOpId,
   sendOpsError,
@@ -37,15 +37,11 @@ import {
 const SUDO_OP_METHODS = ["sudo.request", "sudo.status", "sudo.report"] as const;
 
 /**
- * Messages for the errors this handler itself raises. `SudoError` frames carry
- * the domain service's own message; everything else answers a fixed text (the
- * exclave is not trusted with a schema oracle).
+ * The errors this handler itself raises reuse the shared
+ * `COMPOSE_ERROR_MESSAGES` from `core/ops` (the exclave is not trusted with
+ * a schema oracle, so the texts are fixed); `SudoError` frames carry the
+ * domain service's own message.
  */
-const CODE_MESSAGES = {
-  unknown_op: "Unknown operation.",
-  bad_request: "Malformed operation request.",
-  server_error: "Internal server error.",
-} as const;
 
 /** Thin wrappers over the shared `core/ops` frame senders: they add the `OpOutcome` the hub logs. */
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown): OpOutcome {
@@ -87,7 +83,7 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         const method = payload.method;
         const params = payload.params;
         if (opId === null || typeof method !== "string" || !isRecord(params)) {
-          return sendOpErr(conn, opId, "bad_request", CODE_MESSAGES.bad_request);
+          return sendOpErr(conn, opId, "bad_request", COMPOSE_ERROR_MESSAGES.bad_request);
         }
 
         switch (method) {
@@ -129,21 +125,16 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
             return sendOpOk(conn, opId, { reported: true });
           }
           default:
-            return sendOpErr(conn, opId, "unknown_op", CODE_MESSAGES.unknown_op);
+            return sendOpErr(conn, opId, "unknown_op", COMPOSE_ERROR_MESSAGES.unknown_op);
         }
       } catch (error) {
         if (error instanceof SudoError) {
           return sendOpErr(conn, opId, error.code, error.message, error.details);
         }
-        return sendOpErr(conn, opId, "server_error", CODE_MESSAGES.server_error);
+        return sendOpErr(conn, opId, "server_error", COMPOSE_ERROR_MESSAGES.server_error);
       }
     },
-    oversize(conn, bytes) {
-      sendOpErr(conn, null, "bad_request", CODE_MESSAGES.bad_request, {
-        reason: "too_large",
-        maxBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-        bytes,
-      });
-    },
+    // No `oversize`: `composeExclaveOps` forwards oversize frames to the
+    // first composed handler (the vault one), which owns the frame cap.
   };
 }

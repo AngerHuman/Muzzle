@@ -26,6 +26,7 @@ import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
+  COMPOSE_ERROR_MESSAGES,
   EXCLAVE_PROTOCOL_VERSION,
   parseOpId,
   sendOpsError,
@@ -33,7 +34,6 @@ import {
 } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
-import { recentInWindow } from "../../core/ratelimit";
 import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFromVault, type VaultFailure } from "./read-model";
@@ -71,15 +71,14 @@ export const OPS_ERROR_CODES = [
 type OpErrorCode = (typeof OPS_ERROR_CODES)[number];
 
 const CODE_MESSAGES: Record<OpErrorCode, string> = {
-  unknown_op: "Unknown operation.",
-  bad_request: "Malformed operation request.",
+  // The shared codes (unknown_op/bad_request/rate_limited/server_error) come
+  // from the single copy in `core/ops`; only the vault-specific texts live here.
+  ...COMPOSE_ERROR_MESSAGES,
   not_found: "Secret not found.",
   mode_forbidden: "Secret mode is disabled for this key.",
   bin_not_allowed: "Command is not allowed for this secret.",
   secret_pending: "Secret is pending metadata from its external source.",
   busy: "Too many concurrent operations.",
-  rate_limited: "Operation rate limit exceeded.",
-  server_error: "Internal server error.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
@@ -94,37 +93,10 @@ interface OpContext {
   flight?: SingleFlight;
 }
 
-type OpWindows = Map<string, number[]>;
-
-function recentOps(
-  opWindows: OpWindows,
-  windowMs: number,
-  exclaveId: string,
-  now: number,
-): number[] {
-  return recentInWindow(opWindows, exclaveId, now, windowMs);
-}
-
-function rateGate(
-  opWindows: OpWindows,
-  config: ServerConfig,
-  conn: OpsPeer,
-  now: number,
-): number | null {
-  const exclaveId = conn.identity.exclaveId;
-  const recent = recentOps(opWindows, config.opsWindowMs, exclaveId, now);
-  if (recent.length < config.opsLimit) {
-    opWindows.set(exclaveId, [...recent, now]);
-    return null;
-  }
-  const oldest = recent[0] ?? now;
-  return Math.max(1, config.opsWindowMs - (now - oldest));
-}
-
 /**
  * Thin wrappers over the shared `core/ops` frame senders: they add the
- * `OpOutcome` the hub logs. The frame shape (and the `CODE_MESSAGES` texts)
- * is owned by `core/ops`.
+ * `OpOutcome` the hub logs. The frame shape and the shared error texts are
+ * owned by `core/ops`.
  */
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown, sourceId?: string): OpOutcome {
   sendOpsOk(conn, opId, result);
@@ -360,29 +332,15 @@ export function createVaultOpsHandler(
   config: ServerConfig,
   registry?: ProviderRegistry,
   flight?: SingleFlight,
-  options?: {
-    /**
-     * Skips the per-handler sliding window. `composeExclaveOps` applies one
-     * shared `opsLimit / opsWindowMs` window across every composed handler,
-     * so a vault handler composed into it must not charge the budget twice.
-     * Direct (uncomposed) usage keeps the default `false`.
-     */
-    skipRateGate?: boolean;
-  },
 ): ExclaveOpsHandler {
-  const opWindows: OpWindows = new Map();
-
+  // No rate gate here: `composeExclaveOps` applies the one shared
+  // `opsLimit / opsWindowMs` window across every composed handler, so a
+  // vault handler composed into it must not charge the budget twice.
   return {
     describe: () => describeOps(config),
     async handle(conn, payload): Promise<OpOutcome> {
       const opId = parseOpId(payload.opId);
       try {
-        const retryAfterMs =
-          options?.skipRateGate === true ? null : rateGate(opWindows, config, conn, Date.now());
-        if (retryAfterMs !== null) {
-          return sendOpErr(conn, opId, "rate_limited", { retryAfterMs });
-        }
-
         const method = payload.method;
         const params = payload.params;
         if (opId === null || typeof method !== "string" || !isRecord(params)) {

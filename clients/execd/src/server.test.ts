@@ -52,7 +52,6 @@ function config(overrides: Partial<ExecdConfig> = {}): ExecdConfig {
     clockSkewSec: 5,
     maxConcurrentExecs: 2,
     maxConcurrentPerUid: 1,
-    defaultTimeoutMs: 5_000,
     maxTimeoutMs: 10_000,
     maxOutputBytes: 65_536,
     useSystemdScope: false,

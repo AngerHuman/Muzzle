@@ -128,7 +128,6 @@ export function executorJsonExample(options: ExecdExecutorConfigOptions = {}): s
     clockSkewSec: 5,
     maxConcurrentExecs: 2,
     maxConcurrentPerUid: 2,
-    defaultTimeoutMs: 60_000,
     maxTimeoutMs: 600_000,
     maxOutputBytes: 1_048_576,
     useSystemdScope: true,
