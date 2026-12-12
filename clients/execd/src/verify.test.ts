@@ -170,9 +170,12 @@ describe("verifyGrant", () => {
     expect(outcome.ok).toBe(false);
     if (outcome.ok) throw new Error("expected refusal");
     expect(outcome.code).toBe("grant_invalid_signature");
+    // A bad signature is distinguishable from an unknown kid (F47): same
+    // UDS code, different reason in the details.
+    expect(outcome.details).toEqual({ reason: "bad_signature", kid: keys.kid });
   });
 
-  test("rejects an unknown kid and an alg mismatch", () => {
+  test("rejects an unknown kid and an alg mismatch, distinguishable in details (F47)", () => {
     const keys = makeKeys();
     const unknownKid = verifyGrant(
       input(keys, sign(payload({ kid: "0".repeat(16) }), keys.privateKey)),
@@ -180,6 +183,8 @@ describe("verifyGrant", () => {
     expect(unknownKid.ok).toBe(false);
     if (unknownKid.ok) throw new Error("expected refusal");
     expect(unknownKid.code).toBe("grant_invalid_signature");
+    expect(unknownKid.message).toBe("Grant kid is not pinned on this host.");
+    expect(unknownKid.details).toEqual({ reason: "unknown_kid", kid: "0".repeat(16) });
 
     const algMismatch = verifyGrant(
       input(keys, sign(payload({ kid: keys.kid, alg: "ml-dsa-65" }), keys.privateKey)),
@@ -187,6 +192,8 @@ describe("verifyGrant", () => {
     expect(algMismatch.ok).toBe(false);
     if (algMismatch.ok) throw new Error("expected refusal");
     expect(algMismatch.code).toBe("grant_invalid_signature");
+    expect(algMismatch.message).toBe("Grant algorithm does not match the pinned kid.");
+    expect(algMismatch.details).toEqual({ reason: "alg_mismatch", kid: keys.kid, alg: "ml-dsa-65" });
   });
 
   test("hardens the envelope before decoding", () => {

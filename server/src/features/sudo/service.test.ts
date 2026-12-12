@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type AdminEvent, type ExclavePosture, isSudoRequestRecord } from "@muzzle/protocol";
 import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
@@ -36,6 +39,19 @@ import { SudoError, type SudoServiceDeps } from "./types";
 
 const EXCLAVE_ID = "ex_1";
 
+/**
+ * One shared on-disk key pair for the whole file, so the fixtures can pin
+ * the signer's real active kid (the mint gate refuses an unpinned kid, F47).
+ */
+const SHARED_KEYS_DB = join(
+  mkdtempSync(join(tmpdir(), "muzzle-sudo-service-test-")),
+  "db.sqlite",
+);
+const PINNED_KID = ensureSudoSigningKeys({
+  dbPath: SHARED_KEYS_DB,
+  sudoSigningAlg: "ed25519",
+}).active.kid;
+
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
@@ -44,7 +60,7 @@ const LINUX_POSTURE: ExclavePosture = {
     version: "0.2.0",
     hostId: "host-1234",
     policyHash: "ph-abc123",
-    pinnedGrantKids: ["0123456789abcdef"],
+    pinnedGrantKids: [PINNED_KID],
     callerUid: 1000,
   },
 };
@@ -93,7 +109,7 @@ interface TestHarness {
 
 /** The deps bag: in-memory signer, fixed config, recorded event sinks. */
 function makeHarness(db: Database): TestHarness {
-  const signer = ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: "ed25519" });
+  const signer = ensureSudoSigningKeys({ dbPath: SHARED_KEYS_DB, sudoSigningAlg: "ed25519" });
   const config = loadConfig(
     { dbPath: ":memory:", sudoGrantTtlSec: 60, sudoDefaultTimeoutMs: 60_000 },
     {},
@@ -457,6 +473,32 @@ describe("handleSudoRequest", () => {
     expect(error.details).toEqual({ reason: "revoked", exclaveId: EXCLAVE_ID });
 
     // Nothing was minted, persisted or announced.
+    expect(harness.broadcasts).toHaveLength(0);
+    expect(harness.armedCount()).toBe(0);
+  });
+
+  test("an executor that does not pin the active signing kid gets kid_not_pinned, not a masked mint (F47)", async () => {
+    const db = openDatabase(":memory:");
+    // A posture pinning only a stale kid: the gate's elevate check passes
+    // (some kid is pinned), but the mint must refuse.
+    insertExclave(db, EXCLAVE_ID, {
+      posture: {
+        ...LINUX_POSTURE,
+        executor: { ...LINUX_POSTURE.executor, pinnedGrantKids: ["stale-kid-0000000"] },
+      },
+    });
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "kid_not_pinned" });
+
+    // Nothing was minted, persisted or announced.
+    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
+      n: 0,
+    });
     expect(harness.broadcasts).toHaveLength(0);
     expect(harness.armedCount()).toBe(0);
   });
