@@ -59,7 +59,6 @@ export interface SudoPolicyPatch {
   enabled?: boolean;
   allowedBins?: string[];
   policy?: SudoPolicy;
-  leaseExpiresAt?: string | null;
 }
 
 /**
@@ -67,19 +66,8 @@ export interface SudoPolicyPatch {
  * denies all, `"*"` allows any), the rest are scalar columns. An empty patch
  * is a no-op, and so is an unknown exclave — UPDATE matching zero rows is not
  * an error here; the service pre-checks existence and answers 404 itself.
- *
- * `now` is the caller's clock: the `exclaves` row has no `updated_at` column
- * to stamp, but the service runs the policy patch, the grant scrub and the
- * pending revoke as one logical operation on a single timestamp — every sudo
- * write takes its clock from the caller so the three can never disagree.
- * Underscored (house convention) until a column actually stamps it.
  */
-export function updateSudoPolicy(
-  db: Database,
-  exclaveId: string,
-  patch: SudoPolicyPatch,
-  _now: string,
-): void {
+export function updateSudoPolicy(db: Database, exclaveId: string, patch: SudoPolicyPatch): void {
   const sets: string[] = [];
   const values: Array<string | number | null> = [];
   if (patch.enabled !== undefined) {
@@ -93,10 +81,6 @@ export function updateSudoPolicy(
   if (patch.allowedBins !== undefined) {
     sets.push("sudo_allowed_bins = ?");
     values.push(JSON.stringify(patch.allowedBins));
-  }
-  if (patch.leaseExpiresAt !== undefined) {
-    sets.push("sudo_lease_expires_at = ?");
-    values.push(patch.leaseExpiresAt);
   }
   if (sets.length === 0) return;
   values.push(exclaveId);
@@ -236,7 +220,7 @@ export function recordSudoReportAndScrubGrant(
 
 /**
  * The active expiry sweep: wipes the grant blobs whose `grant_expires_at` has
- * come and gone. `getNextSudoDeadlines` arms the coordinator's timer on the
+ * come and gone. `getNextGrantExpiry` arms the coordinator's timer on the
  * same predicate, so an idle server runs zero queries. Returns the number of
  * rows that lost their blob.
  */
@@ -292,32 +276,19 @@ export function revokePendingForExclave(db: Database, exclaveId: string, now: st
 }
 
 /**
- * The nearest live sudo deadlines: the next un-swept grant expiry (the
- * ExpiryCoordinator's single timer) and the next pending-request expiry. Both
- * are upcoming (`> now`); deadlines that already passed are swept by the
+ * The nearest live grant expiry (the ExpiryCoordinator's single timer). Only
+ * upcoming (`> now`); deadlines that already passed are swept by the
  * coordinator's `<= now` updates whenever a timer fires, and lazily by
  * `sudo.status`. Null when nothing is waiting.
  */
-export function getNextSudoDeadlines(
-  db: Database,
-  now: string,
-): {
-  nextGrantExpiry: string | null;
-  nextPendingExpiry: string | null;
-} {
-  const grant = db
+export function getNextGrantExpiry(db: Database, now: string): string | null {
+  const row = db
     .query(
       `SELECT MIN(grant_expires_at) AS next FROM sudo_requests
        WHERE grant_payload_b64 IS NOT NULL AND grant_expires_at > ?`,
     )
     .get(now) as { next: string | null } | null;
-  const pending = db
-    .query(
-      `SELECT MIN(expires_at) AS next FROM sudo_requests
-       WHERE status = 'pending' AND expires_at > ?`,
-    )
-    .get(now) as { next: string | null } | null;
-  return { nextGrantExpiry: grant?.next ?? null, nextPendingExpiry: pending?.next ?? null };
+  return row?.next ?? null;
 }
 
 /**
@@ -372,7 +343,7 @@ export function reconcileRevokedSudoGates(db: Database, now: string): string[] {
     .all() as Array<{ id: string }>;
   for (const row of rows) {
     db.transaction(() => {
-      updateSudoPolicy(db, row.id, { enabled: false }, now);
+      updateSudoPolicy(db, row.id, { enabled: false });
       scrubGrantsForExclave(db, row.id);
       revokePendingForExclave(db, row.id, now);
     })();

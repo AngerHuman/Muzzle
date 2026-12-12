@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { getNextSudoDeadlines, scrubExpiredGrants } from "./repository";
+import { getNextGrantExpiry, scrubExpiredGrants } from "./repository";
 
 /**
  * `setTimeout`'s 32-bit signed maximum (~24.8 days). A deadline further out
@@ -14,10 +14,6 @@ const TIMER_MAX_DELAY_MS = 2_147_483_647;
  * expired grant blobs (`scrubExpiredGrants`) and re-arms on the next one, so
  * an idle server holds a single unref'd timer and runs zero background
  * queries between deadlines.
- *
- * Pending-request expiry (`nextPendingExpiry`) is deliberately not armed yet:
- * v1 only opens the `always` (auto-approve) policy, so no request ever sits
- * `pending` — the transitions land with the `approve`/`lease` slice.
  */
 
 /** Arms and disarms the coordinator's single expiry timer. */
@@ -51,8 +47,7 @@ export function createExpiryCoordinator(deps: {
       const nowIso = currentDate.toISOString();
       scrubExpiredGrants(deps.db, nowIso);
 
-      const { nextGrantExpiry } = getNextSudoDeadlines(deps.db, nowIso);
-      // TODO(pending-expiry): arm `nextPendingExpiry` with the approve/lease slice.
+      const nextGrantExpiry = getNextGrantExpiry(deps.db, nowIso);
       if (nextGrantExpiry === null) return;
 
       const delay = Math.max(0, Date.parse(nextGrantExpiry) - currentDate.getTime());
