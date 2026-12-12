@@ -75,6 +75,8 @@ function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRec
     command: "systemctl",
     execPath: "/usr/bin/systemctl",
     binarySha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    argsCount: 2,
+    argsPreview: "restart nginx",
     args: ["restart", "nginx"],
     cwd: "/srv/app",
     reason: "Reload nginx after cert update",

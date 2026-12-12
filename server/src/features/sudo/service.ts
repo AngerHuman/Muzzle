@@ -22,12 +22,10 @@ import {
   getSudoRequestById,
   getSudoRequestForExclave,
   listSudoEnabledExclaveRows,
-  newRowAsStored,
   recordSudoReportAndScrubGrant,
   revokePendingForExclave,
   scrubExpiredGrantsForExclave,
   scrubGrantsForExclave,
-  toSudoRequestRecord,
   updateSudoPolicy,
 } from "./repository";
 import {
@@ -182,10 +180,13 @@ export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: n
 /**
  * The one "live grant" predicate (F41), shared by the idempotent replay and
  * the `sudo.status` answer: the row is approved, unreported, unexpired and
- * carries both blob halves. Returns the envelope that may ride back, or
- * `null` when the grant is spent, wiped or expired.
+ * carries both blob halves. Returns the envelope that may ride back plus its
+ * expiry, or `null` when the grant is spent, wiped or expired.
  */
-function liveGrant(row: SudoRequestRow, nowMs: number): SudoGrantEnvelope | null {
+function liveGrant(
+  row: SudoRequestRow,
+  nowMs: number,
+): { envelope: SudoGrantEnvelope; grantExpiresAt: string } | null {
   if (
     row.status === "approved" &&
     row.grant_payload_b64 !== null &&
@@ -194,7 +195,10 @@ function liveGrant(row: SudoRequestRow, nowMs: number): SudoGrantEnvelope | null
     row.grant_expires_at !== null &&
     nowMs < Date.parse(row.grant_expires_at)
   ) {
-    return { payloadB64: row.grant_payload_b64, sigB64: row.grant_sig_b64 };
+    return {
+      envelope: { payloadB64: row.grant_payload_b64, sigB64: row.grant_sig_b64 },
+      grantExpiresAt: row.grant_expires_at,
+    };
   }
   return null;
 }
@@ -232,9 +236,9 @@ function replayExistingRequest(
     return {
       status: "approved",
       requestId: existing.id,
-      grant,
+      grant: grant.envelope,
       timeoutMs: existing.timeout_ms,
-      grantExpiresAt: existing.grant_expires_at,
+      grantExpiresAt: grant.grantExpiresAt,
     };
   }
   throw new SudoError("sudo_expired", "grant expired", {
@@ -328,8 +332,7 @@ export async function handleSudoRequest(
   // while a client id that collides anyway answers the same neutral conflict
   // error, so the raw SQLiteError never escapes the service.
   let requestId = requestedId ?? "";
-  let minted: { row: NewSudoRequestRow; envelope: SudoGrantEnvelope; grantExpiresAt: string } | null =
-    null;
+  let minted: { envelope: SudoGrantEnvelope; grantExpiresAt: string; jti: string } | null = null;
   for (let attempt = 0; attempt < REQUEST_ID_ATTEMPTS && minted === null; attempt += 1) {
     if (requestId === "") requestId = `sr_${crypto.randomUUID()}`;
 
@@ -387,13 +390,14 @@ export async function handleSudoRequest(
     };
     try {
       createSudoRequest(deps.db, row);
-      minted = { row, envelope, grantExpiresAt };
+      minted = { envelope, grantExpiresAt, jti };
     } catch (error) {
       if (isUniqueViolation(error) && idemKey !== null) {
         // A concurrent retry won the insert between our pre-check and this
         // one: the idempotent answer is the row it wrote.
         const existing = findSudoRequestByIdempotency(deps.db, exclaveId, idemKey);
-        if (existing !== undefined) return replayExistingRequest(existing, params, timeoutMs, nowMs);
+        if (existing !== undefined)
+          return replayExistingRequest(existing, params, timeoutMs, nowMs);
       }
       if (!isPrimaryKeyViolation(error)) throw error;
       if (requestedId !== undefined) throw requestIdConflict();
@@ -406,18 +410,16 @@ export async function handleSudoRequest(
     });
   }
 
-  // The broadcast record is assembled from the in-memory insert row — no
-  // post-INSERT SELECT (F42).
-  deps.adminEvents.broadcast({
-    type: "sudo.resolved",
-    request: toSudoRequestRecord(newRowAsStored(minted.row)),
-  });
+  // The admin event is a minimal nudge (F63): `{ id, status }` — the console
+  // re-reads the page over REST, so the (potentially large) audit record
+  // never rides the WS. No post-INSERT SELECT is needed for it (F42).
+  deps.adminEvents.broadcast({ type: "sudo.resolved", id: requestId, status: "approved" });
   // The mint is the security-relevant event of this feature: one structured
   // line per grant (F53).
   warnSudo("grant minted", {
     exclaveId,
     requestId,
-    jti: minted.row.jti,
+    jti: minted.jti,
     kid: deps.signer.active.kid,
   });
   deps.expiry?.arm();
@@ -468,7 +470,7 @@ export function handleSudoStatus(
   return {
     requestId: row.id,
     status: row.status,
-    grant: liveGrant(row, nowMs),
+    grant: liveGrant(row, nowMs)?.envelope ?? null,
     timeoutMs: row.timeout_ms,
     grantExpiresAt: row.grant_expires_at,
     expiresAt: row.expires_at,
@@ -772,4 +774,9 @@ export function getSudoRotationStatus(
 // The audit surface reads these through the service layer: the architecture
 // test confines feature SQL to `repository.ts`, and `routes.ts` may import
 // only the layer below it (the `features/exclaves` service re-export pattern).
-export { listSudoRequestRows, toSudoRequestRecord } from "./repository";
+export {
+  getSudoRequestById,
+  listSudoRequestRows,
+  toSudoRequestListItem,
+  toSudoRequestRecord,
+} from "./repository";

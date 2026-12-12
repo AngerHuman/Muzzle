@@ -1,5 +1,5 @@
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,

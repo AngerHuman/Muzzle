@@ -259,8 +259,13 @@ export interface ExclaveSudoState {
   lastPostureAt: string | null;
 }
 
-/** One row of `sudo_requests`: the full audit trail of a sudo request. */
-export interface SudoRequestRecord {
+/**
+ * One row of `sudo_requests` as the audit LIST serves it (F63): the full
+ * `args` argv (up to 128 × 1 KiB) is replaced by a bounded preview plus the
+ * count, so a page of 200 rows cannot carry megabytes of argv. The full
+ * argv rides only the detail read (`SudoRequestRecord`).
+ */
+export interface SudoRequestListItem {
   id: string;
   exclaveId: string;
   sessionId: string | null;
@@ -270,7 +275,10 @@ export interface SudoRequestRecord {
   command: string;
   execPath: string;
   binarySha256: string;
-  args: string[];
+  /** Number of argv entries the row carries. */
+  argsCount: number;
+  /** Bounded preview of the joined argv (never the full argv). */
+  argsPreview: string;
   cwd: string;
   reason: string;
   status: SudoRequestStatus;
@@ -286,6 +294,11 @@ export interface SudoRequestRecord {
   outputSha256: string | null;
   createdAt: string;
   reportedAt: string | null;
+}
+
+/** One row of `sudo_requests`: the full audit trail of a sudo request (the detail shape). */
+export interface SudoRequestRecord extends SudoRequestListItem {
+  args: string[];
 }
 
 // --- runtime guards ----------------------------------------------------------------------------
@@ -362,8 +375,8 @@ export function isExclaveSudoState(value: unknown): value is ExclaveSudoState {
   );
 }
 
-/** Runtime guard for a `SudoRequestRecord` crossing the admin wire. */
-export function isSudoRequestRecord(value: unknown): value is SudoRequestRecord {
+/** Runtime guard for a `SudoRequestListItem` crossing the admin wire. */
+export function isSudoRequestListItem(value: unknown): value is SudoRequestListItem {
   if (value === null || typeof value !== "object") return false;
   const row = value as Record<string, unknown>;
   return (
@@ -376,7 +389,8 @@ export function isSudoRequestRecord(value: unknown): value is SudoRequestRecord 
     isString(row.command) &&
     isString(row.execPath) &&
     isString(row.binarySha256) &&
-    isStringArray(row.args) &&
+    isSafeInteger(row.argsCount) &&
+    isString(row.argsPreview) &&
     isString(row.cwd) &&
     isString(row.reason) &&
     isOneOf(SUDO_REQUEST_STATUSES, row.status) &&
@@ -392,5 +406,12 @@ export function isSudoRequestRecord(value: unknown): value is SudoRequestRecord 
     isNullableString(row.outputSha256) &&
     isString(row.createdAt) &&
     isNullableString(row.reportedAt)
+  );
+}
+
+/** Runtime guard for a full `SudoRequestRecord` (the detail shape) crossing the admin wire. */
+export function isSudoRequestRecord(value: unknown): value is SudoRequestRecord {
+  return (
+    isSudoRequestListItem(value) && isStringArray((value as unknown as { args: unknown }).args)
   );
 }

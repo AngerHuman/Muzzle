@@ -20,6 +20,8 @@ function sudoRecord(overrides: Partial<SudoRequestRecord> = {}): SudoRequestReco
     command: "systemctl",
     execPath: "/usr/bin/systemctl",
     binarySha256: BIN_SHA,
+    argsCount: 2,
+    argsPreview: "restart nginx",
     args: ["restart", "nginx"],
     cwd: "/srv/app",
     reason: "Reload nginx after cert update",

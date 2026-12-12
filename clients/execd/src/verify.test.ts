@@ -193,7 +193,11 @@ describe("verifyGrant", () => {
     if (algMismatch.ok) throw new Error("expected refusal");
     expect(algMismatch.code).toBe("grant_invalid_signature");
     expect(algMismatch.message).toBe("Grant algorithm does not match the pinned kid.");
-    expect(algMismatch.details).toEqual({ reason: "alg_mismatch", kid: keys.kid, alg: "ml-dsa-65" });
+    expect(algMismatch.details).toEqual({
+      reason: "alg_mismatch",
+      kid: keys.kid,
+      alg: "ml-dsa-65",
+    });
   });
 
   test("hardens the envelope before decoding", () => {

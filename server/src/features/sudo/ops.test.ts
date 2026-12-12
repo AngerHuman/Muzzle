@@ -29,10 +29,7 @@ const EXCLAVE_ID = "ex_ops_1";
  * One shared on-disk key pair for the whole file, so the fixture posture can
  * pin the signer's real active kid (the mint gate refuses an unpinned kid).
  */
-const SHARED_KEYS_DB = join(
-  mkdtempSync(join(tmpdir(), "muzzle-sudo-ops-test-")),
-  "db.sqlite",
-);
+const SHARED_KEYS_DB = join(mkdtempSync(join(tmpdir(), "muzzle-sudo-ops-test-")), "db.sqlite");
 const PINNED_KID = ensureSudoSigningKeys({
   dbPath: SHARED_KEYS_DB,
   sudoSigningAlg: "ed25519",
@@ -228,10 +225,7 @@ describe("sudo.request op", () => {
     const handler = createSudoOpsHandler(deps);
     const peer = makePeer();
 
-    const outcome = await handler.handle(
-      peer,
-      requestPayload({ idempotencyKey: "k".repeat(129) }),
-    );
+    const outcome = await handler.handle(peer, requestPayload({ idempotencyKey: "k".repeat(129) }));
 
     expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
     const frame = onlyFrame(peer);
