@@ -3,7 +3,8 @@
 Nothing in this directory describes current behavior. The live docs are indexed in
 [`../README.md`](../README.md).
 
-Moved here during the 2026-12 docs cleanup (motivation: `../audit/CONSOLIDATED.md`):
+Moved here during the 2026-12 docs cleanup (the motivating audit reports were
+removed afterwards — history lives in git):
 
 | File                         | Why it is here                                                                                                            |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
