@@ -139,6 +139,47 @@ export function createSudoRequest(db: Database, row: NewSudoRequestRow): void {
   );
 }
 
+/**
+ * The insert shape re-read as a stored row: the service builds the
+ * broadcast record from memory (no post-INSERT SELECT, F42). The audit
+ * columns an insert never sets read as their NULL/0 defaults.
+ */
+export function newRowAsStored(row: NewSudoRequestRow): SudoRequestRow {
+  return {
+    id: row.id,
+    exclave_id: row.exclaveId,
+    session_id: row.sessionId,
+    idempotency_key: row.idempotencyKey,
+    host_id: row.hostId,
+    caller_uid: row.callerUid,
+    profile: row.profile,
+    command: row.command,
+    exec_path: row.execPath,
+    binary_sha256: row.binarySha256,
+    args_json: JSON.stringify(row.args),
+    cwd: row.cwd,
+    reason: row.reason,
+    status: row.status,
+    decision_actor: row.decisionActor,
+    decided_at: row.decidedAt,
+    expires_at: row.expiresAt,
+    timeout_ms: row.timeoutMs,
+    jti: row.jti,
+    grant_payload_b64: row.grantPayloadB64,
+    grant_sig_b64: row.grantSigB64,
+    grant_expires_at: row.grantExpiresAt,
+    exit_code: null,
+    signal: null,
+    duration_ms: null,
+    stdout_bytes: null,
+    stderr_bytes: null,
+    truncated: 0,
+    output_sha256: null,
+    reported_at: null,
+    created_at: row.createdAt,
+  };
+}
+
 /** The idempotency replay of one exclave's key (`(exclave_id, idempotency_key)` is unique). */
 export function findSudoRequestByIdempotency(
   db: Database,

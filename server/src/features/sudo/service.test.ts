@@ -586,10 +586,11 @@ describe("handleSudoRequest", () => {
       null,
     );
 
-    // Drive the generator: the first candidate is taken, the second is free,
-    // the third call is the jti of the retry mint.
-    const realUUID = crypto.randomUUID;
-    const sequence = ["taken", "fresh", "jti-a"];
+    // Drive the generator (F42: no pre-SELECT, so the PK violation at the
+    // insert is the collision signal): attempt 0 picks the taken id and
+    // spends a jti on the failed insert, attempt 1 picks the fresh id.
+    const realUUID = crypto.randomUUID.bind(crypto);
+    const sequence = ["taken", "jti-spent", "fresh", "jti-a"];
     let index = 0;
     crypto.randomUUID = () => {
       const next = sequence[index];
@@ -601,6 +602,7 @@ describe("handleSudoRequest", () => {
       if (result.status !== "approved") throw new Error("expected an approved result");
       expect(result.requestId).toBe("sr_fresh");
       expect(mustGetRow(db, "ex_2", "sr_fresh").exclave_id).toBe("ex_2");
+      expect(mustGetRow(db, "ex_2", "sr_fresh").jti).toBe("jti-a");
       expect(mustGetRow(db, EXCLAVE_ID, "sr_taken").exclave_id).toBe(EXCLAVE_ID);
     } finally {
       crypto.randomUUID = realUUID;
