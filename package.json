@@ -33,7 +33,7 @@
     "test": "bun test",
     "test:coverage": "bun test --coverage --coverage-reporter=lcov --coverage-dir=coverage",
     "coverage:check": "bun scripts/check-coverage.ts coverage/lcov.info",
-    "test:e2e": "bun test ./e2e/binary.e2e.ts",
+    "test:e2e": "bun test ./e2e/binary.e2e.ts ./e2e/sudo.e2e.ts",
     "verify": "bun run check && bun run typecheck && bun run test:coverage && bun run coverage:check && bun run bench:server && bun run test:e2e"
   },
   "devDependencies": {

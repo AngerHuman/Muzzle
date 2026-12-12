@@ -1,6 +1,6 @@
 # Sudo Gate v2 — План Фазы 5 (E2E, Root VM/CI, Cutover, Пилот и Rollback)
 
-> **Status (на базе `main@6ba1e13`):** сквозной sudo E2E **не реализован** (в `e2e/` сейчас только `e2e/binary.e2e.ts` для секретов). Этот документ описывает **план Фазы 5**, выполняемой **после Фаз 0–4** (`sudo-phase-0.md` … `sudo-phase-4.md`). Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (автоматизированное ядро).** `e2e/sudo.e2e.ts` покрывает A1 и root-цикл B (полный auto-approve, audit-scrub, replay, policy/binary, restart-replay, refused UID, 422, revoke + concurrency). Root-сценарии идут через настоящий скомпилированный `muzzle-execd` под `sudo -n` и скипаются без sudo. Остаются ручными: A4 (`sudo.status` recovery после обрыва), A6 (2-шаговая ротация ключа), B3 (битые права policy на диске), B4 (`systemd-run --scope` kill) — они покрыты unit/smoke-тестами и `scripts/smoke-execd-root.sh`. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–4 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  
