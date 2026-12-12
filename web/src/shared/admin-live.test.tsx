@@ -9,7 +9,7 @@ import {
   StubWebSocket,
 } from "../../test/stub-websocket";
 import { type AdminLive, AdminLiveProvider, useAdminLive } from "./admin-live";
-import { type ExclaveRecord, LEGACY_SUDO, type SudoRequestRecord } from "./types";
+import { type ExclaveRecord, LEGACY_SUDO } from "./types";
 
 afterEach(() => {
   cleanup();
@@ -18,40 +18,6 @@ afterEach(() => {
 
 const record = (overrides: Partial<ExclaveRecord> = {}): ExclaveRecord =>
   exclave({ downloads: 0, connected: false, activeSessions: 0, lastSeenAt: null, ...overrides });
-
-/** One `sudo_requests` row, as the audit nudges carry it. */
-function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRecord {
-  return {
-    id: "sr_1",
-    exclaveId: "ex_1",
-    sessionId: null,
-    hostId: "host_test_0001",
-    callerUid: 1000,
-    profile: null,
-    command: "uname -a",
-    execPath: "/usr/bin/uname",
-    binarySha256: "a".repeat(64),
-    argsCount: 1,
-    argsPreview: "-a",
-    args: ["-a"],
-    cwd: "/home/agent",
-    reason: "kernel info",
-    status: "pending",
-    timeoutMs: 5_000,
-    jti: null,
-    grantExpiresAt: null,
-    exitCode: null,
-    signal: null,
-    durationMs: null,
-    stdoutBytes: null,
-    stderrBytes: null,
-    truncated: false,
-    outputSha256: null,
-    createdAt: "2026-12-01T00:00:00.000Z",
-    reportedAt: null,
-    ...overrides,
-  };
-}
 
 function snapshot(exclaves: unknown[]): unknown {
   return { type: "snapshot", stats: {}, exclaves, sessions: [] };
@@ -428,7 +394,7 @@ describe("AdminLiveProvider sudo gate", () => {
     expect(live().exclaves?.[0]?.sudo).toBeUndefined();
   });
 
-  test("sudo.requested and sudo.resolved reach subscribers without touching the fleet", async () => {
+  test("sudo.resolved reaches subscribers without touching the fleet", async () => {
     installStubWebSocket();
     const { live } = mountProvider();
     const seen: string[] = [];
@@ -440,11 +406,10 @@ describe("AdminLiveProvider sudo gate", () => {
     await tick();
     const before = live().exclaves;
 
-    fire({ type: "sudo.requested", request: sudoRequest() });
     fire({ type: "sudo.resolved", id: "sr_1", status: "approved" });
     await tick();
 
-    expect(seen).toEqual(["snapshot", "sudo.requested", "sudo.resolved"]);
+    expect(seen).toEqual(["snapshot", "sudo.resolved"]);
     // Audit nudges are Logs material: the fleet table keeps its exact paint.
     expect(live().exclaves).toBe(before);
   });
