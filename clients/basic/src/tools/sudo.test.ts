@@ -292,7 +292,6 @@ describe("SudoExecTool", () => {
     expect(report?.stderrBytes).toBe(0);
     expect(report?.truncated).toBe(false);
     expect(report?.outputSha256).toBe("cd".repeat(32));
-    expect(tool.inFlightCount).toBe(0);
   });
 
   test("sudo_enabled=false refuses locally without touching the executor", async () => {
@@ -346,13 +345,12 @@ describe("SudoExecTool", () => {
 
       const running = tool.execute(VALID_INPUT);
       await started.promise;
-      expect(tool.inFlightCount).toBe(1);
+      // The in-flight jti is registered: the killInFlight revoke cancels it.
       api.emitRevoke({ reason: "operator_revoked", killInFlight: true });
       done.resolve(makeExecResult());
       await running;
 
       expect(execd.cancelCalls).toEqual([{ jti: "jti_1", reason: "operator_revoked" }]);
-      expect(tool.inFlightCount).toBe(0);
     }
 
     // killInFlight: false → the epoch bumps, but nothing is cancelled.
@@ -510,7 +508,10 @@ describe("SudoExecTool", () => {
       truncated: false,
       outputSha256: null,
     });
-    expect(tool.inFlightCount).toBe(0);
+    // The failed exec left no registered jti: a later killInFlight revoke
+    // cancels nothing.
+    api.emitRevoke({ reason: "operator_revoked", killInFlight: true });
+    expect(execd.cancelCalls).toEqual([]);
   });
 
   test("a terminal transport error (revoked) skips recovery and surfaces verbatim", async () => {

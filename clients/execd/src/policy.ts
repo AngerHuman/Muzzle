@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
+import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { type ConfigLoadOptions, readRootOwnedConfigFile } from "./config";
 
 /**
@@ -64,10 +65,13 @@ const MAX_PATH_LENGTH = 1024;
 /** Literal/enum rule strings: one argv entry, so no NUL/newline/CR. */
 const MAX_RULE_TEXT_LENGTH = 1024;
 const MAX_ENV_VALUE_LENGTH = 4096;
-const MIN_TIMEOUT_MS = 1_000;
-const MAX_TIMEOUT_MS = 600_000;
+// Timeout/output bounds shared with the Hub-side wire limits
+// (`SUDO_REQUEST_LIMITS`); the policy file may only narrow them.
+const MIN_TIMEOUT_MS = SUDO_REQUEST_LIMITS.minTimeoutMs;
+const MAX_TIMEOUT_MS = SUDO_REQUEST_LIMITS.maxTimeoutMs;
+/** Policy-only floor, not a wire limit: a profile must allow at least 1 KiB of output. */
 const MIN_OUTPUT_BYTES = 1_024;
-const MAX_OUTPUT_BYTES = 1_048_576;
+const MAX_OUTPUT_BYTES = SUDO_REQUEST_LIMITS.maxOutputBytes;
 const MAX_REST_ITEMS = 128;
 
 /** Env keys the dynamic loader would otherwise act on (or re-execute through). */

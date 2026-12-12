@@ -26,7 +26,6 @@
 
 import { connect } from "node:net";
 import {
-  EXECD_ERROR_CODES,
   EXECD_PROTOCOL_VERSION,
   type ExecdErrorCode,
   type ExecdExecResult,
@@ -34,9 +33,13 @@ import {
   type ExecdPrepareParams,
   type ExecdPrepareResult,
   type ExecdProbeResult,
+  isExecdErrorPayload,
+  isExecdExecResult,
+  isExecdPrepareResult,
+  isExecdProbeResult,
   MAX_UDS_RESPONSE_BYTES,
 } from "@muzzle/protocol/execd";
-import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import { readGrantJti, type SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import { readLines } from "../framing";
 
 /** Deadline for `probe`/`prepare`/`cancel` when the caller does not override it. */
@@ -122,98 +125,27 @@ type ExchangeOutcome =
 
 type ExchangeFailure = Exclude<ExchangeOutcome, { kind: "result" }>;
 
-// --- runtime guards -----------------------------------------------------------------------
+// --- runtime helpers ----------------------------------------------------------------------
+//
+// Result frames are validated through the colocated guards in
+// `@muzzle/protocol/execd` (`isExecd*Result` / `isExecdErrorPayload`) — the
+// same functions the test fakes use, so client and daemon cannot drift.
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isString(value: unknown): value is string {
-  return typeof value === "string";
-}
-
-function isNullableString(value: unknown): value is string | null {
-  return value === null || typeof value === "string";
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every(isString);
-}
-
-function isSafeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value);
-}
-
-function isNullableSafeInteger(value: unknown): value is number | null {
-  return value === null || isSafeInteger(value);
-}
-
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function isExecdErrorCode(value: string): value is ExecdErrorCode {
-  return (EXECD_ERROR_CODES as readonly string[]).includes(value);
 }
 
 function malformed(detail: string): ExecdError {
   return new ExecdError("internal_error", `muzzle: execd: malformed_response: ${detail}`, false);
 }
 
-// --- result validators ----------------------------------------------------------------------
-
+/** Shape-valid probe result; a major-version skew additionally reads as unavailable. */
 function asProbeResult(value: unknown): ExecdProbeResult | null {
-  if (!isRecord(value) || value.available !== true) return null;
+  if (!isExecdProbeResult(value)) return null;
   // A major-version skew would otherwise surface later as malformed_response:
   // treat an incompatible executor as unavailable so posture says so up front.
-  if (typeof value.version !== "string") return null;
   if (value.version.split(".")[0] !== EXECD_PROTOCOL_VERSION.split(".")[0]) return null;
-  if (!isString(value.version) || !isString(value.os) || !isString(value.arch)) return null;
-  if (!isString(value.hostId) || !isNullableString(value.policyHash)) return null;
-  if (!isStringArray(value.pinnedGrantKids) || !isSafeInteger(value.callerUid)) return null;
-  if (!isStringArray(value.profiles)) return null;
-  return value as unknown as ExecdProbeResult;
-}
-
-function asPrepareResult(value: unknown): ExecdPrepareResult | null {
-  if (!isRecord(value)) return null;
-  if (!isString(value.hostId) || !isSafeInteger(value.callerUid) || !isString(value.profile)) {
-    return null;
-  }
-  if (!isString(value.command) || !isString(value.execPath) || !isString(value.binarySha256)) {
-    return null;
-  }
-  if (!isStringArray(value.argv) || !isString(value.cwd)) return null;
-  if (!isSafeInteger(value.maxTimeoutMs) || !isSafeInteger(value.maxOutputBytes)) return null;
-  return value as unknown as ExecdPrepareResult;
-}
-
-function asExecResult(value: unknown): ExecdExecResult | null {
-  if (!isRecord(value)) return null;
-  if (!isString(value.jti) || !isString(value.requestId)) return null;
-  if (!isNullableSafeInteger(value.exitCode) || !isNullableString(value.signal)) return null;
-  if (!isFiniteNumber(value.durationMs) || !isString(value.stdout) || !isString(value.stderr)) {
-    return null;
-  }
-  if (!isFiniteNumber(value.stdoutBytes) || !isFiniteNumber(value.stderrBytes)) return null;
-  if (typeof value.stdoutTruncated !== "boolean" || typeof value.stderrTruncated !== "boolean") {
-    return null;
-  }
-  if (!isString(value.outputSha256)) return null;
-  return value as unknown as ExecdExecResult;
-}
-
-/** Reads the `jti` out of a grant payload; `null` when the envelope is unreadable. */
-function grantJti(grant: SudoGrantEnvelope): string | null {
-  try {
-    const payload: unknown = JSON.parse(
-      Buffer.from(grant.payloadB64, "base64url").toString("utf8"),
-    );
-    if (isRecord(payload) && isString(payload.jti)) return payload.jti;
-  } catch {
-    // An unreadable payload only costs the cancel side channel, not the run.
-  }
-  return null;
+  return value;
 }
 
 // --- the client ----------------------------------------------------------------------------
@@ -321,14 +253,7 @@ class UdsExecdClient implements ExecdClient {
 
         if (frame.ok === true) return { kind: "result", result: frame.result };
         if (frame.ok === false) {
-          if (
-            !isString(frame.code) ||
-            !isExecdErrorCode(frame.code) ||
-            !isString(frame.message) ||
-            typeof frame.retryable !== "boolean"
-          ) {
-            return { kind: "malformed", detail: "invalid frame" };
-          }
+          if (!isExecdErrorPayload(frame)) return { kind: "malformed", detail: "invalid frame" };
           return {
             kind: "error",
             code: frame.code,
@@ -399,9 +324,8 @@ class UdsExecdClient implements ExecdClient {
     const deadlineMs = this.timeoutMs;
     const outcome = await this.exchange("prepare", params, deadlineMs, signal);
     if (outcome.kind === "result") {
-      const validated = asPrepareResult(outcome.result);
-      if (validated === null) throw malformed("invalid prepare result");
-      return validated;
+      if (!isExecdPrepareResult(outcome.result)) throw malformed("invalid prepare result");
+      return outcome.result;
     }
     throw this.failure(outcome, deadlineMs);
   }
@@ -414,7 +338,7 @@ class UdsExecdClient implements ExecdClient {
     if (signal?.aborted) throw new Error("muzzle: execd: cancelled: aborted before start");
 
     const deadlineMs = timeoutMs + EXEC_TIMEOUT_MARGIN_MS;
-    const jti = grantJti(grant);
+    const jti = readGrantJti(grant);
     const onAbort =
       jti === null
         ? undefined
@@ -426,9 +350,8 @@ class UdsExecdClient implements ExecdClient {
 
     const outcome = await this.exchange("exec", { grant }, deadlineMs, signal, onAbort);
     if (outcome.kind === "result") {
-      const validated = asExecResult(outcome.result);
-      if (validated === null) throw malformed("invalid exec result");
-      return validated;
+      if (!isExecdExecResult(outcome.result)) throw malformed("invalid exec result");
+      return outcome.result;
     }
     throw this.failure(outcome, deadlineMs);
   }
