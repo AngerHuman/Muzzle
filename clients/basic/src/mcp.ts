@@ -16,9 +16,14 @@ const MODERN_SERVER_INFO_META = "io.modelcontextprotocol/serverInfo";
 const MODERN_LIST_TTL_MS = 60_000;
 const MODERN_LIST_CACHE_SCOPE = "private";
 
-// Upper bound on simultaneously running tools/call requests; guards the
-// in-flight map against unbounded growth when a client floods the pipe.
+// Upper bound on simultaneously running tools/call requests. A client that
+// floods past the cap gets a queue slot and waits, not a -32000 rejection.
 export const MAX_CONCURRENT_TOOL_CALLS = 32;
+
+// Upper bound on tools/call requests waiting for a free slot. The queue exists
+// so a fan-out near the cap waits; beyond it the handler answers a retryable
+// -32000 instead of pinning unbounded request payloads in memory.
+export const MAX_QUEUED_TOOL_CALLS = 256;
 
 export interface JsonRpcRequest {
   id?: JsonRpcId;
@@ -37,8 +42,9 @@ export type McpResponse =
 export interface McpHandler {
   handle(request: JsonRpcRequest): Promise<McpResponse | undefined>;
   /**
-   * Aborts every in-flight `tools/call` (via its `AbortController`) and
-   * clears the in-flight map, so the same request ids can be reused.
+   * Aborts every in-flight `tools/call` (via its `AbortController`), drops
+   * every queued one, and clears the in-flight map, so the same request ids
+   * can be reused.
    */
   abortAll(reason?: string): void;
 }
@@ -46,6 +52,15 @@ export interface McpHandler {
 interface HandlerState {
   era: "unknown" | "legacy" | "modern";
   legacyInitialized: boolean;
+}
+
+/** A `tools/call` waiting for a free slot; resolved exactly once. */
+interface QueuedToolCall {
+  id: JsonRpcId;
+  tool: Tool;
+  args: Record<string, unknown>;
+  modern: boolean;
+  resolve: (response: McpResponse | undefined) => void;
 }
 
 /**
@@ -64,8 +79,15 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
   const state: HandlerState = { era: "unknown", legacyInitialized: false };
 
   // In-flight `tools/call` requests by id, so `notifications/cancelled` and
-  // `abortAll` can reach the running tool's AbortSignal.
+  // `abortAll` can reach the running tool's AbortSignal. An entry lives until
+  // the execution settles, whatever the answer: cancelling aborts the tool
+  // but frees the slot (and the id) only when the run actually ends.
   const inFlight = new Map<JsonRpcId, AbortController>();
+
+  // `tools/call` requests waiting for a free slot, in arrival order. Every
+  // entry resolves exactly once — on dequeue, on `notifications/cancelled` or
+  // on `abortAll` — so the queue cannot leak.
+  const queuedCalls: QueuedToolCall[] = [];
 
   function isModern(params: JsonRpcRequest["params"]): boolean {
     if (state.era === "modern") return true;
@@ -91,6 +113,60 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
       { ...result, ttlMs: MODERN_LIST_TTL_MS, cacheScope: MODERN_LIST_CACHE_SCOPE },
       true,
     );
+  }
+
+  /** Runs one tool execution and shapes its answer: result, error, or none. */
+  async function runToolCall(params: {
+    id: JsonRpcId | undefined;
+    tool: Tool;
+    args: Record<string, unknown>;
+    controller: AbortController | undefined;
+    modern: boolean;
+  }): Promise<McpResponse | undefined> {
+    const { id, tool, args, controller, modern } = params;
+    try {
+      const result = await tool.execute(args, controller?.signal);
+      const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+      // Per the MCP spec a cancelled request must not send a result.
+      if (controller?.signal.aborted) return undefined;
+      return { id, result: formatResult({ content: [{ type: "text", text }] }, modern) };
+    } catch (error) {
+      if (controller?.signal.aborted) return undefined;
+      // Every id-bearing request gets an answer: a thrown string must not
+      // escape as an unhandled rejection and leave the client waiting.
+      const message = error instanceof Error ? error.message : String(error);
+      return { id, error: { code: -32000, message } };
+    }
+  }
+
+  /**
+   * Runs one admitted `tools/call` in its slot. The in-flight entry lives
+   * until the execution settles — whatever the answer — so the cap cannot be
+   * bypassed and the id cannot be reused mid-flight; the freed slot then goes
+   * to the next queued request.
+   */
+  function runSlot(
+    id: JsonRpcId,
+    tool: Tool,
+    args: Record<string, unknown>,
+    modern: boolean,
+  ): Promise<McpResponse | undefined> {
+    const controller = new AbortController();
+    inFlight.set(id, controller);
+    return runToolCall({ id, tool, args, controller, modern }).finally(() => {
+      // `abortAll` may have cleared the map; only delete our own controller.
+      if (inFlight.get(id) === controller) inFlight.delete(id);
+      pumpQueue();
+    });
+  }
+
+  /** Fills free slots from the queue, oldest arrival first. */
+  function pumpQueue(): void {
+    while (inFlight.size < MAX_CONCURRENT_TOOL_CALLS && queuedCalls.length > 0) {
+      const entry = queuedCalls.shift();
+      if (entry === undefined) break;
+      void runSlot(entry.id, entry.tool, entry.args, entry.modern).then(entry.resolve);
+    }
   }
 
   async function handle(request: JsonRpcRequest): Promise<McpResponse | undefined> {
@@ -144,42 +220,36 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
         const args = params?.arguments || {};
 
         const tool = deps.tools.find((t) => t.name === name);
+        if (!tool) {
+          return { id, error: { code: -32000, message: `Tool ${name} not found` } };
+        }
+
+        // Only id-bearing requests take a slot: they can be queued and
+        // cancelled while waiting. A call without an id runs fire-and-forget,
+        // as before.
+        if (id === undefined) {
+          return runToolCall({ id, tool, args, controller: undefined, modern });
+        }
+
+        if (inFlight.has(id) || queuedCalls.some((entry) => entry.id === id)) {
+          return { id, error: { code: -32600, message: "Duplicate request id" } };
+        }
 
         if (inFlight.size >= MAX_CONCURRENT_TOOL_CALLS) {
-          return { id, error: { code: -32000, message: "Too many concurrent tool calls" } };
+          if (queuedCalls.length >= MAX_QUEUED_TOOL_CALLS) {
+            return {
+              id,
+              error: { code: -32000, message: "Too many queued tool calls; retry later" },
+            };
+          }
+          // No free slot: the call waits in the queue instead of being
+          // rejected, and answers when a slot frees or it is cancelled.
+          return new Promise<McpResponse | undefined>((resolve) => {
+            queuedCalls.push({ id, tool, args, modern, resolve });
+          });
         }
 
-        // Only id-bearing requests occupy a slot: they can be cancelled while
-        // running. Notifications run fire-and-forget, as before.
-        let controller: AbortController | undefined;
-        if (id !== undefined) {
-          if (inFlight.has(id)) {
-            return { id, error: { code: -32600, message: "Duplicate request id" } };
-          }
-          controller = new AbortController();
-          inFlight.set(id, controller);
-        }
-
-        try {
-          if (!tool) throw new Error(`Tool ${name} not found`);
-          const result = await tool.execute(args, controller?.signal);
-          const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
-          // Per the MCP spec a cancelled request must not send a result.
-          if (controller?.signal.aborted) return undefined;
-          return { id, result: formatResult({ content: [{ type: "text", text }] }, modern) };
-        } catch (error) {
-          if (controller?.signal.aborted) return undefined;
-          // Every id-bearing request gets an answer: a thrown string must not
-          // escape as an unhandled rejection and leave the client waiting.
-          const message = error instanceof Error ? error.message : String(error);
-          return { id, error: { code: -32000, message } };
-        } finally {
-          // `notifications/cancelled` may already have removed the entry; only
-          // delete when the map still holds our own controller.
-          if (id !== undefined && inFlight.get(id) === controller) {
-            inFlight.delete(id);
-          }
-        }
+        return runSlot(id, tool, args, modern);
       }
 
       case "ping":
@@ -201,6 +271,11 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
           if (controller) {
             controller.abort(params?.reason);
             inFlight.delete(requestId);
+          } else {
+            // Not running: it may still be queued. A cancelled request sends
+            // no result, so drop the queue entry without spending a slot.
+            const index = queuedCalls.findIndex((entry) => entry.id === requestId);
+            if (index !== -1) queuedCalls.splice(index, 1)[0]?.resolve(undefined);
           }
         }
         // Requests keep answering for compatibility; plain notifications do not.
@@ -221,6 +296,11 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
       controller.abort(reason);
     }
     inFlight.clear();
+    // Queued calls never started: drop them silently, like a cancelled
+    // request, so neither ids nor the queue outlive the handler.
+    for (const entry of queuedCalls.splice(0)) {
+      entry.resolve(undefined);
+    }
   }
 
   return { handle, abortAll };
