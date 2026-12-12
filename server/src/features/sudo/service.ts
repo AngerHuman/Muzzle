@@ -176,6 +176,14 @@ export async function handleSudoRequest(
   }
 
   const nowMs = Date.now();
+  // Revocation outranks the gate: a 4403 should have torn this tunnel down
+  // already, but a stale in-flight connection must never mint a new grant.
+  if (exclaveRow.revoked_at !== null) {
+    throw new SudoError("sudo_unavailable", "exclave revoked", {
+      reason: "revoked",
+      exclaveId,
+    });
+  }
   evaluateSudoGate(parseSudoGateState(exclaveRow), params.command, nowMs);
 
   const idemKey = idempotencyKey ?? params.requestId ?? null;
@@ -549,6 +557,14 @@ export function updateExclaveSudoPolicy(
   const row = requireSudoGateRow(deps, exclaveId);
 
   if (patch.enabled === true) {
+    // A revoked exclave keeps its gate row as audit history; re-opening it
+    // would recreate the illegal `revoked_at AND sudo_enabled` state.
+    if (row.revoked_at !== null) {
+      throw new SudoError("sudo_unavailable", "exclave revoked", {
+        reason: "revoked",
+        exclaveId,
+      });
+    }
     const posture = parseSudoGateState(row).posture;
     if (posture === null || !canPostureElevate(posture)) {
       throw new SudoError("sudo_unavailable", "executor unavailable", {

@@ -444,6 +444,23 @@ describe("handleSudoRequest", () => {
     expect(harness.armedCount()).toBe(1);
   });
 
+  test("a revoked exclave cannot mint a grant, however healthy its gate row is", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    setRevokedAt(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "revoked", exclaveId: EXCLAVE_ID });
+
+    // Nothing was minted, persisted or announced.
+    expect(harness.broadcasts).toHaveLength(0);
+    expect(harness.armedCount()).toBe(0);
+  });
+
   test("honours a client requestId and stores the explicit idempotency key", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
@@ -1025,6 +1042,22 @@ describe("updateExclaveSudoPolicy", () => {
     // The refusal changed nothing: both rows are still disabled, silent.
     expect(getExclaveSudoRow(db, "ex_no_posture")?.sudo_enabled).toBe(0);
     expect(getExclaveSudoRow(db, "ex_no_executor")?.sudo_enabled).toBe(0);
+    expect(harness.broadcasts).toHaveLength(0);
+    expect(harness.events).toHaveLength(0);
+  });
+
+  test("enabling a revoked exclave is refused before the posture check", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, "ex_revoked", { sudoEnabled: 0 });
+    setRevokedAt(db, "ex_revoked");
+    const harness = makeHarness(db);
+
+    const error = thrownError(() =>
+      updateExclaveSudoPolicy(harness.deps, "ex_revoked", { enabled: true }),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "revoked", exclaveId: "ex_revoked" });
+    expect(getExclaveSudoRow(db, "ex_revoked")?.sudo_enabled).toBe(0);
     expect(harness.broadcasts).toHaveLength(0);
     expect(harness.events).toHaveLength(0);
   });
