@@ -446,13 +446,19 @@ export class Executor {
       // predicate so root never runs inside a directory the caller just made
       // writable. Realpath identity matters too — a swapped symlink must not
       // silently redirect the spawn.
+      let cwdReal: string;
+      try {
+        cwdReal = realpathSync(payload.cwd);
+      } catch {
+        throw new RunnerError("policy_denied", "`cwd` vanished.", { reason: "cwd" });
+      }
+      if (cwdReal !== payload.cwd) {
+        throw new RunnerError("policy_denied", "`cwd` now resolves elsewhere.", {
+          reason: "cwd",
+        });
+      }
       let cwdStats: Stats;
       try {
-        if (realpathSync(payload.cwd) !== payload.cwd) {
-          throw new RunnerError("policy_denied", "`cwd` now resolves elsewhere.", {
-            reason: "cwd",
-          });
-        }
         cwdStats = statSync(payload.cwd);
       } catch {
         throw new RunnerError("policy_denied", "`cwd` vanished.", { reason: "cwd" });
@@ -636,8 +642,11 @@ export class Executor {
     if (entry === undefined || entry.uid !== callerUid) return false;
     entry.cancelled = true;
     this.signalTree(entry, "SIGTERM");
-    entry.killTimer = setTimeout(() => this.signalTree(entry, "SIGKILL"), KILL_GRACE_MS);
-    entry.killTimer.unref();
+    // A second `cancel` must not orphan the first timer.
+    if (entry.killTimer === undefined) {
+      entry.killTimer = setTimeout(() => this.signalTree(entry, "SIGKILL"), KILL_GRACE_MS);
+      entry.killTimer.unref();
+    }
     return true;
   }
 
