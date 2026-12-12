@@ -33,10 +33,6 @@ export const SUDO_REQUEST_STATUSES = [
 ] as const;
 export type SudoRequestStatus = (typeof SUDO_REQUEST_STATUSES)[number];
 
-/** The decision behind a future `sudo.decision` nudge (`approve` policy, TODO). */
-export const SUDO_DECISIONS = ["approve", "deny", "expired"] as const;
-export type SudoDecision = (typeof SUDO_DECISIONS)[number];
-
 /** Why an exclave's sudo grants were revoked. */
 export const SUDO_REVOKE_REASONS = [
   "operator_revoked",
@@ -228,16 +224,6 @@ export interface SudoReportParams {
 }
 
 // --- event payloads ------------------------------------------------------------------------
-
-/**
- * The `sudo.decision` nudge (TODO `approve` policy). Small by contract: the
- * 8 KiB `Event` frame cap leaves no room for a grant, which rides `OpResult`
- * only.
- */
-export interface SudoDecisionEventPayload {
-  requestId: string;
-  decision: SudoDecision;
-}
 
 /** The `sudo.revoke` nudge: grants were wiped, optionally killing the in-flight run. */
 export interface SudoRevokeEventPayload {
