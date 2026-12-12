@@ -11,8 +11,9 @@
  *
  * `clients/basic/src/index.ts` is the single e2e-only exemption: it is executed
  * exclusively as a spawned compiled binary, which `bun test` cannot instrument.
- * Type-only modules are exempt the same way: nothing loads them at runtime, so
- * lcov never gets a record for them.
+ * (`clients/execd/src/index.ts` is not exempt: its test imports it, so lcov
+ * records it.) Type-only modules are exempt the same way: nothing loads them at
+ * runtime, so lcov never gets a record for them.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -35,7 +36,7 @@ const PRODUCT_ROOTS = [
   "packages/protocol/src",
   "packages/validator/src",
 ] as const;
-const E2E_ONLY = new Set(["clients/basic/src/index.ts", "clients/execd/src/index.ts"]);
+const E2E_ONLY = new Set(["clients/basic/src/index.ts"]);
 /**
  * Interfaces and type aliases only: the re-export is `export type { … }`, so
  * the module is erased at compile time and no test can ever load it.

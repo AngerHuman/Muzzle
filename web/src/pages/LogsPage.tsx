@@ -403,6 +403,9 @@ export function LogsPage() {
         }
       />
 
+      {/* Roving tabindex: only the active tab is in the tab order (arrow keys
+          move focus between tabs), and only it names a panel — an inactive
+          tab's aria-controls would dangle, the Sudo panel not even mounted. */}
       <div className="logs-tabs" role="tablist" aria-label="Log views" onKeyDown={handleTabKeyDown}>
         <button
           type="button"
@@ -410,7 +413,8 @@ export function LogsPage() {
           id="logs-tab-ops"
           ref={opsTabRef}
           aria-selected={tab === "ops"}
-          aria-controls="logs-panel-ops"
+          aria-controls={tab === "ops" ? "logs-panel-ops" : undefined}
+          tabIndex={tab === "ops" ? 0 : -1}
           className="logs-tab"
           onClick={() => setTab("ops")}
         >
@@ -422,7 +426,8 @@ export function LogsPage() {
           id="logs-tab-sudo"
           ref={sudoTabRef}
           aria-selected={tab === "sudo"}
-          aria-controls="logs-panel-sudo"
+          aria-controls={tab === "sudo" ? "logs-panel-sudo" : undefined}
+          tabIndex={tab === "sudo" ? 0 : -1}
           className="logs-tab"
           onClick={() => setTab("sudo")}
         >
