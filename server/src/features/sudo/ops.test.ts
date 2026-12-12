@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AdminEvent, ExclavePosture } from "@muzzle/protocol";
 import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
@@ -22,6 +25,19 @@ import type { SudoServiceDeps } from "./types";
 
 const EXCLAVE_ID = "ex_ops_1";
 
+/**
+ * One shared on-disk key pair for the whole file, so the fixture posture can
+ * pin the signer's real active kid (the mint gate refuses an unpinned kid).
+ */
+const SHARED_KEYS_DB = join(
+  mkdtempSync(join(tmpdir(), "muzzle-sudo-ops-test-")),
+  "db.sqlite",
+);
+const PINNED_KID = ensureSudoSigningKeys({
+  dbPath: SHARED_KEYS_DB,
+  sudoSigningAlg: "ed25519",
+}).active.kid;
+
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
@@ -30,7 +46,7 @@ const LINUX_POSTURE: ExclavePosture = {
     version: "0.2.0",
     hostId: "host-1234",
     policyHash: "ph-abc123",
-    pinnedGrantKids: ["0123456789abcdef"],
+    pinnedGrantKids: [PINNED_KID],
     callerUid: 1000,
   },
 };
@@ -62,7 +78,7 @@ interface TestHarness {
 
 /** The deps bag: in-memory signer, fixed config, recorded event sinks. */
 function makeHarness(db: Database): TestHarness {
-  const signer = ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: "ed25519" });
+  const signer = ensureSudoSigningKeys({ dbPath: SHARED_KEYS_DB, sudoSigningAlg: "ed25519" });
   const config = loadConfig({ dbPath: ":memory:" }, {});
   const eventPort: ExclaveEventPort = { sendEvent: () => 1 };
   const broadcasts: AdminEvent[] = [];

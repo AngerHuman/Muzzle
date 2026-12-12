@@ -51,19 +51,27 @@ afterEach(async () => {
   await closeTrackedConnections();
 });
 
-/** The elevating Linux posture a real executor would attest. */
-const LINUX_POSTURE = {
-  os: "linux",
-  arch: "x86_64",
-  executor: {
-    available: true,
-    version: "0.2.0",
-    hostId: "host-1234",
-    policyHash: "ph-abc123",
-    pinnedGrantKids: ["0123456789abcdef"],
-    callerUid: 1000,
-  },
-} satisfies ExclavePosture;
+/**
+ * The elevating Linux posture a real executor would attest, pinned to the
+ * server's ACTIVE signing kid (fetched over REST): the mint gate refuses a
+ * posture that does not pin it (F47).
+ */
+async function linuxPosture(context: TestContext): Promise<ExclavePosture> {
+  const response = await context.api("/api/sudo/signing-keys");
+  const body = (await response.json()) as { active: { kid: string } };
+  return {
+    os: "linux",
+    arch: "x86_64",
+    executor: {
+      available: true,
+      version: "0.2.0",
+      hostId: "host-1234",
+      policyHash: "ph-abc123",
+      pinnedGrantKids: [body.active.kid],
+      callerUid: 1000,
+    },
+  };
+}
 
 /** macOS: a perfect executor, but the OS is not Linux — the gate stays shut. */
 const DARWIN_POSTURE = {
@@ -103,6 +111,13 @@ async function connectWithPosture(
   const { connection } = await openExclave(context, built.credentials, { posture });
   trackConnection(connection);
   return { exclaveId: built.exclave.id, connection };
+}
+
+/** Same, with the Linux posture pinned to the server's active grant kid. */
+async function connectWithLinuxPosture(
+  context: TestContext,
+): Promise<{ exclaveId: string; connection: TcpConnection }> {
+  return connectWithPosture(context, await linuxPosture(context));
 }
 
 /** Opens the sudo gate over REST (the posture must be attested first). */
@@ -153,7 +168,7 @@ describe("posture → Ready.sudoEnabled", () => {
 
     // First connect: the posture attests, but the gate is still closed
     // (fail-closed — `sudo_enabled` starts at 0 for every exclave).
-    const first = await openExclave(ctx, built.credentials, { posture: LINUX_POSTURE });
+    const first = await openExclave(ctx, built.credentials, { posture: await linuxPosture(ctx) });
     trackConnection(first.connection);
     expect(first.ready.sudoEnabled).toBe(false);
 
@@ -170,7 +185,7 @@ describe("posture → Ready.sudoEnabled", () => {
     expect(record.sudo?.enabled).toBe(true);
 
     // The reconnect attests the same posture; the gate is open now.
-    const second = await openExclave(ctx, built.credentials, { posture: LINUX_POSTURE });
+    const second = await openExclave(ctx, built.credentials, { posture: await linuxPosture(ctx) });
     trackConnection(second.connection);
     expect(second.ready.sudoEnabled).toBe(true);
   });
@@ -199,7 +214,7 @@ describe("posture → Ready.sudoEnabled", () => {
 
 describe("sudo.request end-to-end", () => {
   test("an approved grant verifies against the active key; the audit rows land", async () => {
-    const { exclaveId, connection } = await connectWithPosture(ctx, LINUX_POSTURE);
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const requested = await runSudoRequest(connection, 11, "idem-1");
@@ -252,7 +267,7 @@ describe("sudo.request end-to-end", () => {
 
 describe("sudo.request idempotency", () => {
   test("the same key and params replay the same grant; different args is a mismatch", async () => {
-    const { exclaveId, connection } = await connectWithPosture(ctx, LINUX_POSTURE);
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const first = await runSudoRequest(connection, 21, "idem-dup");
@@ -283,7 +298,7 @@ describe("sudo.request idempotency", () => {
 
 describe("sudo.status / sudo.report", () => {
   test("status re-delivers the grant; report wipes it in the answer and in SQLite", async () => {
-    const { exclaveId, connection } = await connectWithPosture(ctx, LINUX_POSTURE);
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const requested = await runSudoRequest(connection, 31, "idem-status");
@@ -330,7 +345,7 @@ describe("sudo.status / sudo.report", () => {
 
 describe("the operator revoke", () => {
   test("POST .../sudo/revoke pushes sudo.revoke (auto-acked) and closes the gate", async () => {
-    const { exclaveId, connection } = await connectWithPosture(ctx, LINUX_POSTURE);
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const response = await ctx.api(`/api/exclaves/${exclaveId}/sudo/revoke`, {
@@ -372,7 +387,7 @@ describe("the operator revoke", () => {
 
 describe("the 4403 exclave revoke", () => {
   test("closes the live session and scrubs the exclave's grants", async () => {
-    const { exclaveId, connection } = await connectWithPosture(ctx, LINUX_POSTURE);
+    const { exclaveId, connection } = await connectWithLinuxPosture(ctx);
     await enableSudo(ctx, exclaveId);
 
     const requested = await runSudoRequest(connection, 51, "idem-4403");
@@ -401,7 +416,7 @@ describe("the shared ops budget and the CSRF guard", () => {
     // matter which feature owns it — `sudo.*` never doubles the budget.
     const built = await ctxLimited.buildMockExclave();
     const { connection } = await openExclave(ctxLimited, built.credentials, {
-      posture: LINUX_POSTURE,
+      posture: await linuxPosture(ctxLimited),
     });
     trackConnection(connection);
     await enableSudo(ctxLimited, built.exclave.id);

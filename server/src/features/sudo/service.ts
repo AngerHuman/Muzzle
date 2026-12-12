@@ -232,7 +232,20 @@ export async function handleSudoRequest(
       exclaveId,
     });
   }
-  evaluateSudoGate(parseSudoGateState(exclaveRow), params.command, nowMs);
+  const gateState = parseSudoGateState(exclaveRow);
+  evaluateSudoGate(gateState, params.command, nowMs);
+  // The executor pins the grant-signing kids it accepts, so mint only when
+  // the active kid is among them: after a rotation a stale posture would
+  // otherwise buy grants the executor refuses as an unknown kid — the
+  // refusal is named here, not masked as a bad signature downstream (F47).
+  const posture = gateState.posture;
+  if (posture === null || !posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
+    throw new SudoError(
+      "sudo_unavailable",
+      "executor does not pin the active grant signing kid.",
+      { reason: "kid_not_pinned" },
+    );
+  }
 
   const idemKey = idempotencyKey ?? params.requestId ?? null;
   if (idemKey !== null) {
