@@ -9,6 +9,7 @@
     "./vocabulary": "./src/vocabulary.ts",
     "./admin": "./src/admin.ts",
     "./sudo": "./src/sudo.ts",
+    "./execd": "./src/execd.ts",
     "./daemon-unit": "./src/daemon-unit.ts"
   },
   "scripts": {

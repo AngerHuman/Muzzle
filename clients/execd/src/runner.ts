@@ -8,6 +8,11 @@ import {
   statSync,
 } from "node:fs";
 import {
+  type ExecdErrorCode,
+  type ExecdExecResult,
+  type ExecdPrepareResult,
+} from "@muzzle/protocol/execd";
+import {
   SUDO_REQUEST_LIMITS,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
@@ -16,7 +21,6 @@ import { type AuditEvent, type AuditSink, type AuditStatus } from "./audit";
 import { type ExecdConfig, type GrantKeySet } from "./config";
 import { type JtiStore } from "./jti-store";
 import { type LoadedPolicy, type SudoProfile, selectProfile } from "./policy";
-import { type ExecdErrorCode, type ExecdExecResult, type ExecdPrepareResult } from "./protocol";
 import { verifyGrant } from "./verify";
 
 /**
@@ -128,6 +132,8 @@ interface InFlightEntry {
   unitName: string | null;
   /** Set by `cancel()`; the audit maps it to the `cancelled` event. */
   cancelled: boolean;
+  /** The cancel path's delayed SIGKILL; cleared when the exec settles. */
+  killTimer?: ReturnType<typeof setTimeout>;
 }
 
 export interface RunnerOptions {
@@ -337,6 +343,11 @@ export class Executor {
     const startedAt = this.now();
     let payload: SudoGrantPayload | undefined;
     let profile: SudoProfile | undefined;
+    // Only the call that actually inserted the slot may delete it in
+    // `finally`: a concurrent replay of an in-flight jti throws before
+    // `active.set`, and must not erase the legitimate running entry.
+    let slotOwned = false;
+    let inFlight: InFlightEntry | undefined;
 
     try {
       // 1. Verify — the only trust anchor; nothing is trusted before it
@@ -380,13 +391,15 @@ export class Executor {
           jti: payload.jti,
         });
       }
-      const inFlight: InFlightEntry = {
+      const activeEntry: InFlightEntry = {
         uid: caller.uid,
         pid: null,
         unitName: null,
         cancelled: false,
       };
-      this.active.set(payload.jti, inFlight);
+      inFlight = activeEntry;
+      this.active.set(payload.jti, activeEntry);
+      slotOwned = true;
 
       // 3. Binary re-check: the file must still be exactly what the grant
       //    pinned (TOCTOU between prepare and exec, §4.2).
@@ -431,9 +444,15 @@ export class Executor {
       // The cwd passed `prepare`, but the filesystem can change between the
       // two calls: re-apply the same conservative "not writable by the caller"
       // predicate so root never runs inside a directory the caller just made
-      // writable.
+      // writable. Realpath identity matters too — a swapped symlink must not
+      // silently redirect the spawn.
       let cwdStats: Stats;
       try {
+        if (realpathSync(payload.cwd) !== payload.cwd) {
+          throw new RunnerError("policy_denied", "`cwd` now resolves elsewhere.", {
+            reason: "cwd",
+          });
+        }
         cwdStats = statSync(payload.cwd);
       } catch {
         throw new RunnerError("policy_denied", "`cwd` vanished.", { reason: "cwd" });
@@ -460,16 +479,18 @@ export class Executor {
       // 5-7. Clean env, spawn, timeout and capped reads.
       const env: Record<string, string> = {
         PATH: FIXED_PATH,
-        HOME: "/root",
+        // `/root` is only meaningful for a root run; a non-root run gets the
+        // neutral `/` rather than a home it cannot read.
+        HOME: payload.runAsUid === 0 ? "/root" : "/",
         LANG: "C.UTF-8",
         ...profile.env,
       };
       const { proc, unitName } = this.spawnProcess(payload, env);
-      inFlight.pid = proc.pid;
-      inFlight.unitName = unitName;
-      if (inFlight.cancelled) {
+      activeEntry.pid = proc.pid;
+      activeEntry.unitName = unitName;
+      if (activeEntry.cancelled) {
         // `cancel` landed while the re-check/hashing ran: finish the kill.
-        this.signalTree(inFlight, "SIGTERM");
+        this.signalTree(activeEntry, "SIGTERM");
       }
 
       const timeoutMs = Math.min(payload.timeoutMs, profile.maxTimeoutMs, this.config.maxTimeoutMs);
@@ -477,8 +498,8 @@ export class Executor {
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
-        this.signalTree(inFlight, "SIGTERM");
-        killTimer = setTimeout(() => this.signalTree(inFlight, "SIGKILL"), KILL_GRACE_MS);
+        this.signalTree(activeEntry, "SIGTERM");
+        killTimer = setTimeout(() => this.signalTree(activeEntry, "SIGKILL"), KILL_GRACE_MS);
         killTimer.unref();
       }, timeoutMs);
       timeoutTimer.unref();
@@ -505,8 +526,16 @@ export class Executor {
           .digest("hex");
 
         // 10. One audit line per finished exec; raw output stays out of it.
-        const event: AuditEvent = timedOut ? "timeout" : inFlight.cancelled ? "cancelled" : "exec";
-        const status: AuditStatus = timedOut ? "timeout" : inFlight.cancelled ? "cancelled" : "ok";
+        const event: AuditEvent = timedOut
+          ? "timeout"
+          : activeEntry.cancelled
+            ? "cancelled"
+            : "exec";
+        const status: AuditStatus = timedOut
+          ? "timeout"
+          : activeEntry.cancelled
+            ? "cancelled"
+            : "ok";
         this.audit.write({
           ts: new Date(this.now()).toISOString(),
           event,
@@ -525,8 +554,10 @@ export class Executor {
           exitCode,
           signal,
           durationMs,
-          stdoutBytes: stdout.bytes.length,
-          stderrBytes: stderr.bytes.length,
+          // Bytes the process actually produced (the retained prefix is what
+          // `stdout` carries; `*Truncated` says the cap cut it).
+          stdoutBytes: stdout.totalBytes,
+          stderrBytes: stderr.totalBytes,
           outputSha256,
         });
 
@@ -538,8 +569,8 @@ export class Executor {
           durationMs,
           stdout: Buffer.from(stdout.bytes).toString("utf8"),
           stderr: Buffer.from(stderr.bytes).toString("utf8"),
-          stdoutBytes: stdout.bytes.length,
-          stderrBytes: stderr.bytes.length,
+          stdoutBytes: stdout.totalBytes,
+          stderrBytes: stderr.totalBytes,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
           outputSha256,
@@ -559,7 +590,8 @@ export class Executor {
       this.auditRefused(caller, payload, profile, `internal_error: ${message}`);
       throw new RunnerError("internal_error", `Unexpected executor failure: ${message}`);
     } finally {
-      if (payload !== undefined) this.active.delete(payload.jti);
+      if (inFlight?.killTimer !== undefined) clearTimeout(inFlight.killTimer);
+      if (slotOwned && payload !== undefined) this.active.delete(payload.jti);
     }
   }
 
@@ -604,8 +636,8 @@ export class Executor {
     if (entry === undefined || entry.uid !== callerUid) return false;
     entry.cancelled = true;
     this.signalTree(entry, "SIGTERM");
-    const killer = setTimeout(() => this.signalTree(entry, "SIGKILL"), KILL_GRACE_MS);
-    killer.unref();
+    entry.killTimer = setTimeout(() => this.signalTree(entry, "SIGKILL"), KILL_GRACE_MS);
+    entry.killTimer.unref();
     return true;
   }
 
@@ -639,11 +671,12 @@ export class Executor {
     // to a plain spawn mid-flight) can never leave a command running.
     if (entry.unitName !== null) {
       try {
+        const systemctl = Bun.which("systemctl", { PATH: FIXED_PATH }) ?? "/usr/bin/systemctl";
         const proc = Bun.spawn(
           // `systemctl` defaults a bare name to `.service`; the scope suffix is
           // mandatory or every kill silently misses the unit.
-          ["systemctl", "kill", "--kill-who=all", `--signal=${signal}`, `${entry.unitName}.scope`],
-          { stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+          [systemctl, "kill", "--kill-who=all", `--signal=${signal}`, `${entry.unitName}.scope`],
+          { stdin: "ignore", stdout: "ignore", stderr: "pipe", env: { PATH: FIXED_PATH } },
         );
         void proc.exited
           .then(async (code) => {
@@ -680,7 +713,7 @@ export class Executor {
 
   private systemdScopeAvailable(): boolean {
     if (!this.useSystemdScope || !this.config.useSystemdScope) return false;
-    if (Bun.which("systemd-run") === null) return false;
+    if (Bun.which("systemd-run", { PATH: FIXED_PATH }) === null) return false;
     return existsSync(SYSTEMD_SYSTEM_DIR);
   }
 
@@ -709,10 +742,11 @@ export class Executor {
     if (this.systemdScopeAvailable()) {
       const unitName = `muzzle-exec-${payload.jti.replaceAll("-", "").slice(0, 8)}`;
       try {
+        const systemdRun = Bun.which("systemd-run", { PATH: FIXED_PATH }) ?? "/usr/bin/systemd-run";
         return {
           proc: Bun.spawn(
             [
-              "systemd-run",
+              systemdRun,
               // `--scope` already runs the payload in the foreground and
               // forwards its stdio; `--pipe`/`--wait` are rejected as
               // incompatible with `--scope` (verified on systemd 255).
@@ -729,7 +763,18 @@ export class Executor {
               payload.execPath,
               ...payload.argv,
             ],
-            { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+            {
+              stdin: "ignore",
+              stdout: "pipe",
+              stderr: "pipe",
+              // `systemd-run` only wraps the payload; the payload's environment
+              // is built from `--setenv`. Besides that, `detached: true` makes
+              // `-pid` a real process group, so the PGID fallback in
+              // `signalTree` can reach the wrapper even if `systemctl kill`
+              // fails.
+              env: { PATH: FIXED_PATH },
+              detached: true,
+            },
           ),
           unitName,
         };

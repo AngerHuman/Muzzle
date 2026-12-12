@@ -8,7 +8,7 @@ import {
   encodeExecdOk,
   isRetryableExecdError,
   parseExecdRequest,
-} from "./protocol";
+} from "./execd";
 
 describe("parseExecdRequest", () => {
   test("parses every op with an object params payload", () => {

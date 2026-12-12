@@ -1,10 +1,5 @@
-import { chmodSync, chownSync, readFileSync, statSync, unlinkSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
-import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
-import type { AuditSink } from "./audit";
-import type { ExecdConfig, GrantKeySet } from "./config";
-import { type PeerCred, peerCredSupported, readPeerCred } from "./peercred";
-import type { LoadedPolicy, SudoProfile } from "./policy";
+import { chmodSync, chownSync, lstatSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import {
   EXECD_IDLE_TIMEOUT_MS,
   EXECD_PROTOCOL_VERSION,
@@ -17,8 +12,16 @@ import {
   MAX_UDS_REQUEST_BYTES,
   MAX_UDS_RESPONSE_BYTES,
   parseExecdRequest,
-} from "./protocol";
+} from "@muzzle/protocol/execd";
+import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import type { AuditSink } from "./audit";
+import type { ExecdConfig, GrantKeySet } from "./config";
+import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
+import type { LoadedPolicy, SudoProfile } from "./policy";
 import { RunnerError } from "./runner";
+
+/** Per-connection in-flight cap: a pipelining client cannot exhaust root's heap. */
+const MAX_PENDING_PER_CONN = 16;
 
 /**
  * The local UDS server: NDJSON over `/run/muzzle/exec.sock`, with the kernel's
@@ -62,8 +65,39 @@ export interface ExecdServerOptions {
 /** The live server handle; `reload` swaps the key set and policy atomically. */
 export interface ExecdServer {
   readonly socketPath: string;
+  /** Accepted connections currently open; `close()` removes them all. */
+  readonly connectionCount: number;
   reload(keys: GrantKeySet, policy: LoadedPolicy): void;
   close(): Promise<void>;
+}
+
+/**
+ * A SIGKILL or power loss leaves `/run/muzzle/exec.sock` behind; `listen`
+ * would then fail with EADDRINUSE forever under `Restart=on-failure`. Before
+ * binding, remove a socket nobody answers on and refuse to clobber a live one.
+ */
+async function clearStaleSocket(socketPath: string): Promise<void> {
+  try {
+    if (!lstatSync(socketPath).isSocket()) {
+      throw new Error(`[muzzle-execd] ${socketPath} exists and is not a socket.`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+
+  const alive = await new Promise<boolean>((resolve) => {
+    const probe = connect(socketPath);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once("error", () => resolve(false));
+  });
+  if (alive) {
+    throw new Error(`[muzzle-execd] another instance is listening on ${socketPath}.`);
+  }
+  unlinkSync(socketPath);
 }
 
 /** Group id from `/etc/group`, or `null` when the group does not exist. */
@@ -95,8 +129,7 @@ class Connection {
     private readonly server: RunningServer,
     private readonly serverOptions: ExecdServerOptions,
   ) {
-    const fd = (socket as unknown as { _handle?: { fd?: number } })._handle?.fd;
-    const cred = typeof fd === "number" ? readPeerCred(fd) : null;
+    const cred = readSocketPeerCred(socket);
     if (cred === null) {
       // No credentials means no identity; never fall back to "the socket mode
       // is the auth". Journal the refusal and drop the connection silently.
@@ -134,7 +167,12 @@ class Connection {
   }
 
   destroy(): void {
+    if (this.closed) {
+      if (!this.socket.destroyed) this.socket.destroy();
+      return;
+    }
     this.closed = true;
+    this.server.detach(this);
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
     if (!this.socket.destroyed) this.socket.destroy();
@@ -166,6 +204,10 @@ class Connection {
       if (lineBuffer.length > MAX_UDS_REQUEST_BYTES) {
         this.failOversize(null);
         return;
+      }
+      if (this.pending >= MAX_PENDING_PER_CONN) {
+        this.send(encodeExecdError(null, "bad_request", "Too many in-flight requests."));
+        continue;
       }
       this.pending += 1;
       this.armIdle();
@@ -329,6 +371,10 @@ class RunningServer implements ExecdServer {
   }
 
   /** The policy `probe` and `Executor` see; reload swaps it under one reference. */
+  get connectionCount(): number {
+    return this.connections.size;
+  }
+
   currentPolicy(): LoadedPolicy {
     return this.policy;
   }
@@ -348,6 +394,10 @@ class RunningServer implements ExecdServer {
   attach(socket: Socket, options: ExecdServerOptions): void {
     const connection = new Connection(socket, this, options);
     this.connections.add(connection);
+  }
+
+  detach(connection: Connection): void {
+    this.connections.delete(connection);
   }
 
   async close(): Promise<void> {
@@ -379,13 +429,11 @@ export async function startExecdServer(options: ExecdServerOptions): Promise<Exe
   }
 
   const socketPath = options.socketPath ?? options.config.socketPath;
+  await clearStaleSocket(socketPath);
   const net = createServer({ allowHalfOpen: false });
   const server = new RunningServer(socketPath, options.keys, options.policy, net);
   net.on("connection", (socket: Socket) => {
-    server.attach(socket, {
-      ...options,
-      policy: server.currentPolicy(),
-    });
+    server.attach(socket, options);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -398,27 +446,25 @@ export async function startExecdServer(options: ExecdServerOptions): Promise<Exe
 
   if (!options.skipSocketOwnership) {
     try {
-      chmodSync(socketPath, 0o660);
       const gid = lookupGroupGid(options.config.socketGroup);
       if (gid === null) {
-        options.audit.write({
-          ts: new Date().toISOString(),
-          event: "refused",
-          hostId: options.config.hostId,
-          status: "error",
-          reason: `socket group ${options.config.socketGroup} not found; socket left root-owned`,
-        });
-      } else {
-        chownSync(socketPath, 0, gid);
+        throw new Error(`socket group ${options.config.socketGroup} does not exist`);
       }
+      chownSync(socketPath, 0, gid);
+      chmodSync(socketPath, 0o660);
     } catch (error) {
-      options.audit.write({
-        ts: new Date().toISOString(),
-        event: "refused",
-        hostId: options.config.hostId,
-        status: "error",
-        reason: `socket ownership: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      // Fail closed: a socket the agent group cannot reach is a silent outage,
+      // so refuse to serve rather than run with an unreachable endpoint.
+      await new Promise<void>((resolve) => net.close(() => resolve()));
+      try {
+        unlinkSync(socketPath);
+      } catch {
+        // Nothing to clean up.
+      }
+      throw new Error(
+        `[muzzle-execd] cannot set socket ownership: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 

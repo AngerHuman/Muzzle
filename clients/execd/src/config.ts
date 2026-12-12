@@ -282,10 +282,12 @@ export interface GrantPublicKey {
   /** First 16 hex chars of `sha256(spkiDer)` — what exclave postures pin. */
   kid: string;
   alg: SudoGrantAlg;
-  /** SPKI PEM, kept verbatim so `verify.ts` re-imports the same bytes. */
+  /** SPKI PEM, kept verbatim so the operator can diff it against the Hub. */
   pubPem: string;
   /** Full 64-hex `sha256` of the SPKI DER. */
   spkiSha256: string;
+  /** Parsed once at load: verification must not re-parse a PEM per `exec`. */
+  key: KeyObject;
 }
 
 /** The loaded key set: the ordered list plus the kid lookup `verify.ts` uses. */
@@ -373,7 +375,7 @@ export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantK
       throw new ExecdStartupError(`[muzzle-execd] ${path}: duplicate grant key kid "${kid}".`);
     }
 
-    const grantKey: GrantPublicKey = { kid, alg, pubPem, spkiSha256 };
+    const grantKey: GrantPublicKey = { kid, alg, pubPem, spkiSha256, key: publicKey };
     byKid.set(kid, grantKey);
     keys.push(grantKey);
   }

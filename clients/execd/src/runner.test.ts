@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type ExecdErrorCode } from "@muzzle/protocol/execd";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
@@ -26,7 +27,6 @@ import { type AuditEntry, createAuditSink } from "./audit";
 import { type ExecdConfig, type GrantKeySet } from "./config";
 import { JtiStore } from "./jti-store";
 import { type LoadedPolicy, type SudoProfile } from "./policy";
-import { type ExecdErrorCode } from "./protocol";
 import { Executor, RunnerError } from "./runner";
 
 /**
@@ -137,7 +137,7 @@ function makeKeys(): TestKeys {
   const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
   const kid = spkiSha256.slice(0, 16);
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256 };
+  const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256, key: publicKey };
   return { keys: { keys: [entry], byKid: new Map([[kid, entry]]) }, kid, privateKey };
 }
 
@@ -531,6 +531,31 @@ describe("Executor.exec", () => {
     expect(harness.executor.inFlight).toBe(0);
   });
 
+  testWithSh("a concurrent replay of an in-flight jti keeps the running slot", async () => {
+    const sh = requireTarget(shTarget, "sh binary");
+    const harness = setup([shTestProfile(sh.execPath)], {
+      configOverrides: { maxConcurrentPerUid: 2 },
+    });
+    const claim = grantPayload(harness.keys, {
+      execPath: sh.execPath,
+      binarySha256: sha256Of(sh.execPath),
+      argv: ["-c", "sleep 30"],
+      timeoutMs: 10_000,
+    });
+    const envelope = signGrant(claim, harness.keys.privateKey);
+
+    const running = harness.executor.exec(envelope, CALLER);
+    await Bun.sleep(200);
+    // The second call must be refused without deleting the first call's slot.
+    await expectRunnerError(harness.executor.exec(envelope, CALLER), "grant_replayed");
+    expect(harness.executor.inFlight).toBe(1);
+
+    expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
+    const result = await running;
+    expect(result.signal).not.toBeNull();
+    expect(harness.executor.inFlight).toBe(0);
+  });
+
   testWithSh("the second concurrent exec for one uid is executor_busy", async () => {
     const sh = requireTarget(shTarget, "sh binary");
     const harness = setup([shTestProfile(sh.execPath)]);
@@ -550,6 +575,8 @@ describe("Executor.exec", () => {
       harness.executor.exec(signGrant(secondClaim, harness.keys.privateKey), CALLER),
       "executor_busy",
     );
+    // The refused call must not have deleted the running call's slot.
+    expect(harness.executor.inFlight).toBe(1);
 
     const result = await first;
     expect(result.exitCode).toBe(0);
@@ -570,7 +597,9 @@ describe("Executor.exec", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdoutTruncated).toBe(true);
-    expect(result.stdoutBytes).toBe(4_096);
+    // `stdoutBytes` is what the process produced; the retained prefix is 4 KiB.
+    expect(result.stdoutBytes).toBe(200_000);
+    expect(Buffer.byteLength(result.stdout, "utf8")).toBe(4_096);
     expect(result.stderrBytes).toBe(0);
     expect(result.outputSha256).toBe(outputSha256("\0".repeat(4_096), ""));
   });

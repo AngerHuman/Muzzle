@@ -1,4 +1,6 @@
-import { createPublicKey, verify as cryptoVerify } from "node:crypto";
+import { verify as cryptoVerify } from "node:crypto";
+import type { ExecdErrorCode } from "@muzzle/protocol/execd";
+import { EXECD_MAX_GRANT_ENVELOPE_BYTES } from "@muzzle/protocol/execd";
 import {
   SUDO_GRANT_ALGS,
   SUDO_GRANT_DOMAIN_PREFIX,
@@ -10,8 +12,6 @@ import {
 import type { ExecdConfig, GrantKeySet } from "./config";
 import type { LoadedPolicy, SudoProfile } from "./policy";
 import { selectProfile } from "./policy";
-import type { ExecdErrorCode } from "./protocol";
-import { EXECD_MAX_GRANT_ENVELOPE_BYTES } from "./protocol";
 
 /**
  * Grant verification: everything the executor does *before* it trusts a
@@ -176,7 +176,7 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
         Buffer.from(SUDO_GRANT_DOMAIN_PREFIX, "utf8"),
         Buffer.from(payloadB64, "ascii"),
       ]),
-      createPublicKey({ key: key.pubPem, format: "pem" }),
+      key.key,
       Buffer.from(sigB64, "base64url"),
     );
   } catch {

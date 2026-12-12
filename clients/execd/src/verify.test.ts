@@ -1,10 +1,20 @@
-import { describe, expect, test } from "bun:test";
-import { createHash, sign as cryptoSign, generateKeyPairSync, type KeyObject } from "node:crypto";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  createHash,
+  createPublicKey,
+  sign as cryptoSign,
+  generateKeyPairSync,
+  type KeyObject,
+} from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
+import { ensureSudoSigningKeys } from "../../../server/src/features/sudo/signing";
 import type { GrantKeySet } from "./config";
 import type { LoadedPolicy, SudoProfile } from "./policy";
 import { verifyGrant } from "./verify";
@@ -31,7 +41,7 @@ function makeKeys(): TestKeys {
   const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
   const kid = spkiSha256.slice(0, 16);
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256 };
+  const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256, key: publicKey };
   return { keys: { keys: [entry], byKid: new Map([[kid, entry]]) }, kid, privateKey };
 }
 
@@ -315,4 +325,65 @@ describe("verifyGrant", () => {
     if (missing.ok) throw new Error("expected refusal");
     expect(missing.code).toBe("policy_denied");
   });
+});
+
+// --- cross-package interop ----------------------------------------------------------
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("verifyGrant interop with the Hub signer", () => {
+  for (const alg of ["ed25519", "ml-dsa-65"] as const) {
+    test(`verifies a grant produced by server/.../signing.ts (${alg})`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "muzzle-verify-interop-"));
+      dirs.push(dir);
+
+      let signer: ReturnType<typeof ensureSudoSigningKeys>;
+      try {
+        signer = ensureSudoSigningKeys({ dbPath: join(dir, "muzzle.db"), sudoSigningAlg: alg });
+      } catch {
+        // Older Node/Bun builds without the PQ primitive: the server's own
+        // signing suite skips the same way.
+        return;
+      }
+
+      const key = signer.active;
+      const keys: GrantKeySet = {
+        keys: [
+          {
+            kid: key.kid,
+            alg: key.alg,
+            pubPem: key.pubPem,
+            spkiSha256: key.spkiSha256,
+            key: createPublicKey(key.pubPem),
+          },
+        ],
+        byKid: new Map(),
+      };
+      keys.byKid.set(key.kid, keys.keys[0] as never);
+
+      const claim = payload({ kid: key.kid, alg: key.alg });
+      const envelope = signer.signGrant(claim);
+      const outcome = verifyGrant({
+        envelope,
+        keys,
+        config: {
+          hostId: "host_test",
+          maxGrantTtlSec: 60,
+          clockSkewSec: 5,
+          maxTimeoutMs: 600_000,
+          maxOutputBytes: 1_048_576,
+        },
+        callerUid: 1000,
+        policy: policy(),
+        nowMs: NOW_MS,
+      });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error("expected the Hub-signed grant to verify");
+      expect(outcome.payload.kid).toBe(key.kid);
+      expect(outcome.payload.alg).toBe(key.alg);
+    });
+  }
 });
