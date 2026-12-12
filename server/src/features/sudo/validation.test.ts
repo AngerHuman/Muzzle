@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { SUDO_REQUEST_STATUSES } from "@muzzle/protocol";
 import { SudoError } from "./types";
 import {
+  encodeCursor,
+  parseBeforeCursor,
   parseRequestsQuery,
   validatePolicyPatch,
   validateRevokeBody,
@@ -387,16 +389,15 @@ describe("parseRequestsQuery", () => {
   });
 
   test("parses the full filter set", () => {
+    const before = encodeCursor({ createdAt: "2026-01-01T00:00:00.000Z", id: "sr_9" });
     expect(
       parseRequestsQuery(
-        new URLSearchParams(
-          "exclaveId=ex_1&status=approved&before=2026-01-01T00:00:00.000Z&limit=50",
-        ),
+        new URLSearchParams(`exclaveId=ex_1&status=approved&before=${before}&limit=50`),
       ),
     ).toEqual({
       exclaveId: "ex_1",
       status: "approved",
-      before: "2026-01-01T00:00:00.000Z",
+      before: { createdAt: "2026-01-01T00:00:00.000Z", id: "sr_9" },
       limit: 50,
     });
     for (const status of SUDO_REQUEST_STATUSES) {
@@ -412,5 +413,71 @@ describe("parseRequestsQuery", () => {
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=10.5")), "limit");
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("limit=abc")), "limit");
     expectSudoError(() => parseRequestsQuery(new URLSearchParams("status=zombie")), "status");
+  });
+});
+
+describe("before cursor", () => {
+  const CURSOR = { createdAt: "2026-01-04T00:00:00.000Z", id: "sr_3" };
+
+  /** The JSON-to-cursor encoding, for the malformed shapes below. */
+  const encodeJson = (json: string): string => Buffer.from(json, "utf8").toString("base64url");
+
+  test("encodeCursor is padding-free base64url of the JSON cursor and parses back", () => {
+    const encoded = encodeCursor(CURSOR);
+    // The wire alphabet: base64url without the `=` padding.
+    expect(encoded).toMatch(/^[A-Za-z0-9_-]+$/u);
+    expect(JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"))).toEqual(CURSOR);
+    // The roundtrip: the encoded cursor survives the query parser unchanged.
+    expect(parseRequestsQuery(new URLSearchParams(`before=${encoded}`)).before).toEqual(CURSOR);
+    expect(parseBeforeCursor(encoded)).toEqual(CURSOR);
+  });
+
+  test("a before that is not a canonical cursor is one named bad_request", () => {
+    // Noise: valid base64url characters, but not JSON once decoded.
+    expectSudoError(() => parseRequestsQuery(new URLSearchParams("before=abc")), "before");
+    // Outside the base64url alphabet: the decode lands on nothing parseable.
+    expectSudoError(() => parseRequestsQuery(new URLSearchParams("before=not!base64!")), "before");
+    // JSON, but missing or wrong-shaped fields.
+    expectSudoError(
+      () =>
+        parseBeforeCursor(
+          encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt })), // no id
+        ),
+      "before",
+    );
+    expectSudoError(
+      () => parseBeforeCursor(encodeJson(JSON.stringify({ id: CURSOR.id }))), // no createdAt
+      "before",
+    );
+    expectSudoError(
+      () =>
+        parseBeforeCursor(
+          encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt, id: "" })), // empty id
+        ),
+      "before",
+    );
+    expectSudoError(
+      () =>
+        parseBeforeCursor(
+          encodeJson(JSON.stringify({ createdAt: CURSOR.createdAt, id: 42 })), // non-string id
+        ),
+      "before",
+    );
+    // A non-ISO or non-canonical createdAt: `Date.parse` accepts both shapes,
+    // the canonical re-encoding check rejects them.
+    expectSudoError(
+      () =>
+        parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: "2026-01-04", id: CURSOR.id }))),
+      "before",
+    );
+    expectSudoError(
+      () =>
+        parseBeforeCursor(encodeJson(JSON.stringify({ createdAt: "not a date", id: CURSOR.id }))),
+      "before",
+    );
+    // JSON that is not an object at all.
+    expectSudoError(() => parseBeforeCursor(encodeJson("[1,2]")), "before");
+    expectSudoError(() => parseBeforeCursor(encodeJson("42")), "before");
+    expectSudoError(() => parseBeforeCursor(encodeJson('"sr_3"')), "before");
   });
 });

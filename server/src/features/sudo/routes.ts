@@ -13,7 +13,12 @@ import {
   updateExclaveSudoPolicy,
 } from "./service";
 import { SudoError, type SudoServiceDeps } from "./types";
-import { parseRequestsQuery, validatePolicyPatch, validateRevokeBody } from "./validation";
+import {
+  encodeCursor,
+  parseRequestsQuery,
+  validatePolicyPatch,
+  validateRevokeBody,
+} from "./validation";
 
 /**
  * The sudo gate's REST surface: the operator mutations (policy patch, revoke)
@@ -54,7 +59,11 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       withSudoErrors(async () => {
         await requireAdmin(req, deps.auth, ctx.ip);
         const id = decodeParam(ctx.params.id);
-        const { killInFlight } = validateRevokeBody(await readRevokeBody(req));
+        // The body is optional: a bare POST is the operator's "revoke now"
+        // (killInFlight defaults to true), so an empty stream reads as `{}`.
+        const { killInFlight } = validateRevokeBody(
+          await readJsonObject(req, { allowEmpty: true }),
+        );
         const result = revokeExclaveSudo(deps.sudo, id, killInFlight, deps.presence);
         return json({ revoked: true, pushed: result.pushed });
       }),
@@ -65,8 +74,14 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       withSudoErrors(async () => {
         await requireAdmin(req, deps.auth, ctx.ip);
         const query = parseRequestsQuery(ctx.url.searchParams);
-        const requests = listSudoRequestRows(deps.db, query).map(toSudoRequestRecord);
-        return json({ requests });
+        const rows = listSudoRequestRows(deps.db, query);
+        const requests = rows.map(toSudoRequestRecord);
+        // A full page means the walk may continue: the cursor of its last row
+        // is the next page's `before`. A short page ends the history.
+        const last = rows.length === query.limit ? rows.at(-1) : undefined;
+        const nextBefore =
+          last === undefined ? null : encodeCursor({ createdAt: last.created_at, id: last.id });
+        return json({ requests, nextBefore });
       }),
   });
 
@@ -127,18 +142,4 @@ async function withSudoErrors(run: () => Response | Promise<Response>): Promise<
     if (error instanceof SudoError) return errorJson(error.message, sudoErrorStatus(error));
     throw error;
   }
-}
-
-/**
- * The revoke body is optional: a POST with no body is the operator's bare
- * "revoke now" (`killInFlight` defaults to true), so an empty stream reads as
- * `{}` instead of the 400 `readJsonObject` answers a non-JSON body. The text
- * is read first because a programmatically constructed Request can carry a
- * body without a `content-length` header; the parsed record then goes through
- * `readJsonObject`'s validation (size cap, JSON shape).
- */
-async function readRevokeBody(req: Request): Promise<Record<string, unknown>> {
-  const text = (await req.text()).trim();
-  if (text === "") return {};
-  return readJsonObject(new Request(req.url, { method: "POST", body: text }));
 }

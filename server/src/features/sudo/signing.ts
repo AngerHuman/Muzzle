@@ -21,10 +21,11 @@ import type { ServerConfig } from "../../core/config";
 /**
  * Grant signing for the sudo gate: one key pair per server, persisted next to
  * the database so restarts keep the `kid` the exclave postures pin. Same
- * fail-closed contract as `core/tls.ts`: a half key pair, an unparseable PEM
- * or a public key that does not belong to its private key aborts startup
- * naming the files, and algorithm drift on a persisted key is kept (stable
- * kid) with a loud one-shot warning.
+ * fail-closed contract as `core/tls.ts`: a half key pair, an unparseable PEM,
+ * a public key that does not belong to its private key or a key of an
+ * unsupported algorithm aborts startup naming the files, and algorithm drift
+ * between two supported algorithms on a persisted key is kept (stable kid)
+ * with a loud one-shot warning.
  *
  * The signing input is `SUDO_GRANT_DOMAIN_PREFIX || payloadB64`, so a grant
  * signature can never be replayed as a signature over any other muzzle
@@ -61,6 +62,16 @@ export interface SudoGrantSigner {
 const KEY_FILE_NAME = "sudo-grant-key.pem";
 const PUB_FILE_NAME = "sudo-grant-pub.pem";
 
+/**
+ * Wire-size cap for one grant envelope (`payloadB64` + `sigB64` together): a
+ * grant is one short JSON claim plus a small signature, so anything larger is
+ * a corrupt or hostile frame, not a grant.
+ */
+export const MAX_GRANT_ENVELOPE_BYTES = 16 * 1024;
+
+/** Strict base64url alphabet; `Buffer.from(..., "base64url")` drops anything else silently. */
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
 type SudoSigningConfig = Pick<
   ServerConfig,
   | "dbPath"
@@ -88,11 +99,14 @@ const SUDO_KEY_GENERATORS: Record<SudoGrantAlg, () => SudoKeyPair> = {
 };
 
 /**
- * Reads a key/pub pair from disk and aborts on an unparseable PEM or on a
- * public key that does not belong to that private key — otherwise it surfaces
- * as a bare `NO_START_LINE` from the parser, which reads like a crypto
- * failure, not a broken file. Algorithm drift warns and keeps the pair, like
- * the TLS certificate path: the pinned identity outranks the configured one.
+ * Reads a key/pub pair from disk and aborts on an unparseable PEM, on a
+ * public key that does not belong to that private key, or on a key whose
+ * algorithm is not a grant algorithm — otherwise the first failure surfaces
+ * as a bare `NO_START_LINE` from the parser or as a late `cryptoSign` error
+ * on the first grant, which read like a crypto failure, not a broken file.
+ * Algorithm drift between two supported algorithms warns and keeps the pair,
+ * like the TLS certificate path: the pinned identity outranks the configured
+ * one.
  */
 function readSudoKeyPair(
   keyPath: string,
@@ -124,6 +138,15 @@ function readSudoKeyPair(
   }
   // Not narrowed to SudoGrantAlg so a third-party key is named truthfully.
   const keyType = publicKey.asymmetricKeyType;
+  if (!(SUDO_GRANT_ALGS as readonly string[]).includes(keyType ?? "")) {
+    // A configuration error, not drift: the pair could never sign a grant, so
+    // it fails closed at startup instead of poisoning `sudoKeyInfo`.
+    throw new Error(
+      `[muzzle-server] ${keyPath} carries a "${keyType ?? "unknown"}" key, which is not one ` +
+        `of the grant algorithms (${SUDO_GRANT_ALGS.join(", ")}): it could never sign a sudo ` +
+        `grant. Delete or replace the pair (${keyPath}, ${pubPath}). ${hint}`,
+    );
+  }
   if (keyType !== requestedAlg) {
     console.warn(
       `[muzzle-server] ${keyPath} already exists with key algorithm "${keyType ?? "unknown"}" ` +
@@ -136,15 +159,21 @@ function readSudoKeyPair(
 }
 
 /** `kid`/`spkiSha256`/SPKI PEM of one public key; the digest is reload-stable. */
-function sudoKeyInfo(publicKey: KeyObject, requestedAlg: SudoGrantAlg): SudoPublicKeyInfo {
+function sudoKeyInfo(publicKey: KeyObject): SudoPublicKeyInfo {
   const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
   const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
   // Truthful after drift: the kept key reports the algorithm it actually has,
-  // so `payload.alg === key.alg` in verifyGrantSignature keeps holding.
+  // so `payload.alg === key.alg` in verifyGrantSignature keeps holding. No
+  // fallback to the requested algorithm — an unsupported key type is already
+  // rejected by readSudoKeyPair at startup, so this throw is defensive only.
   const keyType = publicKey.asymmetricKeyType;
-  const alg = (SUDO_GRANT_ALGS as readonly string[]).includes(keyType ?? "")
-    ? (keyType as SudoGrantAlg)
-    : requestedAlg;
+  if (!(SUDO_GRANT_ALGS as readonly string[]).includes(keyType ?? "")) {
+    throw new Error(
+      `[muzzle-server] "${keyType ?? "unknown"}" is not a grant algorithm ` +
+        `(${SUDO_GRANT_ALGS.join(", ")}).`,
+    );
+  }
+  const alg = keyType as SudoGrantAlg;
   return {
     kid: spkiSha256.slice(0, 16),
     alg,
@@ -207,18 +236,34 @@ function resolveDefaultPair(dbPath: string, requestedAlg: SudoGrantAlg): SudoKey
 
 /**
  * Verifies one grant envelope against a list of public keys (active + staged).
- * Returns the decoded payload or `null` — every failure mode (bad base64, bad
- * JSON, `v !== 1`, unknown kid, alg mismatch, bad signature) is the same
- * answer: the exclave must not run the command. Exported for the unit and
- * contract tests; a future `clients/execd/` mirrors it verbatim.
+ * Returns the decoded payload or `null` — every failure mode (non-base64url
+ * characters, an oversize envelope, bad JSON, `v !== 1`, unknown kid, alg
+ * mismatch, bad signature) is the same answer: the exclave must not run the
+ * command. Exported for the unit and contract tests; a future `clients/execd/`
+ * mirrors it verbatim.
  */
 export function verifyGrantSignature(
   envelope: SudoGrantEnvelope,
   keys: SudoPublicKeyInfo[],
 ): SudoGrantPayload | null {
   try {
+    const { payloadB64, sigB64 } = envelope;
+    // Wire hardening before any decoding: `Buffer.from(..., "base64url")`
+    // drops characters outside the alphabet silently and `"ascii"` truncates
+    // high bits, so both halves are only trusted once they are strict
+    // base64url within the size cap.
+    if (
+      typeof payloadB64 !== "string" ||
+      typeof sigB64 !== "string" ||
+      !BASE64URL_RE.test(payloadB64) ||
+      !BASE64URL_RE.test(sigB64) ||
+      Buffer.byteLength(payloadB64, "ascii") + Buffer.byteLength(sigB64, "ascii") >
+        MAX_GRANT_ENVELOPE_BYTES
+    ) {
+      return null;
+    }
     const payload = JSON.parse(
-      Buffer.from(envelope.payloadB64, "base64url").toString("utf8"),
+      Buffer.from(payloadB64, "base64url").toString("utf8"),
     ) as SudoGrantPayload;
     if (payload.v !== 1) return null;
     const key = keys.find((candidate) => candidate.kid === payload.kid);
@@ -227,13 +272,13 @@ export function verifyGrantSignature(
     // the payload could shift bytes and would not prove anything.
     const signingInput = Buffer.concat([
       Buffer.from(SUDO_GRANT_DOMAIN_PREFIX, "utf8"),
-      Buffer.from(envelope.payloadB64, "ascii"),
+      Buffer.from(payloadB64, "ascii"),
     ]);
     const valid = cryptoVerify(
       null,
       signingInput,
       createPublicKey({ key: key.pubPem, format: "pem" }),
-      Buffer.from(envelope.sigB64, "base64url"),
+      Buffer.from(sigB64, "base64url"),
     );
     return valid ? payload : null;
   } catch {
@@ -286,7 +331,7 @@ export function ensureSudoSigningKeys(config: SudoSigningConfig): SudoGrantSigne
         )
       : resolveDefaultPair(config.dbPath, requestedAlg);
 
-  const active = sudoKeyInfo(activePair.publicKey, requestedAlg);
+  const active = sudoKeyInfo(activePair.publicKey);
   const keys: SudoPublicKeyInfo[] = [active];
 
   let staged: SudoPublicKeyInfo | undefined;
@@ -297,7 +342,7 @@ export function ensureSudoSigningKeys(config: SudoSigningConfig): SudoGrantSigne
       requestedAlg,
       "Check MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH/MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH.",
     );
-    staged = sudoKeyInfo(stagedPair.publicKey, requestedAlg);
+    staged = sudoKeyInfo(stagedPair.publicKey);
     keys.push(staged);
   }
 

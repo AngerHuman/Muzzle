@@ -372,23 +372,76 @@ export function validateRevokeBody(body: unknown): { killInFlight: boolean } {
   return parseSudoDto(SudoRevokeBodyDto.validator, body);
 }
 
-/** `GET /api/sudo/requests` query params: filters, a `created_at` cursor, a page cap. */
+/**
+ * The audit history's paging cursor: the `(created_at, id)` pair of a page's
+ * last row, carried as opaque base64url JSON. The id is the tiebreaker —
+ * `created_at` has millisecond resolution and two requests can share one
+ * timestamp, so a timestamp-only cursor would drop or duplicate the boundary
+ * row on every page break.
+ */
+export interface SudoRequestsCursor {
+  createdAt: string;
+  id: string;
+}
+
+const BEFORE_CURSOR_MESSAGE =
+  "before must be a base64url cursor of { createdAt, id } from a previous page.";
+
+/** Encodes one page boundary as an opaque, padding-free base64url cursor. */
+export function encodeCursor(cursor: SudoRequestsCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+/**
+ * Decodes and validates a `before` param. Everything that is not a canonical
+ * cursor — noise, non-JSON, a missing or empty `id`, a non-canonical ISO
+ * `createdAt` — answers one named `bad_request`, so a broken paging loop
+ * surfaces instead of silently restarting from the first page.
+ */
+export function parseBeforeCursor(raw: string): SudoRequestsCursor {
+  const cursor = decodeCursor(raw);
+  if (cursor === undefined) {
+    throw new SudoError("bad_request", BEFORE_CURSOR_MESSAGE, { reason: "before" });
+  }
+  return cursor;
+}
+
+/** The cursor the raw string hides, or `undefined` for anything malformed. */
+function decodeCursor(raw: string): SudoRequestsCursor | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const { createdAt, id } = parsed as Record<string, unknown>;
+  if (typeof createdAt !== "string" || typeof id !== "string" || id === "") return undefined;
+  // Canonical ISO or nothing: `Date.parse` also accepts loose shapes whose
+  // re-encoding would not match, and a cursor must round-trip byte-exact.
+  if (!Number.isFinite(Date.parse(createdAt))) return undefined;
+  if (new Date(createdAt).toISOString() !== createdAt) return undefined;
+  return { createdAt, id };
+}
+
+/** `GET /api/sudo/requests` query params: filters, an opaque `(created_at, id)` cursor, a page cap. */
 export interface SudoRequestsQuery {
   exclaveId?: string;
   status?: SudoRequestStatus;
-  before?: string;
+  before?: SudoRequestsCursor;
   limit: number;
 }
 
 /**
  * Parses the audit-history query. Empty params are the client's honest "no
- * filter"; an unknown status or an out-of-range limit is a `bad_request`, not
- * a silent default — a paging bug must surface, not hide behind a cap.
+ * filter"; an unknown status, an out-of-range limit or a `before` that is not
+ * a canonical cursor is a `bad_request`, not a silent default — a paging bug
+ * must surface, not hide behind a cap.
  */
 export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
   const exclaveId = query.get("exclaveId");
   const statusParam = query.get("status");
-  const before = query.get("before");
+  const beforeParam = query.get("before");
   const limitParam = query.get("limit");
 
   let status: SudoRequestStatus | undefined;
@@ -417,7 +470,9 @@ export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
   return {
     ...(exclaveId !== null && exclaveId !== "" ? { exclaveId } : {}),
     ...(status !== undefined ? { status } : {}),
-    ...(before !== null && before !== "" ? { before } : {}),
+    ...(beforeParam !== null && beforeParam !== ""
+      ? { before: parseBeforeCursor(beforeParam) }
+      : {}),
     limit,
   };
 }

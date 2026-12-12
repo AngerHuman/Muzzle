@@ -220,18 +220,33 @@ describe("POST /api/exclaves/:id/sudo/revoke", () => {
     const missing = await call(harness, "POST", "/api/exclaves/ex_ghost/sudo/revoke");
     expect(missing.status).toBe(404);
   });
+
+  test("an oversized body is 413 before the route runs", async () => {
+    const harness = await makeHarness();
+    insertExclave(harness.db, "ex_revoke_big", { enabled: 1 });
+
+    // One byte past the 1 MB cap: the streaming reader cancels and answers
+    // 413 regardless of the content-length header.
+    const response = await call(harness, "POST", "/api/exclaves/ex_revoke_big/sudo/revoke", {
+      body: { padding: "x".repeat(1_000_001) },
+    });
+    expect(response.status).toBe(413);
+    // The oversized body never reached the service: the gate is still open.
+    expect(harness.pushes).toEqual([]);
+  });
 });
 
 describe("GET /api/sudo/requests", () => {
-  test("an empty audit history is { requests: [] }; a bad query is 400", async () => {
+  test("an empty audit history is { requests: [], nextBefore: null }; a bad query is 400", async () => {
     const harness = await makeHarness();
 
     const response = await call(harness, "GET", "/api/sudo/requests");
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ requests: [] });
+    expect(await response.json()).toEqual({ requests: [], nextBefore: null });
 
     expect((await call(harness, "GET", "/api/sudo/requests?status=nope")).status).toBe(400);
     expect((await call(harness, "GET", "/api/sudo/requests?limit=0")).status).toBe(400);
+    expect((await call(harness, "GET", "/api/sudo/requests?before=abc")).status).toBe(400);
   });
 });
 

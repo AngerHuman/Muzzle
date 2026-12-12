@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { SudoPolicy, SudoRequestRecord } from "@muzzle/protocol";
 import type { ExclaveSudoRow, NewSudoRequestRow, SudoRequestRow } from "./types";
+import type { SudoRequestsCursor } from "./validation";
 
 /**
  * Every SQL statement of the sudo feature (the architecture test confines
@@ -160,6 +161,18 @@ export function getSudoRequestForExclave(
   );
 }
 
+/**
+ * One request by its global id — `sudo_requests.id` is the PK, so the owning
+ * exclave may differ from the caller's. The cross-exclave id-conflict check
+ * reads through this: a scoped lookup would miss a foreign row and let the
+ * insert collide on the raw PK.
+ */
+export function getSudoRequestById(db: Database, id: string): SudoRequestRow | undefined {
+  return (
+    (db.query(`${SUDO_REQUEST_SELECT} WHERE id = ?`).get(id) as SudoRequestRow | null) ?? undefined
+  );
+}
+
 /** The audit half of the request lifecycle, as `sudo.report` delivers it. */
 export interface SudoReport {
   exitCode: number | null;
@@ -174,10 +187,12 @@ export interface SudoReport {
 /**
  * Records the `sudo.report` audit fields and — in the same statement — wipes
  * the grant blob: a reported run has spent its one-shot grant forever, so the
- * row never carries a usable grant afterwards. When `jti` is given the row
- * must also carry that grant id (a stale report cannot land on a re-minted
- * request). Returns the updated row, or `undefined` for an unknown, foreign
- * or jti-mismatched request.
+ * row never carries a usable grant afterwards. The stamp is one-shot at the
+ * statement level (`reported_at IS NULL` in the WHERE): a second report
+ * matches zero rows instead of overwriting the first audit. When `jti` is
+ * given the row must also carry that grant id (a stale report cannot land on
+ * a re-minted request). Returns the updated row, or `undefined` for an
+ * unknown, foreign, jti-mismatched or already-reported request.
  */
 export function recordSudoReportAndScrubGrant(
   db: Database,
@@ -188,7 +203,9 @@ export function recordSudoReportAndScrubGrant(
   now: string,
 ): SudoRequestRow | undefined {
   const scope =
-    jti === null ? "exclave_id = ? AND id = ?" : "exclave_id = ? AND id = ? AND jti = ?";
+    jti === null
+      ? "exclave_id = ? AND id = ? AND reported_at IS NULL"
+      : "exclave_id = ? AND id = ? AND jti = ? AND reported_at IS NULL";
   const scopeValues: string[] = jti === null ? [exclaveId, requestId] : [exclaveId, requestId, jti];
   const result = db
     .query(
@@ -285,13 +302,15 @@ export function getNextSudoDeadlines(
 }
 
 /**
- * Audit history, newest first: optional exclave/status filters plus a
- * `created_at` cursor (`before`), capped by `limit`. No COUNT — the console
- * pages by cursor alone, like every other audit surface here.
+ * Audit history, newest first: optional exclave/status filters plus an opaque
+ * `(created_at, id)` cursor (`before`), capped by `limit`. The id tiebreaks
+ * equal timestamps, so two rows sharing one millisecond cannot straddle a page
+ * boundary and vanish. No COUNT — the console pages by cursor alone, like
+ * every other audit surface here.
  */
 export function listSudoRequestRows(
   db: Database,
-  query: { exclaveId?: string; status?: string; before?: string; limit: number },
+  query: { exclaveId?: string; status?: string; before?: SudoRequestsCursor; limit: number },
 ): SudoRequestRow[] {
   const clauses: string[] = [];
   const values: Array<string | number> = [];
@@ -304,15 +323,17 @@ export function listSudoRequestRows(
     values.push(query.status);
   }
   if (query.before !== undefined) {
-    clauses.push("created_at < ?");
-    values.push(query.before);
+    // Keyset pagination on (created_at, id): strictly older pairs, the id
+    // breaking ties at one shared timestamp.
+    clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    values.push(query.before.createdAt, query.before.createdAt, query.before.id);
   }
   values.push(query.limit);
   return db
     .query(
       `${SUDO_REQUEST_SELECT}
        ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT ?`,
     )
     .all(...values) as SudoRequestRow[];

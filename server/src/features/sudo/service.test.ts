@@ -477,6 +477,100 @@ describe("handleSudoRequest", () => {
     expect(harness.broadcasts).toHaveLength(1);
   });
 
+  test("a client requestId owned by another exclave is a conflict, not a server error", async () => {
+    // `sudo_requests.id` is the global PK: the scoped pre-check would miss
+    // the foreign row and let the insert collide into a raw SQLiteError.
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    insertExclave(db, "ex_2");
+    const harness = makeHarness(db);
+
+    await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ requestId: "sr_shared" }),
+      null,
+    );
+
+    const conflict = await rejectedError(
+      handleSudoRequest(
+        harness.deps,
+        "ex_2",
+        null,
+        requestParams({ requestId: "sr_shared" }),
+        null,
+      ),
+    );
+    expect(conflict.code).toBe("bad_request");
+    expect(conflict.details).toMatchObject({
+      reason: "request_id_conflict",
+      requestId: "sr_shared",
+    });
+    // ex_2 minted nothing: one row, one broadcast, one arm.
+    expect(getSudoRequestForExclave(db, "ex_2", "sr_shared")).toBeUndefined();
+    expect(harness.broadcasts).toHaveLength(1);
+    expect(harness.armedCount()).toBe(1);
+  });
+
+  test("a generated id that collides globally re-allocates instead of leaking the raw error", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    insertExclave(db, "ex_2");
+    const harness = makeHarness(db);
+
+    // ex_1 takes the id the generated candidate would pick first.
+    await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ requestId: "sr_taken" }),
+      null,
+    );
+
+    // Drive the generator: the first candidate is taken, the second is free,
+    // the third call is the jti of the retry mint.
+    const realUUID = crypto.randomUUID;
+    const sequence = ["taken", "fresh", "jti-a"];
+    let index = 0;
+    crypto.randomUUID = () => {
+      const next = sequence[index];
+      index += 1;
+      return (next ?? realUUID()) as ReturnType<typeof realUUID>;
+    };
+    try {
+      const result = await handleSudoRequest(harness.deps, "ex_2", null, requestParams(), null);
+      if (result.status !== "approved") throw new Error("expected an approved result");
+      expect(result.requestId).toBe("sr_fresh");
+      expect(mustGetRow(db, "ex_2", "sr_fresh").exclave_id).toBe("ex_2");
+      expect(mustGetRow(db, EXCLAVE_ID, "sr_taken").exclave_id).toBe(EXCLAVE_ID);
+    } finally {
+      crypto.randomUUID = realUUID;
+    }
+
+    // Both exclaves minted: two rows, two broadcasts, two arms.
+    expect(harness.broadcasts).toHaveLength(2);
+    expect(harness.armedCount()).toBe(2);
+  });
+
+  test("two exclaves mint generated ids without colliding", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    insertExclave(db, "ex_2");
+    const harness = makeHarness(db);
+
+    const first = await handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null);
+    const second = await handleSudoRequest(harness.deps, "ex_2", null, requestParams(), null);
+    if (first.status !== "approved") throw new Error("expected an approved result");
+    if (second.status !== "approved") throw new Error("expected an approved result");
+
+    expect(first.requestId).toMatch(/^sr_/u);
+    expect(second.requestId).toMatch(/^sr_/u);
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(mustGetRow(db, EXCLAVE_ID, first.requestId).exclave_id).toBe(EXCLAVE_ID);
+    expect(mustGetRow(db, "ex_2", second.requestId).exclave_id).toBe("ex_2");
+  });
+
   test("an unknown exclave is not_found; the gate runs before anything else", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
@@ -605,6 +699,52 @@ describe("handleSudoRequest idempotency", () => {
     );
     expect(mismatch.code).toBe("bad_request");
     expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
+  });
+
+  test("the profile is signed into the grant: a different profile under the same key mismatches", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ profile: "admin" }),
+      "idem-profile",
+    );
+
+    // A replay with a different profile must not ride the admin grant back...
+    const mismatch = await rejectedError(
+      handleSudoRequest(
+        harness.deps,
+        EXCLAVE_ID,
+        null,
+        requestParams({ profile: "operator" }),
+        "idem-profile",
+      ),
+    );
+    expect(mismatch.code).toBe("bad_request");
+    expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
+
+    // ...nor may an absent profile (the signed payload carries null).
+    const absent = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), "idem-profile"),
+    );
+    expect(absent.code).toBe("bad_request");
+    expect(absent.details).toMatchObject({ reason: "idempotency_mismatch" });
+
+    // The same profile still replays the very same grant.
+    const replay = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ profile: "admin" }),
+      "idem-profile",
+    );
+    if (replay.status !== "approved") throw new Error("expected an approved result");
+    expect(harness.signer.verifyGrant(replay.grant)?.profile).toBe("admin");
+    expect(harness.broadcasts).toHaveLength(1);
   });
 
   test("an expired or spent grant on a replay is sudo_expired, not a re-mint", async () => {
@@ -777,6 +917,52 @@ describe("handleSudoReport", () => {
     insertExclave(db, "ex_2");
     const foreign = thrownError(() => handleSudoReport(harness.deps, "ex_2", report));
     expect(foreign.code).toBe("not_found");
+  });
+
+  test("a report on a pending or revoked row is not_approved; the stamp stays one-shot", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const report = {
+      requestId: "sr_pending",
+      exitCode: 0,
+      signal: null,
+      durationMs: 1,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      truncated: false,
+      outputSha256: null,
+    };
+
+    // A pending row has no approved grant to report on.
+    insertPendingRequest(db, EXCLAVE_ID, "sr_pending");
+    const pending = thrownError(() => handleSudoReport(harness.deps, EXCLAVE_ID, report));
+    expect(pending.code).toBe("bad_request");
+    expect(pending.details).toMatchObject({ reason: "not_approved" });
+    expect(mustGetRow(db, EXCLAVE_ID, "sr_pending").reported_at).toBeNull();
+
+    // A revoked row (the gate closed mid-flight) refuses the audit too.
+    db.query("UPDATE sudo_requests SET status = 'revoked' WHERE id = ?").run("sr_pending");
+    const revoked = thrownError(() => handleSudoReport(harness.deps, EXCLAVE_ID, report));
+    expect(revoked.code).toBe("bad_request");
+    expect(revoked.details).toMatchObject({ reason: "not_approved" });
+
+    // An approved row reports once; the second report is already_reported
+    // (the pre-check here, the `reported_at IS NULL` stamp in the repository).
+    const approved = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams({ reason: "reportable" }),
+      null,
+    );
+    if (approved.status !== "approved") throw new Error("expected an approved result");
+    const okReport = { ...report, requestId: approved.requestId };
+    handleSudoReport(harness.deps, EXCLAVE_ID, okReport);
+    const again = thrownError(() => handleSudoReport(harness.deps, EXCLAVE_ID, okReport));
+    expect(again.code).toBe("bad_request");
+    expect(again.details).toMatchObject({ reason: "already_reported" });
   });
 });
 

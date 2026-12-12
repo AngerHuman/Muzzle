@@ -21,9 +21,16 @@ import {
   Min,
   Transform,
 } from "@muzzle/validator";
-import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
+import {
+  buildOpsLimits,
+  EXCLAVE_PROTOCOL_VERSION,
+  parseOpId,
+  sendOpsError,
+  sendOpsOk,
+} from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { recentInWindow } from "../../core/ratelimit";
@@ -31,7 +38,6 @@ import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFromVault, type VaultFailure } from "./read-model";
 
-const EXCLAVE_PROTOCOL_VERSION = 1;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 
 /** Paging offset cap — the same 2^31-1 window as op ids. */
@@ -90,19 +96,6 @@ interface OpContext {
 
 type OpWindows = Map<string, number[]>;
 
-/**
- * Frame admission stays hand-written, unlike the per-method params: an error
- * frame echoes `opId` as `null` when it is unusable but echoes the valid id
- * when only `method`/`params` are malformed, so admission has to report *which
- * half was usable*. A DTO plus `compile()` returns nothing on failure, so it
- * cannot express that split without a second validating pass per frame.
- */
-function parseOpId(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
-    ? raw
-    : null;
-}
-
 function recentOps(
   opWindows: OpWindows,
   windowMs: number,
@@ -128,8 +121,13 @@ function rateGate(
   return Math.max(1, config.opsWindowMs - (now - oldest));
 }
 
+/**
+ * Thin wrappers over the shared `core/ops` frame senders: they add the
+ * `OpOutcome` the hub logs. The frame shape (and the `CODE_MESSAGES` texts)
+ * is owned by `core/ops`.
+ */
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown, sourceId?: string): OpOutcome {
-  conn.send({ type: "ok", opId, result });
+  sendOpsOk(conn, opId, result);
   return { status: "ok", errorCode: null, ...(sourceId ? { sourceId } : {}) };
 }
 
@@ -140,14 +138,7 @@ function sendOpErr(
   details?: Record<string, unknown>,
   sourceId?: string,
 ): OpOutcome {
-  const frame: Record<string, unknown> = {
-    type: "err",
-    opId,
-    code,
-    message: CODE_MESSAGES[code],
-  };
-  if (details) frame.details = details;
-  conn.send(frame);
+  sendOpsError(conn, opId, code, CODE_MESSAGES[code], details);
   return { status: "err", errorCode: code, ...(sourceId ? { sourceId } : {}) };
 }
 
@@ -360,13 +351,7 @@ function describeOps(config: ServerConfig): ExclaveOpsDescriptor {
     // `OPS_METHOD_NAMES` (the cross-feature catalog) but enter the wire
     // capabilities with composeExclaveOps, once their handler is composed in.
     capabilities: Object.keys(OPS_METHODS),
-    limits: {
-      maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-      maxConcurrentOps: config.opsMaxConcurrent,
-      opsPerWindow: config.opsLimit,
-      windowMs: config.opsWindowMs,
-      sessionStaleMs: config.sessionStaleMs,
-    },
+    limits: buildOpsLimits(config),
   };
 }
 

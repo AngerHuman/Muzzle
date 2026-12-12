@@ -1,11 +1,8 @@
 import type { Database } from "bun:sqlite";
 import {
-  type ExclavePosture,
   type ExclaveSudoState,
   isExclaveSudoState,
-  isValidPosture,
-  SUDO_POLICIES,
-  type SudoPolicy,
+  parseExclaveSudoState,
 } from "@muzzle/protocol/sudo";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import { randomHex, sha256Hex } from "../../core/crypto";
@@ -63,45 +60,22 @@ export async function createExclaveCredentials(
 }
 
 /**
- * Projects the sudo gate state from the row: corrupt or foreign JSON degrades
- * instead of throwing (a bad posture reads as `null`, a bad bin list as the
- * deny-all `[]`), and an unknown policy falls back to `always`. Imports only
+ * Projects the sudo gate state from the row through the shared
+ * `@muzzle/protocol/sudo` parser: corrupt or foreign JSON degrades instead of
+ * throwing (a bad posture reads as `null`, a bad bin list as the deny-all `[]`
+ * flagged corrupt), and an unknown policy falls back to `always`. Imports only
  * `@muzzle/protocol/sudo` — never `features/sudo` — so the exclave → sudo
  * cycle the architecture test forbids cannot form.
  */
 function sudoProjection(row: ExclaveRow): ExclaveSudoState {
-  let posture: ExclavePosture | null = null;
-  if (row.last_posture_json !== null) {
-    try {
-      const parsed: unknown = JSON.parse(row.last_posture_json);
-      if (isValidPosture(parsed)) posture = parsed;
-    } catch {
-      posture = null;
-    }
-  }
-
-  const policy: SudoPolicy = (SUDO_POLICIES as readonly string[]).includes(row.sudo_policy)
-    ? (row.sudo_policy as SudoPolicy)
-    : "always";
-
-  let allowedBins: string[] = [];
-  try {
-    const parsed: unknown = JSON.parse(row.sudo_allowed_bins);
-    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      allowedBins = parsed as string[];
-    }
-  } catch {
-    allowedBins = [];
-  }
-
-  return {
-    enabled: row.sudo_enabled === 1,
-    policy,
-    allowedBins,
+  return parseExclaveSudoState({
+    enabled: row.sudo_enabled,
+    policy: row.sudo_policy,
+    allowedBinsJson: row.sudo_allowed_bins,
     leaseExpiresAt: row.sudo_lease_expires_at,
-    posture,
-    lastPostureAt: row.last_posture_at,
-  };
+    postureJson: row.last_posture_json,
+    postureAt: row.last_posture_at,
+  }).state;
 }
 
 /**

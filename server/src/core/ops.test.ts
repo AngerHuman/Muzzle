@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { MAX_OP_ID } from "@muzzle/wire";
 import { loadConfig } from "./config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "./ops";
-import { composeExclaveOps } from "./ops";
+import { buildOpsLimits, composeExclaveOps, parseOpId } from "./ops";
 
 /**
  * `composeExclaveOps`: the capability union, method dispatch to the right
  * sub-handler, the shared sliding window (one budget for every composed
  * feature), the frame-admission errors and the `oversize` forwarding. The
  * sub-handlers are fakes — the vault and sudo handlers own their own unit
- * tests.
+ * tests. The shared helpers (`parseOpId`, `buildOpsLimits`) that the composer
+ * and every feature handler build on are tested here too.
  */
 
 const DEFAULT_LIMITS = {
@@ -253,5 +255,41 @@ describe("composeExclaveOps oversize", () => {
       code: "bad_request",
       details: { reason: "too_large", bytes: 4096 },
     });
+  });
+});
+
+describe("parseOpId", () => {
+  test("accepts integers in 1..MAX_OP_ID and echoes them back", () => {
+    expect(parseOpId(1)).toBe(1);
+    expect(parseOpId(42)).toBe(42);
+    expect(parseOpId(MAX_OP_ID)).toBe(MAX_OP_ID);
+  });
+
+  test("echoes null for anything else", () => {
+    expect(parseOpId(0)).toBeNull();
+    expect(parseOpId(-1)).toBeNull();
+    expect(parseOpId(MAX_OP_ID + 1)).toBeNull();
+    expect(parseOpId(1.5)).toBeNull();
+    expect(parseOpId("3")).toBeNull();
+    expect(parseOpId(null)).toBeNull();
+    expect(parseOpId(undefined)).toBeNull();
+  });
+});
+
+describe("buildOpsLimits", () => {
+  test("clamps the advertised frame cap to the wire maximum", () => {
+    const config = testConfig({ opsFrameBytes: 1_000_000 });
+    expect(buildOpsLimits(config)).toEqual({
+      maxOpFrameBytes: 131_072,
+      maxConcurrentOps: config.opsMaxConcurrent,
+      opsPerWindow: config.opsLimit,
+      windowMs: config.opsWindowMs,
+      sessionStaleMs: config.sessionStaleMs,
+    });
+  });
+
+  test("a config below the wire cap advertises its own frame size", () => {
+    const config = testConfig({ opsFrameBytes: 4096 });
+    expect(buildOpsLimits(config).maxOpFrameBytes).toBe(4096);
   });
 });

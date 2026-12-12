@@ -65,6 +65,18 @@ function sudoEnabled(id: string): number {
   return row.sudo_enabled;
 }
 
+/** Inserts one audit row straight into SQLite (the NOT NULL columns only). */
+function insertRequest(id: string, exclaveId: string, createdAt: string): void {
+  ctx.instance.db
+    .query(
+      `INSERT INTO sudo_requests (id, exclave_id, host_id, caller_uid, command, exec_path,
+         binary_sha256, cwd, reason, status, timeout_ms, created_at)
+       VALUES (?, ?, 'host-1234', 1000, 'echo', '/usr/bin/echo', ?, '/home/operator',
+         'restart the service', 'approved', 60000, ?)`,
+    )
+    .run(id, exclaveId, "ab".repeat(32), createdAt);
+}
+
 describe("sudo routes: admin guard", () => {
   test("every sudo route answers 401 without admin auth", async () => {
     const reads = [
@@ -193,13 +205,24 @@ describe("POST /api/exclaves/:id/sudo/revoke", () => {
     });
     expect(response.status).toBe(400);
   });
+
+  test("an oversized body is 413", async () => {
+    insertExclave("ex_route_revoke_big", { enabled: 1 });
+    const response = await ctx.api("/api/exclaves/ex_route_revoke_big/sudo/revoke", {
+      method: "POST",
+      // One byte past the 1 MB cap: the request never reaches the service.
+      body: JSON.stringify({ padding: "x".repeat(1_000_001) }),
+    });
+    expect(response.status).toBe(413);
+    expect(sudoEnabled("ex_route_revoke_big")).toBe(1);
+  });
 });
 
 describe("GET /api/sudo/requests", () => {
-  test("an empty audit history is { requests: [] }", async () => {
+  test("an empty audit history is { requests: [], nextBefore: null }", async () => {
     const response = await ctx.api("/api/sudo/requests");
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ requests: [] });
+    expect(await response.json()).toEqual({ requests: [], nextBefore: null });
   });
 
   test("an unknown status filter or an out-of-range limit is 400", async () => {
@@ -207,6 +230,49 @@ describe("GET /api/sudo/requests", () => {
     expect(status.status).toBe(400);
     const limit = await ctx.api("/api/sudo/requests?limit=0");
     expect(limit.status).toBe(400);
+  });
+
+  test("a malformed before cursor is 400", async () => {
+    const response = await ctx.api("/api/sudo/requests?before=abc");
+    expect(response.status).toBe(400);
+  });
+
+  test("a full page answers nextBefore; paging with it loses no tied row", async () => {
+    insertExclave("ex_paging");
+    // Two rows sharing one millisecond: the id tiebreaker decides the order.
+    insertRequest("sr_a", "ex_paging", "2026-01-02T00:00:00.000Z");
+    insertRequest("sr_b", "ex_paging", "2026-01-02T00:00:00.000Z");
+
+    const first = await ctx.api("/api/sudo/requests?exclaveId=ex_paging&limit=1");
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as {
+      requests: Array<{ id: string }>;
+      nextBefore: string | null;
+    };
+    // Newest first, id DESC within one timestamp: sr_b leads, and the full
+    // page answers a cursor for the next walk.
+    expect(firstBody.requests.map((request) => request.id)).toEqual(["sr_b"]);
+    expect(typeof firstBody.nextBefore).toBe("string");
+
+    // Re-requesting with that cursor does not fail and keeps the tie-boundary
+    // row sr_a alive instead of dropping it.
+    const second = await ctx.api(
+      `/api/sudo/requests?exclaveId=ex_paging&limit=1&before=${firstBody.nextBefore ?? ""}`,
+    );
+    expect(second.status).toBe(200);
+    const secondBody = (await second.json()) as {
+      requests: Array<{ id: string }>;
+      nextBefore: string | null;
+    };
+    expect(secondBody.requests.map((request) => request.id)).toEqual(["sr_a"]);
+    expect(typeof secondBody.nextBefore).toBe("string");
+
+    // One step further: the walk ends on an empty page with no cursor.
+    const third = await ctx.api(
+      `/api/sudo/requests?exclaveId=ex_paging&limit=1&before=${secondBody.nextBefore ?? ""}`,
+    );
+    expect(third.status).toBe(200);
+    expect(await third.json()).toEqual({ requests: [], nextBefore: null });
   });
 });
 
