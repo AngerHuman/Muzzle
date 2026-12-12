@@ -157,6 +157,12 @@ class Connection {
   private pending = 0;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
+  /**
+   * Oversize failure in flight: the refusal frame is being flushed via
+   * `end()`; the connection stays tracked until the socket really closes
+   * (F13), so `RunningServer.close()` can still reach it.
+   */
+  private ending = false;
   private readonly cred: PeerCred;
 
   constructor(
@@ -214,7 +220,7 @@ class Connection {
   }
 
   private armIdle(): void {
-    if (this.closed) return;
+    if (this.closed || this.ending) return;
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     // An in-flight `exec` may legitimately outlive the idle window; re-arm when
     // it settles instead of cutting a running command's socket.
@@ -224,7 +230,7 @@ class Connection {
   }
 
   private onData(chunk: Buffer): void {
-    if (this.closed) return;
+    if (this.closed || this.ending) return;
     this.buffer = Buffer.concat([this.buffer, chunk]);
 
     while (true) {
@@ -255,14 +261,16 @@ class Connection {
   }
 
   private failOversize(id: number | null): void {
-    if (this.closed || this.socket.destroyed) return;
-    // Detach and mark closed BEFORE ending the write: `destroy()` right after
-    // `write()` can drop the buffered frame, so the `bad_request` answer must
-    // never depend on the fast path. `end()` flushes the frame before the FIN;
-    // the close listener then hits the `closed` guard and cannot double-detach
-    // or leave the connection in `connections`.
-    this.closed = true;
-    this.server.detach(this);
+    if (this.closed || this.ending || this.socket.destroyed) return;
+    // `end()` flushes the refusal frame before the FIN — a bare `destroy()`
+    // right after `write()` can drop it — but the connection stays TRACKED
+    // until the socket really closes: `RunningServer.close()` only destroys
+    // the tracked connections, and an `end()` that cannot flush (a client
+    // that stopped reading with a full send buffer) would otherwise leave an
+    // untracked socket hanging `net.close()` forever (F13). The `close`
+    // event runs the normal detach path; the `end()` callback destroys once
+    // the frame is out.
+    this.ending = true;
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
     this.socket.end(
@@ -278,7 +286,7 @@ class Connection {
 
   /** Writes one frame, substituting a `too_large` error when it cannot fit. */
   private send(line: string, id?: number): void {
-    if (this.closed || this.socket.destroyed) return;
+    if (this.closed || this.ending || this.socket.destroyed) return;
     // A reader that stops draining must not grow root's socket buffer without
     // bound; one response is at most 4 MiB, so anything past that is a stuck
     // client, not a burst.

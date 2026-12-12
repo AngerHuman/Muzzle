@@ -327,6 +327,50 @@ describe("execd UDS server", () => {
     expect(server.connectionCount).toBe(0);
   });
 
+  test("close() resolves while an oversize-failed connection cannot flush", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // Two 1 MiB responses saturate the send buffer while the client reads
+    // nothing, so the refusal frame's `end()` stalls mid-flush. Pre-fix the
+    // oversize-failed connection was detached BEFORE the flush, so
+    // `close()` — which only destroys the tracked connections — hung on
+    // `net.close()` waiting for a socket nobody tracked (F13).
+    const executor: ExecdExecutorPort = {
+      prepare: async () => ({ ...PREPARE_RESULT, blob: "x".repeat(1024 * 1024) }),
+      exec: async () => EXEC_RESULT,
+      cancel: () => false,
+      shutdown: async () => {},
+      inFlight: 0,
+    };
+    const server = await startExecdServer({
+      config: config(),
+      keys: keys(),
+      policy: policy(),
+      executor,
+      audit: { write: () => {} },
+      socketPath,
+      skipSocketOwnership: true,
+    });
+    servers.push(server);
+    const socket = await open(socketPath);
+    socket.on("error", () => {});
+    socket.pause(); // never read: the queued flush can never complete
+    const probe = (id: number): string =>
+      `${JSON.stringify({ id, op: "prepare", params: { command: "echo" } })}\n`;
+    socket.write(probe(1) + probe(2));
+    await Bun.sleep(100);
+    socket.write(`${"x".repeat(70 * 1024)}\n`);
+    await Bun.sleep(100);
+
+    const done = Symbol("done");
+    const outcome = await Promise.race([
+      server.close().then(() => done),
+      Bun.sleep(3_000).then(() => "hung" as const),
+    ]);
+    expect(outcome).toBe(done);
+    socket.destroy();
+  });
+
   test("drops a connection whose uid is not in allowedUids", async () => {
     if (!linux || uid < 1) return;
     const socketPath = tempSocket();
