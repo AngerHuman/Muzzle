@@ -7,7 +7,7 @@ import {
   createSudoRequest,
   findSudoRequestByIdempotency,
   getExclaveSudoRow,
-  getNextSudoDeadlines,
+  getNextGrantExpiry,
   getSudoRequestForExclave,
   listSudoEnabledExclaveRows,
   listSudoRequestRows,
@@ -118,7 +118,7 @@ describe("exclave sudo gate rows", () => {
     const db = memoryDb();
     insertExclave(db, "ex_1");
 
-    updateSudoPolicy(db, "ex_1", { policy: "always", allowedBins: ["systemctl", "*"] }, T1);
+    updateSudoPolicy(db, "ex_1", { policy: "always", allowedBins: ["systemctl", "*"] });
     expect(getExclaveSudoRow(db, "ex_1")).toMatchObject({
       sudo_policy: "always",
       sudo_allowed_bins: '["systemctl","*"]',
@@ -127,20 +127,17 @@ describe("exclave sudo gate rows", () => {
       sudo_lease_expires_at: null,
     });
 
-    updateSudoPolicy(db, "ex_1", { enabled: true, leaseExpiresAt: "2026-01-07T00:00:00.000Z" }, T2);
+    updateSudoPolicy(db, "ex_1", { enabled: true });
     expect(getExclaveSudoRow(db, "ex_1")).toMatchObject({
       sudo_enabled: 1,
-      sudo_lease_expires_at: "2026-01-07T00:00:00.000Z",
       // Still untouched:
       sudo_allowed_bins: '["systemctl","*"]',
+      sudo_lease_expires_at: null,
     });
 
-    // A null lease clears the column; an empty patch and an unknown exclave
-    // are no-ops, not errors.
-    updateSudoPolicy(db, "ex_1", { leaseExpiresAt: null }, T3);
-    expect(getExclaveSudoRow(db, "ex_1")?.sudo_lease_expires_at).toBeNull();
-    updateSudoPolicy(db, "ex_1", {}, T4);
-    updateSudoPolicy(db, "ex_missing", { enabled: true }, T5);
+    // An empty patch and an unknown exclave are no-ops, not errors.
+    updateSudoPolicy(db, "ex_1", {});
+    updateSudoPolicy(db, "ex_missing", { enabled: true });
     expect(getExclaveSudoRow(db, "ex_1")?.sudo_enabled).toBe(1);
   });
 
@@ -149,8 +146,8 @@ describe("exclave sudo gate rows", () => {
     insertExclave(db, "ex_open");
     insertExclave(db, "ex_closed");
     insertExclave(db, "ex_revoked");
-    updateSudoPolicy(db, "ex_open", { enabled: true }, T1);
-    updateSudoPolicy(db, "ex_revoked", { enabled: true }, T1);
+    updateSudoPolicy(db, "ex_open", { enabled: true });
+    updateSudoPolicy(db, "ex_revoked", { enabled: true });
     db.query("UPDATE exclaves SET revoked_at = ? WHERE id = ?").run(T2, "ex_revoked");
 
     expect(listSudoEnabledExclaveRows(db).map((row) => row.id)).toEqual(["ex_open"]);
@@ -481,7 +478,7 @@ describe("sudo_requests audit lifecycle", () => {
     expect(revokePendingForExclave(db, "ex_1", T5)).toBe(0);
   });
 
-  test("getNextSudoDeadlines returns the next upcoming deadlines only", () => {
+  test("getNextGrantExpiry returns the next upcoming grant expiry only", () => {
     const db = memoryDb();
     const now = T3;
 
@@ -513,57 +510,11 @@ describe("sudo_requests audit lifecycle", () => {
       }),
     );
     createSudoRequest(db, newRequestRow({ id: "sr_grant_none", grantExpiresAt: T4 }));
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_pending_far",
-        status: "pending",
-        decisionActor: null,
-        decidedAt: null,
-        expiresAt: "2026-01-10T00:00:00.000Z",
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_pending_near",
-        status: "pending",
-        decisionActor: null,
-        decidedAt: null,
-        expiresAt: "2026-01-09T00:00:00.000Z",
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_pending_past",
-        status: "pending",
-        decisionActor: null,
-        decidedAt: null,
-        expiresAt: T1,
-      }),
-    );
-    createSudoRequest(
-      db,
-      newRequestRow({
-        id: "sr_pending_no_expiry",
-        status: "pending",
-        decisionActor: null,
-        decidedAt: null,
-        expiresAt: null,
-      }),
-    );
 
-    expect(getNextSudoDeadlines(db, now)).toEqual({
-      nextGrantExpiry: "2026-01-07T00:00:00.000Z",
-      nextPendingExpiry: "2026-01-09T00:00:00.000Z",
-    });
+    expect(getNextGrantExpiry(db, now)).toBe("2026-01-07T00:00:00.000Z");
 
     // Past every deadline: nothing is armed anymore.
-    expect(getNextSudoDeadlines(db, "2026-02-01T00:00:00.000Z")).toEqual({
-      nextGrantExpiry: null,
-      nextPendingExpiry: null,
-    });
+    expect(getNextGrantExpiry(db, "2026-02-01T00:00:00.000Z")).toBeNull();
   });
 
   test("pruneSudoRequests drops rows older than 30 days, keeps the boundary", () => {
