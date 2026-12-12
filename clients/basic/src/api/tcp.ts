@@ -11,12 +11,7 @@ import { SUDO_DECISIONS, SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muz
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
-import type {
-  ExclaveEvent,
-  ExclaveOpAnswer,
-  ExclaveSession,
-  ExclaveSessionStateChange,
-} from "../exclave/session";
+import type { ExclaveEvent, ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
 import {
   Api,
   ApiTransportError,
@@ -37,6 +32,9 @@ import { SudoDecisionCorrelator } from "./sudo-correlation";
  */
 
 const DEFAULT_OP_TIMEOUT_MS = 10_000;
+
+/** Close codes that end the session for good (bad/revoked identity). */
+const TERMINAL_CLOSE_CODES = new Set([4401, 4402, 4403]);
 
 interface PendingOp {
   resolve(result: Record<string, unknown>): void;
@@ -76,7 +74,10 @@ export class TcpApi extends Api {
       }
       const reason =
         change.closeCode !== undefined ? `close ${change.closeCode}` : `state=${change.state}`;
-      this.rejectAll(`muzzle: exclave session lost (${reason})`);
+      // 4401/4402/4403 are terminal identity verdicts: retrying `sudo.status`
+      // on a reconnect that will never come only delays the real diagnosis.
+      const terminalCode = TERMINAL_CLOSE_CODES.has(change.closeCode ?? -1);
+      this.rejectAll(`muzzle: exclave session lost (${reason})`, !terminalCode);
       if (change.state === "terminal" || change.state === "closed") {
         for (const waiter of Array.from(this.readyWaiters)) waiter(false);
         this.readyWaiters.clear();
@@ -320,11 +321,11 @@ export class TcpApi extends Api {
     }
   }
 
-  private rejectAll(reason: string): void {
+  private rejectAll(reason: string, recoverable = true): void {
     for (const [opId, op] of Array.from(this.pending)) {
       this.pending.delete(opId);
       clearTimeout(op.timer);
-      op.reject(new ApiTransportError(reason));
+      op.reject(new ApiTransportError(reason, recoverable));
     }
   }
 }

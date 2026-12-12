@@ -24,7 +24,7 @@
  *   carries no `ExecdErrorCode` and is not retryable.
  */
 
-import { connect, type Socket } from "node:net";
+import { connect } from "node:net";
 import {
   EXECD_ERROR_CODES,
   type ExecdErrorCode,
@@ -291,6 +291,9 @@ class UdsExecdClient implements ExecdClient {
       await new Promise<void>((resolve, reject) => {
         socket.once("connect", () => resolve());
         socket.once("error", reject);
+        // `destroy()` without an Error emits only `close`; a stalled connect
+        // killed by the deadline/abort timer must settle this promise too.
+        socket.once("close", () => reject(new Error("closed")));
       });
 
       const id = this.nextId++;

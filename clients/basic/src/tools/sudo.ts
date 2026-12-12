@@ -346,6 +346,27 @@ export class SudoExecTool extends Tool {
     let result: ExecdExecResult;
     try {
       result = await this.execd.exec(granted.grant, granted.timeoutMs, signal);
+    } catch (error) {
+      // The grant was approved but never produced a result (execd refused,
+      // the binary changed, the run was abandoned). Report the terminal
+      // outcome so the Hub row does not keep a live-looking grant until exp;
+      // duration/bytes are unknown, exit/signal are honestly null.
+      void this.api
+        .sudoReport({
+          requestId,
+          jti,
+          exitCode: null,
+          signal: null,
+          durationMs: 0,
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          truncated: false,
+          outputSha256: null,
+        })
+        .catch((reportError: unknown) => {
+          console.error(`[muzzle-mcp] sudo.report failed: ${messageOnly(reportError)}`);
+        });
+      throw error;
     } finally {
       this.activeExecs.delete(jti);
     }

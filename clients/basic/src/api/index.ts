@@ -64,9 +64,10 @@ export interface SecretListPaging {
  * `Error`s. The class is the contract — never match message text.
  */
 export class ApiTransportError extends Error {
-  readonly recoverable = true;
-
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly recoverable = true,
+  ) {
     super(message);
     this.name = "ApiTransportError";
   }
