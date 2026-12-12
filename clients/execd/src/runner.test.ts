@@ -92,12 +92,12 @@ const shTarget = findTarget(["sh"]);
  * two, without mocks. Hosts without one ≥ 20 MiB on the fixed PATH skip.
  */
 const bigTarget =
-  (["dockerd", "containerd", "gh", "docker"]
+  ["dockerd", "containerd", "gh", "docker"]
     .map((command) => findTarget([command]))
     .find(
       (target): target is Target =>
         target !== null && statSync(target.execPath).size >= 20 * 1024 * 1024,
-    ) ?? null);
+    ) ?? null;
 
 /**
  * A root-owned binary carrying a setuid/setgid bit (F08): where the host has
