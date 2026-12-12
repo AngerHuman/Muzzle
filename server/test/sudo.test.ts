@@ -407,6 +407,14 @@ describe("the 4403 exclave revoke", () => {
     expect(rows[0]?.status).toBe("approved");
     expect(rows[0]?.grant_payload_b64).toBeNull();
     expect(rows[0]?.grant_sig_b64).toBeNull();
+
+    // Re-revoking is idempotent (F52): the second POST answers 200, not 500,
+    // and the cascade runs again instead of being skipped.
+    const again = await ctx.api(`/api/exclaves/${exclaveId}/revoke`, { method: "POST" });
+    expect(again.status).toBe(200);
+    const record = (await again.json()) as { status: string; revokedAt?: string };
+    expect(record.status).toBe("revoked");
+    expect(record.revokedAt).toBeDefined();
   });
 });
 
