@@ -160,8 +160,8 @@ async function start(): Promise<{
   const server = await startExecdServer(
     {
       config: config(),
-      keys: keys(),
-      policy: policy(),
+      keys: () => keys(),
+      policy: () => policy(),
       executor,
       audit: { write: () => {} },
       socketPath,
@@ -349,8 +349,8 @@ describe("execd UDS server", () => {
     const server = await startExecdServer(
       {
         config: config(),
-        keys: keys(),
-        policy: policy(),
+        keys: () => keys(),
+        policy: () => policy(),
         executor,
         audit: { write: () => {} },
         socketPath,
@@ -386,8 +386,8 @@ describe("execd UDS server", () => {
     const server = await startExecdServer(
       {
         config: config({ allowedUids: [uid + 4242] }),
-        keys: keys(),
-        policy: policy(),
+        keys: () => keys(),
+        policy: () => policy(),
         executor: new StubExecutor(),
         audit: { write: (entry: AuditEntry) => refused.push(entry) },
         socketPath,
@@ -456,8 +456,8 @@ describe("execd UDS server", () => {
     const server = await startExecdServer(
       {
         config: config(),
-        keys: keys(),
-        policy: policy(),
+        keys: () => keys(),
+        policy: () => policy(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -488,8 +488,8 @@ describe("execd UDS server", () => {
     const server = await startExecdServer(
       {
         config: config(),
-        keys: keys(),
-        policy: policy(),
+        keys: () => keys(),
+        policy: () => policy(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -522,8 +522,8 @@ describe("execd UDS server", () => {
       startExecdServer(
         {
           config: config(),
-          keys: keys(),
-          policy: policy(),
+          keys: () => keys(),
+          policy: () => policy(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -544,8 +544,8 @@ describe("execd UDS server", () => {
       startExecdServer(
         {
           config: config(),
-          keys: keys(),
-          policy: policy(),
+          keys: () => keys(),
+          policy: () => policy(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -566,8 +566,8 @@ describe("execd UDS server", () => {
       startExecdServer(
         {
           config: config({ socketGroup: "definitely-no-such-group" }),
-          keys: keys(),
-          policy: policy(),
+          keys: () => keys(),
+          policy: () => policy(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -588,8 +588,8 @@ describe("execd UDS server", () => {
       startExecdServer(
         {
           config: config(),
-          keys: keys(),
-          policy: policy(),
+          keys: () => keys(),
+          policy: () => policy(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -610,8 +610,8 @@ describe("execd UDS server", () => {
     const server = await startExecdServer(
       {
         config: config({ maxConnections: 1 }),
-        keys: keys(),
-        policy: policy(),
+        keys: () => keys(),
+        policy: () => policy(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -635,16 +635,43 @@ describe("execd UDS server", () => {
     second.destroy();
   });
 
-  test("reload swaps the policy probe reports", async () => {
+  test("probe follows the reloaded keys and policy (F07)", async () => {
     if (!linux) return;
-    const { server, socketPath } = await start();
+    const socketPath = tempSocket();
+    // The SIGHUP path: the reload closure rebinds `currentKeys`/
+    // `currentPolicy`, and the server reads them through the same getters —
+    // one storage, no `server.reload()` to keep in sync (F07).
+    let currentKeys = keys();
+    let currentPolicy = policy();
+    const server = await startExecdServer(
+      {
+        config: config(),
+        keys: () => currentKeys,
+        policy: () => currentPolicy,
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      { skipSocketOwnership: true },
+    );
+    servers.push(server);
     const socket = await open(socketPath);
+
     const before = await request(socket, { id: 10, op: "probe", params: {} });
     expect((before.frame.result as { policyHash: string }).policyHash).toBe("a".repeat(64));
+    expect((before.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([]);
 
-    server.reload(keys(), policy({ policyHash: null, profiles: [] }));
+    currentKeys = {
+      keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
+      byKid: new Map(),
+    };
+    currentPolicy = policy({ policyHash: null, profiles: [] });
+
     const after = await request(socket, { id: 11, op: "probe", params: {} });
     expect((after.frame.result as { policyHash: string | null }).policyHash).toBeNull();
+    expect((after.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([
+      "0123456789abcdef",
+    ]);
   });
 
   test("rejects a probe frame whose params are not an object", async () => {

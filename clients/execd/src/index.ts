@@ -276,8 +276,11 @@ async function run(options: CliOptions): Promise<number> {
   try {
     server = await startExecdServer({
       config,
-      keys,
-      policy,
+      // The same reload closures the executor reads through: `probe` and the
+      // executor share ONE key set/policy storage, so SIGHUP never needs a
+      // `server.reload()` to stay in sync (F07).
+      keys: () => currentKeys,
+      policy: () => currentPolicy,
       executor,
       audit,
       ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
@@ -303,7 +306,8 @@ async function run(options: CliOptions): Promise<number> {
     for (const error of next.errors) log(`SIGHUP: ${error}`);
     currentKeys = next.keys;
     currentPolicy = next.policy;
-    server.reload(currentKeys, currentPolicy);
+    // No `server.reload`: the server reads keys/policy through the same
+    // closures above, so rebinding them here IS the whole reload (F07).
     log(
       `SIGHUP: reloaded ${currentKeys.keys.length} key(s), ${currentPolicy.profiles.length} profile(s)`,
     );
