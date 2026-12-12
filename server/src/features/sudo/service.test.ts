@@ -1463,3 +1463,109 @@ describe("getSudoRotationStatus", () => {
     expect(status.safeToRotate).toBe(false);
   });
 });
+
+describe("structured logging (F53)", () => {
+  /** Captures console.warn lines for the duration of `fn`. */
+  function captureWarns<T>(fn: () => T): { result: T; lines: string[] } {
+    const original = console.warn;
+    const lines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      return { result: fn(), lines };
+    } finally {
+      console.warn = original;
+    }
+  }
+
+  test("a mint logs one structured line with exclaveId, requestId, jti and kid", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const original = console.warn;
+    const lines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    let result;
+    try {
+      result = await handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null);
+    } finally {
+      console.warn = original;
+    }
+    if (result.status !== "approved") throw new Error("expected an approved result");
+    const mint = lines.filter((line) => line.startsWith("[sudo] grant minted "));
+    expect(mint).toHaveLength(1);
+    expect(JSON.parse(mint[0]?.replace("[sudo] grant minted ", "") ?? "{}")).toEqual({
+      exclaveId: EXCLAVE_ID,
+      requestId: result.requestId,
+      jti: harness.signer.verifyGrant(result.grant)?.jti,
+      kid: harness.signer.active.kid,
+    });
+  });
+
+  test("a gate refusal logs the machine reason", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, "ex_off", { sudoEnabled: 0 });
+    const harness = makeHarness(db);
+
+    const { lines } = captureWarns(() => {
+      expect(
+        handleSudoRequest(harness.deps, "ex_off", null, requestParams(), null),
+      ).rejects.toMatchObject({ code: "sudo_disabled" });
+    });
+    // The async rejection logs inside the handler; await a tick for it.
+    await handleSudoRequest(harness.deps, "ex_off", null, requestParams(), null).catch(() => {});
+    const refusal = lines.filter((line) => line.startsWith("[sudo] gate refused "));
+    expect(refusal.length).toBeGreaterThan(0);
+    expect(JSON.parse(refusal[0]?.replace("[sudo] gate refused ", "") ?? "{}")).toMatchObject({
+      exclaveId: "ex_off",
+      reason: "disabled",
+      command: "echo",
+    });
+  });
+
+  test("a revoke nudge that reaches no live socket logs pushed:false with the reason", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+    const offlineDeps: SudoServiceDeps = {
+      ...harness.deps,
+      eventPort: { sendEvent: () => null },
+    };
+
+    const { lines } = captureWarns(() => {
+      const outcome = revokeExclaveSudo(offlineDeps, EXCLAVE_ID, true);
+      expect(outcome.pushed).toBe(false);
+    });
+    const notPushed = lines.filter((line) => line.startsWith("[sudo] revoke nudge not pushed "));
+    expect(notPushed).toHaveLength(1);
+    expect(JSON.parse(notPushed[0]?.replace("[sudo] revoke nudge not pushed ", "") ?? "{}")).toEqual({
+      exclaveId: EXCLAVE_ID,
+      reason: "operator_revoked",
+    });
+  });
+
+  test("a cascade exception logs the exclaveId instead of throwing", () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+    const brokenDb = Object.create(db) as Database;
+    brokenDb.transaction = () => {
+      throw new Error("disk gone");
+    };
+    const brokenDeps: SudoServiceDeps = { ...harness.deps, db: brokenDb };
+
+    const { lines } = captureWarns(() => {
+      onExclaveRevoked(brokenDeps, EXCLAVE_ID); // must not throw
+    });
+    const failed = lines.filter((line) => line.startsWith("[sudo] 4403 cascade failed "));
+    expect(failed).toHaveLength(1);
+    expect(JSON.parse(failed[0]?.replace("[sudo] 4403 cascade failed ", "") ?? "{}")).toEqual({
+      exclaveId: EXCLAVE_ID,
+      error: "disk gone",
+    });
+  });
+});
