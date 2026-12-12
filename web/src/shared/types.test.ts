@@ -9,10 +9,12 @@ import {
   isExclaveRecord,
   isExclaveSudoState,
   isSecretRecord,
+  isSudoRequestsResponse,
   LEGACY_SUDO,
   requiredFieldsFor,
   SUDO_MAX_ALLOWED_BIN_LENGTH,
   SUDO_MAX_ALLOWED_BINS,
+  SUDO_REQUEST_STATUSES,
 } from "./types";
 
 function draft(overrides: Partial<SecretDraft> = {}): SecretDraft {
@@ -237,6 +239,39 @@ describe("sudo gate shapes", () => {
     ).toBe(false);
     expect(canPostureElevate(posture({ executor: { ...posture().executor, callerUid: 0 } }))).toBe(
       false,
+    );
+  });
+});
+
+describe("SudoRequestsResponse", () => {
+  test("the statuses re-export carries the five lifecycle values", () => {
+    expect(SUDO_REQUEST_STATUSES).toEqual(["pending", "approved", "denied", "expired", "revoked"]);
+  });
+
+  test("isSudoRequestsResponse accepts a well-formed envelope", () => {
+    expect(isSudoRequestsResponse({ requests: [], nextBefore: null })).toBe(true);
+    expect(isSudoRequestsResponse({ requests: [{ id: "sreq_1" }], nextBefore: "cursor_1" })).toBe(
+      true,
+    );
+  });
+
+  test("isSudoRequestsResponse rejects malformed envelopes", () => {
+    expect(isSudoRequestsResponse(null)).toBe(false);
+    expect(isSudoRequestsResponse("requests")).toBe(false);
+    // Missing requests / missing nextBefore.
+    expect(isSudoRequestsResponse({ nextBefore: null })).toBe(false);
+    expect(isSudoRequestsResponse({ requests: [] })).toBe(false);
+    // requests must be an array.
+    expect(isSudoRequestsResponse({ requests: null, nextBefore: null })).toBe(false);
+    expect(isSudoRequestsResponse({ requests: {}, nextBefore: null })).toBe(false);
+    // nextBefore is null or a string — never a number.
+    expect(isSudoRequestsResponse({ requests: [], nextBefore: 7 })).toBe(false);
+  });
+
+  test("individual rows are not the guard's business (the panel filters them)", () => {
+    // A broken row still passes the envelope: isSudoRequestRecord judges it.
+    expect(isSudoRequestsResponse({ requests: [{ status: "banana" }], nextBefore: null })).toBe(
+      true,
     );
   });
 });

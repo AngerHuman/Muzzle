@@ -6,7 +6,7 @@ import type {
   SourceKindDescriptor,
   SourceRecord,
 } from "@muzzle/protocol/admin";
-import type { ExclaveSudoState, SudoGrantAlg } from "@muzzle/protocol/sudo";
+import type { ExclaveSudoState, SudoGrantAlg, SudoRequestRecord } from "@muzzle/protocol/sudo";
 import {
   type BuildTarget,
   DEFAULT_SOURCE_MODES,
@@ -45,12 +45,14 @@ export type {
   SudoGrantAlg,
   SudoPolicy,
   SudoRequestRecord,
+  SudoRequestStatus,
 } from "@muzzle/protocol/sudo";
 export {
   canPostureElevate,
   isExclaveSudoState,
   isSudoRequestRecord,
   isValidPosture,
+  SUDO_REQUEST_STATUSES,
 } from "@muzzle/protocol/sudo";
 export type { OpLogStatus, OpsMethodName } from "@muzzle/protocol/vocabulary";
 export {
@@ -111,6 +113,27 @@ export interface SudoSigningKeysResponse {
 export interface SudoRevokeResponse {
   revoked: true;
   pushed: boolean;
+}
+
+/** The `GET /api/sudo/requests` envelope: one page of the sudo audit history. */
+export interface SudoRequestsResponse {
+  requests: SudoRequestRecord[];
+  /** Opaque cursor for the next (older) page; `null` ends the history. */
+  nextBefore: string | null;
+}
+
+/**
+ * Runtime guard for the requests envelope crossing the wire. Deliberately
+ * shallow: individual rows are filtered through `isSudoRequestRecord` at the
+ * panel level, so a malformed row costs one row, not the whole page.
+ */
+export function isSudoRequestsResponse(value: unknown): value is SudoRequestsResponse {
+  if (value === null || typeof value !== "object") return false;
+  const payload = value as Record<string, unknown>;
+  return (
+    Array.isArray(payload.requests) &&
+    (payload.nextBefore === null || typeof payload.nextBefore === "string")
+  );
 }
 
 /** The presence vocabulary the UI derives from a record's live fields. */
