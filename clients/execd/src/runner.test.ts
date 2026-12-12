@@ -86,8 +86,21 @@ function findTarget(candidates: string[]): Target | null {
 const echoTarget = findTarget(["echo", "env", "true"]);
 const shTarget = findTarget(["sh"]);
 
+/**
+ * A large root-owned binary for the `prepare` cost tests (F03): hashing it
+ * is slow enough to separate "hashed" from "not hashed" and one hash from
+ * two, without mocks. Hosts without one ≥ 20 MiB on the fixed PATH skip.
+ */
+const bigTarget = ["dockerd", "containerd", "gh", "docker"]
+  .map((command) => findTarget([command]))
+  .find(
+    (target): target is Target =>
+      target !== null && statSync(target.execPath).size >= 20 * 1024 * 1024,
+  );
+
 const testWithBinary = echoTarget === null ? test.skip : test;
 const testWithSh = shTarget === null ? test.skip : test;
+const testWithBigBinary = bigTarget === null ? test.skip : test;
 
 /**
  * True when the host can reach `spawnProcess`'s systemd branch at all (the
@@ -464,6 +477,51 @@ describe("Executor.prepare", () => {
       CALLER_UID,
     );
     expect(result.argv).toHaveLength(128);
+  });
+
+  testWithBigBinary("refuses a denied request before hashing the binary", async () => {
+    const target = requireTarget(bigTarget, "big binary");
+    const harness = setup([testProfile(target.execPath, "big-test")]);
+
+    // Warm the page cache so both measurements read from memory.
+    await harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+
+    const hashedStarted = Date.now();
+    await harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+    const hashedMs = Date.now() - hashedStarted;
+
+    // A request that fails the profile match must refuse WITHOUT the hash:
+    // clearly cheaper than the successful (hashing) prepare above (F03).
+    const deniedStarted = Date.now();
+    await expectRunnerError(
+      harness.executor.prepare({ command: target.command, args: ["x"], profile: "other" }, CALLER_UID),
+      "policy_denied",
+    );
+    const deniedMs = Date.now() - deniedStarted;
+
+    expect(deniedMs).toBeLessThan(Math.max(1, hashedMs / 2));
+  });
+
+  testWithBigBinary("single-flights concurrent prepares of one binary", async () => {
+    const target = requireTarget(bigTarget, "big binary");
+    const harness = setup([testProfile(target.execPath, "big-test")]);
+    const prepareOnce = () => harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+
+    await prepareOnce(); // warm
+
+    const concurrentStarted = Date.now();
+    const [a, b] = await Promise.all([prepareOnce(), prepareOnce()]);
+    const concurrentMs = Date.now() - concurrentStarted;
+
+    const sequentialStarted = Date.now();
+    await prepareOnce();
+    await prepareOnce();
+    const sequentialMs = Date.now() - sequentialStarted;
+
+    // Both callers receive the same pinned hash ...
+    expect(a.binarySha256).toBe(b.binarySha256);
+    // ... and the pair costs one stream, not two (F03).
+    expect(concurrentMs).toBeLessThan(sequentialMs);
   });
 });
 
