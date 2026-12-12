@@ -44,6 +44,8 @@ function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRec
     command: "systemctl",
     execPath: "/usr/bin/systemctl",
     binarySha256: BIN_SHA,
+    argsCount: 2,
+    argsPreview: "restart nginx",
     args: ["restart", "nginx"],
     cwd: "/srv/app",
     reason: "Reload nginx after cert update",
@@ -132,7 +134,14 @@ function stubRequests(initial: SudoRequestRecord[] = []): RequestsStub {
     const before = url.searchParams.get("before");
     const exclaveId = url.searchParams.get("exclaveId");
     const status = url.searchParams.get("status");
+    const requestId = url.searchParams.get("requestId");
     const limit = Number(url.searchParams.get("limit") ?? "200");
+    // Detail read: the single full record for this id (the only response
+    // carrying the complete argv).
+    if (requestId !== null) {
+      const row = rows.find((candidate) => candidate.id === requestId);
+      return json({ requests: row === undefined ? [] : [row], nextBefore: null });
+    }
     let ordered = rows
       .filter((row) => (exclaveId === null ? true : row.exclaveId === exclaveId))
       .filter((row) => (status === null ? true : row.status === status))
@@ -449,7 +458,7 @@ describe("SudoRequestsPanel", () => {
     });
     stub.setRows([resolved]);
     act(() => {
-      lastSocket().fireMessage({ type: "sudo.resolved", request: resolved });
+      lastSocket().fireMessage({ type: "sudo.resolved", id: resolved.id, status: resolved.status });
     });
     await settle();
 

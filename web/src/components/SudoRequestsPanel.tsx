@@ -3,9 +3,11 @@ import { apiErrorMessage, listSudoRequests } from "../api";
 import { formatRelative, isoOf } from "../format";
 import { useAdminLive } from "../shared/admin-live";
 import {
+  isSudoRequestListItem,
   isSudoRequestRecord,
   isSudoRequestsResponse,
   SUDO_REQUEST_STATUSES,
+  type SudoRequestListItem,
   type SudoRequestRecord,
   type SudoRequestStatus,
 } from "../shared/types";
@@ -21,7 +23,7 @@ import {
 } from "./SudoRequestDetailDialog";
 import { EmptyState, PhasePill } from "./Ui";
 
-/** Page size for `GET /api/sudo/requests`; the server cap is 1000. */
+/** Page size for `GET /api/sudo/requests`; the server cap is 200. */
 const PAGE_LIMIT = 200;
 /** Hard ceiling on kept rows: the history is deep, the browser is not. */
 const MAX_ROWS = 2_000;
@@ -35,8 +37,11 @@ interface SudoFilter {
   status: "" | SudoRequestStatus;
 }
 
-/** The table's row type: the audit record is the row. */
-type SudoRequestRow = SudoRequestRecord;
+/**
+ * The table's row type: the list item. The list carries `argsCount` +
+ * `argsPreview` only (F63); the full argv is fetched per detail dialog.
+ */
+type SudoRequestRow = SudoRequestListItem;
 
 /**
  * The pill tone per lifecycle status, the same mapping the detail dialog
@@ -115,6 +120,30 @@ export function SudoRequestsPanel({
   const [detailOpen, setDetailOpen] = useState(false);
 
   /**
+   * Opens the detail dialog: the list row carries only `argsCount` /
+   * `argsPreview` (F63), so the full record — the one surface with the
+   * complete argv — is fetched by id before the dialog opens.
+   */
+  const openDetail = useCallback(async (row: SudoRequestRow) => {
+    try {
+      const reply = await listSudoRequests({ requestId: row.id, limit: 1 });
+      if (!isSudoRequestsResponse(reply)) {
+        setError("The sudo request detail came back malformed.");
+        return;
+      }
+      const [item] = reply.requests;
+      if (item === undefined || !isSudoRequestRecord(item)) {
+        setError("The sudo request detail came back malformed.");
+        return;
+      }
+      setSelected(item);
+      setDetailOpen(true);
+    } catch (detailError) {
+      setError(apiErrorMessage(detailError, "The sudo request detail is unavailable."));
+    }
+  }, []);
+
+  /**
    * First-page read. `baseline` replaces the kept rows — the honest response
    * to a filter change or a healed outage. `merge` keeps whatever is loaded
    * and folds the page in by id, so an operator Refresh or a `sudo.resolved`
@@ -139,7 +168,7 @@ export function SudoRequestsPanel({
         setError("The sudo request history came back malformed.");
         return;
       }
-      const valid = reply.requests.filter(isSudoRequestRecord);
+      const valid = reply.requests.filter(isSudoRequestListItem);
       if (reply.requests.length > 0 && valid.length === 0) {
         setError("The sudo request history came back malformed.");
         return;
@@ -260,7 +289,7 @@ export function SudoRequestsPanel({
           setError("The sudo request history came back malformed.");
           return;
         }
-        const valid = reply.requests.filter(isSudoRequestRecord);
+        const valid = reply.requests.filter(isSudoRequestListItem);
         if (reply.requests.length > 0 && valid.length === 0) {
           setError("The sudo request history came back malformed.");
           return;
@@ -346,14 +375,7 @@ export function SudoRequestsPanel({
       key: "details",
       header: <span className="visually-hidden">Actions</span>,
       render: (row) => (
-        <Button
-          variant="quiet"
-          size="small"
-          onClick={() => {
-            setSelected(row);
-            setDetailOpen(true);
-          }}
-        >
+        <Button variant="quiet" size="small" onClick={() => void openDetail(row)}>
           Details
         </Button>
       ),
@@ -416,8 +438,7 @@ export function SudoRequestsPanel({
         loading={loading && !requests}
         loadingRows={5}
         onRowActivate={(row) => {
-          setSelected(row);
-          setDetailOpen(true);
+          void openDetail(row);
         }}
         empty={
           /* With an error the panel above already says what is wrong;
@@ -484,14 +505,16 @@ export function SudoRequestsPanel({
  * in the tooltip, never HTML.
  */
 function CommandCell({ row }: { row: SudoRequestRow }): ReactElement {
-  const argsText = row.args.join(" ");
-  const full = argsText.length > 0 ? `${row.command} ${argsText}` : row.command;
+  // The list row carries a bounded preview, not the argv (F63); the tooltip
+  // shows what the row has.
+  const argsText = row.argsPreview;
+  const full = row.argsCount > 0 ? `${row.command} ${argsText}` : row.command;
   return (
     <>
       <TokenBadge icon="shield" title={full}>
         {row.command}
       </TokenBadge>
-      {argsText.length === 0 ? null : (
+      {row.argsCount === 0 ? null : (
         <span className="sudo-args" title={full}>
           {argsText.length > ARGS_PREVIEW ? `${argsText.slice(0, ARGS_PREVIEW)}…` : argsText}
         </span>

@@ -265,14 +265,34 @@ describe("GET /api/sudo/requests", () => {
       nextBefore: string | null;
     };
     expect(secondBody.requests.map((request) => request.id)).toEqual(["sr_a"]);
-    expect(typeof secondBody.nextBefore).toBe("string");
+    // sr_a is the last row: the walk ends here, so no cursor is sent (F64) —
+    // an exactly-full page must not advertise a phantom next page.
+    expect(secondBody.nextBefore).toBeNull();
+  });
 
-    // One step further: the walk ends on an empty page with no cursor.
-    const third = await ctx.api(
-      `/api/sudo/requests?exclaveId=ex_paging&limit=1&before=${secondBody.nextBefore ?? ""}`,
-    );
-    expect(third.status).toBe(200);
-    expect(await third.json()).toEqual({ requests: [], nextBefore: null });
+  test("an exactly-full page (rows == limit) answers nextBefore: null (F64)", async () => {
+    insertExclave("ex_exact");
+    insertRequest("sr_1", "ex_exact", "2026-01-02T00:00:00.000Z");
+    insertRequest("sr_2", "ex_exact", "2026-01-03T00:00:00.000Z");
+    insertRequest("sr_3", "ex_exact", "2026-01-04T00:00:00.000Z");
+
+    // 3 rows, limit=3: the page is full but the history ends with it.
+    const full = await ctx.api("/api/sudo/requests?exclaveId=ex_exact&limit=3");
+    const fullBody = (await full.json()) as {
+      requests: Array<{ id: string }>;
+      nextBefore: string | null;
+    };
+    expect(fullBody.requests).toHaveLength(3);
+    expect(fullBody.nextBefore).toBeNull();
+
+    // limit=2 with 3 rows: a real next page exists, so a cursor is sent.
+    const partial = await ctx.api("/api/sudo/requests?exclaveId=ex_exact&limit=2");
+    const partialBody = (await partial.json()) as {
+      requests: Array<{ id: string }>;
+      nextBefore: string | null;
+    };
+    expect(partialBody.requests).toHaveLength(2);
+    expect(typeof partialBody.nextBefore).toBe("string");
   });
 });
 

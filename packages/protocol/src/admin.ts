@@ -5,7 +5,13 @@
  * (see `isSudoRequestsResponse`) or in the web (a record crossing the wire is
  * checked before it may touch page state).
  */
-import { type ExclaveSudoState, type SudoGrantAlg, type SudoRequestRecord } from "./sudo";
+import {
+  type ExclaveSudoState,
+  type SudoGrantAlg,
+  type SudoRequestListItem,
+  type SudoRequestRecord,
+  type SudoRequestStatus,
+} from "./sudo";
 import {
   type BuildTarget,
   type OpLogStatus,
@@ -338,7 +344,12 @@ export type AdminEvent =
   | { type: "exclave.updated"; exclave: ExclaveRecord }
   /** Sudo audit nudges: a request was created, then approved/denied/resolved. */
   | { type: "sudo.requested"; request: SudoRequestRecord }
-  | { type: "sudo.resolved"; request: SudoRequestRecord }
+  /**
+   * Sudo audit nudge (F63): a minimal payload — the console re-reads the
+   * page over REST on this nudge, so the event carries only the id and the
+   * new status, never the (potentially large) audit record.
+   */
+  | { type: "sudo.resolved"; id: string; status: SudoRequestStatus }
   // Secret mutations: the exclaves page ignores them, but they are part of
   // the admin contract (historical: docs/archive/protocol-v1.md, "Admin";
   // current: server/README.md §8) — the union must stay complete so
@@ -397,9 +408,13 @@ export interface SudoRevokeResponse {
   pushed: boolean;
 }
 
-/** The `GET /api/sudo/requests` envelope: one page of the sudo audit history. */
+/**
+ * The `GET /api/sudo/requests` envelope: one page of the sudo audit history.
+ * List items carry `argsCount`/`argsPreview` instead of the full argv (F63);
+ * a `requestId` query returns the single full record (the detail read).
+ */
 export interface SudoRequestsResponse {
-  requests: SudoRequestRecord[];
+  requests: SudoRequestListItem[];
   /** Opaque cursor for the next (older) page; `null` ends the history. */
   nextBefore: string | null;
 }
@@ -424,8 +439,8 @@ export interface SudoRotationStatus {
 
 /**
  * Runtime guard for the requests envelope crossing the wire. Deliberately
- * shallow: individual rows are filtered through `isSudoRequestRecord` at the
- * consumer level, so a malformed row costs one row, not the whole page.
+ * shallow: individual rows are filtered through `isSudoRequestListItem` at
+ * the consumer level, so a malformed row costs one row, not the whole page.
  */
 export function isSudoRequestsResponse(value: unknown): value is SudoRequestsResponse {
   if (value === null || typeof value !== "object") return false;

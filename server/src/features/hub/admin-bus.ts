@@ -13,6 +13,13 @@ import {
 import type { AdminChannel } from "./ports";
 import type { Presence } from "./presence";
 
+/**
+ * Events larger than the admin WS frame cap are dropped by `broadcast`
+ * (F63) instead of failing the send and evicting the channel. Matches the
+ * transport's inbound `maxPayloadLength`.
+ */
+const ADMIN_EVENT_MAX_BYTES = 65_536;
+
 /** Per-channel admin bookkeeping: liveness, the resync floor, the log tail. */
 interface AdminState {
   lastActivity: number;
@@ -56,6 +63,17 @@ export class AdminBus {
   }
 
   broadcast(payload: AdminEvent): void {
+    // Size guard (F63): a frame the socket's send window cannot take whole
+    // answers `false`, which would evict a healthy admin channel. Oversized
+    // events are dropped with a log instead — the console re-reads state
+    // over REST, so a dropped nudge costs a refresh, not the session.
+    const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+    if (bytes > ADMIN_EVENT_MAX_BYTES) {
+      console.warn(
+        `[admin] dropping oversized ${payload.type} event (${bytes} bytes > ${ADMIN_EVENT_MAX_BYTES})`,
+      );
+      return;
+    }
     for (const [channel] of Array.from(this.adminChannels)) {
       if (!channel.send(payload)) this.evictChannel(channel);
     }

@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AdminEvent, ExclavePosture } from "@muzzle/protocol";
 import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
@@ -22,6 +25,16 @@ import type { SudoServiceDeps } from "./types";
 
 const EXCLAVE_ID = "ex_ops_1";
 
+/**
+ * One shared on-disk key pair for the whole file, so the fixture posture can
+ * pin the signer's real active kid (the mint gate refuses an unpinned kid).
+ */
+const SHARED_KEYS_DB = join(mkdtempSync(join(tmpdir(), "muzzle-sudo-ops-test-")), "db.sqlite");
+const PINNED_KID = ensureSudoSigningKeys({
+  dbPath: SHARED_KEYS_DB,
+  sudoSigningAlg: "ed25519",
+}).active.kid;
+
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
@@ -30,7 +43,7 @@ const LINUX_POSTURE: ExclavePosture = {
     version: "0.2.0",
     hostId: "host-1234",
     policyHash: "ph-abc123",
-    pinnedGrantKids: ["0123456789abcdef"],
+    pinnedGrantKids: [PINNED_KID],
     callerUid: 1000,
   },
 };
@@ -62,7 +75,7 @@ interface TestHarness {
 
 /** The deps bag: in-memory signer, fixed config, recorded event sinks. */
 function makeHarness(db: Database): TestHarness {
-  const signer = ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: "ed25519" });
+  const signer = ensureSudoSigningKeys({ dbPath: SHARED_KEYS_DB, sudoSigningAlg: "ed25519" });
   const config = loadConfig({ dbPath: ":memory:" }, {});
   const eventPort: ExclaveEventPort = { sendEvent: () => 1 };
   const broadcasts: AdminEvent[] = [];
@@ -203,6 +216,26 @@ describe("sudo.request op", () => {
     const firstResult = (onlyFrame(first).result as { grant: { payloadB64: string } }).grant;
     const secondResult = (onlyFrame(second).result as { grant: { payloadB64: string } }).grant;
     expect(secondResult.payloadB64).toBe(firstResult.payloadB64);
+  });
+
+  test("an oversized idempotencyKey is a named bad_request, not a stored row", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler(deps);
+    const peer = makePeer();
+
+    const outcome = await handler.handle(peer, requestPayload({ idempotencyKey: "k".repeat(129) }));
+
+    expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
+    const frame = onlyFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("bad_request");
+    expect(frame.details).toEqual({ reason: "idempotencyKey", maxLength: 128 });
+    // Nothing was persisted: the key never reached the indexed column.
+    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
+      n: 0,
+    });
   });
 
   test("an empty or whitespace-only idempotencyKey is no key: every request mints fresh", async () => {

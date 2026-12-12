@@ -56,6 +56,8 @@ function sudoRecord(overrides: object = {}): SudoRequestRecord {
     command: "systemctl",
     execPath: "/usr/bin/systemctl",
     binarySha256: "b".repeat(64),
+    argsCount: 0,
+    argsPreview: "",
     args: [],
     cwd: "/srv",
     reason: "restart the unit",

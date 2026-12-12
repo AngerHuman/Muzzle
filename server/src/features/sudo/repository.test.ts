@@ -12,6 +12,7 @@ import {
   listSudoEnabledExclaveRows,
   listSudoRequestRows,
   pruneSudoRequests,
+  reconcileRevokedSudoGates,
   recordSudoReportAndScrubGrant,
   revokePendingForExclave,
   scrubExpiredGrants,
@@ -585,6 +586,63 @@ describe("sudo_requests audit lifecycle", () => {
   });
 });
 
+describe("reconcileRevokedSudoGates", () => {
+  test("closes the gate of revoked-but-enabled exclaves and scrubs them; idempotent (F52)", () => {
+    const db = memoryDb();
+    insertExclave(db, "ex_revoked");
+    insertExclave(db, "ex_active");
+    db.query("UPDATE exclaves SET sudo_enabled = 1, revoked_at = ? WHERE id = 'ex_revoked'").run(
+      T1,
+    );
+    db.query("UPDATE exclaves SET sudo_enabled = 1 WHERE id = 'ex_active'").run();
+    createSudoRequest(
+      db,
+      newRequestRow({
+        id: "sr_live",
+        exclaveId: "ex_revoked",
+        status: "approved",
+        grantPayloadB64: "cGF5",
+        grantSigB64: "c2ln",
+        grantExpiresAt: T2,
+        createdAt: T0,
+      }),
+    );
+    createSudoRequest(
+      db,
+      newRequestRow({
+        id: "sr_pending",
+        exclaveId: "ex_revoked",
+        status: "pending",
+        expiresAt: T2,
+        createdAt: T0,
+      }),
+    );
+    createSudoRequest(
+      db,
+      newRequestRow({
+        id: "sr_active",
+        exclaveId: "ex_active",
+        status: "approved",
+        grantPayloadB64: "cGF5",
+        grantSigB64: "c2ln",
+        grantExpiresAt: T2,
+        createdAt: T0,
+      }),
+    );
+
+    expect(reconcileRevokedSudoGates(db, T3)).toEqual(["ex_revoked"]);
+    expect(getExclaveSudoRow(db, "ex_revoked")?.sudo_enabled).toBe(0);
+    expect(getSudoRequestForExclave(db, "ex_revoked", "sr_live")?.grant_payload_b64).toBeNull();
+    expect(getSudoRequestForExclave(db, "ex_revoked", "sr_pending")?.status).toBe("revoked");
+    // The healthy exclave is untouched.
+    expect(getExclaveSudoRow(db, "ex_active")?.sudo_enabled).toBe(1);
+    expect(getSudoRequestForExclave(db, "ex_active", "sr_active")?.grant_payload_b64).toBe("cGF5");
+
+    // Idempotent: a second run finds nothing left to reconcile.
+    expect(reconcileRevokedSudoGates(db, T4)).toEqual([]);
+  });
+});
+
 describe("toSudoRequestRecord", () => {
   test("maps the row to the protocol record and passes its runtime guard", () => {
     const db = memoryDb();
@@ -611,6 +669,8 @@ describe("toSudoRequestRecord", () => {
       command: "systemctl",
       execPath: "/usr/bin/systemctl",
       binarySha256: "ab".repeat(32),
+      argsCount: 2,
+      argsPreview: "--no-pager status",
       args: ["--no-pager", "status"],
       cwd: "/home/operator",
       reason: "restart the service",

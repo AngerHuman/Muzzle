@@ -62,9 +62,13 @@ const {
   maxAllowedBinLength: MAX_ALLOWED_BIN_LENGTH,
 } = SUDO_REQUEST_LIMITS;
 
-/** Audit-history query caps (`GET /api/sudo/requests`, cursor paging, no COUNT). */
+/**
+ * Audit-history query caps (`GET /api/sudo/requests`, cursor paging, no
+ * COUNT). The page cap doubles as the payload cap (F63): list rows carry a
+ * bounded args preview, not the argv, so 200 rows stay a small response.
+ */
 export const DEFAULT_REQUESTS_LIMIT = 200;
-export const MAX_REQUESTS_LIMIT = 1000;
+export const MAX_REQUESTS_LIMIT = 200;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const HOST_ID_RE = /^[A-Za-z0-9_.-]+$/;
@@ -416,6 +420,11 @@ export interface SudoRequestsQuery {
   status?: SudoRequestStatus;
   before?: SudoRequestsCursor;
   limit: number;
+  /**
+   * Detail read (F63): when present, the answer is the single full record
+   * (with the complete `args` argv) for this request id instead of a page.
+   */
+  requestId?: string;
 }
 
 /**
@@ -429,6 +438,21 @@ export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
   const statusParam = query.get("status");
   const beforeParam = query.get("before");
   const limitParam = query.get("limit");
+  const requestIdParam = query.get("requestId");
+
+  let requestId: string | undefined;
+  if (requestIdParam !== null && requestIdParam !== "") {
+    // Same bound as the params DTO's `requestId`; the id is only a lookup
+    // key here, but it must not be unbounded.
+    if (requestIdParam.length > MAX_REQUEST_ID_LENGTH) {
+      throw new SudoError(
+        "bad_request",
+        `requestId must be a non-empty string of at most ${MAX_REQUEST_ID_LENGTH} chars.`,
+        { reason: "requestId" },
+      );
+    }
+    requestId = requestIdParam;
+  }
 
   let status: SudoRequestStatus | undefined;
   if (statusParam !== null && statusParam !== "") {
@@ -459,6 +483,7 @@ export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
     ...(beforeParam !== null && beforeParam !== ""
       ? { before: parseBeforeCursor(beforeParam) }
       : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
     limit,
   };
 }

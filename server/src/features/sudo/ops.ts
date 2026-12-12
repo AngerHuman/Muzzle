@@ -1,3 +1,4 @@
+import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
@@ -92,14 +93,22 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         switch (method) {
           case "sudo.request": {
             const validated = validateSudoRequestParams(params);
+            const rawIdempotencyKey = payload.idempotencyKey;
             // An empty or whitespace-only key is no key at all: `""` must not
             // become the replay bucket every keyless request of an exclave
-            // would share.
-            const rawIdempotencyKey = payload.idempotencyKey;
-            const idempotencyKey =
-              typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== ""
-                ? rawIdempotencyKey
-                : null;
+            // would share. A present key is bounded like `requestId` — it is
+            // written into an indexed column and kept for the retention
+            // window, so an unbounded one is a storage DoS.
+            let idempotencyKey: string | null = null;
+            if (typeof rawIdempotencyKey === "string" && rawIdempotencyKey.trim() !== "") {
+              if (rawIdempotencyKey.length > SUDO_REQUEST_LIMITS.maxRequestIdLength) {
+                return sendOpErr(conn, opId, "bad_request", "Idempotency key is too long.", {
+                  reason: "idempotencyKey",
+                  maxLength: SUDO_REQUEST_LIMITS.maxRequestIdLength,
+                });
+              }
+              idempotencyKey = rawIdempotencyKey;
+            }
             const result = await handleSudoRequest(
               deps,
               conn.identity.exclaveId,

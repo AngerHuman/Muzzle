@@ -121,7 +121,8 @@ describe("characterization: GET /api/sudo/requests", () => {
 
     const row = body.requests[0];
     if (row === undefined) throw new Error("expected one request row");
-    // The exact SudoRequestRecord field set, in wire order.
+    // The exact SudoRequestListItem field set, in wire order (F63): the list
+    // carries argsCount/argsPreview, never the full argv.
     expect(Object.keys(row)).toEqual([
       "id",
       "exclaveId",
@@ -132,7 +133,8 @@ describe("characterization: GET /api/sudo/requests", () => {
       "command",
       "execPath",
       "binarySha256",
-      "args",
+      "argsCount",
+      "argsPreview",
       "cwd",
       "reason",
       "status",
@@ -159,7 +161,8 @@ describe("characterization: GET /api/sudo/requests", () => {
       command: "echo",
       execPath: "/usr/bin/echo",
       binarySha256: "ab".repeat(32),
-      args: [],
+      argsCount: 0,
+      argsPreview: "",
       cwd: "/home/operator",
       reason: "restart the service",
       status: "approved",
@@ -176,5 +179,37 @@ describe("characterization: GET /api/sudo/requests", () => {
       createdAt: "2026-01-02T00:00:00.000Z",
       reportedAt: null,
     });
+  });
+
+  test("the detail read (?requestId=) returns the one full record with the argv (F63)", async () => {
+    insertExclave("ex_char_detail");
+    insertRequest("sr_char_detail", "ex_char_detail", "2026-01-02T00:00:00.000Z");
+    // Give the row a real argv to prove the detail carries it.
+    ctx.instance.db
+      .query("UPDATE sudo_requests SET args_json = ? WHERE id = 'sr_char_detail'")
+      .run(JSON.stringify(["--no-pager", "status"]));
+
+    const response = await ctx.api("/api/sudo/requests?requestId=sr_char_detail");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      requests: Array<Record<string, unknown>>;
+      nextBefore: string | null;
+    };
+    expect(body.nextBefore).toBeNull();
+    expect(body.requests).toHaveLength(1);
+    const row = body.requests[0];
+    expect(row?.args).toEqual(["--no-pager", "status"]);
+    expect(row?.argsCount).toBe(2);
+    expect(row?.argsPreview).toBe("--no-pager status");
+
+    // An unknown id is a 404, an oversized id a 400 — no silent empty page.
+    expect((await ctx.api("/api/sudo/requests?requestId=sr_missing")).status).toBe(404);
+    expect((await ctx.api(`/api/sudo/requests?requestId=${"x".repeat(129)}`)).status).toBe(400);
+    // The list still hides the argv.
+    const list = (await (await ctx.api("/api/sudo/requests?exclaveId=ex_char_detail")).json()) as {
+      requests: Array<Record<string, unknown>>;
+    };
+    expect(list.requests[0]).not.toHaveProperty("args");
+    expect(list.requests[0]?.argsCount).toBe(2);
   });
 });
