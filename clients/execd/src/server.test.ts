@@ -334,6 +334,8 @@ describe("execd UDS server", () => {
     socket.write(`${JSON.stringify({ id: 1, op: "probe", params: {} })}\n`);
     await closed;
     expect(socket.read()).toBeNull();
+    // A refused peer was never tracked; there is no close event to detach it.
+    expect(server.connectionCount).toBe(0);
   });
 
   test("close resolves with a live client attached and removes the socket", async () => {

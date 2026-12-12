@@ -224,9 +224,21 @@ class Connection {
     this.destroy();
   }
 
+  /** True when the constructor refused the peer; such a connection is never tracked. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   /** Writes one frame, substituting a `too_large` error when it cannot fit. */
   private send(line: string, id?: number): void {
     if (this.closed || this.socket.destroyed) return;
+    // A reader that stops draining must not grow root's socket buffer without
+    // bound; one response is at most 4 MiB, so anything past that is a stuck
+    // client, not a burst.
+    if (this.socket.writableLength > MAX_UDS_RESPONSE_BYTES) {
+      this.destroy();
+      return;
+    }
     if (Buffer.byteLength(line, "utf8") > MAX_UDS_RESPONSE_BYTES) {
       this.socket.write(encodeExecdError(id ?? 0, "too_large", "Response exceeds the 4 MiB cap."));
       return;
@@ -393,7 +405,10 @@ class RunningServer implements ExecdServer {
 
   attach(socket: Socket, options: ExecdServerOptions): void {
     const connection = new Connection(socket, this, options);
-    this.connections.add(connection);
+    // A peer refused in the constructor has no identity to track (and already
+    // had its socket destroyed); adding it would leak an entry that no close
+    // event can ever remove.
+    if (!connection.isClosed) this.connections.add(connection);
   }
 
   detach(connection: Connection): void {
