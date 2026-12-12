@@ -17,6 +17,7 @@ import type {
   ExclaveSessionState,
   ExclaveSessionStateChange,
 } from "../exclave/session";
+import { ApiTransportError } from ".";
 import { SudoDecisionCorrelator } from "./sudo-correlation";
 import { TcpApi } from "./tcp";
 
@@ -471,6 +472,23 @@ describe("TcpApi sudo event plane", () => {
     await expect(pendingOp).rejects.toThrow("muzzle: exclave session lost (state=backoff)");
     await expect(waiting).rejects.toThrow("muzzle: exclave session lost");
     expect(revokes).toBe(0);
+  });
+
+  test("a terminal close code is rejected as non-recoverable", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+    const pendingOp = api.get("my_token");
+
+    session.emitState({ state: "terminal", closeCode: 4403 });
+
+    let error: unknown;
+    try {
+      await pendingOp;
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ApiTransportError);
+    expect((error as ApiTransportError).recoverable).toBe(false);
   });
 });
 

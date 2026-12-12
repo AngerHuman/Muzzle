@@ -493,6 +493,26 @@ describe("SudoExecTool", () => {
     }
   });
 
+  test("an execd refusal is reported with a null outcome, then propagated", async () => {
+    const { api, execd, tool } = harness();
+    execd.execHandler = async () => {
+      throw new ExecdError("grant_replayed", "muzzle: execd: grant_replayed: spent", false);
+    };
+
+    await expect(tool.execute(VALID_INPUT)).rejects.toThrow("grant_replayed");
+    expect(api.reportCalls).toHaveLength(1);
+    expect(api.reportCalls[0]).toMatchObject({
+      requestId: api.requestCalls[0]?.params.requestId,
+      exitCode: null,
+      signal: null,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      truncated: false,
+      outputSha256: null,
+    });
+    expect(tool.inFlightCount).toBe(0);
+  });
+
   test("a failing sudo.report never breaks the command answer", async () => {
     const { api, tool } = harness();
     api.reportError = new Error("muzzle: server_error: report lost");
