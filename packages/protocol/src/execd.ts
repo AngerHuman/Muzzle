@@ -215,3 +215,84 @@ export interface ExecdExecResult {
   stderrTruncated: boolean;
   outputSha256: string;
 }
+
+// --- runtime guards ---------------------------------------------------------------------
+//
+// Colocated with the result types so a frame shape and its wire guard cannot
+// drift apart: every client (and the test fakes) validates inbound results
+// through these instead of hand-rolled copies.
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isString = (value: unknown): value is string => typeof value === "string";
+
+const isNullableString = (value: unknown): value is string | null =>
+  value === null || typeof value === "string";
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every(isString);
+
+const isSafeInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value);
+
+const isNullableSafeInteger = (value: unknown): value is number | null =>
+  value === null || isSafeInteger(value);
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+/** Runtime guard for a `probe` result crossing the UDS (shape only; version skew is the caller's call). */
+export function isExecdProbeResult(value: unknown): value is ExecdProbeResult {
+  if (!isRecord(value) || value.available !== true) return false;
+  if (!isString(value.version) || !isString(value.os) || !isString(value.arch)) return false;
+  if (!isString(value.hostId) || !isNullableString(value.policyHash)) return false;
+  if (!isStringArray(value.pinnedGrantKids) || !isSafeInteger(value.callerUid)) return false;
+  return isStringArray(value.profiles);
+}
+
+/** Runtime guard for a `prepare` result crossing the UDS. */
+export function isExecdPrepareResult(value: unknown): value is ExecdPrepareResult {
+  if (!isRecord(value)) return false;
+  if (!isString(value.hostId) || !isSafeInteger(value.callerUid) || !isString(value.profile)) {
+    return false;
+  }
+  if (!isString(value.command) || !isString(value.execPath) || !isString(value.binarySha256)) {
+    return false;
+  }
+  if (!isStringArray(value.argv) || !isString(value.cwd)) return false;
+  return isSafeInteger(value.maxTimeoutMs) && isSafeInteger(value.maxOutputBytes);
+}
+
+/** Runtime guard for an `exec` result crossing the UDS. */
+export function isExecdExecResult(value: unknown): value is ExecdExecResult {
+  if (!isRecord(value)) return false;
+  if (!isString(value.jti) || !isString(value.requestId)) return false;
+  if (!isNullableSafeInteger(value.exitCode) || !isNullableString(value.signal)) return false;
+  if (!isFiniteNumber(value.durationMs) || !isString(value.stdout) || !isString(value.stderr)) {
+    return false;
+  }
+  if (!isFiniteNumber(value.stdoutBytes) || !isFiniteNumber(value.stderrBytes)) return false;
+  if (typeof value.stdoutTruncated !== "boolean" || typeof value.stderrTruncated !== "boolean") {
+    return false;
+  }
+  return isString(value.outputSha256);
+}
+
+/**
+ * Runtime guard for an error frame's payload (the echoed `id` excluded — the
+ * caller matches that itself). A frame that fails here is `malformed`, not
+ * an executor verdict.
+ */
+export function isExecdErrorPayload(value: unknown): value is ExecdErrorFrame {
+  if (!isRecord(value) || value.ok !== false) return false;
+  if (
+    !isString(value.code) ||
+    !(EXECD_ERROR_CODES as readonly string[]).includes(value.code) ||
+    !isString(value.message) ||
+    typeof value.retryable !== "boolean"
+  ) {
+    return false;
+  }
+  return value.details === undefined || isRecord(value.details);
+}
