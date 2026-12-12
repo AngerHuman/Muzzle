@@ -495,4 +495,21 @@ describe("staged rotation key", () => {
       }),
     ).toThrow(/sudo-grant-key-next\.pem is not a parseable private key/s);
   });
+
+  test("a staged pair identical to the active pair is rejected (duplicate kid)", () => {
+    const dbPath = tmpDbDir();
+    // `*NextPath` pointing at the very active pair: one identity would be
+    // published twice (F19).
+    const pair = writePemPair(dirname(dbPath), "sudo-grant-key.pem", "sudo-grant-pub.pem");
+    expect(() =>
+      ensureSudoSigningKeys({
+        dbPath,
+        sudoSigningKeyPath: pair.keyPath,
+        sudoSigningPubPath: pair.pubPath,
+        sudoSigningKeyNextPath: pair.keyPath,
+        sudoSigningPubNextPath: pair.pubPath,
+        sudoSigningAlg: "ed25519",
+      }),
+    ).toThrow(/the staged key pair is the active pair/);
+  });
 });
