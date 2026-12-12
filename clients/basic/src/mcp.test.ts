@@ -4,6 +4,7 @@ import {
   createMcpHandler,
   type JsonRpcRequest,
   MAX_CONCURRENT_TOOL_CALLS,
+  MAX_QUEUED_TOOL_CALLS,
   type McpResponse,
 } from "./mcp";
 import { Tool } from "./tools";
@@ -399,13 +400,62 @@ describe("concurrent tools/call and cancellation", () => {
     tool.calls[0]?.resolve({ late: true });
     expect(await call).toBeUndefined();
 
-    // Cancellation freed the slot: id 1 can be reused.
+    // The settled (cancelled) call's finally freed the slot: id 1 is reusable.
     const again = handler.handle({ id: 1, method: "tools/call", params: { name: "controlled" } });
     tool.resolveLatest({ fresh: true });
     expect(resultOf(await again)).toEqual({
       resultType: "complete",
       content: [{ type: "text", text: JSON.stringify({ fresh: true }, null, 2) }],
     });
+  });
+
+  test("cancelling a running call keeps its in-flight entry until the tool settles", async () => {
+    const tool = new ControlledTool("controlled");
+    const handler = makeHandlerWith([tool]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+
+    const running: Promise<McpResponse | undefined>[] = [];
+    for (let id = 1; id <= MAX_CONCURRENT_TOOL_CALLS; id += 1) {
+      running.push(handler.handle({ id, method: "tools/call", params: { name: "controlled" } }));
+    }
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
+
+    // Cancel the first call: the tool sees the abort…
+    await handler.handle({ method: "notifications/cancelled", params: { requestId: 1 } });
+    expect(tool.calls[0]?.signal?.aborted).toBe(true);
+
+    // …but the entry stays until the execution settles, so the id is not free
+    // for reuse…
+    const duplicate = await handler.handle({
+      id: 1,
+      method: "tools/call",
+      params: { name: "controlled" },
+    });
+    expect(errorOf(duplicate)).toEqual({ code: -32600, message: "Duplicate request id" });
+
+    // …and the cap is not bypassed: a fresh call queues instead of starting.
+    const fresh = handler.handle({
+      id: 100,
+      method: "tools/call",
+      params: { name: "controlled" },
+    });
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
+
+    // The cancelled tool settles: the slot frees for the queued call, and only
+    // then can the cancelled id be reused.
+    tool.calls[0]?.resolve({ late: true });
+    expect(await running[0]).toBeUndefined();
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS + 1);
+
+    tool.calls[MAX_CONCURRENT_TOOL_CALLS]?.resolve({ fresh: true });
+    expect(resultOf(await fresh)).toEqual({
+      resultType: "complete",
+      content: [{ type: "text", text: JSON.stringify({ fresh: true }, null, 2) }],
+    });
+
+    const reuse = handler.handle({ id: 1, method: "tools/call", params: { name: "controlled" } });
+    tool.resolveLatest({ again: true });
+    expect((await reuse)?.id).toBe(1);
   });
 
   test("cancelling an unknown requestId is a safe no-op", async () => {
@@ -479,39 +529,98 @@ describe("concurrent tools/call and cancellation", () => {
     expect((await first)?.id).toBe(1);
   });
 
-  test("exceeding MAX_CONCURRENT_TOOL_CALLS answers -32000 until a slot frees", async () => {
+  test("cap+1 parallel calls: the extra one queues and every call is answered", async () => {
     const tool = new ControlledTool("controlled");
     const handler = makeHandlerWith([tool]);
     await handler.handle({ id: 0, method: "server/discover", params: {} });
 
-    const running: Promise<McpResponse | undefined>[] = [];
-    for (let id = 1; id <= MAX_CONCURRENT_TOOL_CALLS; id += 1) {
-      running.push(handler.handle({ id, method: "tools/call", params: { name: "controlled" } }));
+    const total = MAX_CONCURRENT_TOOL_CALLS + 1;
+    const answers = new Map<number, McpResponse | undefined>();
+    const calls: Array<Promise<void>> = [];
+    for (let id = 1; id <= total; id += 1) {
+      calls.push(
+        handler
+          .handle({ id, method: "tools/call", params: { name: "controlled" } })
+          .then((response) => {
+            answers.set(id, response);
+          }),
+      );
+    }
+
+    // Only the cap's worth of executions started; the extra call waits in the
+    // queue instead of being rejected with -32000.
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
+    expect(answers.size).toBe(0);
+
+    // Settling the running calls frees their slots: the queued call runs.
+    for (const entry of tool.calls) entry.resolve({ late: true });
+    await Promise.all(calls.slice(0, MAX_CONCURRENT_TOOL_CALLS));
+    expect(tool.calls).toHaveLength(total);
+
+    tool.calls[total - 1]?.resolve({ fresh: true });
+    await Promise.all(calls);
+
+    // Every call got an answer, and none was a rejection.
+    expect(answers.size).toBe(total);
+    for (let id = 1; id <= total; id += 1) {
+      expect(resultOf(answers.get(id))).toHaveProperty("content");
+    }
+  });
+
+  test("a queue beyond MAX_QUEUED_TOOL_CALLS answers a retryable error", async () => {
+    const tool = new ControlledTool("controlled");
+    const handler = makeHandlerWith([tool]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+
+    for (let id = 1; id <= MAX_CONCURRENT_TOOL_CALLS + MAX_QUEUED_TOOL_CALLS; id += 1) {
+      void handler.handle({ id, method: "tools/call", params: { name: "controlled" } });
     }
     expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
 
     const overflow = await handler.handle({
-      id: 999,
+      id: 999_999,
       method: "tools/call",
       params: { name: "controlled" },
     });
-    expect(errorOf(overflow)).toEqual({ code: -32000, message: "Too many concurrent tool calls" });
-    // The rejected request did not start a tool execution.
+    expect(errorOf(overflow).code).toBe(-32000);
+    expect(errorOf(overflow).message).toMatch(/retry/i);
+  });
+
+  test("a cancelled queued call leaves no trace and frees its queue slot", async () => {
+    const tool = new ControlledTool("controlled");
+    const handler = makeHandlerWith([tool]);
+    await handler.handle({ id: 0, method: "server/discover", params: {} });
+
+    for (let id = 1; id <= MAX_CONCURRENT_TOOL_CALLS; id += 1) {
+      void handler.handle({ id, method: "tools/call", params: { name: "controlled" } });
+    }
+    // Queued, not running: no execution started for it.
+    const queued = handler.handle({
+      id: 500,
+      method: "tools/call",
+      params: { name: "controlled" },
+    });
+    let settled = false;
+    void queued.then(() => {
+      settled = true;
+    });
+    await Bun.sleep(0);
+    expect(settled).toBe(false);
     expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
 
-    // Free the slots and the next request gets in.
-    handler.abortAll();
-    tool.calls.forEach((entry) => {
-      entry.resolve({ late: true });
-    });
-    await Promise.all(running);
+    // Cancelling drops the queue entry: a cancelled request sends no result.
+    await handler.handle({ method: "notifications/cancelled", params: { requestId: 500 } });
+    expect(await queued).toBeUndefined();
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
 
-    const after = handler.handle({
-      id: 1000,
-      method: "tools/call",
-      params: { name: "controlled" },
-    });
+    // The freed queue slot takes the next arrival: resolving a running call
+    // starts the queued one, and its answer rides the same path.
+    const next = handler.handle({ id: 501, method: "tools/call", params: { name: "controlled" } });
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS);
+    tool.calls[0]?.resolve({ late: true });
+    await Bun.sleep(0);
+    expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS + 1);
     tool.resolveLatest({ fresh: true });
-    expect((await after)?.id).toBe(1000);
+    expect((await next)?.id).toBe(501);
   });
 });

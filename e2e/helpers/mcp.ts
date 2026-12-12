@@ -116,7 +116,7 @@ export class McpProcess {
   private request(
     method: string,
     params: Record<string, unknown> = {},
-    options: { concurrent?: boolean; onId?: (id: number) => void } = {},
+    options: { concurrent?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     if (this.inFlight > 0 && options.concurrent !== true) {
       return Promise.reject(new Error("e2e MCP client allows one in-flight request"));
@@ -125,7 +125,6 @@ export class McpProcess {
 
     const id = this.nextId;
     this.nextId += 1;
-    options.onId?.(id);
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -220,37 +219,11 @@ export class McpProcess {
     return this.callToolRequest(name, args, modern, { concurrent: true });
   }
 
-  /** Starts a tools/call and exposes its JSON-RPC id for cancellation tests. */
-  startToolCall(
-    name: string,
-    args: Record<string, unknown> = {},
-    modern = false,
-  ): { id: number; result: Promise<string> } {
-    let id = -1;
-    const result = this.callToolRequest(name, args, modern, {
-      concurrent: true,
-      onId: (next) => {
-        id = next;
-      },
-    });
-    return {
-      get id() {
-        return id;
-      },
-      result,
-    } as { id: number; result: Promise<string> };
-  }
-
-  /** `notifications/cancelled` for one in-flight tools/call. */
-  cancelRequest(requestId: number, reason = "e2e_cancelled"): void {
-    this.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId, reason } });
-  }
-
   private callToolRequest(
     name: string,
     args: Record<string, unknown>,
     modern: boolean,
-    options: { concurrent?: boolean; onId?: (id: number) => void },
+    options: { concurrent?: boolean },
   ): Promise<string> {
     return this.request("tools/call", { name, arguments: args }, options).then((result) => {
       if (modern) assertComplete(result);

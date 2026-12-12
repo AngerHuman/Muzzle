@@ -5,8 +5,10 @@
  * false` without opening a socket, so the sudo gate fails closed while
  * secrets keep working.
  *
- * The function never throws: an unreachable executor is a posture fact, not
- * an error — the attestation still goes out, sudo-less.
+ * The function never throws: `probe()` reads every failure mode (missing
+ * socket, timeout, error frame, malformed frame) as `null`, so an
+ * unreachable executor is a posture fact, not an error — the attestation
+ * still goes out, sudo-less.
  */
 
 import {
@@ -52,31 +54,27 @@ export async function collectPosture(
     return { os, arch, executor: unavailableExecutor() };
   }
 
-  let candidate: ExclavePosture | null = null;
-  try {
-    const probe = await execd.probe();
-    if (probe !== null) {
-      // Map only `ExclaveExecutorPosture` fields: the probe's `profiles`
-      // list stays with the executor and never rides the attestation.
-      candidate = {
-        os,
-        arch,
-        executor: {
-          available: probe.available,
-          version: probe.version,
-          hostId: probe.hostId,
-          policyHash: probe.policyHash,
-          pinnedGrantKids: [...probe.pinnedGrantKids],
-          callerUid: probe.callerUid,
-        },
-      };
-    }
-  } catch {
-    // The posture hook runs inside HELLO/ATTEST: a throwing probe must not
-    // break the handshake, so every failure reads as "no executor".
-    candidate = null;
+  // `probe()` never throws — its contract maps every failure mode to null —
+  // so there is no defensive branch here.
+  const probe = await execd.probe();
+  if (probe === null) {
+    return { os, arch, executor: unavailableExecutor() };
   }
 
-  if (candidate !== null && isValidPosture(candidate)) return candidate;
+  // Map only `ExclaveExecutorPosture` fields: the probe's `profiles` list
+  // stays with the executor and never rides the attestation.
+  const posture: ExclavePosture = {
+    os,
+    arch,
+    executor: {
+      available: probe.available,
+      version: probe.version,
+      hostId: probe.hostId,
+      policyHash: probe.policyHash,
+      pinnedGrantKids: [...probe.pinnedGrantKids],
+      callerUid: probe.callerUid,
+    },
+  };
+  if (isValidPosture(posture)) return posture;
   return { os, arch, executor: unavailableExecutor() };
 }
