@@ -32,9 +32,10 @@ import { verifyGrant } from "./verify";
 /**
  * The v1 execution half of the sudo gate (Phase 2 plan §4.2). `prepare` is
  * the read-only pre-flight (fixed-PATH resolution, root-owned binary check,
- * streaming sha256, caller-writable cwd check, argv limits, policy match);
- * `exec` is the verified spawn (re-check the binary, spend the jti, clean
- * env, timeout SIGTERM -> SIGKILL, capped reads with draining); `cancel` and
+ * caller-writable cwd check, argv limits, policy match, streaming sha256 —
+ * last and single-flighted, so denied requests never hash); `exec` is the
+ * verified spawn (re-check the binary, spend the jti, clean env, timeout
+ * SIGTERM -> SIGKILL, capped reads with draining); `cancel` and
  * `shutdown` kill process trees.
  *
  * Isolation is `systemd-run --scope` when the option AND the config enable
@@ -286,6 +287,12 @@ export class Executor {
   private readonly active = new Map<string, InFlightEntry>();
   private readonly pending = new Set<Promise<unknown>>();
   private shutdownPromise: Promise<void> | null = null;
+  /**
+   * In-flight `prepare` hashes keyed by binary (F03): a burst of prepares for
+   * the same command shares one sha256 stream instead of fanning out one
+   * stream per request.
+   */
+  private readonly preparingHashes = new Map<string, Promise<string>>();
 
   constructor(options: RunnerOptions) {
     this.config = options.config;
@@ -306,10 +313,26 @@ export class Executor {
   // --- prepare ---------------------------------------------------------------------
 
   /**
+   * Single-flight sha256 for `prepare` (F03): concurrent prepares of one
+   * binary await the same stream; the entry is dropped when the hash
+   * settles, so a later prepare always re-hashes a possibly swapped file.
+   */
+  private hashForPrepare(execPath: string): Promise<string> {
+    const inflight = this.preparingHashes.get(execPath);
+    if (inflight !== undefined) return inflight;
+    const hash = sha256File(execPath).finally(() => {
+      this.preparingHashes.delete(execPath);
+    });
+    this.preparingHashes.set(execPath, hash);
+    return hash;
+  }
+
+  /**
    * Read-only pre-flight (§3.2): fixed-PATH resolution, root-owned binary
-   * check, streaming sha256, caller-writable cwd check, argv limits and the
-   * policy match. Never audits — a refused prepare is not worth a journald
-   * line, and a successful one writes nothing.
+   * check, caller-writable cwd check, argv limits, the policy match, and —
+   * only for a request that survives every cheap check — the streaming
+   * sha256 (single-flighted per binary). Never audits: a refused prepare is
+   * not worth a journald line, and a successful one writes nothing.
    */
   async prepare(
     request: { command: string; args?: string[]; cwd?: string; profile?: string },
@@ -366,8 +389,6 @@ export class Executor {
     // spent (residual root-writer TOCTOU and the fd-exec TODO: see
     // `assertRootOwnedPathChain`).
     assertRootOwnedPathChain(execPath);
-
-    const binarySha256 = await sha256File(execPath);
 
     let cwd: string;
     let cwdStats: Stats;
@@ -432,6 +453,11 @@ export class Executor {
         ...(request.profile === undefined ? {} : { profile: request.profile }),
       });
     }
+
+    // The hash is the most expensive step, so it runs last: a request that
+    // fails any cheap check above never streams the binary (F03). Concurrent
+    // prepares of the same command share one hash (see `hashForPrepare`).
+    const binarySha256 = await this.hashForPrepare(execPath);
 
     return {
       hostId: this.config.hostId,
