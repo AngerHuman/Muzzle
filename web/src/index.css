@@ -3852,8 +3852,8 @@ code {
 
 /* --- Sudo requests panel ---------------------------------------------------
    Everything here is scoped to the sudo table's own classes so nothing
-   reaches the ops table or the detail dialog. The LogsPage tabs that host
-   this panel arrive in a later wave; these classes stand alone. */
+   reaches the ops table or the detail dialog. The LogsPage «Ops | Sudo»
+   tab switcher hosts this panel; the classes stay scoped to it. */
 
 /* Commands run long; the badge clips and the title carries the full text. */
 .sudo-table .col-command {

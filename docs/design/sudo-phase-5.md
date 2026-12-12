@@ -20,8 +20,21 @@
 ## 1. Файлы и структура E2E (`e2e/`)
 
 - **`e2e/helpers/execd.ts`** (новый хелпер):
-  - `InProcessExecd` (для non-root CI): поднимает `startExecdServer` на временном UDS `/tmp/muzzle-e2e-*/exec.sock` с временными `executor.json`, `grant-keys.json`, `sudo-policy.json`, `jti.db` и реальным `SO_PEERCRED` текущего UID (проверка `st_uid === 0` ослабляется только через DI-опцию в TS-вызове, недоступную в CLI/compiled бинаре).
-  - `RealRootExecd` (для Linux root VM/CI): `RealRootExecd.available()` проверяет `process.platform === "linux"` и `sudo -n true` (или `process.geteuid() === 0`); собирает `bun run build:execd`, раскладывает реальные `0644 root:root` конфиги и `0600 root:root` `jti.db`, запускает скомпилированный `muzzle-execd` как root с отдельной группой/UID.
+  - `rootAvailable()` — гейт root-уровня: `process.platform === "linux"` +
+    существующий `/run/systemd/system` + `sudo -n true`. Root-профили
+    (`runAsUid: 0`) отказывают без systemd scope
+    (`requireSystemdScopeForRoot`), поэтому хост без настоящего systemd
+    скипает suite, а не роняет его.
+  - `RootExecd` (Linux root VM/CI): `RootExecd.start(...)` берёт
+    `dist/muzzle-execd` (собирает `bun run build:execd`, если бинаря нет),
+    раскладывает реальные `0644 root:root` конфиги и `0700` state-каталог с
+    `jti.db`, ставит `socketGroup` на группу тест-пользователя (демон чвоунит
+    сокет) и запускает скомпилированный `muzzle-execd` как root через
+    `sudo -n`; `restart()` перезапускает тот же каталог — jti-защита должна
+    пережить рестарт. Тестовых бэкдоров в бинаре нет: тест-процесс только
+    оркестрирует файлы и процесс.
+  - `readServerSigningKey` / `signTestGrant` — гранты подписываются настоящим
+    ключом Hub, теми же байтами, что и `server/.../signing.ts`.
 - **`e2e/sudo.e2e.ts`** (новый файл, переписанная матрица из `5b0672f/e2e/sudo.e2e.ts` под Variant 4).
 - **`package.json:34`:** расширить `"test:e2e": "bun test ./e2e/binary.e2e.ts ./e2e/sudo.e2e.ts"` (входит в `bun run verify`).
 
@@ -37,7 +50,7 @@
    - `PATCH /api/exclaves/:id/sudo { enabled: true }` → `409 Conflict`.
    - Вызов MCP `sudo_exec` (на Linux) → `sudo_disabled`/`execd_unavailable`; на macOS `tools/list` вообще не содержит `sudo_exec`.
    - `list_secrets`, `get_plain_secret`, `inject_secret` работают без регрессии.
-2. **A2. Полный цикл v1 auto-approve (`InProcessExecd` + реальный `server/` + скомпилированный `clients/basic`):**
+2. **A2. Полный цикл v1 auto-approve (`RootExecd` + реальный `server/` + скомпилированный `clients/basic`):**
    - `clients/basic` с `MUZZLE_EXECD_SOCKET` → `Attest.posture` сообщает `hostId`, `policyHash`, `pinnedGrantKids`, `callerUid`.
    - При `sudo_enabled = 0` → `sudo_exec` отклоняется (`sudo_disabled`).
    - Оператор включает `PATCH /api/exclaves/:id/sudo { enabled: true, allowedBins: ["echo", "sleep"] }` → после реконнекта `Ready.sudoEnabled === true`.
@@ -63,7 +76,7 @@
 
 ### Уровень B — Real-root Linux VM / Privileged CI (обязательный pre-release gate)
 
-Запускается с настоящим скомпилированным `muzzle-execd` под `root` (`test.skipIf(!RealRootExecd.available())` в обычной среде, **обязателен без skip** в выделенной Linux/systemd VM или GitHub Actions Linux runner с `sudo` перед релизом):
+Запускается с настоящим скомпилированным `muzzle-execd` под `root` (`rootAvailable() ? describe : describe.skip` в обычной среде, **обязателен без skip** в выделенной Linux/systemd VM или GitHub Actions Linux runner с `sudo` перед релизом):
 
 1. **B1. Реальный `SO_PEERCRED`:** подключение от UID, который входит в группу
    `muzzle-sudo` (проходит файловые права на `0750`/`0660`), но отсутствует в
@@ -79,7 +92,7 @@
 
 ## 3. Порядок шагов с зелёными чекпоинтами
 
-- **Шаг 5.1:** реализовать `e2e/helpers/execd.ts` (`InProcessExecd` + `RealRootExecd`) и Уровень A (`A1`–`A6`) в `e2e/sudo.e2e.ts`.
+- **Шаг 5.1:** реализовать `e2e/helpers/execd.ts` (`rootAvailable()` + `RootExecd`) и Уровень A (`A1`–`A6`) в `e2e/sudo.e2e.ts`.
   - **Чекпоинт 5.1:** `bun test ./e2e/sudo.e2e.ts` (Уровень A зелёный, Уровень B корректно skipped без root).
 - **Шаг 5.2:** добавить Уровень B (`B1`–`B5`) и прогнать его в Linux VM / systemd-контейнере с реальным `root`.
   - **Чекпоинт 5.2:** 100% pass `A1`–`A6` + `B1`–`B5` на Linux с `systemd`.

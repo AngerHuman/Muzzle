@@ -1,7 +1,7 @@
 # Sudo Gate v2 — дизайн (Variant 4: Host Root Executor + Signed One-Shot Grants)
 
 **Статус:** Design doc (база `main@6ba1e13`, ветка `feat/sudo-gate-v2`).  
-**Связанные решения:** мультиплексор на паузе (`feat/mcp-multiplexer`, см. `docs/design/mcp-multiplexer-HOLD.md`). Sudo Gate **не опирается** на шаринг сессии между MCP-инстансами.
+**Связанные решения:** мультиплексор на паузе (`feat/mcp-multiplexer`). Sudo Gate **не опирается** на шаринг сессии между MCP-инстансами.
 
 ---
 
@@ -328,10 +328,11 @@ signingInput = "muzzle-sudo-grant-v1\0" || ascii(payloadB64)
 1. **Не ссылаться на `docs/protocol-v1.md`.** Он описывает удалённый v1-wire;
    нормативный источник — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
    До sudo-доков на `protocol-v1.md` нужен баннер «historical».
-2. **Первый абзац sudo-доки — status:** sudo не реализован,
-   `Ready.sudoEnabled=false`, `Attest.posture` игнорируется, `onEventAck`
-   не подключён, `Event.build`/`sudo.*` отсутствуют (с file:line). Иначе дока
-   читается как описание существующего.
+2. **Первый абзац sudo-доки — status.** Закрыто: Фазы 0–5 реализованы и
+   фаза-доки несут «РЕАЛИЗОВАНО» — `Ready.sudoEnabled` вычисляется из
+   `sudo_enabled` + elevating posture, `Attest.posture` сохраняется в
+   `onAttest` и питает `sudo.status`/rotation-status, `onEventAck`
+   подключён, `Event`/`EventAck` и `sudo.*` в проводке.
 3. **Ошибки:** `ErrorMessage` имеет обязательный `retryable`; добавить
    `overloaded` и sudo-коды; close-коды брать из
    `packages/wire/src/close.ts:12-24`, а не из старых таблиц.

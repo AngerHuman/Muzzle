@@ -197,7 +197,7 @@
     - Гейт `evaluateSudoGate`.
     - Определить `idemKey = idempotencyKey ?? params.requestId ?? null`.
     - Если `idemKey !== null` и строка `(exclaveId, idemKey)` уже существует:
-      - сравнить `(host_id, caller_uid, exec_path, binary_sha256, args_json, cwd)`; несовпадение → `bad_request { reason: "idempotency_mismatch" }`;
+      - сравнить `(host_id, caller_uid, exec_path, binary_sha256, args_json, cwd, profile)`; несовпадение → `bad_request { reason: "idempotency_mismatch" }`;
       - совпадение + `status === "approved"` + `grant_payload_b64 !== null` + `reported_at === null` + `now < grant_expires_at` → вернуть **тот же** `{ status: "approved", requestId, grant: { payloadB64, sigB64 }, timeoutMs, grantExpiresAt }` (без нового `jti`);
       - совпадение, но grant уже истёк/стёрт/использован → `sudo_expired { reason: "grant_expired", requestId }` (не минтить второй `jti`!).
     - Иначе (новый запрос в v1 `always`):
