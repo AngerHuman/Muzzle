@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ExclavePosture } from "@muzzle/protocol";
+import type { SudoPublicKeyInfo } from "@muzzle/protocol/admin";
 import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
 import { MESSAGE_TYPE } from "@muzzle/wire";
-import { type SudoPublicKeyInfo, verifyGrantSignature } from "../src/features/sudo";
+import { verifyGrantSignature } from "../src/features/sudo";
 import {
   closeTrackedConnections,
   type ErrFrame,

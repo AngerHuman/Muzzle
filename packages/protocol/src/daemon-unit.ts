@@ -82,17 +82,32 @@ export interface ExecdGrantKey {
   pubPem: string;
 }
 
+export interface GrantKeysJsonOptions {
+  /**
+   * Append the trailing newline of the on-disk file format (default `true`).
+   * REST callers (`GET /api/sudo/signing-keys` → `grantKeysJson`) pass
+   * `false`: the public field carries the JSON without the newline, and a
+   * refactor that lets the `\n` leak into the REST payload breaks the
+   * characterization test, not the operators.
+   */
+  trailingNewline?: boolean;
+}
+
 /**
  * `/etc/muzzle/grant-keys.json`. Order is preserved so an operator can keep
  * `[old, new]` during the two-step rotation; comments are impossible in JSON,
  * so the README carries the explanation.
  */
-export function grantKeysJson(keys: readonly ExecdGrantKey[]): string {
+export function grantKeysJson(
+  keys: readonly ExecdGrantKey[],
+  options: GrantKeysJsonOptions = {},
+): string {
   const payload = {
     v: 1,
     keys: keys.map((key) => ({ kid: key.kid, alg: key.alg, pubPem: key.pubPem })),
   };
-  return `${JSON.stringify(payload, null, 2)}\n`;
+  const json = JSON.stringify(payload, null, 2);
+  return options.trailingNewline === false ? json : `${json}\n`;
 }
 
 export interface ExecdExecutorConfigOptions {
