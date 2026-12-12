@@ -273,12 +273,18 @@ export function loadConfig(
     sourceTimeoutMs: overrides.sourceTimeoutMs ?? positiveInt(env.MUZZLE_SOURCE_TIMEOUT_MS, 15_000),
     sourceOutputCapBytes:
       overrides.sourceOutputCapBytes ?? positiveInt(env.MUZZLE_SOURCE_OUTPUT_CAP, 4_194_304),
-    sudoSigningKeyPath: overrides.sudoSigningKeyPath ?? env.MUZZLE_SUDO_SIGNING_KEY_PATH?.trim(),
-    sudoSigningPubPath: overrides.sudoSigningPubPath ?? env.MUZZLE_SUDO_SIGNING_PUB_PATH?.trim(),
+    // `|| undefined`: a whitespace-only env value trims to `""`, which must
+    // read as "not set" (the Boolean() pairing checks treat `""` as set).
+    sudoSigningKeyPath:
+      overrides.sudoSigningKeyPath ?? (env.MUZZLE_SUDO_SIGNING_KEY_PATH?.trim() || undefined),
+    sudoSigningPubPath:
+      overrides.sudoSigningPubPath ?? (env.MUZZLE_SUDO_SIGNING_PUB_PATH?.trim() || undefined),
     sudoSigningKeyNextPath:
-      overrides.sudoSigningKeyNextPath ?? env.MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH?.trim(),
+      overrides.sudoSigningKeyNextPath ??
+      (env.MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH?.trim() || undefined),
     sudoSigningPubNextPath:
-      overrides.sudoSigningPubNextPath ?? env.MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH?.trim(),
+      overrides.sudoSigningPubNextPath ??
+      (env.MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH?.trim() || undefined),
     sudoSigningAlg: overrides.sudoSigningAlg ?? sudoAlgEnv(env.MUZZLE_SUDO_SIGNING_ALG),
     sudoGrantTtlSec:
       overrides.sudoGrantTtlSec ??

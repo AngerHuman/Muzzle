@@ -257,6 +257,22 @@ describe("configuration", () => {
     expect(loadConfig({ sudoSigningAlg: "ml-dsa-65" }, {}).sudoSigningAlg).toBe("ml-dsa-65");
   });
 
+  test("a whitespace-only sudo signing path env reads as unset, not as an empty string", () => {
+    const config = loadConfig(
+      {},
+      {
+        MUZZLE_SUDO_SIGNING_KEY_PATH: "   ",
+        MUZZLE_SUDO_SIGNING_PUB_PATH: "\t",
+        MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH: " ",
+        MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH: "",
+      },
+    );
+    expect(config.sudoSigningKeyPath).toBeUndefined();
+    expect(config.sudoSigningPubPath).toBeUndefined();
+    expect(config.sudoSigningKeyNextPath).toBeUndefined();
+    expect(config.sudoSigningPubNextPath).toBeUndefined();
+  });
+
   test("an unknown sudo signing algorithm falls back to ed25519 with a warning", () => {
     const warnings: string[] = [];
     const originalWarn = console.warn;
