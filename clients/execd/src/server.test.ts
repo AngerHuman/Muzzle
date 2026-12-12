@@ -604,7 +604,7 @@ describe("execd UDS server", () => {
     expect(existsSync(socketPath)).toBe(false);
   });
 
-  test("caps accepted connections at config.maxConnections", async () => {
+  test("caps admitted connections at config.maxConnections", async () => {
     if (!linux) return;
     const socketPath = tempSocket();
     const server = await startExecdServer(
@@ -624,15 +624,53 @@ describe("execd UDS server", () => {
 
     const first = await open(socketPath);
     const second = await open(socketPath);
-    // The second connect completes at the kernel backlog but is NOT accepted
-    // while the one slot is busy: the server tracks exactly one connection,
-    // and the accepted one still serves.
+    // The second connect is accepted but NOT admitted while the one slot is
+    // busy (F23): the server counts exactly one admitted connection, and the
+    // admitted one still serves.
     for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
     expect(server.connectionCount).toBe(1);
     const probe = await request(first, { id: 30, op: "probe", params: {} });
     expect(probe.frame).toMatchObject({ id: 30, ok: true });
     expect(server.connectionCount).toBe(1);
     second.destroy();
+  });
+
+  test("an over-cap connection is answered with executor_busy, not dropped (F23)", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    const server = await startExecdServer(
+      {
+        config: config({ maxConnections: 1 }),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+      },
+    );
+    servers.push(server);
+
+    const holder = await open(socketPath);
+    // Determinism: wait until the holder is attached and counted before the
+    // second connect decides its own admission.
+    for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(1);
+
+    const extra = await open(socketPath);
+    // The old `net.maxConnections` answered this peer with a silent EPIPE
+    // ("socket closed"); the admission cap answers it with a frame — a clear,
+    // retryable verdict the client can show.
+    const busy = await request(extra, { id: 7, op: "probe", params: {} });
+    expect(busy.frame).toMatchObject({ id: 7, ok: false, code: "executor_busy", retryable: true });
+    // The busy verdict took nothing and freed nothing: the admitted connection
+    // still serves and the cap still counts exactly one.
+    const probe = await request(holder, { id: 8, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 8, ok: true });
+    expect(server.connectionCount).toBe(1);
+    extra.destroy();
   });
 
   test("probe follows the reloaded keys and policy (F07)", async () => {
