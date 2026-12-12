@@ -205,6 +205,29 @@ describe("sudo.request op", () => {
     expect(secondResult.payloadB64).toBe(firstResult.payloadB64);
   });
 
+  test("an oversized idempotencyKey is a named bad_request, not a stored row", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler(deps);
+    const peer = makePeer();
+
+    const outcome = await handler.handle(
+      peer,
+      requestPayload({ idempotencyKey: "k".repeat(129) }),
+    );
+
+    expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
+    const frame = onlyFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("bad_request");
+    expect(frame.details).toEqual({ reason: "idempotencyKey", maxLength: 128 });
+    // Nothing was persisted: the key never reached the indexed column.
+    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
+      n: 0,
+    });
+  });
+
   test("an empty or whitespace-only idempotencyKey is no key: every request mints fresh", async () => {
     // `""` used to be a valid key: the second keyless request would replay
     // (or mismatch) against the first instead of minting its own grant.
