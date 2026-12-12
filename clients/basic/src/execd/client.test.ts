@@ -449,6 +449,45 @@ describe("createExecdClient", () => {
     await execd.close();
   });
 
+  test("a probe-visible version skew fails the next op with execd_protocol_mismatch (F17)", async () => {
+    const execd = await startFakeExecd((request, socket) => {
+      if (request.op === "probe") {
+        socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "2.5.0" }));
+      } else {
+        socket.write(okFrame(request.id, PREPARE_RESULT));
+      }
+    });
+    const client = createExecdClient({ socketPath: execd.socketPath });
+
+    // Posture: a different major reads as unavailable…
+    expect(await client.probe()).toBeNull();
+
+    // …but the op path now names the mismatch with both versions instead of
+    // drifting into a bare malformed_response.
+    let rejected: unknown;
+    try {
+      await client.prepare({ command: "true" });
+    } catch (error) {
+      rejected = error;
+    }
+    expect(rejected).toBeInstanceOf(Error);
+    expect((rejected as Error).message).toBe(
+      "muzzle: execd: execd_protocol_mismatch: daemon speaks 2.5.0, client requires 1.0.0",
+    );
+    // The mismatch is caught before any op frame rides the wire.
+    expect(execd.requests.every((request) => request.op === "probe")).toBe(true);
+    await execd.close();
+  });
+
+  test("an unparseable probe version reads as unavailable, not compatible (F17)", async () => {
+    const execd = await startFakeExecd((request, socket) => {
+      socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "nightly" }));
+    });
+    const client = createExecdClient({ socketPath: execd.socketPath });
+    expect(await client.probe()).toBeNull();
+    await execd.close();
+  });
+
   test("a malformed frame rejects with malformed_response", async () => {
     const execd = await startFakeExecd((_request, socket) => {
       socket.write("not-json\n");
