@@ -77,9 +77,7 @@ export function readRootOwnedConfigFile(path: string, enforcePermissions: boolea
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ELOOP") {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path} must be a regular file, not a symlink.`,
-      );
+      throw new ExecdStartupError(`[muzzle-execd] ${path} must be a regular file, not a symlink.`);
     }
     if (code === "ENOENT") {
       throw new ExecdStartupError(`[muzzle-execd] ${path} does not exist.`);
@@ -92,13 +90,13 @@ export function readRootOwnedConfigFile(path: string, enforcePermissions: boolea
   try {
     const stats = fstatSync(fd);
     if (!stats.isFile()) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path} must be a regular file, not a non-file.`,
-      );
+      throw new ExecdStartupError(`[muzzle-execd] ${path} must be a regular file, not a non-file.`);
     }
     if (enforcePermissions) {
       if (stats.uid !== 0) {
-        throw new ExecdStartupError(`[muzzle-execd] ${path} must be owned by root (uid ${stats.uid}).`);
+        throw new ExecdStartupError(
+          `[muzzle-execd] ${path} must be owned by root (uid ${stats.uid}).`,
+        );
       }
       if ((stats.mode & 0o022) !== 0) {
         throw new ExecdStartupError(

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import { readRootOwnedConfigFile, type ConfigLoadOptions } from "./config";
+import { type ConfigLoadOptions, readRootOwnedConfigFile } from "./config";
 
 /**
  * The local sudo policy (`/etc/muzzle/sudo-policy.json`): the hard ceiling a
