@@ -32,6 +32,12 @@ export interface SudoProfile {
   allowedCwd: string[];
   runAsUid: number;
   runAsGid: number;
+  /**
+   * Extra environment for the command. NOT for secrets (F22): the runner
+   * passes them through `--setenv=` on the systemd-run wrapper's
+   * world-readable cmdline (ps/journald), and the scope unit rejects
+   * `EnvironmentFile=`, so there is no private channel to hide values in.
+   */
   env: Record<string, string>;
   maxTimeoutMs: number;
   maxOutputBytes: number;

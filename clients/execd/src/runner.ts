@@ -254,6 +254,11 @@ export function systemdScopeArgs(
       `--working-directory=${payload.cwd}`,
       `--uid=${payload.runAsUid}`,
       `--gid=${payload.runAsGid}`,
+      // F22: this cmdline is world-readable (`ps`, journald, `systemctl
+      // show`), so `profile.env` is not for secrets — see the env
+      // construction in `runExec`. The scope unit rejects
+      // `EnvironmentFile=` ("Unknown assignment", systemd 259), so there is
+      // no 0600 side channel to hide values in.
       ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
       "--",
       payload.execPath,
@@ -756,6 +761,12 @@ export class Executor {
       }
 
       // 5-7. Clean env, spawn, timeout and capped reads.
+      // F22: `profile.env` rides to the child through `--setenv=` on the
+      // systemd path (the wrapper's cmdline is world-readable: ps, journald,
+      // `systemctl show`) and through the spawn env on the PGID path.
+      // Profile env values are therefore NOT secrets; keep tokens out of
+      // them — the scope unit rejects `EnvironmentFile=`, so a 0600 env file
+      // is not an option.
       const env: Record<string, string> = {
         PATH: FIXED_PATH,
         // `/root` is only meaningful for a root run; a non-root run gets the
