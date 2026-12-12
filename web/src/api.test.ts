@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ApiError, buildExclave, fetchHealth, probeSession, UNAUTHORIZED_EVENT } from "./api";
+import { exclave, sudoState } from "../test/fixtures";
+import {
+  ApiError,
+  buildExclave,
+  fetchHealth,
+  fetchSudoSigningKeys,
+  probeSession,
+  revokeExclaveSudo,
+  UNAUTHORIZED_EVENT,
+  updateExclaveSudo,
+} from "./api";
+import type { SudoSigningKeysResponse } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -98,5 +109,49 @@ describe("request()", () => {
     });
     expect(result.fileName).toBe("muzzle-agent.bin");
     expect(result.exclave.id).toBe("ex_9");
+  });
+});
+
+describe("sudo endpoints", () => {
+  test("updateExclaveSudo PATCHes the gate and returns the confirmed record", async () => {
+    const record = exclave({ sudo: sudoState({ enabled: true }) });
+    const calls = mockFetch(() => Response.json(record));
+    const result = await updateExclaveSudo("ex_1", { enabled: true, allowedBins: ["uname"] });
+    expect(result).toEqual(record);
+    expect(calls[0]?.url).toBe("/api/exclaves/ex_1/sudo");
+    expect(calls[0]?.init?.method).toBe("PATCH");
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ enabled: true, allowedBins: ["uname"] }));
+    expect(calls[0]?.init?.credentials).toBe("include");
+    expect(new Headers(calls[0]?.init?.headers).get("content-type")).toBe("application/json");
+  });
+
+  test("revokeExclaveSudo POSTs killInFlight (true by default) and returns the push flag", async () => {
+    const calls = mockFetch(() => Response.json({ revoked: true, pushed: true }));
+    const result = await revokeExclaveSudo("ex_1");
+    expect(result).toEqual({ revoked: true, pushed: true });
+    expect(calls[0]?.url).toBe("/api/exclaves/ex_1/sudo/revoke");
+    expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ killInFlight: true }));
+  });
+
+  test("revokeExclaveSudo forwards an explicit killInFlight=false", async () => {
+    const calls = mockFetch(() => Response.json({ revoked: true, pushed: false }));
+    const result = await revokeExclaveSudo("ex_1", false);
+    expect(result.pushed).toBe(false);
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ killInFlight: false }));
+  });
+
+  test("fetchSudoSigningKeys GETs the keys, the staged slot and grant-keys.json", async () => {
+    const payload: SudoSigningKeysResponse = {
+      active: { kid: "a1b2c3d4e5f60708", alg: "ed25519", pubPem: "PEM", spkiSha256: "ab" },
+      staged: null,
+      grantKeysJson: '{"v":1,"keys":[]}',
+    };
+    const calls = mockFetch(() => Response.json(payload));
+    const result = await fetchSudoSigningKeys();
+    expect(result).toEqual(payload);
+    expect(calls[0]?.url).toBe("/api/sudo/signing-keys");
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.credentials).toBe("include");
   });
 });

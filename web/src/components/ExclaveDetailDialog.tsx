@@ -13,6 +13,7 @@ import {
   isExclaveSession,
 } from "../shared/types";
 import { Button } from "./Button";
+import { SudoGateSection } from "./SudoGateSection";
 import { DialogShell } from "./Ui";
 
 interface Props {
@@ -232,6 +233,8 @@ export function ExclaveDetailDialog({
           </span>
         </div>
       ) : null}
+
+      <SudoGateSection exclave={exclave} />
 
       <div className="detail-sessions">
         <div className="detail-sessions__head">Session history</div>

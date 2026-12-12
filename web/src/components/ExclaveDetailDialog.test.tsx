@@ -39,7 +39,20 @@ function stubSessions(rows: ExclaveSession[]): { release: () => void } {
   });
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    if (!String(input).endsWith("/sessions")) return json({ error: "not found" }, 404);
+    const url = String(input);
+    if (url.endsWith("/api/sudo/signing-keys")) {
+      return json({
+        active: {
+          kid: "a1b2c3d4e5f60708",
+          alg: "ed25519",
+          pubPem: "-----BEGIN PUBLIC KEY-----\nkey\n-----END PUBLIC KEY-----\n",
+          spkiSha256: "a".repeat(64),
+        },
+        staged: null,
+        grantKeysJson: '{ "v": 1, "keys": [] }\n',
+      });
+    }
+    if (!url.endsWith("/sessions")) return json({ error: "not found" }, 404);
     await held;
     return json(rows);
   }) as typeof fetch;
@@ -83,6 +96,14 @@ function open(): void {
 }
 
 describe("ExclaveDetailDialog session history", () => {
+  test("renders the sudo gate section for a legacy exclave", async () => {
+    stubSessions([]);
+    mount();
+    await tick();
+    expect(document.body.textContent).toContain("Sudo gate");
+    expect(document.body.textContent).toContain("No posture reported (legacy binary)");
+    expect(document.body.textContent).toContain("Host setup (Linux / systemd)");
+  });
   test("a live session that lands mid-read survives the slower REST answer", async () => {
     installStubWebSocket();
     // The page describes the world before the event: the row it is missing is
