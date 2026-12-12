@@ -238,9 +238,15 @@ function HostSetupBlock({
   // kids and the Hub's active one is not in it.
   const pinnedKidMismatch =
     keys !== null &&
-    elevatable &&
     posture !== null &&
+    posture.executor.pinnedGrantKids.length > 0 &&
     !posture.executor.pinnedGrantKids.includes(keys.active.kid);
+
+  // A stale pin is silent on the host: every grant is refused until the key
+  // file is fixed. Never leave that warning inside a collapsed disclosure.
+  useEffect(() => {
+    if (pinnedKidMismatch) setOpen(true);
+  }, [pinnedKidMismatch]);
 
   return (
     <>
@@ -339,10 +345,15 @@ export function SudoGateSectionView({
     if (refreshBusy.current) return;
     refreshBusy.current = true;
     setRefreshing(true);
-    void Promise.resolve(deps.refresh()).finally(() => {
-      refreshBusy.current = false;
-      setRefreshing(false);
-    });
+    void Promise.resolve(deps.refresh())
+      .catch(() => {
+        // The REST fallback can fail (network/500); refresh is best-effort and
+        // must never surface as an unhandled rejection.
+      })
+      .finally(() => {
+        refreshBusy.current = false;
+        setRefreshing(false);
+      });
   };
 
   // --- allow sudo switch -----------------------------------------------------------------
@@ -482,7 +493,10 @@ export function SudoGateSectionView({
 
   // --- toggle handler ---------------------------------------------------------------------
 
-  const switchDisabled = revoked || !elevatable || toggle.pending || gone;
+  // Fail-closed blocks *enabling* on a degraded host, never disabling: an
+  // already-enabled exclave must be switchable off even if the executor
+  // disappeared in the meantime.
+  const switchDisabled = revoked || (!sudo.enabled && !elevatable) || toggle.pending || gone;
   const toggleBusy = useRef(false);
 
   const handleToggle = () => {
@@ -723,7 +737,9 @@ export function SudoGateSection({ exclave }: { exclave: ExclaveRecord }): ReactE
       revokeExclaveSudo,
       fetchSudoSigningKeys,
     }),
-    [live, exclave.id],
+    [live.patchSudo, live.isLive, live.resync, exclave.id],
   );
-  return <SudoGateSectionView exclave={exclave} deps={deps} />;
+  // Keyed by id: switching exclaves under one dialog emits a fresh component
+  // tree, so notices/errors/drafts from the previous gate cannot bleed over.
+  return <SudoGateSectionView key={exclave.id} exclave={exclave} deps={deps} />;
 }
