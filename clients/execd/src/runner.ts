@@ -486,6 +486,17 @@ export class Executor {
       });
     }
 
+    // A setuid/setgid bit on the target binary turns a non-root run into a
+    // silent escalation to the file's owner (F08). The profile's `runAsUid`
+    // is the authority, so only a non-root run refuses; a root profile gains
+    // nothing from the bit.
+    if (profile.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
+      throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
+        command,
+        execPath,
+      });
+    }
+
     // The hash is the most expensive step, so it runs last: a request that
     // fails any cheap check above never streams the binary (F03). Concurrent
     // prepares of the same command share one hash (see `hashForPrepare`).
@@ -615,6 +626,13 @@ export class Executor {
       }
       if (!binaryStats.isFile() || binaryStats.uid !== 0 || (binaryStats.mode & 0o022) !== 0) {
         throw new RunnerError("binary_unsafe", "`execPath` is no longer a safe binary.", {
+          execPath: payload.execPath,
+        });
+      }
+      // Same setuid/setgid rule as `prepare` (F08): the grant's `runAsUid`
+      // is the authority, and a non-root run must not escalate silently.
+      if (payload.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
+        throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
           execPath: payload.execPath,
         });
       }
