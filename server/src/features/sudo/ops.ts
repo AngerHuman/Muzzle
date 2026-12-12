@@ -1,5 +1,4 @@
 import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
@@ -138,12 +137,7 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         return sendOpErr(conn, opId, "server_error", CODE_MESSAGES.server_error);
       }
     },
-    oversize(conn, bytes) {
-      sendOpErr(conn, null, "bad_request", CODE_MESSAGES.bad_request, {
-        reason: "too_large",
-        maxBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-        bytes,
-      });
-    },
+    // No `oversize`: `composeExclaveOps` forwards oversize frames to the
+    // first composed handler (the vault one), which owns the frame cap.
   };
 }

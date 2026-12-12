@@ -64,8 +64,13 @@ export interface OpOutcome {
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
   handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
-  /** An oversized frame; the handler owns the error code/message. */
-  oversize(conn: Peer, bytes: number): void;
+  /**
+   * An oversized frame; the handler owns the error code/message. Optional:
+   * `composeExclaveOps` forwards it to the first composed handler only, so
+   * later handlers need not implement it (the composer answers itself when
+   * the first handler has none).
+   */
+  oversize?(conn: Peer, bytes: number): void;
 }
 
 /**
@@ -223,7 +228,7 @@ export function composeExclaveOps(
     },
     oversize(conn, bytes) {
       const [first] = handlers;
-      if (first !== undefined) {
+      if (first?.oversize !== undefined) {
         first.oversize(conn, bytes);
         return;
       }
