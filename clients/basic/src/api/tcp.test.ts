@@ -18,13 +18,12 @@ import type {
   ExclaveSessionStateChange,
 } from "../exclave/session";
 import { ApiTransportError } from ".";
-import { SudoDecisionCorrelator } from "./sudo-correlation";
 import { TcpApi } from "./tcp";
 
 /**
  * `TcpApi` against a fake `ExclaveSession`: the sudo ops, the event plane
- * (`sudo.revoke` / `sudo.decision`) and the reconnect wait, all driven by
- * emitted answers, events and state transitions instead of a real tunnel.
+ * (`sudo.revoke`) and the reconnect wait, all driven by emitted answers,
+ * events and state transitions instead of a real tunnel.
  */
 
 const CONFIG: Config = {
@@ -134,11 +133,6 @@ class FakeExclaveSession implements ExclaveSession {
     this.currentState = change.state;
     for (const callback of [...this.stateCallbacks]) callback(change);
   }
-}
-
-/** Reaches the private correlator to prove the event wiring end to end. */
-function correlatorOf(api: TcpApi): SudoDecisionCorrelator {
-  return (api as unknown as { correlator: SudoDecisionCorrelator }).correlator;
 }
 
 describe("TcpApi sudo ops", () => {
@@ -353,12 +347,11 @@ describe("TcpApi sudo ops", () => {
 });
 
 describe("TcpApi sudo event plane", () => {
-  test("a sudo.revoke event notifies listeners and rejects correlator waiters", async () => {
+  test("a sudo.revoke event notifies listeners", async () => {
     const session = new FakeExclaveSession();
     const api = new TcpApi(CONFIG, session);
     const revoked: SudoRevokeEventPayload[] = [];
     api.onSudoRevoke((event) => revoked.push(event));
-    const waiting = correlatorOf(api).wait("sr_1", 5_000);
 
     session.emitEvent({
       eventId: 1,
@@ -367,7 +360,6 @@ describe("TcpApi sudo event plane", () => {
     });
 
     expect(revoked).toEqual([{ reason: "operator_revoked", killInFlight: true }]);
-    await expect(waiting).rejects.toThrow("muzzle: sudo_revoked: operator_revoked");
   });
 
   test("onSudoRevoke unsubscribe stops delivery", async () => {
@@ -418,59 +410,18 @@ describe("TcpApi sudo event plane", () => {
     expect(calls).toBe(0);
   });
 
-  test("a sudo.decision nudge resolves the correlator waiter", async () => {
-    const session = new FakeExclaveSession();
-    const api = new TcpApi(CONFIG, session);
-    const waiting = correlatorOf(api).wait("sr_1", 5_000);
-
-    session.emitEvent({
-      eventId: 1,
-      kind: "sudo.decision",
-      payload: { requestId: "sr_1", decision: "approve" },
-    });
-
-    expect(await waiting).toEqual({ requestId: "sr_1", decision: "approve" });
-  });
-
-  test("a malformed sudo.decision nudge is ignored", async () => {
-    const session = new FakeExclaveSession();
-    const api = new TcpApi(CONFIG, session);
-    const waiting = correlatorOf(api).wait("sr_1", 5_000);
-
-    // An unknown decision value and a foreign requestId both leave the waiter.
-    session.emitEvent({
-      eventId: 1,
-      kind: "sudo.decision",
-      payload: { requestId: "sr_1", decision: "maybe" },
-    });
-    session.emitEvent({
-      eventId: 2,
-      kind: "sudo.decision",
-      payload: { requestId: "sr_2", decision: "deny" },
-    });
-    session.emitEvent({
-      eventId: 3,
-      kind: "sudo.decision",
-      payload: { requestId: "sr_1", decision: "deny" },
-    });
-
-    expect(await waiting).toEqual({ requestId: "sr_1", decision: "deny" });
-  });
-
-  test("a session drop rejects pending ops and waiters but is not a revoke", async () => {
+  test("a session drop rejects pending ops but is not a revoke", async () => {
     const session = new FakeExclaveSession();
     const api = new TcpApi(CONFIG, session);
     let revokes = 0;
     api.onSudoRevoke(() => {
       revokes += 1;
     });
-    const waiting = correlatorOf(api).wait("sr_1", 5_000);
     const pendingOp = api.get("my_token");
 
     session.emitState({ state: "backoff" });
 
     await expect(pendingOp).rejects.toThrow("muzzle: exclave session lost (state=backoff)");
-    await expect(waiting).rejects.toThrow("muzzle: exclave session lost");
     expect(revokes).toBe(0);
   });
 
