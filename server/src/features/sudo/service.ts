@@ -162,6 +162,26 @@ export function evaluateSudoGate(state: SudoGateState, command: string, nowMs: n
  * the grant blob persisted, the row broadcast as `sudo.resolved` and the expiry
  * coordinator re-armed.
  */
+/**
+ * The one "live grant" predicate (F41), shared by the idempotent replay and
+ * the `sudo.status` answer: the row is approved, unreported, unexpired and
+ * carries both blob halves. Returns the envelope that may ride back, or
+ * `null` when the grant is spent, wiped or expired.
+ */
+function liveGrant(row: SudoRequestRow, nowMs: number): SudoGrantEnvelope | null {
+  if (
+    row.status === "approved" &&
+    row.grant_payload_b64 !== null &&
+    row.grant_sig_b64 !== null &&
+    row.reported_at === null &&
+    row.grant_expires_at !== null &&
+    nowMs < Date.parse(row.grant_expires_at)
+  ) {
+    return { payloadB64: row.grant_payload_b64, sigB64: row.grant_sig_b64 };
+  }
+  return null;
+}
+
 /** Replays the stored grant of an idempotent retry, or reports why it cannot. */
 function replayExistingRequest(
   existing: SudoRequestRow,
@@ -189,22 +209,13 @@ function replayExistingRequest(
       requestId: existing.id,
     });
   }
-  if (
-    existing.status === "approved" &&
-    existing.grant_payload_b64 !== null &&
-    existing.grant_sig_b64 !== null &&
-    existing.reported_at === null &&
-    existing.grant_expires_at !== null &&
-    nowMs < Date.parse(existing.grant_expires_at)
-  ) {
+  const grant = liveGrant(existing, nowMs);
+  if (grant !== null) {
     // The same one-shot grant rides back verbatim; no new jti is minted.
     return {
       status: "approved",
       requestId: existing.id,
-      grant: {
-        payloadB64: existing.grant_payload_b64,
-        sigB64: existing.grant_sig_b64,
-      },
+      grant,
       timeoutMs: existing.timeout_ms,
       grantExpiresAt: existing.grant_expires_at,
     };
@@ -406,7 +417,8 @@ export function handleSudoStatus(
     });
   }
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   if (
     row.grant_payload_b64 !== null &&
     row.grant_expires_at !== null &&
@@ -420,15 +432,7 @@ export function handleSudoStatus(
   return {
     requestId: row.id,
     status: row.status,
-    grant:
-      row.status === "approved" &&
-      row.grant_payload_b64 !== null &&
-      row.grant_sig_b64 !== null &&
-      row.reported_at === null &&
-      row.grant_expires_at !== null &&
-      Date.parse(row.grant_expires_at) > Date.now()
-        ? { payloadB64: row.grant_payload_b64, sigB64: row.grant_sig_b64 }
-        : null,
+    grant: liveGrant(row, nowMs),
     timeoutMs: row.timeout_ms,
     grantExpiresAt: row.grant_expires_at,
     expiresAt: row.expires_at,
