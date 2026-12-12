@@ -125,4 +125,28 @@ describe("createExpiryCoordinator", () => {
     expect(mustGetRow(db, "sr_future").grant_payload_b64).toBe("blob-payload");
     coordinator.stop();
   });
+
+  test("a deadline beyond the 32-bit timer range is clamped, not overflowed", async () => {
+    const db = openDatabase(":memory:");
+    // 30 days out: past setTimeout's 2^31-1 ms (~24.8 days) range.
+    const far = new Date(NOW.getTime() + 30 * 24 * 60 * 60 * 1000);
+    insertApprovedRequest(db, "sr_far", far.toISOString());
+    let nowMs = NOW.getTime();
+    const coordinator = createExpiryCoordinator({
+      db,
+      now: () => new Date(nowMs),
+    });
+
+    coordinator.arm();
+
+    // Without the clamp the overflowing timer fires immediately (Bun sets it
+    // to 1 ms) and re-arms in a hot loop; jumping the clock past the deadline
+    // then proves how many arms ran — the clamped timer waits its ~24.8 days,
+    // so nothing fires and nothing sweeps.
+    nowMs = far.getTime() + 1;
+    await Bun.sleep(20);
+    expect(mustGetRow(db, "sr_far").grant_payload_b64).toBe("blob-payload");
+
+    coordinator.stop();
+  });
 });
