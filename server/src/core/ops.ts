@@ -82,8 +82,13 @@ export interface ExclaveEventPort {
   sendEvent(exclaveId: string, kind: string, payload: unknown): number | null;
 }
 
-/** Messages for the errors the composer itself raises; sub-handlers own their own texts. */
-const COMPOSE_ERROR_MESSAGES = {
+/**
+ * The single copy of the shared ops error texts: the composer raises them
+ * itself and the feature handlers reuse them, so the wire wording cannot
+ * drift between copies. Vault-specific codes (not_found, upstream_*, …)
+ * stay in the vault handler's own table.
+ */
+export const COMPOSE_ERROR_MESSAGES = {
   unknown_op: "Unknown operation.",
   bad_request: "Malformed operation request.",
   rate_limited: "Operation rate limit exceeded.",

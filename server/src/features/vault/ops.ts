@@ -26,6 +26,7 @@ import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
 import {
   buildOpsLimits,
+  COMPOSE_ERROR_MESSAGES,
   EXCLAVE_PROTOCOL_VERSION,
   parseOpId,
   sendOpsError,
@@ -71,15 +72,14 @@ export const OPS_ERROR_CODES = [
 type OpErrorCode = (typeof OPS_ERROR_CODES)[number];
 
 const CODE_MESSAGES: Record<OpErrorCode, string> = {
-  unknown_op: "Unknown operation.",
-  bad_request: "Malformed operation request.",
+  // The shared codes (unknown_op/bad_request/rate_limited/server_error) come
+  // from the single copy in `core/ops`; only the vault-specific texts live here.
+  ...COMPOSE_ERROR_MESSAGES,
   not_found: "Secret not found.",
   mode_forbidden: "Secret mode is disabled for this key.",
   bin_not_allowed: "Command is not allowed for this secret.",
   secret_pending: "Secret is pending metadata from its external source.",
   busy: "Too many concurrent operations.",
-  rate_limited: "Operation rate limit exceeded.",
-  server_error: "Internal server error.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
