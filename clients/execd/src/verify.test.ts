@@ -276,7 +276,7 @@ describe("verifyGrant", () => {
     expect(denyAll.code).toBe("policy_denied");
   });
 
-  test("the local profile is a hard ceiling (argv, runAs, caps)", () => {
+  test("the local profile is a hard ceiling (argv, runAs)", () => {
     const keys = makeKeys();
     const wrongArgv = verifyGrant(
       input(keys, sign(payload({ kid: keys.kid, argv: ["push"] }), keys.privateKey)),
@@ -291,24 +291,6 @@ describe("verifyGrant", () => {
     expect(wrongUid.ok).toBe(false);
     if (wrongUid.ok) throw new Error("expected refusal");
     expect(wrongUid.code).toBe("policy_denied");
-
-    const longTimeout = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, timeoutMs: 120_000 }), keys.privateKey), {
-        policy: policy({ profiles: [profile({ maxTimeoutMs: 30_000 })] }),
-      }),
-    );
-    expect(longTimeout.ok).toBe(false);
-    if (longTimeout.ok) throw new Error("expected refusal");
-    expect(longTimeout.code).toBe("policy_denied");
-
-    const bigOutput = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, maxOutputBytes: 1_048_576 }), keys.privateKey), {
-        policy: policy({ profiles: [profile({ maxOutputBytes: 262_144 })] }),
-      }),
-    );
-    expect(bigOutput.ok).toBe(false);
-    if (bigOutput.ok) throw new Error("expected refusal");
-    expect(bigOutput.code).toBe("policy_denied");
   });
 
   test("a named profile must exist and match", () => {

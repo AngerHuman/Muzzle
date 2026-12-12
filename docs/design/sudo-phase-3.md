@@ -1,10 +1,10 @@
 # Sudo Gate v2 — План Фазы 3 (Клиент `clients/basic/`: UDS-клиент, Posture, `TcpApi`, `SudoExecTool`)
 
-> **Status (на базе `main@6ba1e13`):** клиентская часть sudo **не реализована**. В `main@6ba1e13` `clients/basic/src/index.ts:41-45` регистрирует только 3 инструмента секретов, `clients/basic/src/channel/assemble.ts:199-261` не пробрасывает `onEvent`/`sudoEnabled`, а `clients/basic/src/api/tcp.ts` не знает методов `sudo.*`. Этот документ описывает **план Фазы 3**, выполняемой **после Фаз 0, 1 и 2** (`sudo-phase-0.md`, `sudo-phase-1.md`, `sudo-phase-2.md`). Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status (база `feat/sudo-gate-v2` после Фаз 0–2):** Фаза 0 уже пробросила ленивый `identity.posture`, `onEvent` и `sudoEnabled()` в `clients/basic/src/channel/assemble.ts`; Фаза 2 реализовала `muzzle-execd` и перенесла UDS-контракт в `@muzzle/protocol/execd`. Клиентская часть sudo (`execd`-клиент, posture, `TcpApi.sudo.*`, `SudoExecTool`) **не реализована** — это и есть Фаза 3. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–2 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  
-**Границы Фазы 3:** только `clients/basic/` (и чтение `@muzzle/protocol/sudo`). Без изменений в `server/` и `web/`.
+**Границы Фазы 3:** только `clients/basic/` (и чтение `@muzzle/protocol/sudo` + `@muzzle/protocol/execd`). Без изменений в `server/` и `web/`, кроме уже landed P0-фикса в `clients/execd/src/verify.ts` (см. шаг 3.0).
 
 ---
 
@@ -32,25 +32,26 @@
 ```ts
 export interface ExecdClient {
   probe(): Promise<ExecdProbeResult | null>;
-  prepare(input: ExecdPrepareInput, signal?: AbortSignal): Promise<ExecdPrepareResult>;
+  prepare(input: ExecdPrepareParams, signal?: AbortSignal): Promise<ExecdPrepareResult>;
   exec(grant: SudoGrantEnvelope, timeoutMs: number, signal?: AbortSignal): Promise<ExecdExecResult>;
   cancel(jti: string, reason?: string): Promise<boolean>;
 }
 ```
 
-- **Framing:** NDJSON через существующий `LineSplitter` (`clients/basic/src/framing.ts`), лимит ответа `MAX_UDS_RESPONSE_BYTES = 4 MiB` (совпадает с writer cap в Фазе 2; дефолтные 2 MiB слишком малы).
+- **Контракт:** типы и константы — только из `@muzzle/protocol/execd` (`ExecdPrepareParams`, `ExecdProbeResult`, `ExecdExecResult`, `EXECD_ERROR_CODES`, `MAX_UDS_RESPONSE_BYTES`). Локальных копий не заводить.
+- **Framing:** NDJSON через существующий `readLines(stream, { maxBytes })` (`clients/basic/src/framing.ts`); лимит ответа `MAX_UDS_RESPONSE_BYTES = 4 MiB` (совпадает с writer cap в Фазе 2).
 - **Таймауты:** `probe`/`prepare`/`cancel` — `5_000 ms`; `exec` — `timeoutMs + 15_000 ms` (запас на `SIGTERM → 3s → SIGKILL` в `muzzle-execd`).
 - **Ошибки сокета:**
   - `probe()` при `ENOENT`/`ECONNREFUSED`/`EACCES`/таймауте возвращает `null` (не бросает).
   - `prepare()`/`exec()` при недоступном сокете бросают `muzzle: execd_unavailable: host executor is not reachable at <path>`.
   - Ошибки протокола UDS (`policy_denied`, `binary_changed`, `grant_replayed`, `grant_expired`, `executor_busy`, …) рендерятся единообразно: `muzzle: execd: <code>: <message>`.
-- **Отмена (`signal` в `exec`):** при `signal.addEventListener("abort", ...)` клиент шлёт `cancel(jti)` по отдельному короткому UDS-соединению (не рвёт основной сокет до прихода финального ответа/EOF, но имеет страховочный таймер `KILL_GRACE_MS + 2s`).
+- **Отмена (`signal` в `exec`):** при `signal.addEventListener("abort", ...)` клиент шлёт `cancel(jti)` по отдельному короткому UDS-соединению (не рвёт основной сокет до прихода финального ответа/EOF). Страховочный таймер `KILL_GRACE_MS + 2_000 = 5_000 ms`: если после `abort` ответа нет — уничтожить основной сокет, чтобы не подвесить MCP `tools/call`/shutdown на EOF `stdin`.
 
 ### 1.3. `clients/basic/src/exclave/posture.ts` (+ `posture.test.ts`)
 
 - Функция `collectPosture(execd: ExecdClient, platform = process.platform, arch = process.arch): Promise<ExclavePosture>`:
   - На не-Linux: сразу возвращает `{ os, arch, executor: { available: false, version: null, hostId: null, policyHash: null, pinnedGrantKids: [], callerUid: null } }` без обращения к UDS.
-  - На Linux: вызывает `await execd.probe()`. Если `null` или не прошло `isValidPosture` — возвращает `executor.available = false`.
+  - На Linux: вызывает `await execd.probe()`. Если `null` или не прошло `isValidPosture` — возвращает `executor.available = false`. Поле `profiles` из `ExecdProbeResult` в `ExclavePosture` **не попадает**: маппить только `available/version/hostId/policyHash/pinnedGrantKids/callerUid`.
   - Валидируется через `isValidPosture` из `@muzzle/protocol/sudo` до отправки в `Attest.posture`.
 - Передаётся в `createExclaveSession({ ..., identity: { posture: () => collectPosture(execd) } })` (ленивый хук из Фазы 0 Шаг 0.4), поэтому после `SIGHUP` (ротация `grant-keys.json` или смена `sudo-policy.json`) и реконнекта Hub получает свежие `pinnedGrantKids` и `policyHash`.
 
@@ -67,6 +68,8 @@ export interface ExecdClient {
   abstract sudoReport(params: SudoReportParams): Promise<void>;
   abstract onSudoRevoke(listener: (event: SudoRevokeEventPayload) => void): () => void;
   abstract sudoEnabled(): boolean;
+  /** Resolves true once the session is `ready` again (Phase 0 hook), false on timeout/abort. */
+  abstract waitForReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
   ```
 - **`clients/basic/src/api/sudo-correlation.ts`:** порт `SudoDecisionCorrelator` из `5b0672f` с обновлением типа на `SudoDecisionEventPayload` (`{ requestId, decision }`, **без гранта** — каркас готов под будущий TODO `approve`, в v1 auto-approve не активируется, но покрывается unit-тестами).
 - **`clients/basic/src/api/tcp.ts`:**
@@ -75,7 +78,7 @@ export interface ExecdClient {
     - `event.kind === "sudo.revoke"`: валидировать `{ reason, killInFlight }`, отклонить ожидающих в корреляторе и оповестить всех `revokeListeners`.
     - `event.kind === "sudo.decision"`: валидировать `{ requestId, decision }` и передать в `SudoDecisionCorrelator.resolve(...)` (резерв под TODO `approve`).
     - Неизвестные `event.kind` молча игнорируются (deny-by-default).
-  - При `session.onStateChange` (переход из `"ready"`): `rejectAll(...)` и уведомление `revokeListeners` о `session_lost` (как в `5b0672f` — fail-closed до `exec`, но уже запущенная в `muzzle-execd` команда управляется политикой отмены в `SudoExecTool`).
+  - При `session.onStateChange` (переход из `"ready"`): `rejectAll(...)` и `correlator.rejectAll("session_lost")`. **Не** уведомлять `revokeListeners` и **не** инкрементировать `revokeEpoch`: транзиентный разрыв не является revoke и не должен срывать `sudo.status` recovery. Уже запущенная в `muzzle-execd` команда управляется таймаутом/`cancel`.
   - `sudoRequest`: проверяет `capabilities.includes("sudo.request")` (per-call gate, `tcp.ts:110-113`), проверяет `session.sudoEnabled()` (быстрый локальный отказ `muzzle: sudo_disabled: sudo is not enabled for this exclave`), отправляет `OP sudo.request` с `idempotencyKey` и валидирует `SudoRequestResult`.
   - `sudoStatus`: отправляет `OP sudo.status { requestId }` и валидирует `SudoStatusResult`.
   - `sudoReport`: отправляет `OP sudo.report` (ошибки логируются в stderr и не пробрасываются поверх результата команды).
@@ -94,8 +97,9 @@ export interface ExecdClient {
   2. `epochBefore = this.revokeEpoch`.
   3. **Шаг 1 (UDS `prepare`):** `prepared = await execd.prepare({ command, args, cwd, profile }, signal)` — быстрый локальный fail-closed по `/etc/muzzle/sudo-policy.json`, плюс получение `hostId`, `callerUid`, `execPath`, `binarySha256`, нормализованного `cwd`, `profile`.
   4. **Шаг 2 (Hub `sudo.request` + recovery через `sudo.status`):**
-     - `requestId = "sr_" + crypto.randomUUID()` (он же `idempotencyKey`).
-     - Вызов `api.sudoRequest({ command: prepared.command, execPath: prepared.execPath, binarySha256: prepared.binarySha256, hostId: prepared.hostId, callerUid: prepared.callerUid, profile: prepared.profile, args: prepared.argv, cwd: prepared.cwd, reason, timeoutMs }, requestId)`.
+     - `requestId = "sr_" + crypto.randomUUID()`; он передаётся **и** в `params.requestId`, **и** как `idempotencyKey`: без `params.requestId` сервер сгенерит другой PK, и `sudoStatus(requestId)` вернёт `not_found`.
+     - `timeoutMs = Math.min(input.timeoutMs ?? prepared.maxTimeoutMs, prepared.maxTimeoutMs)` — грант всегда в пределах профиля; Hub-дефолт 60 s не должен ломать профиль с `maxTimeoutMs < 60 s`.
+     - Вызов `api.sudoRequest({ requestId, command: prepared.command, execPath: prepared.execPath, binarySha256: prepared.binarySha256, hostId: prepared.hostId, callerUid: prepared.callerUid, profile: prepared.profile, args: prepared.argv, cwd: prepared.cwd, reason, timeoutMs }, requestId)`.
      - **Recovery при разрыве связи после отправки `OP`:** если `sudoRequest` упал с потерей сессии/таймаутом (`exclave session lost` / `timed out`), инструмент ждёт переподключения сессии до `RECOVERY_WAIT_MS = 10_000` (уважая `signal` и `revokeEpoch`), затем вызывает `api.sudoStatus(requestId)`:
        - если `status === "approved"` и `grant !== null` → используем **тот же** grant (без минта нового `jti`!);
        - если `not_found` или `grant === null` → возвращаем ошибку агенту (никакого авто-повтора с новым `jti`).
@@ -130,6 +134,9 @@ export interface ExecdClient {
 
 ## 2. Порядок маленьких шагов с зелёными чекпоинтами
 
+- **Шаг 3.0 — пререквизит Phase 2 (уже landed):**
+  - `clients/execd/src/verify.ts` больше не отвергает грант, если серверный дефолт `maxOutputBytes`/`timeoutMs` больше узкого профиля: `runner.ts` применяет `min(grant, profile, config)` при спавне. Регрессионные тесты: `verify.test.ts` («narrow profile clamps…»), `runner.test.ts` (grant 1 MiB + profile 4 KiB).
+  - **Чекпоинт 3.0:** `bun test clients/execd/src/verify.test.ts clients/execd/src/runner.test.ts`.
 - **Шаг 3.1 — `clients/basic/src/execd/client.ts` + `config.ts`:**
   - Реализовать UDS-клиент (`probe`, `prepare`, `exec`, `cancel`, `AbortSignal`) и `execdSocketPath` в `config.ts`.
   - **Чекпоинт 3.1:** `bun test clients/basic/src/execd/client.test.ts clients/basic/src/config.test.ts` (тест против тестового UDS-сервера и против `clients/execd` в non-root режиме).
@@ -151,7 +158,7 @@ export interface ExecdClient {
 
 **Обязательные unit-сценарии:**
 
-- `execd/client`: `ENOENT`/`EACCES` → `probe()` возвращает `null`, `prepare()`/`exec()` дают явную ошибку `execd_unavailable`; ответ > 2.5 MiB отклоняется; `AbortSignal` шлёт `cancel(jti)`.
+- `execd/client`: `ENOENT`/`EACCES` → `probe()` возвращает `null`, `prepare()`/`exec()` дают явную ошибку `execd_unavailable`; ответ > `MAX_UDS_RESPONSE_BYTES` (4 MiB) отклоняется; `AbortSignal` шлёт `cancel(jti)`, а при отсутствии ответа за 5 s сокет уничтожается.
 - `posture`: на `darwin`/`win32` UDS не открывается и `executor.available === false`; на `linux` без сокета — `available: false`; при рабочем `probe` — валидный `ExclavePosture` с `pinnedGrantKids`/`policyHash`.
 - `SudoExecTool`:
   - Happy path v1 auto-approve (`prepare` → `sudo.request` → `exec` → `sudo.report` с `outputSha256`);

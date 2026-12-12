@@ -241,18 +241,11 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
       reason: "run_as",
     });
   }
-  const maxTimeoutMs = Math.min(profile.maxTimeoutMs, input.config.maxTimeoutMs);
-  if (payload.timeoutMs > maxTimeoutMs) {
-    return refuse("policy_denied", "Grant timeout exceeds the policy ceiling.", {
-      reason: "timeout",
-    });
-  }
-  const maxOutputBytes = Math.min(profile.maxOutputBytes, input.config.maxOutputBytes);
-  if (payload.maxOutputBytes > maxOutputBytes) {
-    return refuse("policy_denied", "Grant output cap exceeds the policy ceiling.", {
-      reason: "output",
-    });
-  }
+  // Timeout and output caps are *clamped*, not rejected: the Hub always mints
+  // its own defaults (60 s / 1 MiB), while a narrow host profile may allow
+  // less. `runner.ts` applies `min(grant, profile, config)` at spawn time, so a
+  // generous grant can only be narrowed by the local ceiling — rejecting here
+  // would make every narrow profile unusable.
 
   return { ok: true, payload, profile };
 }
