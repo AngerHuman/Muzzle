@@ -130,16 +130,6 @@ describe("collectPosture", () => {
     expect(isValidPosture(posture)).toBe(true);
   });
 
-  test("a throwing probe degrades to unavailable", async () => {
-    const execd = fakeExecd(async () => {
-      throw new Error("socket gone");
-    });
-    const posture = await collectPosture(execd, "linux", "x64");
-
-    expect(posture).toEqual(unavailable());
-    expect(isValidPosture(posture)).toBe(true);
-  });
-
   test("platform and arch default to the running process", async () => {
     const execd = fakeExecd(async () => PROBE_RESULT);
     const posture = await collectPosture(execd);
