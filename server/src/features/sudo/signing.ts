@@ -343,6 +343,17 @@ export function ensureSudoSigningKeys(config: SudoSigningConfig): SudoGrantSigne
       "Check MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH/MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH.",
     );
     staged = sudoKeyInfo(stagedPair.publicKey);
+    if (staged.kid === active.kid) {
+      // `*NextPath` pointing at the active pair would publish one identity
+      // twice: a duplicate `kid` in `publicKeys()`/`grantKeysJson()` and a
+      // rotation that promotes nothing (F19).
+      throw new Error(
+        `[muzzle-server] the staged key pair is the active pair (kid ${staged.kid}): ` +
+          `a rotation onto a duplicate kid publishes one identity twice. Point ` +
+          `MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH/MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH at a ` +
+          `freshly generated pair.`,
+      );
+    }
     keys.push(staged);
   }
 

@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ExecdErrorCode } from "@muzzle/protocol/execd";
+import { type ExecdErrorCode, encodeExecdOk, MAX_UDS_RESPONSE_BYTES } from "@muzzle/protocol/execd";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
@@ -33,8 +33,8 @@ import { type LoadedPolicy, type SudoProfile } from "./policy";
 import {
   assertRootOwnedPathChain,
   Executor,
+  type ExecutorSeams,
   RunnerError,
-  type RunnerOptions,
   systemdScopeArgs,
 } from "./runner";
 
@@ -86,8 +86,29 @@ function findTarget(candidates: string[]): Target | null {
 const echoTarget = findTarget(["echo", "env", "true"]);
 const shTarget = findTarget(["sh"]);
 
+/**
+ * A large root-owned binary for the `prepare` cost tests (F03): hashing it
+ * is slow enough to separate "hashed" from "not hashed" and one hash from
+ * two, without mocks. Hosts without one ≥ 20 MiB on the fixed PATH skip.
+ */
+const bigTarget =
+  ["dockerd", "containerd", "gh", "docker"]
+    .map((command) => findTarget([command]))
+    .find(
+      (target): target is Target =>
+        target !== null && statSync(target.execPath).size >= 20 * 1024 * 1024,
+    ) ?? null;
+
+/**
+ * A root-owned binary carrying a setuid/setgid bit (F08): where the host has
+ * none on the fixed PATH the tests skip themselves.
+ */
+const setuidTarget = findTarget(["passwd", "mount", "su"]);
+
 const testWithBinary = echoTarget === null ? test.skip : test;
 const testWithSh = shTarget === null ? test.skip : test;
+const testWithBigBinary = bigTarget === null ? test.skip : test;
+const testWithSetuid = setuidTarget === null ? test.skip : test;
 
 /**
  * True when the host can reach `spawnProcess`'s systemd branch at all (the
@@ -213,8 +234,8 @@ function setup(
   options: {
     configOverrides?: Partial<ExecdConfig>;
     policyHash?: string | null;
-    /** Test seams on the `Executor` itself (clock, systemd scope, spawn). */
-    runnerOverrides?: Partial<RunnerOptions>;
+    /** The internal spawn seam (F05); production never sets it. */
+    seams?: ExecutorSeams;
   } = {},
 ): Harness {
   const dir = tempDir();
@@ -230,14 +251,16 @@ function setup(
   };
   const jti = JtiStore.open(join(dir, "jti.db"));
   stores.push(jti);
-  const executor = new Executor({
-    config: config(options.configOverrides),
-    keys: () => keys.keys,
-    policy: () => currentPolicy,
-    jti,
-    audit,
-    ...options.runnerOverrides,
-  });
+  const executor = new Executor(
+    {
+      config: config(options.configOverrides),
+      keys: () => keys.keys,
+      policy: () => currentPolicy,
+      jti,
+      audit,
+    },
+    options.seams,
+  );
   executors.push(executor);
   return {
     keys,
@@ -465,6 +488,104 @@ describe("Executor.prepare", () => {
     );
     expect(result.argv).toHaveLength(128);
   });
+
+  testWithBigBinary("refuses a denied request before hashing the binary", async () => {
+    const target = requireTarget(bigTarget, "big binary");
+    const harness = setup([testProfile(target.execPath, "big-test")]);
+
+    // Warm the page cache so both measurements read from memory.
+    await harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+
+    const hashedStarted = Date.now();
+    await harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+    const hashedMs = Date.now() - hashedStarted;
+
+    // A request that fails the profile match must refuse WITHOUT the hash:
+    // clearly cheaper than the successful (hashing) prepare above (F03).
+    const deniedStarted = Date.now();
+    await expectRunnerError(
+      harness.executor.prepare(
+        { command: target.command, args: ["x"], profile: "other" },
+        CALLER_UID,
+      ),
+      "policy_denied",
+    );
+    const deniedMs = Date.now() - deniedStarted;
+
+    expect(deniedMs).toBeLessThan(Math.max(1, hashedMs / 2));
+  });
+
+  testWithBigBinary("single-flights concurrent prepares of one binary", async () => {
+    const target = requireTarget(bigTarget, "big binary");
+    const harness = setup([testProfile(target.execPath, "big-test")]);
+    const prepareOnce = () =>
+      harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID);
+
+    await prepareOnce(); // warm
+
+    const concurrentStarted = Date.now();
+    const [a, b] = await Promise.all([prepareOnce(), prepareOnce()]);
+    const concurrentMs = Date.now() - concurrentStarted;
+
+    const sequentialStarted = Date.now();
+    await prepareOnce();
+    await prepareOnce();
+    const sequentialMs = Date.now() - sequentialStarted;
+
+    // Both callers receive the same pinned hash ...
+    expect(a.binarySha256).toBe(b.binarySha256);
+    // ... and the pair costs one stream, not two (F03).
+    expect(concurrentMs).toBeLessThan(sequentialMs);
+  });
+});
+
+// --- setuid/setgid bits (F08) ----------------------------------------------------------------
+
+describe("setuid/setgid bits", () => {
+  testWithSetuid("a non-root profile refuses a setuid binary in prepare", async () => {
+    const target = requireTarget(setuidTarget, "setuid binary");
+    const harness = setup([testProfile(target.execPath, "setuid-test")]);
+
+    const error = await expectRunnerError(
+      harness.executor.prepare({ command: target.command, args: ["x"] }, CALLER_UID),
+      "binary_unsafe",
+    );
+    expect(error.details).toMatchObject({ execPath: target.execPath });
+  });
+
+  testWithSetuid("a root profile may keep a setuid binary", async () => {
+    const target = requireTarget(setuidTarget, "setuid binary");
+    const harness = setup([
+      testProfile(target.execPath, "setuid-root", { runAsUid: 0, runAsGid: 0 }),
+    ]);
+
+    const result = await harness.executor.prepare(
+      { command: target.command, args: ["x"] },
+      CALLER_UID,
+    );
+    expect(result.profile).toBe("setuid-root");
+  });
+
+  testWithSetuid(
+    "exec refuses the setuid binary for a non-root runAs before spending the jti",
+    async () => {
+      const target = requireTarget(setuidTarget, "setuid binary");
+      const harness = setup([testProfile(target.execPath, "setuid-test")]);
+      const envelope = signGrant(
+        grantPayload(harness.keys, {
+          execPath: target.execPath,
+          binarySha256: sha256Of(target.execPath),
+          argv: ["x"],
+        }),
+        harness.keys.privateKey,
+      );
+
+      await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+      // The refusal lands before `jti.claim`: the retry refuses identically
+      // instead of `grant_replayed`.
+      await expectRunnerError(harness.executor.exec(envelope, CALLER), "binary_unsafe");
+    },
+  );
 });
 
 // --- exec ----------------------------------------------------------------------------
@@ -664,6 +785,35 @@ describe("Executor.exec", () => {
     expect(harness.executor.inFlight).toBe(0);
   });
 
+  test("cancel during the binary re-check leaves the jti unspent and spawns nothing", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup([testProfile(target.execPath, "echo-test")]);
+    const claim = grantPayload(harness.keys, {
+      execPath: target.execPath,
+      binarySha256: sha256Of(target.execPath),
+      argv: ["hi"],
+    });
+    const envelope = signGrant(claim, harness.keys.privateKey);
+
+    // `exec` runs synchronously up to `sha256File`, so the slot exists and
+    // the cancel lands while the binary is still being hashed (F02): the
+    // entry is flagged before the spawn, the grant stays unspent.
+    const running = harness.executor.exec(envelope, CALLER);
+    expect(harness.executor.cancel(claim.jti, CALLER_UID)).toBe(true);
+
+    const result = await running;
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBeNull();
+    expect(result.signal).toBe("SIGTERM");
+    expect(harness.entries().some((entry) => entry.event === "cancelled")).toBe(true);
+
+    // The jti was never claimed: the same envelope runs instead of replaying.
+    const retry = await harness.executor.exec(envelope, CALLER);
+    expect(retry.stdout).toBe("hi\n");
+    expect(harness.executor.inFlight).toBe(0);
+  });
+
   testWithSh("a concurrent replay of an in-flight jti keeps the running slot", async () => {
     const sh = requireTarget(shTarget, "sh binary");
     const harness = setup([shTestProfile(sh.execPath)], {
@@ -739,6 +889,42 @@ describe("Executor.exec", () => {
     expect(result.outputSha256).toBe(outputSha256("\0".repeat(4_096), ""));
   });
 
+  testWithSh("shares one output budget so the frame fits the 4 MiB response cap", async () => {
+    const sh = requireTarget(shTarget, "sh binary");
+    const harness = setup([shTestProfile(sh.execPath, { maxOutputBytes: 1_048_576 })], {
+      configOverrides: { maxOutputBytes: 1_048_576 },
+    });
+    // 1 MiB of NUL bytes on EACH stream — the worst-case JSON inflation
+    // (every raw byte escapes to six chars). Pre-fix each stream kept the
+    // full 1 MiB cap, so the frame blew past 4 MiB and the caller got
+    // `too_large` AFTER the root command had already run (F15).
+    const claim = grantPayload(harness.keys, {
+      execPath: sh.execPath,
+      binarySha256: sha256Of(sh.execPath),
+      argv: ["-c", "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2"],
+      maxOutputBytes: 1_048_576,
+    });
+
+    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+
+    expect(result.exitCode).toBe(0);
+    // Both streams produced their full 1 MiB; both are cut by the budget.
+    expect(result.stdoutBytes).toBe(1_048_576);
+    expect(result.stderrBytes).toBe(1_048_576);
+    expect(result.stdoutTruncated).toBe(true);
+    expect(result.stderrTruncated).toBe(true);
+    // The retained pool is shared: together the two prefixes stay inside the
+    // frame budget ...
+    const retained =
+      Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
+    expect(retained).toBeGreaterThan(0);
+    expect(retained).toBeLessThanOrEqual(Math.floor((MAX_UDS_RESPONSE_BYTES - 8 * 1024) / 6));
+    // ... so the ok frame fits `MAX_UDS_RESPONSE_BYTES` verbatim.
+    expect(Buffer.byteLength(encodeExecdOk(1, result), "utf8")).toBeLessThanOrEqual(
+      MAX_UDS_RESPONSE_BYTES,
+    );
+  });
+
   testWithBinary("audits one compact line per exec without raw output", async () => {
     const target = requireTarget(echoTarget, "echo binary");
     const harness = setup([testProfile(target.execPath, "echo-test")]);
@@ -764,7 +950,9 @@ describe("Executor.exec", () => {
     expect(entry?.profile).toBe("echo-test");
     expect(entry?.execPath).toBe(target.execPath);
     expect(entry?.binarySha256).toBe(sha256Of(target.execPath));
-    expect(entry?.argv).toEqual(["hi"]);
+    // The raw argv stays out of the line: count + digest only (F24).
+    expect(entry?.argvCount).toBe(1);
+    expect(entry?.argvSha256).toBe(createHash("sha256").update("hi").digest("hex"));
     expect(entry?.cwd).toBe("/");
     expect(entry?.exitCode).toBe(0);
     expect(entry?.signal).toBeNull();
@@ -777,7 +965,38 @@ describe("Executor.exec", () => {
     expect(keys).not.toContain("stdout");
     expect(keys).not.toContain("stderr");
     expect(keys).not.toContain("env");
+    expect(keys).not.toContain("argv");
   });
+
+  testWithSh(
+    "shutdown during the binary re-check does not wait for the command timeout",
+    async () => {
+      const sh = requireTarget(shTarget, "sh binary");
+      const harness = setup([shTestProfile(sh.execPath)]);
+      const claim = grantPayload(harness.keys, {
+        execPath: sh.execPath,
+        binarySha256: sha256Of(sh.execPath),
+        argv: ["-c", "sleep 30"],
+        timeoutMs: 10_000,
+      });
+      const envelope = signGrant(claim, harness.keys.privateKey);
+
+      // `shutdown()` lands while `sha256File` is still streaming: pre-fix the
+      // exec spawned `sleep 30` anyway and `drain()` only settled when the
+      // SIGKILL escalation killed it (seconds later). The flag `drain()` sets
+      // must stop the exec before the spawn (F02).
+      const running = harness.executor.exec(envelope, CALLER);
+      const started = Date.now();
+      await harness.executor.shutdown();
+      const elapsed = Date.now() - started;
+
+      const result = await running;
+      expect(result.stdout).toBe("");
+      expect(result.signal).toBe("SIGTERM");
+      expect(elapsed).toBeLessThan(2_000);
+      expect(harness.executor.inFlight).toBe(0);
+    },
+  );
 
   testWithSh("shutdown kills the running tree and is idempotent", async () => {
     const sh = requireTarget(shTarget, "sh binary");
@@ -825,7 +1044,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
         [testProfile(target.execPath, "root-test", { runAsUid: 0, runAsGid: 0 })],
         {
           configOverrides: { useSystemdScope: true, requireSystemdScopeForRoot: true },
-          runnerOverrides: { useSystemdScope: true, spawn: failingSystemdRun },
+          seams: { spawn: failingSystemdRun },
         },
       );
       const claim = grantPayload(harness.keys, {
@@ -847,7 +1066,7 @@ describe("spawnProcess fallback on systemd-run failure", () => {
     const target = requireTarget(echoTarget, "echo binary");
     const harness = setup([testProfile(target.execPath, "echo-test")], {
       configOverrides: { useSystemdScope: true },
-      runnerOverrides: { useSystemdScope: true, spawn: failingSystemdRun },
+      seams: { spawn: failingSystemdRun },
     });
     const claim = grantPayload(harness.keys, {
       execPath: target.execPath,

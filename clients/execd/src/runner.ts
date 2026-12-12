@@ -12,6 +12,7 @@ import {
   type ExecdErrorCode,
   type ExecdExecResult,
   type ExecdPrepareResult,
+  MAX_UDS_RESPONSE_BYTES,
 } from "@muzzle/protocol/execd";
 import {
   SUDO_REQUEST_LIMITS,
@@ -32,9 +33,10 @@ import { verifyGrant } from "./verify";
 /**
  * The v1 execution half of the sudo gate (Phase 2 plan §4.2). `prepare` is
  * the read-only pre-flight (fixed-PATH resolution, root-owned binary check,
- * streaming sha256, caller-writable cwd check, argv limits, policy match);
- * `exec` is the verified spawn (re-check the binary, spend the jti, clean
- * env, timeout SIGTERM -> SIGKILL, capped reads with draining); `cancel` and
+ * caller-writable cwd check, argv limits, policy match, streaming sha256 —
+ * last and single-flighted, so denied requests never hash); `exec` is the
+ * verified spawn (re-check the binary, spend the jti, clean env, timeout
+ * SIGTERM -> SIGKILL, capped reads with draining); `cancel` and
  * `shutdown` kill process trees.
  *
  * Isolation is `systemd-run --scope` when the option AND the config enable
@@ -54,6 +56,20 @@ const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 /** SIGTERM -> SIGKILL grace window shared by timeout, cancel and shutdown. */
 const KILL_GRACE_MS = 3_000;
 
+/**
+ * Reserve for the JSON envelope around the output strings (frame keys, jti,
+ * request/exclave ids, hashes, exit metadata): the bounded string fields are
+ * a few KiB in the worst case, so 8 KiB covers them with slack (F15).
+ */
+const FRAME_RESERVE_BYTES = 8 * 1024;
+
+/**
+ * Worst-case JSON growth of one raw byte: a control character escapes to
+ * `\u00XX` — six chars. UTF-8 re-decoding can inflate an invalid byte to
+ * U+FFFD (three chars), so six dominates both (F15).
+ */
+const MAX_JSON_BYTES_PER_RAW_BYTE = 6;
+
 /** Present only when a real systemd manages the host; otherwise no scopes. */
 const SYSTEMD_SYSTEM_DIR = "/run/systemd/system";
 
@@ -71,7 +87,7 @@ export class RunnerError extends Error {
 }
 
 interface CappedOutput {
-  /** The retained prefix: at most `byteLimit` bytes, no truncation marker. */
+  /** The retained prefix: at most `budget.limit` bytes, no truncation marker. */
   bytes: Uint8Array;
   /** Every byte the stream produced, kept or drained. */
   totalBytes: number;
@@ -79,14 +95,31 @@ interface CappedOutput {
 }
 
 /**
- * Reads a stream up to `byteLimit`, then DRAINS the remainder instead of
- * cancelling: a cancelled pipe would SIGPIPE the child and turn its exit code
- * into noise (the pattern from `clients/basic/src/tools/inject.ts`). Memory
- * stays bounded either way — past the cap every chunk is discarded, not kept.
+ * The retained-bytes budget shared by stdout AND stderr of one exec (F15):
+ * the response frame must fit `MAX_UDS_RESPONSE_BYTES` after JSON escaping,
+ * so the two streams compete for one pool instead of each getting the full
+ * cap (2 × 1 MiB of control characters would inflate to 12 MiB of JSON and
+ * answer `too_large` after the root command had already run).
+ */
+interface OutputBudget {
+  /** Total raw bytes the frame may retain across both streams. */
+  limit: number;
+  /** Bytes retained so far; mutated as each stream fills. */
+  kept: number;
+}
+
+/**
+ * Reads a stream up to the shared `budget`, then DRAINS the remainder instead
+ * of cancelling: a cancelled pipe would SIGPIPE the child and turn its exit
+ * code into noise (the pattern from `clients/basic/src/tools/inject.ts`).
+ * Memory stays bounded either way — past the cap every chunk is discarded,
+ * not kept. A stream that finds the budget already spent is `truncated` with
+ * nothing retained; the sibling stream that filled it reports its own
+ * `totalBytes` unchanged.
  */
 async function readCapped(
   stream: ReadableStream<Uint8Array> | undefined,
-  byteLimit: number,
+  budget: OutputBudget,
 ): Promise<CappedOutput> {
   if (stream === undefined) {
     return { bytes: new Uint8Array(0), totalBytes: 0, truncated: false };
@@ -94,7 +127,6 @@ async function readCapped(
 
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
-  let kept = 0;
   let totalBytes = 0;
   let truncated = false;
 
@@ -103,15 +135,15 @@ async function readCapped(
     if (done) break;
     totalBytes += value.length;
     if (truncated) continue;
-    if (kept + value.length > byteLimit) {
-      const keep = byteLimit - kept;
+    if (budget.kept + value.length > budget.limit) {
+      const keep = budget.limit - budget.kept;
       if (keep > 0) chunks.push(value.subarray(0, keep));
-      kept = byteLimit;
+      budget.kept = budget.limit;
       truncated = true;
       continue;
     }
     chunks.push(value);
-    kept += value.length;
+    budget.kept += value.length;
   }
 
   return { bytes: Buffer.concat(chunks), totalBytes, truncated };
@@ -131,6 +163,19 @@ async function sha256File(path: string): Promise<string> {
     );
   }
   return hash.digest("hex");
+}
+
+/**
+ * The audit digest of one argv (F24): the count and a hash of the NUL-joined
+ * args (NUL is validated out of every arg, so the join is unambiguous). The
+ * raw args stay out of journald, where a secret-carrying argument would
+ * otherwise leak verbatim.
+ */
+function argvDigest(argv: readonly string[]): { argvCount: number; argvSha256: string } {
+  return {
+    argvCount: argv.length,
+    argvSha256: createHash("sha256").update(argv.join("\u0000"), "utf8").digest("hex"),
+  };
 }
 
 /**
@@ -221,6 +266,11 @@ export function systemdScopeArgs(
       `--working-directory=${payload.cwd}`,
       `--uid=${payload.runAsUid}`,
       `--gid=${payload.runAsGid}`,
+      // F22: this cmdline is world-readable (`ps`, journald, `systemctl
+      // show`), so `profile.env` is not for secrets — see the env
+      // construction in `runExec`. The scope unit rejects
+      // `EnvironmentFile=` ("Unknown assignment", systemd 259), so there is
+      // no 0600 side channel to hide values in.
       ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
       "--",
       payload.execPath,
@@ -261,10 +311,14 @@ export interface RunnerOptions {
   policy: () => LoadedPolicy;
   jti: JtiStore;
   audit: AuditSink;
-  /** Test-only: cannot override command permission/spawn, but can override the clock. */
-  now?: () => number;
-  /** true → try systemd-run (if available), false/undefined → PGID fallback. */
-  useSystemdScope?: boolean;
+}
+
+/**
+ * The test-only seams (F05), kept out of `RunnerOptions` so the production
+ * options carry no test DI: production constructs `new Executor(options)`,
+ * unit tests pass the literals as the second argument.
+ */
+export interface ExecutorSeams {
   /**
    * Test seam for the spawn itself; defaults to `Bun.spawn`. Lets a test make
    * `systemd-run` fail to start, which is the only way to reach the
@@ -279,23 +333,25 @@ export class Executor {
   private readonly policy: () => LoadedPolicy;
   private readonly jti: JtiStore;
   private readonly audit: AuditSink;
-  private readonly now: () => number;
-  private readonly useSystemdScope: boolean;
   private readonly spawnFn: ExecdSpawnFn;
 
   private readonly active = new Map<string, InFlightEntry>();
   private readonly pending = new Set<Promise<unknown>>();
   private shutdownPromise: Promise<void> | null = null;
+  /**
+   * In-flight `prepare` hashes keyed by binary (F03): a burst of prepares for
+   * the same command shares one sha256 stream instead of fanning out one
+   * stream per request.
+   */
+  private readonly preparingHashes = new Map<string, Promise<string>>();
 
-  constructor(options: RunnerOptions) {
+  constructor(options: RunnerOptions, seams: ExecutorSeams = {}) {
     this.config = options.config;
     this.keys = options.keys;
     this.policy = options.policy;
     this.jti = options.jti;
     this.audit = options.audit;
-    this.now = options.now ?? (() => Date.now());
-    this.useSystemdScope = options.useSystemdScope === true;
-    this.spawnFn = options.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
+    this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
   }
 
   /** The live number of reserved exec slots (tests, server-side ceiling). */
@@ -306,10 +362,26 @@ export class Executor {
   // --- prepare ---------------------------------------------------------------------
 
   /**
+   * Single-flight sha256 for `prepare` (F03): concurrent prepares of one
+   * binary await the same stream; the entry is dropped when the hash
+   * settles, so a later prepare always re-hashes a possibly swapped file.
+   */
+  private hashForPrepare(execPath: string): Promise<string> {
+    const inflight = this.preparingHashes.get(execPath);
+    if (inflight !== undefined) return inflight;
+    const hash = sha256File(execPath).finally(() => {
+      this.preparingHashes.delete(execPath);
+    });
+    this.preparingHashes.set(execPath, hash);
+    return hash;
+  }
+
+  /**
    * Read-only pre-flight (§3.2): fixed-PATH resolution, root-owned binary
-   * check, streaming sha256, caller-writable cwd check, argv limits and the
-   * policy match. Never audits — a refused prepare is not worth a journald
-   * line, and a successful one writes nothing.
+   * check, caller-writable cwd check, argv limits, the policy match, and —
+   * only for a request that survives every cheap check — the streaming
+   * sha256 (single-flighted per binary). Never audits: a refused prepare is
+   * not worth a journald line, and a successful one writes nothing.
    */
   async prepare(
     request: { command: string; args?: string[]; cwd?: string; profile?: string },
@@ -366,8 +438,6 @@ export class Executor {
     // spent (residual root-writer TOCTOU and the fd-exec TODO: see
     // `assertRootOwnedPathChain`).
     assertRootOwnedPathChain(execPath);
-
-    const binarySha256 = await sha256File(execPath);
 
     let cwd: string;
     let cwdStats: Stats;
@@ -433,6 +503,22 @@ export class Executor {
       });
     }
 
+    // A setuid/setgid bit on the target binary turns a non-root run into a
+    // silent escalation to the file's owner (F08). The profile's `runAsUid`
+    // is the authority, so only a non-root run refuses; a root profile gains
+    // nothing from the bit.
+    if (profile.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
+      throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
+        command,
+        execPath,
+      });
+    }
+
+    // The hash is the most expensive step, so it runs last: a request that
+    // fails any cheap check above never streams the binary (F03). Concurrent
+    // prepares of the same command share one hash (see `hashForPrepare`).
+    const binarySha256 = await this.hashForPrepare(execPath);
+
     return {
       hostId: this.config.hostId,
       callerUid,
@@ -470,7 +556,7 @@ export class Executor {
     envelope: SudoGrantEnvelope,
     caller: { uid: number; pid?: number },
   ): Promise<ExecdExecResult> {
-    const startedAt = this.now();
+    const startedAt = Date.now();
     let payload: SudoGrantPayload | undefined;
     let profile: SudoProfile | undefined;
     // Only the call that actually inserted the slot may delete it in
@@ -488,7 +574,7 @@ export class Executor {
         config: this.config,
         callerUid: caller.uid,
         policy: this.policy(),
-        nowMs: this.now(),
+        nowMs: Date.now(),
       });
       if (!outcome.ok) {
         throw new RunnerError(outcome.code, outcome.message, outcome.details);
@@ -560,6 +646,13 @@ export class Executor {
           execPath: payload.execPath,
         });
       }
+      // Same setuid/setgid rule as `prepare` (F08): the grant's `runAsUid`
+      // is the authority, and a non-root run must not escalate silently.
+      if (payload.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
+        throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
+          execPath: payload.execPath,
+        });
+      }
       // Same path-chain check as `prepare`: the directories above the binary
       // must still be root-owned and non-writable — the grant was minted
       // against a snapshot of the host, and a user-writable parent could have
@@ -574,6 +667,55 @@ export class Executor {
           expected: payload.binarySha256,
           actual: actualSha256,
         });
+      }
+
+      // Cancel/shutdown may have landed while the re-check and the sha256
+      // streamed above: the slot exists from the reservation on, so
+      // `cancel()` (or `drain()`) can flag the entry even before the spawn.
+      // Settle without spending the jti and without spawning — the grant
+      // stays valid for a retry, and `drain()` cannot hang on a command that
+      // never started (F02).
+      if (activeEntry.cancelled || this.shutdownPromise !== null) {
+        const cancelledDurationMs = Math.max(0, Date.now() - startedAt);
+        const cancelledSha256 = createHash("sha256")
+          .update(Buffer.from([0x00]))
+          .digest("hex");
+        this.audit.write({
+          ts: new Date().toISOString(),
+          event: "cancelled",
+          hostId: this.config.hostId,
+          status: "cancelled",
+          exclaveId: payload.exclaveId,
+          requestId: payload.requestId,
+          jti: payload.jti,
+          callerUid: caller.uid,
+          ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
+          profile: profile.name,
+          execPath: payload.execPath,
+          binarySha256: payload.binarySha256,
+          ...argvDigest(payload.argv),
+          cwd: payload.cwd,
+          exitCode: null,
+          signal: "SIGTERM",
+          durationMs: cancelledDurationMs,
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          outputSha256: cancelledSha256,
+        });
+        return {
+          jti: payload.jti,
+          requestId: payload.requestId,
+          exitCode: null,
+          signal: "SIGTERM",
+          durationMs: cancelledDurationMs,
+          stdout: "",
+          stderr: "",
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          outputSha256: cancelledSha256,
+        };
       }
 
       // Fail-closed for root: without a scope a root command would run
@@ -625,7 +767,7 @@ export class Executor {
 
       // 4. Spend the jti before the spawn: a crash between here and the exit
       //    must not re-admit the replay.
-      const claim = this.jti.claim(payload.jti, payload.exp, this.now());
+      const claim = this.jti.claim(payload.jti, payload.exp, Date.now());
       if (!claim.ok) {
         throw new RunnerError("grant_replayed", "Grant jti was already spent.", {
           jti: payload.jti,
@@ -633,6 +775,12 @@ export class Executor {
       }
 
       // 5-7. Clean env, spawn, timeout and capped reads.
+      // F22: `profile.env` rides to the child through `--setenv=` on the
+      // systemd path (the wrapper's cmdline is world-readable: ps, journald,
+      // `systemctl show`) and through the spawn env on the PGID path.
+      // Profile env values are therefore NOT secrets; keep tokens out of
+      // them — the scope unit rejects `EnvironmentFile=`, so a 0600 env file
+      // is not an option.
       const env: Record<string, string> = {
         PATH: FIXED_PATH,
         // `/root` is only meaningful for a root run; a non-root run gets the
@@ -661,20 +809,28 @@ export class Executor {
       timeoutTimer.unref();
 
       try {
-        const limit = Math.min(
+        const perStreamCap = Math.min(
           payload.maxOutputBytes,
           profile.maxOutputBytes,
           this.config.maxOutputBytes,
         );
+        // The retained pool is shared by both streams and sized so the
+        // worst-case JSON inflation of the output still fits
+        // `MAX_UDS_RESPONSE_BYTES` — `too_large` can no longer fire after
+        // the root command already ran (F15).
+        const frameBudget = Math.floor(
+          (MAX_UDS_RESPONSE_BYTES - FRAME_RESERVE_BYTES) / MAX_JSON_BYTES_PER_RAW_BYTE,
+        );
+        const budget: OutputBudget = { limit: Math.min(perStreamCap, frameBudget), kept: 0 };
         const [stdout, stderr] = await Promise.all([
-          readCapped(proc.stdout, limit),
-          readCapped(proc.stderr, limit),
+          readCapped(proc.stdout, budget),
+          readCapped(proc.stderr, budget),
           proc.exited,
         ]);
 
         const exitCode = proc.exitCode;
         const signal = proc.signalCode === null ? null : String(proc.signalCode);
-        const durationMs = Math.max(0, this.now() - startedAt);
+        const durationMs = Math.max(0, Date.now() - startedAt);
         const outputSha256 = createHash("sha256")
           .update(stdout.bytes)
           .update(Buffer.from([0x00]))
@@ -693,7 +849,7 @@ export class Executor {
             ? "cancelled"
             : "ok";
         this.audit.write({
-          ts: new Date(this.now()).toISOString(),
+          ts: new Date().toISOString(),
           event,
           hostId: this.config.hostId,
           status,
@@ -705,7 +861,7 @@ export class Executor {
           profile: profile.name,
           execPath: payload.execPath,
           binarySha256: payload.binarySha256,
-          argv: payload.argv,
+          ...argvDigest(payload.argv),
           cwd: payload.cwd,
           exitCode,
           signal,
@@ -758,7 +914,7 @@ export class Executor {
     reason: string,
   ): void {
     this.audit.write({
-      ts: new Date(this.now()).toISOString(),
+      ts: new Date().toISOString(),
       event: "refused",
       hostId: this.config.hostId,
       status: "error",
@@ -770,7 +926,7 @@ export class Executor {
             ...(profile !== undefined ? { profile: profile.name } : {}),
             execPath: payload.execPath,
             binarySha256: payload.binarySha256,
-            argv: payload.argv,
+            ...argvDigest(payload.argv),
             cwd: payload.cwd,
           }
         : {}),
@@ -808,6 +964,10 @@ export class Executor {
 
   private async drain(): Promise<void> {
     for (const entry of this.active.values()) {
+      // Flag BEFORE signalling: an exec still in the re-check/sha256 phase
+      // has no tree to signal, and this flag is what its pre-spawn check
+      // reads to settle without spawning (F02).
+      entry.cancelled = true;
       this.signalTree(entry, "SIGTERM");
     }
     const killer = setTimeout(() => {
@@ -842,7 +1002,7 @@ export class Executor {
             if (code === 0) return;
             const stderr = await new Response(proc.stderr).text();
             this.audit.write({
-              ts: new Date(this.now()).toISOString(),
+              ts: new Date().toISOString(),
               event: "refused",
               hostId: this.config.hostId,
               status: "error",
@@ -852,7 +1012,7 @@ export class Executor {
           .catch(() => {});
       } catch (error) {
         this.audit.write({
-          ts: new Date(this.now()).toISOString(),
+          ts: new Date().toISOString(),
           event: "refused",
           hostId: this.config.hostId,
           status: "error",
@@ -871,7 +1031,10 @@ export class Executor {
   // --- spawning ----------------------------------------------------------------------
 
   private systemdScopeAvailable(): boolean {
-    if (!this.useSystemdScope || !this.config.useSystemdScope) return false;
+    // The one source of the switch (F06): `config.useSystemdScope`. The old
+    // `RunnerOptions.useSystemdScope` duplicate could only ever narrow it,
+    // and `index.ts` passed the config value through verbatim anyway.
+    if (!this.config.useSystemdScope) return false;
     if (Bun.which("systemd-run", { PATH: FIXED_PATH }) === null) return false;
     return existsSync(SYSTEMD_SYSTEM_DIR);
   }
