@@ -11,7 +11,7 @@ UDS protocol lives in `packages/protocol/src/execd.ts`.
 
 The daemon is **deny-all by default**: without a readable, root-owned
 `/etc/muzzle/sudo-policy.json` every `prepare`/`exec` is refused with
-`policy_unavailable`, and a grant can only ever *narrow* the local policy,
+`policy_unavailable`, and a grant can only ever _narrow_ the local policy,
 never widen it. `sudo_enabled = 0` for every exclave until an operator opts in
 («Allow sudo» in the console), so installing the daemon changes nothing by
 itself.
@@ -88,23 +88,23 @@ The binary embeds no configuration: every path is a root-owned file under
 }
 ```
 
-| Field | Rule |
-| --- | --- |
-| `hostId` | required, `8..128` chars of letters/digits/`._-`; generated once at install, **not** the `hostname`; a grant for another host is refused (`grant_host_mismatch`) |
-| `socketPath` | required, absolute |
-| `socketGroup` | required, non-empty; the group chowned onto the socket (`0660`) |
-| `jtiDbPath` | required, absolute; SQLite WAL replay store, survives restarts |
-| `allowedUids` | required, non-empty, unique, whole numbers `>= 1` (uid `0` is the executor, never a caller); enforced on top of the file permissions via `SO_PEERCRED` |
-| `maxGrantTtlSec` | `5..60` — the hard local ceiling on any grant's `exp - iat` |
-| `clockSkewSec` | `0..60` — tolerated `iat` skew into the future |
-| `maxConcurrentExecs` / `maxConcurrentPerUid` | `1..64`; per-uid must not exceed the global cap; over the cap → `executor_busy` (retryable) |
-| `maxConnections` | optional, default `64`, `1..1024` |
-| `defaultTimeoutMs` / `maxTimeoutMs` | `1_000..600_000`; `maxTimeoutMs >= defaultTimeoutMs` |
-| `maxOutputBytes` | `1_024..1_048_576` — host ceiling; the runner applies `min(grant, profile, host)` |
-| `useSystemdScope` | required boolean — run each command in a `systemd-run --scope` (see below) |
-| `maxTasksPerExec` | optional, default `256` (`TasksMax` per scope), `16..4096` |
-| `maxMemoryBytesPerExec` | optional, default 512 MiB (`MemoryMax` per scope), 64 MiB..16 GiB |
-| `requireSystemdScopeForRoot` | optional, **default `true`**: a `runAsUid: 0` profile refuses with `exec_failed {reason: "scope_required"}` when no systemd scope is available (see below) |
+| Field                                        | Rule                                                                                                                                                             |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hostId`                                     | required, `8..128` chars of letters/digits/`._-`; generated once at install, **not** the `hostname`; a grant for another host is refused (`grant_host_mismatch`) |
+| `socketPath`                                 | required, absolute                                                                                                                                               |
+| `socketGroup`                                | required, non-empty; the group chowned onto the socket (`0660`)                                                                                                  |
+| `jtiDbPath`                                  | required, absolute; SQLite WAL replay store, survives restarts                                                                                                   |
+| `allowedUids`                                | required, non-empty, unique, whole numbers `>= 1` (uid `0` is the executor, never a caller); enforced on top of the file permissions via `SO_PEERCRED`           |
+| `maxGrantTtlSec`                             | `5..60` — the hard local ceiling on any grant's `exp - iat`                                                                                                      |
+| `clockSkewSec`                               | `0..60` — tolerated `iat` skew into the future                                                                                                                   |
+| `maxConcurrentExecs` / `maxConcurrentPerUid` | `1..64`; per-uid must not exceed the global cap; over the cap → `executor_busy` (retryable)                                                                      |
+| `maxConnections`                             | optional, default `64`, `1..1024`                                                                                                                                |
+| `defaultTimeoutMs` / `maxTimeoutMs`          | `1_000..600_000`; `maxTimeoutMs >= defaultTimeoutMs`                                                                                                             |
+| `maxOutputBytes`                             | `1_024..1_048_576` — host ceiling; the runner applies `min(grant, profile, host)`                                                                                |
+| `useSystemdScope`                            | required boolean — run each command in a `systemd-run --scope` (see below)                                                                                       |
+| `maxTasksPerExec`                            | optional, default `256` (`TasksMax` per scope), `16..4096`                                                                                                       |
+| `maxMemoryBytesPerExec`                      | optional, default 512 MiB (`MemoryMax` per scope), 64 MiB..16 GiB                                                                                                |
+| `requireSystemdScopeForRoot`                 | optional, **default `true`**: a `runAsUid: 0` profile refuses with `exec_failed {reason: "scope_required"}` when no systemd scope is available (see below)       |
 
 Unknown fields are ignored, so a newer config survives an older binary.
 Changing `hostId`/`socketPath` requires a restart; `grant-keys.json` and
@@ -116,7 +116,11 @@ Changing `hostId`/`socketPath` requires a restart; `grant-keys.json` and
 {
   "v": 1,
   "keys": [
-    { "kid": "a1b2c3d4e5f60708", "alg": "ed25519", "pubPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n" }
+    {
+      "kid": "a1b2c3d4e5f60708",
+      "alg": "ed25519",
+      "pubPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+    }
   ]
 }
 ```
@@ -158,7 +162,7 @@ The console renders a ready-to-paste snippet from
 ```
 
 - `policyHash = sha256(raw file bytes)` — attested by every exclave posture,
-  so the console can show *which* policy a host runs.
+  so the console can show _which_ policy a host runs.
 - **Deny-all everywhere it can be:** missing, corrupt, non-root or
   group/world-writable file → `policyHash: null` and every `prepare`/`exec`
   answers `policy_unavailable`; missing or empty `allowedExclaves` → no exclave
@@ -231,7 +235,7 @@ The Hub signs grants with `<dbDir>/sudo-grant-key.pem` (`0600`) and
 - **Back both files up together** with the database. They are one identity:
   the public half is what every host pins in `/etc/muzzle/grant-keys.json`.
 - **A half pair on disk aborts startup** (a key without its public half cannot
-  serve `GET /api/sudo/signing-keys`) — no silent regeneration. When *both*
+  serve `GET /api/sudo/signing-keys`) — no silent regeneration. When _both_
   files are missing the pair is generated once; an unparseable PEM, a public
   key that does not match its private key, or an unsupported algorithm also
   abort, naming the files.
@@ -249,19 +253,19 @@ The Hub signs grants with `<dbDir>/sudo-grant-key.pem` (`0600`) and
 
 ## Diagnostics
 
-| Symptom / code | Where | What to check |
-| --- | --- | --- |
-| `execd_unavailable` (client) | `clients/basic` stderr, MCP error | daemon down (`systemctl status muzzle-execd`), wrong `MUZZLE_EXECD_SOCKET`, directory/socket permissions (`0750`/`0660`, group membership) |
-| `policy_unavailable` | UDS error | `/etc/muzzle/sudo-policy.json` missing, corrupt, not root-owned or group/world writable → deny-all; `probe` shows `policyHash: null` |
-| `grant_invalid_signature` | UDS error + audit `refused` | `kid` not in `grant-keys.json` (rotate/redistribute mismatch), tampered `payloadB64`, or a key the host never pinned |
-| `grant_host_mismatch` | UDS error | grant signed for another `hostId` — two hosts sharing one `hostId` by copy-paste |
-| `grant_expired` / `grant_replayed` | UDS error | `exp` past / `iat` skew > `clockSkewSec` / `exp - iat > maxGrantTtlSec`; replay after a restart is expected (`jti.db` survives) |
-| `binary_changed` | UDS error | the binary changed between `prepare` and `exec` (TOCTOU check) — reinstall or re-profile |
-| `binary_unsafe` / `binary_not_found` | UDS error | not a regular file / not root-owned / group-writable; or not in the fixed system `PATH` |
-| `peer_unauthorized` | audit `refused` | `SO_PEERCRED` uid not in `allowedUids` (file permissions already passed — the kernel refused) |
-| `executor_busy` | UDS error, **retryable** | `maxConcurrentExecs`/`maxConcurrentPerUid` reached |
-| `too_large` | UDS error | response exceeds the 4 MiB frame cap — lower `maxOutputBytes` |
-| `exec_failed {scope_required}` | UDS error | root profile on a host without a systemd scope and `requireSystemdScopeForRoot: true` |
+| Symptom / code                       | Where                             | What to check                                                                                                                              |
+| ------------------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `execd_unavailable` (client)         | `clients/basic` stderr, MCP error | daemon down (`systemctl status muzzle-execd`), wrong `MUZZLE_EXECD_SOCKET`, directory/socket permissions (`0750`/`0660`, group membership) |
+| `policy_unavailable`                 | UDS error                         | `/etc/muzzle/sudo-policy.json` missing, corrupt, not root-owned or group/world writable → deny-all; `probe` shows `policyHash: null`       |
+| `grant_invalid_signature`            | UDS error + audit `refused`       | `kid` not in `grant-keys.json` (rotate/redistribute mismatch), tampered `payloadB64`, or a key the host never pinned                       |
+| `grant_host_mismatch`                | UDS error                         | grant signed for another `hostId` — two hosts sharing one `hostId` by copy-paste                                                           |
+| `grant_expired` / `grant_replayed`   | UDS error                         | `exp` past / `iat` skew > `clockSkewSec` / `exp - iat > maxGrantTtlSec`; replay after a restart is expected (`jti.db` survives)            |
+| `binary_changed`                     | UDS error                         | the binary changed between `prepare` and `exec` (TOCTOU check) — reinstall or re-profile                                                   |
+| `binary_unsafe` / `binary_not_found` | UDS error                         | not a regular file / not root-owned / group-writable; or not in the fixed system `PATH`                                                    |
+| `peer_unauthorized`                  | audit `refused`                   | `SO_PEERCRED` uid not in `allowedUids` (file permissions already passed — the kernel refused)                                              |
+| `executor_busy`                      | UDS error, **retryable**          | `maxConcurrentExecs`/`maxConcurrentPerUid` reached                                                                                         |
+| `too_large`                          | UDS error                         | response exceeds the 4 MiB frame cap — lower `maxOutputBytes`                                                                              |
+| `exec_failed {scope_required}`       | UDS error                         | root profile on a host without a systemd scope and `requireSystemdScopeForRoot: true`                                                      |
 
 **Journald is the audit trail:** `journalctl -u muzzle-execd` shows one compact
 JSON line per event (`exec`, `refused`, `cancelled`, `timeout`; statuses `ok`,
