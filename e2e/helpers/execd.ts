@@ -199,6 +199,7 @@ export class RootExecd {
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         if (execd.proc.exitCode !== null) {
+          execd.removeDir();
           throw new Error(`muzzle-execd exited early with ${execd.proc.exitCode}`);
         }
         if ((await client.probe()) !== null) break;
@@ -206,7 +207,10 @@ export class RootExecd {
       }
       const ready = await client.probe();
       if (ready === null) {
-        execd.proc.kill("SIGTERM");
+        // Kill through the shared path — the setuid-root sudo wrapper can
+        // outlive a bare SIGTERM — and do not leak the temp dir.
+        await execd.killDaemon();
+        execd.removeDir();
         throw new Error("muzzle-execd did not answer probe within 10s");
       }
     } else {
@@ -246,23 +250,13 @@ export class RootExecd {
     );
   }
 
-  /** Restart the daemon in place: the jti database survives, so replay must too. */
-  async restart(): Promise<void> {
-    this.proc.kill("SIGTERM");
-    await Promise.race([this.proc.exited, Bun.sleep(3_000)]);
-    if (this.proc.exitCode === null) this.proc.kill("SIGKILL");
-    await this.proc.exited;
-    this.spawnProcess();
-    const client = this.client;
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      if (await client.probe()) return;
-      await Bun.sleep(100);
-    }
-    throw new Error("muzzle-execd did not answer probe after restart");
-  }
-
-  async stop(): Promise<void> {
+  /**
+   * Kills the daemon and waits for it: SIGTERM, then SIGKILL after 3 s. The
+   * `sudo -n pkill` rides along because the setuid-root wrapper can outlive
+   * the signal on some hosts; the socket path is this instance's unique
+   * marker. Used by `start`'s failure paths, `restart` and `stop`.
+   */
+  private async killDaemon(): Promise<void> {
     try {
       this.proc.kill("SIGTERM");
     } catch {
@@ -280,20 +274,40 @@ export class RootExecd {
       }
       await this.proc.exited;
     }
-    // A sudo wrapper can outlive the signal on some hosts; the socket is the
-    // unique marker of this instance.
     Bun.spawnSync(["sudo", "-n", "pkill", "-f", this.socketPath], {
       cwd: REPO_ROOT,
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
     });
+  }
+
+  /** Removes this instance's temp dir; its files are root-owned, so `sudo rm`. */
+  private removeDir(): void {
     Bun.spawnSync(["sudo", "-n", "rm", "-rf", this.dir], {
       cwd: REPO_ROOT,
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
     });
+  }
+
+  /** Restart the daemon in place: the jti database survives, so replay must too. */
+  async restart(): Promise<void> {
+    await this.killDaemon();
+    this.spawnProcess();
+    const client = this.client;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (await client.probe()) return;
+      await Bun.sleep(100);
+    }
+    throw new Error("muzzle-execd did not answer probe after restart");
+  }
+
+  async stop(): Promise<void> {
+    await this.killDaemon();
+    this.removeDir();
   }
 }
 
