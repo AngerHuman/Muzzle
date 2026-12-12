@@ -140,6 +140,28 @@ export interface SudoGrantEnvelope {
   sigB64: string;
 }
 
+/**
+ * Reads the one-shot `jti` out of a grant envelope's payload (base64url
+ * JSON) without verifying the signature — `null` when the payload is
+ * unreadable or carries no usable `jti`. Pure string work (`atob`), so this
+ * module stays browser-safe; the cancel side channel treats `null` as
+ * "cannot cancel", never as "run blind".
+ */
+export function readGrantJti(grant: SudoGrantEnvelope): string | null {
+  try {
+    const base64 = grant.payloadB64.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const payload: unknown = JSON.parse(atob(padded));
+    if (typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+      const jti = (payload as Record<string, unknown>).jti;
+      if (typeof jti === "string" && jti !== "") return jti;
+    }
+  } catch {
+    // An unreadable payload only costs the cancel side channel, not the run.
+  }
+  return null;
+}
+
 // --- ops params and results -------------------------------------------------------------
 
 /** The `sudo.request` params; `requestId` doubles as the idempotency key. */

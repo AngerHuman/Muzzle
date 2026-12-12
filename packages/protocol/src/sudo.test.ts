@@ -8,7 +8,9 @@ import {
   isSudoRequestRecord,
   isValidPosture,
   parseExclaveSudoState,
+  readGrantJti,
   SUDO_REQUEST_LIMITS,
+  type SudoGrantEnvelope,
   type SudoRequestRecord,
 } from "./sudo";
 import { OPS_METHOD_NAMES } from "./vocabulary";
@@ -87,6 +89,42 @@ describe("sudo vocabulary", () => {
     expect(SUDO_REQUEST_LIMITS.minGrantTtlSec).toBe(5);
     expect(SUDO_REQUEST_LIMITS.maxGrantTtlSec).toBe(60);
     expect(SUDO_REQUEST_LIMITS.maxOutputBytes).toBe(1_048_576);
+  });
+
+  test("the request limits pin the scope and envelope caps", () => {
+    expect(SUDO_REQUEST_LIMITS.maxAllowedBins).toBe(64);
+    expect(SUDO_REQUEST_LIMITS.maxAllowedBinLength).toBe(128);
+    expect(SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes).toBe(16 * 1024);
+  });
+});
+
+describe("readGrantJti", () => {
+  function grantWith(payload: unknown): SudoGrantEnvelope {
+    return {
+      payloadB64: Buffer.from(JSON.stringify(payload), "utf8").toString("base64url"),
+      sigB64: "c2ln",
+    };
+  }
+
+  test("reads the jti out of a valid base64url payload", () => {
+    expect(readGrantJti(grantWith({ v: 1, kid: "kid-1", jti: "jti-1" }))).toBe("jti-1");
+  });
+
+  test("returns null for broken JSON or a non-base64url payload", () => {
+    expect(readGrantJti({ payloadB64: "!!!not-base64!!!", sigB64: "c2ln" })).toBeNull();
+    expect(
+      readGrantJti({
+        payloadB64: Buffer.from("{not json", "utf8").toString("base64url"),
+        sigB64: "c2ln",
+      }),
+    ).toBeNull();
+  });
+
+  test("returns null for a missing, empty or non-string jti", () => {
+    expect(readGrantJti(grantWith({ v: 1, kid: "kid-1" }))).toBeNull();
+    expect(readGrantJti(grantWith({ jti: "" }))).toBeNull();
+    expect(readGrantJti(grantWith({ jti: 42 }))).toBeNull();
+    expect(readGrantJti(grantWith(["jti-1"]))).toBeNull();
   });
 });
 

@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_EXECD_SOCKET_PATH,
   EXECD_ERROR_CODES,
   EXECD_MAX_GRANT_ENVELOPE_BYTES,
   EXECD_PROTOCOL_VERSION,
   ExecdProtocolError,
   encodeExecdError,
   encodeExecdOk,
+  isExecdErrorPayload,
+  isExecdExecResult,
+  isExecdPrepareResult,
+  isExecdProbeResult,
   isRetryableExecdError,
   parseExecdRequest,
 } from "./execd";
@@ -114,5 +119,115 @@ describe("error vocabulary", () => {
   test("caps are the documented ones", () => {
     expect(EXECD_PROTOCOL_VERSION).toBe("1.0.0");
     expect(EXECD_MAX_GRANT_ENVELOPE_BYTES).toBe(16 * 1024);
+    expect(DEFAULT_EXECD_SOCKET_PATH).toBe("/run/muzzle/exec.sock");
+  });
+});
+
+describe("result guards", () => {
+  const PROBE_RESULT = {
+    available: true,
+    version: "1.0.0",
+    os: "linux",
+    arch: "x86_64",
+    hostId: "host_1",
+    policyHash: "a".repeat(64),
+    pinnedGrantKids: ["kid1"],
+    callerUid: 1000,
+    profiles: ["systemctl-app"],
+  };
+
+  test("isExecdProbeResult accepts a well-formed probe result", () => {
+    expect(isExecdProbeResult(PROBE_RESULT)).toBe(true);
+    expect(isExecdProbeResult({ ...PROBE_RESULT, policyHash: null })).toBe(true);
+  });
+
+  test("isExecdProbeResult rejects wrong shapes", () => {
+    expect(isExecdProbeResult(null)).toBe(false);
+    expect(isExecdProbeResult({ ...PROBE_RESULT, available: false })).toBe(false);
+    expect(isExecdProbeResult({ ...PROBE_RESULT, version: 1 })).toBe(false);
+    expect(isExecdProbeResult({ ...PROBE_RESULT, callerUid: "1000" })).toBe(false);
+    expect(isExecdProbeResult({ ...PROBE_RESULT, pinnedGrantKids: ["kid1", 2] })).toBe(false);
+    expect(isExecdProbeResult({ ...PROBE_RESULT, profiles: {} })).toBe(false);
+  });
+
+  const PREPARE_RESULT = {
+    hostId: "host_1",
+    callerUid: 1000,
+    profile: "systemctl-app",
+    command: "systemctl",
+    execPath: "/usr/bin/systemctl",
+    binarySha256: "b".repeat(64),
+    argv: ["systemctl", "restart", "my-app.service"],
+    cwd: "/",
+    maxTimeoutMs: 30_000,
+    maxOutputBytes: 262_144,
+  };
+
+  test("isExecdPrepareResult accepts a well-formed prepare result", () => {
+    expect(isExecdPrepareResult(PREPARE_RESULT)).toBe(true);
+  });
+
+  test("isExecdPrepareResult rejects wrong shapes", () => {
+    expect(isExecdPrepareResult(null)).toBe(false);
+    expect(isExecdPrepareResult({ ...PREPARE_RESULT, argv: ["systemctl", 1] })).toBe(false);
+    expect(isExecdPrepareResult({ ...PREPARE_RESULT, maxTimeoutMs: "30000" })).toBe(false);
+    expect(isExecdPrepareResult({ ...PREPARE_RESULT, maxOutputBytes: null })).toBe(false);
+  });
+
+  const EXEC_RESULT = {
+    jti: "jti_1",
+    requestId: "sr_1",
+    exitCode: 0,
+    signal: null,
+    durationMs: 42,
+    stdout: "ok\n",
+    stderr: "",
+    stdoutBytes: 3,
+    stderrBytes: 0,
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    outputSha256: "cd".repeat(32),
+  };
+
+  test("isExecdExecResult accepts a well-formed exec result", () => {
+    expect(isExecdExecResult(EXEC_RESULT)).toBe(true);
+    expect(isExecdExecResult({ ...EXEC_RESULT, exitCode: null, signal: "SIGTERM" })).toBe(true);
+  });
+
+  test("isExecdExecResult rejects wrong shapes", () => {
+    expect(isExecdExecResult(null)).toBe(false);
+    expect(isExecdExecResult({ ...EXEC_RESULT, jti: 7 })).toBe(false);
+    expect(isExecdExecResult({ ...EXEC_RESULT, durationMs: Number.NaN })).toBe(false);
+    expect(isExecdExecResult({ ...EXEC_RESULT, stdoutTruncated: "no" })).toBe(false);
+    expect(isExecdExecResult({ ...EXEC_RESULT, outputSha256: null })).toBe(false);
+  });
+
+  test("isExecdErrorPayload accepts an error frame and rejects ok/malformed frames", () => {
+    const frame = JSON.parse(encodeExecdError(2, "policy_denied", "denied", { scope: "bins" }));
+    expect(isExecdErrorPayload(frame)).toBe(true);
+    expect(isExecdErrorPayload(JSON.parse(encodeExecdError(2, "executor_busy", "busy")))).toBe(
+      true,
+    );
+    // The `ok: true` frame is not an error payload.
+    expect(isExecdErrorPayload(JSON.parse(encodeExecdOk(2, {})))).toBe(false);
+    expect(isExecdErrorPayload(null)).toBe(false);
+    expect(
+      isExecdErrorPayload({ ok: false, code: "not_a_code", message: "x", retryable: false }),
+    ).toBe(false);
+    expect(
+      isExecdErrorPayload({ ok: false, code: "policy_denied", message: 1, retryable: false }),
+    ).toBe(false);
+    expect(
+      isExecdErrorPayload({ ok: false, code: "policy_denied", message: "x", retryable: "no" }),
+    ).toBe(false);
+    expect(
+      isExecdErrorPayload({
+        ok: false,
+        code: "policy_denied",
+        message: "x",
+        retryable: true,
+        details: 5,
+      }),
+    ).toBe(false);
   });
 });
