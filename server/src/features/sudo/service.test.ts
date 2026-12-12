@@ -957,6 +957,29 @@ describe("handleSudoStatus", () => {
     const foreign = thrownError(() => handleSudoStatus(harness.deps, "ex_2", result.requestId));
     expect(foreign.code).toBe("not_found");
   });
+
+  test("the lazy scrub touches only the caller's exclave rows (F50)", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    insertExclave(db, "ex_2");
+    const harness = makeHarness(db);
+
+    // Both exclaves hold a grant whose deadline is already past.
+    const mine = await handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null);
+    const theirs = await handleSudoRequest(harness.deps, "ex_2", null, requestParams(), null);
+    if (mine.status !== "approved" || theirs.status !== "approved") {
+      throw new Error("expected approved results");
+    }
+    db.query("UPDATE sudo_requests SET grant_expires_at = ? WHERE grant_expires_at IS NOT NULL")
+      .run("2026-01-01T00:00:00.000Z");
+
+    // ex_1's status read scrubs its own expired row...
+    const status = handleSudoStatus(harness.deps, EXCLAVE_ID, mine.requestId);
+    expect(status.grant).toBeNull();
+    expect(mustGetRow(db, EXCLAVE_ID, mine.requestId).grant_payload_b64).toBeNull();
+    // ...and leaves ex_2's expired blob alone.
+    expect(mustGetRow(db, "ex_2", theirs.requestId).grant_payload_b64).not.toBeNull();
+  });
 });
 
 describe("handleSudoReport", () => {

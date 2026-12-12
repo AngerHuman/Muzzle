@@ -291,6 +291,21 @@ export function scrubExpiredGrants(db: Database, now: string): number {
     .run(now).changes;
 }
 
+/**
+ * Wipes the expired grant blobs of ONE exclave only (the lazy scrub
+ * `sudo.status` runs): a status read must not touch other exclaves' rows
+ * (F50).
+ */
+export function scrubExpiredGrantsForExclave(db: Database, exclaveId: string, now: string): number {
+  return db
+    .query(
+      `UPDATE sudo_requests
+       SET grant_payload_b64 = NULL, grant_sig_b64 = NULL
+       WHERE exclave_id = ? AND grant_payload_b64 IS NOT NULL AND grant_expires_at <= ?`,
+    )
+    .run(exclaveId, now).changes;
+}
+
 /** Wipes every unused grant blob of one exclave (operator/policy revoke, 4403 cascade). */
 export function scrubGrantsForExclave(db: Database, exclaveId: string): number {
   return db
