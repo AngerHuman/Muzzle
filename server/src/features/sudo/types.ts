@@ -32,9 +32,6 @@ export type SudoErrorCode =
   | "sudo_disabled"
   | "bin_not_allowed"
   | "sudo_expired"
-  | "rate_limited"
-  | "overloaded"
-  | "busy"
   | "server_error";
 
 /**
