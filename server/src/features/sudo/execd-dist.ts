@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
 import {
   createReadStream,
+  type Dirent,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { EXECD_PROTOCOL_VERSION } from "@muzzle/protocol/execd";
 import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
@@ -116,6 +118,70 @@ export class ExecdDistribution {
   }
 
   /**
+   * The build fingerprint lives next to the content-addressed binary. A
+   * pointer is only trusted when this file matches the current sources: a
+   * Hub upgrade with an execd fix must not serve the previous binary forever
+   * just because the sha pointer still names an existing file.
+   */
+  private fingerprintPath(target: BuildTarget): string {
+    return join(this.artifactDir(), `muzzle-execd-${target}.build`);
+  }
+
+  private fingerprint: string | null = null;
+
+  private hashFile(hash: ReturnType<typeof createHash>, path: string, label: string = path): void {
+    hash.update(`${label}\0`);
+    try {
+      hash.update(readFileSync(path));
+    } catch {
+      hash.update("<missing>");
+    }
+  }
+
+  private hashTree(hash: ReturnType<typeof createHash>, dir: string, root: string): void {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      hash.update(`<missing-dir:${dir}>`);
+      return;
+    }
+    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        this.hashTree(hash, path, root);
+      } else if (entry.isFile()) {
+        this.hashFile(hash, path, path.slice(root.length + 1));
+      }
+    }
+  }
+
+  /**
+   * A deterministic fingerprint of everything that can change the compiled
+   * execd: the build script, its source, the protocol sources it imports,
+   * the lockfile and the Bun runtime. The container is immutable, so one
+   * computation per process is enough; a source edit in dev requires a
+   * server restart anyway.
+   */
+  private buildFingerprint(): string {
+    if (this.fingerprint !== null) return this.fingerprint;
+    const script = resolve(this.deps.config.execdBuildScript);
+    // clients/execd/build.sh -> the repo root is two directories above the
+    // script's own directory.
+    const repoRoot = resolve(dirname(script), "../..");
+    const hash = createHash("sha256");
+    hash.update(`bun:${process.versions.bun ?? ""}\n`);
+    hash.update(`protocol:${EXECD_PROTOCOL_VERSION}\n`);
+    this.hashFile(hash, script);
+    this.hashFile(hash, join(repoRoot, "clients/execd/package.json"));
+    this.hashFile(hash, join(repoRoot, "bun.lock"));
+    this.hashTree(hash, join(repoRoot, "clients/execd/src"), repoRoot);
+    this.hashTree(hash, join(repoRoot, "packages/protocol/src"), repoRoot);
+    this.fingerprint = hash.digest("hex");
+    return this.fingerprint;
+  }
+
+  /**
    * The cached artifact for a target when the pointer names a file that
    * still exists; `null` when a build is required.
    */
@@ -131,6 +197,13 @@ export class ExecdDistribution {
     if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
     const path = join(this.artifactDir(), this.artifactName(target, sha256));
     if (!existsSync(path)) return null;
+    try {
+      if (readFileSync(this.fingerprintPath(target), "utf8").trim() !== this.buildFingerprint()) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
     return {
       target,
       version: EXECD_PROTOCOL_VERSION,
@@ -204,6 +277,7 @@ export class ExecdDistribution {
         renameSync(tmpPath, finalPath);
       }
       writeFileSync(this.pointerPath(target), `${sha256}\n`, "utf8");
+      writeFileSync(this.fingerprintPath(target), `${this.buildFingerprint()}\n`, "utf8");
       return {
         target,
         version: EXECD_PROTOCOL_VERSION,

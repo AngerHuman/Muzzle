@@ -61,8 +61,8 @@ function badRequest(message: string): Error {
 
 /**
  * Only the two transport classes of failures are recoverable: a lost session
- * and an op deadline. `sudo_disabled` / `policy_denied` / `grant_expired` and
- * every verdict-shaped error are terminal — a recovery read cannot change them.
+ * and an op deadline. `sudo_disabled` / `grant_expired` and every
+ * verdict-shaped error are terminal — a recovery read cannot change them.
  */
 function isRecoverable(error: unknown): boolean {
   // Terminal transport verdicts (4401/4402/4403) carry recoverable=false:

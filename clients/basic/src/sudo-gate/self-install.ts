@@ -81,6 +81,60 @@ function isTrustedOwner(uid: number, options: CheckPathOptions): boolean {
 }
 
 /**
+ * Reports every problem on the existing ancestors of `dir` up to `/`. Missing
+ * components are skipped (the installer creates them as root), but a
+ * pre-existing world-writable or foreign-owned directory is a hard problem:
+ * it is the directory the root copy would land in.
+ */
+export function checkParentChain(
+  dir: string,
+  options: CheckPathOptions,
+  stat: (path: string) => {
+    isDirectory(): boolean;
+    isFile(): boolean;
+    uid: number;
+    mode: number;
+  } = statSync,
+): PathProblem[] {
+  const problems: PathProblem[] = [];
+  let current = dir;
+  for (;;) {
+    let stats: ReturnType<typeof stat>;
+    try {
+      stats = stat(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        problems.push({
+          path: current,
+          reason: `cannot be stat'd (${error instanceof Error ? error.message : String(error)})`,
+        });
+        return problems;
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+      continue;
+    }
+    if (!stats.isDirectory()) {
+      problems.push({ path: current, reason: "is not a directory" });
+    }
+    if (!isTrustedOwner(stats.uid, options)) {
+      problems.push({ path: current, reason: `is owned by uid ${stats.uid}` });
+    }
+    if ((stats.mode & 0o022) !== 0) {
+      problems.push({
+        path: current,
+        reason: `is group/world writable (mode 0${(stats.mode & 0o777).toString(8)})`,
+      });
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return problems;
+}
+
+/**
  * Reports every problem on the way from `path` up to `/`: a non-directory
  * parent, an untrusted owner, or a group/world write bit on a directory, and
  * for the file itself "not a regular file".
@@ -201,6 +255,15 @@ export function selfInstall(options: SelfInstallOptions): SelfInstallResult {
     throw new Error(
       `${options.binaryPath} is not a trustworthy source: ${sourceProblems.join("; ")}. ` +
         "Copy it to a directory the agent user cannot write (for example your home) and re-run.",
+    );
+  }
+
+  const targetParents = checkParentChain(dirname(options.targetPath), options.check, stat);
+  if (targetParents.length > 0) {
+    throw new Error(
+      `${dirname(options.targetPath)} is not a trustworthy install location: ` +
+        targetParents.map((problem) => `${problem.path} ${problem.reason}`).join("; ") +
+        ". Fix the ownership/mode (0755 root:root, root-owned parents) and re-run.",
     );
   }
 
