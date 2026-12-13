@@ -198,7 +198,9 @@ describe("result guards", () => {
   });
 
   test("isExecdErrorPayload accepts an error frame and rejects ok/malformed frames", () => {
-    const frame = JSON.parse(encodeExecdError(2, "protocol_mismatch", "v1 agent", { have: "1.0.0" }));
+    const frame = JSON.parse(
+      encodeExecdError(2, "protocol_mismatch", "v1 agent", { have: "1.0.0" }),
+    );
     expect(isExecdErrorPayload(frame)).toBe(true);
     expect(isExecdErrorPayload(JSON.parse(encodeExecdError(2, "executor_busy", "busy")))).toBe(
       true,

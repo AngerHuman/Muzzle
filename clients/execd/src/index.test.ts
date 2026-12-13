@@ -14,6 +14,8 @@ describe("parseArgs", () => {
       hostPath: "/var/lib/muzzle-execd/host.json",
       keysPath: "/etc/muzzle/grant-keys.json",
       socketPath: null,
+      socketGroup: null,
+      jtiDbPath: null,
     });
   });
 

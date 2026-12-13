@@ -170,7 +170,12 @@ describe("selfInstall", () => {
     writeFileSync(source, "binary");
     chmodSync(source, 0o755);
     const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");
-    selfInstall({ binaryPath: source, targetPath: target, check: checkOptions(), stat: rootOwnedStat() });
+    selfInstall({
+      binaryPath: source,
+      targetPath: target,
+      check: checkOptions(),
+      stat: rootOwnedStat(),
+    });
 
     // The temp tree is owned by the test uid, so the "already installed" path
     // is exercised with a stat seam that reports the real host's root ownership.

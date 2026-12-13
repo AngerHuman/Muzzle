@@ -126,10 +126,9 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       // given; the keys are public, and the token is admin-minted and
       // short-lived. An admin session still works.
       const authorization = req.headers.get("authorization");
-      const bearer =
-        authorization !== null && authorization.startsWith("Bearer ")
-          ? authorization.slice("Bearer ".length).trim()
-          : null;
+      const bearer = authorization?.startsWith("Bearer ")
+        ? authorization.slice("Bearer ".length).trim()
+        : null;
       if (bearer === null || !deps.execdDist.validateDownloadToken(bearer)) {
         await requireAdmin(req, deps.auth, ctx.ip);
       }

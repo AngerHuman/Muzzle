@@ -37,6 +37,8 @@ export interface CliOptions {
   hostPath: string;
   keysPath: string;
   socketPath: string | null;
+  socketGroup: string | null;
+  jtiDbPath: string | null;
 }
 
 export const USAGE = `muzzle-execd — Muzzle host root executor (Linux only)
@@ -46,6 +48,8 @@ Usage: muzzle-execd [options]
   --host <path>      host.json       (default ${DEFAULT_HOST_STATE_PATH})
   --keys <path>      grant-keys.json (default ${DEFAULT_KEYS_PATH})
   --socket <path>    override the default UDS path (${EXECD_DEFAULTS.socketPath})
+  --socket-group <g> override the socket group (${EXECD_DEFAULTS.socketGroup})
+  --jti <path>       override the replay store (${EXECD_DEFAULTS.jtiDbPath})
   --version          print the execd protocol version, then exit
   --help             this text
 
@@ -66,6 +70,8 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     hostPath: DEFAULT_HOST_STATE_PATH,
     keysPath: DEFAULT_KEYS_PATH,
     socketPath: null,
+    socketGroup: null,
+    jtiDbPath: null,
   };
 
   const takeValue = (flag: string, inline: string | undefined, index: number): [string, number] => {
@@ -106,6 +112,18 @@ export function parseArgs(argv: readonly string[]): CliOptions {
       case "--socket": {
         const [value, at] = takeValue(flag, inline, i);
         options.socketPath = value;
+        i = at;
+        break;
+      }
+      case "--socket-group": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.socketGroup = value;
+        i = at;
+        break;
+      }
+      case "--jti": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.jtiDbPath = value;
         i = at;
         break;
       }
@@ -192,6 +210,8 @@ async function run(options: CliOptions): Promise<number> {
   const config: ExecdRuntimeConfig = {
     ...EXECD_DEFAULTS,
     ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
+    ...(options.socketGroup === null ? {} : { socketGroup: options.socketGroup }),
+    ...(options.jtiDbPath === null ? {} : { jtiDbPath: options.jtiDbPath }),
   };
 
   let host: HostState;

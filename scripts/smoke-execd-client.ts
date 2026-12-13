@@ -35,7 +35,6 @@ interface Args {
   gid: number;
   hostId: string;
   exclaveId: string;
-  profile: string;
   runAsUid: number;
   runAsGid: number;
 }
@@ -65,7 +64,6 @@ function parseArgs(argv: string[]): Args {
     gid: Number(need("gid")),
     hostId: need("host-id"),
     exclaveId: need("exclave-id"),
-    profile: need("profile"),
     runAsUid: Number(need("run-as-uid")),
     runAsGid: Number(need("run-as-gid")),
   };
@@ -146,16 +144,13 @@ async function main(): Promise<void> {
   expect(posture.available, "probe.available");
   expect(typeof posture.policyHash === "string", "probe.policyHash");
   expect(posture.callerUid === args.uid, `probe.callerUid ${posture.callerUid} != ${args.uid}`);
-  console.log(
-    `ok probe: host=${posture.hostId} uid=${posture.callerUid} policy=${posture.policyHash}`,
-  );
+  console.log(`ok probe: host=${posture.hostId} uid=${posture.callerUid}`);
 
   // 2. prepare
   const prepared = await call(socket, "prepare", {
     command: "uname",
     args: ["-a"],
     cwd: "/",
-    profile: args.profile,
   });
   expect(prepared.ok, `prepare failed: ${prepared.code} ${prepared.message}`);
   const plan = prepared.result as {
@@ -178,7 +173,6 @@ async function main(): Promise<void> {
     exclaveId: args.exclaveId,
     hostId: args.hostId,
     callerUid: args.uid,
-    profile: args.profile,
     execPath: plan.execPath,
     binarySha256: plan.binarySha256,
     argv: plan.argv,
@@ -215,7 +209,6 @@ async function main(): Promise<void> {
     command: "sleep",
     args: ["30"],
     cwd: "/",
-    profile: "sleep",
   });
   expect(longPlan.ok, `sleep prepare failed: ${longPlan.code} ${longPlan.message}`);
   const long = longPlan.result as typeof plan;
@@ -225,7 +218,6 @@ async function main(): Promise<void> {
     exclaveId: args.exclaveId,
     hostId: args.hostId,
     callerUid: args.uid,
-    profile: "sleep",
     execPath: long.execPath,
     binarySha256: long.binarySha256,
     argv: long.argv,
@@ -274,7 +266,6 @@ async function main(): Promise<void> {
     exclaveId: args.exclaveId,
     hostId: args.hostId,
     callerUid: args.uid,
-    profile: "sleep",
     execPath: long.execPath,
     binarySha256: long.binarySha256,
     argv: long.argv,
@@ -311,7 +302,6 @@ async function main(): Promise<void> {
     command: "uname",
     args: ["-a"],
     cwd: "/",
-    profile: args.profile,
   });
   const clientNow = Math.floor(Date.now() / 1000);
   const clientGrant = signGrant(args, {
@@ -320,7 +310,6 @@ async function main(): Promise<void> {
     exclaveId: args.exclaveId,
     hostId: args.hostId,
     callerUid: args.uid,
-    profile: args.profile,
     execPath: planned.execPath,
     binarySha256: planned.binarySha256,
     argv: planned.argv,

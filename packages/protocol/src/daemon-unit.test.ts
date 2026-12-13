@@ -78,4 +78,3 @@ describe("grantKeysJson", () => {
     expect(JSON.parse(rest)).toEqual(JSON.parse(withNewline));
   });
 });
-
