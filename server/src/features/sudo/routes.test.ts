@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExclavePosture } from "@muzzle/protocol";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
@@ -7,6 +10,8 @@ import { errorResponse } from "../../core/http/response";
 import { Router } from "../../core/http/router";
 import type { ExclaveEventPort } from "../../core/ops";
 import { Auth } from "../auth";
+import { BuildQueue } from "../exclaves";
+import { ExecdDistribution } from "./execd-dist";
 import { registerSudoRoutes } from "./routes";
 import { ensureSudoSigningKeys } from "./signing";
 import type { SudoServiceDeps } from "./types";
@@ -23,11 +28,11 @@ import type { SudoServiceDeps } from "./types";
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
+  agentUid: 1000,
   executor: {
     available: true,
-    version: "0.2.0",
+    version: "2.0.0",
     hostId: "host-1234",
-    policyHash: "ph-abc123",
     pinnedGrantKids: ["0123456789abcdef"],
     callerUid: 1000,
   },
@@ -64,8 +69,19 @@ async function makeHarness(): Promise<Harness> {
   };
 
   const router = new Router();
-  registerSudoRoutes(router, { db, auth, config, sudo });
-  return { router, db, config, token, pushes };
+  // A stub execd build script: "builds" a fixed binary so the download-token
+  // tests never compile anything.
+  const buildDir = mkdtempSync(join(tmpdir(), "muzzle-execd-routes-test-"));
+  const stubScript = join(buildDir, "build-stub.sh");
+  writeFileSync(stubScript, '#!/bin/sh\nprintf "fake-execd-binary" > "$OUTFILE"\n');
+  const execdConfig = {
+    ...config,
+    artifactDir: join(buildDir, "artifacts"),
+    execdBuildScript: stubScript,
+  };
+  const execdDist = new ExecdDistribution({ config: execdConfig, buildQueue: new BuildQueue(1) });
+  registerSudoRoutes(router, { db, auth, config: execdConfig, sudo, execdDist });
+  return { router, db, config: execdConfig, token, pushes };
 }
 
 /** One API call through the router; `token: null` skips the Authorization header. */
@@ -100,8 +116,8 @@ function insertExclave(
   const posture = seed.posture === undefined ? LINUX_POSTURE : seed.posture;
   db.query(
     `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
-       sudo_enabled, sudo_allowed_bins, last_posture_json, last_posture_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       sudo_enabled, last_posture_json, last_posture_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     `exclave-${id}`,
@@ -111,7 +127,6 @@ function insertExclave(
     "/app",
     "2026-01-01T00:00:00.000Z",
     seed.enabled ?? 1,
-    JSON.stringify(["echo"]),
     posture === null ? null : JSON.stringify(posture),
     "2026-01-01T00:00:00.000Z",
   );
@@ -131,6 +146,17 @@ describe("sudo routes: admin guard", () => {
       const response = await call(harness, "GET", path, { token: null });
       expect(response.status).toBe(401);
     }
+    // The token mint is admin-only; the download itself is token-authenticated
+    // (no session), so it answers 401 on a *token*, not a missing session.
+    const mint = await call(harness, "POST", "/api/execd/download-token", {
+      token: null,
+      body: { target: "bun-linux-x64" },
+    });
+    expect(mint.status).toBe(401);
+    const download = await call(harness, "GET", "/api/execd/download?token=bogus", {
+      token: null,
+    });
+    expect(download.status).toBe(401);
     const patch = await call(harness, "PATCH", "/api/exclaves/ex_guard/sudo", {
       token: null,
       body: { enabled: true },
@@ -295,5 +321,68 @@ describe("GET /api/sudo/rotation-status", () => {
       { id: "ex_rotation", lastSeenAt: null, stale: true, upgraded: false },
     ]);
     expect(body.safeToRotate).toBe(true);
+  });
+});
+
+describe("execd distribution routes", () => {
+  test("POST /api/execd/download-token mints a single-use 10-minute token", async () => {
+    const harness = await makeHarness();
+
+    const response = await call(harness, "POST", "/api/execd/download-token", {
+      body: { target: "bun-linux-x64" },
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      token: string;
+      target: string;
+      version: string;
+      sha256: string;
+      url: string;
+    };
+    expect(body.target).toBe("bun-linux-x64");
+    expect(body.version).toBe("2.0.0");
+    expect(body.token).toMatch(/^exd_[0-9a-f]{64}$/u);
+    // sha256 of the stub build output ("fake-execd-binary").
+    expect(body.sha256).toBe("f4ae69917cdb2e0b0a11bad427096ffe92b92d50714a5c0208f2be7e6f44c08b");
+    expect(body.url).toBe(`/api/execd/download?token=${body.token}`);
+  });
+
+  test("a non-linux or unknown target is 400", async () => {
+    const harness = await makeHarness();
+    for (const target of ["bun-darwin-arm64", "bun-windows-x64", "sparc-solaris", ""]) {
+      const response = await call(harness, "POST", "/api/execd/download-token", {
+        body: { target },
+      });
+      expect(response.status).toBe(400);
+    }
+  });
+
+  test("GET /api/execd/download streams the binary with x-execd-sha256 and consumes the token", async () => {
+    const harness = await makeHarness();
+
+    const mint = await call(harness, "POST", "/api/execd/download-token", {
+      body: { target: "bun-linux-arm64" },
+    });
+    const { sha256, url } = (await mint.json()) as {
+      sha256: string;
+      url: string;
+    };
+
+    // The download needs no admin session — only the token.
+    const download = await call(harness, "GET", url, { token: null });
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-type")).toBe("application/octet-stream");
+    expect(download.headers.get("x-execd-sha256")).toBe(sha256);
+    expect(await download.text()).toBe("fake-execd-binary");
+
+    // Single-use: the same token is dead now.
+    const replay = await call(harness, "GET", url, { token: null });
+    expect(replay.status).toBe(401);
+  });
+
+  test("an unknown token is 401; a missing token param is 400", async () => {
+    const harness = await makeHarness();
+    expect((await call(harness, "GET", "/api/execd/download?token=nope")).status).toBe(401);
+    expect((await call(harness, "GET", "/api/execd/download")).status).toBe(400);
   });
 });

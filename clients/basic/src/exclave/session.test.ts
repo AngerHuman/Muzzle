@@ -971,6 +971,7 @@ describe("TcpApi over the exclave session", () => {
         clientKey: CLIENT_CERT.keyPem,
         serverCert: SERVER_CERT.certPem,
         serverCerts: [SERVER_CERT.certPem],
+        exclaveId: "ex_test",
         execdSocketPath: "/run/muzzle/exec.sock",
       },
       session,

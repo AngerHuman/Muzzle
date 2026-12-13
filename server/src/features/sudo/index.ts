@@ -4,6 +4,14 @@
  * internal to the feature — a consumer that needs more imports the concrete
  * module (`./service`, `./repository`, …), never a widened barrel.
  */
+
+export {
+  EXECD_BUILD_TARGETS,
+  EXECD_DOWNLOAD_TOKEN_TTL_MS,
+  type ExecdArtifact,
+  ExecdDistribution,
+  type ExecdDownloadTokenResponse,
+} from "./execd-dist";
 export { createExpiryCoordinator } from "./expiry";
 export { createSudoOpsHandler } from "./ops";
 export { pruneSudoRequests, reconcileRevokedSudoGates } from "./repository";

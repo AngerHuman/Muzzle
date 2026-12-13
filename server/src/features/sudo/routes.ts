@@ -10,6 +10,7 @@ import { errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
+import { type ExecdDistribution, type ExecdDownloadTokenResponse } from "./execd-dist";
 import {
   getSudoRequestById,
   getSudoRotationStatus,
@@ -28,11 +29,13 @@ import {
 } from "./validation";
 
 /**
- * The sudo gate's REST surface: the operator mutations (policy patch, revoke)
- * and the three read surfaces (audit history, signing keys, rotation status).
- * Every route is admin-only (`requireAdmin`), and the mutations ride the
- * existing cross-site Origin guard in `MuzzleApp` — the routes themselves add
- * no transport of their own; pushes leave through the service's event port.
+ * The sudo gate's REST surface: the operator mutations (policy patch, revoke),
+ * the read surfaces (audit history, signing keys, rotation status) and the
+ * execd distribution pair (`POST /api/execd/download-token` admin-only,
+ * `GET /api/execd/download` token-only — the token is the credential).
+ * Every session route is admin-only (`requireAdmin`), and the mutations ride
+ * the existing cross-site Origin guard in `MuzzleApp` — the routes themselves
+ * add no transport of their own; pushes leave through the service's event port.
  *
  * The domain answers `SudoError`; this file owns its HTTP mapping:
  * `not_found` → 404, `sudo_unavailable` → 409, the v1 policy refusal
@@ -46,6 +49,8 @@ export interface SudoRouteDeps {
   config: ServerConfig;
   /** The domain service bag: signer, event port, admin events, expiry, config, db. */
   sudo: SudoServiceDeps;
+  /** Execd binary distribution (build + token-authenticated download). */
+  execdDist: ExecdDistribution;
   /** Projects live presence into the refreshed records; the composition root injects the hub. */
   presence?: PresenceSource;
 }
@@ -117,7 +122,16 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
 
   router.add("/api/sudo/signing-keys", {
     GET: async (req, ctx) => {
-      await requireAdmin(req, deps.auth, ctx.ip);
+      // The host's `--sudo-gate` presents the Console download token it was
+      // given; the keys are public, and the token is admin-minted and
+      // short-lived. An admin session still works.
+      const authorization = req.headers.get("authorization");
+      const bearer = authorization?.startsWith("Bearer ")
+        ? authorization.slice("Bearer ".length).trim()
+        : null;
+      if (bearer === null || !deps.execdDist.validateDownloadToken(bearer)) {
+        await requireAdmin(req, deps.auth, ctx.ip);
+      }
       const { signer } = deps.sudo;
       const body: SudoSigningKeysResponse = {
         active: signer.active,
@@ -136,6 +150,48 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
         return errorJson("The kid query parameter is required.", 400);
       }
       return json(getSudoRotationStatus(deps.sudo, kid));
+    },
+  });
+
+  // Execd distribution. The token mint is admin-only; the download itself is
+  // authenticated by the single-use token alone, because the fetching host
+  // runs `curl` with no admin cookie — the token IS the credential.
+  router.add("/api/execd/download-token", {
+    POST: (req, ctx) =>
+      withSudoErrors(async () => {
+        await requireAdmin(req, deps.auth, ctx.ip);
+        const body = await readJsonObject(req);
+        const target = body.target;
+        if (typeof target !== "string" || target === "") {
+          return errorJson("target must be a build target string.", 400);
+        }
+        const token: ExecdDownloadTokenResponse = await deps.execdDist.mintDownloadToken(target);
+        return json(token);
+      }),
+  });
+
+  router.add("/api/execd/download", {
+    GET: (_req, ctx) => {
+      const token = ctx.url.searchParams.get("token");
+      if (token === null || token === "") {
+        return errorJson("The token query parameter is required.", 400);
+      }
+      // Single-use: consuming the token here is the whole point — a replayed
+      // or leaked URL is dead on first use.
+      const pending = deps.execdDist.consumeDownloadToken(token);
+      if (pending === null) {
+        return errorJson("Invalid, expired or already-used download token.", 401);
+      }
+      const file = Bun.file(pending.path);
+      return new Response(file, {
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(file.size),
+          "content-disposition": `attachment; filename="muzzle-execd-${pending.target}"`,
+          "x-execd-sha256": pending.sha256,
+          "cache-control": "no-store",
+        },
+      });
     },
   });
 }

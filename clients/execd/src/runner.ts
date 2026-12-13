@@ -14,35 +14,36 @@ import {
   type ExecdPrepareResult,
   MAX_UDS_RESPONSE_BYTES,
 } from "@muzzle/protocol/execd";
+import type { HostState } from "@muzzle/protocol/host-state";
 import {
   SUDO_REQUEST_LIMITS,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
 import { type AuditEvent, type AuditSink, type AuditStatus } from "./audit";
-import {
-  DEFAULT_MAX_MEMORY_BYTES_PER_EXEC,
-  DEFAULT_MAX_TASKS_PER_EXEC,
-  type ExecdConfig,
-  type GrantKeySet,
-} from "./config";
+import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
+import { assertNotInterpreter, assertSafeEnv, InvariantError } from "./invariants";
 import { type JtiStore } from "./jti-store";
-import { type LoadedPolicy, type SudoProfile, selectProfile } from "./policy";
 import { verifyGrant } from "./verify";
 
 /**
  * The v1 execution half of the sudo gate (Phase 2 plan §4.2). `prepare` is
- * the read-only pre-flight (fixed-PATH resolution, root-owned binary check,
- * caller-writable cwd check, argv limits, policy match, streaming sha256 —
- * last and single-flighted, so denied requests never hash); `exec` is the
- * verified spawn (re-check the binary, spend the jti, clean env, timeout
- * SIGTERM -> SIGKILL, capped reads with draining); `cancel` and
- * `shutdown` kill process trees.
+ * the read-only pre-flight (fixed-PATH resolution, root-owned binary + path
+ * chain, caller-safe cwd, argv limits, a denylist sanity guard, streaming
+ * sha256 — last and single-flighted, so refused requests never hash); `exec`
+ * is the verified spawn (re-check the binary and the denylist, spend the jti,
+ * clean env, timeout SIGTERM -> SIGKILL, capped reads with draining); `cancel`
+ * and `shutdown` kill process trees.
  *
- * Isolation is `systemd-run --scope` when the option AND the config enable
- * it and a real systemd is present; otherwise a detached PGID killed through
- * `process.kill(-pid, ...)` — and a root profile refuses outright when no
- * scope is available (`requireSystemdScopeForRoot`). The TOCTOU window
+ * There is no policy and no profile any more: the Hub signs one exact command
+ * and the executor runs exactly that command. What is left here is the
+ * envelope — which file may be executed at all — not a judgement about which
+ * command is acceptable.
+ *
+ * Isolation is `systemd-run --scope` when the compiled-in config enables it
+ * and a real systemd is present; otherwise a detached PGID killed through
+ * `process.kill(-pid, ...)` — and a root run refuses outright when no scope
+ * is available (`requireSystemdScopeForRoot`). The TOCTOU window
  * between the sha256 re-check and `execve` is mitigated, not closed: the
  * binary's whole directory chain must be root-owned and non-writable
  * (`assertRootOwnedPathChain`), so only a root writer inside the chain can
@@ -217,6 +218,23 @@ export function assertRootOwnedPathChain(execPath: string): void {
   }
 }
 
+/**
+ * Applies the interpreter denylist and maps the invariant's plain error onto
+ * the executor's vocabulary. Kept here (not in `invariants.ts`) so the guard
+ * module stays free of `RunnerError` and can be reused by the installer.
+ */
+function assertDenylisted(execPath: string, details: Record<string, unknown>): void {
+  try {
+    assertNotInterpreter(execPath);
+  } catch (error) {
+    if (!(error instanceof InvariantError)) throw error;
+    // `binary_unsafe` is the code for "this file may not be executed at all";
+    // the message says which rule refused, so an operator can tell the
+    // denylist apart from a permissions problem in the audit trail.
+    throw new RunnerError("binary_unsafe", error.message, { ...details, reason: "denylist" });
+  }
+}
+
 /** The pure result of building a `systemd-run --scope` invocation. */
 export interface SystemdScopeSpawn {
   /** The unit name `systemd-run` gets; `signalTree` appends `.scope` to it. */
@@ -230,7 +248,7 @@ export interface SystemdScopeSpawn {
  * the property set (`KillMode` + the P1 ceilings `TasksMax`/`MemoryMax`) and
  * the unit naming are testable without a spawn; `spawnProcess` is the only
  * caller. Missing config values fall back to the loader defaults, so a
- * hand-built `ExecdConfig` literal behaves like a loaded one.
+ * hand-built `ExecdRuntimeConfig` literal behaves like the compiled-in one.
  *
  * Why only these properties: on systemd 255+ a scope unit exposes `KillMode`,
  * `Tasks*`, `Memory*` and `OOM*` — `LimitCORE`/`PrivateTmp` are `[Service]`
@@ -244,7 +262,7 @@ export interface SystemdScopeSpawn {
 export function systemdScopeArgs(
   payload: SudoGrantPayload,
   env: Record<string, string>,
-  config: Pick<ExecdConfig, "maxTasksPerExec" | "maxMemoryBytesPerExec">,
+  config: Partial<Pick<ExecdRuntimeConfig, "maxTasksPerExec" | "maxMemoryBytesPerExec">>,
 ): SystemdScopeSpawn {
   // The full jti, not a prefix: two concurrent execs must never share a unit
   // name (a shared name makes systemctl kill reach the wrong process).
@@ -261,16 +279,16 @@ export function systemdScopeArgs(
       `--unit=${unitName}`,
       "--property=KillMode=control-group",
       // P1 resource ceilings: a runaway command is capped by the scope.
-      `--property=TasksMax=${config.maxTasksPerExec ?? DEFAULT_MAX_TASKS_PER_EXEC}`,
-      `--property=MemoryMax=${config.maxMemoryBytesPerExec ?? DEFAULT_MAX_MEMORY_BYTES_PER_EXEC}`,
+      `--property=TasksMax=${config.maxTasksPerExec ?? EXECD_DEFAULTS.maxTasksPerExec}`,
+      `--property=MemoryMax=${config.maxMemoryBytesPerExec ?? EXECD_DEFAULTS.maxMemoryBytesPerExec}`,
       `--working-directory=${payload.cwd}`,
       `--uid=${payload.runAsUid}`,
       `--gid=${payload.runAsGid}`,
       // F22: this cmdline is world-readable (`ps`, journald, `systemctl
-      // show`), so `profile.env` is not for secrets — see the env
-      // construction in `runExec`. The scope unit rejects
-      // `EnvironmentFile=` ("Unknown assignment", systemd 259), so there is
-      // no 0600 side channel to hide values in.
+      // show`), so the env is limited to the non-secret PATH/HOME/LANG the
+      // runner owns — see the env construction in `runExec`. The scope unit
+      // rejects `EnvironmentFile=` ("Unknown assignment", systemd 259), so
+      // there is no 0600 side channel to hide values in.
       ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
       "--",
       payload.execPath,
@@ -295,7 +313,7 @@ interface InFlightEntry {
 /**
  * The spawn seam `spawnProcess` runs through: production is `Bun.spawn`
  * itself; a test swaps it to make `systemd-run` fail to start so the
- * root-profile refusal is reachable without a real systemd host. The options
+ * root-run refusal is reachable without a real systemd host. The options
  * type matches the runner's two spawn shapes (piped stdio, detached).
  */
 export type ExecdSpawnFn = (
@@ -304,11 +322,15 @@ export type ExecdSpawnFn = (
 ) => Bun.Subprocess<"ignore", "pipe", "pipe">;
 
 export interface RunnerOptions {
-  config: ExecdConfig;
-  /** Active key set: SIGHUP re-reads grant-keys.json under the running executor. */
+  /** The compiled-in ceilings (no file, no override path on a real host). */
+  config: ExecdRuntimeConfig;
+  /**
+   * The current `host.json`: SIGHUP re-reads `allowedUids`/`allowedExclaves`
+   * under the running executor, and `hostId` is immutable across reloads.
+   */
+  host: () => HostState;
+  /** The current grant keys: SIGHUP re-reads `grant-keys.json`. */
   keys: () => GrantKeySet;
-  /** SIGHUP reload reads the current policy; each call sees the fresh one. */
-  policy: () => LoadedPolicy;
   jti: JtiStore;
   audit: AuditSink;
 }
@@ -322,15 +344,15 @@ export interface ExecutorSeams {
   /**
    * Test seam for the spawn itself; defaults to `Bun.spawn`. Lets a test make
    * `systemd-run` fail to start, which is the only way to reach the
-   * root-profile refusal in `spawnProcess` off a systemd host.
+   * root-run refusal in `spawnProcess` off a systemd host.
    */
   spawn?: ExecdSpawnFn;
 }
 
 export class Executor {
-  private readonly config: ExecdConfig;
+  private readonly config: ExecdRuntimeConfig;
+  private readonly host: () => HostState;
   private readonly keys: () => GrantKeySet;
-  private readonly policy: () => LoadedPolicy;
   private readonly jti: JtiStore;
   private readonly audit: AuditSink;
   private readonly spawnFn: ExecdSpawnFn;
@@ -347,8 +369,8 @@ export class Executor {
 
   constructor(options: RunnerOptions, seams: ExecutorSeams = {}) {
     this.config = options.config;
+    this.host = options.host;
     this.keys = options.keys;
-    this.policy = options.policy;
     this.jti = options.jti;
     this.audit = options.audit;
     this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
@@ -357,6 +379,15 @@ export class Executor {
   /** The live number of reserved exec slots (tests, server-side ceiling). */
   get inFlight(): number {
     return this.active.size;
+  }
+
+  /**
+   * `hostId` for every result and audit line. Read through the getter, so a
+   * SIGHUP reload cannot leave the executor and the server naming different
+   * hosts; `index.ts` refuses a reload that would change it.
+   */
+  private hostId(): string {
+    return this.host().hostId;
   }
 
   // --- prepare ---------------------------------------------------------------------
@@ -377,14 +408,19 @@ export class Executor {
   }
 
   /**
-   * Read-only pre-flight (§3.2): fixed-PATH resolution, root-owned binary
-   * check, caller-writable cwd check, argv limits, the policy match, and —
-   * only for a request that survives every cheap check — the streaming
+   * Read-only pre-flight: fixed-PATH resolution, the root-owned binary and its
+   * path chain, the caller-safe cwd, argv limits, the interpreter denylist and
+   * — only for a request that survives every cheap check — the streaming
    * sha256 (single-flighted per binary). Never audits: a refused prepare is
    * not worth a journald line, and a successful one writes nothing.
+   *
+   * Pure observation means exactly that: the answer is the command as it would
+   * run (`execPath`, `binarySha256`, argv, cwd) plus the compiled-in ceilings.
+   * Nothing here decides whether the command is *allowed* — the Hub does that,
+   * and `exec` re-proves every fact before spawning.
    */
   async prepare(
-    request: { command: string; args?: string[]; cwd?: string; profile?: string },
+    request: { command: string; args?: string[]; cwd?: string },
     callerUid: number,
   ): Promise<ExecdPrepareResult> {
     const command = request.command;
@@ -397,7 +433,7 @@ export class Executor {
       command === "." ||
       command === ".."
     ) {
-      throw new RunnerError("policy_denied", "`command` must be a bare command name.", {
+      throw new RunnerError("bad_request", "`command` must be a bare command name.", {
         reason: "command",
       });
     }
@@ -445,12 +481,12 @@ export class Executor {
       cwd = realpathSync(request.cwd ?? "/");
       cwdStats = statSync(cwd);
     } catch {
-      throw new RunnerError("policy_denied", "`cwd` does not resolve to an existing path.", {
+      throw new RunnerError("bad_request", "`cwd` does not resolve to an existing path.", {
         reason: "cwd",
       });
     }
     if (!cwdStats.isDirectory()) {
-      throw new RunnerError("policy_denied", "`cwd` is not a directory.", { reason: "cwd" });
+      throw new RunnerError("bad_request", "`cwd` is not a directory.", { reason: "cwd" });
     }
     // Caller groups are unknown here, so the check is conservative: an
     // owner-writable cwd for the caller's own uid, or any group/world-write
@@ -459,7 +495,7 @@ export class Executor {
       (cwdStats.uid === callerUid && (cwdStats.mode & 0o200) !== 0) ||
       (cwdStats.mode & 0o022) !== 0
     ) {
-      throw new RunnerError("policy_denied", "`cwd` is writable by the caller.", {
+      throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
         reason: "cwd",
       });
     }
@@ -481,38 +517,10 @@ export class Executor {
       }
     }
 
-    // The policy check comes before profile matching: a deny-all policy
-    // (`policyHash: null`) is `policy_unavailable`, never a generic
-    // "no profile matched" (§0.3, and the order `verify.ts` uses).
-    const currentPolicy = this.policy();
-    if (currentPolicy.policyHash === null) {
-      throw new RunnerError("policy_unavailable", "Host sudo policy is unavailable.");
-    }
-    const profile = selectProfile(currentPolicy, {
-      execPath,
-      argv: args,
-      cwd,
-      ...(request.profile === undefined ? {} : { profile: request.profile }),
-    });
-    if (profile === null) {
-      throw new RunnerError("policy_denied", "No policy profile matches the request.", {
-        reason: "profile",
-        command,
-        execPath,
-        ...(request.profile === undefined ? {} : { profile: request.profile }),
-      });
-    }
-
-    // A setuid/setgid bit on the target binary turns a non-root run into a
-    // silent escalation to the file's owner (F08). The profile's `runAsUid`
-    // is the authority, so only a non-root run refuses; a root profile gains
-    // nothing from the bit.
-    if (profile.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
-      throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
-        command,
-        execPath,
-      });
-    }
+    // The denylist is a sanity guard, not a security boundary (see
+    // `invariants.ts`): it keeps `sudo_exec("bash", ["-c", …])` from being the
+    // obvious first move and keeps the audit trail legible.
+    assertDenylisted(execPath, { command, execPath });
 
     // The hash is the most expensive step, so it runs last: a request that
     // fails any cheap check above never streams the binary (F03). Concurrent
@@ -520,16 +528,15 @@ export class Executor {
     const binarySha256 = await this.hashForPrepare(execPath);
 
     return {
-      hostId: this.config.hostId,
+      hostId: this.hostId(),
       callerUid,
-      profile: profile.name,
       command,
       execPath,
       binarySha256,
       argv: args,
       cwd,
-      maxTimeoutMs: profile.maxTimeoutMs,
-      maxOutputBytes: profile.maxOutputBytes,
+      maxTimeoutMs: this.config.maxTimeoutMs,
+      maxOutputBytes: this.config.maxOutputBytes,
     };
   }
 
@@ -558,7 +565,6 @@ export class Executor {
   ): Promise<ExecdExecResult> {
     const startedAt = Date.now();
     let payload: SudoGrantPayload | undefined;
-    let profile: SudoProfile | undefined;
     // Only the call that actually inserted the slot may delete it in
     // `finally`: a concurrent replay of an in-flight jti throws before
     // `active.set`, and must not erase the legitimate running entry.
@@ -571,16 +577,15 @@ export class Executor {
       const outcome = verifyGrant({
         envelope,
         keys: this.keys(),
-        config: this.config,
+        host: this.host(),
+        limits: this.config,
         callerUid: caller.uid,
-        policy: this.policy(),
         nowMs: Date.now(),
       });
       if (!outcome.ok) {
         throw new RunnerError(outcome.code, outcome.message, outcome.details);
       }
       payload = outcome.payload;
-      profile = outcome.profile;
 
       // 2. Concurrency ceilings — checked and reserved synchronously, before
       //    the first await, so two connections cannot race for the last slot.
@@ -658,6 +663,9 @@ export class Executor {
       // against a snapshot of the host, and a user-writable parent could have
       // been made writable (or the file swapped) since.
       assertRootOwnedPathChain(payload.execPath);
+      // Same denylist rule as `prepare`: a signed grant must not be able to
+      // hand the executor a shell it would have refused to prepare.
+      assertDenylisted(payload.execPath, { execPath: payload.execPath });
       const actualSha256 = await sha256File(payload.execPath);
       const expected = Buffer.from(payload.binarySha256, "hex");
       const actual = Buffer.from(actualSha256, "hex");
@@ -683,14 +691,13 @@ export class Executor {
         this.audit.write({
           ts: new Date().toISOString(),
           event: "cancelled",
-          hostId: this.config.hostId,
+          hostId: this.hostId(),
           status: "cancelled",
           exclaveId: payload.exclaveId,
           requestId: payload.requestId,
           jti: payload.jti,
           callerUid: caller.uid,
           ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
-          profile: profile.name,
           execPath: payload.execPath,
           binarySha256: payload.binarySha256,
           ...argvDigest(payload.argv),
@@ -728,7 +735,7 @@ export class Executor {
         this.config.requireSystemdScopeForRoot !== false &&
         !this.systemdScopeAvailable()
       ) {
-        throw new RunnerError("exec_failed", "systemd scope is required for root profiles", {
+        throw new RunnerError("exec_failed", "systemd scope is required for root executions", {
           reason: "scope_required",
         });
       }
@@ -742,10 +749,10 @@ export class Executor {
       try {
         cwdReal = realpathSync(payload.cwd);
       } catch {
-        throw new RunnerError("policy_denied", "`cwd` vanished.", { reason: "cwd" });
+        throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
       }
       if (cwdReal !== payload.cwd) {
-        throw new RunnerError("policy_denied", "`cwd` now resolves elsewhere.", {
+        throw new RunnerError("bad_request", "`cwd` now resolves elsewhere.", {
           reason: "cwd",
         });
       }
@@ -753,14 +760,14 @@ export class Executor {
       try {
         cwdStats = statSync(payload.cwd);
       } catch {
-        throw new RunnerError("policy_denied", "`cwd` vanished.", { reason: "cwd" });
+        throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
       }
       if (
         !cwdStats.isDirectory() ||
         (cwdStats.uid === caller.uid && (cwdStats.mode & 0o200) !== 0) ||
         (cwdStats.mode & 0o022) !== 0
       ) {
-        throw new RunnerError("policy_denied", "`cwd` is writable by the caller.", {
+        throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
           reason: "cwd",
         });
       }
@@ -775,20 +782,20 @@ export class Executor {
       }
 
       // 5-7. Clean env, spawn, timeout and capped reads.
-      // F22: `profile.env` rides to the child through `--setenv=` on the
-      // systemd path (the wrapper's cmdline is world-readable: ps, journald,
-      // `systemctl show`) and through the spawn env on the PGID path.
-      // Profile env values are therefore NOT secrets; keep tokens out of
-      // them — the scope unit rejects `EnvironmentFile=`, so a 0600 env file
-      // is not an option.
+      // The child env is built here and nowhere else: the caller's environment
+      // never reaches a privileged run, and `assertSafeEnv` fails loudly if a
+      // future change tries to smuggle `PATH`/`HOME`/`LANG`/`LD_*` in (the
+      // same three keys the executor owns). On the systemd path these values
+      // ride `--setenv=` on a world-readable cmdline (ps, journald,
+      // `systemctl show`), so they must stay non-secret anyway.
       const env: Record<string, string> = {
         PATH: FIXED_PATH,
         // `/root` is only meaningful for a root run; a non-root run gets the
         // neutral `/` rather than a home it cannot read.
         HOME: payload.runAsUid === 0 ? "/root" : "/",
         LANG: "C.UTF-8",
-        ...profile.env,
       };
+      assertSafeEnv(env);
       const { proc, unitName } = this.spawnProcess(payload, env);
       activeEntry.pid = proc.pid;
       activeEntry.unitName = unitName;
@@ -797,7 +804,9 @@ export class Executor {
         this.signalTree(activeEntry, "SIGTERM");
       }
 
-      const timeoutMs = Math.min(payload.timeoutMs, profile.maxTimeoutMs, this.config.maxTimeoutMs);
+      // The grant may ask for less than the host ceiling; it can never buy
+      // more (the TTL check bounds the claim, the config bounds the run).
+      const timeoutMs = Math.min(payload.timeoutMs, this.config.maxTimeoutMs);
       let timedOut = false;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const timeoutTimer = setTimeout(() => {
@@ -809,11 +818,7 @@ export class Executor {
       timeoutTimer.unref();
 
       try {
-        const perStreamCap = Math.min(
-          payload.maxOutputBytes,
-          profile.maxOutputBytes,
-          this.config.maxOutputBytes,
-        );
+        const perStreamCap = Math.min(payload.maxOutputBytes, this.config.maxOutputBytes);
         // The retained pool is shared by both streams and sized so the
         // worst-case JSON inflation of the output still fits
         // `MAX_UDS_RESPONSE_BYTES` — `too_large` can no longer fire after
@@ -851,14 +856,13 @@ export class Executor {
         this.audit.write({
           ts: new Date().toISOString(),
           event,
-          hostId: this.config.hostId,
+          hostId: this.hostId(),
           status,
           exclaveId: payload.exclaveId,
           requestId: payload.requestId,
           jti: payload.jti,
           callerUid: caller.uid,
           ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
-          profile: profile.name,
           execPath: payload.execPath,
           binarySha256: payload.binarySha256,
           ...argvDigest(payload.argv),
@@ -895,11 +899,11 @@ export class Executor {
       // 11. Every refusal is audited with whatever the pipeline knew; anything
       //     that is not a typed refusal becomes `internal_error`.
       if (error instanceof RunnerError) {
-        this.auditRefused(caller, payload, profile, error.code);
+        this.auditRefused(caller, payload, error.code);
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.auditRefused(caller, payload, profile, `internal_error: ${message}`);
+      this.auditRefused(caller, payload, `internal_error: ${message}`);
       throw new RunnerError("internal_error", `Unexpected executor failure: ${message}`);
     } finally {
       if (inFlight?.killTimer !== undefined) clearTimeout(inFlight.killTimer);
@@ -910,20 +914,18 @@ export class Executor {
   private auditRefused(
     caller: { uid: number; pid?: number },
     payload: SudoGrantPayload | undefined,
-    profile: SudoProfile | undefined,
     reason: string,
   ): void {
     this.audit.write({
       ts: new Date().toISOString(),
       event: "refused",
-      hostId: this.config.hostId,
+      hostId: this.hostId(),
       status: "error",
       ...(payload !== undefined
         ? {
             exclaveId: payload.exclaveId,
             requestId: payload.requestId,
             jti: payload.jti,
-            ...(profile !== undefined ? { profile: profile.name } : {}),
             execPath: payload.execPath,
             binarySha256: payload.binarySha256,
             ...argvDigest(payload.argv),
@@ -1004,7 +1006,7 @@ export class Executor {
             this.audit.write({
               ts: new Date().toISOString(),
               event: "refused",
-              hostId: this.config.hostId,
+              hostId: this.hostId(),
               status: "error",
               reason: `systemctl kill ${signal} ${entry.unitName} exited ${code}: ${stderr.trim()}`,
             });
@@ -1014,7 +1016,7 @@ export class Executor {
         this.audit.write({
           ts: new Date().toISOString(),
           event: "refused",
-          hostId: this.config.hostId,
+          hostId: this.hostId(),
           status: "error",
           reason: `systemctl kill ${signal} failed to start: ${error instanceof Error ? error.message : String(error)}`,
         });
@@ -1044,7 +1046,7 @@ export class Executor {
    * real systemd present it runs through `systemd-run --scope`, so
    * `systemctl kill --kill-who=all` reaches every descendant. A failed start
    * falls back — silently, once, inside the same call — to the plain PGID
-   * spawn for NON-ROOT profiles only; a root profile with
+   * spawn for non-root runs only; a root run with
    * `requireSystemdScopeForRoot !== false` refuses with `scope_required`
    * instead of silently losing the scope's kill tree and resource ceilings.
    * The fallback is not audited because from the caller's side the exec
@@ -1084,14 +1086,14 @@ export class Executor {
           unitName,
         };
       } catch {
-        // A root profile refuses instead of silently demoting: without the
+        // A root run refuses instead of silently demoting: without the
         // scope there is no control-group tree for `systemctl kill` and no
         // TasksMax/MemoryMax ceilings — exactly what `requireSystemdScopeForRoot`
         // exists to prevent. `spawnProcess` runs after `jti.claim`, so the
         // grant is spent on the root attempt we just rejected; accepted, the
         // retry re-mints a fresh one.
         if (payload.runAsUid === 0 && this.config.requireSystemdScopeForRoot !== false) {
-          throw new RunnerError("exec_failed", "systemd scope is required for root profiles", {
+          throw new RunnerError("exec_failed", "systemd scope is required for root executions", {
             reason: "scope_required",
           });
         }

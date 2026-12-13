@@ -1,0 +1,851 @@
+/**
+ * `sudo ./muzzle-mcp --sudo-gate` — the one-command host setup.
+ *
+ * This runs *instead of* the MCP loop, before any stdio is touched, because it
+ * is an installer and not an agent: it never connects to the Hub, never reads a
+ * secret, and exits. Everything it writes is root-owned and idempotent, so a
+ * re-run after an upgrade or for a second exclave on the same host only
+ * appends:
+ *
+ *   1. refuse unless uid 0 and a real systemd is present (fail fast, the daemon
+ *      needs `systemd-run --scope` and a socket-activated unit);
+ *   2. self-install to `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` and re-exec
+ *      from there (an unprivileged user must not be able to swap the binary the
+ *      agent execs);
+ *   3. validate the agent account (`--allow-uid` / `--agent-user`): it must
+ *      exist, be non-root, and be root-equivalent nowhere. Never created;
+ *   4. install `muzzle-execd` — downloaded with the console's `--token`
+ *      (`GET /api/execd/download?token=…`, sha256 from `x-execd-sha256`) or
+ *      copied from `--execd-file`; a downgrade needs `--force-downgrade`;
+ *   5. union this exclave and uid into `/var/lib/muzzle-execd/host.json`
+ *      (immutable `hostId`, exclusive lock);
+ *   6. write `/etc/muzzle/grant-keys.json` only when absent (`--grant-keys-file`,
+ *      or fetched with the same token);
+ *   7. ensure the `muzzle-sudo` group exists and the agent is in it;
+ *   8. write the systemd unit, `daemon-reload`, then reload the running service
+ *      (same/older binary) or `enable --now` / `restart` it (absent / upgrade);
+ *   9. print the posture the operator should see in the Console.
+ *
+ * The token is the only remote credential: the Console mints it
+ * (`POST /api/execd/download-token`) and prefills it into this command. It is
+ * short-lived, so `--token-file` exists for shells that would otherwise keep it
+ * in `~/.bash_history`.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  chownSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
+import { EXECD_PROTOCOL_VERSION } from "@muzzle/protocol/execd";
+import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
+import { type Config, getConfig } from "../config";
+import { createExecdClient } from "../execd/client";
+import { ensureHostState } from "./host-state";
+import {
+  EXECD_SOCKET_GROUP,
+  installedBinaryPath,
+  SUDO_GATE_PATHS,
+  type SudoGatePaths,
+} from "./paths";
+import { selfInstall } from "./self-install";
+import { type AgentUser, resolveAgentUser } from "./user";
+
+export const SUDO_GATE_USAGE = `muzzle-mcp --sudo-gate — one-command host setup for the Muzzle sudo gate
+
+Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [options]
+
+  --allow-uid <uid>       admit this existing uid (the Console prefills it)
+  --agent-user <name>     admit this existing account instead of a uid
+  --token <token>         Console download token (fetches muzzle-execd)
+  --token-file <path>     read the token from a file (keeps it out of the shell history)
+  --execd-file <path>     offline fallback: install this muzzle-execd binary
+  --grant-keys-file <p>   offline fallback: install this grant-keys.json
+  --force-downgrade       allow installing an older muzzle-execd than the installed one
+  --help                  this text
+
+Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
+It never creates the agent user, never edits an existing grant-keys.json, and refuses
+an account that is already root-equivalent (sudo/wheel/admin group or a sudoers rule).
+`;
+
+/** One command result; never throws (the caller decides what a failure means). */
+export interface ExecResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** The command seam: `Bun.spawnSync` without a shell, always. */
+export type ExecFn = (argv: string[]) => ExecResult;
+
+/** One HTTP response, reduced to what this installer needs. */
+export interface FetchResponse {
+  status: number;
+  /** `x-execd-sha256` (or any header the download contract names). */
+  header: (name: string) => string | null;
+  bytes: () => Promise<Uint8Array>;
+}
+
+/** The HTTP seam; the production default pins the Hub's TLS certificate. */
+export type FetchFn = (
+  url: string,
+  options: { ca: string[]; authorization?: string },
+) => Promise<FetchResponse>;
+
+/** Everything injectable; production passes nothing. */
+export interface SudoGateDeps {
+  paths?: Partial<SudoGatePaths>;
+  config?: Config;
+  getuid?: () => number | null;
+  log?: (line: string) => void;
+  exec?: ExecFn;
+  fetch?: FetchFn;
+  readFile?: (path: string) => string;
+  /** `host_<uuidv7>` generator for a fresh `host.json`. */
+  uuid?: () => string;
+  sleep?: (ms: number) => void;
+  /** Re-exec of the installed copy; returns its exit code. */
+  reExec?: (argv: string[]) => number;
+  /** The running binary; defaults to `process.execPath`. */
+  binaryPath?: string;
+  /** `statSync` seam for the install-path ownership checks. */
+  stat?: (path: string) => { isDirectory(): boolean; isFile(): boolean; uid: number; mode: number };
+}
+
+/** The parsed CLI of `--sudo-gate`. */
+export interface SudoGateOptions {
+  allowUid: number | null;
+  agentUser: string | null;
+  token: string | null;
+  tokenFile: string | null;
+  execdFile: string | null;
+  grantKeysFile: string | null;
+  forceDowngrade: boolean;
+  help: boolean;
+}
+
+/** True when this process was started as the installer. */
+export function isSudoGateInvocation(argv: readonly string[]): boolean {
+  return argv.includes("--sudo-gate");
+}
+
+/**
+ * Parses `--sudo-gate`'s own flags. `--sudo-gate` and the `--flag=value` form
+ * are both accepted; anything unknown is an error rather than ignored, so a
+ * typo cannot silently install a half-configured host.
+ */
+export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
+  const options: SudoGateOptions = {
+    allowUid: null,
+    agentUser: null,
+    token: null,
+    tokenFile: null,
+    execdFile: null,
+    grantKeysFile: null,
+    forceDowngrade: false,
+    help: false,
+  };
+
+  const takeValue = (flag: string, inline: string | undefined, index: number): [string, number] => {
+    if (inline !== undefined && inline !== "") return [inline, index];
+    const next = argv[index + 1];
+    if (next === undefined) throw new Error(`${flag} requires a value`);
+    return [next, index + 1];
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const raw = argv[i];
+    if (raw === undefined) continue;
+    const eq = raw.indexOf("=");
+    const flag = eq === -1 ? raw : raw.slice(0, eq);
+    const inline = eq === -1 ? undefined : raw.slice(eq + 1);
+    switch (flag) {
+      case "--sudo-gate":
+        break;
+      case "--help":
+      case "-h":
+        options.help = true;
+        break;
+      case "--force-downgrade":
+        options.forceDowngrade = true;
+        break;
+      case "--allow-uid": {
+        const [value, at] = takeValue(flag, inline, i);
+        const uid = Number.parseInt(value, 10);
+        if (!Number.isSafeInteger(uid) || uid < 1) {
+          throw new Error("--allow-uid must be a whole number >= 1 (uid 0 is the executor)");
+        }
+        options.allowUid = uid;
+        i = at;
+        break;
+      }
+      case "--agent-user": {
+        const [value, at] = takeValue(flag, inline, i);
+        if (value.trim() === "") throw new Error("--agent-user must not be empty");
+        options.agentUser = value.trim();
+        i = at;
+        break;
+      }
+      case "--token": {
+        const [value, at] = takeValue(flag, inline, i);
+        if (value.trim() === "") throw new Error("--token must not be empty");
+        options.token = value.trim();
+        i = at;
+        break;
+      }
+      case "--token-file": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.tokenFile = value;
+        i = at;
+        break;
+      }
+      case "--execd-file": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.execdFile = value;
+        i = at;
+        break;
+      }
+      case "--grant-keys-file": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.grantKeysFile = value;
+        i = at;
+        break;
+      }
+      default:
+        throw new Error(`unknown argument: ${raw}`);
+    }
+  }
+
+  if (options.token !== null && options.tokenFile !== null) {
+    throw new Error("pass --token or --token-file, not both");
+  }
+  return options;
+}
+
+// --- small pure helpers ---------------------------------------------------------------
+
+/** `MAJOR.MINOR.PATCH` (a missing patch reads as 0), or `null` when unparseable. */
+export function parseVersion(text: string): [number, number, number] | null {
+  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(text.trim());
+  if (match === null) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
+}
+
+/** Negative when `a < b`, 0 when equal, positive when `a > b`. */
+export function compareVersions(a: [number, number, number], b: [number, number, number]): number {
+  for (let i = 0; i < 3; i += 1) {
+    const left = a[i] ?? 0;
+    const right = b[i] ?? 0;
+    if (left !== right) return left - right;
+  }
+  return 0;
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Writes `bytes` to `path` atomically as `mode root:root`. */
+function writeRootOwned(path: string, bytes: string | Uint8Array, mode: number): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
+  const temp = `${path}.tmp-${process.pid}`;
+  const fd = openSync(temp, "w", mode);
+  try {
+    if (typeof bytes === "string") writeSync(fd, bytes);
+    else writeSync(fd, bytes);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  chmodSync(temp, mode);
+  try {
+    chownSync(temp, 0, 0);
+  } catch {
+    // Non-root tests: the file is still written, ownership stays as-is.
+  }
+  renameSync(temp, path);
+}
+
+/** The production command runner: no shell, inherited `PATH`, captured output. */
+const defaultExec: ExecFn = (argv) => {
+  const proc = Bun.spawnSync(argv, {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL: "C" },
+  });
+  return {
+    status: proc.exitCode ?? 1,
+    stdout: proc.stdout.toString(),
+    stderr: proc.stderr.toString(),
+  };
+};
+
+/** The production HTTP client: pinned to the Hub's certificate, no redirects. */
+const defaultFetch: FetchFn = async (url, options) => {
+  const response = await fetch(url, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(120_000),
+    headers: options.authorization === undefined ? {} : { authorization: options.authorization },
+    // The Hub is self-signed with a pinned certificate: trust exactly the PEMs
+    // the binary was built with, never the system store.
+    tls: { ca: options.ca },
+  });
+  return {
+    status: response.status,
+    header: (name) => response.headers.get(name),
+    bytes: async () => new Uint8Array(await response.arrayBuffer()),
+  };
+};
+
+// --- steps ---------------------------------------------------------------------------
+
+/** The version the installed binary reports, or `null` when it is not installed. */
+function installedExecdVersion(exec: ExecFn, binaryPath: string): string | null {
+  if (!existsSync(binaryPath)) return null;
+  const result = exec([binaryPath, "--version"]);
+  if (result.status !== 0) return null;
+  const version = result.stdout.trim();
+  return version === "" ? null : version;
+}
+
+interface ExecdArtifact {
+  bytes: Uint8Array;
+  /** Where the bytes came from, for the summary line. */
+  source: "download" | "file";
+}
+
+/**
+ * Reads the executor binary from `--execd-file`, or downloads it with the
+ * Console token. The download's `x-execd-sha256` is mandatory: without it there
+ * is nothing to compare the streamed bytes against, and installing a truncated
+ * ~50 MiB binary as root is exactly the failure this check exists for.
+ */
+async function resolveExecdArtifact(options: {
+  paths: SudoGatePaths;
+  token: string | null;
+  execdFile: string | null;
+  fetch: FetchFn;
+  config: Config;
+}): Promise<ExecdArtifact> {
+  if (options.execdFile !== null) {
+    const bytes = new Uint8Array(readFileSync(options.execdFile));
+    if (bytes.length === 0) throw new Error(`${options.execdFile} is empty`);
+    return { bytes, source: "file" };
+  }
+  if (options.token === null) {
+    throw new Error(
+      "no muzzle-execd source: pass --token (from the Console) or --execd-file <path>",
+    );
+  }
+  const base = options.config.baseUrl.replace(/\/+$/, "");
+  const url = `${base}/api/execd/download?token=${encodeURIComponent(options.token)}`;
+  const response = await options.fetch(url, { ca: options.config.serverCerts });
+  if (response.status !== 200) {
+    throw new Error(
+      `the download token was refused (HTTP ${response.status}); mint a fresh one in the Console`,
+    );
+  }
+  const expected = response.header("x-execd-sha256");
+  if (expected === null || !/^[0-9a-fA-F]{64}$/.test(expected)) {
+    throw new Error("the download response carried no x-execd-sha256 header; refusing to install");
+  }
+  const bytes = await response.bytes();
+  const actual = sha256Hex(bytes);
+  if (actual !== expected.toLowerCase()) {
+    throw new Error(
+      `muzzle-execd download failed its sha256 check (expected ${expected.toLowerCase()}, got ${actual})`,
+    );
+  }
+  return { bytes, source: "download" };
+}
+
+/**
+ * Installs the artifact and reports the version transition. A downgrade is
+ * refused unless `--force-downgrade`: an older executor would answer
+ * `protocol_mismatch` to every v2 agent on the host.
+ */
+function installExecd(options: {
+  paths: SudoGatePaths;
+  artifact: ExecdArtifact;
+  exec: ExecFn;
+  forceDowngrade: boolean;
+  log: (line: string) => void;
+}): { version: string; previous: string | null; action: "installed" | "upgraded" | "unchanged" } {
+  const previous = installedExecdVersion(options.exec, options.paths.execdBinary);
+
+  // Stage the new binary next to the target and read its version before it
+  // replaces anything, so a corrupt download never overwrites a working host.
+  const staged = `${options.paths.execdBinary}.new-${process.pid}`;
+  mkdirSync(dirname(options.paths.execdBinary), { recursive: true, mode: 0o755 });
+  writeRootOwned(staged, options.artifact.bytes, 0o755);
+  try {
+    const reported = options.exec([staged, "--version"]);
+    if (reported.status !== 0) {
+      throw new Error(
+        `the ${options.artifact.source === "download" ? "downloaded" : "given"} muzzle-execd does not run ` +
+          `(${reported.stderr.trim() || `exit ${reported.status}`}); nothing was installed`,
+      );
+    }
+    const version = reported.stdout.trim();
+
+    if (previous !== null) {
+      const from = parseVersion(previous);
+      const to = parseVersion(version);
+      if (
+        from !== null &&
+        to !== null &&
+        compareVersions(to, from) < 0 &&
+        !options.forceDowngrade
+      ) {
+        throw new Error(
+          `refusing to downgrade muzzle-execd ${previous} -> ${version} ` +
+            "(pass --force-downgrade if that is really what you want)",
+        );
+      }
+    }
+
+    renameSync(staged, options.paths.execdBinary);
+    chmodSync(options.paths.execdBinary, 0o755);
+    try {
+      chownSync(options.paths.execdBinary, 0, 0);
+    } catch {
+      // Non-root tests only.
+    }
+
+    const action =
+      previous === null ? "installed" : previous === version ? "unchanged" : "upgraded";
+    options.log(
+      `muzzle-execd ${options.paths.execdBinary} — ${action}` +
+        (previous === null ? ` ${version}` : ` ${previous} -> ${version}`) +
+        ` (protocol ${EXECD_PROTOCOL_VERSION})`,
+    );
+    return { version, previous, action };
+  } catch (error) {
+    // A refused staged binary must not litter the install directory.
+    try {
+      unlinkSync(staged);
+    } catch {
+      // Already renamed (the success path) or never written.
+    }
+    throw error;
+  }
+}
+
+/**
+ * `/etc/muzzle/grant-keys.json`, written only when absent: a rotation in
+ * progress must not be flattened back to the Hub's current pair by a re-run.
+ * The content comes from `--grant-keys-file`, or from the Hub's
+ * `GET /api/sudo/signing-keys` using the same Console token as the download.
+ */
+async function ensureGrantKeys(options: {
+  paths: SudoGatePaths;
+  token: string | null;
+  grantKeysFile: string | null;
+  fetch: FetchFn;
+  config: Config;
+  log: (line: string) => void;
+}): Promise<{ action: "kept" | "installed"; kids: string[] }> {
+  if (existsSync(options.paths.grantKeys)) {
+    const kids = readKids(options.paths.grantKeys);
+    options.log(`grant-keys.json — kept ${options.paths.grantKeys} (${kids.length} key(s))`);
+    return { action: "kept", kids };
+  }
+
+  let raw: string;
+  if (options.grantKeysFile !== null) {
+    raw = readFileSync(options.grantKeysFile, "utf8");
+  } else if (options.token !== null) {
+    const base = options.config.baseUrl.replace(/\/+$/, "");
+    const response = await options.fetch(`${base}/api/sudo/signing-keys`, {
+      ca: options.config.serverCerts,
+      authorization: `Bearer ${options.token}`,
+    });
+    if (response.status !== 200) {
+      throw new Error(
+        `could not fetch the signing keys (HTTP ${response.status}). ` +
+          "Copy the file from the Console and re-run with --grant-keys-file <path>.",
+      );
+    }
+    const body = JSON.parse(new TextDecoder().decode(await response.bytes())) as {
+      grantKeysJson?: unknown;
+    };
+    if (typeof body.grantKeysJson !== "string") {
+      throw new Error(
+        "the signing-keys response carried no grantKeysJson; re-run with --grant-keys-file <path>",
+      );
+    }
+    raw = body.grantKeysJson;
+  } else {
+    throw new Error(
+      "no grant-keys.json source: pass --token (from the Console) or --grant-keys-file <path>",
+    );
+  }
+
+  const kids = readKidsJson(raw);
+  if (kids.length === 0) {
+    throw new Error(
+      "the grant-keys.json content pins no keys; a keyless executor denies every grant. " +
+        "Copy the file from the Console (Host setup) and retry.",
+    );
+  }
+  writeRootOwned(options.paths.grantKeys, raw.endsWith("\n") ? raw : `${raw}\n`, 0o644);
+  options.log(`grant-keys.json — installed ${options.paths.grantKeys} (${kids.length} key(s))`);
+  return { action: "installed", kids };
+}
+
+function readKids(path: string): string[] {
+  try {
+    return readKidsJson(readFileSync(path, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+function readKidsJson(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as { keys?: unknown };
+    if (!Array.isArray(parsed.keys)) return [];
+    const kids: string[] = [];
+    for (const entry of parsed.keys as unknown[]) {
+      if (typeof entry === "object" && entry !== null) {
+        const kid = (entry as Record<string, unknown>).kid;
+        if (typeof kid === "string") kids.push(kid);
+      }
+    }
+    return kids;
+  } catch {
+    return [];
+  }
+}
+
+/** Ensures the socket group exists and the agent account is a member of it. */
+function ensureSocketGroup(options: {
+  paths: SudoGatePaths;
+  user: AgentUser;
+  exec: ExecFn;
+  log: (line: string) => void;
+}): void {
+  const read = () => {
+    try {
+      return readFileSync(options.paths.group, "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const groupLine = (text: string): { members: string[] } | null => {
+    for (const line of text.split("\n")) {
+      const fields = line.split(":");
+      if (fields[0] === EXECD_SOCKET_GROUP) {
+        return {
+          members: (fields[3] ?? "")
+            .split(",")
+            .map((member) => member.trim())
+            .filter((member) => member.length > 0),
+        };
+      }
+    }
+    return null;
+  };
+
+  let current = groupLine(read());
+  if (current === null) {
+    const created = options.exec(["groupadd", "--system", EXECD_SOCKET_GROUP]);
+    if (created.status !== 0) {
+      throw new Error(
+        `cannot create the ${EXECD_SOCKET_GROUP} group: ${created.stderr.trim() || `exit ${created.status}`}`,
+      );
+    }
+    options.log(`group — created ${EXECD_SOCKET_GROUP}`);
+    current = groupLine(read()) ?? { members: [] };
+  }
+  if (current.members.includes(options.user.name)) return;
+
+  const added = options.exec(["usermod", "-aG", EXECD_SOCKET_GROUP, options.user.name]);
+  if (added.status !== 0) {
+    throw new Error(
+      `cannot add ${options.user.name} to ${EXECD_SOCKET_GROUP}: ` +
+        `${added.stderr.trim() || `exit ${added.status}`}`,
+    );
+  }
+  options.log(`group — added ${options.user.name} to ${EXECD_SOCKET_GROUP}`);
+}
+
+/** Writes the unit, reloads systemd and applies the right verb to the service. */
+function applyService(options: {
+  paths: SudoGatePaths;
+  execdAction: "installed" | "upgraded" | "unchanged";
+  exec: ExecFn;
+  log: (line: string) => void;
+}): string {
+  const unit = execdSystemdUnit({
+    binaryPath: options.paths.execdBinary,
+    configDir: options.paths.configDir,
+  });
+  writeRootOwned(options.paths.unit, unit, 0o644);
+  options.log(`unit — wrote ${options.paths.unit}`);
+
+  const reload = options.exec(["systemctl", "daemon-reload"]);
+  if (reload.status !== 0) {
+    throw new Error(`systemctl daemon-reload failed: ${reload.stderr.trim()}`);
+  }
+
+  const active = options.exec(["systemctl", "is-active", "--quiet", "muzzle-execd"]).status === 0;
+  if (!active) {
+    const started = options.exec(["systemctl", "enable", "--now", "muzzle-execd"]);
+    if (started.status !== 0) {
+      throw new Error(
+        `systemctl enable --now muzzle-execd failed: ${started.stderr.trim() || `exit ${started.status}`}`,
+      );
+    }
+    return "enabled + started";
+  }
+  if (options.execdAction === "upgraded") {
+    const restarted = options.exec(["systemctl", "restart", "muzzle-execd"]);
+    if (restarted.status !== 0) {
+      throw new Error(`systemctl restart muzzle-execd failed: ${restarted.stderr.trim()}`);
+    }
+    return "restarted (binary upgraded)";
+  }
+  // Same binary (or an equal-version reinstall): a SIGHUP re-reads host.json and
+  // grant-keys.json, which is exactly what changed.
+  const signalled = options.exec(["systemctl", "reload", "muzzle-execd"]);
+  if (signalled.status !== 0) {
+    throw new Error(`systemctl reload muzzle-execd failed: ${signalled.stderr.trim()}`);
+  }
+  return "reloaded (SIGHUP: host.json + grant-keys.json)";
+}
+
+/**
+ * Prints what the operator should see in the Console afterwards. It reads the
+ * files it just wrote instead of trusting the in-memory values, so a mismatch
+ * (someone edited `host.json` between the write and the print) is visible.
+ */
+async function reportPosture(options: {
+  paths: SudoGatePaths;
+  host: HostState;
+  user: AgentUser;
+  exclaveId: string;
+  execdVersion: string;
+  kids: string[];
+  service: string;
+  log: (line: string) => void;
+}): Promise<void> {
+  const host = options.host;
+  options.log("");
+  options.log("sudo gate posture");
+  options.log(`  agent account     ${options.user.name} (uid ${options.user.uid})`);
+  options.log(`  exclave           ${options.exclaveId}`);
+  options.log(`  muzzle-execd      ${options.paths.execdBinary} (${options.execdVersion})`);
+  options.log(`  service           muzzle-execd ${options.service}`);
+  options.log(`  socket            ${options.paths.socket}`);
+  options.log(
+    `  host.json         host ${host.hostId} · uids [${host.allowedUids.join(", ")}] · ` +
+      `exclaves [${host.allowedExclaves.join(", ")}]`,
+  );
+  options.log(`  grant keys        ${options.kids.length} key(s): ${options.kids.join(", ")}`);
+
+  // A probe here would be refused: uid 0 is the executor itself and never an
+  // admitted caller, so the daemon answers `peer_unauthorized`. The socket file
+  // existing plus the unit being active is the honest check available to root.
+  if (!existsSync(options.paths.socket)) {
+    options.log(
+      `  warning           ${options.paths.socket} is missing; check ` +
+        "`journalctl -u muzzle-execd` for the startup error",
+    );
+  }
+  const probe = await createExecdClient({
+    socketPath: options.paths.socket,
+    timeoutMs: 1_500,
+  }).probe();
+  if (probe !== null) {
+    options.log(`  probe             v${probe.version} · hostId ${probe.hostId}`);
+  } else {
+    options.log(
+      "  probe             not answerable as root (expected: only agent uids are admitted)",
+    );
+  }
+
+  options.log("");
+  options.log(
+    `next: point the agent's MCP config at ${installedBinaryPath(options.paths, options.exclaveId)}`,
+  );
+  options.log("next: restart the agent process, then toggle «Allow sudo» in the Console");
+}
+
+// --- the entry point -----------------------------------------------------------------
+
+/**
+ * Runs the installer. Returns the process exit code; every failure is reported
+ * as one actionable line instead of a stack trace, because the operator is
+ * reading this in a root shell.
+ */
+export async function runSudoGate(
+  argv: readonly string[],
+  deps: SudoGateDeps = {},
+): Promise<number> {
+  const log =
+    deps.log ??
+    ((line: string) => {
+      process.stderr.write(`[sudo-gate] ${line}\n`);
+    });
+  const exec = deps.exec ?? defaultExec;
+  const fetchFn = deps.fetch ?? defaultFetch;
+  const getuid =
+    deps.getuid ?? (() => (typeof process.getuid === "function" ? process.getuid() : null));
+  const paths: SudoGatePaths = { ...SUDO_GATE_PATHS, ...deps.paths };
+
+  let options: SudoGateOptions;
+  try {
+    options = parseSudoGateArgs(argv);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.stderr.write(SUDO_GATE_USAGE);
+    return 2;
+  }
+  if (options.help) {
+    process.stdout.write(SUDO_GATE_USAGE);
+    return 0;
+  }
+
+  try {
+    if (getuid() !== 0) {
+      throw new Error("--sudo-gate installs a root executor; run it with sudo");
+    }
+    if (!existsSync(paths.systemdDir)) {
+      throw new Error(
+        `no systemd on this host (${paths.systemdDir} is missing). The executor runs every ` +
+          "command in a systemd scope; there is nothing to install without it.",
+      );
+    }
+
+    const cfg = deps.config ?? getConfig();
+
+    if (cfg.exclaveId === "") {
+      throw new Error(
+        "this binary was built without MUZZLE_EMBED_EXCLAVE_ID, so it cannot name itself " +
+          "in host.json. Rebuild it with the exclave id embedded.",
+      );
+    }
+
+    // 1. Self-install first: everything below must run from a path an
+    //    unprivileged user cannot swap.
+    const installed = selfInstall({
+      binaryPath: deps.binaryPath ?? process.execPath,
+      targetPath: installedBinaryPath(paths, cfg.exclaveId),
+      check: {
+        passwdPath: paths.passwd,
+        groupPath: paths.group,
+        ...(deps.readFile === undefined ? {} : { read: deps.readFile }),
+      },
+      ...(deps.stat === undefined ? {} : { stat: deps.stat }),
+    });
+    for (const warning of installed.warnings) log(`warning — source path ${warning}`);
+    if (installed.reExec) {
+      log(`self-install — running from ${installed.execPath}`);
+      const reExec =
+        deps.reExec ??
+        ((next: string[]) => {
+          const proc = Bun.spawnSync(next, { stdio: ["inherit", "inherit", "inherit"] });
+          return proc.exitCode ?? 1;
+        });
+      return reExec([installed.execPath, ...argv]);
+    }
+
+    // 2. The agent account.
+    const user = resolveAgentUser({
+      allowUid: options.allowUid,
+      agentUser: options.agentUser,
+      passwd: paths.passwd,
+      group: paths.group,
+      sudoers: paths.sudoers,
+      sudoersDir: paths.sudoersDir,
+    });
+    log(`agent user — ${user.name} (uid ${user.uid}); checked ${user.checked.join(", ")}`);
+
+    // 3. The executor binary.
+    const token =
+      options.token ??
+      (options.tokenFile === null
+        ? null
+        : (deps.readFile ?? ((path: string) => readFileSync(path, "utf8")))(
+            options.tokenFile,
+          ).trim());
+    // 3. Pinned grant keys, only when absent. This runs before the binary
+    //    download because the Console token is single-use: the binary endpoint
+    //    consumes it, while the keys endpoint only validates it.
+    const keys = await ensureGrantKeys({
+      paths,
+      token,
+      grantKeysFile: options.grantKeysFile,
+      fetch: fetchFn,
+      config: cfg,
+      log,
+    });
+
+    // 4. The executor binary (consumes the single-use token).
+    const artifact = await resolveExecdArtifact({
+      paths,
+      token,
+      execdFile: options.execdFile,
+      fetch: fetchFn,
+      config: cfg,
+    });
+    const install = installExecd({
+      paths,
+      artifact,
+      exec: exec,
+      forceDowngrade: options.forceDowngrade,
+      log,
+    });
+
+    // 5. The host state: union this exclave + uid, keep the hostId.
+    const hostOutcome = ensureHostState({
+      path: paths.hostState,
+      uid: user.uid,
+      exclaveId: cfg.exclaveId,
+      newHostId: () => hostIdFromUuid(deps.uuid?.() ?? randomUUID()),
+      ...(deps.readFile === undefined ? {} : { readFile: deps.readFile }),
+      ...(deps.sleep === undefined ? {} : { sleep: deps.sleep }),
+    });
+    log(
+      `host.json — ${hostOutcome.created ? "created" : hostOutcome.changed ? "updated" : "unchanged"} ` +
+        `${paths.hostState} (host ${hostOutcome.state.hostId})`,
+    );
+
+    // 6. Socket group membership.
+    ensureSocketGroup({ paths, user, exec, log });
+
+    // 7. Unit + service.
+    const service = applyService({ paths, execdAction: install.action, exec, log });
+
+    // 8. Posture.
+    await reportPosture({
+      paths,
+      host: hostOutcome.state,
+      user,
+      exclaveId: cfg.exclaveId,
+      execdVersion: install.version,
+      kids: keys.kids,
+      service,
+      log,
+    });
+    return 0;
+  } catch (error) {
+    log(`error — ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}

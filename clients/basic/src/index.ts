@@ -6,6 +6,7 @@ import { createExclaveSession, type ExclaveSession } from "./exclave/session";
 import { createExecdClient } from "./execd/client";
 import { readLines } from "./framing";
 import { createMcpHandler, type JsonRpcRequest } from "./mcp";
+import { isSudoGateInvocation, runSudoGate } from "./sudo-gate";
 import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
@@ -17,6 +18,14 @@ import { safeParse } from "./utils";
 // response is echoed to stderr. stdout stays the JSON-RPC channel.
 function log(msg: string) {
   console.error(`[muzzle-mcp] ${msg}`);
+}
+
+// `--sudo-gate` is the installer, not the agent: it runs before the state (and
+// therefore before any config read, mTLS session or stdin handling) and exits
+// with its own code. Keeping it first also means the one-command flow never
+// needs a working BASE_URL/certificate pair to install the host.
+if (isSudoGateInvocation(process.argv.slice(2))) {
+  process.exit(await runSudoGate(process.argv.slice(2)));
 }
 
 interface State {

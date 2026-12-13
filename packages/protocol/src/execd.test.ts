@@ -93,10 +93,10 @@ describe("frame encoders", () => {
       message: "busy",
       retryable: true,
     });
-    expect(JSON.parse(encodeExecdError(null, "policy_denied", "no"))).toEqual({
+    expect(JSON.parse(encodeExecdError(null, "protocol_mismatch", "no"))).toEqual({
       id: 0,
       ok: false,
-      code: "policy_denied",
+      code: "protocol_mismatch",
       message: "no",
       retryable: false,
     });
@@ -117,7 +117,7 @@ describe("error vocabulary", () => {
   });
 
   test("caps are the documented ones", () => {
-    expect(EXECD_PROTOCOL_VERSION).toBe("1.0.0");
+    expect(EXECD_PROTOCOL_VERSION).toBe("2.0.0");
     expect(EXECD_MAX_GRANT_ENVELOPE_BYTES).toBe(16 * 1024);
     expect(DEFAULT_EXECD_SOCKET_PATH).toBe("/run/muzzle/exec.sock");
   });
@@ -126,19 +126,16 @@ describe("error vocabulary", () => {
 describe("result guards", () => {
   const PROBE_RESULT = {
     available: true,
-    version: "1.0.0",
+    version: "2.0.0",
     os: "linux",
     arch: "x86_64",
     hostId: "host_1",
-    policyHash: "a".repeat(64),
     pinnedGrantKids: ["kid1"],
     callerUid: 1000,
-    profiles: ["systemctl-app"],
   };
 
   test("isExecdProbeResult accepts a well-formed probe result", () => {
     expect(isExecdProbeResult(PROBE_RESULT)).toBe(true);
-    expect(isExecdProbeResult({ ...PROBE_RESULT, policyHash: null })).toBe(true);
   });
 
   test("isExecdProbeResult rejects wrong shapes", () => {
@@ -147,13 +144,11 @@ describe("result guards", () => {
     expect(isExecdProbeResult({ ...PROBE_RESULT, version: 1 })).toBe(false);
     expect(isExecdProbeResult({ ...PROBE_RESULT, callerUid: "1000" })).toBe(false);
     expect(isExecdProbeResult({ ...PROBE_RESULT, pinnedGrantKids: ["kid1", 2] })).toBe(false);
-    expect(isExecdProbeResult({ ...PROBE_RESULT, profiles: {} })).toBe(false);
   });
 
   const PREPARE_RESULT = {
     hostId: "host_1",
     callerUid: 1000,
-    profile: "systemctl-app",
     command: "systemctl",
     execPath: "/usr/bin/systemctl",
     binarySha256: "b".repeat(64),
@@ -203,7 +198,9 @@ describe("result guards", () => {
   });
 
   test("isExecdErrorPayload accepts an error frame and rejects ok/malformed frames", () => {
-    const frame = JSON.parse(encodeExecdError(2, "policy_denied", "denied", { scope: "bins" }));
+    const frame = JSON.parse(
+      encodeExecdError(2, "protocol_mismatch", "v1 agent", { have: "1.0.0" }),
+    );
     expect(isExecdErrorPayload(frame)).toBe(true);
     expect(isExecdErrorPayload(JSON.parse(encodeExecdError(2, "executor_busy", "busy")))).toBe(
       true,
@@ -215,15 +212,18 @@ describe("result guards", () => {
       isExecdErrorPayload({ ok: false, code: "not_a_code", message: "x", retryable: false }),
     ).toBe(false);
     expect(
-      isExecdErrorPayload({ ok: false, code: "policy_denied", message: 1, retryable: false }),
+      isExecdErrorPayload({ ok: false, code: "policy_denied", message: "x", retryable: false }),
     ).toBe(false);
     expect(
-      isExecdErrorPayload({ ok: false, code: "policy_denied", message: "x", retryable: "no" }),
+      isExecdErrorPayload({ ok: false, code: "protocol_mismatch", message: 1, retryable: false }),
+    ).toBe(false);
+    expect(
+      isExecdErrorPayload({ ok: false, code: "protocol_mismatch", message: "x", retryable: "no" }),
     ).toBe(false);
     expect(
       isExecdErrorPayload({
         ok: false,
-        code: "policy_denied",
+        code: "protocol_mismatch",
         message: "x",
         retryable: true,
         details: 5,

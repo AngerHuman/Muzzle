@@ -33,6 +33,7 @@ const CONFIG: Config = {
   clientKey: "test-client-key",
   serverCert: "test-server-cert",
   serverCerts: ["test-server-cert"],
+  exclaveId: "ex_test",
   execdSocketPath: "/run/muzzle/exec.sock",
 };
 

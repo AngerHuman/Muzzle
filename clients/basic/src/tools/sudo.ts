@@ -6,10 +6,12 @@
  *
  * The pipeline is fail-closed end to end:
  *
- * 1. **prepare (UDS)** — the executor resolves the binary against
- *   `/etc/muzzle/sudo-policy.json` and returns the exec path, the binary hash,
- *   the normalized argv/cwd and the profile's `maxTimeoutMs`.
- * 2. **sudo.request (Hub)** — one-shot grant rides the `OpResult`; the
+ * 1. **prepare (UDS)** — the executor observes the request (fixed-PATH
+ *   resolution, root-owned binary, hash, argv/cwd) and returns the exec path,
+ *   the binary hash, the normalized argv/cwd and the host's ceilings. Nothing
+ *   here decides what may run; the Hub does, and the executor re-proves the
+ *   facts before it spawns.
+ * 2. **sudo.request (Hub)** — the one-shot grant rides the `OpResult`; the
  *   client-generated `requestId` doubles as the idempotency key, so a lost
  *   session recovers through `sudo.status` with the **same** grant (no re-mint
  *   of the `jti`).
@@ -45,7 +47,6 @@ interface SudoExecInput {
   command: string;
   args?: string[];
   cwd?: string;
-  profile?: string;
   reason: string;
   timeoutMs?: number;
 }
@@ -60,8 +61,8 @@ function badRequest(message: string): Error {
 
 /**
  * Only the two transport classes of failures are recoverable: a lost session
- * and an op deadline. `sudo_disabled` / `policy_denied` / `grant_expired` and
- * every verdict-shaped error are terminal — a recovery read cannot change them.
+ * and an op deadline. `sudo_disabled` / `grant_expired` and every
+ * verdict-shaped error are terminal — a recovery read cannot change them.
  */
 function isRecoverable(error: unknown): boolean {
   // Terminal transport verdicts (4401/4402/4403) carry recoverable=false:
@@ -94,8 +95,8 @@ function requireNonEmpty(value: unknown, field: string, maxChars: number): strin
 /**
  * Local validation only pre-checks the shared wire limits
  * (`SUDO_REQUEST_LIMITS`) so a bad call fails before any round-trip. The
- * authoritative check (allowed binaries, policy, posture) is the host's —
- * nothing here can approve anything.
+ * authoritative check (posture, gate state, risk) is the Hub's — nothing here
+ * can approve anything, and there is no profile to steer.
  */
 function validateInput(input: unknown): SudoExecInput {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
@@ -133,19 +134,6 @@ function validateInput(input: unknown): SudoExecInput {
     cwd = raw.cwd;
   }
 
-  let profile: string | undefined;
-  if (raw.profile !== undefined) {
-    if (typeof raw.profile !== "string" || raw.profile.trim() === "") {
-      throw badRequest("profile must be a non-empty string");
-    }
-    if (raw.profile.length > SUDO_REQUEST_LIMITS.maxProfileLength) {
-      throw badRequest(
-        `profile must be at most ${SUDO_REQUEST_LIMITS.maxProfileLength} characters`,
-      );
-    }
-    profile = raw.profile;
-  }
-
   let timeoutMs: number | undefined;
   if (raw.timeoutMs !== undefined) {
     if (!Number.isInteger(raw.timeoutMs)) throw badRequest("timeoutMs must be an integer");
@@ -164,7 +152,6 @@ function validateInput(input: unknown): SudoExecInput {
     command,
     ...(args !== undefined ? { args } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
-    ...(profile !== undefined ? { profile } : {}),
     reason,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   };
@@ -174,7 +161,7 @@ export class SudoExecTool extends Tool {
   name = "sudo_exec";
   description =
     "Run a command on this host through the Muzzle sudo gate (Linux only). " +
-    "The host's policy decides: the request may be approved instantly or denied. " +
+    "The Hub decides: the request is audited and may be denied. " +
     "No shell — args go to the process directly, so pipes/;/$VAR do not expand. " +
     "Explain why in `reason` (it is audited). " +
     "Output is capped at 1 MiB per stream.";
@@ -194,10 +181,6 @@ export class SudoExecTool extends Tool {
         type: "string",
         description: "Optional working directory",
       },
-      profile: {
-        type: "string",
-        description: "Optional execution profile name from the host policy",
-      },
       reason: {
         type: "string",
         description: "Why this command must run; recorded in the audit log",
@@ -206,7 +189,7 @@ export class SudoExecTool extends Tool {
         type: "integer",
         minimum: SUDO_REQUEST_LIMITS.minTimeoutMs,
         maximum: SUDO_REQUEST_LIMITS.maxTimeoutMs,
-        description: "Execution budget; clamped to the host profile's maxTimeoutMs",
+        description: "Execution budget; clamped to the host's maxTimeoutMs",
       },
     },
     required: ["command", "reason"],
@@ -285,14 +268,13 @@ export class SudoExecTool extends Tool {
     // the recovery wait must still refuse the exec (H1, Race B).
     const epochBefore = this.revokeEpoch;
 
-    // Step 1 — local fail-closed prepare: the executor resolves the binary
-    // against the sudo policy and pins execPath/hash/argv/cwd/profile.
+    // Step 1 — local fail-closed prepare: the executor observes the request
+    // and pins execPath/hash/argv/cwd. No profile rides it any more.
     const prepared = await this.execd.prepare(
       {
         command: request.command,
         ...(request.args !== undefined ? { args: request.args } : {}),
         ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
-        ...(request.profile !== undefined ? { profile: request.profile } : {}),
       },
       signal,
     );
@@ -302,18 +284,19 @@ export class SudoExecTool extends Tool {
     // answer `not_found` after a lost session.
     const requestId = `sr_${crypto.randomUUID()}`;
 
-    // The grant always stays within the profile's budget: a Hub default
-    // (60 s) must not break a profile with a narrower maxTimeoutMs.
-    // The profile budget itself is clamped to the shared wire bounds: a bad
-    // (or future) executor must not push an out-of-range default into the Hub.
-    const profileBudget = Math.min(
+    // The grant always stays within the host's budget (`prepared.maxTimeoutMs`,
+    // the executor's compiled-in ceiling): a Hub default must not outlive what
+    // the host is willing to run. The host budget itself is clamped to the
+    // shared wire bounds, so a bad (or future) executor cannot push an
+    // out-of-range default into the Hub.
+    const hostBudget = Math.min(
       Math.max(prepared.maxTimeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs),
       SUDO_REQUEST_LIMITS.maxTimeoutMs,
     );
     const timeoutMs =
       request.timeoutMs === undefined
-        ? profileBudget
-        : Math.min(Math.max(request.timeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs), profileBudget);
+        ? hostBudget
+        : Math.min(Math.max(request.timeoutMs, SUDO_REQUEST_LIMITS.minTimeoutMs), hostBudget);
 
     const params: SudoRequestParams = {
       requestId,
@@ -322,7 +305,6 @@ export class SudoExecTool extends Tool {
       binarySha256: prepared.binarySha256,
       hostId: prepared.hostId,
       callerUid: prepared.callerUid,
-      ...(prepared.profile ? { profile: prepared.profile } : {}),
       args: prepared.argv,
       cwd: prepared.cwd,
       reason: request.reason,

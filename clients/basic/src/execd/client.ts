@@ -17,7 +17,9 @@
  * - `ExecdError` — an error frame from the server (carrying its `code`,
  *   `retryable` and `details`), or a frame the client cannot make sense of
  *   (`malformed_response`, rendered with `code: "internal_error"`,
- *   `retryable: false`).
+ *   `retryable: false`). A major protocol skew is its own `ExecdError` with
+ *   `code: "protocol_mismatch"`, so an old daemon reads as "upgrade the
+ *   host", never as a bare malformed frame.
  * - Plain `Error`s for the two abort outcomes (`cancelled: aborted before
  *   start` / `cancelled: no response after abort`): an abort is a
  *   caller-side cancellation, not an executor verdict, so it deliberately
@@ -149,9 +151,10 @@ function parseExecdVersion(version: string): { major: number; minor: number } | 
 /**
  * F17: the daemon's wire contract is compatible when the major matches AND
  * the daemon's minor is at least the one this client was built against. A
- * major skew is a different contract entirely; a minor-behind daemon answers
- * frames this client's guards do not know — the old silent drift into
- * "malformed result". An unparseable version is never compatible.
+ * major skew is a different contract entirely (v2 dropped the executor
+ * policy, the `profile` fields and the whole v1 grant shape); a minor-behind
+ * daemon answers frames this client's guards do not know — the old silent
+ * drift into "malformed result". An unparseable version is never compatible.
  */
 function isCompatibleExecdVersion(daemonVersion: string): boolean {
   const daemon = parseExecdVersion(daemonVersion);
@@ -202,13 +205,21 @@ class UdsExecdClient implements ExecdClient {
    * every op up front — with both versions named — instead of answering
    * frames this client cannot parse. An unprobed client has no verdict yet
    * and lets the result guards decide.
+   *
+   * The verdict is a `protocol_mismatch` `ExecdError` (the executor's own code
+   * for "these two halves do not speak the same contract"), so callers can
+   * match the class and the code instead of parsing a message — and the
+   * terminal `retryable: false` tells `SudoExecTool` not to wait for recovery.
    */
   private requireCompatibleDaemon(): void {
     if (this.daemonVersion === null) return;
     if (isCompatibleExecdVersion(this.daemonVersion)) return;
-    throw new Error(
-      `muzzle: execd: execd_protocol_mismatch: daemon speaks ${this.daemonVersion}, ` +
-        `client requires ${EXECD_PROTOCOL_VERSION}`,
+    throw new ExecdError(
+      "protocol_mismatch",
+      `muzzle: execd: protocol_mismatch: daemon speaks ${this.daemonVersion}, ` +
+        `client requires ${EXECD_PROTOCOL_VERSION}; upgrade muzzle-execd on this host`,
+      false,
+      { daemonVersion: this.daemonVersion, clientVersion: EXECD_PROTOCOL_VERSION },
     );
   }
 
@@ -388,11 +399,11 @@ class UdsExecdClient implements ExecdClient {
     if (signal?.aborted) throw new Error("muzzle: execd: cancelled: aborted before start");
     this.requireCompatibleDaemon();
 
-    // Send exactly the defined fields; the server rejects unknown shapes.
+    // Send exactly the defined fields; the server rejects unknown shapes. v2
+    // has no `profile`: the executor observes, the Hub decides.
     const params: Record<string, unknown> = { command: input.command };
     if (input.args !== undefined) params.args = input.args;
     if (input.cwd !== undefined) params.cwd = input.cwd;
-    if (input.profile !== undefined) params.profile = input.profile;
 
     const deadlineMs = this.timeoutMs;
     const outcome = await this.exchange("prepare", params, deadlineMs, signal);
