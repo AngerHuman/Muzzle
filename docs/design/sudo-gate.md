@@ -1,87 +1,90 @@
-# Sudo Gate v2 — дизайн (allow-all mediated root channel)
+# Sudo Gate v2 — design (allow-all mediated root channel)
 
-**Статус:** реализовано, протокол `EXECD_PROTOCOL_VERSION = "2.0.0"`; это
-дизайн-запись shipped-поведения, а не план. Эксплуатация —
-[`docs/ops/sudo-execd.md`](../ops/sudo-execd.md); нормативные формы —
+**Status:** implemented, protocol `EXECD_PROTOCOL_VERSION = "2.0.0"`. This is
+the design record of shipped behavior, not a plan. Operations:
+[`docs/ops/sudo-execd.md`](../ops/sudo-execd.md); normative wire/state shapes:
 `packages/protocol/src/{sudo,execd,host-state,daemon-unit}.ts`.
 
-Главное отличие от v1, зафиксированное в этом документе: **локальной политики
-команд больше нет**. `muzzle-execd` не решает, _какую_ команду можно запускать —
-он проверяет, что предъявленный grant подписан Hub'ом, выписан этому хосту и
-этому uid, и что файл на диске — тот самый. Решение «что именно запускать»
-принимается на Hub, и именно там появится риск-движок (шов описан в §7).
+The defining change from v1: **there is no local command policy**.
+`muzzle-execd` does not decide *which* command may run — it verifies that the
+presented grant was signed by the Hub, bound to this host and this caller uid,
+and that the binary on disk matches the signed hash. Deciding *what* to run
+belongs on the Hub, where the future risk engine attaches (§7).
 
-**Связанные решения:** мультиплексор на паузе (`feat/mcp-multiplexer`). Sudo
-Gate **не опирается** на шаринг сессии между MCP-инстансами. Фазовые планы
-`docs/design/sudo-phase-{0..5}.md` — исторические документы планирования: они
-описывают в том числе удалённые `sudo-policy.json`, профили и
-`--print-unit`/`--check-config`, и текущим источником истины не являются.
-
----
-
-## 0. Решения v2 (зафиксировано)
-
-- **Allow-all с медиацией.** Как только для exclave включён `sudo_enabled`
-  («Allow sudo» в Console), разрешена любая команда. Ни списка бинарей, ни
-  профилей, ни regex на argv на хосте нет.
-- **Grant несёт спецификацию.** Подписывается ровно то, что агент исполнит:
-  `execPath`, `binarySha256`, `argv`, `cwd`, `runAsUid/Gid`, `timeoutMs`,
-  `maxOutputBytes`, `hostId`, `callerUid`, `jti`, `exp`. Исполнитель ничего не
-  досочиняет: он либо запускает подписанное, либо отказывает.
-- **`muzzle-execd` = верификатор + инварианты.** Его работа — проверить подпись
-  и привязки, потратить `jti` и запустить команду внутри инвариантов
-  (root-owned бинарь, чистый env, systemd scope). Никакой локальной политики,
-  которую можно «сузить» или «расширить».
-- **Единственная локальная авторизация — `host.json`:** `hostId` (неизменяемый),
-  `allowedUids` (кому вообще можно подключиться к сокету) и `allowedExclaves`
-  (чьи grant'ы хост признаёт).
-- **Approval model в v1:** auto-approve (`always`), но каждый `sudo.request` идёт
-  через Hub (OP → SQLite → `ops_log`/audit) и разрешён только при
-  `sudo_enabled = 1`. `approve`/`lease`, step-up и каналы подтверждения — TODO.
-- **Blast radius принят** (§6): скомпрометированный агент или Hub получает root в
-  пределах инвариантов. Это осознанное решение, а не недосмотр.
-- **Платформа:** Linux + systemd (cgroup v2, `SO_PEERCRED`). macOS/Windows не
-  поддерживаются; на не-Linux `posture.available = false`, а sudo-инструмент не
-  предлагается — `clients/basic` продолжает работать для секретов.
+**Related decisions:** the multiplexer (`feat/mcp-multiplexer`) is paused. Sudo
+Gate does **not** rely on sharing a session across MCP instances. The phase
+plans `docs/design/sudo-phase-{0..5}.md` and
+[`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md) are
+historical records: they describe removed v1 artifacts (`sudo-policy.json`,
+profiles, `--print-unit`/`--check-config`) and are not current sources of
+truth.
 
 ---
 
-## 1. Архитектурные инварианты
+## 0. v2 decisions (locked)
 
-1. **Один exclave = один агент = одна admitted mTLS-сессия.** Приватный mTLS-ключ
-   и идентичность остаются у непривилегированного `clients/basic` под UID агента.
-   Повторный MCP-инстанс без `pool: true` получает `4409 session_conflict`
-   ([packages/tunnel/src/hub.ts:438-442](../../packages/tunnel/src/hub.ts)).
-2. **Один host-level root-executor на компьютер — без сети, без mTLS и без ключей
-   агентов.** Системный сервис `muzzle-execd.service` (`User=root`,
+- **Allow-all with mediation.** Once `sudo_enabled` ("Allow sudo" in the
+  Console) is turned on for an exclave, any command is permitted. There is no
+  binary allowlist, no profile file, and no argv regex on the host.
+- **The grant carries the exact spec.** The Hub signs exactly what the agent
+  will execute: `execPath`, `binarySha256`, `argv`, `cwd`, `runAsUid`/`runAsGid`,
+  `timeoutMs`, `maxOutputBytes`, `hostId`, `callerUid`, `jti`, `exp`. The
+  executor invents nothing: it runs the signed spec or refuses.
+- **`muzzle-execd` = verifier + invariants.** Its job is to verify the
+  signature and bindings, spend `jti`, and run the command inside compiled-in
+  invariants (root-owned binary, clean env, systemd scope). There is no local
+  policy to widen or narrow.
+- **Sole local authorization — `host.json`:** `hostId` (immutable),
+  `allowedUids` (which uids may connect to the socket), and `allowedExclaves`
+  (whose grants this host honors).
+- **Approval model:** auto-approve (`always`) today, with every `sudo.request`
+  going through the Hub (`Op` → SQLite → `ops_log`/audit) and allowed only when
+  `sudo_enabled = 1`. Capability-level `approve`/`lease` and step-up channels
+  are future Hub-side work (§7).
+- **Accepted blast radius (§6):** a compromised agent or Hub gets root within
+  the compiled-in invariants. This is a deliberate trade-off, not an oversight.
+- **Platform:** Linux + systemd (cgroup v2, `SO_PEERCRED`). macOS and Windows
+  are not supported; on non-Linux hosts `posture.available = false` and the
+  sudo tool is not advertised — `clients/basic` continues to serve secrets.
+
+---
+
+## 1. Architectural invariants
+
+1. **One exclave = one agent = one admitted mTLS session.** The private mTLS
+   key and identity stay with the unprivileged `clients/basic` process under
+   the agent's UID. A second MCP instance without `pool: true` receives
+   `4409 session_conflict`
+   ([packages/tunnel/src/hub.ts:455](../../packages/tunnel/src/hub.ts)).
+2. **One host-level root executor per machine — no network, no mTLS, no agent
+   keys.** Systemd unit `muzzle-execd.service` (`User=root`,
    `Group=muzzle-sudo`), UDS `/run/muzzle/exec.sock` (`0660 root:muzzle-sudo`,
-   каталог `0750`), идентичность — `SO_PEERCRED` ядра.
-3. **Авторизация — подписанный Hub'ом one-shot grant**, жёстко привязанный к
+   directory `0750`), identity via kernel `SO_PEERCRED`.
+3. **Authorization is a Hub-signed one-shot grant**, bound to
    `(exclaveId, hostId, callerUid, execPath, binarySha256, argv, cwd, runAsUid,
-   runAsGid, timeoutMs, maxOutputBytes, iat, exp)` и одноразовому `jti`.
-4. **Локального «потолка политики» нет.** Единственные локальные данные —
-   `host.json` (списки uid/exclave + неизменяемый `hostId`) и
-   `grant-keys.json` (пины публичных ключей). Оба root-owned, оба читаются
-   заново по `SIGHUP`.
-5. **Отзыв/kill в v1 — best-effort в пределах `grant.exp` (≤ 60 s) и
-   `timeoutMs`.** Hub мгновенно прекращает выдачу новых grant'ов и шлёт
-   `EVENT sudo.revoke`; уже выданный grant живёт ≤ 60 s, а запущенная команда
-   убивается только при кооперации агента (`cancel(jti)`) или по таймауту.
-   Узкий control-канал `muzzle-execd → Hub` (неподдельный remote kill) — отдельный
-   апгрейд, не v1.
-6. **Инварианты исполнения** (единственные правила формы команды, §5): фиксированный
-   `PATH`, root-owned цепочка каталогов и файла, повторный `sha256` перед запуском,
-   чистый env, `systemd-run --scope` для root-запусков, denylist интерпретаторов —
-   **sanity guard, не граница безопасности**.
+   runAsGid, timeoutMs, maxOutputBytes, iat, exp)` and a single-use `jti`.
+4. **No local "policy ceiling."** The only local state is `host.json`
+   (uid/exclave lists + immutable `hostId`) and `grant-keys.json` (pinned
+   public keys). Both are root-owned and reloaded on `SIGHUP`.
+5. **Revocation/kill is best-effort within `grant.exp` (≤ 60 s) and
+   `timeoutMs`.** The Hub stops issuing new grants immediately and pushes
+   `EVENT sudo.revoke`; an already-issued grant lives ≤ 60 s, and a running
+   command is killed only if the agent cooperates (`cancel(jti)`) or the
+   timeout expires. A dedicated `muzzle-execd → Hub` control channel for
+   unforgeable remote kill is a separate future upgrade.
+6. **Execution invariants** (the only command-shape rules, §5): fixed `PATH`,
+   root-owned directory chain and binary, `sha256` re-check before spawn,
+   clean env, `systemd-run --scope` for root runs, and an interpreter denylist
+   that is a **sanity guard, not a security boundary**.
 
 ---
 
-## 2. Сквозной поток выполнения
+## 2. End-to-end flow
 
 ```text
 Agent ──MCP──► clients/basic (agent UID, mTLS) ──UDS (SO_PEERCRED)──► muzzle-execd (root, offline)
                      │                                                        │
-                     │ 1. UDS prepare(command, args, cwd) ───────────────────►│ чистая ОБСЕРВАЦИЯ:
+                     │ 1. UDS prepare(command, args, cwd) ───────────────────►│ pure OBSERVATION:
                      │                                                        │ fixed PATH → realpath →
                      │                                                        │ root-owned chain → sha256
                      │ ◄── {hostId, callerUid, command, execPath, ────────────┤
@@ -90,43 +93,43 @@ Agent ──MCP──► clients/basic (agent UID, mTLS) ──UDS (SO_PEERCRED)
                      │ 2. OP sudo.request (mTLS) ──► Hub                      │
                      │      gate: posture → canPostureElevate → sudo_enabled   │
                      │      ┌──────────────────────────────────────────────┐   │
-                     │      │ ШОВ РИСК-ДВИЖКА (отдельный тикет, §7)        │   │
+                     │      │ RISK ENGINE / APPROVAL SEAM (see §7)         │   │
                      │      └──────────────────────────────────────────────┘   │
                      │      sign(spec as-is) → grant {payloadB64, sigB64}      │
                      │ ◄── OP sudo.request {status:"approved", grant, sig}    │
                      │     EVENT sudo.revoke / sudo.state — nudge             │
                      │                                                        │
-                     │ 3. UDS exec({payloadB64, sigB64}) ────────────────────►│ envelope → kid → подпись →
+                     │ 3. UDS exec({payloadB64, sigB64}) ────────────────────►│ envelope → kid → signature →
                      │                                                        │ hostId → callerUid →
                      │                                                        │ allowedExclaves → iat/exp/TTL →
-                     │                                                        │ claim jti → re-check бинаря →
-                     │                                                        │ spawn в scope + audit
+                     │                                                        │ claim jti → re-check binary →
+                     │                                                        │ spawn in scope + audit
                      │ ◄── {exitCode, signal, durationMs, stdout, stderr, …}  │
                      │                                                        │
                      │ 4. OP sudo.report ──► Hub (audit row + ops_log)        │
 ```
 
-**Ключевое свойство шага 1–2:** `prepare` — это наблюдение, а не разрешение.
-Если скомпрометированный агент солжёт в `sudo.request` (подменит `hostId`,
-`callerUid`, `execPath`, `binarySha256` или `argv`), Hub подпишет именно эти
-значения — и `muzzle-execd` на шаге 3 отвергнет grant по несовпадению с реальным
-`SO_PEERCRED`, локальным `hostId` или `sha256(fd)` (fail-closed). Никакого
-второго «мнения» на хосте для этого не нужно: привязки и есть мнение.
+**Key property of steps 1–2:** `prepare` is observation, not authorization. If
+a compromised agent lies in `sudo.request` (spoofs `hostId`, `callerUid`,
+`execPath`, `binarySha256`, or `argv`), the Hub signs those exact values — and
+`muzzle-execd` rejects the grant in step 3 because they do not match the real
+`SO_PEERCRED`, local `hostId`, or `sha256` on disk (fail-closed). No second
+host-side policy is needed for this: the bindings are the check.
 
-**Важно для `clients/basic`:** `sudo.request` отвечает мгновенно (в v1 — сразу
-`approved` + grant), не занимая `maxInflight`-слот; диспетчеризация `tools/call`
-конкурентная и поддерживает `notifications/cancelled`, чтобы ожидание не
-морозило `secrets.*` и `ping`. В v2-туннеле (`resume: false, eventWindow: 0`)
-`EVENT` — только nudge, а SQLite на Hub — единственный source of truth; после
-реконнекта клиент доопрашивает `OP sudo.status { requestId }` и получает тот же
-подписанный grant, если он ещё не истёк.
+**Client concurrency (`clients/basic`):** `sudo.request` returns immediately
+(`approved` + grant) without occupying a `maxInflight` slot; `tools/call`
+dispatch is concurrent and supports `notifications/cancelled` so a long command
+never stalls `secrets.*` or `ping`. On the v2 tunnel (`resume: false,
+eventWindow: 0`), `EVENT` is a nudge only and Hub SQLite is the single source
+of truth; after a reconnect the client polls `OP sudo.status { requestId }` and
+receives the same signed grant if it has not expired.
 
 ---
 
-## 3. Что подписывается: payload grant'а
+## 3. Signed grant payload
 
-Подпись ставится по **сырым байтам закодированного payload** (как JWS/PASETO),
-поэтому канонизация не может разъехаться между Hub'ом и исполнителем:
+The signature covers the **raw encoded payload bytes** (like JWS/PASETO), so
+JSON canonicalization cannot drift between the Hub and the executor:
 
 ```text
 envelope     = { payloadB64: base64url(utf8(json)), sigB64: base64url(sig) }
@@ -156,223 +159,226 @@ signingInput = "muzzle-sudo-grant-v1\0" || ascii(payloadB64)
 }
 ```
 
-Полей `profile`, `allowedBins` и `policyHash` в контракте нет: спецификация
-команды и есть политика. Ограничения (`SUDO_REQUEST_LIMITS`) общие для Hub'а,
-консоли и исполнителя: конверт ≤ 16 KiB, `timeoutMs` 1 000…600 000,
-`maxOutputBytes` ≤ 1 MiB, `exp - iat` 5…60 s.
+`profile`, `allowedBins`, and `policyHash` are not part of the contract: the
+exact command spec is the grant. Shared limits (`SUDO_REQUEST_LIMITS`) apply
+across Hub, Console, and executor: envelope ≤ 16 KiB, `timeoutMs`
+1 000…600 000, `maxOutputBytes` ≤ 1 MiB, `exp - iat` 5…60 s.
 
 ---
 
-## 4. Проверки в `muzzle-execd`
+## 4. Verification in `muzzle-execd`
 
-`verifyGrant` (`clients/execd/src/verify.ts`) — шесть шагов, каждый fail-closed,
-и все они про привязки, а не про «полезность» команды:
+`verifyGrant` (`clients/execd/src/verify.ts`) runs six fail-closed checks, all
+about bindings rather than command intent:
 
-1. **Закалка конверта:** строгий base64url и размер ≤ 16 KiB _до_ декодирования.
-2. **Подпись:** `kid` найден в `grant-keys.json`, `alg` совпадает с алгоритмом
-   ключа, `sigB64` валиден над `prefix || payloadB64` verbatim. Неизвестный `kid`,
-   дрейф алгоритма и плохая подпись дают один код `grant_invalid_signature`, но
-   различимы в `details.reason` (`unknown_kid` / `alg_mismatch` /
-   `bad_signature`).
-3. **`payload.hostId === host.json.hostId`** — grant выписан этой машине.
-4. **`payload.callerUid === SO_PEERCRED.uid`** — grant выписан этому подключению.
-5. **`host.allowedExclaves.includes(payload.exclaveId)`** — exclave привязан к
-   этому хосту. Список читается на каждый вызов, поэтому `SIGHUP`, добавивший
-   exclave, действует без рестарта.
-6. **Свежесть:** `iat ≤ now + clockSkewSec` (5 s), `now < exp`, `0 < exp - iat ≤
-   maxGrantTtlSec` (60 s).
+1. **Envelope hardening:** strict base64url and size ≤ 16 KiB *before*
+   decoding.
+2. **Signature:** `kid` exists in `grant-keys.json`, `alg` matches the pinned
+   key's algorithm, and `sigB64` verifies over `prefix || payloadB64` verbatim.
+   Unknown `kid`, algorithm drift, and bad signatures all return
+   `grant_invalid_signature`, distinguished in `details.reason`
+   (`unknown_kid` / `alg_mismatch` / `bad_signature`).
+3. **`payload.hostId === host.json.hostId`** — grant was issued for this host.
+4. **`payload.callerUid === SO_PEERCRED.uid`** — grant was issued for this
+   caller.
+5. **`host.allowedExclaves.includes(payload.exclaveId)`** — exclave is admitted
+   on this host. Read per call, so `SIGHUP` takes effect without a restart.
+6. **Freshness:** `iat ≤ now + clockSkewSec` (5 s), `now < exp`,
+   `0 < exp - iat ≤ maxGrantTtlSec` (60 s).
 
-Дальше `runner.exec`:
+Then `runner.exec`:
 
-7. **`jti`** атомарно вставляется в `jti.db` (SQLite WAL, `0600 root:root`) _до_
-   спавна; конфликт → `grant_replayed`. Записи чистятся только после
-   `exp + 300 s`, поэтому рестарт демона не открывает replay-окно.
-8. **Файл — тот самый:** повторный `realpath`, проверка root-owned цепочки
-   каталогов, `sha256` сравнивается с `payload.binarySha256`
-   (`binary_changed`), и только потом спавн.
-
----
-
-## 5. `muzzle-execd`: верификатор и инварианты
-
-Раз политики нет, у исполнителя остаются две работы: доказать право на запуск
-(§4) и удержать инварианты исполнения. Инварианты — это правила формы, а не
-суждения о команде:
-
-| Инвариант                | Что делает                                                                                                                                                | Где             |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| Фиксированный `PATH`     | `/usr/sbin:/usr/bin:/sbin:/bin`, никогда `process.env.PATH`                                                                                               | `runner.ts`     |
-| Root-owned цепочка       | бинарь — обычный файл, `uid 0`, без group/world-write; **вся** цепочка каталогов root-owned и не записываемая                                             | `runner.ts`     |
-| `sha256` до и после      | хеш на `prepare`, повторная проверка перед спавном                                                                                                        | `runner.ts`     |
-| Чистый env               | сборка `PATH`/`HOME`/`LANG`, никаких `LD_*`, никакого наследования                                                                                        | `invariants.ts` |
-| Denylist интерпретаторов | `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, `python*`, `perl`, `ruby`, `node`, `bun`, `deno`, `env`, `sudo`, `su`, `doas`, `chroot`, `nsenter`, `unshare` | `invariants.ts` |
-| systemd scope            | `systemd-run --scope` с `TasksMax`/`MemoryMax`, `KillMode=control-group`; без реального systemd root-запуск отказывает (`scope_required`)                 | `runner.ts`     |
-| Ресурсные потолки        | всё в `EXECD_DEFAULTS` (`config.ts`), без файла и без override на живом хосте                                                                             | `config.ts`     |
-| Аудит                    | одна JSON-строка в journald на `exec`/`refused`/`cancelled`/`timeout`, без raw stdout/stderr/argv                                                         | `audit.ts`      |
-
-**Denylist — это sanity guard, а не граница.** Он отсекает очевидный foot-gun
-(«запусти shell и делай что хочешь») и держит строку аудита читаемой, но
-обходится тривиально (`busybox sh`, скомпилированная обёртка, `system()` в
-`awk`). Опираться на него в модели угроз нельзя — и в коде он так и
-документирован.
-
-Ту же роль играет отказ от `executor.json`: ресурсные и временные потолки
-вкомпилированы, файла нет, значит нет и способа «поговорить» хост в более
-широкие лимиты.
+7. **`jti`** is inserted atomically into `jti.db` (SQLite WAL, `0600 root:root`)
+   *before* spawn; conflict → `grant_replayed`. Rows are pruned only after
+   `exp + 300 s`, so restarting the daemon does not open a replay window.
+8. **Same file on disk:** re-runs `realpath`, verifies the root-owned directory
+   chain, compares `sha256` against `payload.binarySha256` (`binary_changed`),
+   and only then spawns.
 
 ---
 
-## 6. Принятый blast radius
+## 5. `muzzle-execd`: verifier and invariants
 
-Это не раздел «как мы защитились», а раздел «что произойдёт, когда что-то
-сломается». Решение принято сознательно: v1 — медиируемый root-канал, а не
-песочница.
+With local policy gone, the executor has two jobs: prove authorization (§4) and
+enforce execution invariants. Invariants are command-shape rules, not judgments
+about command safety:
 
-| Сценарий                             | Последствие                                                                                                  | Чем ограничено                                                                                                                                                     |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Скомпрометированный **агент**        | Получает root на этом хосте: просит у Hub любую команду, при `sudo_enabled = 1` Hub подписывает              | Только инвариантами (`hostId`, `callerUid`, `allowedExclaves`, pinned kid, `jti`, root-owned бинарь) и ≤ 60 s на один grant. Никакой локальной политики команд нет |
-| Скомпрометированный **Hub**          | Получает root на всех хостах, чьи `grant-keys.json` пинят его ключ, для каждого exclave из `allowedExclaves` | Локально: `host.json` (какие uid/какие exclave), deny-all-формы (пустые `keys`/`allowedUids`/`allowedExclaves`) и `systemctl stop muzzle-execd`                    |
-| Агент игнорирует `EVENT sudo.revoke` | Использует уже полученный grant ровно один раз                                                               | `exp ≤ 60 s`; запущенная команда — `timeoutMs` либо `cancel`                                                                                                       |
-| Агент исполняет «не то»              | Не может: grant связывает `execPath`+`binarySha256`+`argv`+`cwd`, а хост перепроверяет файл                  | Подпись + повторный `sha256` + root-owned цепочка                                                                                                                  |
+| Invariant            | What it enforces                                                                                                                                      | Where           |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| Fixed `PATH`         | `/usr/sbin:/usr/bin:/sbin:/bin`, never `process.env.PATH`                                                                                             | `runner.ts`     |
+| Root-owned chain     | binary is a regular file, `uid 0`, not group/world-writable; **entire** parent directory chain is root-owned and non-writable                         | `runner.ts`     |
+| `sha256` twice       | hashed during `prepare`, re-checked immediately before spawn                                                                                          | `runner.ts`     |
+| Clean env            | builds `PATH`/`HOME`/`LANG` only — no `LD_*`, no inherited variables                                                                                  | `invariants.ts` |
+| Interpreter denylist | `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, `python*`, `perl`, `ruby`, `node`, `bun`, `deno`, `env`, `sudo`, `su`, `doas`, `chroot`, `nsenter`, `unshare` | `invariants.ts` |
+| systemd scope        | `systemd-run --scope` with `TasksMax`/`MemoryMax`, `KillMode=control-group`; root runs refuse without a real systemd scope (`scope_required`)         | `runner.ts`     |
+| Resource ceilings    | compiled into `EXECD_DEFAULTS` (`config.ts`), no config file and no live override                                                                     | `config.ts`     |
+| Audit                | one JSON line to journald per `exec`/`refused`/`cancelled`/`timeout`, without raw stdout/stderr/argv                                                  | `audit.ts`      |
 
-Что действительно держится и на что можно опираться: короткоживущий подписанный
-одноразовый grant на каждый вызов, root-owned пути с перепроверкой хеша,
-переживающий рестарт replay-леджер, полная строка аудита на вызов и выключенный
-по умолчанию гейт (`sudo_enabled = 0` у каждого exclave).
+**The denylist is a sanity guard, not a boundary.** It blocks the obvious
+foot-gun ("spawn a shell and run anything") and keeps audit lines readable, but
+it is trivially bypassable (`busybox sh`, a compiled wrapper, `awk`'s
+`system()`). Do not rely on it in any threat model.
 
-Ожидание «execd не даст сделать опасное» — **неверно** по построению. Если
-нужно «только эти команды», это ограничение живёт на Hub'е (§7), а не на хосте.
+Removing `executor.json` serves the same purpose: resource and time ceilings
+are compiled into the binary, so nothing on disk can widen them.
 
 ---
 
-## 7. Риск-движок: шов перед подписью
+## 6. Accepted blast radius
 
-Место, где v2 станет «умным», уже определено и оставлено пустым намеренно:
-`handleSudoRequest` (`server/src/features/sudo/service.ts`) собирает
-`SudoGrantPayload` из подготовленной спецификации и вызывает
-`deps.signer.signGrant(payload)`. **Всё, что будет решать «подписывать или
-нет», встаёт между этими двумя строками.**
+This section describes what happens when something is compromised. Sudo Gate v2
+is intentionally a mediated root channel, not a sandbox.
 
-- Вход: подготовленная спецификация (`execPath`, `binarySha256`, `argv`, `cwd`,
+| Scenario                           | Impact                                                                                                | What still limits it                                                                                                                               |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Compromised **agent**              | Gets root on this host: requests any command from the Hub, and while `sudo_enabled = 1` the Hub signs | Invariants only (`hostId`, `callerUid`, `allowedExclaves`, pinned `kid`, `jti`, root-owned binary) and ≤ 60 s per grant. No local command policy.  |
+| Compromised **Hub**                | Gets root on every host whose `grant-keys.json` pins its key, for every exclave in `allowedExclaves`  | Locally: `host.json` (`allowedUids`/`allowedExclaves`), deny-all shapes (empty `keys`/`allowedUids`/`allowedExclaves`), `systemctl stop muzzle-execd` |
+| Agent ignores `EVENT sudo.revoke`  | Uses an already-issued grant at most once                                                             | `exp ≤ 60 s`; running command bounded by `timeoutMs` or `cancel`                                                                                   |
+| Agent executes a different command | Cannot: grant binds `execPath` + `binarySha256` + `argv` + `cwd`, and the host re-checks the binary   | Signature + `sha256` re-check + root-owned path chain                                                                                              |
+
+What *does* hold: a short-lived signed one-shot grant per call, root-owned
+paths with `sha256` re-check, a restart-safe replay ledger, a full audit line
+per call, and the gate off by default (`sudo_enabled = 0`) on every exclave.
+
+Expecting `muzzle-execd` to block dangerous commands is **wrong by design**. If
+you need "only these commands," that restriction belongs on the Hub (§7), not
+on the host.
+
+---
+
+## 7. Risk engine and approval seam (pre-signing)
+
+The seam where the Hub becomes policy-aware is already defined and intentionally
+empty today: `handleSudoRequest` (`server/src/features/sudo/service.ts`) builds
+`SudoGrantPayload` from the prepared spec and calls
+`deps.signer.signGrant(payload)`. **Everything that decides whether to sign sits
+between those two lines.**
+
+- **Input:** prepared spec (`execPath`, `binarySha256`, `argv`, `cwd`,
   `timeoutMs`, `maxOutputBytes`), `exclaveId`, `hostId`, `callerUid`,
-  `requestId`, история `sudo_requests`/`ops_log` этого exclave.
-- Выход: `allow` (подписываем как сегодня), `deny` (типизированный `SudoError`,
-  строка аудита) или `require_approval` (`pending` + `EVENT` + step-up UI).
-- Почему именно здесь: до подписи нет «полуодобренного» артефакта, который
-  кто-то сможет предъявить; после подписи любое решение — уже только отзыв в
-  пределах 60 s.
-- Что НЕ делаем в v1 и что остаётся тикетом риск-скоринга
-  (`bafyreib43uqpgfpk32fclsffzn35yxsbmfhyhqyug3uljdupaskgyupogm`):
-  правила, скоринг, `approve`/`lease`, step-up, `ApprovalsPage`. Локальный
-  policy-файл для этого не возвращается: решение живёт на стороне, которая
-  видит все exclave'ы и весь аудит.
+  `requestId`, and the exclave's `sudo_requests`/`ops_log` history.
+- **Output:** `allow` (sign as today), `deny` (typed `SudoError` + audit row),
+  or `require_approval` (`pending` + `EVENT` + step-up UI).
+- **Why here:** before signing there is no half-approved artifact anyone can
+  present; after signing, any control is only best-effort revocation within
+  60 s.
+- **Approved principle:** approval is **capability-level** — sudo is the first
+  adapter, not a bespoke one-off flow. Do **not** add per-feature `approve`
+  subsystems; future capabilities plug into the same Hub-side approval model.
+- **Out of scope for v2 baseline** (tracked in the risk-scoring ticket
+  `bafyreib43uqpgfpk32fclsffzn35yxsbmfhyhqyug3uljdupaskgyupogm`): rules,
+  scoring, `approve`/`lease`, step-up, and `ApprovalsPage`. No local policy
+  file returns for this: the decision lives on the Hub, which sees all exclaves
+  and the full audit log.
 
 ---
 
-## 8. Что удалено в 2.0.0 (и почему)
+## 8. What was removed in 2.0.0 (and why)
 
-| Удалено                                                                                                     | Почему                                                                                                                                      |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/etc/muzzle/sudo-policy.json`, `clients/execd/src/policy.ts`, профили, `argv`-матчеры                      | Allow-all: политика команд переехала на Hub как будущий риск-движок; локальный файл давал ложное чувство границы и расходился с реальностью |
-| `allowedBins` / `allowedBinsCorrupt` (`ExclaveSudoState`, `bin_not_allowed`, `scope_corrupt`)               | То же: списка бинарей больше нет ни на сервере, ни в UI                                                                                     |
-| `profile` в `SudoGrantPayload`, `SudoRequestParams`, `ExecdPrepare*`                                        | Спецификация стала явной; подписывается exact spec                                                                                          |
-| `policyHash` в posture                                                                                      | Нечего хешировать; posture показывает `hostId`, `pinnedGrantKids`, `agentUid`, `version`                                                    |
-| Коды `policy_unavailable`, `policy_denied`                                                                  | Заменены `protocol_mismatch`; политики, которую можно не найти, больше нет                                                                  |
-| `/etc/muzzle/executor.json`, `loadExecutorConfig`, `--config`, `--policy`, `--print-unit`, `--check-config` | Все потолки вкомпилированы (`EXECD_DEFAULTS`); CLI теперь `run`/`version`/`status`/`keys set`/`uninstall`                                   |
-| Обратная совместимость `1.0.0`                                                                              | Dual-protocol shim не делаем: старый агент получает `protocol_mismatch` (эскалация на время rollout'а — принятая)                           |
-| `fexecve`/`execveat` TOCTOU-закрытие                                                                        | Остаётся v2: сейчас root-owned цепочка + повторный `sha256` (спайк — [`spike-fexecve-result.md`](./spike-fexecve-result.md))                |
+| Removed                                                                                                     | Why                                                                                                                                            |
+| ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/etc/muzzle/sudo-policy.json`, `clients/execd/src/policy.ts`, profiles, `argv` matchers                    | Allow-all: command policy belongs on the Hub as a future risk engine; a local file gave a false sense of containment and drifted from reality  |
+| `allowedBins` / `allowedBinsCorrupt` (`ExclaveSudoState`, `bin_not_allowed`, `scope_corrupt`)               | Same: no binary allowlist on server or UI                                                                                                      |
+| `profile` in `SudoGrantPayload`, `SudoRequestParams`, `ExecdPrepare*`                                       | Spec is explicit; the Hub signs the exact spec                                                                                                 |
+| `policyHash` in posture                                                                                     | Nothing to hash; posture reports `hostId`, `pinnedGrantKids`, `agentUid`, `version`                                                            |
+| `policy_unavailable`, `policy_denied` error codes                                                           | Replaced by `protocol_mismatch`; there is no policy file to miss or fail                                                                       |
+| `/etc/muzzle/executor.json`, `loadExecutorConfig`, `--config`, `--policy`, `--print-unit`, `--check-config` | All ceilings are compiled in (`EXECD_DEFAULTS`); CLI commands are `run`, `status`, `keys set`, `uninstall` (plus the `--version`/`-v` flag)    |
+| `1.0.0` backward compatibility                                                                              | No dual-protocol shim: older agents receive `protocol_mismatch` (accepted rollout break)                                                       |
+| `fexecve`/`execveat` TOCTOU closure                                                                         | Deferred follow-up: current mitigation is root-owned path chain + `sha256` re-check (see [`spike-fexecve-result.md`](./spike-fexecve-result.md)) |
 
 ---
 
-## 9. Ключи, ротация, replay, revoke
+## 9. Keys, rotation, replay, and revoke
 
-### 9.1. Ключ подписи грантов
+### 9.1. Grant-signing key
 
-- **Отдельный ключ** (не `server-key.pem` из `server/src/core/tls.ts`): ротация
-  TLS и пересборка бинарей не ломают `muzzle-execd`, а ротация ключа грантов не
-  требует пересборки `clients/basic`.
-- **Алгоритм:** `alg: "ed25519" | "ml-dsa-65"` (оба в Bun `node:crypto`).
-  Дефолт — `ed25519`; `ml-dsa-65` (~3.3 KiB) помещается в `OpResult`, но к
-  подписям с TTL 60 s «harvest now, forge later» не применим, поэтому PQ —
-  опция, а не необходимость.
-- **Идентификатор:** `kid = sha256(spkiDer).slice(0, 16)`; публичный ключ в
-  фрейме не передаётся, только `kid`.
+- **Separate key** (not `server-key.pem` from `server/src/core/tls.ts`): TLS
+  rotation and exclave rebuilds do not disrupt `muzzle-execd`, and grant-key
+  rotation does not require rebuilding `clients/basic`.
+- **Algorithm:** `alg: "ed25519" | "ml-dsa-65"` (both in Bun `node:crypto`).
+  Default is `ed25519`; `ml-dsa-65` (~3.3 KiB) fits inside `OpResult`, but
+  "harvest now, forge later" does not apply to 60 s grants, so PQ is optional.
+- **Identifier:** `kid = sha256(spkiDer).slice(0, 16)`; only `kid` travels in
+  the frame, never the public key.
 
-### 9.2. Хранение и доставка
+### 9.2. Storage and delivery
 
 - **Hub:** `<dbDir>/sudo-grant-key.pem` (`0600`) + `<dbDir>/sudo-grant-pub.pem`
-  (`0644`), пути переопределяются `MUZZLE_SUDO_SIGNING_KEY_PATH` /
-  `MUZZLE_SUDO_SIGNING_PUB_PATH`. Половина пары на диске — abort старта (никакой
-  тихой регенерации, которая молча сломает все хосты).
-  `GET /api/sudo/signing-keys` отдаёт `{ active, staged, grantKeysJson }`.
-- **Хост:** публичные ключи — **out-of-band, под root**, в
-  `/etc/muzzle/grant-keys.json`. TOFU/автоподхват ключа через непривилегированный
-  канал агента запрещён. Рядом — `/var/lib/muzzle-execd/host.json` с неизменяемым
-  `hostId` (генерируется при установке как `host_<uuidv7>`, не путать с
-  `hostname`) и двумя списками. Поддерживаемый путь записи `grant-keys.json` —
-  `sudo muzzle-execd keys set <file>` (а не правка руками): валидация тем же
-  лоадером, атомарная замена (`0644 root:root`) и `SIGHUP` одной командой.
+  (`0644`), overridable via `MUZZLE_SUDO_SIGNING_KEY_PATH` /
+  `MUZZLE_SUDO_SIGNING_PUB_PATH`. A half pair on disk aborts startup (no silent
+  regeneration that would break every host). `GET /api/sudo/signing-keys`
+  returns `{ active, staged, grantKeysJson }`.
+- **Host:** public keys arrive **out-of-band, under root**, in
+  `/etc/muzzle/grant-keys.json`. TOFU/auto-pickup over the unprivileged agent
+  channel is forbidden. Alongside it lives `/var/lib/muzzle-execd/host.json`
+  with an immutable `hostId` (generated at install as `host_<uuidv7>`, distinct
+  from `hostname`) and the two allowlists. The supported way to update
+  `grant-keys.json` is `sudo muzzle-execd keys set <file>` (not manual editing):
+  it validates with the daemon's own loader, replaces atomically
+  (`0644 root:root`), and sends `SIGHUP` in one step.
 
-### 9.3. Ротация (zero-downtime, по образцу `docs/cert-rotation.md`)
+### 9.3. Rotation (zero-downtime, same pattern as `docs/cert-rotation.md`)
 
-1. **Stage:** на Hub кладётся второй ключ (`MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH`);
-   подпись продолжается `kid_old`.
-2. **Distribute:** на каждом хосте `sudo muzzle-execd keys set <file>` с массивом
-   `[old, new]` — файл заменяется атомарно, демон получает `SIGHUP`.
-3. **Gate:** `probe` отдаёт `pinnedGrantKids`, exclave отправляет их в
-   `Attest.posture`; `GET /api/sudo/rotation-status?kid=<kid_new>` показывает
-   `safeToRotate: true`, когда все активные sudo-хосты подтвердили `kid_new`.
-4. **Promote:** Hub переключает активный ключ на `kid_new`; старые гранты
-   истекают за ≤ 60 s.
-5. **Cleanup / emergency revoke:** `keys set` с файлом без скомпрометированного
-   `kid` (вплоть до `{"v":1,"keys":[]}` — deny-all для всех grant'ов).
+1. **Stage:** place the next key pair on the Hub
+   (`MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH` / `MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH`);
+   signing continues with `kid_old`.
+2. **Distribute:** on each host run `sudo muzzle-execd keys set <file>` with
+   `[old, new]` — atomic replace + `SIGHUP`.
+3. **Gate:** `probe` reports `pinnedGrantKids`, the exclave sends them in
+   `Attest.posture`, and `GET /api/sudo/rotation-status?kid=<kid_new>` turns
+   `safeToRotate: true` once all active sudo hosts confirm `kid_new`.
+4. **Promote:** switch the Hub's active key to `kid_new`; old grants expire
+   within ≤ 60 s.
+5. **Cleanup / emergency revoke:** run `keys set` with a file omitting the
+   compromised `kid` (up to `{"v":1,"keys":[]}` for deny-all).
 
-### 9.4. Replay, expiry, revoke
+### 9.4. Replay, expiry, and revoke
 
-- **Replay:** блокируется локальным `used_jti` до спавна, переживает рестарт
-  `muzzle-execd`. На Hub `jti` уникален в `sudo_requests`; повторный
-  `sudo.status` новый `jti` не выписывает.
-- **Expiry:** grant отвергается при `now >= exp` (`grant_expired`);
-  `ExpiryCoordinator` зачищает истёкшие блобы, `sudo.report` стирает
+- **Replay:** blocked by local `used_jti` before spawn, surviving restarts of
+  `muzzle-execd`. On the Hub, `jti` is unique in `sudo_requests`; repeated
+  `sudo.status` calls do not mint a new `jti`.
+- **Expiry:** rejected at `now >= exp` (`grant_expired`); `ExpiryCoordinator`
+  scrubs expired blobs, and `sudo.report` clears
   `grant_payload_b64`/`grant_sig_b64`.
-- **Revoke:** до выдачи — 100 % гарантия (Hub прекращает выдачу); после выдачи —
-  `EVENT sudo.revoke` + `revokeEpoch` у честного клиента; скомпрометированный
-  агент ограничен одним использованием внутри `exp` (§6).
+- **Revoke:** before issuance — 100% guarantee (Hub stops signing); after
+  issuance — `EVENT sudo.revoke` + `revokeEpoch` on honest clients; a
+  compromised agent is bounded to a single use within `exp` (§6).
 
 ---
 
-## 10. Требования к документации
+## 10. Documentation rules
 
-Три независимых аудита (отчёты удалены из репо — история в git) нашли ~85
-расхождений. Для sudo-доков остаются обязательными:
+Three independent audits (removed from the repo; history lives in git) found
+~85 discrepancies. For sudo docs, these rules remain mandatory:
 
-1. **Не ссылаться на `docs/archive/protocol-v1.md`** (удалённый v1-wire);
-   нормативный источник — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
-2. **Первый абзац sudo-доки — статус.** Для v2: `Ready.sudoEnabled`
-   вычисляется из `sudo_enabled` + elevating posture; `Attest.posture`
-   сохраняется в `onAttest` и питает `sudo.status`/rotation-status;
-   `Event`/`EventAck` в проводке, `onEventAck` остаётся опциональным.
-3. **Ошибки:** `ErrorMessage` имеет обязательный `retryable`; sudo-коды — из
-   `EXECD_ERROR_CODES`, close-коды — из `packages/wire/src/close.ts`.
-4. **4409** — `reason="session_conflict"` + `retryAfterMs` (структурное поле),
-   не `stale_ms` в тексте.
-5. **Лимиты:** wire 512 KiB, `Op` 128 KiB, `Event` 8 KiB; grant едет в
-   `OpResult`, `Event` — только nudge.
-6. **`Op.deadlineMs`** обязателен на wire, но сервер его не исполняет; дедлайн
-   10 с — клиентский. Sudo не должен обещать серверный дедлайн.
-7. **`pool:true`/`cwd`** — поведение клиента OpenCode, внешнее; в Muzzle — один
-   admitted mTLS на exclave, дубликаты → 4409.
-8. **Профили/policy не описывать как текущие.** `docs/design/sudo-phase-*.md` —
-   исторические планы; актуальны этот документ и
+1. **Never cite `docs/archive/protocol-v1.md`** (removed v1 wire); the
+   normative source is `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+2. **Lead with status.** For v2: `Ready.sudoEnabled` is computed from
+   `sudo_enabled` + elevating posture; `Attest.posture` is stored in `onAttest`
+   and feeds `sudo.status`/rotation-status; `Event`/`EventAck` are wired, and
+   `onEventAck` remains optional.
+3. **Errors:** `ErrorMessage` requires `retryable`; sudo codes come from
+   `EXECD_ERROR_CODES`, close codes from `packages/wire/src/close.ts`.
+4. **4409** uses `reason="session_conflict"` + structural `retryAfterMs`, not
+   `stale_ms` in the reason text.
+5. **Limits:** wire 512 KiB, `Op` 128 KiB, `Event` 8 KiB; grants travel in
+   `OpResult`, `Event` is a nudge only.
+6. **`Op.deadlineMs`** is required on the wire, but the server does not enforce
+   it; the 10 s deadline is client-side. Sudo docs must not promise a
+   server-side deadline.
+7. **`pool: true`/`cwd`** are external OpenCode client settings; Muzzle enforces
+   one admitted mTLS session per exclave (duplicates → `4409`).
+8. **Never describe profiles/policy as current.** `docs/design/sudo-phase-*.md`
+   are historical plans; current docs are this file and
    [`docs/ops/sudo-execd.md`](../ops/sudo-execd.md).
 
-### Решения и TODO
+### Locked decisions and TODO
 
-**Зафиксировано:** allow-all с медиацией; grant несёт спецификацию; Ed25519 по
-умолчанию, ML-DSA-65 опционально; `Event` не трогать; Linux-only; blob'ы grant'а
-стирать после `sudo.report` и в `ExpiryCoordinator`.
+**Locked:** allow-all with mediation; grant carries the exact spec; Ed25519
+default, ML-DSA-65 optional; `Event` unchanged; Linux-only; scrub grant blobs
+after `sudo.report` and in `ExpiryCoordinator`.
 
-**TODO:** риск-движок и `approve`/`lease` + step-up (шов в §7); `ApprovalsPage`
-и по-токенный рендер `argv`; `fexecve`/`execveat` hardening; macOS executor
-(`launchd`, `getpeereid`); проверка ML-DSA-65 в `node:crypto` на живом хосте;
-политика хранения grant-блобов, если понадобится аудит.
+**TODO:** capability-level risk engine and `approve`/`lease` + step-up (seam in
+§7); `ApprovalsPage` and per-token `argv` rendering; `fexecve`/`execveat`
+hardening; macOS executor (`launchd`, `getpeereid`); live ML-DSA-65
+verification in `node:crypto`; grant-blob retention policy if audit requires it.

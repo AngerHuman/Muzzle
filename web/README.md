@@ -19,9 +19,9 @@ The shell routes (`src/shared/routes.ts`) are:
 Aggregate stats and the session list are also exposed as admin REST
 (`GET /api/stats`, `GET /api/sessions` — see below and `server/README.md`).
 
-## How it runs
+## Quick start
 
-The SPA is built into `web/dist` and served by the main Muzzle process from
+The SPA is built into `web/dist` and served by the Muzzle Hub from
 `MUZZLE_STATIC_DIR` (default: `web/dist`) with an SPA fallback, so `/exclaves`
 and `/secrets` deep links work without extra routing.
 

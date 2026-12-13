@@ -1,23 +1,28 @@
 # Muzzle documentation index
 
+Start here to find the live protocol contract, design records, operational
+runbooks, and workspace guides for Muzzle.
+
 ## Current (live) docs
 
 | Doc                                                  | What it is                                                                                                      |
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | [`../README.md`](../README.md)                       | Project overview: quick start, repository map, commands, terminology                                            |
-| [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md) | **The** wire protocol contract: v2 exclave ↔ hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`) |
+| [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md) | **The** wire protocol contract: v2 exclave ↔ Hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`) |
 | [`design/sudo-gate.md`](design/sudo-gate.md)         | Sudo Gate v2 design: host root executor, signed one-shot grants, gate states, key rotation                      |
 | [`ops/sudo-execd.md`](ops/sudo-execd.md)             | `muzzle-execd` operator runbook: install, `/etc/muzzle` config, signing-key backup, diagnostics                 |
 | [`cert-rotation.md`](cert-rotation.md)               | Server certificate rotation runbook (multi-pin, rotation gate)                                                  |
 | [`../server/README.md`](../server/README.md)         | Server internals: architecture, config, auth, REST API, WS, SQLite, build                                       |
 | [`../web/README.md`](../web/README.md)               | Web console: pages, API, auth, dev/build                                                                        |
 
-Design docs live in `docs/design/` next to `muzzle-tunnel.md`; operational
-runbooks live in `docs/ops/` next to `cert-rotation.md`. The `sudo-phase-*.md`
-plans and [`design/spike-fexecve-result.md`](design/spike-fexecve-result.md)
-in `docs/design/` are the phase-by-phase implementation record of the sudo
-feature and the `fexecve`/`systemd-run` spike — read them for history; the
-live behavior is the design doc and the code.
+Design docs live in `docs/design/` next to `muzzle-tunnel.md`. Operational
+runbooks live in `docs/ops/`, while [`cert-rotation.md`](cert-rotation.md) sits
+at the top level (`docs/cert-rotation.md`), not inside `docs/ops/`. The
+`sudo-phase-*.md` plans and
+[`design/spike-fexecve-result.md`](design/spike-fexecve-result.md) in
+`docs/design/` are the historical implementation record of the sudo feature and
+the `fexecve`/`systemd-run` spike — read them for history; the live behavior is
+in [`design/sudo-gate.md`](design/sudo-gate.md) and the code.
 
 ## Historical / archive
 
