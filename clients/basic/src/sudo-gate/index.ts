@@ -73,7 +73,6 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --execd-file <path>     offline fallback: install this muzzle-execd binary
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
   --force-downgrade       allow installing an older muzzle-execd than the installed one
-  --keep-v1-config        leave v1 executor.json/sudo-policy.json in place
   --help                  this text
 
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
@@ -134,7 +133,6 @@ export interface SudoGateOptions {
   execdFile: string | null;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
-  keepV1Config: boolean;
   help: boolean;
 }
 
@@ -157,7 +155,6 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     execdFile: null,
     grantKeysFile: null,
     forceDowngrade: false,
-    keepV1Config: false,
     help: false,
   };
 
@@ -183,9 +180,6 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         break;
       case "--force-downgrade":
         options.forceDowngrade = true;
-        break;
-      case "--keep-v1-config":
-        options.keepV1Config = true;
         break;
       case "--allow-uid": {
         const [value, at] = takeValue(flag, inline, i);
@@ -600,14 +594,9 @@ function ensureSocketGroup(options: {
 /**
  * A v1 host leaves `/etc/muzzle/executor.json` and `sudo-policy.json` behind.
  * v2 never reads them; renaming keeps them for inspection without implying
- * they are active configuration. `--keep-v1-config` opts out.
+ * they are active configuration.
  */
-function archiveV1Config(options: {
-  paths: SudoGatePaths;
-  keep: boolean;
-  log: (line: string) => void;
-}): void {
-  if (options.keep) return;
+function archiveV1Config(options: { paths: SudoGatePaths; log: (line: string) => void }): void {
   for (const name of ["executor.json", "sudo-policy.json"]) {
     const path = join(options.paths.configDir, name);
     if (!existsSync(path)) continue;
@@ -892,7 +881,7 @@ export async function runSudoGate(
     const service = applyService({ paths, execdAction: install.action, exec, log });
     // 8. A v1 host's policy files are inert under v2; archive them so nobody
     //    mistakes them for active configuration.
-    archiveV1Config({ paths, keep: options.keepV1Config, log });
+    archiveV1Config({ paths, log });
 
     // 9. Posture.
     await reportPosture({
