@@ -1,610 +1,671 @@
 # CHANGELOG
 
-## Unreleased — Sudo Gate v2.1: allow-all mediated root channel (`feat/sudo-gate-allow-all`)
+## Unreleased — Sudo Gate v2: allow-all mediated root channel (`feat/sudo-gate-allow-all`)
 
-Sudo-гейт переработан: **allow-all**. Хаб — единственный переключатель и
-источник истины; локальной политики команд больше нет. Эксклав просит у Хаба
-подписанный one-shot grant на подготовленный спек, `muzzle-execd` проверяет
-подпись и вшитые инварианты и запускает команду от root. Гейт гарантирует, что
-весь root идёт через один подписанный, залогированный и отзываемый канал, а не
-ограничивает набор команд.
+The Sudo Gate is now **allow-all**. The Hub is the single switch and source of
+truth; there is no local command policy on the host. An exclave requests a
+signed one-shot grant from the Hub for a prepared command spec, and
+`muzzle-execd` verifies the signature and compiled-in invariants before running
+the command as root. The gate ensures all root execution goes through a single
+signed, audited, and revocable channel rather than restricting commands locally.
 
-**Breaking:** `EXECD_PROTOCOL_VERSION` 2.0.0, обратной совместимости нет —
-старые `muzzle-mcp` получают `protocol_mismatch`. Раскатка: сначала Хаб, потом
-каждый хост через новый `--sudo-gate`.
+**Breaking:** `EXECD_PROTOCOL_VERSION` is `2.0.0` with no backward
+compatibility — older `muzzle-mcp` binaries receive `protocol_mismatch`. Roll
+out the Hub first, then upgrade each host with the new `--sudo-gate` command.
 
-- **Удалено:** `/etc/muzzle/sudo-policy.json`, `executor.json`, профили,
-  argv-матчеры, `allowedBins`, `policyHash`, `--print-unit`, `--check-config`,
-  `policy add`. `clients/execd/src/policy.ts` удалён; denylist интерпретаторов
-  переехал в `invariants.ts` и честно описан как sanity guard, а не граница.
-- **`host.json`** — единственное локальное состояние: `{v, hostId, allowedUids,
-  allowedExclaves}`; тип и валидатор в `@muzzle/protocol/host-state`; hostId
-  неизменяем, SIGHUP отказывает при его смене; запись под lock, union при
-  повторном запуске.
-- **`--sudo-gate`** — одна команда активации: проверяет source/target пути,
-  ставит себя в `/opt/muzzle/agents/<exclave>/muzzle-mcp` (0755 root:root),
-  тянет execd по Console-токену (`POST /api/execd/download-token`,
-  `GET /api/execd/download?token=...`, sha256 обязателен), пишет grant-keys
-  только если файла нет, создаёт группу/unit, reload или start. Юзера не
-  создаёт; `--allow-uid`/`--agent-user` только для существующего non-sudo
-  аккаунта.
-- **execd CLI:** `status` (без Hub-сессии), `keys set <path>` (ротация),
-  `uninstall [--purge] [--force]`; флаги `--host/--keys/--socket/
-  --socket-group/--jti`; SIGHUP перечитывает host.json и ключи.
-- **Хаб:** `evaluateSudoGate` = posture + linux + enabled; подписывает
-  подготовленный спек как есть (`runAsUid/Gid 0`, TTL ≤ 60 s, jti). Новые
-  роуты `POST /api/execd/download-token` (admin) и `GET /api/execd/download`
-  (token-only, single-use, 10 мин); execd собирается через BuildQueue и
-  кешируется по target+sha256. `allowedBins` убран из API/валидации; колонки
-  в SQLite оставлены nullable для совместимости.
-- **Web:** одна кнопка + одна команда с префилом `--allow-uid` и одноразовым
-  токеном; редактор allowlist и сниппеты удалены; токен перевыпускается при
-  рендере/копировании.
-- **Blast radius (осознанно):** скомпрометированный агент или Хаб получает
-  root на хосте в пределах инвариантов (root-owned бинарь + sha256, denylist,
-  systemd scope, hostId/callerUid/exclave/jti, ≤ 60 s). Превентивные
-  ограничения — отдельный тикет risk engine перед подписью.
-- **Тесты:** 1857 unit / 18 e2e, typecheck чистый.
-- **Docs:** `docs/ops/sudo-execd.md` и `docs/design/sudo-gate.md` переписаны
-  под allow-all; phase-планы помечены историческими.
+- **Removed:** `/etc/muzzle/sudo-policy.json`, `executor.json`, profiles,
+  argv matchers, `allowedBins`, `policyHash`, `--print-unit`, `--check-config`,
+  and `policy add`. `clients/execd/src/policy.ts` is gone; the interpreter
+  denylist moved to `invariants.ts` and is explicitly documented as a sanity
+  guard, not a security boundary.
+- **`host.json`:** the sole local authorization state (`{v, hostId,
+  allowedUids, allowedExclaves}`), typed and validated in
+  `@muzzle/protocol/host-state`. `hostId` is immutable (`SIGHUP` refuses a
+  change); writes are locked and additive on re-run.
+- **`--sudo-gate`:** one-command host activation. Validates source/target
+  paths, self-installs to `/opt/muzzle/agents/<exclave>/muzzle-mcp`
+  (`0755 root:root`), downloads `muzzle-execd` using a Console token
+  (`POST /api/execd/download-token`, `GET /api/execd/download?token=...`,
+  `x-execd-sha256` required), writes `grant-keys.json` only when absent,
+  creates the `muzzle-sudo` group and systemd unit, and reloads or restarts
+  the service. Never creates the agent user; `--allow-uid`/`--agent-user`
+  requires an existing non-root, non-sudo account.
+- **Upgrade & v1 cleanup (`7be3b86`):** `--sudo-gate` now restarts
+  `muzzle-execd.service` when the systemd unit file changes (such as migrating
+  a v1 `--config`/`--policy` unit to the v2 `--host`/`--keys` unit), not only
+  when the binary version changes. On upgraded hosts it archives legacy
+  `/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to
+  `*.migrated` by default; pass `--keep-v1-config` to leave them in place.
+- **`execd` CLI:** `status` (read-only, no Hub session), `keys set <path>`
+  (atomic rotation + `SIGHUP`), `uninstall [--purge] [--force]`, and
+  `--version`/`-v`; global flags `--host`, `--keys`, `--socket`,
+  `--socket-group`, `--jti`; `SIGHUP` reloads `host.json` and keys.
+- **Hub:** `evaluateSudoGate` checks posture, Linux, and `sudo_enabled`, then
+  signs the prepared spec as-is (`runAsUid`/`runAsGid` `0`, TTL ≤ 60 s, `jti`).
+  Added `POST /api/execd/download-token` (admin) and `GET /api/execd/download`
+  (token-only, single-use, 10 min); `muzzle-execd` is built via `BuildQueue`
+  and cached by target + sha256. `allowedBins` was removed from the API and
+  validation; the legacy `sudo_allowed_bins` SQLite column remains in the
+  schema as `TEXT NOT NULL DEFAULT '[]'` for compatibility and is never written.
+- **Web console:** one toggle and one copyable command prefilled with
+  `--allow-uid` and a one-shot token; the allowlist editor and host-setup
+  snippets were removed; the token is re-minted on render/copy.
+- **Blast radius (accepted):** a compromised agent or Hub gets root on the host
+  within the compiled-in invariants (root-owned binary + `sha256`, interpreter
+  denylist, systemd scope, `hostId`/`callerUid`/`exclaveId`/`jti`, ≤ 60 s).
+  Preventive command restrictions belong in a separate Hub-side risk engine
+  before signing.
+- **Tests:** 1861 unit / 18 e2e, clean typecheck.
+- **Docs:** `docs/ops/sudo-execd.md` and `docs/design/sudo-gate.md` updated
+  for allow-all; `sudo-phase-*.md` and `spike-fexecve-result.md` marked as
+  historical.
 
-**Breaking change (docker-compose):** `MUZZLE_WEB_PASSWORD` теперь
-обязателен — `${MUZZLE_WEB_PASSWORD:?…}` роняет `compose up` сразу вместо
-запуска со случайным паролем, который печатается только в лог контейнера;
-задайте его в `.env` или окружении. `secrets.json` (`VAULT_SEED_FILE_PATH`)
-теперь опционален: seed-маунт закомментирован по умолчанию — скопируйте
-`secrets.example.json` в `secrets.json` и раскомментируйте обе строки, чтобы
-набор засевался при первом старте.
+**Breaking change (docker-compose):** `MUZZLE_WEB_PASSWORD` is now required —
+`${MUZZLE_WEB_PASSWORD:?…}` fails `docker compose up` immediately instead of
+starting with a random password printed only to container logs; set it in `.env`
+or the environment. `secrets.json` (`VAULT_SEED_FILE_PATH`) is now optional:
+the seed mount is commented out by default — copy `secrets.example.json` to
+`secrets.json` and uncomment both lines to seed on first start.
 
-## Unreleased — PQC mTLS: ML-DSA-65 по умолчанию (`pqc-mldsa-mtls`)
+## Unreleased — PQC mTLS: ML-DSA-65 by default (`pqc-mldsa-mtls`)
 
-**Breaking change:** дефолтный алгоритм self-signed сертификатов — `ml-dsa-65` (PQC, RFC 9881)
-вместо `ed25519`, и для сервера (`MUZZLE_TLS_CERT_ALG`), и для клиентских сертификатов
-(`MUZZLE_EXCLAVE_CERT_ALG`); `ed25519` — валидное явное значение (откат). Wire-контракт
-`muzzle-tcp-v1` расширен **аддитивно**: добавлен клиентский фрейм `pins 0x07` (все
-остальные типы фреймов и close-коды без изменений). Ранее собранные Ed25519-бинарики без
-явного `sigalgs` к ML-DSA-65 серверу не подключатся — **требуется пересборка клиентов**.
+**Breaking change:** the default self-signed certificate algorithm is now
+`ml-dsa-65` (PQC, RFC 9881) instead of `ed25519`, for both the server
+(`MUZZLE_TLS_CERT_ALG`) and client certificates (`MUZZLE_EXCLAVE_CERT_ALG`);
+`ed25519` remains a valid explicit value (rollback). The `muzzle-tcp-v1` wire
+contract is extended **additively** with the client `pins 0x07` frame (all
+other frame types and close codes are unchanged). Previously built Ed25519
+binaries without explicit `sigalgs` will not connect to an ML-DSA-65 server —
+**client rebuild is required**.
 
-- SPKI-пины (RFC 7469, `sha256/<base64>` от DER SPKI) рядом с fingerprint256: сертификат,
-  перевыпущенный **тем же ключом**, принимается клиентом по SPKI-пину — ротация без
-  пересборки бинариков. Встроенный генератор всегда создаёт новый ключ, поэтому same-key
-  reissue — только через внешние сертификаты (`MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`
-  или `keyPem` в `createSelfSignedCert`).
-- Аддитивный клиентский фрейм `pins 0x07` (`{type:"pins", pinsHash}` — sha256 от
-  нормализованных fingerprint пин-сета бинарника): клиент шлёт после каждого `welcome`.
-  Старые серверы молча игнорируют неизвестный тип фрейма; старые клиенты фрейм не шлют.
-- `exclaves.last_seen_at` / `exclaves.last_pins_hash` (+ миграция): `last_seen_at` пишется
-  при успешном mTLS handshake, `last_pins_hash` — из attestation фрейма `pins`.
-- `GET /api/exclaves/rotation-status` (admin auth): по каждому не-revoked эксклаву
-  `lastSeenAt`/`lastPinsHash`/`stale`, плюс `?pinsHash=<hex>` → `upgraded` и
-  `safeToRotate` (gating ротации серверного сертификата).
-- Pre-auth caps на TCP-листенере эксклава: `MUZZLE_EXCLAVE_MAX_CONNECTIONS` (дефолт 256) и
-  `MUZZLE_EXCLAVE_MAX_PER_IP` (дефолт 128 — все эксклавы за одним NAT имеют один
-  remoteAddress). Cap стоит в `open`, то есть ПОСЛЕ завершённого handshake: он ограничивает
-  число одновременно открытых сокетов и закрывает промежуток между handshake и admit(), но
-  незавершённые handshake НЕ считает — **от slowloris не защищает**. Отказ — terminate()
-  без bye + throttled `console.warn` с именем env + счётчик отказов в памяти.
+- SPKI pins (RFC 7469, `sha256/<base64>` of DER SPKI) alongside fingerprint256:
+  a certificate reissued with the **same key** is accepted by clients via its
+  SPKI pin — rotation without rebuilding binaries. The built-in generator
+  always creates a new key, so same-key reissue is only possible via external
+  certificates (`MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH` or `keyPem` in
+  `createSelfSignedCert`).
+- Additive client frame `pins 0x07` (`{type:"pins", pinsHash}` — sha256 of the
+  normalized fingerprints of the binary's pin set): sent by the client after
+  each `welcome`. Older servers silently ignore the unknown frame type; older
+  clients do not send it.
+- `exclaves.last_seen_at` / `exclaves.last_pins_hash` (+ migration):
+  `last_seen_at` is written on successful mTLS handshake, `last_pins_hash` from
+  the `pins` attestation frame.
+- `GET /api/exclaves/rotation-status` (admin auth): per non-revoked exclave
+  `lastSeenAt`/`lastPinsHash`/`stale`, plus `?pinsHash=<hex>` → `upgraded` and
+  `safeToRotate` (server certificate rotation gate).
+- Pre-auth caps on the exclave TCP listener: `MUZZLE_EXCLAVE_MAX_CONNECTIONS`
+  (default 256) and `MUZZLE_EXCLAVE_MAX_PER_IP` (default 128 — all exclaves
+  behind one NAT share a `remoteAddress`). The cap runs in `open`, i.e. AFTER
+  the completed handshake: it bounds concurrently open sockets and closes the
+  gap between handshake and `admit()`, but does NOT count incomplete handshakes
+  — **it does not protect against slowloris**. Refusal calls `terminate()`
+  without `bye`, logs a throttled `console.warn` naming the env var, and
+  increments an in-memory rejection counter.
 
-- На Bun 1.4.5 обе стороны обязаны передать явный `sigalgs` со списком `mldsa65`
-  (TCP-листенер — всегда, сессия эксклава — когда ML-DSA среди пинов или в клиентском сертификате).
-- `MUZZLE_EMBED_SERVER_CERTS` — multi-pin `[current, next]`: принимается любой fingerprint256;
-  невалидный список — `console.warn` с причиной + одиночный пин (fail-loud). Пины склеиваются
-  в `ca` переводом строки: склеенные внапрямую PEM-блоки BoringSSL отвергает целиком (`Invalid CA`).
-- Fail-loud на конфиге: неизвестный env-алгоритм и дрейф алгоритма `server-cert.pem` на диске —
-  `console.warn`; неразбираемые cert/key прерывают старт до `Bun.listen`.
-- Авто-сгенерированный сертификат (`server-cert.pem`/`server-key.pem` рядом с БД) обслуживает
-  только TCP-порт эксклавов; HTTPS/WSS — лишь при явном `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
-- RFC 5280: validity как UTCTime для 1950–2049 и GeneralizedTime для >= 2050; IPv6 в `IP:` SAN —
-  16 байт, `::`, IPv4-mapped (`::ffff:127.0.0.1`), `%zone`. `MUZZLE_TLS_CERT_DAYS` действует и на
-  серверный, и на клиентские сертификаты.
-- Проверено live на Bun 1.4.5: все 4 комбинации Ed/ML-DSA перевозят данные; клиент без `sigalgs`
-  против ML-DSA-сервера рвёт handshake без байта данных.
-- `subjectAltName` больше не `critical` при непустом subject (RFC 5280 §4.2.1.6), поэтому у
-  перегенерированных сертификатов другой fingerprint256; пины к уже лежащим на диске
-  сертификатам это не затрагивает.
+- On Bun 1.4.5 both sides must pass an explicit `sigalgs` list containing
+  `mldsa65` (TCP listener always; exclave session when ML-DSA is in the pins or
+  client certificate).
+- `MUZZLE_EMBED_SERVER_CERTS` — multi-pin `[current, next]`: any matching
+  fingerprint256 is accepted; an invalid list logs `console.warn` with the
+  reason and falls back to the single pin (fail-loud). Pins are joined in `ca`
+  with newlines: directly concatenated PEM blocks are rejected wholesale by
+  BoringSSL (`Invalid CA`).
+- Fail-loud config: unknown env algorithm and algorithm drift on disk in
+  `server-cert.pem` log `console.warn`; unparseable cert/key abort startup
+  before `Bun.listen`.
+- The auto-generated certificate (`server-cert.pem`/`server-key.pem` next to
+  the DB) serves only the exclave TCP port; HTTPS/WSS is enabled only with
+  explicit `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
+- RFC 5280: validity encoded as UTCTime for 1950–2049 and GeneralizedTime for
+  >= 2050; IPv6 in `IP:` SAN supports 16 bytes, `::`, IPv4-mapped
+  (`::ffff:127.0.0.1`), and `%zone`. `MUZZLE_TLS_CERT_DAYS` applies to both
+  server and client certificates.
+- Verified live on Bun 1.4.5: all 4 Ed/ML-DSA combinations carry traffic; a
+  client without `sigalgs` against an ML-DSA server aborts the handshake before
+  any application byte.
+- `subjectAltName` is no longer `critical` when subject is non-empty (RFC 5280
+  §4.2.1.6), so regenerated certificates have a different fingerprint256; pins
+  for certificates already on disk are unaffected.
 
-## Unreleased — источники всегда включены, `MUZZLE_SOURCES` больше нет (`sources-imrpove-ui`)
+## Unreleased — sources always enabled, `MUZZLE_SOURCES` removed (`sources-imrpove-ui`)
 
-- Выключатель `MUZZLE_SOURCES` убран: `sourcesEnabled` исчез из `ServerConfig` и
-  из `loadConfig`, реестр провайдеров, `singleflight` и таймер синка создаются
-  безусловно, `registerSourceRoutes`/`registerExternalRoutes` больше не за
-  `if (providers)`. Операторам, у которых переменная выставлена в `0`,
-  достаточно её удалить: она теперь игнорируется, а не переключает режим.
-- Причина: в shipped `docker-compose.yml` переменная не выставлена вообще, то
-  есть фича была выключена по умолчанию в поставке, а страница Sources на этом
-  же gateway честно показывала 404. Единственный режим — единственное
-  поведение, которое можно поддерживать и тестировать.
-- 404 на `/api/sources` остаётся осмысленным сообщением, но теперь означает
-  рассинхрон версий: «консоль новее gateway», а не «включите переменную».
-  Тексты в `SourcesPage` переписаны без упоминания env; тест про выключенную
-  фичу переименован в тест про старый gateway.
-- Тесты: `server/test/sources-api.test.ts` поднимает обычный тестовый сервер
-  без override'ов — маршруты источников есть всегда, и это же проверяется на
-  практике. Прогон: 684 теста, гейт покрытия проходит.
+- Removed the `MUZZLE_SOURCES` toggle: `sourcesEnabled` was removed from
+  `ServerConfig` and `loadConfig`; the provider registry, `singleflight`, and
+  sync timer are created unconditionally, and
+  `registerSourceRoutes`/`registerExternalRoutes` are no longer gated behind
+  `if (providers)`. Operators who had the variable set to `0` can simply remove
+  it: it is now ignored rather than switching modes.
+- Rationale: the shipped `docker-compose.yml` did not set the variable at all,
+  so the feature was disabled by default in deployment and the Sources page
+  returned 404. One mode means one behavior to maintain and test.
+- 404 on `/api/sources` still produces a meaningful message, now indicating a
+  version mismatch ("console is newer than gateway") rather than "enable the
+  env var". Copy in `SourcesPage` was updated to drop env mentions; the
+  disabled-feature test was renamed to test an older gateway.
+- Tests: `server/test/sources-api.test.ts` starts a normal test server with no
+  overrides — source routes are always present. Run: 684 tests, coverage gate
+  passes.
 
-## Unreleased — переименование источника из консоли (`sources-imrpove-ui`)
+## Unreleased — rename source from console (`sources-imrpove-ui`)
 
-- `PATCH /api/sources/:id` принимает `name`. Раньше имя было объявлено
-  неизменяемым, и единственным способом исправить опечатку в алиасе было
-  создать источник заново и перебиндить на него все секреты. Имя проверяется тем
-  же `NAME_RE`, что и при создании: переименование не может породить строку,
-  которую `POST` отверг бы.
-- Занятое имя — `409` с тем же текстом, что у create: проверка идёт до `UPDATE`,
-  а гонка двух писателей падает в тот же `409` перехватом
-  `UNIQUE constraint failed`, а не в `500`.
-- Меняется только `name`: `id` (на него смотрят биндинги в `external`), `kind`,
-  `config_json` и `credential_ref` не трогаются. Поэтому переименование
-  безопасно на выключенном или залоченном источнике — сервер ничего не читает и
-  не расшифровывает.
-- `EditSourceDialog` — одна форма, одно поле. Собирать в неё `baseUrl` и
-  `config` значило бы скопировать `AddSourceDialog` ради полей, которые требуют
-  секретов в браузере; они остаются за API.
-- Кнопка `Rename` в строке таблицы не гаснет ни при `enabled=0`, ни при
-  `decryptable=0`: имя — как раз то, что оператору нужно исправить, и оно не
-  зависит от состояния драйвера.
-- Тесты: новый `server/test/sources-api.test.ts` (переименование сохраняет
-  `id`/`kind`/`config` и не возвращает секрет; `409` на занятое имя; `422` на
-  имя по чужим правилам; повтор своего имени — не конфликт) и
-  `EditSourceDialog.test.tsx` (префилл, тело патча, локальная проверка до
-  запроса, текст сервера, закрытие без запроса при неизменном имени). Страница
-  проверяет, что после переименования список читается заново, а не показывает
-  набранное.
+- `PATCH /api/sources/:id` now accepts `name`. Previously the name was
+  immutable, and fixing a typo in an alias required recreating the source and
+  rebinding all secrets. The name is validated with the same `NAME_RE` as on
+  create: renaming cannot produce a string `POST` would reject.
+- Duplicate name returns `409` with the same message as create: checked before
+  `UPDATE`, and a two-writer race catches `UNIQUE constraint failed` into the
+  same `409` instead of `500`.
+- Only `name` changes: `id` (referenced by bindings in `external`), `kind`,
+  `config_json`, and `credential_ref` are untouched. Renaming is therefore safe
+  on a disabled or locked source — the server neither reads nor decrypts
+  anything.
+- `EditSourceDialog` is a single form with one field. Adding `baseUrl` and
+  `config` would duplicate `AddSourceDialog` for fields that require secrets in
+  the browser; those remain API-only.
+- The `Rename` button in the table row stays enabled even when `enabled=0` or
+  `decryptable=0`: the name is independent of driver state.
+- Tests: new `server/test/sources-api.test.ts` (rename preserves
+  `id`/`kind`/`config` and does not return secrets; `409` on duplicate name;
+  `422` on invalid name; reusing own name is not a conflict) and
+  `EditSourceDialog.test.tsx` (prefill, patch body, local validation before
+  request, server error text, close without request when unchanged). The page
+  test verifies the list is re-fetched after rename rather than showing local
+  input.
 
-## Unreleased — удаление в источнике как факт, а не как отражение последнего чтения (`vibe/vaultwarden-deletion-sync`)
+## Unreleased — deletion in source as a fact, not a reflection of the last read (`vibe/vaultwarden-deletion-sync`)
 
-- Биндинг разделил два факта: что источник последний раз **сказал** об айтеме и
-  когда мы последний раз **спрашивали**. Первое заменяется только полным
-  чтением, второе двигается на каждой попытке. Отсюда правило: нерасшифрованный
-  айтем наблюдением не является вовсе — `toBindingObservation` возвращает
-  `null`, а не пустое наблюдение, поэтому проход не может затереть ни карту
-  полей, ни `revision`, ни флаг корзины. Раньше один и тот же `UPDATE` писал всё
-  подряд, и временно потерянный org-key снимал `external_deleted_at`, обнулял
-  `presence_json` и `revision` (последнее молча лишало `cache`-секрет
-  revision-guard'а в `reveal`).
-- Правило живёт в одной чистой функции (`features/external/state.ts`) и
-  тестируется без БД и SQL; репозиторий больше не знает про удаление:
-  `writeBindingObservations` пишет наблюдение как единое целое, `touchBindingChecks`
-  отдельно отмечает сам факт опроса всех биндингов источника. Трёхзначная
-  логика больше не закодирована `CASE`-выражением с неявным четвёртым
-  состоянием «строки нет в батче».
-- Отсутствие айтема в выдаче состоянием не становится. `missing` в
-  `syncSourcePresence` считается и не применяется: снятые права на коллекцию,
-  залоченный org-key и purge неразличимы, поэтому оператору показывается не
-  вывод о состоянии, а возраст — `last_check_at` продолжает идти, а наблюдение
-  остаётся прежним. Доказывает удаление только явный `deletedAt`.
-- Отчёт presence больше не выбрасывается: `syncAllSourcesPresence` возвращает
-  `{checked, failed, missing}`, и composition root логирует `failed`/`missing`
-  на каждом проходе, а не только на boot. Сам таймер остался без изменений —
-  тип, описывающий факты `external`, в `features/sources` не заводится.
-- `SourceItemsDialog`: айтем в корзине источника получает пилюлю `In trash`
-  рядом с ref'ом. Единственным сигналом был `disabled` на кнопке Bind, а это в
-  тёмной теме лишь `opacity: 0.5` без подписи — удалённый в Vaultwarden айтем
-  выглядел живым.
-- Тесты: `adapters-v4` прогоняет четыре прохода (trash → нерасшифрованное
-  чтение → пропажа из выдачи → restore) и проверяет, что наблюдение двигают
-  только первый и последний; `external/state.test.ts` пиннит саму функцию
-  сворачивания, включая отбрасывание чужих имён полей и кап uris; новый
-  `SourceItemsDialog.test.tsx` — бейдж и запрет биндинга.
+- Bindings now separate two facts: what the source last **reported** about an
+  item and when we last **checked**. The first is replaced only by a complete
+  read; the second advances on every attempt. Consequently, an undecrypted item
+  is not an observation at all — `toBindingObservation` returns `null` rather
+  than an empty observation, so a pass cannot wipe the field map, `revision`,
+  or trash flag. Previously a single `UPDATE` overwrote everything, and a
+  temporarily missing org-key cleared `external_deleted_at`, `presence_json`,
+  and `revision` (silently stripping the revision guard from `cache` secrets on
+  `reveal`).
+- The rule lives in one pure function (`features/external/state.ts`) tested
+  without DB or SQL; the repository no longer knows about deletion:
+  `writeBindingObservations` writes an observation atomically, and
+  `touchBindingChecks` separately records that all bindings of a source were
+  checked. Three-valued logic is no longer encoded in a `CASE` expression with
+  an implicit fourth "row missing from batch" state.
+- Absence of an item from a listing does not become a state. `missing` in
+  `syncSourcePresence` is counted but not applied: revoked collection access, a
+  locked org-key, and a purge are indistinguishable, so the operator sees age
+  (`last_check_at` advances while the observation stays intact). Only an
+  explicit `deletedAt` proves deletion.
+- Presence reports are no longer discarded: `syncAllSourcesPresence` returns
+  `{checked, failed, missing}`, and the composition root logs `failed`/`missing`
+  on every pass, not only at boot. The timer itself is unchanged — no `external`
+  fact types are introduced into `features/sources`.
+- `SourceItemsDialog`: an item in the source's trash gets an `In trash` pill
+  next to its ref. Previously the only cue was `disabled` on the Bind button
+  (`opacity: 0.5` in dark theme with no label), making trashed Vaultwarden
+  items look active.
+- Tests: `adapters-v4` runs four passes (trash → undecrypted read → missing
+  from listing → restore) and verifies only the first and last update the
+  observation; `external/state.test.ts` pins the folding function including
+  unknown field stripping and `uris` cap; new `SourceItemsDialog.test.tsx`
+  covers the badge and disabled bind.
 
-## Unreleased — второй провайдер без второго хардкода (`fix/provider-decoupling`)
+## Unreleased — second provider without second hardcode (`fix/provider-decoupling`)
 
-- `features/sources/specs.ts`: все факты о виде провайдера собраны в одну таблицу
-  `SOURCE_SPECS satisfies Record<SourceKind, SourceKindSpec>` — валидатор конфига,
-  фабрика драйвера, ключи секретов конфига, env-ключи для scrub'а, производная
-  `credentialRef` и признак `requiresBaseUrl`. `loadProviderSlot`,
-  `parseSourceConfig`, `validateSourceCreate`, `validateSourcePatch` перестали быть
-  if-цепочкой с молчаливым fallthrough: новый вид без записи в таблице не
-  компилируется (проверено: `TS2741`), а `specFor` смотрит только собственные
-  ключи таблицы, поэтому `kind`, совпавший с именем из `Object.prototype`, не
-  может выдать себя за кодек. Список фактов типизирован по конфигу конкретного
-  вида, поэтому опечатка в имени секретного ключа падает на компиляции.
-- `toSourceRecord` вырезает секретные ключи, объявленные кодеком, а не литерал
-  `masterPassword`; на проводе остаётся флаг `has<Key>`. Второй провайдер с
-  инлайновым секретом в конфиге больше не может протечь в `GET /api/sources`
-  по забывчивости. `credentialRef` теперь выводится кодеком из **провалидированного**
-  конфига, а независимый `credentialRef` в PATCH удалён — рассинхрон между
-  preflight-проверкой и драйвером стал невозможен.
-- `authorizePolicy` принимает карту присутствия полей биндинга, а проекция
-  листинга объединяет её со словарём типа: провайдер с чужими именами полей и
-  раскрывается, и виден в списке (раньше биндился, а в листинге показывался
-  `EMPTY` при живом значении). Границы: `uris` не раскрывается никогда; имя,
-  которое уже принадлежит словарю типа, провайдер открыть не может (`totp` на
-  `text`-секрете остаётся нечитаемым, что бы ни прислал upstream); имена из
-  `Object.prototype` и не-идентификаторы не сохраняются в биндинге, поэтому
-  источник не может формировать ops-ответ. `fieldPresence` в порте
-  задокументирован как обязательство перечислить всё, что провайдер готов
-  отдать: пропущенное поле оператор увидит как `EMPTY`.
-- `status` для строки, чей `kind` эта сборка не умеет обслуживать, — `no_driver`
-  (а не `locked`); `disabled` остаётся приоритетнее, чтобы выключенное руками не
-  путалось с неподдерживаемым. `probe`/`items` для такой строки отвечают 409 с
-  текстом про отсутствующий драйвер вместо «source is disabled or unavailable».
-- Синхронизация больше не выключает источник при отсутствии переменной окружения:
-  пишется `last_error`, источник считается degraded и восстанавливается сам, когда
-  переменная появляется. Раньше `enabled: 0` делал PATCH единственным способом
-  вернуть строку в строй. `SourceSyncReport.disabled` удалён.
-- `httpStatusForProvider` переехала в `core/providers/http-status.ts`; чистая
-  функция над типом ядра больше не заставляет `features/external` импортировать
-  чужую фичу. Из порта удалены `ProviderKind` и `provider.kind` — ядро не
-  называет ни одного провайдера.
-- Web: `SourceSummary` приведён к проводу (`baseUrl`, `freshness`, `refreshTtlMs`,
-  `maxConcurrent`, `status`, `createdAt`/`updatedAt`; `config` — `Record<string,
-  unknown>`), «Last sync» читает `freshness.syncedAt` вместо поля, которого сервер
-  не отдаёт, мёртвая ячейка `config.cliPath` убрана, добавлена колонка Status.
-- Тесты: `server/test/provider-kinds.test.ts` — поиск кодека по собственным ключам,
-  PATCH недрайвленной строки, редакция инлайнового секрета, приоритет
-  `disabled`/`no_driver` и текст 409, деградация без credential, границы
-  presence-политики, санитайзинг карты при bind и паритет reveal/listing.
+- `features/sources/specs.ts`: all facts about a provider kind live in one
+  table `SOURCE_SPECS satisfies Record<SourceKind, SourceKindSpec>` — config
+  validator, driver factory, secret config keys, env keys to scrub, derived
+  `credentialRef`, and `requiresBaseUrl`. `loadProviderSlot`,
+  `parseSourceConfig`, `validateSourceCreate`, and `validateSourcePatch` are no
+  longer `if` chains with silent fallthrough: a new kind without a table entry
+  fails to compile (verified: `TS2741`), and `specFor` checks only own keys of
+  the table so an `Object.prototype` name cannot masquerade as a codec. Secret
+  key lists are typed against the kind's config so typos fail at compile time.
+- `toSourceRecord` redacts secret keys declared by the codec rather than the
+  literal `masterPassword`; the wire retains `has<Key>`. A second provider with
+  an inline config secret can no longer leak in `GET /api/sources` by
+  oversight. `credentialRef` is now derived by the codec from the **validated**
+  config, and independent `credentialRef` in PATCH was removed — drift between
+  preflight checks and the driver is impossible.
+- `authorizePolicy` accepts the binding's field presence map, and the listing
+  projection merges it with the type dictionary: a provider with custom field
+  names is both revealable and visible in listings (previously it bound but
+  showed `EMPTY` despite a live value). Guardrails: `uris` is never revealed; a
+  provider cannot expose a field name that already belongs to the type
+  dictionary (`totp` on a `text` secret stays unreadable regardless of
+  upstream); `Object.prototype` names and non-identifiers are not stored in the
+  binding so a source cannot shape ops responses. `fieldPresence` on the port
+  is documented as a contract to list every field the provider can return: an
+  omitted field appears as `EMPTY`.
+- `status` for a row whose `kind` this build cannot serve is `no_driver` (not
+  `locked`); `disabled` still takes precedence so manually disabled sources are
+  not confused with unsupported ones. `probe`/`items` on such a row return 409
+  naming the missing driver instead of "source is disabled or unavailable".
+- Sync no longer disables a source when an env var is missing: it writes
+  `last_error`, marks the source degraded, and recovers automatically once the
+  env var appears. Previously `enabled: 0` forced a manual PATCH to re-enable.
+  `SourceSyncReport.disabled` was removed.
+- `httpStatusForProvider` moved to `core/providers/http-status.ts`; a pure
+  function over core types no longer forces `features/external` to import
+  another feature. Removed `ProviderKind` and `provider.kind` from the port —
+  core names no providers.
+- Web: `SourceSummary` aligned to the wire (`baseUrl`, `freshness`,
+  `refreshTtlMs`, `maxConcurrent`, `status`, `createdAt`/`updatedAt`; `config`
+  is `Record<string, unknown>`), "Last sync" reads `freshness.syncedAt` instead
+  of a nonexistent field, dead `config.cliPath` cell removed, Status column
+  added.
+- Tests: `server/test/provider-kinds.test.ts` covers own-key codec lookup,
+  PATCH on an undriven row, inline secret redaction, `disabled`/`no_driver`
+  precedence and 409 text, degradation without credentials, presence-policy
+  boundaries, map sanitization on bind, and reveal/listing parity.
 
-- Полный уровень поверх этого: конфиг провайдера описан декларативно
-  (`features/sources/config-schema.ts` + `drivers/vaultwarden-config.ts`), и из
-  одного описания выводятся валидатор, набор редактируемых ключей и набор
-  env-ключей — второго списка «секретных полей», который можно забыть обновить,
-  больше нет. `GET /api/sources/kinds` отдаёт это описание консоли, и форма
-  создания источника в web рендерится из него: `Add Vaultwarden` стал
-  `Add source`, поля, типы ввода, подсказки и обязательность приходят с сервера.
-- Web получил клиента `items`/`bind`: диалог источника показывает элементы,
-  которые он реально отдаёт (`GET /api/sources/:id/items`), с их типами и
-  полями из `fieldPresence`, и биндит выбранный (`POST /api/sources/:id/bind`).
-  Знание о полях провайдера в SPA отсутствует.
-- `features/external` больше не импортирует `features/sources`: порт
-  `SourceView`/`SourceDirectory` живёт в `core/providers/port.ts`, реализация —
-  `createSourceDirectory(db)` в источниках, инъекция — в composition root.
-- `revision` доезжает до провайдера (`ExternalRef.revision`) **только для
-  `cache`-источников**, а `revision_mismatch` отображается в 409 вместо общего
-  502. Ревизия — защита кэша: на `op`-источнике значение читается свежим, и
-  требовать токен там значило бы делать секрет нечитаемым после любой правки
-  элемента вплоть до следующего sync-прохода.
-- `provider_item_type` в `secret_bindings` (миграция `ADD COLUMN`) хранит тип,
-  который назвал провайдер. Вне словаря типов элемент биндится как `custom`
-  (новый `SecretType`, поля приходят только из `presence` биндинга, локального
-  payload нет и создать такой секрет вручную нельзя), поэтому коэрсия больше не
-  уничтожает единственную запись о том, что это за элемент. У `custom` нет своего
-  словаря полей, поэтому его имена — то, что объявил провайдер: поле `password`
-  на таком элементе читается и листается, хотя у типа `login` оно принадлежит
-  словарю.
-- `secret_sources.kind` больше не CHECK со списком провайдеров, а ссылка на
-  таблицу `source_kinds`: новый провайдер — строка, а не перестройка таблицы.
-  Миграция перестраивает старую таблицу (внешние ключи выключены вне транзакции,
-  перестройка и переименование внутри одной, затем `foreign_key_check`), сносит
-  остаток недоигранной перестройки (иначе несовпадение колонок роняло бы каждый
-  старт), регистрирует виды существующих строк, чтобы legacy-строка выжила как
-  `no_driver`, и `insertSourceRow` регистрирует вид на записи — порядок старта
-  больше ни на что не влияет. Появился `schema_meta` с версией схемы — задел под
-  будущие необратимые миграции (пока только пишется).
+- Declarative layer on top: provider config is described declaratively
+  (`features/sources/config-schema.ts` + `drivers/vaultwarden-config.ts`),
+  deriving the validator, editable keys, and env keys from one definition —
+  there is no second "secret fields" list that can go stale.
+  `GET /api/sources/kinds` serves this schema to the console, and the web
+  create form renders from it: `Add Vaultwarden` became `Add source`, with
+  fields, input types, hints, and required flags driven by the server.
+- Web gained an `items`/`bind` client: the source dialog shows the items the
+  source actually returns (`GET /api/sources/:id/items`) with their types and
+  `fieldPresence` fields, and binds the chosen one
+  (`POST /api/sources/:id/bind`). The SPA has zero hardcoded provider-field
+  knowledge.
+- `features/external` no longer imports `features/sources`: the
+  `SourceView`/`SourceDirectory` port lives in `core/providers/port.ts`,
+  implemented by `createSourceDirectory(db)` in `sources` and injected in the
+  composition root.
+- `revision` reaches the provider (`ExternalRef.revision`) **only for `cache`
+  sources**, and `revision_mismatch` maps to 409 instead of generic 502.
+  Revision is a cache guard: `op` sources read fresh values, and requiring a
+  token there would make secrets unreadable after any upstream edit until the
+  next sync pass.
+- `provider_item_type` in `secret_bindings` (`ADD COLUMN` migration) stores the
+  type reported by the provider. Items outside the built-in type dictionary
+  bind as `custom` (new `SecretType`, fields come solely from binding
+  `presence`, no local payload, cannot be created manually), so coercion no
+  longer destroys the item's original type. `custom` has no built-in field
+  dictionary, so its fields are whatever the provider declares: e.g. `password`
+  is readable and listed on a `custom` item even though it belongs to `login`'s
+  dictionary.
+- `secret_sources.kind` is no longer a `CHECK` constraint listing providers,
+  but a foreign key to `source_kinds`: adding a provider is a row, not a table
+  rebuild. The migration rebuilds the old table (foreign keys disabled outside
+  the transaction, rebuild + rename inside one, then `foreign_key_check`),
+  cleans up any leftover partial rebuild, registers existing row kinds so
+  legacy rows survive as `no_driver`, and `insertSourceRow` registers the kind
+  on write so startup order no longer matters. Added `schema_meta` with schema
+  version as groundwork for future irreversible migrations (write-only for now).
 
-- После ревью раунда 5 второй провайдер перестал требовать правок в общем коде
-  даже на уровне типов: `SOURCE_SPECS` объявлена как
-  `Record<SourceKind, SourceKindSpec>`, поэтому индексация по union видов даёт
-  стёртый кодек, а не union кодеков с разными конфигами (union требовал аргумент
-  `A & B` и вынуждал каст в `validateSourceCreate`/`validateSourcePatch`).
-  Проверено прототипом второго вида с собственным конфигом: `tsc` чист, 338
-  серверных тестов зелёные, в `specs.ts` — только запись спеки, правок в web нет.
-- Паритет «схема ↔ тип конфига» стал общим для всех видов: `defineSpec` получает
-  схему вторым типовым аргументом и падает, если схема называет поле, которого
-  нет в типе конфига, или тип имеет поле, которого нет в схеме (имя поля видно в
-  ошибке). Ручной `AssertNever`-алиас из файла драйвера удалён; проверено на
-  прототипе второго вида в обе стороны.
-- `maxLength` из схемы проверяется сервером для `string` и `secret`, а не только
-  для `email`: объявление, по которому строится форма, больше не может быть
-  пустым.
-- `architecture.test.ts` получил правило `source-owner-import`: фича, владеющая
-  провайдерами, не импортируется никакой другой фичей — ни барrel'ом, ни
-  типами. Без него односторонний `external → sources` был ни глубоким импортом,
-  ни циклом, и тест молчал (проверено: возврат импорта роняет тест).
-- Тест enum-поля: значение вне `values` отвергается на сервере, а не уезжает
-  строкой в конфиг.
-- Спека провайдера живёт рядом с драйвером (`drivers/vaultwarden.ts` экспортирует
-  `VAULTWARDEN_SPEC`), контракт спеки и `defineSpec` — в `driver-spec.ts`,
-  `specs.ts` — только реестр: таблица `SOURCE_SPECS`, `specFor` и
-  `describeSourceKinds`. Так реестр не должен импортировать драйвер ради описания
-  и не образует цикла с ним, а всё про одного провайдера лежит в его папке.
+- After round-5 review, adding a second provider no longer requires touching
+  shared code even at the type level: `SOURCE_SPECS` is typed as
+  `Record<SourceKind, SourceKindSpec>`, so indexing by the kind union yields an
+  erased codec rather than a union of codecs with differing configs (which
+  previously required `A & B` and forced casts in
+  `validateSourceCreate`/`validateSourcePatch`). Verified with a prototype
+  second kind with its own config: `tsc` clean, 338 server tests green, only
+  one spec entry in `specs.ts`, no web changes.
+- Schema ↔ config-type parity is now enforced generically for all kinds:
+  `defineSpec` takes the schema as its second type argument and fails to
+  compile if the schema names a field absent from the config type or vice versa
+  (naming the offending field in the error). Manual `AssertNever` alias removed
+  from the driver file; verified in both directions on the prototype second
+  kind.
+- `maxLength` from the schema is now enforced by the server for `string` and
+  `secret`, not only `email`.
+- `architecture.test.ts` gained the `source-owner-import` rule: the feature
+  owning providers cannot be imported by any other feature — neither via barrel
+  nor via `import type` (verified: re-adding the import fails the test).
+- Enum-field test: values outside `values` are rejected by the server rather
+  than stored as raw strings.
+- Provider specs now live beside their drivers (`drivers/vaultwarden.ts`
+  exports `VAULTWARDEN_SPEC`), the spec contract and `defineSpec` live in
+  `driver-spec.ts`, and `specs.ts` is purely the registry (`SOURCE_SPECS`,
+  `specFor`, `describeSourceKinds`). This avoids cycles and keeps everything
+  for a provider in its own directory.
 
 ## Unreleased — ui logs (`feat/ui-logs`)
 
-- Server: новый feature `logs` — таблица `ops_log` (история за 30 дней, до 250 000
-  строк / ~1 ГБ на эксклав). `ExclaveOpsHandler.handle()` возвращает `OpOutcome`
-  (`status`, `errorCode`), и hub после диспетча записывает в `ops_log` только
-  запросную сторону (`exclave_id`, `session_id`, `op_id`, `method`, `params`,
-  `status`, `error_code`, `duration_ms`) — `result` со значением секрета не
-  сохраняется. `params` пишутся текстом в том виде, как их прислал агент (любая
-  JSON-форма, скаляр и массив тоже), с обрезкой до 4 КиБ именно байт и колонкой
-  `params_truncated` вместо маркера внутри тела; `method` обрезается до 64 символов.
-  Запись аудита не может уронить op: вставка best-effort, сбой только логируется.
-  Foreign key на `exclaves` отсутствует намеренно — запись переживает удаление
-  эксклава; `seed --force` чистит таблицу явно. Чистка (`pruneOpLogs`) запускается
-  на старте и по таймеру раз в 5 минут (удаление старше 30 дней + обрезка по
-  rowid для эксклавов сверх 250 000 строк), без работы на горячем пути вставки.
-  Таблица нерелизная, поэтому база со старой формой пересоздаётся (`migrateOpsLogTable`).
-  REST `GET /api/logs?exclaveId=&method=&status=&limit=` (admin, новые сверху,
-  limit по умолчанию 200 / max 1000, неизвестный `status` и не-десятичный `limit` → `400`).
-- Транспорт: `trySendText` (admin WS) проверяет принятые байты, а не не-бросивший
-  вызов, чтобы хаб корректно выкидывал мёртвые admin-каналы.
-- Web: новая вкладка Logs (`/logs`) — таблица ops-запросов (время, эксклав, метод с
-  `op_id`, params текстом в раскрывающейся ячейке с пометкой обрезки, результат),
-  фильтры по эксклаву и статусу, авто-опрос каждые 5 с только на видимой вкладке,
-  последний ответ не перетирается более ранним, при ошибке опроса остаются показанные
-  строки, список эксклавов грузится отдельно.
-- Тесты: `server/src/features/logs/logs.test.ts` (repository + cap + 30d/row-cap
-  prune), `server/test/ops-log.test.ts` (end-to-end: реальный mTLS TCP op → запись →
-  `GET /api/logs`, валидация query, oversize-кадр мимо лога),
+- Server: new `logs` feature — `ops_log` table (30-day history, up to 250,000
+  rows / ~1 GB per exclave). `ExclaveOpsHandler.handle()` returns `OpOutcome`
+  (`status`, `errorCode`), and after dispatch the hub writes only the request
+  side to `ops_log` (`exclave_id`, `session_id`, `op_id`, `method`, `params`,
+  `status`, `error_code`, `duration_ms`) — `result` (containing secret values)
+  is never stored. `params` is written as text exactly as sent by the agent
+  (any JSON shape, scalars and arrays included), truncated to 4 KiB in bytes
+  with a `params_truncated` column instead of an in-body marker; `method` is
+  truncated to 64 characters. Audit writes cannot fail an op: inserts are
+  best-effort and errors are only logged. There is intentionally no foreign key
+  to `exclaves` so logs survive exclave deletion; `seed --force` clears the
+  table explicitly. Pruning (`pruneOpLogs`) runs at startup and every 5 minutes
+  (deletes rows older than 30 days and trims by rowid for exclaves over 250,000
+  rows), off the hot insert path. Because the table is pre-release, databases
+  with the older shape are recreated (`migrateOpsLogTable`). REST
+  `GET /api/logs?exclaveId=&method=&status=&limit=` (admin, newest first,
+  default limit 200 / max 1000, unknown `status` or non-decimal `limit` →
+  `400`).
+- Transport: `trySendText` (admin WS) checks accepted bytes rather than a
+  non-throwing call so the hub cleanly evicts dead admin sockets.
+- Web: new Logs tab (`/logs`) — ops request table (time, exclave, method with
+  `op_id`, raw `params` in an expandable cell with truncation badge, result),
+  filters by exclave and status, 5 s auto-poll only while the tab is visible,
+  stale responses never overwrite newer ones, poll errors preserve displayed
+  rows, exclave list loads separately.
+- Tests: `server/src/features/logs/logs.test.ts` (repository + cap + 30d/row-cap
+  prune), `server/test/ops-log.test.ts` (end-to-end: real mTLS TCP op → log →
+  `GET /api/logs`, query validation, oversize frame bypassed),
   `web/src/pages/LogsPage.test.tsx`.
 
 ## Unreleased — codebase diet (`fixes/codebase-diet`)
 
-- Общий workspace `@muzzle/protocol` (`frame`, `x509`): сервер, exclave-клиент,
-  e2e и bench больше не держат копии.
-- Демо-данные seed вынесены в `server/fixtures/demo.json`.
-- Web-консоль: общий `DialogShell`, data-driven иконки, первые unit-тесты
+- Shared workspace `@muzzle/protocol` (`frame`, `x509`): server, exclave
+  client, e2e, and bench no longer keep copies.
+- Demo seed data moved to `server/fixtures/demo.json`.
+- Web console: shared `DialogShell`, data-driven icons, first unit tests
   (happy-dom + `bun test`).
-- `clients/basic`: политика close-кодов одной таблицей.
-- Docker: runtime-стадия копирует `packages/protocol` и `server/fixtures`
-  (иначе образ собирался, но не стартовал); добавлен smoke-workflow, который
-  поднимает контейнер и проверяет `/api/health` и сборку артефакта.
+- `clients/basic`: single close-code policy table.
+- Docker: runtime stage copies `packages/protocol` and `server/fixtures`
+  (otherwise the image built but failed to start); added a smoke workflow that
+  boots the container and checks `/api/health` and artifact builds.
 
 ## Unreleased — exclave naming (`fixes/exclave-naming`)
 
-BREAKING: `enclave` переименован в `exclave` во всём: таблица `exclaves`,
+BREAKING: `enclave` renamed to `exclave` everywhere: `exclaves` table,
 `sessions.exclave_id`, REST `/api/exclaves/*`, env `MUZZLE_EXCLAVE_TCP_PORT` /
-`MUZZLE_EMBED_EXCLAVE_TCP_PORT`, поле welcome `exclaveId`, события
-`exclave.*`, web-страница `/exclaves` («Exclaves» вместо «Clients"),
-артефакт `muzzle-exclave`.
+`MUZZLE_EMBED_EXCLAVE_TCP_PORT`, welcome field `exclaveId`, `exclave.*` events,
+web page `/exclaves` ("Exclaves" instead of "Clients"), artifact
+`muzzle-exclave`.
 
-Что именно ломается: admin REST/WS — имена событий `enclave.*` →
-`exclave.*` и ключ snapshot `enclaves` → `exclaves`. Собранные ранее
-бинарники эксклавов продолжают работать: welcome только добавляет
-`exclaveId`, а клиент это поле не читает; пересобирать их не нужно.
-Параметр `/api/sessions?enclaveId=` принимается как deprecated-алиас.
+What breaks: admin REST/WS — event names `enclave.*` → `exclave.*` and snapshot
+key `enclaves` → `exclaves`. Previously compiled exclave binaries keep working:
+`welcome` only adds `exclaveId`, which older clients ignore; no rebuild is
+required. `/api/sessions?enclaveId=` is accepted as a deprecated alias.
 
-- Миграция в `openDatabase` переименовывает `enclaves` → `exclaves` и
-  `sessions.enclave_id` → `exclave_id` на месте, одной транзакцией; шаги
-  идемпотентны, прерванный запуск не оставляет полумигрированную БД. Если в
-  файле уже есть обе таблицы (откат на старый бинарь после миграции), сервер
-  отказывается стартовать с инструкцией по восстановлению.
-- Старые env-имена `MUZZLE_ENCLAVE_TCP_PORT` / `MUZZLE_ENCLAVE_TCP_HOST`
-  ещё читаются с предупреждением; используйте `MUZZLE_EXCLAVE_*`.
-- Префиксы новых id/токенов: `ex_…` и `ex_live_…`. Legacy `cl_…`/`ag_live_…`
-  остаются валидными (зашиты в CN сертификатов) и задокументированы в глоссарии.
-- Глоссарий терминов — в README («Terminology»); док-дрейф почищен
-  (`api/ws.ts` → `api/tcp.ts`); устаревший MVP-бриф `muzzle_mvp.md` удалён.
+- Migration in `openDatabase` renames `enclaves` → `exclaves` and
+  `sessions.enclave_id` → `exclave_id` in place in a single transaction; steps
+  are idempotent so an interrupted run never leaves a half-migrated DB. If both
+  tables already exist (downgrade to an older binary after migration), the
+  server refuses to start with recovery instructions.
+- Legacy env names `MUZZLE_ENCLAVE_TCP_PORT` / `MUZZLE_ENCLAVE_TCP_HOST` are
+  still read with a warning; use `MUZZLE_EXCLAVE_*`.
+- New id/token prefixes: `ex_…` and `ex_live_…`. Legacy `cl_…`/`ag_live_…`
+  remain valid (baked into cert CNs) and are documented in the glossary.
+- Glossary added to README ("Terminology"); doc drift cleaned up (`api/ws.ts` →
+  `api/tcp.ts`); obsolete MVP brief `muzzle_mvp.md` removed.
 
 ## Unreleased — agents QoL (`fixes/agents-qol`)
 
-- У секрета появилось не-секретное поле `note` (plaintext, до 4 KiB): удобно
-  держать там адрес хоста — `http://192.0.2.10:8096`. Работает на create/PATCH
-  REST (`null` в PATCH чистит), видно в REST-записи, в `secrets.list` агентам и
-  в web-диалоге. Миграция добавляет колонку `note` к существующим БД.
-- Описание `get_plain_secret`/`inject_secret` и `docs/archive/protocol-v1.md` теперь
-  содержат рецепт curl для inject-режима: args идут процессу напрямую без
-  shell, поэтому `$VAR` не раскрывается — используйте
-  `curl --variable %EMBY_TOKEN --expand-header "X-Emby-Token: {{EMBY_TOKEN}}"`.
+- Secrets gained a non-secret `note` field (plaintext, up to 4 KiB) for holding
+  host addresses such as `http://192.0.2.10:8096`. Supported on create/PATCH
+  REST (`null` in PATCH clears it), returned in REST records and `secrets.list`,
+  and editable in the web dialog. Migration adds `note` to existing DBs.
+- `get_plain_secret`/`inject_secret` descriptions and
+  `docs/archive/protocol-v1.md` now include a `curl` recipe for inject mode:
+  args go directly to the process without a shell, so `$VAR` does not expand —
+  use `curl --variable %EMBY_TOKEN --expand-header "X-Emby-Token: {{EMBY_TOKEN}}"`.
 
 ## Unreleased — typed secrets (`secret-types`)
 
-Типизированные секреты как в Vaultwarden: `text`/`login`/`card`/`note`
-с структурным payload'ом `data`, login-URI со стратегиями матча (в т.ч. `host`)
-и опциональным `field` в `secrets.get`/`secrets.inject`.
+Vaultwarden-style typed secrets: `text`/`login`/`card`/`note` with structured
+`data` payloads, login URIs with match strategies (including `host`), and
+optional `field` in `secrets.get`/`secrets.inject`.
 
-### Исправления после ревью
+### Post-review fixes
 
-- `stripUriForAgents` обрезает query/fragment **до** разбора authority/path:
-  раньше `?`/`#` до первого `/` (или без path вовсе) уходили в `secrets.list`
-  агентам вместе с токенами. Теперь агент видит ровно `scheme://host[:port]/path`.
-- REST `maskedFields` маскирует sensitive-поле любого типа значения
-  (hand-edited блоб с нестроковым `password` не показывается verbatim).
-- PATCH: `value` и `data` взаимоисключаемы (как на create); `uris[].match: null`
-  отклоняется вместо молчаливого `default`.
-- Миграция бэкфиллит и пустые legacy-`value` (`{"type":"text","value":""}`),
-  такие строки не деградируют в corrupt после `DROP COLUMN value`.
-- Байтовый бюджет страницы помечает `truncated` и для одиночной oversized-записи.
+- `stripUriForAgents` strips query/fragment **before** parsing authority/path:
+  previously `?`/`#` before the first `/` (or with no path) leaked into
+  `secrets.list` along with tokens. Agents now see only
+  `scheme://host[:port]/path`.
+- REST `maskedFields` masks sensitive fields of any value type (a hand-edited
+  blob with a non-string `password` is never returned verbatim).
+- PATCH: `value` and `data` are mutually exclusive (as on create);
+  `uris[].match: null` is rejected instead of silently defaulting.
+- Migration also backfills empty legacy `value` (`{"type":"text","value":""}`),
+  so those rows do not become corrupt after `DROP COLUMN value`.
+- Page byte budget marks `truncated` even for a single oversized entry.
 
-### Принятые решения (ADR)
+### Architecture Decision Records (ADR)
 
-**ADR-7. `secrets.list` раскрывает присутствие полей маркерами, а не размерами.**
+**ADR-7. `secrets.list` reports field presence with markers, not byte lengths.**
 
-- _Дано:_ типизация добавила в list per-field метаданные; черновик отдавал
-  длины в байтах (`valueBytes`, `fields: {поле: байты}`). Ревью показало: (а)
-  раскрытие длины секрета — лишняя поверхность атаки (length analysis) без
-  пользы для агента; (б) подстрочный bench-инвариант «в list нет `"value"`»
-  стал ложноположительным из-за легитимного ключа `fields.value`.
-- _Решение:_ `fields` — карта присутствия строковых полей: непустое —
-  `"<REDACTED>"`, пустое/отсутствующее — `"EMPTY"`. `valueBytes` удаляется из
-  wire-формы; `uris` в `fields` не входит — массив виден verbatim рядом.
-  Контрактный bench проверяет whitelist маркеров вместо подстроки — строго
-  сильнее прежней проверки.
-- _Следствие:_ SQL-проекция считает только флаги непустоты; размер ответа
-  больше не зависит от длин значений; неизвестные ключи hand-edited блоба
-  отфильтровываются (в `fields` попадают только известные поля типа).
+- _Context:_ typing added per-field metadata to `list`; the draft returned byte
+  lengths (`valueBytes`, `fields: {field: bytes}`). Review showed: (a) exposing
+  secret lengths adds length-analysis surface with no benefit to the agent;
+  (b) the substring bench invariant "no `"value"` in list" false-positived on
+  the legitimate `fields.value` key.
+- _Decision:_ `fields` is a presence map for string fields: non-empty →
+  `"<REDACTED>"`, empty/absent → `"EMPTY"`. `valueBytes` is removed from the
+  wire shape; `uris` is excluded from `fields` and shown verbatim alongside.
+  The contract bench checks a marker whitelist instead of substrings — strictly
+  stronger than before.
+- _Consequence:_ SQL projection only computes non-emptiness flags; response
+  size no longer depends on value lengths; unknown keys in hand-edited blobs
+  are filtered out (only known fields of the type appear in `fields`).
 
-**ADR-8. Legacy-колонка `secrets.value` дропается: `data` — единственный источник истины.**
+**ADR-8. Legacy column `secrets.value` is dropped: `data` is the single source of truth.**
 
-- _Дано:_ типизация оставила `value` как «зеркало primary-поля», поддерживаемое
-  всеми писателями. Ревью показало цену двух источников истины: инвариант
-  зеркала приходилось поддерживать каждому писателю (`seedDemo` уже писал мимо),
-  tamper-строки делали метаданные лживыми, а семантика `value`+`data` в PATCH
-  требовала документировать произвольную прецеденцию.
-- _Решение:_ колонка `value` удаляется (миграция: ADD `type`/`data` → backfill
-  text-строк из `value` → `DROP COLUMN value`). REST-параметр `value` остаётся
-  шорткатом «записать в primary-поле» на уровне API, не схемы (позднее ADR-11
-  сузил его до одно-полейных text/note). Протокол v1 не
-  меняется: `secrets.get` по-прежнему отвечает `{value}` (синтезируется из
-  блоба).
-- _Следствие:_ даунгрейд сервера ниже этой миграции на мигрированной БД не
-  поддерживается (проект до релиза — принятo); «каждый писатель пишет валидный
-  `data`» (включая `seedDemo`); corrupt-`data` обрабатывается явно (ADR-9).
+- _Context:_ typing initially kept `value` as a "mirror of the primary field"
+  maintained by every writer. Review highlighted the cost of two sources of
+  truth: every writer had to maintain the mirror (`seedDemo` already missed it),
+  tampered rows made metadata lie, and `value`+`data` in PATCH needed arbitrary
+  precedence rules.
+- _Decision:_ drop `value` (migration: ADD `type`/`data` → backfill text rows
+  from `value` → `DROP COLUMN value`). The REST `value` parameter remains an
+  API-level shortcut (later narrowed by ADR-11 to single-field `text`/`note`).
+  Protocol v1 is unchanged: `secrets.get` still returns `{value}` synthesized
+  from the blob.
+- _Consequence:_ downgrading the server below this migration on a migrated DB
+  is unsupported (pre-release, accepted); every writer writes valid `data`
+  (including `seedDemo`); corrupt `data` is handled explicitly (ADR-9).
 
-**ADR-9. Corrupt-`data` — явный fail-closed, без фолбэков на `value`.**
+**ADR-9. Corrupt `data` is explicit fail-closed, with no fallback to `value`.**
 
-- _Дано:_ `json_each` по нечитаемому блобу ронял весь `secrets.list` в
-  `server_error` (SQL кидал раньше JS-leniency), а reveal для corrupt/`{}`
-  блоба login/card отвечал `field_not_found` вместо обещанного фолбэка на
-  `value`-колонку.
-- _Решение:_ фолбэков нет. SQL-проекция guarded через `json_valid()` +
-  `json_extract(data,'$.type') = type` — corrupt-строка помечается
-  `corrupt: true` (поля — все `EMPTY`) и не роняет список; reveal на corrupt-
-  строке отвечает новым вариантом `data_corrupt`, отображаемым в ops как
-  `server_error {reason:"data_corrupt"}` (по образцу `scope_corrupt`).
-- _Следствие:_ одна испорченная строка больше не выключает `secrets.list`
-  целиком; контрактная матрица расширяет коррупцию на колонку `data`.
+- _Context:_ `json_each` on an unreadable blob crashed all of `secrets.list`
+  with `server_error`, and reveal on a corrupt/`{}` login/card blob returned
+  `field_not_found` instead of the promised fallback to `value`.
+- _Decision:_ no fallbacks. SQL projection is guarded by `json_valid()` +
+  `json_extract(data,'$.type') = type` — corrupt rows are marked
+  `corrupt: true` (all fields `EMPTY`) without breaking the list; reveal on a
+  corrupt row returns `data_corrupt`, mapped in ops to
+  `server_error {reason:"data_corrupt"}` (matching `scope_corrupt`).
+- _Consequence:_ one corrupt row no longer takes down `secrets.list`; the
+  contract matrix extends corruption coverage to `data`.
 
-**ADR-10. `secrets.list` пагинируется (`limit`/`offset`) + байтовый бюджет страницы.**
+**ADR-10. `secrets.list` is paginated (`limit`/`offset`) with a page byte budget.**
 
-- _Дано:_ 512-записный cap считался для крошечных entry `{key,modes}` (~80 Б);
-  типизация с verbatim-URI сделала worst-case ответ (512 × 16 × 2 KiB ≈ 16 MiB)
-  больше клиентского wire-капа 512 KiB — «лишний» список рвал TCP-сессию
-  (`1009`), нарушая замороженный инвариант «ops не закрывают сокет».
-- _Решение:_ опциональные `limit` (1..512, дефолт 512) и `offset` (≥ 0) —
-  аддитивно к v1, сортировка по `key` стабильна; сервер дополнительно держит
-  байтовый бюджет страницы (`maxOpFrameBytes` − 1 KiB на envelope) как
-  страховку от hand-crafted хранилищ. `truncated` честен в обе стороны:
-  и по строкам, и по бюджету. Невалидные paging-параметры — `bad_request`,
-  не клампинг.
-- _Следствие:_ MCP-тул `list_secrets` получает опциональные `limit`/`offset`;
-  агент.page'ает большие хранилища, не рискуя сессией.
+- _Context:_ the 512-entry cap assumed tiny `{key,modes}` entries (~80 B);
+  typed secrets with verbatim URIs made worst-case responses
+  (512 × 16 × 2 KiB ≈ 16 MiB) exceed the 512 KiB client wire cap — a large list
+  killed the TCP session (`1009`), violating the invariant that ops never close
+  the socket.
+- _Decision:_ optional `limit` (1..512, default 512) and `offset` (≥ 0) —
+  additive to v1, stable sort by `key`; the server also enforces a page byte
+  budget (`maxOpFrameBytes` − 1 KiB envelope reserve). `truncated` is accurate
+  for both row count and byte budget. Invalid paging params return
+  `bad_request` rather than clamping.
+- _Consequence:_ the `list_secrets` MCP tool gains optional `limit`/`offset`;
+  agents paginate large stores without risking the session.
 
-**ADR-11. Понятия «главного» поля нет; тип `identity` удалён.**
+**ADR-11. No "primary" field concept; `identity` type removed.**
 
-- _Дано:_ черновик типизации ввёл primary-поле (`password` для login,
-  `number` для card, `username` для identity): его отдаёт `secrets.get` без
-  `field`, его зеркалил `maskedValue`, на него маппился REST-шорткат `value`.
-  Ревью показало: (а) первичный дефолт — источник тихо-неверных значений
-  (новый клиент + старый сервер отдаёт пароль вместо username); (б) identity —
-  не секреты (имя/телефон/адрес), в сценариях шлюза не нужны, а сложности
-  добавили больше всех (18 полей, отдельный реестр, primary-край); (в) UI не
-  может создать identity вовсе (рассинхрон реестров полей, blocker B2).
-- _Решение:_ primary-поле удаляется всюду. `secrets.get`/`secrets.inject`:
-  одно-полейные `text`/`note` без `field` отдают `value`; мульти-полейные
-  `login`/`card` требуют явный `field` — иначе `bad_request`
-  `{reason:"field_required",type}`. REST-шорткат `value` валидируется как
-  `{value}` — работает только для text/note. `maskedValue` удаляется из
-  REST-записи (маски живут в `maskedFields`); UI рендерит сабтайтл из полей.
-  Тип `identity` удалён из сервера, клиента и UI; существующие такие строки
-  помечаются `corrupt: true`.
-- _Следствие:_ агент всегда называет, какое поле хочет — zero-exposure
-  дисциплина «явное лучше неявного»; согласование «новый клиент + старый
-  сервер» остаётся задокументированным риском (оператор пересобирает энклавы).
+- _Context:_ the draft introduced a primary field (`password` for `login`,
+  `number` for `card`, `username` for `identity`) returned by `secrets.get`
+  without `field`, mirrored in `maskedValue`, and targeted by the REST `value`
+  shortcut. Review found: (a) implicit defaults cause silent wrong-value reads
+  (new client + old server returns password instead of username); (b) `identity`
+  holds non-secrets (name/phone/address) unneeded in gateway flows while adding
+  the most complexity (18 fields, separate registry); (c) the UI could not
+  create `identity` at all (blocker B2).
+- _Decision:_ remove primary fields everywhere. `secrets.get`/`secrets.inject`:
+  single-field `text`/`note` without `field` return `value`; multi-field
+  `login`/`card` require explicit `field` — otherwise `bad_request`
+  `{reason:"field_required",type}`. REST `value` shortcut works only for
+  `text`/`note`. `maskedValue` is removed from REST records (masks live in
+  `maskedFields`); UI renders subtitles from fields. `identity` is removed from
+  server, client, and UI; existing rows are marked `corrupt: true`.
+- _Consequence:_ agents always name the field they want ("explicit over
+  implicit"); new-client + old-server skew remains a documented risk (operators
+  rebuild enclaves).
 
-**ADR-12. REST PATCH `data`: `null` = удалить поле.**
+**ADR-12. REST PATCH `data`: `null` deletes a field.**
 
-- _Дано:_ правило «присутствует — заменить, отсутствует — не трогать» не имело
-  представления для удаления: сервер валидирует поля как непустые строки, так
-  что стёртое в консоли видимое поле (username, TOTP, brand) молча
-  «восстанавливалось» при сохранении — UI показывал успех, ничего не меняя.
-- _Решение:_ `data: {"поле": null}` в PATCH удаляет поле из payload'а
-  (мердж выкидывает его, целостность сторожит whole-payload-валидация:
-  удаление обязательного поля типа — 422). В create `null` — 422 (удалять
-  нечего). Секретные (непоказываемые) поля остаются на «пустой ввод = не
-  менять». URIs: `[]` и `null` равнозначны.
-- _Следствие:_ консоль шлёт `null` для видимых полей, которые были показаны и
-  стёрты (снапшот префилла в диалоге); плейсхолдер таких полей —
-  «erase to delete».
+- _Context:_ the "present = replace, absent = keep" rule had no way to delete a
+  field: the server validates fields as non-empty strings, so clearing a visible
+  field in the console (username, TOTP, brand) silently restored it on save.
+- _Decision:_ `data: {"field": null}` in PATCH removes the field from the
+  payload (whole-payload validation guards integrity: deleting a required field
+  returns 422). On create, `null` is 422. Secret (hidden) fields keep "empty
+  input = unchanged". For URIs, `[]` and `null` are equivalent.
+- _Consequence:_ the console sends `null` for visible fields that were shown
+  and cleared (tracked via dialog prefill snapshot); placeholder reads
+  "erase to delete".
 
-**ADR-13. Login-URI в `secrets.list` — урезанные (`scheme://host[:port]/path`).**
+**ADR-13. Login URIs in `secrets.list` are stripped (`scheme://host[:port]/path`).**
 
-- _Дано:_ URI шли агентам verbatim. URI — карта инфраструктуры (внутренние
-  хосты, админки) и иногда содержат креды (`user:pass@`, токены в query),
-  а `secrets.list` в M2 глобален: любой держатель валидного сертификата
-  энклава видит весь каталог. Польза verbatim-URI для агента мала: матчинг
-  по стратегиям ещё не реализован нигде.
-- _Решение:_ двухуровневая модель. В хранилище — полный URI (ввёл оператор,
-  REST-консоль показывает verbatim, будущий матчинг получит полную форму);
-  ops-проекция отдаёт `scheme://host[:port]/path` — query/fragment/userinfo
-  срезаются детерминированным разбором без URL-парсера (странные строки
-  деградируют предсказуемо).
-- _Следствие:_ модель доверия M2 в доках: держатель сертификата энклава видит
-  каталог ключей; креды в URI — на совести оператора, агенту они не видны.
+- _Context:_ URIs were sent verbatim to agents. URIs map internal
+  infrastructure and sometimes contain credentials (`user:pass@`, query tokens),
+  and `secrets.list` in M2 is global (any valid enclave cert sees the whole
+  catalog). Verbatim URIs had little value since match strategies were not yet
+  implemented.
+- _Decision:_ two-tier model. The store keeps full URIs (shown verbatim in the
+  REST console and available to future server-side matching); the ops
+  projection returns `scheme://host[:port]/path`, stripping query, fragment,
+  and userinfo deterministically without a URL parser.
+- _Consequence:_ M2 trust model documented: an enclave cert holder sees the key
+  catalog; credentials embedded in URIs are never exposed to agents.
 
-**ADR-14. Семантика `match`-стратегий зафиксирована до появления потребителя.**
+**ADR-14. `match` strategy semantics locked before a consumer exists.**
 
-- _Дано:_ enum `default|host|startsWith|exact|regex|never` уехал в контракт
-  как инертные метаданные (матчинг не реализован нигде). Ревью: к моменту
-  появления потребителя семантику надо зафиксировать — иначе каждый реализует
-  свою (классические ловушки: PSL-суффиксы `evilexample.com` vs `example.com`,
-  порт, регистр, userinfo).
-- _Решение:_ спека в protocol-v1.md: общая нормализация (срез userinfo до
-  сравнения, регистр схема/host без учёта, path с учётом, порт — явный в
-  записи = обязан совпасть, без порта = любой), частичные суффиксы никогда не
-  матчатся, PSL/baseDomain сознательно не завозится. `default` — синоним
-  `host`, зарезервирован под baseDomain-семантику. Матчинг — серверный, на
-  полных URI (кроме userinfo); урезанная форма в list — витрина.
-- _Следствие:_ потребителя пока нет; расхождение с Bitwarden ровно одно
-  (baseDomain) и задокументировано.
+- _Context:_ the `default|host|startsWith|exact|regex|never` enum shipped as
+  inert metadata. Locking semantics early prevents divergent implementations
+  (PSL suffixes like `evilexample.com` vs `example.com`, ports, case, userinfo).
+- _Decision:_ specified in `protocol-v1.md`: shared normalization (strip
+  userinfo before comparing, case-insensitive scheme/host, case-sensitive path,
+  explicit port in entry must match, omitted port matches any), partial
+  suffixes never match, PSL/baseDomain intentionally omitted. `default` is a
+  synonym for `host`, reserved for future baseDomain semantics. Matching runs
+  server-side on full URIs (minus userinfo); the stripped form in `list` is
+  display-only.
+- _Consequence:_ no consumer yet; the single divergence from Bitwarden
+  (`baseDomain`) is documented.
 
 ## Unreleased — pairing link replaced by a six-digit pairing code
 
-Вход в веб-консоль больше не по одноразовой ссылке `/auth/connect/:code`, а по
-6-значному коду (как в Zeroclaw), который оператор вводит вручную на `/login`.
+Web console sign-in no longer uses a one-time `/auth/connect/:code` link;
+operators enter a 6-digit code (as in Zeroclaw) on `/login`.
 
-- При старте сервера в лог печатается баннер `pairing code: 123 456 …`;
-  код ротируется каждые 5 минут или сразу после успешного погашения (старый
-  отзывается). Ручная ротация — `bun run pair`, теперь печатает код вместо
-  ссылки.
-- `POST /api/auth/pair` возвращает 6-значный код; новый публичный
-  `POST /api/auth/pair/redeem` для браузера ставит HttpOnly-cookie;
-  `POST /api/auth/pair/consume` как раньше возвращает Bearer-токен CLI.
-- Защита подбора: 5 неудач с одного IP за 60 с → `429`; 25 неудач в
-  скользящем окне 60 с со всех IP → глобальная блокировка на 60 с (бан
-  поглощает всплеск — после него счётчик с нуля); успех сбрасывает только
-  пер-IP бюджет, глобальное окно намеренно не трогает. `Origin` вне хоста
-  и `MUZZLE_CORS_ORIGIN` → `403`.
-  Бюджеты отделены от credential-лимита `requireAdmin`.
-- Удалены `GET /auth/connect/:code` и `auth/pairing-link.ts` (защита от
-  link-preview больше не нужна — ссылки нет).
+- At startup the server logs a banner `pairing code: 123 456 …`; the code
+  rotates every 5 minutes or immediately after redemption (old code revoked).
+  Manual rotation via `bun run pair` now prints a code instead of a link.
+- `POST /api/auth/pair` returns a 6-digit code; new public
+  `POST /api/auth/pair/redeem` sets the browser HttpOnly cookie;
+  `POST /api/auth/pair/consume` continues to return a Bearer token for CLI.
+- Brute-force protection: 5 failures per IP in 60 s → `429`; 25 failures in a
+  60 s sliding window across all IPs → 60 s global lockout (the ban absorbs the
+  burst and resets the counter afterwards); success resets only the per-IP
+  budget, leaving the global window intact. `Origin` outside `Host` and
+  `MUZZLE_CORS_ORIGIN` → `403`. Budgets are separate from `requireAdmin`.
+- Removed `GET /auth/connect/:code` and `auth/pairing-link.ts` (link-preview
+  protection is no longer needed).
 
 ## Unreleased — enclave channel over direct TCP + mTLS (`muzzle-tcp-v1`)
 
-Замена прикладного E2EE (`muzzle-e2ee-v1` поверх WebSocket, коммит `0992802`)
-на выделенный TCP-порт с mutual TLS и бинарным length-prefixed протоколом.
+Replaced application-level E2EE (`muzzle-e2ee-v1` over WebSocket, commit
+`0992802`) with a dedicated TCP port using mutual TLS and a binary
+length-prefixed protocol.
 
-### Принятые решения (ADR)
+### Architecture Decision Records (ADR)
 
-**ADR-1. Сетевой путь между enclave и сервером — прямое TCP-соединение, прокси/Tunnel не рассматриваются.**
+**ADR-1. Direct TCP between enclave and server; proxies/tunnels out of scope.**
 
-- _Дано:_ enclave-бинарник и сервер имеют прямой доступ друг к другу (VPS с белым IP, проброс порта или общая VPN-сеть). Cloudflare Tunnel/L7-прокси из рассмотрения исключены.
-- _Причины:_ (а) L7-прокси видит и может резать WS-трафик, не умеет клиентские сертификаты и не проксирует произвольный TCP — из-за этого проект вообще пришёл к hand-rolled E2EE; (б) при прямом соединении задачу «шифрование канала + mutual auth» решает стандартный TLS-стек вместо ~900 строк собственной крипты.
-- _Следствие:_ muzzle-e2ee-v1 (hand-rolled STS, HKDF, AES-GCM envelope, Ed25519 pinning) удаляется.
+- _Context:_ enclave binary and server have direct reachability (public IP VPS,
+  port forward, or shared VPN). Cloudflare Tunnel / L7 proxies are out of scope.
+- _Rationale:_ (a) L7 proxies inspect/drop WS traffic, do not support client
+  certs, and cannot proxy arbitrary TCP — which was the only reason for
+  hand-rolled E2EE; (b) over direct TCP, standard TLS handles channel
+  encryption + mutual auth instead of ~900 lines of custom crypto.
+- _Consequence:_ `muzzle-e2ee-v1` (hand-rolled STS, HKDF, AES-GCM envelope,
+  Ed25519 pinning) is removed.
 
-**ADR-2. Enclave-канал переезжает с `/ws/enclave` (WS на HTTP-порту `:8081`) на отдельный TCP+TLS порт (`MUZZLE_ENCLAVE_TCP_PORT`, дефолт `8443`).**
+**ADR-2. Enclave channel moves from `/ws/enclave` (on HTTP `:8081`) to a dedicated TCP+TLS port (`MUZZLE_ENCLAVE_TCP_PORT`, default `8443`).**
 
-- _Причины:_ разделение плоскостей — браузерный web UI и admin-WS остаются на `:8081` (их может обслуживать обычный HTTP-прокси), enclave получает dedicated порт, где включается `requestCert` без конфликта с браузером; поверх TCP — собственный бинарный протокол без HTTP/WS-артефактов (нет upgrade, нет маскирования фреймов клиентом, нет чужих idle-таймаутов).
-- _Следствие:_ `/ws/enclave` удаляется из WS-handler'а; admin-WS (`/ws/admin`) не трогаем.
+- _Rationale:_ plane separation — browser web UI and admin WS stay on `:8081`
+  (can sit behind a standard HTTP proxy), while enclaves get a dedicated port
+  with `requestCert` enabled and no HTTP/WS artifacts (no upgrade, no client
+  frame masking, no proxy idle timeouts).
+- _Consequence:_ `/ws/enclave` is removed from the WS handler; admin WS
+  (`/ws/admin`) is untouched.
 
-**ADR-3. Mutual auth делается на уровне TLS (mTLS), а не прикладными подписями.**
+**ADR-3. Mutual auth at the TLS layer (mTLS), not application signatures.**
 
-- Сервер: self-signed Ed25519 сертификат (`MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`; если не задан — генерируется через `openssl` при старте для dev, fingerprint логируется).
-- Клиент (enclave): self-signed Ed25519 сертификат с `CN=<enclaveId>`, генерируется при `POST /api/enclaves/build` через `openssl`, вшивается в бинарник вместе с приватным ключом. Сервер проверяет `getPeerX509Certificate().fingerprint256` по `enclaves.cert_fingerprint` (sha256 DER, нормализованный hex) и статус `revoked_at` — отзыв мгновенный, без CRL/OCSP.
-- Клиент пинит серверный сертификат: server cert вшивается в бинарник и передаётся как `ca` в `Bun.connect({tls})` — MITM/подмена CA невозможна без пересборки.
-- _Причина:_ стандартная, аудированная криптография (TLS 1.3 stack Bun/OpenSSL) вместо ручного Noise-подобного протокола; отзыв — решением в БД, а не инфраструктурой PKI.
+- Server: self-signed Ed25519 certificate
+  (`MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`; generated at startup for dev
+  if unset, fingerprint logged).
+- Client (enclave): self-signed Ed25519 certificate with `CN=<enclaveId>`,
+  generated during `POST /api/enclaves/build` and embedded in the binary with
+  its private key. The server verifies `getPeerX509Certificate().fingerprint256`
+  against `enclaves.cert_fingerprint` (normalized hex sha256 DER) and
+  `revoked_at` — instant revocation without CRL/OCSP.
+- Client pins the server certificate: embedded in the binary and passed as `ca`
+  to `Bun.connect({tls})` — MITM/CA substitution is impossible without
+  rebuilding.
+- _Rationale:_ standard, audited TLS 1.3 (Bun/OpenSSL) instead of a custom
+  Noise-like protocol; revocation is a DB check rather than PKI infrastructure.
 
-**ADR-4. Бинарный framing поверх TCP: `uint32BE len | uint8 type | payload`, payload — UTF-8 JSON.**
+**ADR-4. Binary framing over TCP: `uint32BE len | uint8 type | payload`, UTF-8 JSON payload.**
 
-- Типы фреймов: `welcome 0x01`, `op 0x02`, `ok 0x03`, `err 0x04`, `ping 0x05`, `pong 0x06`, `bye 0x7F` (`{code, reason}` — close-коды те же: 4401/4403/4408/4409/4410/1002/1009/1011).
-- _Причины:_ доменные сообщения (JSON) и вся hub-логика (admit/conflict/supersede, heartbeat, ops) не меняются — меняется только transport-адаптер; бинарный заголовок дешевле текстового WS и не зависит от HTTP-парсеров. Cap на размер фрейма сохраняется (`MUZZLE_OPS_FRAME_BYTES` + wire-cap).
-- _Следствие:_ клиентская политика reconnect/backoff и таблица close-кодов сохраняется, `4402` (недоверенный сервер) теперь выражается как TLS handshake failure с pin'ом — терминальный.
+- Frame types: `welcome 0x01`, `op 0x02`, `ok 0x03`, `err 0x04`, `ping 0x05`,
+  `pong 0x06`, `bye 0x7F` (`{code, reason}` — same close codes:
+  4401/4403/4408/4409/4410/1002/1009/1011).
+- _Rationale:_ domain messages (JSON) and hub logic (admit/conflict/supersede,
+  heartbeat, ops) stay unchanged — only the transport adapter changes; binary
+  headers are cheaper than WS and independent of HTTP parsers. Frame size caps
+  remain (`MUZZLE_OPS_FRAME_BYTES` + wire cap).
+- _Consequence:_ client reconnect/backoff and close-code table stay intact;
+  `4402` (untrusted server) is now a terminal TLS pin-verification failure.
 
-**ADR-5. Сервер хранит секреты сам, поэтому E2EE «от сервера» не давал выигрыша в threat model.**
+**ADR-5. The server stores secrets itself, so E2EE "against the server" added no threat-model value.**
 
-- Muzzle — это шлюз над хранилищем секретов (SQLite/`secrets.json`): сервер по определению знает значения. E2EE поверх WS защищал только от посредников на пути (прокси, логи), а при прямом TCP эту роль исполняет TLS. App-level шифрование поверх TLS — двойная работа без выигрыша, не делаем.
+- Muzzle is a gateway over a secrets store (SQLite/`secrets.json`): the server
+  by definition knows the values. E2EE over WS only protected against
+  intermediaries (proxies, logs); over direct TCP, TLS does that job.
+  App-level encryption on top of TLS is redundant work with no gain.
 
-**ADR-6. Зависимости и сборка.**
+**ADR-6. Dependencies and build.**
 
-- Генерация self-signed Ed25519 X.509 — **in-process** (`core/x509.ts`, чистый DER-encoder + `node:crypto`): без зависимости от `openssl` CLI (на macOS `/usr/bin/openssl` — LibreSSL без Ed25519; в slim-образах openssl может отсутствовать вовсе). Ноль npm-зависимостей сохраняется.
-- Рантайм: сервер падает при старте с внятной ошибкой на Bun < 1.4.5 (`requireBunVersion` в `app.ts`) — на 1.4.0–1.4.4 `Bun.listen({tls})` молча не поднимает TLS.
-- Docker: `EXPOSE 8081 8443`, compose пробрасывает `8443:8443`.
-- Клиент: pin-mismatch определяется флагом `pinMismatch` (а не текстом ошибки) и рвёт сокет через `terminate()` (SO_LINGER=0), чтобы чужой сервер не успел подложить bye; на входящий серверный `ping` клиент отвечает `pong`; rate-limit на сервере завершает сокет через `terminate()`.
-- `clients/basic/build.sh`: `--env="MUZZLE_EMBED_*"` вшивает `CLIENT_CERT`, `CLIENT_KEY`, `SERVER_CERT` (pin), `ENCLAVE_TCP_PORT`, `BASE_URL`; автоподхват `.env`/`bunfig.toml` отключён, как и раньше.
-- Ротация server cert = пересборка клиентских бинарников (как было с pin'ом Ed25519 ключа в v1); client cert per enclave отзывается через `revoked_at` без пересборки.
+- Self-signed Ed25519 X.509 generation is **in-process** (`core/x509.ts`, pure
+  DER encoder + `node:crypto`): no dependency on the `openssl` CLI (macOS
+  `/usr/bin/openssl` is LibreSSL without Ed25519; slim images may omit
+  `openssl`). Zero npm dependencies preserved.
+- Runtime: server aborts at startup with a clear error on Bun < 1.4.5
+  (`requireBunVersion` in `app.ts`) — on 1.4.0–1.4.4 `Bun.listen({tls})`
+  silently failed to enable TLS.
+- Docker: `EXPOSE 8081 8443`, compose forwards `8443:8443`.
+- Client: pin mismatch is detected via a `pinMismatch` flag (not error text)
+  and aborts the socket with `terminate()` (`SO_LINGER=0`) so an untrusted
+  server cannot inject `bye`; client replies `pong` to server `ping`; server
+  rate-limit terminates sockets via `terminate()`.
+- `clients/basic/build.sh`: `--env="MUZZLE_EMBED_*"` embeds `CLIENT_CERT`,
+  `CLIENT_KEY`, `SERVER_CERT` (pin), `ENCLAVE_TCP_PORT`, `BASE_URL`; auto
+  loading of `.env`/`bunfig.toml` remains disabled.
+- Server cert rotation = rebuild client binaries (same as Ed25519 key pin in
+  v1); per-enclave client certs are revoked via `revoked_at` without rebuild.
 
-**Замечание по рантайму:** `Bun.listen({ tls })` с peer-сертификатами работает
-начиная с Bun 1.4.5 (на 1.4.0 TLS на TCP-слушателе молча не включался, а
-`getPeerX509Certificate()` возвращал `undefined`). Проект пинит 1.4.5 в
-`.bun-version`, а сервер дополнительно валидирует `Bun.version` при старте.
-Клиент сверяет fingerprint peer-сертификата с вшитым pin в `open`,
-потому что `ca`-валидация в Bun 1.4.x не всегда отклоняет чужой сертификат.
+**Runtime note:** `Bun.listen({ tls })` with peer certificates works starting
+in Bun 1.4.5 (on 1.4.0 TLS on the TCP listener was silently disabled and
+`getPeerX509Certificate()` returned `undefined`). The project pins 1.4.5 in
+`.bun-version`, and the server validates `Bun.version` at startup. The client
+compares the peer certificate fingerprint against the embedded pin in `open`
+because `ca` validation in Bun 1.4.x does not always reject an untrusted cert.
 
-### Что удаляется
+### Removed
 
-- `server/src/core/channel.ts`, `clients/basic/src/enclave/channel.ts` (hand-rolled STS/HKDF/AEAD), таблица `server_identity`, столбец `enclaves.public_key` (заменяется на `cert_fingerprint`), E2EE-handshake в `transport-ws-enclave.ts`, тесты `enclave-e2ee.test.ts`/`channel.test.ts`.
+- `server/src/core/channel.ts`, `clients/basic/src/enclave/channel.ts`
+  (hand-rolled STS/HKDF/AEAD), `server_identity` table, `enclaves.public_key`
+  column (replaced by `cert_fingerprint`), E2EE handshake in
+  `transport-ws-enclave.ts`, tests `enclave-e2ee.test.ts`/`channel.test.ts`.
 
-### Что сохраняется
+### Preserved
 
-- Доменная семантика hub: одна активная сессия на enclave, `4409 conflict` / `4410 supersede`, kill-switch по revoke (`4403`), heartbeat/stale, лимиты фреймов, WS-контракт для admin и web UI, REST API.
+- Hub domain semantics: one active session per enclave, `4409 conflict` /
+  `4410 supersede`, revoke kill-switch (`4403`), heartbeat/stale, frame limits,
+  admin WS and web UI contract, REST API.
