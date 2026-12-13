@@ -140,6 +140,15 @@ everything else is a read-mostly operator command. Usage: `muzzle-execd --help`.
 | `muzzle-execd keys set <path>`               | validate `<path>`, install it as `--keys` atomically, `SIGHUP` the daemon                                 |
 | `muzzle-execd uninstall [--purge] [--force]` | `disable --now`, remove the unit + binary; `--purge` also drops `/etc/muzzle` and `/var/lib/muzzle-execd` |
 
+`keys set` reads `<path>` under the daemon's own root-owned-file rule, so the
+source must already be root-owned and not group/world-writable. Copy it into
+place first, then rotate:
+
+```bash
+sudo cp ~/grant-keys.json /etc/muzzle/grant-keys.next
+sudo muzzle-execd keys set /etc/muzzle/grant-keys.next
+```
+
 Flags (accepted by every command):
 
 | Flag                 | Default                           | Meaning                                   |
