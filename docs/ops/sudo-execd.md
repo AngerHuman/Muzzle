@@ -36,19 +36,35 @@ sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
 | `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it   |
 | `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it          |
 | `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present            |
+| `--keep-v1-config`      | leave v1 `executor.json`/`sudo-policy.json` in place instead of archiving them   |
+| `--help`                | print usage text and exit                                                        |
 
 The installer refuses — loudly, before writing anything — when: it is not run
 as root; there is no `/run/systemd/system`; the binary was built without an
-embedded exclave id; the uid/account does not exist or is uid `0`; the account
-is in `sudo`/`wheel`/`admin`/`root` or has any `sudoers` rule (including one it
+embedded exclave id; the source directory is writable by anyone other than root
+or the invoking admin (such as `/tmp`); `/opt/muzzle/agents/<exclaveId>` or any
+existing parent directory up to `/` is group/world-writable or foreign-owned; an
+already-installed `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` fails ownership or
+mode checks; the uid/account does not exist or is uid `0`; the account is in
+`sudo`/`wheel`/`admin`/`root` or has any `sudoers` rule (including one it
 reaches through a group such as `%sudo`); there is no token and no
 `--execd-file`/`--grant-keys-file`. **It never creates a user.** It also never
 overwrites an existing `grant-keys.json` — that file is owned by rotation (see
 `keys set` below) and by the two-step key dance.
 
-Re-running is idempotent and additive: the same exclave/uid changes nothing, a
-second exclave appends to `host.json` (keeping `hostId`), an upgraded binary
-restarts the unit, an unchanged binary only sends `SIGHUP`.
+Re-running is idempotent and additive: the same exclave/uid changes nothing, and
+a second exclave appends to `host.json` (keeping `hostId`). Service reload vs.
+restart follows three cases:
+
+- **Upgraded binary:** restarts `muzzle-execd.service`.
+- **Changed unit file** (for example, migrating a v1 `--config`/`--policy` unit
+  to the v2 `--host`/`--keys` unit): restarts `muzzle-execd.service`.
+- **Unchanged binary and unchanged unit:** sends `SIGHUP` only
+  (`systemctl reload muzzle-execd`).
+
+On a host upgraded from v1, the installer also archives legacy
+`/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to `*.migrated`
+by default; pass `--keep-v1-config` to leave them in place.
 
 ### What lands where
 
@@ -278,10 +294,10 @@ rules left — and they are **sanity guards, not a security boundary**:
 - the child environment is built by the runner (`PATH`, `HOME`, `LANG` only — no
   `LD_*`, no inherited variables);
 - root runs happen inside `systemd-run --quiet --collect --scope
-  --unit=muzzle-exec-<jti8> --property=KillMode=control-group …` with
-  `TasksMax`/`MemoryMax` from the compiled-in defaults. A root run on a host
-  without a real systemd scope is refused (`exec_failed {reason:
-  "scope_required"}`) rather than silently demoted.
+  --unit=muzzle-exec-<jti> --property=KillMode=control-group …` (using the full
+  32-hex `jti` without hyphens) with `TasksMax`/`MemoryMax` from the compiled-in
+  defaults. A root run on a host without a real systemd scope is refused
+  (`exec_failed {reason: "scope_required"}`) rather than silently demoted.
 
 ## Blast radius
 
