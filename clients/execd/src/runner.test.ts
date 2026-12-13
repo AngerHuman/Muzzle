@@ -46,7 +46,7 @@ import {
  */
 
 const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
-const CALLER_UID = 1000;
+const CALLER_UID = process.getuid?.() ?? 1000;
 const CALLER = { uid: CALLER_UID, pid: process.pid };
 const RUN_AS = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
