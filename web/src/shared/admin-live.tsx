@@ -10,7 +10,13 @@ import {
 } from "react";
 import { probeSession } from "../api";
 import { type AdminEventsHandle, openAdminEvents } from "./admin-events";
-import { type AdminEvent, type ExclaveRecord, isExclaveRecord } from "./types";
+import {
+  type AdminEvent,
+  type ExclaveRecord,
+  type ExclaveSudoState,
+  isExclaveRecord,
+  LEGACY_SUDO,
+} from "./types";
 
 /** Who owns the fleet table at each point of the socket's lifecycle. */
 export type AdminPhase = "connecting" | "live" | "degraded";
@@ -43,6 +49,8 @@ export interface AdminLive {
   upsert(record: ExclaveRecord): void;
   remove(exclaveId: string): void;
   bumpDownloads(exclaveId: string): void;
+  /** Narrow functional update of `exclave.sudo` (H29): never touches presence. */
+  patchSudo(exclaveId: string, patch: Partial<ExclaveSudoState>): void;
 }
 
 const AdminLiveContext = createContext<AdminLive | null>(null);
@@ -144,6 +152,13 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
                 current ? current.filter((item) => item.id !== event.exclaveId) : current,
               );
               break;
+            case "exclave.updated":
+              // Sudo mutations and posture updates arrive as full records;
+              // merge them like any other authoritative refresh.
+              if (isExclaveRecord(event.exclave)) {
+                setExclaves((current) => mergeExclave(current, event.exclave));
+              }
+              break;
             case "exclave.connected":
             case "exclave.disconnected":
             case "exclave.revoked":
@@ -224,6 +239,21 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  const patchSudo = useCallback((exclaveId: string, patch: Partial<ExclaveSudoState>): void => {
+    // H29: a server-confirmed sudo mutation merges into the sudo section only,
+    // so a WS presence frame that landed in between is never rolled back. A
+    // legacy row without `sudo` falls back to LEGACY_SUDO as the merge base.
+    setExclaves((current) =>
+      current
+        ? current.map((item) =>
+            item.id === exclaveId
+              ? { ...item, sudo: { ...(item.sudo ?? LEGACY_SUDO), ...patch } }
+              : item,
+          )
+        : current,
+    );
+  }, []);
+
   const value = useMemo<AdminLive>(
     () => ({
       phase,
@@ -236,8 +266,21 @@ export function AdminLiveProvider({ children }: { children: ReactNode }) {
       upsert,
       remove,
       bumpDownloads,
+      patchSudo,
     }),
-    [phase, exclaves, isLive, send, resync, subscribe, seed, upsert, remove, bumpDownloads],
+    [
+      phase,
+      exclaves,
+      isLive,
+      send,
+      resync,
+      subscribe,
+      seed,
+      upsert,
+      remove,
+      bumpDownloads,
+      patchSudo,
+    ],
   );
 
   return <AdminLiveContext.Provider value={value}>{children}</AdminLiveContext.Provider>;

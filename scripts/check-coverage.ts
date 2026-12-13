@@ -11,8 +11,9 @@
  *
  * `clients/basic/src/index.ts` is the single e2e-only exemption: it is executed
  * exclusively as a spawned compiled binary, which `bun test` cannot instrument.
- * Type-only modules are exempt the same way: nothing loads them at runtime, so
- * lcov never gets a record for them.
+ * (`clients/execd/src/index.ts` is not exempt: its test imports it, so lcov
+ * records it.) Type-only modules are exempt the same way: nothing loads them at
+ * runtime, so lcov never gets a record for them.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -31,6 +32,7 @@ const lcovPath = resolve(process.cwd(), process.argv[2] ?? "coverage/lcov.info")
 const PRODUCT_ROOTS = [
   "server/src",
   "clients/basic/src",
+  "clients/execd/src",
   "packages/protocol/src",
   "packages/validator/src",
 ] as const;

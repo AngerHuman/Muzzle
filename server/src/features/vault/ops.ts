@@ -21,17 +21,23 @@ import {
   Min,
   Transform,
 } from "@muzzle/validator";
-import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "../../core/ops";
+import {
+  buildOpsLimits,
+  COMPOSE_ERROR_MESSAGES,
+  EXCLAVE_PROTOCOL_VERSION,
+  parseOpId,
+  sendOpsError,
+  sendOpsOk,
+} from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
-import { recentInWindow } from "../../core/ratelimit";
 import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFromVault, type VaultFailure } from "./read-model";
 
-const EXCLAVE_PROTOCOL_VERSION = 1;
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 
 /** Paging offset cap — the same 2^31-1 window as op ids. */
@@ -65,15 +71,14 @@ export const OPS_ERROR_CODES = [
 type OpErrorCode = (typeof OPS_ERROR_CODES)[number];
 
 const CODE_MESSAGES: Record<OpErrorCode, string> = {
-  unknown_op: "Unknown operation.",
-  bad_request: "Malformed operation request.",
+  // The shared codes (unknown_op/bad_request/rate_limited/server_error) come
+  // from the single copy in `core/ops`; only the vault-specific texts live here.
+  ...COMPOSE_ERROR_MESSAGES,
   not_found: "Secret not found.",
   mode_forbidden: "Secret mode is disabled for this key.",
   bin_not_allowed: "Command is not allowed for this secret.",
   secret_pending: "Secret is pending metadata from its external source.",
   busy: "Too many concurrent operations.",
-  rate_limited: "Operation rate limit exceeded.",
-  server_error: "Internal server error.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
@@ -88,48 +93,13 @@ interface OpContext {
   flight?: SingleFlight;
 }
 
-type OpWindows = Map<string, number[]>;
-
 /**
- * Frame admission stays hand-written, unlike the per-method params: an error
- * frame echoes `opId` as `null` when it is unusable but echoes the valid id
- * when only `method`/`params` are malformed, so admission has to report *which
- * half was usable*. A DTO plus `compile()` returns nothing on failure, so it
- * cannot express that split without a second validating pass per frame.
+ * Thin wrappers over the shared `core/ops` frame senders: they add the
+ * `OpOutcome` the hub logs. The frame shape and the shared error texts are
+ * owned by `core/ops`.
  */
-function parseOpId(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
-    ? raw
-    : null;
-}
-
-function recentOps(
-  opWindows: OpWindows,
-  windowMs: number,
-  exclaveId: string,
-  now: number,
-): number[] {
-  return recentInWindow(opWindows, exclaveId, now, windowMs);
-}
-
-function rateGate(
-  opWindows: OpWindows,
-  config: ServerConfig,
-  conn: OpsPeer,
-  now: number,
-): number | null {
-  const exclaveId = conn.identity.exclaveId;
-  const recent = recentOps(opWindows, config.opsWindowMs, exclaveId, now);
-  if (recent.length < config.opsLimit) {
-    opWindows.set(exclaveId, [...recent, now]);
-    return null;
-  }
-  const oldest = recent[0] ?? now;
-  return Math.max(1, config.opsWindowMs - (now - oldest));
-}
-
 function sendOpOk(conn: OpsPeer, opId: number, result: unknown, sourceId?: string): OpOutcome {
-  conn.send({ type: "ok", opId, result });
+  sendOpsOk(conn, opId, result);
   return { status: "ok", errorCode: null, ...(sourceId ? { sourceId } : {}) };
 }
 
@@ -140,14 +110,7 @@ function sendOpErr(
   details?: Record<string, unknown>,
   sourceId?: string,
 ): OpOutcome {
-  const frame: Record<string, unknown> = {
-    type: "err",
-    opId,
-    code,
-    message: CODE_MESSAGES[code],
-  };
-  if (details) frame.details = details;
-  conn.send(frame);
+  sendOpsError(conn, opId, code, CODE_MESSAGES[code], details);
   return { status: "err", errorCode: code, ...(sourceId ? { sourceId } : {}) };
 }
 
@@ -341,7 +304,13 @@ async function opSecretsInject(db: Database, ctx: OpContext): Promise<OpOutcome>
 
 type OpsHandler = (db: Database, ctx: OpContext, config: ServerConfig) => Promise<OpOutcome>;
 
-const OPS_METHODS: Record<OpsMethodName, OpsHandler> = {
+/**
+ * The vault's dispatch table: only the secrets methods. `OPS_METHOD_NAMES` is
+ * the cross-feature catalog (the `sudo.*` methods join with the sudo feature),
+ * so a catalog method absent from this table answers `unknown_op` until its
+ * own handler is composed in next to it.
+ */
+const OPS_METHODS: Partial<Record<OpsMethodName, OpsHandler>> = {
   "secrets.list": opSecretsList,
   "secrets.get": opSecretsGet,
   "secrets.inject": opSecretsInject,
@@ -350,14 +319,11 @@ const OPS_METHODS: Record<OpsMethodName, OpsHandler> = {
 function describeOps(config: ServerConfig): ExclaveOpsDescriptor {
   return {
     protocolVersion: EXCLAVE_PROTOCOL_VERSION,
-    capabilities: [...OPS_METHOD_NAMES],
-    limits: {
-      maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-      maxConcurrentOps: config.opsMaxConcurrent,
-      opsPerWindow: config.opsLimit,
-      windowMs: config.opsWindowMs,
-      sessionStaleMs: config.sessionStaleMs,
-    },
+    // Advertise exactly what this handler dispatches: the sudo methods ride
+    // `OPS_METHOD_NAMES` (the cross-feature catalog) but enter the wire
+    // capabilities with composeExclaveOps, once their handler is composed in.
+    capabilities: Object.keys(OPS_METHODS),
+    limits: buildOpsLimits(config),
   };
 }
 
@@ -367,18 +333,14 @@ export function createVaultOpsHandler(
   registry?: ProviderRegistry,
   flight?: SingleFlight,
 ): ExclaveOpsHandler {
-  const opWindows: OpWindows = new Map();
-
+  // No rate gate here: `composeExclaveOps` applies the one shared
+  // `opsLimit / opsWindowMs` window across every composed handler, so a
+  // vault handler composed into it must not charge the budget twice.
   return {
     describe: () => describeOps(config),
     async handle(conn, payload): Promise<OpOutcome> {
       const opId = parseOpId(payload.opId);
       try {
-        const retryAfterMs = rateGate(opWindows, config, conn, Date.now());
-        if (retryAfterMs !== null) {
-          return sendOpErr(conn, opId, "rate_limited", { retryAfterMs });
-        }
-
         const method = payload.method;
         const params = payload.params;
         if (opId === null || typeof method !== "string" || !isRecord(params)) {

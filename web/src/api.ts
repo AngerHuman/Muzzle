@@ -11,6 +11,10 @@ import type {
   SessionUser,
   SourceKindDescriptor,
   SourceSummary,
+  SudoRequestStatus,
+  SudoRequestsResponse,
+  SudoRevokeResponse,
+  SudoSigningKeysResponse,
 } from "./shared/types";
 import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
 
@@ -350,4 +354,66 @@ export async function downloadExclaveArtifact(id: string): Promise<string> {
 
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   return fileName;
+}
+
+// --- sudo gate -----------------------------------------------------------------------
+
+/**
+ * Operator mutation of one exclave's sudo gate (v1 opens only `enabled` and
+ * the `allowedBins` allowlist). The server confirms with the full record; the
+ * caller applies its `sudo` projection through `AdminLive.patchSudo`.
+ */
+export function updateExclaveSudo(
+  id: string,
+  patch: { enabled?: boolean; allowedBins?: string[] },
+): Promise<ExclaveRecord> {
+  return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+/**
+ * Revokes every grant of one exclave, killing the in-flight run by default.
+ * `pushed` is honest about whether the hub's WS delivered the revocation.
+ */
+export function revokeExclaveSudo(id: string, killInFlight = true): Promise<SudoRevokeResponse> {
+  return request<SudoRevokeResponse>(`/api/exclaves/${encodeURIComponent(id)}/sudo/revoke`, {
+    method: "POST",
+    body: JSON.stringify({ killInFlight }),
+  });
+}
+
+/** The Hub's grant-signing keys plus the ready `grant-keys.json` payload. */
+export function fetchSudoSigningKeys(): Promise<SudoSigningKeysResponse> {
+  return request<SudoSigningKeysResponse>("/api/sudo/signing-keys");
+}
+
+export interface SudoRequestsQuery {
+  exclaveId?: string;
+  status?: SudoRequestStatus;
+  /** Exclusive opaque cursor: a previous page's `nextBefore`, sent verbatim. */
+  before?: string;
+  limit?: number;
+  /** Detail read: one full record (with the complete argv) for this id. */
+  requestId?: string;
+}
+
+/**
+ * Sudo request history (`GET /api/sudo/requests`), newest first. Paging is
+ * cursor-based: `before` is the opaque `nextBefore` of the previous page, not
+ * an ops_log id. Only set fields are sent; the server applies its own
+ * defaults and validates the rest.
+ */
+export function listSudoRequests(query: SudoRequestsQuery = {}): Promise<SudoRequestsResponse> {
+  const params = new URLSearchParams();
+  if (query.exclaveId) params.set("exclaveId", query.exclaveId);
+  if (query.status) params.set("status", query.status);
+  if (query.before) params.set("before", query.before);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.requestId) params.set("requestId", query.requestId);
+  const qs = params.toString();
+  return request<SudoRequestsResponse>(
+    qs === "" ? "/api/sudo/requests" : `/api/sudo/requests?${qs}`,
+  );
 }

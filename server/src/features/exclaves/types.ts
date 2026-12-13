@@ -37,6 +37,18 @@ export interface ExclaveRow {
    * frame (rotation gate upgrade check).
    */
   last_pins_hash: string | null;
+  /** Last non-empty `Attest.posture` accepted from the exclave, serialized; null when never attested. */
+  last_posture_json: string | null;
+  /** ISO timestamp of the posture write; null when never attested. */
+  last_posture_at: string | null;
+  /** Sudo gate toggle; 0 = off (fail-closed default), 1 = operator-enabled. */
+  sudo_enabled: number;
+  /** Sudo decision policy; only `always` is open in v1, the CHECK admits all three. */
+  sudo_policy: string;
+  /** JSON array of allowed binaries; `[]` denies everything, `"*"` allows any. */
+  sudo_allowed_bins: string;
+  /** ISO expiry of a `lease`-policy grant window; null for the other policies. */
+  sudo_lease_expires_at: string | null;
 }
 
 export interface PresenceSource {

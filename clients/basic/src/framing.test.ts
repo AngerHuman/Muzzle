@@ -53,7 +53,49 @@ describe("readLines", () => {
   test("drops an oversized final line without a newline", async () => {
     const { lines, oversized } = await collect(chunks("0123456789"), 4);
     expect(lines).toEqual([]);
-    expect(oversized).toEqual([]);
+    // The report fires on entry into `discarding`, so a line that never ends
+    // still reports (F14) — pre-fix it was silently dropped.
+    expect(oversized).toEqual([4]);
+  });
+
+  test("calls onOversized before the newline that ends the oversized line", async () => {
+    const oversized: number[] = [];
+    const firedBeforeSecondChunk: number[] = [];
+    async function* stream(): AsyncGenerator<Uint8Array> {
+      // Crosses the 4-byte cap with no newline in sight.
+      yield Buffer.from("0123456789");
+      firedBeforeSecondChunk.push(oversized.length);
+      yield Buffer.from("xxx\nok\n");
+    }
+
+    const lines: string[] = [];
+    for await (const line of readLines(stream(), {
+      maxBytes: 4,
+      onOversized: (bytes) => oversized.push(bytes),
+    })) {
+      lines.push(line);
+    }
+    expect(oversized).toEqual([4]);
+    expect(firedBeforeSecondChunk).toEqual([1]);
+    expect(lines).toEqual(["ok"]);
+  });
+
+  test("reports an oversized line that never gets a newline (> cap)", async () => {
+    // The execd client's premise (F14): a > 4 MiB response without a newline
+    // must classify as `malformed` — `onOversized` fires before EOF, so the
+    // client destroys the socket with `oversized` already set instead of
+    // falling through to `closed`/`timeout`.
+    const cap = 4 * 1024 * 1024;
+    const oversized: number[] = [];
+    const lines: string[] = [];
+    for await (const line of readLines(chunks(Buffer.alloc(cap + 1, 0x61)), {
+      maxBytes: cap,
+      onOversized: (bytes) => oversized.push(bytes),
+    })) {
+      lines.push(line);
+    }
+    expect(oversized).toEqual([cap]);
+    expect(lines).toEqual([]);
   });
 
   test("yields a trailing line without a newline at eof", async () => {

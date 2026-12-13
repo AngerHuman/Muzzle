@@ -98,6 +98,7 @@ async function expectSessionServesOps(
       clientKey: credentials.clientKey,
       serverCert: credentials.serverCert,
       serverCerts: [credentials.serverCert],
+      execdSocketPath: "/run/muzzle/exec.sock",
     },
     session,
   );

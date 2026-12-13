@@ -91,7 +91,7 @@ afterAll(async () => {
 
 describe("compiled binary against a separate server process", () => {
   test(
-    "1. baked token + handshake expose exactly three tools, no rest_request",
+    "1. baked token + handshake expose exactly the expected tools, no rest_request",
     async () => {
       expect(primary.alive()).toBe(true);
 
@@ -104,11 +104,14 @@ describe("compiled binary against a separate server process", () => {
       }
 
       const tools = await primary.toolsList();
-      expect(tools.map((tool) => tool.name).sort()).toEqual([
+      const expectedTools = [
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
-      ]);
+        // Phase 3 registers sudo_exec only on Linux (v1 is Linux-only).
+        ...(process.platform === "linux" ? ["sudo_exec"] : []),
+      ].sort();
+      expect(tools.map((tool) => tool.name).sort()).toEqual(expectedTools);
       expect(tools.some((tool) => tool.name === "rest_request")).toBe(false);
     },
     TEST_TIMEOUT,
@@ -394,11 +397,14 @@ describe("compiled binary against a separate server process", () => {
       });
 
       const tools = await client.toolsList(true);
-      expect(tools.map((tool) => tool.name).sort()).toEqual([
+      const expectedTools = [
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
-      ]);
+        // Phase 3 registers sudo_exec only on Linux (v1 is Linux-only).
+        ...(process.platform === "linux" ? ["sudo_exec"] : []),
+      ].sort();
+      expect(tools.map((tool) => tool.name).sort()).toEqual(expectedTools);
 
       await server.waitForConnected(exclave.exclaveId);
       const text = await client.callTool("get_plain_secret", { key: "e2e_plain" }, true);

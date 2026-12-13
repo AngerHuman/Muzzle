@@ -16,13 +16,14 @@
  *   `SessionLifecycle.message` — `hub.message()` is NOT used, because the
  *   bridge connection is installed in the `SlotRegistry` by `admit()` and
  *   `SessionLifecycle.message` would re-run the whole v1 frame routing.
- * - Enroll/drain/event-ack ports stay unwired: the kernel-plane traffic and
- *   the event channel have no v1 counterpart yet.
+ * - Enroll/drain ports stay unwired: the kernel-plane traffic has no v1
+ *   counterpart yet. The event-ack port IS wired (Step 0.3): an `EventAck`
+ *   refreshes the live connection's liveness and reaches `deps.onEventAck`.
  */
 
 import type { Database } from "bun:sqlite";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
-import type { Hello, Tunnel } from "@muzzle/tunnel";
+import type { EventAck, Hello, Tunnel } from "@muzzle/tunnel";
 import type {
   ExclaveId,
   HubAuthPort,
@@ -43,6 +44,7 @@ import {
   recordConflict,
   SHA256_HEX_RE,
   touchExclaveSeen,
+  updateExclavePosture,
 } from "../exclaves";
 import { insertOpLog } from "../logs";
 import { CLOSE_CODES, closeReasonFor } from "./close";
@@ -57,6 +59,22 @@ export interface HubPortsV2Deps {
   config: ServerConfig;
   /** The v1 op handler built in `app.ts`; its `handle()` is reused as-is. */
   ops: ExclaveOpsHandler;
+  /**
+   * Computes `Ready.sudoEnabled` from persisted state + the attested posture.
+   * Phase 0 wires no callback, so every exclave answers `false`; Phase 1
+   * supplies the sudo-domain resolver.
+   */
+  resolveSudoEnabled?: (exclaveId: string, posture: Record<string, unknown>) => boolean;
+  /** Notified inline when an exclave acknowledges a hub `Event`. */
+  onEventAck?: (exclaveId: string, eventId: number) => void;
+}
+
+/** Cap on the persisted `Attest.posture` JSON (the wire `Attest` frame caps at 16 KiB). */
+const MAX_POSTURE_BYTES = 8 * 1024;
+
+/** True for non-null, non-array objects: the posture frame is a plain JSON object. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export interface HubPortsV2 {
@@ -211,6 +229,16 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   /** Live domain connections, keyed by the tunnel they ride on. */
   const connections = new Map<Tunnel, TunnelExclaveConnection>();
   /**
+   * Reverse index `exclaveId -> tunnel` for the notify port's admissions.
+   * `HubOpsPort.onEventAck` arrives keyed by exclave id only (no tunnel), so
+   * the event-ack handler needs this to find the live connection whose
+   * liveness the ack confirms. Maintained by `onAdmitted` (the admitted
+   * tunnel owns the slot) and pruned by `onClosed` only when the closing
+   * tunnel is still the indexed one (a superseded tunnel's late close must
+   * not drop the replacement).
+   */
+  const tunnelsByExclave = new Map<ExclaveId, Tunnel>();
+  /**
    * The session id minted per tunnel in `onHello` — the WELCOME carries it,
    * so the client only ever knows this id. `onAdmitted` hands it to the
    * session row (via the connection), keeping the client's id and the domain
@@ -317,11 +345,33 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
           : undefined;
       touchExclaveSeen(db, exclaveId, undefined, pinsHash);
 
+      // Posture persistence (Step 0.3): a non-empty plain object is stored as
+      // JSON when it fits the cap. An empty `{}` (what the current binaries
+      // attest) leaves `last_posture_json` untouched — a posture-less
+      // handshake must not wipe a posture an earlier one recorded. Oversize
+      // postures warn and are dropped: telemetry must never break the
+      // handshake.
+      const posture = attest.posture;
+      if (isPlainRecord(posture) && Object.keys(posture).length > 0) {
+        const postureJson = JSON.stringify(posture);
+        const postureBytes = Buffer.byteLength(postureJson, "utf8");
+        if (postureBytes <= MAX_POSTURE_BYTES) {
+          updateExclavePosture(db, exclaveId, postureJson);
+        } else {
+          console.warn(
+            `[muzzle-server] attest posture for exclave ${exclaveId} is ${postureBytes} bytes ` +
+              `(cap ${MAX_POSTURE_BYTES}); dropped without breaking the handshake`,
+          );
+        }
+      }
+
       return {
         ok: true as const,
         ready: Ready.build({
           capabilities: [...ops.describe().capabilities],
-          sudoEnabled: false,
+          // Phase 0 wires no resolver: `Boolean(undefined)` keeps every exclave
+          // at `sudoEnabled: false` (the zero-behavior-change invariant).
+          sudoEnabled: Boolean(deps.resolveSudoEnabled?.(exclaveId, attest.posture)),
           expiresAt: new Date(Date.now() + READY_TTL_MS).toISOString(),
           trustEpoch: 0,
         }),
@@ -348,12 +398,17 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       connection.noteOpStart(op.opId);
       const startedAt = performance.now();
       const ts = new Date().toISOString();
-      // The v1 wire form the existing ops handler expects.
+      // The v1 wire form the existing ops handler expects, plus the v2 op
+      // metadata (`deadlineMs`, `idempotencyKey`): the v1 handler ignores both
+      // today, so this is zero behavior change — the fields are here so a
+      // v2-aware handler can consume them without a ports rewrite.
       const payload: Record<string, unknown> = {
         type: "op",
         opId: op.opId,
         method: op.method,
         params: op.params,
+        deadlineMs: op.deadlineMs,
+        ...(op.idempotencyKey !== undefined ? { idempotencyKey: op.idempotencyKey } : {}),
       };
 
       await appContext.run(connection.identity.ctx, async () => {
@@ -392,7 +447,18 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         }
       });
     },
-    // onEventAck/onDrainAck intentionally absent: no v1 counterpart yet.
+
+    onEventAck(exclaveId: ExclaveId, ack: EventAck): void {
+      // An `EventAck` is a sign of life on the event plane: a peer that
+      // answers an EVENT is alive, so refresh the slot exactly like an op
+      // does — but only when the indexed tunnel is still live (a stale ack
+      // for an evicted/disconnected exclave finds nothing to refresh).
+      const tunnel = tunnelsByExclave.get(exclaveId);
+      const connection = tunnel === undefined ? undefined : connections.get(tunnel);
+      if (connection) hub.heartbeat(connection);
+      deps.onEventAck?.(exclaveId, ack.eventId);
+    },
+    // onDrainAck intentionally absent: no v1 counterpart yet.
   };
 
   // ---------------------------------------------------------------------------
@@ -405,6 +471,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // from a resolvePeer side table: a concurrent peer resolution for the
       // same exclave cannot overwrite it before the admit lands.
       const connection = connectionFor(exclaveId, tunnel, peer.remoteAddress ?? null);
+      // The admitted tunnel owns the slot from here on: index it for the
+      // exclave-id-only lookups (`opsPort.onEventAck`).
+      tunnelsByExclave.set(exclaveId, tunnel);
       appContext.run(connection.identity.ctx, () => {
         let decision = hub.admit(connection);
         if (decision.type === "conflict") {
@@ -447,10 +516,14 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       });
     },
 
-    onClosed(_exclaveId: ExclaveId, tunnel: Tunnel, info) {
+    onClosed(exclaveId: ExclaveId, tunnel: Tunnel, info) {
       const connection = connections.get(tunnel);
       connections.delete(tunnel);
       sessionIdsByTunnel.delete(tunnel);
+      // Drop the reverse index only when the closing tunnel is still the
+      // indexed one: a superseded tunnel's late close must not un-index the
+      // replacement that already took the slot.
+      if (tunnelsByExclave.get(exclaveId) === tunnel) tunnelsByExclave.delete(exclaveId);
       if (!connection) return;
       // `hub.closed` no-ops via `slotHolder` when the slot was already
       // released (supersede/evict), so a late close never double-closes.

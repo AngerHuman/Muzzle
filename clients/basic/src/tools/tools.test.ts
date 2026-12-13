@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
 import { Api, type SecretSummaryList } from "../api";
 import { InjectSecretTool } from "./inject";
 import { ListSecretsTool } from "./list";
@@ -19,6 +20,7 @@ class MockApi extends Api {
       clientKey: "mock-key",
       serverCert: "mock-server-cert",
       serverCerts: ["mock-server-cert"],
+      execdSocketPath: "/run/muzzle/exec.sock",
     });
   }
 
@@ -65,6 +67,32 @@ class MockApi extends Api {
   ): Promise<string> {
     this.lastInjectField = field;
     return this.get(key, field);
+  }
+
+  // The secrets-only tools never call the sudo gate; the stubs exist so
+  // MockApi stays a valid `Api`.
+  sudoRequest(): Promise<SudoRequestResult> {
+    throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
+  }
+
+  sudoStatus(): Promise<SudoStatusResult> {
+    throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
+  }
+
+  sudoReport(): Promise<void> {
+    throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
+  }
+
+  onSudoRevoke(): () => void {
+    throw new Error("muzzle: sudo_not_wired: MockApi does not serve sudo");
+  }
+
+  sudoEnabled(): boolean {
+    return false;
+  }
+
+  waitForReady(): Promise<boolean> {
+    return Promise.resolve(true);
   }
 }
 

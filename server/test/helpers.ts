@@ -9,6 +9,7 @@ import {
   encodeWireMessage,
   isWireError,
   MESSAGE_TYPE,
+  type Ready,
   type Welcome,
   type WireCloseCode,
   WireFrameReader,
@@ -260,8 +261,16 @@ export function sendOp(
   opId: number,
   method: string,
   params: Record<string, unknown> = {},
+  idempotencyKey?: string,
 ): void {
-  connection.send({ type: MESSAGE_TYPE.OP, opId, method, params, deadlineMs: TEST_OP_DEADLINE_MS });
+  connection.send({
+    type: MESSAGE_TYPE.OP,
+    opId,
+    method,
+    params,
+    deadlineMs: TEST_OP_DEADLINE_MS,
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+  });
 }
 
 /** Waits for the single RESULT/ERROR frame echoing `opId` (`null` = protocol-level). */
@@ -304,27 +313,38 @@ interface ConnectOpts {
   sigalgs?: string | null;
   /** Normalized fingerprints for the ATTEST pins (the rotation gate); empty by default. */
   pins?: readonly string[];
+  /**
+   * The `Attest.posture` object (the sudo gate reads it). Empty `{}` by
+   * default — the posture-less handshake that leaves `last_posture_json`
+   * untouched.
+   */
+  posture?: object;
 }
 
 /**
  * Opens an exclave mTLS TCP connection and resolves once the v2 handshake
  * finished: HELLO → WELCOME → ATTEST → READY. Frames are parsed with the
- * shared v2 wire codec (`WireFrameReader` + `decodeFrame`).
+ * shared v2 wire codec (`WireFrameReader` + `decodeFrame`). The ATTEST carries
+ * `opts.pins` (the rotation gate) and `opts.posture` (the sudo gate); the
+ * answer is the reconciled WELCOME and the READY frame (its `sudoEnabled`
+ * reflects the persisted gate state at attest time).
  */
 export async function openExclave(
   ctx: TestContext,
   credentialsInput: string | MockExclaveCredentials,
   opts: ConnectOpts = {},
-): Promise<{ connection: TcpConnection; welcome: Welcome }> {
+): Promise<{ connection: TcpConnection; welcome: Welcome; ready: Ready }> {
   const credentials = resolveCredentials(credentialsInput);
   const connection = await connectExclaveTcp(ctx, credentials, opts);
   connection.send(makeHello());
   const welcome = await connection.waitFor<Welcome>((message) =>
     isMessage(message, MESSAGE_TYPE.WELCOME),
   );
-  connection.send(makeAttest(opts.pins ?? []));
-  await connection.waitFor((message) => isMessage(message, MESSAGE_TYPE.READY));
-  return { connection, welcome: reconcileWelcome(ctx, credentials.exclaveId, welcome) };
+  connection.send(makeAttest(opts.pins ?? [], opts.posture ?? {}));
+  const ready = await connection.waitFor<Ready>((message) =>
+    isMessage(message, MESSAGE_TYPE.READY),
+  );
+  return { connection, welcome: reconcileWelcome(ctx, credentials.exclaveId, welcome), ready };
 }
 
 /** The full HELLO the test client sends; the hub's `onHello` ignores the fields. */
@@ -344,9 +364,17 @@ export function makeHello(): WireMessage {
   };
 }
 
-/** The ATTEST the test client sends; the pins feed the rotation gate. */
-export function makeAttest(pins: readonly string[] = []): WireMessage {
-  return { type: MESSAGE_TYPE.ATTEST, pins: [...pins], posture: {}, binaryVersion: "test" };
+/**
+ * The ATTEST the test client sends; the pins feed the rotation gate and the
+ * posture the sudo gate (an empty posture leaves the persisted one untouched).
+ */
+export function makeAttest(pins: readonly string[] = [], posture: object = {}): WireMessage {
+  return {
+    type: MESSAGE_TYPE.ATTEST,
+    pins: [...pins],
+    posture: posture as Record<string, unknown>,
+    binaryVersion: "test",
+  };
 }
 
 /**
@@ -453,6 +481,14 @@ export function connectExclaveTcp(
           if (message.type === MESSAGE_TYPE.DRAIN) {
             _socket.write(encodeWireMessage({ type: MESSAGE_TYPE.DRAIN_ACK, inFlight: 0 }));
           }
+          // ...and an EVENT with EVENT_ACK, exactly like the real
+          // `packages/tunnel` exclave client, so a pushed nudge settles
+          // without a manual ack in every test.
+          if (message.type === MESSAGE_TYPE.EVENT) {
+            _socket.write(
+              encodeWireMessage({ type: MESSAGE_TYPE.EVENT_ACK, eventId: message.eventId }),
+            );
+          }
         }
       },
       close() {
@@ -535,7 +571,7 @@ async function driveHandshakeUntilClosed(
   ]);
   if (!welcomed) return;
   try {
-    connection.send(makeAttest(opts.pins ?? []));
+    connection.send(makeAttest(opts.pins ?? [], opts.posture ?? {}));
   } catch {
     // The socket may already be gone.
   }
@@ -565,19 +601,24 @@ export async function closeCodeForExclave(
 }
 
 /** Builds a mock exclave through the admin API, then opens its mTLS TCP channel. */
-export async function connectExclave(ctx: TestContext): Promise<{
+export async function connectExclave(
+  ctx: TestContext,
+  opts: ConnectOpts = {},
+): Promise<{
   connection: TcpConnection;
   credentials: MockExclaveCredentials;
   exclaveId: string;
   welcome: Welcome;
+  ready: Ready;
 }> {
   const built = await ctx.buildMockExclave();
-  const { connection, welcome } = await openExclave(ctx, built.credentials);
+  const { connection, welcome, ready } = await openExclave(ctx, built.credentials, opts);
   return {
     connection,
     credentials: built.credentials,
     exclaveId: built.exclave.id,
     welcome,
+    ready,
   };
 }
 

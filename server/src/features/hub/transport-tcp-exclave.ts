@@ -4,6 +4,7 @@ import { DEFAULT_INBOUND_QUEUE_BYTES } from "@muzzle/tunnel";
 import { type BunListener, createBunListener } from "@muzzle/tunnel/bun";
 import { createHubServer, DEFAULT_HANDSHAKE_TIMEOUT_MS, type HubServer } from "@muzzle/tunnel/hub";
 import type { ServerConfig } from "../../core/config";
+import type { ExclaveEventPort } from "../../core/ops";
 import type { Auth } from "../auth";
 import { CLOSE_CODES } from "./close";
 import type { ExclaveOpsHandler } from "./ports";
@@ -62,9 +63,16 @@ export interface ExclaveTcpTransportDeps {
   config: ServerConfig;
   /** The v1 op handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
   ops: ExclaveOpsHandler;
+  /**
+   * Computes `Ready.sudoEnabled` from persisted state + the attested posture
+   * (Step 0.3 wiring). Absent in Phase 0: every exclave answers `false`.
+   */
+  resolveSudoEnabled?: (exclaveId: string, posture: Record<string, unknown>) => boolean;
+  /** Notified inline when an exclave acknowledges a hub `Event` (Step 0.3 wiring). */
+  onEventAck?: (exclaveId: string, eventId: number) => void;
 }
 
-export class ExclaveTcpTransport {
+export class ExclaveTcpTransport implements ExclaveEventPort {
   /** Every socket past the pre-auth gate, admitted or not; `onClosed` releases it. */
   private openCount = 0;
   private readonly perIpCounts = new Map<string, number>();
@@ -91,6 +99,10 @@ export class ExclaveTcpTransport {
       hub: this.deps.hub,
       config: this.deps.config,
       ops: this.deps.ops,
+      // Step 0.3 wiring: both hooks are optional; absent ones keep the
+      // Phase-0 defaults (`sudoEnabled: false`, no ack subscriber).
+      resolveSudoEnabled: this.deps.resolveSudoEnabled,
+      onEventAck: this.deps.onEventAck,
     });
 
     const listener = createBunListener({
@@ -161,6 +173,16 @@ export class ExclaveTcpTransport {
   /** Snapshot of pre-auth cap rejections, by limit (`maxConnections` / `maxPerIp`). */
   get capRefusals(): { maxConnections: number; maxPerIp: number } {
     return { ...this.refusedByCap };
+  }
+
+  /**
+   * `ExclaveEventPort`: pushes an `Event` on the admitted tunnel (the kernel
+   * allows it in `ready` and `draining`, allocates the per-tunnel `eventId`).
+   * `null` when the exclave has no admitted tunnel in an eligible phase or the
+   * write failed — callers treat it as "the peer could not be nudged".
+   */
+  sendEvent(exclaveId: string, kind: string, payload: unknown): number | null {
+    return this.hubServer?.sendEvent(exclaveId, { kind, payload }) ?? null;
   }
 
   /**

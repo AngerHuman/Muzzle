@@ -8,6 +8,7 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
+COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
@@ -32,6 +33,7 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
+COPY clients/execd/package.json ./clients/execd/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/

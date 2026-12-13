@@ -15,6 +15,7 @@ const ENV_KEYS = [
   "MUZZLE_EMBED_SERVER_CERT",
   "MUZZLE_EMBED_SERVER_CERTS",
   "SERVER_CERTS",
+  "MUZZLE_EXECD_SOCKET",
 ] as const;
 
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -39,15 +40,18 @@ const CREDS = {
 
 describe("getConfig", () => {
   test("returns the explicit mTLS config", () => {
+    delete process.env.MUZZLE_EXECD_SOCKET;
     expect(getConfig({ baseUrl: "http://explicit:8081", tcpPort: 9443, ...CREDS })).toEqual({
       baseUrl: "http://explicit:8081",
       tcpPort: 9443,
       ...CREDS,
       serverCerts: [CREDS.serverCert],
+      execdSocketPath: "/run/muzzle/exec.sock",
     });
   });
 
   test("prefers embedded MUZZLE_EMBED_* credentials when configured", () => {
+    delete process.env.MUZZLE_EXECD_SOCKET;
     process.env.MUZZLE_EMBED_BASE_URL = "http://gateway.example.com:8081";
     process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT = "8443";
     process.env.MUZZLE_EMBED_CLIENT_CERT = CREDS.clientCert;
@@ -59,10 +63,12 @@ describe("getConfig", () => {
       tcpPort: 8443,
       ...CREDS,
       serverCerts: [CREDS.serverCert],
+      execdSocketPath: "/run/muzzle/exec.sock",
     });
   });
 
   test("falls back to plain env names and the default TCP port", () => {
+    delete process.env.MUZZLE_EXECD_SOCKET;
     process.env.BASE_URL = "http://env.example";
     process.env.CLIENT_CERT = CREDS.clientCert;
     process.env.CLIENT_KEY = CREDS.clientKey;
@@ -73,6 +79,7 @@ describe("getConfig", () => {
       tcpPort: 8443,
       ...CREDS,
       serverCerts: [CREDS.serverCert],
+      execdSocketPath: "/run/muzzle/exec.sock",
     });
   });
 
@@ -174,6 +181,41 @@ describe("getConfig", () => {
     }
 
     expect(warnings).toEqual([]);
+  });
+});
+
+describe("getConfig execdSocketPath", () => {
+  function withBaseEnv() {
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.SERVER_CERT = CREDS.serverCert;
+  }
+
+  test("defaults to the system socket", () => {
+    delete process.env.MUZZLE_EXECD_SOCKET;
+    withBaseEnv();
+    expect(getConfig().execdSocketPath).toBe("/run/muzzle/exec.sock");
+  });
+
+  test("reads MUZZLE_EXECD_SOCKET from the env, trimmed", () => {
+    process.env.MUZZLE_EXECD_SOCKET = "  /tmp/muzzle/custom.sock  ";
+    withBaseEnv();
+    expect(getConfig().execdSocketPath).toBe("/tmp/muzzle/custom.sock");
+  });
+
+  test("an explicit input wins over the env", () => {
+    process.env.MUZZLE_EXECD_SOCKET = "/tmp/muzzle/custom.sock";
+    withBaseEnv();
+    expect(getConfig({ execdSocketPath: "/override/exec.sock" }).execdSocketPath).toBe(
+      "/override/exec.sock",
+    );
+  });
+
+  test("an empty env value falls back to the default", () => {
+    process.env.MUZZLE_EXECD_SOCKET = "   ";
+    withBaseEnv();
+    expect(getConfig().execdSocketPath).toBe("/run/muzzle/exec.sock");
   });
 });
 

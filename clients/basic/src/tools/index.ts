@@ -7,7 +7,7 @@ export abstract class Tool {
   abstract inputSchema: object;
 
   // TODO: add a validation based on inputSchema
-  abstract execute(input: unknown): Promise<unknown>;
+  abstract execute(input: unknown, signal?: AbortSignal): Promise<unknown>;
 
   constructor(protected readonly api: Api) {}
 

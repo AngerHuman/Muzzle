@@ -1128,7 +1128,14 @@ async function main(): Promise<Metrics> {
       `welcome.limits mismatch: ${JSON.stringify(welcome.limits)}`,
     );
     assert(
-      Bun.deepEquals(welcome.capabilities, ["secrets.list", "secrets.get", "secrets.inject"]),
+      Bun.deepEquals(welcome.capabilities, [
+        "secrets.list",
+        "secrets.get",
+        "secrets.inject",
+        "sudo.request",
+        "sudo.status",
+        "sudo.report",
+      ]),
       `welcome.capabilities mismatch: ${JSON.stringify(welcome.capabilities)}`,
     );
 

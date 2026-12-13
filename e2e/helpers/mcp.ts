@@ -116,8 +116,9 @@ export class McpProcess {
   private request(
     method: string,
     params: Record<string, unknown> = {},
+    options: { concurrent?: boolean } = {},
   ): Promise<Record<string, unknown>> {
-    if (this.inFlight > 0) {
+    if (this.inFlight > 0 && options.concurrent !== true) {
       return Promise.reject(new Error("e2e MCP client allows one in-flight request"));
     }
     this.inFlight += 1;
@@ -206,17 +207,42 @@ export class McpProcess {
     args: Record<string, unknown> = {},
     modern = false,
   ): Promise<string> {
-    const result = await this.request("tools/call", { name, arguments: args });
-    if (modern) assertComplete(result);
-    const content = result.content;
-    if (!Array.isArray(content)) throw new Error(`tools/call ${name} returned no content`);
+    return this.callToolRequest(name, args, modern, {});
+  }
 
-    const block = content.find(
-      (item): item is { type: string; text: string } =>
-        isRecord(item) && item.type === "text" && typeof item.text === "string",
-    );
-    if (!block) throw new Error(`tools/call ${name} returned no text block`);
-    return block.text;
+  /** A tools/call that may overlap another in-flight request (A5 checks). */
+  callToolConcurrent(
+    name: string,
+    args: Record<string, unknown> = {},
+    modern = false,
+  ): Promise<string> {
+    return this.callToolRequest(name, args, modern, { concurrent: true });
+  }
+
+  private callToolRequest(
+    name: string,
+    args: Record<string, unknown>,
+    modern: boolean,
+    options: { concurrent?: boolean },
+  ): Promise<string> {
+    return this.request("tools/call", { name, arguments: args }, options).then((result) => {
+      if (modern) assertComplete(result);
+      const content = result.content;
+      if (!Array.isArray(content)) throw new Error(`tools/call ${name} returned no content`);
+      const block = content.find(
+        (item): item is { type: string; text: string } =>
+          isRecord(item) && item.type === "text" && typeof item.text === "string",
+      );
+      if (!block) throw new Error(`tools/call ${name} returned no text block`);
+      return block.text;
+    });
+  }
+
+  /** `ping` that may overlap a running tools/call (A5 concurrency check). */
+  pingConcurrent(modern = false): Promise<void> {
+    return this.request("ping", {}, { concurrent: true }).then((result) => {
+      if (modern) assertComplete(result);
+    });
   }
 
   async ping(modern = false): Promise<void> {

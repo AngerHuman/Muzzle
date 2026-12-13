@@ -9,8 +9,8 @@ import {
   restoreStubs,
   StubWebSocket,
 } from "../../test/stub-websocket";
-import type { ExclaveRecord, OpLogEntry } from "../shared/types";
-import { LogsPage } from "./LogsPage";
+import type { ExclaveRecord, OpLogEntry, SudoRequestRecord } from "../shared/types";
+import { LogsPage, logCategory } from "./LogsPage";
 
 const realFetch = globalThis.fetch;
 
@@ -63,6 +63,43 @@ const LOGS: OpLogEntry[] = [
   }),
 ];
 
+/** A complete approved-and-reported sudo record; a test overrides its fields. */
+function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRecord {
+  return {
+    id: "sreq_01",
+    exclaveId: "ex_2",
+    sessionId: "sess-1",
+    hostId: "host-prod-01",
+    callerUid: 1000,
+    profile: "default",
+    command: "systemctl",
+    execPath: "/usr/bin/systemctl",
+    binarySha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    argsCount: 2,
+    argsPreview: "restart nginx",
+    args: ["restart", "nginx"],
+    cwd: "/srv/app",
+    reason: "Reload nginx after cert update",
+    status: "approved",
+    timeoutMs: 30_000,
+    jti: "jti_01",
+    grantExpiresAt: "2026-12-12T10:00:30.000Z",
+    exitCode: 0,
+    signal: null,
+    durationMs: 84,
+    stdoutBytes: 64,
+    stderrBytes: 0,
+    truncated: false,
+    outputSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    createdAt: "2026-12-12T09:59:00.000Z",
+    reportedAt: "2026-12-12T09:59:00.084Z",
+    ...overrides,
+  };
+}
+
+/** The sudo history the stub serves on `GET /api/sudo/requests`. */
+const SUDO_ROWS: SudoRequestRecord[] = [sudoRequest()];
+
 function entry(id: number, overrides: Partial<OpLogEntry> = {}): OpLogEntry {
   return opLogEntry({
     id,
@@ -76,6 +113,8 @@ function entry(id: number, overrides: Partial<OpLogEntry> = {}): OpLogEntry {
 
 interface LogsStub {
   calls: URL[];
+  /** Every `GET /api/sudo/requests` the page made (only from the Sudo tab). */
+  sudoCalls: URL[];
   /** Replace the backing rows for subsequent reads. */
   setRows(rows: OpLogEntry[]): void;
   /** Make the next `/api/logs` read fail with this status/body. */
@@ -85,9 +124,10 @@ interface LogsStub {
 }
 
 /**
- * REST stub for `GET /api/logs`: filters, applies the exclusive cursor and
- * the limit exactly like the server (a returned row count over the page size
- * is how the client learns about `hasMore`).
+ * REST stub for `GET /api/logs` and `GET /api/sudo/requests`: filters,
+ * applies the exclusive cursor and the limit exactly like the server (a
+ * returned row count over the page size is how the client learns about
+ * `hasMore`). The sudo endpoint answers a single page (`nextBefore: null`).
  */
 function stubLogs(initial: OpLogEntry[] = LOGS): LogsStub {
   let rows = initial;
@@ -95,9 +135,23 @@ function stubLogs(initial: OpLogEntry[] = LOGS): LogsStub {
   let held: Promise<void> | null = null;
   let release: (() => void) | null = null;
   const calls: URL[] = [];
+  const sudoCalls: URL[] = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/sudo/requests") {
+      sudoCalls.push(url);
+      if (held) await held;
+      const exclaveId = url.searchParams.get("exclaveId");
+      const status = url.searchParams.get("status");
+      const limit = Number(url.searchParams.get("limit") ?? "200");
+      const filtered = SUDO_ROWS.filter((row) =>
+        exclaveId === null ? true : row.exclaveId === exclaveId,
+      )
+        .filter((row) => (status === null ? true : row.status === status))
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      return json({ requests: filtered.slice(0, limit), nextBefore: null });
+    }
     calls.push(url);
     if (url.pathname !== "/api/logs") return json({ error: "not found" }, 404);
     if (held) await held;
@@ -122,6 +176,7 @@ function stubLogs(initial: OpLogEntry[] = LOGS): LogsStub {
 
   return {
     calls,
+    sudoCalls,
     setRows(next) {
       rows = next;
     },
@@ -240,6 +295,12 @@ function logsCalls(stub: LogsStub): URL[] {
   return stub.calls.filter((url) => url.pathname === "/api/logs");
 }
 
+function tabButton(container: HTMLElement, id: string): HTMLButtonElement {
+  const button = container.querySelector<HTMLButtonElement>(`#${id}`);
+  if (!button) throw new Error(`no tab #${id}`);
+  return button;
+}
+
 /** Unmounts the page while the provider (and its socket) stays mounted. */
 function HideableLogs() {
   const [shown, setShown] = useState(true);
@@ -252,6 +313,29 @@ function HideableLogs() {
     </>
   );
 }
+
+describe("logCategory", () => {
+  test("maps the secrets.* prefix to secrets", () => {
+    expect(logCategory("secrets.list")).toBe("secrets");
+    expect(logCategory("secrets.get")).toBe("secrets");
+    expect(logCategory("secrets.inject")).toBe("secrets");
+  });
+
+  test("maps the sudo.* prefix to sudo", () => {
+    expect(logCategory("sudo.request")).toBe("sudo");
+    expect(logCategory("sudo.status")).toBe("sudo");
+    expect(logCategory("sudo.report")).toBe("sudo");
+  });
+
+  test("null, empty and foreign methods are other", () => {
+    expect(logCategory(null)).toBe("other");
+    expect(logCategory(undefined)).toBe("other");
+    expect(logCategory("")).toBe("other");
+    expect(logCategory("secrets")).toBe("other");
+    expect(logCategory("sudo")).toBe("other");
+    expect(logCategory("exclave.connected")).toBe("other");
+  });
+});
 
 describe("LogsPage", () => {
   test("renders rows with exclave, method, params and outcome", async () => {
@@ -282,6 +366,58 @@ describe("LogsPage", () => {
     expect(rowKeys(container)[1]).toBe("—");
     // secrets.list carries no key at all.
     expect(rowKeys(container)[2]).toBe("—");
+  });
+
+  test("a secrets row gets the secrets stripe, the Secret badge and the key badge", async () => {
+    stubLogs([entry(1, { method: "secrets.get", params: '{"key":"worker_pass"}' })]);
+    const container = await openPage();
+
+    const row = container.querySelector(".logs-table tbody tr");
+    expect(row?.classList.contains("log-row--secrets")).toBe(true);
+    expect(row?.querySelector(".log-kind--secrets")?.textContent).toBe("Secret");
+    expect(rowKeys(container)[0]).toBe("worker_pass");
+  });
+
+  test("a sudo.request row gets the sudo stripe, the Sudo badge and the command badge", async () => {
+    stubLogs([entry(1, { method: "sudo.request", params: '{"command":"uname","args":["-a"]}' })]);
+    const container = await openPage();
+
+    const row = container.querySelector(".logs-table tbody tr");
+    expect(row?.classList.contains("log-row--sudo")).toBe(true);
+    expect(row?.querySelector(".log-kind--sudo")?.textContent).toBe("Sudo");
+
+    const badge = row?.querySelector(".col-key .token-badge");
+    expect(badge?.textContent).toBe("uname");
+    // The shield icon: its first path is the shield outline, not the key glyph.
+    expect(row?.querySelector(".col-key .token-badge svg path")?.getAttribute("d")).toContain(
+      "M12 3",
+    );
+  });
+
+  test("sudo.status and sudo.report carry the Sudo badge but no command", async () => {
+    stubLogs([
+      entry(2, { method: "sudo.report", params: '{"exitCode":0}' }),
+      entry(1, { method: "sudo.status" }),
+    ]);
+    const container = await openPage();
+
+    const rows = Array.from(container.querySelectorAll(".logs-table tbody tr"));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.classList.contains("log-row--sudo")).toBe(true);
+      expect(row.querySelector(".log-kind--sudo")?.textContent).toBe("Sudo");
+    }
+    expect(rowKeys(container)).toEqual(["—", "—"]);
+  });
+
+  test("a method outside the vocabulary stays neutral: no badge, no stripe", async () => {
+    stubLogs([entry(1, { method: "future.op" })]);
+    const container = await openPage();
+
+    const row = container.querySelector(".logs-table tbody tr");
+    expect(row?.querySelector(".log-kind")).toBeNull();
+    expect(row?.classList.contains("log-row--secrets")).toBe(false);
+    expect(row?.classList.contains("log-row--sudo")).toBe(false);
   });
 
   test("the clipped-payload regex rescues a key that survived the cut", async () => {
@@ -628,6 +764,9 @@ describe("LogsPage", () => {
       "secrets.list",
       "secrets.get",
       "secrets.inject",
+      "sudo.request",
+      "sudo.status",
+      "sudo.report",
     ]);
   });
 
@@ -771,4 +910,137 @@ describe("LogsPage", () => {
     );
     expect(loadOlder).toBeUndefined();
   }, 20_000);
+
+  // --- Ops | Sudo tabs ------------------------------------------------------
+
+  test("Ops is the default tab and the sudo panel never mounts", async () => {
+    const stub = stubLogs();
+    const container = await openPage();
+
+    expect(tabButton(container, "logs-tab-ops").getAttribute("aria-selected")).toBe("true");
+    expect(tabButton(container, "logs-tab-sudo").getAttribute("aria-selected")).toBe("false");
+    expect(container.querySelector("#logs-panel-sudo")).toBeNull();
+    expect(container.querySelector("#logs-panel-ops")?.hasAttribute("hidden")).toBe(false);
+    expect(container.textContent).not.toContain("Sudo requests");
+    // Lazy: nothing reads the sudo history until its tab is active.
+    expect(stub.sudoCalls).toHaveLength(0);
+  });
+
+  test("the Sudo tab lazily mounts the panel and reads its history", async () => {
+    const stub = stubLogs();
+    const container = await openPage();
+
+    interact(() => tabButton(container, "logs-tab-sudo").click());
+    await settle();
+
+    expect(tabButton(container, "logs-tab-sudo").getAttribute("aria-selected")).toBe("true");
+    const panel = container.querySelector("#logs-panel-sudo");
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain("Sudo requests");
+    expect(panel?.textContent).toContain("systemctl");
+    const call = stub.sudoCalls[0];
+    expect(call?.pathname).toBe("/api/sudo/requests");
+    expect(call?.searchParams.get("limit")).toBe("200");
+
+    // Ops stays mounted, hidden: the loaded rows survive the switch.
+    const opsPanel = container.querySelector("#logs-panel-ops");
+    expect(opsPanel?.hasAttribute("hidden")).toBe(true);
+    expect(opsPanel?.querySelector(".logs-table tbody tr")).not.toBeNull();
+  });
+
+  test("ArrowRight and ArrowLeft switch tabs and move the focus", async () => {
+    stubLogs();
+    const container = await openPage();
+    const opsTab = tabButton(container, "logs-tab-ops");
+    const sudoTab = tabButton(container, "logs-tab-sudo");
+
+    interact(() => {
+      opsTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    await settle();
+    expect(sudoTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(sudoTab);
+
+    interact(() => {
+      sudoTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    await settle();
+    expect(opsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(opsTab);
+  });
+
+  test("the tabs rove: only the active one is tabbable and names a panel", async () => {
+    stubLogs();
+    const container = await openPage();
+    const opsTab = tabButton(container, "logs-tab-ops");
+    const sudoTab = tabButton(container, "logs-tab-sudo");
+
+    // Ops is active: it is the only tab in the tab order, and only it carries
+    // aria-controls — the inactive Sudo tab's would dangle over a panel that
+    // is not even mounted.
+    expect(opsTab.tabIndex).toBe(0);
+    expect(sudoTab.tabIndex).toBe(-1);
+    expect(opsTab.getAttribute("aria-controls")).toBe("logs-panel-ops");
+    expect(sudoTab.getAttribute("aria-controls")).toBeNull();
+
+    interact(() => sudoTab.click());
+    await settle();
+
+    expect(sudoTab.tabIndex).toBe(0);
+    expect(opsTab.tabIndex).toBe(-1);
+    expect(sudoTab.getAttribute("aria-controls")).toBe("logs-panel-sudo");
+    expect(opsTab.getAttribute("aria-controls")).toBeNull();
+
+    // The roving order follows the arrow keys: the focused tab is the tabbable
+    // one, so Tab lands on the selection, not on a dead neighbour.
+    interact(() => {
+      sudoTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    await settle();
+    expect(opsTab.tabIndex).toBe(0);
+    expect(document.activeElement).toBe(opsTab);
+  });
+
+  test("Refresh on the Sudo tab re-reads sudo requests, not the ops log", async () => {
+    const stub = stubLogs();
+    const container = await openPage();
+
+    interact(() => tabButton(container, "logs-tab-sudo").click());
+    await settle();
+    const sudoBefore = stub.sudoCalls.length;
+    const logsBefore = logsCalls(stub).length;
+    expect(sudoBefore).toBe(1);
+
+    clickButton(container, "Refresh");
+    await settle();
+
+    // The shared Refresh button follows the active tab.
+    expect(stub.sudoCalls.length).toBe(sudoBefore + 1);
+    expect(logsCalls(stub).length).toBe(logsBefore);
+  });
+
+  test("View exclave ops returns to the Ops tab filtered to that exclave", async () => {
+    const stub = stubLogs();
+    const container = await openPage();
+
+    interact(() => tabButton(container, "logs-tab-sudo").click());
+    await settle();
+    clickButton(container, "Details");
+    await settle();
+
+    // The detail dialog is portaled to the body, not the page container.
+    const viewOps = Array.from<HTMLButtonElement>(
+      document.querySelectorAll(".dialog__actions button"),
+    ).find((el) => el.textContent?.includes("View exclave ops"));
+    expect(viewOps).toBeDefined();
+    interact(() => viewOps?.click());
+    await settle();
+
+    expect(tabButton(container, "logs-tab-ops").getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("#logs-panel-sudo")).toBeNull();
+    // The cross-link rides a fresh ops read filtered to the request's exclave.
+    expect(logsCalls(stub).at(-1)?.searchParams.get("exclaveId")).toBe("ex_2");
+    const exclaveSelect = container.querySelectorAll("select")[0] as HTMLSelectElement;
+    expect(exclaveSelect.value).toBe("ex_2");
+  });
 });

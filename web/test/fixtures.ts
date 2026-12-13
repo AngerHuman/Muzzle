@@ -1,5 +1,11 @@
 import { act } from "react";
-import type { ExclaveRecord, ExclaveSession, OpLogEntry } from "../src/shared/types";
+import type {
+  ExclavePosture,
+  ExclaveRecord,
+  ExclaveSession,
+  ExclaveSudoState,
+  OpLogEntry,
+} from "../src/shared/types";
 
 /**
  * Shared test records. Every factory returns a complete wire record — a test
@@ -58,6 +64,36 @@ export function opLogEntry(overrides: Partial<OpLogEntry> = {}): OpLogEntry {
     errorCode: null,
     durationMs: 4,
     sourceId: null,
+    ...overrides,
+  };
+}
+
+/** A linux host posture that passes `canPostureElevate` (the sudo-ready shape). */
+export function posture(overrides: Partial<ExclavePosture> = {}): ExclavePosture {
+  return {
+    os: "linux",
+    arch: "x64",
+    executor: {
+      available: true,
+      version: "1.0.0",
+      hostId: "host_test_0001",
+      policyHash: "a".repeat(64),
+      pinnedGrantKids: ["a1b2c3d4e5f60708"],
+      callerUid: 1000,
+    },
+    ...overrides,
+  };
+}
+
+/** An enabled `always`-policy sudo gate on top of the sudo-ready posture. */
+export function sudoState(overrides: Partial<ExclaveSudoState> = {}): ExclaveSudoState {
+  return {
+    enabled: true,
+    policy: "always",
+    allowedBins: ["uname"],
+    leaseExpiresAt: null,
+    posture: posture(),
+    lastPostureAt: "2026-01-01T00:00:00.000Z",
     ...overrides,
   };
 }

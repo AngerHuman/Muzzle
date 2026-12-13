@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
+import { updateExclavePosture } from "../src/features/exclaves/repository";
 
 const dirs: string[] = [];
 
@@ -485,6 +486,301 @@ describe("default modes and binding bookkeeping migration", () => {
       ).toEqual({ default_inject: 1 });
     } finally {
       again.close();
+    }
+  });
+});
+
+describe("exclave posture columns migration", () => {
+  /** Rewrites the current schema back to the pre-posture state. */
+  function dropPostureColumns(path: string): void {
+    const raw = new Database(path);
+    raw.exec("ALTER TABLE exclaves DROP COLUMN last_posture_json;");
+    raw.exec("ALTER TABLE exclaves DROP COLUMN last_posture_at;");
+    raw.close();
+  }
+
+  test("adds both posture columns as NULL for a database created before them, idempotently", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    dropPostureColumns(path);
+
+    const db = openDatabase(path);
+    try {
+      const cols = columns(db, "exclaves");
+      expect(cols).toContain("last_posture_json");
+      expect(cols).toContain("last_posture_at");
+      expect(
+        db
+          .query("SELECT last_posture_json, last_posture_at FROM exclaves WHERE id = 'cl_abc'")
+          .get(),
+      ).toEqual({ last_posture_json: null, last_posture_at: null });
+    } finally {
+      db.close();
+    }
+
+    // Second start: the columns exist exactly once and the rows are untouched.
+    const again = openDatabase(path);
+    try {
+      const cols = columns(again, "exclaves");
+      expect(cols.filter((name) => name === "last_posture_json")).toEqual(["last_posture_json"]);
+      expect(cols.filter((name) => name === "last_posture_at")).toEqual(["last_posture_at"]);
+      expect(
+        again
+          .query("SELECT last_posture_json, last_posture_at FROM exclaves WHERE id = 'cl_abc'")
+          .get(),
+      ).toEqual({ last_posture_json: null, last_posture_at: null });
+    } finally {
+      again.close();
+    }
+  });
+
+  test("updateExclavePosture persists the JSON and timestamp; unknown id is a no-op", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    try {
+      db.exec(`
+        INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at)
+        VALUES ('cl_abc', 'laptop', 'hash-1', 'ag_live_x', 'http://host:8081', '/app', '2026-01-01');
+      `);
+
+      updateExclavePosture(db, "cl_abc", '{"os":"linux"}', "2026-01-02T03:04:05.000Z");
+      expect(
+        db
+          .query("SELECT last_posture_json, last_posture_at FROM exclaves WHERE id = 'cl_abc'")
+          .get(),
+      ).toEqual({
+        last_posture_json: '{"os":"linux"}',
+        last_posture_at: "2026-01-02T03:04:05.000Z",
+      });
+
+      // An unknown id matches zero rows: no error, no row created, nothing moved.
+      updateExclavePosture(db, "cl_missing", '{"os":"windows"}', "2026-01-03T00:00:00.000Z");
+      expect((db.query("SELECT COUNT(*) AS n FROM exclaves").get() as { n: number }).n).toBe(1);
+      expect(db.query("SELECT last_posture_at FROM exclaves WHERE id = 'cl_abc'").get()).toEqual({
+        last_posture_at: "2026-01-02T03:04:05.000Z",
+      });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("sudo gate schema migration", () => {
+  /** Rewrites the current schema back to the pre-sudo state. */
+  function dropSudoColumns(path: string): void {
+    const raw = new Database(path);
+    raw.exec(`
+      DROP TABLE IF EXISTS sudo_requests;
+      ALTER TABLE exclaves DROP COLUMN sudo_enabled;
+      ALTER TABLE exclaves DROP COLUMN sudo_policy;
+      ALTER TABLE exclaves DROP COLUMN sudo_allowed_bins;
+      ALTER TABLE exclaves DROP COLUMN sudo_lease_expires_at;
+    `);
+    raw.close();
+  }
+
+  /** Inserts one `sudo_requests` row; every override replaces a default column. */
+  function insertSudoRequest(
+    db: Database,
+    overrides: Partial<Record<string, string | number | null>> = {},
+  ): void {
+    const row: Record<string, string | number | null> = {
+      id: "sr_1",
+      exclave_id: "cl_abc",
+      host_id: "host-1",
+      caller_uid: 1000,
+      command: "systemctl",
+      exec_path: "/usr/bin/systemctl",
+      binary_sha256: "ab".repeat(32),
+      cwd: "/home/operator",
+      reason: "restart the service",
+      status: "approved",
+      timeout_ms: 60_000,
+      created_at: "2026-01-01T00:00:00.000Z",
+      ...overrides,
+    };
+    const names = Object.keys(row);
+    db.query(
+      `INSERT INTO sudo_requests (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`,
+    ).run(...Object.values(row));
+  }
+
+  function sudoRequestIndexes(db: Database): string[] {
+    return (
+      db
+        .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sudo_requests'")
+        .all() as { name: string }[]
+    ).map((row) => row.name);
+  }
+
+  test("adds fail-closed sudo defaults for existing exclaves, idempotently", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    dropSudoColumns(path);
+
+    const db = openDatabase(path);
+    try {
+      const cols = columns(db, "exclaves");
+      expect(cols).toContain("sudo_enabled");
+      expect(cols).toContain("sudo_policy");
+      expect(cols).toContain("sudo_allowed_bins");
+      expect(cols).toContain("sudo_lease_expires_at");
+
+      // The pre-existing exclave fails closed: sudo off, `always` policy,
+      // deny-all bins, no lease.
+      expect(
+        db
+          .query(
+            `SELECT sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at
+             FROM exclaves WHERE id = 'cl_abc'`,
+          )
+          .get(),
+      ).toEqual({
+        sudo_enabled: 0,
+        sudo_policy: "always",
+        sudo_allowed_bins: "[]",
+        sudo_lease_expires_at: null,
+      });
+
+      // The audit table comes with the schema.
+      expect(
+        db
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sudo_requests'")
+          .get(),
+      ).toEqual({ name: "sudo_requests" });
+    } finally {
+      db.close();
+    }
+
+    // Second start: every column exists exactly once and the rows are untouched.
+    const again = openDatabase(path);
+    try {
+      const cols = columns(again, "exclaves");
+      for (const name of [
+        "sudo_enabled",
+        "sudo_policy",
+        "sudo_allowed_bins",
+        "sudo_lease_expires_at",
+      ]) {
+        expect(cols.filter((entry) => entry === name)).toEqual([name]);
+      }
+      expect(
+        again
+          .query(
+            `SELECT sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at
+             FROM exclaves WHERE id = 'cl_abc'`,
+          )
+          .get(),
+      ).toEqual({
+        sudo_enabled: 0,
+        sudo_policy: "always",
+        sudo_allowed_bins: "[]",
+        sudo_lease_expires_at: null,
+      });
+    } finally {
+      again.close();
+    }
+  });
+
+  test("a fresh database carries the sudo columns, the audit table and its indexes", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    try {
+      const cols = columns(db, "exclaves");
+      expect(cols).toContain("sudo_enabled");
+      expect(cols).toContain("sudo_lease_expires_at");
+      expect(
+        db
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sudo_requests'")
+          .get(),
+      ).toEqual({ name: "sudo_requests" });
+      expect(sudoRequestIndexes(db)).toEqual(
+        expect.arrayContaining([
+          "idx_sudo_requests_exclave",
+          "idx_sudo_requests_status",
+          "idx_sudo_requests_created",
+          "idx_sudo_requests_grant_exp",
+          "idx_sudo_requests_idempotency",
+        ]),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  test("recreates the created_at index on a database that predates it", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    // A pre-index database: the schema is additive, so the next open recreates
+    // the index from SCHEMA and the rows are untouched.
+    db.exec("DROP INDEX idx_sudo_requests_created;");
+    insertSudoRequest(db, { id: "sr_created" });
+    db.close();
+
+    const again = openDatabase(path);
+    try {
+      const indexes = sudoRequestIndexes(again);
+      expect(indexes.filter((name) => name === "idx_sudo_requests_created")).toEqual([
+        "idx_sudo_requests_created",
+      ]);
+      expect(
+        (again.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n,
+      ).toBe(1);
+      // And the listing/prune order it serves is index-backed.
+      const plan = again
+        .query("EXPLAIN QUERY PLAN SELECT id FROM sudo_requests ORDER BY created_at DESC, id DESC")
+        .all() as { detail: string }[];
+      expect(plan[0]?.detail).toContain("idx_sudo_requests_created");
+    } finally {
+      again.close();
+    }
+  });
+
+  test("sudo_requests enforces jti uniqueness, the idempotency scope and the caller_uid check", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    try {
+      insertSudoRequest(db, { id: "sr_1", jti: "jti-1", idempotency_key: "idem-1" });
+
+      // One-shot grants: a second row may not reuse a jti.
+      expect(() => insertSudoRequest(db, { id: "sr_2", jti: "jti-1" })).toThrow(/UNIQUE/i);
+
+      // Idempotency is scoped to the exclave: the same key under another exclave
+      // is a different request, and a missing key repeats freely.
+      insertSudoRequest(db, { id: "sr_2", exclave_id: "cl_other", idempotency_key: "idem-1" });
+      insertSudoRequest(db, { id: "sr_3" });
+      insertSudoRequest(db, { id: "sr_4" });
+      expect(() =>
+        insertSudoRequest(db, { id: "sr_5", exclave_id: "cl_abc", idempotency_key: "idem-1" }),
+      ).toThrow(/UNIQUE/i);
+
+      // A sudo call never widens an already-root invocation.
+      expect(() => insertSudoRequest(db, { id: "sr_6", caller_uid: 0 })).toThrow(/CHECK/i);
+      expect(() => insertSudoRequest(db, { id: "sr_7", caller_uid: -1 })).toThrow(/CHECK/i);
+      expect(() => insertSudoRequest(db, { id: "sr_8", status: "zombie" })).toThrow(/CHECK/i);
+
+      expect((db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n).toBe(
+        4,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  test("sudo_requests outlives a hard-deleted exclave (no foreign key)", () => {
+    const path = tempDbPath();
+    const db = openDatabase(path);
+    try {
+      insertSudoRequest(db, { id: "sr_1", exclave_id: "cl_abc" });
+      // An exclave id this table never saw is fine: the audit is not bound to it.
+      insertSudoRequest(db, { id: "sr_2", exclave_id: "cl_never_existed" });
+
+      db.exec("DELETE FROM exclaves WHERE id = 'cl_abc'");
+      expect((db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n).toBe(
+        2,
+      );
+    } finally {
+      db.close();
     }
   });
 });

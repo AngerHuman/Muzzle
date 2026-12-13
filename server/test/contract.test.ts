@@ -497,8 +497,14 @@ describe("Ops v1 contract completeness", () => {
     return createSecretsOpsHandler(ctx.instance.db, ctx.instance.config).describe();
   }
 
+  // The vault handler advertises only what it dispatches. The sudo methods
+  // ride the shared catalog but join the wire capabilities with
+  // composeExclaveOps (phase 1, step 1.5) and their vectors with
+  // contract/sudo-v2.json (step 1.6).
+  const SECRETS_METHODS = OPS_METHOD_NAMES.filter((name) => name.startsWith("secrets."));
+
   test("the exported catalog matches the advertised capabilities", () => {
-    expect(descriptor().capabilities).toEqual([...OPS_METHOD_NAMES]);
+    expect(descriptor().capabilities).toEqual([...SECRETS_METHODS]);
   });
 
   test("every advertised capability has at least one vector", () => {

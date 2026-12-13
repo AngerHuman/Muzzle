@@ -1,3 +1,4 @@
+import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 
@@ -18,6 +19,8 @@ export interface Config {
   serverCert: string;
   /** All trusted server certs (PEM); any fingerprint256 match is accepted (rotation: [current, next]). */
   serverCerts: string[];
+  /** Unix socket of the host root executor; the agent never runs commands itself. */
+  execdSocketPath: string;
 }
 
 export interface ConfigInput {
@@ -27,6 +30,7 @@ export interface ConfigInput {
   clientKey?: string;
   serverCert?: string;
   serverCerts?: string[];
+  execdSocketPath?: string;
 }
 
 /** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
@@ -95,5 +99,12 @@ export function getConfig(input: ConfigInput = {}): Config {
         ? serverCertsInput
         : [serverCert, ...serverCertsInput];
 
-  return { baseUrl, tcpPort, clientCert, clientKey, serverCert, serverCerts };
+  // An explicit input wins; the env value is trimmed and an empty-after-trim
+  // env reads as unset, so a stray `MUZZLE_EXECD_SOCKET=""` cannot point the
+  // client at an empty path.
+  const execdSocketFromEnv = process.env.MUZZLE_EXECD_SOCKET?.trim();
+  const execdSocketPath =
+    input.execdSocketPath ?? (execdSocketFromEnv ? execdSocketFromEnv : DEFAULT_EXECD_SOCKET_PATH);
+
+  return { baseUrl, tcpPort, clientCert, clientKey, serverCert, serverCerts, execdSocketPath };
 }

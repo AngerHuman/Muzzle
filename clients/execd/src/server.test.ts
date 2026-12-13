@@ -1,0 +1,721 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect, createServer, Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type ExecdExecResult,
+  type ExecdPrepareResult,
+  type ExecdRequest,
+} from "@muzzle/protocol/execd";
+import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import type { AuditEntry } from "./audit";
+import type { ExecdConfig, GrantKeySet } from "./config";
+import type { LoadedPolicy } from "./policy";
+import { RunnerError } from "./runner";
+import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
+
+/**
+ * The UDS server is tested against a stub executor: peer credentials, frame
+ * framing, routing and error mapping are this file's contract; the spawn
+ * pipeline has its own suite in `runner.test.ts`. Both real halves meet in
+ * `clients/basic`'s Phase 3 integration.
+ */
+
+const linux = process.platform === "linux";
+const uid = process.getuid?.() ?? -1;
+const dirs: string[] = [];
+const servers: ExecdServer[] = [];
+const sockets: Socket[] = [];
+
+afterEach(async () => {
+  for (const socket of sockets.splice(0)) socket.destroy();
+  for (const server of servers.splice(0)) await server.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempSocket(): string {
+  const dir = mkdtempSync(join(tmpdir(), "muzzle-execd-server-"));
+  dirs.push(dir);
+  return join(dir, "exec.sock");
+}
+
+function config(overrides: Partial<ExecdConfig> = {}): ExecdConfig {
+  return {
+    v: 1,
+    hostId: "host_test_0001",
+    socketPath: "/run/muzzle/exec.sock",
+    socketGroup: "muzzle-sudo",
+    jtiDbPath: "/var/lib/muzzle-execd/jti.db",
+    allowedUids: [uid],
+    maxGrantTtlSec: 60,
+    clockSkewSec: 5,
+    maxConcurrentExecs: 2,
+    maxConcurrentPerUid: 1,
+    maxTimeoutMs: 10_000,
+    maxOutputBytes: 65_536,
+    useSystemdScope: false,
+    ...overrides,
+  };
+}
+
+function keys(): GrantKeySet {
+  return { keys: [], byKid: new Map() };
+}
+
+function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
+  return {
+    policyHash: "a".repeat(64),
+    allowedExclaves: [],
+    profiles: [],
+    error: null,
+    ...overrides,
+  };
+}
+
+const PREPARE_RESULT: ExecdPrepareResult = {
+  hostId: "host_test_0001",
+  callerUid: 1000,
+  profile: "echo",
+  command: "echo",
+  execPath: "/bin/echo",
+  binarySha256: "ab".repeat(32),
+  argv: ["hi"],
+  cwd: "/",
+  maxTimeoutMs: 10_000,
+  maxOutputBytes: 65_536,
+};
+
+const EXEC_RESULT: ExecdExecResult = {
+  jti: "jti-1",
+  requestId: "sr_1",
+  exitCode: 0,
+  signal: null,
+  durationMs: 1,
+  stdout: "hi\n",
+  stderr: "",
+  stdoutBytes: 3,
+  stderrBytes: 0,
+  stdoutTruncated: false,
+  stderrTruncated: false,
+  outputSha256: "cd".repeat(32),
+};
+
+interface StubState {
+  prepareCalls: { request: unknown; callerUid: number }[];
+  execCalls: { envelope: SudoGrantEnvelope; caller: { uid: number; pid?: number } }[];
+  cancelCalls: { jti: string; callerUid: number }[];
+  shutdowns: number;
+}
+
+class StubExecutor implements ExecdExecutorPort {
+  readonly state: StubState = {
+    prepareCalls: [],
+    execCalls: [],
+    cancelCalls: [],
+    shutdowns: 0,
+  };
+  inFlight = 0;
+
+  async prepare(
+    request: { command: string; args?: string[]; cwd?: string; profile?: string },
+    callerUid: number,
+  ): Promise<ExecdPrepareResult> {
+    this.state.prepareCalls.push({ request, callerUid });
+    if (request.command === "denied") {
+      throw new RunnerError("policy_denied", "no profile", { reason: "profile" });
+    }
+    return PREPARE_RESULT;
+  }
+
+  async exec(
+    envelope: SudoGrantEnvelope,
+    caller: { uid: number; pid?: number },
+  ): Promise<ExecdExecResult> {
+    this.state.execCalls.push({ envelope, caller });
+    if (envelope.payloadB64 === "replayed") {
+      throw new RunnerError("grant_replayed", "grant already spent");
+    }
+    return EXEC_RESULT;
+  }
+
+  cancel(jti: string, callerUid: number): boolean {
+    this.state.cancelCalls.push({ jti, callerUid });
+    return jti === "jti-1" && callerUid === uid;
+  }
+
+  async shutdown(): Promise<void> {
+    this.state.shutdowns += 1;
+  }
+}
+
+async function start(): Promise<{
+  server: ExecdServer;
+  executor: StubExecutor;
+  socketPath: string;
+}> {
+  const socketPath = tempSocket();
+  const executor = new StubExecutor();
+  const server = await startExecdServer(
+    {
+      config: config(),
+      keys: () => keys(),
+      policy: () => policy(),
+      executor,
+      audit: { write: () => {} },
+      socketPath,
+    },
+    {
+      skipSocketOwnership: true,
+    },
+  );
+  servers.push(server);
+  return { server, executor, socketPath };
+}
+
+function open(socketPath: string): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(socketPath);
+    sockets.push(socket);
+    socket.once("connect", () => resolve(socket));
+    socket.once("error", reject);
+  });
+}
+
+/** Sends one NDJSON request and resolves with the first parsed response line. */
+function request(
+  socket: Socket,
+  body: ExecdRequest | string,
+): Promise<{ frame: Record<string, unknown>; raw: string }> {
+  const line = typeof body === "string" ? body : `${JSON.stringify(body)}\n`;
+  return new Promise((resolve, reject) => {
+    let buffer = "";
+    const onData = (chunk: Buffer): void => {
+      buffer += chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) return;
+      const raw = buffer.slice(0, newline);
+      socket.off("data", onData);
+      resolve({ frame: JSON.parse(raw), raw });
+    };
+    socket.on("data", onData);
+    socket.once("error", reject);
+    socket.write(line);
+  });
+}
+
+describe("execd UDS server", () => {
+  test("answers probe with the host posture and the connected uid", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, { id: 1, op: "probe", params: {} });
+    expect(frame).toMatchObject({
+      id: 1,
+      ok: true,
+      result: {
+        available: true,
+        version: "1.0.0",
+        hostId: "host_test_0001",
+        policyHash: "a".repeat(64),
+        pinnedGrantKids: [],
+        callerUid: uid,
+      },
+    });
+  });
+
+  test("routes prepare and maps a RunnerError to its UDS code", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+
+    const ok = await request(socket, {
+      id: 2,
+      op: "prepare",
+      params: { command: "echo", args: ["hi"] },
+    });
+    expect(ok.frame).toMatchObject({ id: 2, ok: true, result: PREPARE_RESULT });
+    expect(executor.state.prepareCalls[0]?.callerUid).toBe(uid);
+
+    const denied = await request(socket, {
+      id: 3,
+      op: "prepare",
+      params: { command: "denied" },
+    });
+    expect(denied.frame).toMatchObject({
+      id: 3,
+      ok: false,
+      code: "policy_denied",
+      retryable: false,
+      details: { reason: "profile" },
+    });
+  });
+
+  test("routes exec with the peer uid and pid", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+    const envelope: SudoGrantEnvelope = { payloadB64: "abc", sigB64: "def" };
+    const { frame } = await request(socket, {
+      id: 4,
+      op: "exec",
+      params: { grant: envelope },
+    });
+    expect(frame).toMatchObject({ id: 4, ok: true, result: EXEC_RESULT });
+    expect(executor.state.execCalls[0]?.caller.uid).toBe(uid);
+    expect(executor.state.execCalls[0]?.caller.pid).toBe(process.pid);
+
+    const replayed = await request(socket, {
+      id: 5,
+      op: "exec",
+      params: { grant: { payloadB64: "replayed", sigB64: "def" } },
+    });
+    expect(replayed.frame).toMatchObject({ id: 5, ok: false, code: "grant_replayed" });
+  });
+
+  test("routes cancel and keeps the peer uid", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, {
+      id: 6,
+      op: "cancel",
+      params: { jti: "jti-1" },
+    });
+    expect(frame).toMatchObject({ id: 6, ok: true, result: { cancelled: true } });
+    expect(executor.state.cancelCalls[0]).toEqual({ jti: "jti-1", callerUid: uid });
+  });
+
+  test("rejects malformed frames without dropping the connection", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+
+    const bad = await request(socket, "{\n");
+    expect(bad.frame).toMatchObject({ ok: false, code: "bad_request", retryable: false });
+
+    const unknownOp = await request(socket, {
+      id: 8,
+      op: "nope" as never,
+      params: {},
+    });
+    expect(unknownOp.frame).toMatchObject({ id: 8, ok: false, code: "bad_request" });
+
+    const probe = await request(socket, { id: 9, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 9, ok: true });
+  });
+
+  test("refuses an oversized request line with a bad_request frame, then closes", async () => {
+    if (!linux) return;
+    const { server, socketPath } = await start();
+    const socket = await open(socketPath);
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    const response = request(socket, `${"x".repeat(70 * 1024)}\n`);
+    // The frame must ARRIVE as parseable NDJSON before the close: a bare
+    // `destroy()` after `write()` can drop it (the P1 this pins), leaving the
+    // client with a bare close/ECONNRESET instead of the refusal.
+    const { frame, raw } = await response;
+    expect(raw.length).toBeGreaterThan(0);
+    expect(frame).toMatchObject({
+      id: 0,
+      ok: false,
+      code: "bad_request",
+      retryable: false,
+      message: expect.stringContaining("64 KiB"),
+    });
+    await closed;
+    // The dead connection is detached when it failed, not left to linger in
+    // `connections` behind a close event that already fired.
+    for (let i = 0; i < 50 && server.connectionCount > 0; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(0);
+  });
+
+  test("close() resolves while an oversize-failed connection cannot flush", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // Two 1 MiB responses saturate the send buffer while the client reads
+    // nothing, so the refusal frame's `end()` stalls mid-flush. Pre-fix the
+    // oversize-failed connection was detached BEFORE the flush, so
+    // `close()` — which only destroys the tracked connections — hung on
+    // `net.close()` waiting for a socket nobody tracked (F13).
+    const executor: ExecdExecutorPort = {
+      prepare: async () => ({ ...PREPARE_RESULT, blob: "x".repeat(1024 * 1024) }),
+      exec: async () => EXEC_RESULT,
+      cancel: () => false,
+      shutdown: async () => {},
+      inFlight: 0,
+    };
+    const server = await startExecdServer(
+      {
+        config: config(),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor,
+        audit: { write: () => {} },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+      },
+    );
+    servers.push(server);
+    const socket = await open(socketPath);
+    socket.on("error", () => {});
+    socket.pause(); // never read: the queued flush can never complete
+    const probe = (id: number): string =>
+      `${JSON.stringify({ id, op: "prepare", params: { command: "echo" } })}\n`;
+    socket.write(probe(1) + probe(2));
+    await Bun.sleep(100);
+    socket.write(`${"x".repeat(70 * 1024)}\n`);
+    await Bun.sleep(100);
+
+    const done = Symbol("done");
+    const outcome = await Promise.race([
+      server.close().then(() => done),
+      Bun.sleep(3_000).then(() => "hung" as const),
+    ]);
+    expect(outcome).toBe(done);
+    socket.destroy();
+  });
+
+  test("drops a connection whose uid is not in allowedUids", async () => {
+    if (!linux || uid < 1) return;
+    const socketPath = tempSocket();
+    const refused: AuditEntry[] = [];
+    const server = await startExecdServer(
+      {
+        config: config({ allowedUids: [uid + 4242] }),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor: new StubExecutor(),
+        audit: { write: (entry: AuditEntry) => refused.push(entry) },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+      },
+    );
+    servers.push(server);
+    const socket = await open(socketPath);
+    socket.on("error", () => {});
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    socket.write(`${JSON.stringify({ id: 1, op: "probe", params: {} })}\n`);
+    await closed;
+    expect(socket.read()).toBeNull();
+    // A refused peer was never tracked; there is no close event to detach it.
+    expect(server.connectionCount).toBe(0);
+    // The refusal names the caller whose credentials were already read
+    // instead of reporting an anonymous refusal (F25).
+    const entry = refused.find((item) => item.reason?.includes("not in allowedUids"));
+    expect(entry?.callerUid).toBe(uid);
+    expect(entry?.callerPid).toBe(process.pid);
+  });
+
+  test("close resolves with a live client attached and removes the socket", async () => {
+    if (!linux) return;
+    const { server, socketPath } = await start();
+    await open(socketPath);
+    expect(existsSync(socketPath)).toBe(true);
+    expect(server.connectionCount).toBe(1);
+    await server.close();
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("a disconnected client is forgotten", async () => {
+    if (!linux) return;
+    const { server, socketPath } = await start();
+    const socket = await open(socketPath);
+    await request(socket, { id: 20, op: "probe", params: {} });
+    expect(server.connectionCount).toBe(1);
+    socket.destroy();
+    for (let i = 0; i < 50 && server.connectionCount > 0; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(0);
+  });
+
+  test("starts over a stale socket left by a crash", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // A SIGKILLed listener is the real crash shape: the socket file survives,
+    // nobody answers on it. `server.close()` would unlink the path itself.
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `Bun.listen({ unix: process.argv[1], socket: { data() {}, open() {}, close() {} } });
+         setInterval(() => {}, 1 << 30);`,
+        socketPath,
+      ],
+      { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+    );
+    for (let i = 0; i < 100 && !existsSync(socketPath); i += 1) await Bun.sleep(10);
+    expect(existsSync(socketPath)).toBe(true);
+    child.kill("SIGKILL");
+    await child.exited;
+
+    const server = await startExecdServer(
+      {
+        config: config(),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+      },
+    );
+    servers.push(server);
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, { id: 21, op: "probe", params: {} });
+    expect(frame).toMatchObject({ id: 21, ok: true });
+  });
+
+  test("the stale-socket probe timer ends a connect that never answers", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // A live socket file stands in for the crash-leftover path. The probe
+    // seam hands back a socket that reports neither `connect` nor `error` —
+    // the only shape on which the 2 s probe timer fires (a real backlog-full
+    // connect refuses quickly on Linux, and a dead socket refuses too).
+    // Pre-fix the timer called `probe.destroy()` without `resolve(false)`,
+    // so `startExecdServer()` hung forever on it.
+    const stale = createServer();
+    await new Promise<void>((resolve) => stale.listen(socketPath, () => resolve()));
+
+    const started = Date.now();
+    const server = await startExecdServer(
+      {
+        config: config(),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+        probeConnect: () => new Socket(),
+      },
+    );
+    servers.push(server);
+    const elapsed = Date.now() - started;
+    // The 2 s probe timer must have fired and resolved: an answering probe
+    // resolves with "another instance" far sooner, a dead one far sooner too.
+    expect(elapsed).toBeGreaterThanOrEqual(1_500);
+    expect(elapsed).toBeLessThan(8_000);
+
+    // The stale path was unlinked and the fresh socket serves normally.
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, { id: 22, op: "probe", params: {} });
+    expect(frame).toMatchObject({ id: 22, ok: true });
+    // Close the stale listener LAST: Bun's net server unlinks the socket path
+    // on close, and by now the path belongs to the fresh server.
+    await new Promise<void>((resolve) => stale.close(() => resolve()));
+  });
+
+  test("refuses to start when another instance is listening", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    await expect(
+      startExecdServer(
+        {
+          config: config(),
+          keys: () => keys(),
+          policy: () => policy(),
+          executor: new StubExecutor(),
+          audit: { write: () => {} },
+          socketPath,
+        },
+        {
+          skipSocketOwnership: true,
+        },
+      ),
+    ).rejects.toThrow("another instance");
+  });
+
+  test("refuses to start when the socket path is a regular file", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // The non-crash shape of a stale path: something clobbered it with a file.
+    writeFileSync(socketPath, "not a socket");
+    await expect(
+      startExecdServer(
+        {
+          config: config(),
+          keys: () => keys(),
+          policy: () => policy(),
+          executor: new StubExecutor(),
+          audit: { write: () => {} },
+          socketPath,
+        },
+        {
+          skipSocketOwnership: true,
+        },
+      ),
+    ).rejects.toThrow("exists and is not a socket");
+    // The refusal happens before the bind: the file is left untouched.
+    expect(existsSync(socketPath)).toBe(true);
+  });
+
+  test("refuses to start when the socket group does not exist", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    await expect(
+      startExecdServer(
+        {
+          config: config({ socketGroup: "definitely-no-such-group" }),
+          keys: () => keys(),
+          policy: () => policy(),
+          executor: new StubExecutor(),
+          audit: { write: () => {} },
+          socketPath,
+        },
+        {
+          skipSocketOwnership: false,
+        },
+      ),
+    ).rejects.toThrow("cannot set socket ownership");
+    // Fail-closed: the half-bound socket is removed, not served unreachable.
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("refuses to start without SO_PEERCRED", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    await expect(
+      startExecdServer(
+        {
+          config: config(),
+          keys: () => keys(),
+          policy: () => policy(),
+          executor: new StubExecutor(),
+          audit: { write: () => {} },
+          socketPath,
+        },
+        {
+          skipSocketOwnership: true,
+          peerCredSupported: () => false,
+        },
+      ),
+    ).rejects.toThrow("SO_PEERCRED is unavailable");
+    // The check precedes the bind: no socket file was left behind.
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  test("caps admitted connections at config.maxConnections", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    const server = await startExecdServer(
+      {
+        config: config({ maxConnections: 1 }),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+      },
+    );
+    servers.push(server);
+
+    const first = await open(socketPath);
+    const second = await open(socketPath);
+    // The second connect is accepted but NOT admitted while the one slot is
+    // busy (F23): the server counts exactly one admitted connection, and the
+    // admitted one still serves.
+    for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(1);
+    const probe = await request(first, { id: 30, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 30, ok: true });
+    expect(server.connectionCount).toBe(1);
+    second.destroy();
+  });
+
+  test("an over-cap connection is answered with executor_busy, not dropped (F23)", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    const server = await startExecdServer(
+      {
+        config: config({ maxConnections: 1 }),
+        keys: () => keys(),
+        policy: () => policy(),
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      {
+        skipSocketOwnership: true,
+      },
+    );
+    servers.push(server);
+
+    const holder = await open(socketPath);
+    // Determinism: wait until the holder is attached and counted before the
+    // second connect decides its own admission.
+    for (let i = 0; i < 50 && server.connectionCount < 1; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(1);
+
+    const extra = await open(socketPath);
+    // The old `net.maxConnections` answered this peer with a silent EPIPE
+    // ("socket closed"); the admission cap answers it with a frame — a clear,
+    // retryable verdict the client can show.
+    const busy = await request(extra, { id: 7, op: "probe", params: {} });
+    expect(busy.frame).toMatchObject({ id: 7, ok: false, code: "executor_busy", retryable: true });
+    // The busy verdict took nothing and freed nothing: the admitted connection
+    // still serves and the cap still counts exactly one.
+    const probe = await request(holder, { id: 8, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 8, ok: true });
+    expect(server.connectionCount).toBe(1);
+    extra.destroy();
+  });
+
+  test("probe follows the reloaded keys and policy (F07)", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // The SIGHUP path: the reload closure rebinds `currentKeys`/
+    // `currentPolicy`, and the server reads them through the same getters —
+    // one storage, no `server.reload()` to keep in sync (F07).
+    let currentKeys = keys();
+    let currentPolicy = policy();
+    const server = await startExecdServer(
+      {
+        config: config(),
+        keys: () => currentKeys,
+        policy: () => currentPolicy,
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      { skipSocketOwnership: true },
+    );
+    servers.push(server);
+    const socket = await open(socketPath);
+
+    const before = await request(socket, { id: 10, op: "probe", params: {} });
+    expect((before.frame.result as { policyHash: string }).policyHash).toBe("a".repeat(64));
+    expect((before.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([]);
+
+    currentKeys = {
+      keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
+      byKid: new Map(),
+    };
+    currentPolicy = policy({ policyHash: null, profiles: [] });
+
+    const after = await request(socket, { id: 11, op: "probe", params: {} });
+    expect((after.frame.result as { policyHash: string | null }).policyHash).toBeNull();
+    expect((after.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([
+      "0123456789abcdef",
+    ]);
+  });
+
+  test("rejects a probe frame whose params are not an object", async () => {
+    if (!linux) return;
+    const { socketPath } = await start();
+    const socket = await open(socketPath);
+    const { frame } = await request(socket, '{"id":12,"op":"probe","params":[]}\n');
+    expect(frame).toMatchObject({ id: 12, ok: false, code: "bad_request" });
+  });
+});
