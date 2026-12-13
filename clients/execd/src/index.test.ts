@@ -16,7 +16,49 @@ describe("parseArgs", () => {
       socketPath: null,
       socketGroup: null,
       jtiDbPath: null,
+      sourceKeysPath: null,
+      purge: false,
+      force: false,
     });
+  });
+
+  test("parses the ops subcommands", () => {
+    expect(parseArgs(["status"]).mode).toBe("status");
+    expect(parseArgs(["run"]).mode).toBe("run");
+
+    const keysSet = parseArgs(["keys", "set", "/tmp/rotated.json"]);
+    expect(keysSet.mode).toBe("keys-set");
+    expect(keysSet.sourceKeysPath).toBe("/tmp/rotated.json");
+    expect(keysSet.keysPath).toBe("/etc/muzzle/grant-keys.json");
+
+    const uninstall = parseArgs(["uninstall", "--purge", "--force"]);
+    expect(uninstall.mode).toBe("uninstall");
+    expect(uninstall.purge).toBe(true);
+    expect(uninstall.force).toBe(true);
+
+    // Flags may precede or follow the subcommand, and `--keys` retargets the
+    // rotation target the same way the unit's flag does.
+    const retargeted = parseArgs(["--keys", "/tmp/keys.json", "keys", "set", "/tmp/new.json"]);
+    expect(retargeted.mode).toBe("keys-set");
+    expect(retargeted.keysPath).toBe("/tmp/keys.json");
+    expect(parseArgs(["status", "--host", "/tmp/host.json"]).hostPath).toBe("/tmp/host.json");
+  });
+
+  test("the hidden probe mode is selected by --probe", () => {
+    expect(parseArgs(["--probe", "--socket", "/tmp/exec.sock"])).toMatchObject({
+      mode: "probe",
+      socketPath: "/tmp/exec.sock",
+    });
+  });
+
+  test("rejects a malformed subcommand instead of guessing", () => {
+    expect(() => parseArgs(["keys"])).toThrow("expected `keys set <path>`");
+    expect(() => parseArgs(["keys", "get", "/tmp/k.json"])).toThrow("unknown command: keys");
+    expect(() => parseArgs(["keys", "set"])).toThrow("requires a <path>");
+    expect(() => parseArgs(["status", "extra"])).toThrow("takes no arguments");
+    expect(() => parseArgs(["restart"])).toThrow("unknown command: restart");
+    expect(() => parseArgs(["--purge"])).toThrow("only valid for `uninstall`");
+    expect(() => parseArgs(["status", "--force"])).toThrow("only valid for `uninstall`");
   });
 
   test("the host default is the one the unit and the installer share", () => {
@@ -63,13 +105,28 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--check-config"])).toThrow("unknown argument");
   });
 
-  test("usage names every flag and no v1 flag", () => {
-    for (const flag of ["--host", "--keys", "--socket", "--version", "--help"]) {
+  test("usage names every flag and command, and no v1 flag", () => {
+    for (const flag of [
+      "--host",
+      "--keys",
+      "--socket",
+      "--socket-group",
+      "--jti",
+      "--version",
+      "--help",
+      "--purge",
+      "--force",
+    ]) {
       expect(USAGE).toContain(flag);
+    }
+    for (const command of ["status", "keys set <path>", "uninstall"]) {
+      expect(USAGE).toContain(command);
     }
     for (const gone of ["--config", "--policy", "--print-unit", "--check-config"]) {
       expect(USAGE).not.toContain(gone);
     }
+    // The hidden probe stays out of the operator-facing help.
+    expect(USAGE).not.toContain("--probe");
     expect(USAGE).toContain("SIGHUP");
   });
 });

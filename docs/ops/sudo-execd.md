@@ -3,120 +3,107 @@
 **`muzzle-execd`** is the host root executor of the Sudo Gate: one root daemon
 per Linux host, reachable only through a Unix domain socket
 (`/run/muzzle/exec.sock`), with no network listener, no mTLS and no agent keys.
-An exclave agent (`clients/basic`, unprivileged) asks the Hub for a signed
-one-shot grant; the daemon verifies the grant against `SO_PEERCRED` and a
-root-owned local policy, then spawns the command. Design and rationale:
-[`docs/design/sudo-gate.md`](../design/sudo-gate.md); the wire contract of the
-UDS protocol lives in `packages/protocol/src/execd.ts`.
+An exclave agent (`clients/basic`, unprivileged) asks the Hub what to run, the
+Hub signs the exact spec, and the daemon verifies that signature against
+`SO_PEERCRED` and its pinned keys before it spawns anything. Design and
+rationale: [`docs/design/sudo-gate.md`](../design/sudo-gate.md); the wire
+contract lives in `packages/protocol/src/execd.ts`.
 
-The daemon is **deny-all by default**: without a readable, root-owned
-`/etc/muzzle/sudo-policy.json` every `prepare`/`exec` is refused with
-`policy_unavailable`, and a grant can only ever _narrow_ the local policy,
-never widen it. `sudo_enabled = 0` for every exclave until an operator opts in
-(«Allow sudo» in the console), so installing the daemon changes nothing by
-itself.
+The gate is **allow-all** once `sudo_enabled` is on for an exclave: there is no
+local command policy, no profile file and no bin list. What the daemon enforces
+is the _envelope_ — a Hub-signed one-shot grant bound to this host, this caller
+uid and this exact binary/argv/cwd, plus a fixed set of invariants (root-owned
+binary, clean environment, systemd scope). What command that is, is decided on
+the Hub. `sudo_enabled = 0` until an operator flips «Allow sudo» in the Console,
+so installing the daemon changes nothing by itself.
 
-## Install
+## Install: one command
 
-Everything below runs as root on the target Linux host (systemd, cgroup v2).
-The binary embeds no configuration: every path is a root-owned file under
-`/etc/muzzle`, passed on the command line.
+Run it as root on the target Linux host (systemd with cgroup v2). The command
+comes **prefilled from the Console** (Exclaves → exclave → Sudo → _Host setup_):
+the agent uid and a short-lived download token.
 
-1. **Group and agent users.** The socket group owns the runtime directory and
-   the socket; agent uids must be in `allowedUids` (see
-   `executor.json` below):
+```bash
+sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
+```
 
-   ```bash
-   sudo groupadd --system muzzle-sudo
-   sudo usermod -aG muzzle-sudo <agent-user>
-   ```
+| Flag                    | What it does                                                                     |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                            |
+| `--agent-user <name>`   | admit this existing account instead of a uid                                     |
+| `--token <token>`       | Console download token: fetches `muzzle-execd` and (if absent) `grant-keys.json` |
+| `--token-file <path>`   | read the token from a file, keeping it out of `~/.bash_history`                  |
+| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it   |
+| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it          |
+| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present            |
 
-2. **Binary.** Build it from the repository root (`bun run build:execd` →
-   `dist/muzzle-execd`) and install:
+The installer refuses — loudly, before writing anything — when: it is not run
+as root; there is no `/run/systemd/system`; the binary was built without an
+embedded exclave id; the uid/account does not exist or is uid `0`; the account
+is in `sudo`/`wheel`/`admin`/`root` or has any `sudoers` rule (including one it
+reaches through a group such as `%sudo`); there is no token and no
+`--execd-file`/`--grant-keys-file`. **It never creates a user.** It also never
+overwrites an existing `grant-keys.json` — that file is owned by rotation (see
+`keys set` below) and by the two-step key dance.
 
-   ```bash
-   sudo install -m 0755 -o root -g root dist/muzzle-execd /usr/local/sbin/muzzle-execd
-   ```
+Re-running is idempotent and additive: the same exclave/uid changes nothing, a
+second exclave appends to `host.json` (keeping `hostId`), an upgraded binary
+restarts the unit, an unchanged binary only sends `SIGHUP`.
 
-3. **Config directory and the three files** (`0644 root:root`, directory
-   `0755 root:root`; every file must be a regular file owned by root and not
-   group/world writable — the daemon `lstat`s them and refuses anything
-   else): `/etc/muzzle/executor.json`, `/etc/muzzle/grant-keys.json`,
-   `/etc/muzzle/sudo-policy.json` — schemas below.
+### What lands where
 
-4. **Validate, then install the unit:**
+| Path                                        | Mode / owner            | Purpose                                                                                                   |
+| ------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------- |
+| `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` | `0755 root:root`        | this binary, re-exec'd from there (an unprivileged user must not be able to swap the file the agent runs) |
+| `/usr/local/sbin/muzzle-execd`              | `0755 root:root`        | the host executor                                                                                         |
+| `/etc/muzzle/grant-keys.json`               | `0644 root:root`        | pinned grant-signing public keys                                                                          |
+| `/var/lib/muzzle-execd/host.json`           | `0644 root:root`        | `hostId` + `allowedUids` + `allowedExclaves`                                                              |
+| `/var/lib/muzzle-execd/jti.db`              | `0600 root:root`        | the replay ledger (survives restarts on purpose)                                                          |
+| `/etc/systemd/system/muzzle-execd.service`  | `0644 root:root`        | the unit                                                                                                  |
+| `/run/muzzle/exec.sock`                     | `0660 root:muzzle-sudo` | the UDS (`/run/muzzle` is `0750 root:muzzle-sudo`)                                                        |
 
-   ```bash
-   sudo /usr/local/sbin/muzzle-execd --check-config   # validates all three files, exits 0 or diagnoses
-   sudo /usr/local/sbin/muzzle-execd --print-unit     # unit + the three /etc/muzzle snippets
-   ```
+The installer also ensures the `muzzle-sudo` group exists and adds the agent
+account to it. Everything above is written atomically (temp file → `fsync` →
+`rename`) and root-owned; the daemon re-checks ownership on `host.json` and
+`grant-keys.json` at startup and refuses a file that is a symlink, not a
+regular file, not root-owned, or group/world writable.
 
-   `--print-unit` prints the canonical unit followed by the three config
-   snippets, each under a `#`-comment with its target path (the same strings
-   the console's Host-setup block shows — `@muzzle/protocol/daemon-unit` is
-   the single source of truth). Save the `[Unit]…[Install]` block as
-   `/etc/systemd/system/muzzle-execd.service` — the JSON lines after it
-   belong to the config files, not the unit — then:
-
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now muzzle-execd
-   ```
-
-   The unit itself:
-   `User=root`, `Group=muzzle-sudo`, `RuntimeDirectory=muzzle` (`0750`),
-   `StateDirectory=muzzle-execd` (`0700`), `ConfigurationDirectory=muzzle`
-   (`0755`), `ExecReload=/bin/kill -HUP $MAINPID`, `UMask=0027`,
-   `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (the latter is required for
-   `systemd-run`), `ProtectHome=read-only`, `NoNewPrivileges=no`.
-
-5. **Client side.** The exclave binary finds the daemon at
-   `/run/muzzle/exec.sock` by default; override with `MUZZLE_EXECD_SOCKET`.
-   A missing daemon never breaks secrets: `probe` answers `null` and the sudo
-   tool reports `sudo_unavailable`/`execd_unavailable` while `secrets.*` keep
-   working.
-
-## `/etc/muzzle/executor.json`
+## `host.json`
 
 ```json
 {
   "v": 1,
   "hostId": "host_0194f0c0-1111-7222-8333-444455556666",
-  "socketPath": "/run/muzzle/exec.sock",
-  "socketGroup": "muzzle-sudo",
-  "jtiDbPath": "/var/lib/muzzle-execd/jti.db",
-  "allowedUids": [1000],
-  "maxGrantTtlSec": 60,
-  "clockSkewSec": 5,
-  "maxConcurrentExecs": 2,
-  "maxConcurrentPerUid": 1,
-  "maxTimeoutMs": 600000,
-  "maxOutputBytes": 1048576,
-  "useSystemdScope": true
+  "allowedUids": [1001],
+  "allowedExclaves": ["ex_b9b8d009"]
 }
 ```
 
-| Field                                        | Rule                                                                                                                                                             |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hostId`                                     | required, `8..128` chars of letters/digits/`._-`; generated once at install, **not** the `hostname`; a grant for another host is refused (`grant_host_mismatch`) |
-| `socketPath`                                 | required, absolute                                                                                                                                               |
-| `socketGroup`                                | required, non-empty; the group chowned onto the socket (`0660`)                                                                                                  |
-| `jtiDbPath`                                  | required, absolute; SQLite WAL replay store, survives restarts                                                                                                   |
-| `allowedUids`                                | required, non-empty, unique, whole numbers `>= 1` (uid `0` is the executor, never a caller); enforced on top of the file permissions via `SO_PEERCRED`           |
-| `maxGrantTtlSec`                             | `5..60` — the hard local ceiling on any grant's `exp - iat`                                                                                                      |
-| `clockSkewSec`                               | `0..60` — tolerated `iat` skew into the future                                                                                                                   |
-| `maxConcurrentExecs` / `maxConcurrentPerUid` | `1..64`; per-uid must not exceed the global cap; over the cap → `executor_busy` (retryable)                                                                      |
-| `maxConnections`                             | optional, default `128`, `1..1024`; over the cap → `executor_busy` (retryable)                                                                                   |
-| `maxTimeoutMs`                               | `1_000..600_000` — host ceiling on any grant's `timeoutMs`                                                                                                       |
-| `maxOutputBytes`                             | `1_024..1_048_576` — host ceiling; the runner applies `min(grant, profile, host)`                                                                                |
-| `useSystemdScope`                            | required boolean — run each command in a `systemd-run --scope` (see below)                                                                                       |
-| `maxTasksPerExec`                            | optional, default `256` (`TasksMax` per scope), `16..4096`                                                                                                       |
-| `maxMemoryBytesPerExec`                      | optional, default 512 MiB (`MemoryMax` per scope), 64 MiB..16 GiB                                                                                                |
-| `requireSystemdScopeForRoot`                 | optional, **default `true`**: a `runAsUid: 0` profile refuses with `exec_failed {reason: "scope_required"}` when no systemd scope is available (see below)       |
+| Field             | Rule                                                                                                                                                                                                                              |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `v`               | must be `1`                                                                                                                                                                                                                       |
+| `hostId`          | `8..128` chars of letters, digits, `.`, `_`, `-`; generated once at install as `host_<uuidv7>`. **Immutable**: every grant is bound to it, and a `SIGHUP` that finds a different value refuses the reload and keeps the old state |
+| `allowedUids`     | whole numbers `>= 1`, unique — the uids `SO_PEERCRED` must match to reach the socket. `0` is rejected: root is the executor, never a caller                                                                                       |
+| `allowedExclaves` | non-empty strings (≤ 128 chars), unique — the exclave ids whose grants this host honours                                                                                                                                          |
 
-Unknown fields are ignored, so a newer config survives an older binary.
-Changing `hostId`/`socketPath` requires a restart; `grant-keys.json` and
-`sudo-policy.json` reload on `SIGHUP`.
+The shape is owned by `packages/protocol/src/host-state.ts` and validated by
+both sides: the installer writes the file with the same validator the daemon
+runs, so writer and reader cannot drift. An empty `allowedUids` or
+`allowedExclaves` list is an explicit **deny-all**, not a corrupt file. A broken
+`host.json` is a startup failure, never a silent empty state: an executor that
+boots with no admitted uid looks healthy in `systemctl status` while refusing
+every agent.
+
+`host.json` is the whole local authorization. There is **no**
+`/etc/muzzle/sudo-policy.json` and **no** `/etc/muzzle/executor.json` any more:
+the policy file is gone with the profile model, and every resource/time ceiling
+is compiled into the binary (`EXECD_DEFAULTS` in `clients/execd/src/config.ts` —
+60 s grant TTL, 5 s clock skew, 2 concurrent execs (2 per uid), 128 connections,
+600 s max timeout, 1 MiB max output, `systemd-run --scope` with
+`TasksMax=256` / `MemoryMax=512M`, and `requireSystemdScopeForRoot: true`).
+Nothing on disk can widen them. The socket path, socket group and `jti.db` path
+default to the values above and can be overridden with `--socket`,
+`--socket-group` and `--jti` (the installer's unit passes none of them).
 
 ## `/etc/muzzle/grant-keys.json`
 
@@ -133,105 +120,199 @@ Changing `hostId`/`socketPath` requires a restart; `grant-keys.json` and
 }
 ```
 
-Public keys are delivered **out-of-band, by the operator, under root** — there
-is no TOFU auto-pickup over the agent channel. Each `pubPem` must parse, its
+Public keys arrive **out-of-band, by the operator, under root** — there is no
+TOFU auto-pickup over the agent channel. Each `pubPem` must parse, its
 algorithm must equal `alg` (`ed25519` or `ml-dsa-65`), and
-`kid = sha256(spkiDer).slice(0, 16)` must match. A `kid` mismatch, an unknown
-algorithm or a duplicate `kid` fails validation. During a two-step rotation the
-array carries `[old, new]`; `probe` reports both as `pinnedGrantKids`.
+`kid = sha256(spkiDer).slice(0, 16)` must match; a duplicate `kid` is rejected.
+An empty `keys` array is valid and means deny-all. During a two-step rotation
+the array carries `[old, new]` and `probe` reports both as `pinnedGrantKids`.
 
-The console renders a ready-to-paste snippet from
-`GET /api/sudo/signing-keys` (Exclaves → exclave → Sudo section).
+## CLI
 
-## `/etc/muzzle/sudo-policy.json`
+`muzzle-execd` with no command runs the daemon — that is what the unit does;
+everything else is a read-mostly operator command. Usage: `muzzle-execd --help`.
 
-```json
-{
-  "v": 1,
-  "allowedExclaves": ["ex_a1b2c3d4"],
-  "profiles": [
-    {
-      "name": "systemctl-app",
-      "execPath": "/usr/bin/systemctl",
-      "argv": [
-        { "enum": ["status", "restart", "reload"] },
-        { "literal": "--" },
-        { "enum": ["my-app.service", "nginx.service"] }
-      ],
-      "allowedCwd": ["/"],
-      "runAsUid": 0,
-      "runAsGid": 0,
-      "env": { "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0" },
-      "maxTimeoutMs": 30000,
-      "maxOutputBytes": 262144
-    }
-  ]
-}
+| Command                                      | What it does                                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `muzzle-execd` (or `muzzle-execd run`)       | run the executor (the unit's `ExecStart`)                                                                 |
+| `muzzle-execd --version`                     | print the execd protocol version (`2.0.0`)                                                                |
+| `muzzle-execd status`                        | diagnose the host, read-only — see below                                                                  |
+| `muzzle-execd keys set <path>`               | validate `<path>`, install it as `--keys` atomically, `SIGHUP` the daemon                                 |
+| `muzzle-execd uninstall [--purge] [--force]` | `disable --now`, remove the unit + binary; `--purge` also drops `/etc/muzzle` and `/var/lib/muzzle-execd` |
+
+Flags (accepted by every command):
+
+| Flag                 | Default                           | Meaning                                   |
+| -------------------- | --------------------------------- | ----------------------------------------- |
+| `--host <path>`      | `/var/lib/muzzle-execd/host.json` | `host.json`                               |
+| `--keys <path>`      | `/etc/muzzle/grant-keys.json`     | `grant-keys.json` (the `keys set` target) |
+| `--socket <path>`    | `/run/muzzle/exec.sock`           | UDS path                                  |
+| `--socket-group <g>` | `muzzle-sudo`                     | group chowned onto the socket (`0660`)    |
+| `--jti <path>`       | `/var/lib/muzzle-execd/jti.db`    | replay ledger                             |
+
+Any unknown flag or subcommand exits `2` with the usage text: a typo in a unit
+file must never start the executor on defaults.
+
+### `status`
+
+Answers "is this host actually serving the gate?" without touching the daemon
+and **without opening any Hub or exclave session** — it reads no secret and
+writes nothing.
+
+```bash
+sudo /usr/local/sbin/muzzle-execd status
 ```
 
-- `policyHash = sha256(raw file bytes)` — attested by every exclave posture,
-  so the console can show _which_ policy a host runs.
-- **Deny-all everywhere it can be:** missing, corrupt, non-root or
-  group/world-writable file → `policyHash: null` and every `prepare`/`exec`
-  answers `policy_unavailable`; missing or empty `allowedExclaves` → no exclave
-  is allowed; `profiles: []` → nothing matches.
-- `execPath`: absolute, no `..`, root-owned, not group/world writable;
-  interpreters/shells/re-executors (`sh`, `bash`, `dash`, `zsh`, `ksh`,
-  `fish`, `python`, `python2`, `python3`, `perl`, `ruby`, `node`, `nodejs`,
-  `bun`, `deno`, `env`, `sudo`, `su`, `doas`, `chroot`, `nsenter`, `unshare`)
-  are denied by name, always. `defaultTimeoutMs` and `allowUnsafeInterpreter`
-  are deprecated no-ops: still accepted so an old config loads, but ignored.
-- `argv`: positional rules — `{ "literal": … }`, `{ "enum": [...] }`,
-  `{ "regex": "^…$" }` (full match, no NUL/newline) — plus optional
-  `rest: { regex, maxItems }` for trailing lists (package names, unit names).
-  No shell expansion anywhere. A profile without explicit `argv` rules matches
-  nothing, so `apt -o …` style tricks need a rule per argument shape.
-- `allowedCwd` defaults to `["/"]` (exact-match list); the `cwd` must also be
-  writable-checked for the caller.
-- If the request names a `profile`, it must match strictly; otherwise the first
-  profile matching `(execPath, argv, cwd)` wins and its name is fixed into the
-  signed grant.
+It prints `hostId`, `allowedUids` (with the local account name when
+`/etc/passwd` resolves it), `allowedExclaves`, the pinned grant `kid`s, the
+socket path with mode/owner/group, and `systemctl is-active muzzle-execd`.
+It validates both files through the daemon's own loaders, so a broken
+`host.json` or `grant-keys.json` is reported here exactly as it would fail at
+startup.
+
+For reachability it does the honest check root cannot fake: for each allowed
+uid it spawns
+
+```bash
+sudo -n -u #<uid> -- <this binary> --probe --socket <socket>
+```
+
+(or `runuser -u <account> -- …` where sudo is absent) and the hidden `--probe`
+mode makes exactly one UDS `probe` and exits `0`/`1`. Without root the probes
+are skipped with that reason printed; on a host with neither `sudo` nor
+`runuser` the socket mode/group is all that can be checked, and the command
+says so instead of implying success.
+
+It also **warns loudly** when an allowed uid is in `sudo`/`wheel`/`admin`/`root`
+or has a `sudoers` rule (main file or `/etc/sudoers.d/*`, including group and
+`User_Alias` rules), and when an admitted uid has no account at all.
+
+Exit code: `0` when the two files, the unit, the socket and the per-uid probes
+are all good; `1` when anything in that chain is broken; `2` on a usage error.
+Root-equivalence warnings do **not** change the exit code — they describe a host
+that works while being riskier than it should be, which is exactly what an
+operator must see without being blocked.
+
+### `keys set <path>`
+
+The rotation path (the installer writes keys only when the file is absent):
+
+```bash
+sudo /usr/local/sbin/muzzle-execd keys set /root/grant-keys.json
+```
+
+1. validates `<path>` with the daemon's own `loadGrantKeys` — including the file
+   rule: regular file, root-owned, not group/world writable. A symlink is
+   refused. Nothing is written when validation fails;
+2. re-serialises it canonically and writes `--keys` (`0644 root:root`)
+   atomically: temp file in the same directory → `fsync` → `rename` → `fsync`
+   the directory. A reader sees the old file or the new one, never a partial
+   set;
+3. runs `systemctl reload muzzle-execd` (the unit's
+   `ExecReload=/bin/kill -HUP $MAINPID`) and prints the new `kid`s. If the
+   reload fails the command exits `1` and says the file is in place but the
+   daemon still holds the previous set.
+
+`{"v":1,"keys":[]}` is accepted on purpose: it is the emergency-revoke shape
+(every grant refused), and the command labels it as such instead of reporting
+success quietly.
+
+### `uninstall [--purge] [--force]`
+
+```bash
+sudo /usr/local/sbin/muzzle-execd uninstall            # keep /etc/muzzle + /var/lib/muzzle-execd
+sudo /usr/local/sbin/muzzle-execd uninstall --purge    # remove them too
+```
+
+It warns first that stopping the daemon kills a command that is running right
+now, then `systemctl disable --now muzzle-execd`, removes the unit, runs
+`systemctl daemon-reload`, removes `/usr/local/sbin/muzzle-execd`. A failed
+`disable` is a warning and the file removal continues (a broken host must still
+be cleanable); a failed `daemon-reload` is an error (exit `1`).
+
+Because one daemon serves the whole host, a `host.json` that lists **more than
+one exclave** is refused unless `--force`: the refusal prints each exclave with
+its `/opt/muzzle/agents/<exclave>/muzzle-mcp` and the admitted uids, so nobody
+discovers the blast radius afterwards. It never deletes an agent account, a home
+directory or anything under `/opt/muzzle/agents` — the gate is a convenience on
+top of the account, and deleting a login is not this command's business.
 
 ## Socket, group and `SO_PEERCRED`
 
-Under systemd the runtime directory `/run/muzzle` is `0750
-root:muzzle-sudo` and the socket `/run/muzzle/exec.sock` is chowned to
-`socketGroup` with mode `0660` — file permissions are the first gate (an
-outside uid cannot even traverse the directory). The second gate is the
-kernel: every connection's `SO_PEERCRED` uid must be in `allowedUids`, or the
-connection is dropped silently (with a `refused` audit line). No credentials
-means no identity — the daemon never falls back to "the socket mode is the
-auth". Running the binary by hand (no systemd) needs `/run/muzzle` created and
+Under systemd the runtime directory `/run/muzzle` is `0750 root:muzzle-sudo` and
+`/run/muzzle/exec.sock` is chowned to `socketGroup` with mode `0660` — file
+permissions are the first gate (an outside uid cannot traverse the directory).
+The second gate is the kernel: every connection's `SO_PEERCRED` uid must be in
+`host.json`'s `allowedUids`, or the connection is dropped silently (with a
+`refused` audit line). No credentials means no identity — the daemon never
+falls back to "the socket mode is the auth". The uid list is read per
+connection, so a `SIGHUP` that admits a new exclave takes effect without a
+restart. Running the binary by hand (no systemd) needs `/run/muzzle` created and
 chowned manually.
 
-## systemd scope
+## The invariants the runner applies to every command
 
-With `useSystemdScope: true` each run is spawned as
-`systemd-run --quiet --collect --scope --unit=muzzle-exec-<jti8>
---property=KillMode=control-group --working-directory=<cwd> …`, which gives a
-guaranteed cgroup-v2 kill of the whole tree on `cancel`/timeout (kill targets
-`muzzle-exec-<jti8>.scope` — the `.scope` suffix is mandatory; without it the
-silent `systemctl kill` failure lets a cancelled command run to its full
-timeout). Without systemd (container, unit tests) the runner falls back to a
-detached process group (`setsid` + `kill(-pgid)`).
+The allow-all channel has no profiles, so these are the only command-shape
+rules left — and they are **sanity guards, not a security boundary**:
 
-`requireSystemdScopeForRoot` (default **true**) makes the fallback fail-closed
-for root profiles: a `runAsUid: 0` command on a host without a real systemd
-refuses with `exec_failed {reason: "scope_required"}` instead of silently
-running outside a cgroup. That is why the e2e root suite and the smoke test
-skip on hosts without `/run/systemd/system` rather than failing.
+- the command is resolved through a fixed `PATH`
+  (`/usr/sbin:/usr/bin:/sbin:/bin`), never `process.env.PATH`;
+- the binary must be a regular, root-owned, non-group/world-writable file whose
+  **entire directory chain** is root-owned and non-writable;
+- `sha256` is re-checked between `prepare` and `exec` (a changed binary is
+  `binary_changed`);
+- the interpreter denylist (`sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`,
+  `python*`, `perl`, `ruby`, `node`, `bun`, `deno`, `env`, `sudo`, `su`,
+  `doas`, `chroot`, `nsenter`, `unshare`) refuses the obvious "run a shell and
+  do anything" foot-gun. It is trivially bypassable (`busybox sh`, a compiled
+  wrapper, `awk`'s `system()`); it keeps an audit line legible, nothing more;
+- the child environment is built by the runner (`PATH`, `HOME`, `LANG` only — no
+  `LD_*`, no inherited variables);
+- root runs happen inside `systemd-run --quiet --collect --scope
+  --unit=muzzle-exec-<jti8> --property=KillMode=control-group …` with
+  `TasksMax`/`MemoryMax` from the compiled-in defaults. A root run on a host
+  without a real systemd scope is refused (`exec_failed {reason:
+  "scope_required"}`) rather than silently demoted.
+
+## Blast radius
+
+Blunt version, because operators deserve it before they flip the switch:
+
+- **A compromised agent gets root on this host.** It can ask the Hub for any
+  command, and while `sudo_enabled = 1` the Hub signs it. Everything the gate
+  refuses is an _invariant_ (host identity, caller uid, exclave pairing, pinned
+  key, `jti`, root-owned binary), not a judgement about the command.
+- **A compromised Hub gets root on every host** whose `grant-keys.json` pins its
+  key — up to and including signing whatever it wants for each `allowedExclaves`
+  entry. The only local counterweight is `host.json` (which uids, which
+  exclaves) and the deny-all shapes (empty `keys`, empty `allowedUids`,
+  empty `allowedExclaves`), plus `systemctl stop muzzle-execd`.
+- **The denylist is a sanity guard, not a boundary.** Do not count on it in any
+  threat model. If you need "only these commands", that restriction belongs on
+  the Hub as risk scoring / approval (separate ticket, before signing), not on
+  the host.
+- **Revocation is bounded by `exp` (≤ 60 s) and `timeoutMs`.** An agent that
+  already holds a grant and ignores the `sudo.revoke` nudge can use it exactly
+  once inside that window; a running command is killed only if the agent
+  cooperates (`cancel`) or the timeout fires.
+- The mitigations that do hold: a short-lived signed one-shot grant per call,
+  root-owned paths with a `sha256` re-check, a replay ledger that survives
+  restarts, a full audit line per call, and the fact that the gate is off
+  (`sudo_enabled = 0`) on every exclave by default.
 
 ## Reload and shutdown
 
-- **`SIGHUP`** (`systemctl reload muzzle-execd`): atomically re-reads
-  `grant-keys.json` and `sudo-policy.json`. A corrupt keys file keeps the old
-  keys active (a typo must not break the host); a removed keys file empties the
-  set (deny-all). A corrupt/removed/non-root policy switches straight to
-  deny-all. Every reload decision is logged to journald.
-- **`SIGTERM`/`SIGINT`**: stop accepting new `exec`s, `SIGTERM → 3 s →
-  SIGKILL` every active process group/scope, close `jti.db`, remove the
-  socket. The `jti` store survives the restart, so a replayed grant is still
-  rejected after `systemctl restart`.
+- **`SIGHUP`** (`systemctl reload muzzle-execd`, or `keys set`): atomically
+  re-reads `grant-keys.json` and `host.json`. A corrupt keys file keeps the old
+  keys active (a typo must not take a working host offline); a removed keys file
+  becomes the empty set (deny-all); a broken or removed `host.json` keeps the
+  previous state (the uids/exclaves already being served keep working); a
+  `host.json` whose `hostId` changed is refused outright, because every signed
+  grant is bound to the old identity. Every decision is logged to journald.
+- **`SIGTERM`/`SIGINT`**: stop accepting new `exec`s, `SIGTERM → 3 s → SIGKILL`
+  every active process group/scope, close `jti.db`, remove the socket. The `jti`
+  store survives the restart, so a replayed grant is still rejected after
+  `systemctl restart`.
 
 ## Signing keys: backup and restore
 
@@ -240,66 +321,81 @@ The Hub signs grants with `<dbDir>/sudo-grant-key.pem` (`0600`) and
 / `MUZZLE_SUDO_SIGNING_PUB_PATH`; staged rotation pair:
 `MUZZLE_SUDO_SIGNING_*_NEXT_PATH`).
 
-- **Back both files up together** with the database. They are one identity:
-  the public half is what every host pins in `/etc/muzzle/grant-keys.json`.
+- **Back both files up together** with the database. They are one identity: the
+  public half is what every host pins in `/etc/muzzle/grant-keys.json`.
 - **A half pair on disk aborts startup** (a key without its public half cannot
   serve `GET /api/sudo/signing-keys`) — no silent regeneration. When _both_
-  files are missing the pair is generated once; an unparseable PEM, a public
-  key that does not match its private key, or an unsupported algorithm also
-  abort, naming the files.
-- **Losing the pair means a new `kid`.** Every host still pins the old `kid`,
-  so grants signed with the new key are refused with
-  `grant_invalid_signature` — a fan-out failure, fail-closed and loud (audit
-  line per refusal), never a silent break. Restore the backed-up pair (or
-  re-distribute the new public half to all hosts before promoting it) and the
-  gate recovers without touching the exclaves.
+  files are missing the pair is generated once; an unparseable PEM, a public key
+  that does not match its private key, or an unsupported algorithm also abort,
+  naming the files.
+- **Losing the pair means a new `kid`.** Every host still pins the old one, so
+  grants signed with the new key are refused with `grant_invalid_signature` — a
+  fan-out failure, fail-closed and loud (one audit line per refusal), never a
+  silent break. Restore the backed-up pair (or re-distribute the new public half
+  to all hosts before promoting it) and the gate recovers without touching the
+  exclaves.
 - **Two-step rotation** (zero downtime, same pattern as
   [`cert-rotation.md`](../cert-rotation.md)): stage the next pair on the Hub →
-  add `kid_new` to `grant-keys.json` on every host + `SIGHUP` → watch
+  add `kid_new` to `grant-keys.json` on every host (`muzzle-execd keys set
+  <file>` does the write + `SIGHUP` in one step) → watch
   `GET /api/sudo/rotation-status?kid=<kid_new>` turn `safeToRotate: true` →
   promote. Old grants expire within ≤ 60 s.
 
 ## Diagnostics
 
-| Symptom / code                       | Where                             | What to check                                                                                                                              |
-| ------------------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `execd_unavailable` (client)         | `clients/basic` stderr, MCP error | daemon down (`systemctl status muzzle-execd`), wrong `MUZZLE_EXECD_SOCKET`, directory/socket permissions (`0750`/`0660`, group membership) |
-| `policy_unavailable`                 | UDS error                         | `/etc/muzzle/sudo-policy.json` missing, corrupt, not root-owned or group/world writable → deny-all; `probe` shows `policyHash: null`       |
-| `grant_invalid_signature`            | UDS error + audit `refused`       | `kid` not in `grant-keys.json` (rotate/redistribute mismatch), tampered `payloadB64`, or a key the host never pinned                       |
-| `grant_host_mismatch`                | UDS error                         | grant signed for another `hostId` — two hosts sharing one `hostId` by copy-paste                                                           |
-| `grant_expired` / `grant_replayed`   | UDS error                         | `exp` past / `iat` skew > `clockSkewSec` / `exp - iat > maxGrantTtlSec`; replay after a restart is expected (`jti.db` survives)            |
-| `binary_changed`                     | UDS error                         | the binary changed between `prepare` and `exec` (TOCTOU check) — reinstall or re-profile                                                   |
-| `binary_unsafe` / `binary_not_found` | UDS error                         | not a regular file / not root-owned / group-writable; or not in the fixed system `PATH`                                                    |
-| `peer_unauthorized`                  | audit `refused`                   | `SO_PEERCRED` uid not in `allowedUids` (file permissions already passed — the kernel refused)                                              |
-| `executor_busy`                      | UDS error, **retryable**          | `maxConnections`, `maxConcurrentExecs` or `maxConcurrentPerUid` reached                                                                    |
-| `too_large`                          | UDS error                         | response exceeds the 4 MiB frame cap — lower `maxOutputBytes`                                                                              |
-| `exec_failed {scope_required}`       | UDS error                         | root profile on a host without a systemd scope and `requireSystemdScopeForRoot: true`                                                      |
+| Symptom / code                       | Where                             | What to check                                                                                                                                |
+| ------------------------------------ | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `execd_unavailable` (client)         | `clients/basic` stderr, MCP error | daemon down (`muzzle-execd status`), wrong `MUZZLE_EXECD_SOCKET`, directory/socket permissions (`0750`/`0660`, `muzzle-sudo` membership)     |
+| `protocol_mismatch`                  | UDS error                         | the agent's `muzzle-mcp` and the host's `muzzle-execd` are different protocol majors (v2 is `2.0.0`; there is no dual-protocol shim)         |
+| `peer_unauthorized`                  | UDS error + audit `refused`       | `SO_PEERCRED` uid not in `host.json` `allowedUids`; or the exclave id is not in `allowedExclaves`; or the grant's `callerUid` is another uid |
+| `grant_invalid_signature`            | UDS error + audit `refused`       | `kid` not pinned on this host (rotation mismatch), tampered `payloadB64`, or an algorithm drift between the Hub and the pinned key           |
+| `grant_host_mismatch`                | UDS error                         | grant signed for another `hostId` — two hosts sharing one `host.json` by copy-paste                                                          |
+| `grant_expired`                      | UDS error                         | `exp` passed, `iat` in the future beyond the 5 s skew, or `exp - iat` over the 60 s ceiling                                                  |
+| `grant_replayed`                     | UDS error + audit                 | the `jti` was already spent (`jti.db` survives restarts, so this is expected after a retry — mint a fresh request)                           |
+| `binary_changed`                     | UDS error                         | the binary changed between `prepare` and `exec` (the TOCTOU re-check)                                                                        |
+| `binary_unsafe` / `binary_not_found` | UDS error                         | not a regular file / not root-owned / group-writable / a non-root-writable path chain breaks; or not on the fixed `PATH`                     |
+| `executor_busy`                      | UDS error, **retryable**          | `maxConnections` (128), `maxConcurrentExecs` (2) or `maxConcurrentPerUid` (2) reached                                                        |
+| `too_large`                          | UDS error                         | the response exceeds the 4 MiB frame cap                                                                                                     |
+| `exec_failed {scope_required}`       | UDS error                         | a root run on a host without a systemd scope (`/run/systemd/system` missing, container)                                                      |
+
+`muzzle-execd status` is the first stop for all of the above: it separates "the
+inputs are broken" (exit `1`) from "an allowed uid cannot connect" (also exit
+`1`, but named per uid) from "the host works and is riskier than it should be"
+(warnings, exit `0`).
 
 **Journald is the audit trail:** `journalctl -u muzzle-execd` shows one compact
 JSON line per event (`exec`, `refused`, `cancelled`, `timeout`; statuses `ok`,
 `error`, `cancelled`, `timeout`) with `hostId`, `exclaveId`, `requestId`,
-`jti`, `callerUid`/`callerPid`, `profile`, `execPath`, `binarySha256`,
+`jti`, `callerUid`/`callerPid`, `execPath`, `binarySha256`,
 `argvCount`/`argvSha256` (the raw argv stays out of journald), `cwd`,
 exit/signal, durations and byte counts — never raw stdout/stderr and never env
 values. Refusals (including `SO_PEERCRED` drops) are audited too.
 
 ## Smoke and e2e
 
-- `bun run smoke:execd-root` — `sudo`-driven end-to-end smoke: builds the
-  binary if needed, writes throwaway root-owned config in a temp dir, runs the
-  real daemon as root and drives it from `SMOKE_USER` (defaults to `SUDO_USER`,
-  i.e. the invoking login; override explicitly to test another uid).
-  `SMOKE_SCOPE=1` exercises the `systemd-run --scope` path, `SMOKE_KEEP=1`
-  keeps the temp dir. `bun run smoke:execd-client` runs the client half
-  directly (it expects the socket/key/kid arguments the root script passes).
-- `bun run test:e2e` — the sudo suite in `e2e/sudo.e2e.ts` runs its root level
+- `bun run test:e2e` — the sudo suite in `e2e/sudo.e2e.ts`. Its root level runs
   only where `rootAvailable()` holds (Linux + `/run/systemd/system` +
-  `sudo -n true`); elsewhere it skips, keeping developer runs green. The
-  release gate runs it on a Linux/systemd host.
+  `sudo -n true`); elsewhere it skips, keeping developer runs green. The release
+  gate runs it on a Linux/systemd host. It writes a throwaway
+  `host.json`/`grant-keys.json` in a temp dir and launches
+  `muzzle-execd --host … --keys … --socket …` (`e2e/helpers/execd.ts`).
+- `bun run smoke:execd-root` — the `sudo`-driven smoke harness
+  (`scripts/smoke-execd-root.sh` + `scripts/smoke-execd-client.ts`). It writes a
+  throwaway `host.json`/`grant-keys.json`, starts
+  `muzzle-execd --host … --keys … --socket … --socket-group … --jti …`, and runs
+  the client as the unprivileged `SMOKE_USER`. Set `SMOKE_USER` to a non-root
+  login and `EXECD_BIN` to a built binary (or let the script build
+  `dist/muzzle-execd`).
 
 ## Uninstall
 
-`systemctl disable --now muzzle-execd`, remove the unit file and
-`/usr/local/sbin/muzzle-execd`. `/etc/muzzle` and the signing-key pair can
-stay — nothing references them once the unit is gone, and the pair is needed
-again if the daemon returns.
+```bash
+sudo /usr/local/sbin/muzzle-execd uninstall [--purge] [--force]
+```
+
+See the CLI section above. After it: the unit and `/usr/local/sbin/muzzle-execd`
+are gone, the socket disappears with the service, and each exclave's
+`muzzle-mcp` reports `sudo_unavailable` (secrets keep working). `/etc/muzzle`
+and `/var/lib/muzzle-execd` survive unless `--purge`; keeping them is the safe
+default, because `host.json` carries the `hostId` every future grant must be
+bound to.

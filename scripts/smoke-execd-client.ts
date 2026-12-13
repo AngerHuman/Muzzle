@@ -5,12 +5,11 @@
  * grants with a throwaway key, exactly like the Hub would.
  *
  * Assertions:
- *   1. probe returns the host policy hash and the connected uid;
- *   2. prepare resolves the binary and returns the profile/limits;
+ *   1. probe returns the host id, the pinned kids and the connected uid;
+ *   2. prepare resolves the binary and returns the observation (path/hash/argv);
  *   3. exec runs the grant and returns stdout;
  *   4. replaying the same grant is `grant_replayed`;
- *   5. a command outside the policy is `policy_denied`;
- *   6. cancel from the same uid interrupts a long-running exec.
+ *   5. cancel from the same uid interrupts a long-running exec.
  *
  * Exits non-zero on the first failed assertion. It is driven by
  * `scripts/smoke-execd-root.sh` (or `bun run smoke:execd-client` with the
@@ -137,12 +136,10 @@ async function main(): Promise<void> {
   expect(probe.ok, `probe failed: ${probe.code} ${probe.message}`);
   const posture = probe.result as {
     available: boolean;
-    policyHash: string | null;
     callerUid: number;
     hostId: string;
   };
   expect(posture.available, "probe.available");
-  expect(typeof posture.policyHash === "string", "probe.policyHash");
   expect(posture.callerUid === args.uid, `probe.callerUid ${posture.callerUid} != ${args.uid}`);
   console.log(`ok probe: host=${posture.hostId} uid=${posture.callerUid}`);
 
@@ -196,15 +193,7 @@ async function main(): Promise<void> {
   expect(!replayed.ok && replayed.code === "grant_replayed", `replay: ${replayed.code}`);
   console.log("ok replay rejected: grant_replayed");
 
-  // 5. policy denial
-  const denied = await call(socket, "prepare", {
-    command: "id",
-    cwd: "/",
-  });
-  expect(!denied.ok && denied.code === "policy_denied", `denial: ${denied.code}`);
-  console.log("ok policy denial: policy_denied");
-
-  // 6. cancel: start a long exec on its own connection, then cancel by jti.
+  // 5. cancel: start a long exec on its own connection, then cancel by jti.
   const longPlan = await call(socket, "prepare", {
     command: "sleep",
     args: ["30"],
