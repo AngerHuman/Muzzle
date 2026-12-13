@@ -35,7 +35,7 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   a v1 `--config`/`--policy` unit to the v2 `--host`/`--keys` unit), not only
   when the binary version changes. On upgraded hosts it archives legacy
   `/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to
-  `*.migrated` by default; pass `--keep-v1-config` to leave them in place.
+  `*.migrated`.
 - **`execd` CLI:** `status` (read-only, no Hub session), `keys set <path>`
   (atomic rotation + `SIGHUP`), `uninstall [--purge] [--force]`, and
   `--version`/`-v`; global flags `--host`, `--keys`, `--socket`,
