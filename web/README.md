@@ -98,34 +98,35 @@ What happens on the login page:
 
 The pages call the real server API (`src/api.ts`):
 
-| Method         | Path                                                   | Description                                                                                                  |
-| -------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| GET            | `/api/health`                                          | Public health probe                                                                                          |
-| GET            | `/api/auth/session`                                    | Current session (`401` when signed out)                                                                      |
-| POST           | `/api/auth/pair/redeem`                                | Pairing code → `muzzle_session` cookie (login)                                                               |
-| POST           | `/api/auth/logout`                                     | Revokes the session and clears the cookie                                                                    |
-| GET            | `/api/exclaves`                                        | Exclaves                                                                                                     |
-| POST           | `/api/exclaves/build`                                  | Builds an exclave artifact                                                                                   |
-| GET            | `/api/exclaves/:id/download`                           | Downloads the artifact                                                                                       |
-| POST           | `/api/exclaves/:id/revoke`                             | Revokes the exclave (closes its live session)                                                                |
-| DELETE         | `/api/exclaves/:id`                                    | Hard-deletes the exclave                                                                                     |
-| GET            | `/api/exclaves/:id/sessions`                           | Session history of one exclave (detail dialog)                                                               |
-| GET            | `/api/secrets` · POST `/api/secrets`                   | Vault list / create (`409` on duplicate)                                                                     |
-| PATCH · DELETE | `/api/secrets/:id`                                     | Edit / delete one secret                                                                                     |
-| GET            | `/api/logs?exclaveId=&method=&status=&before=&limit=`  | Ops log, newest first (default limit 200, max 1000); live tail rides `/ws/admin`                             |
-| GET            | `/api/sources` · POST `/api/sources`                   | External sources list / create                                                                               |
-| GET            | `/api/sources/kinds`                                   | Supported source kinds and their config                                                                      |
-| PATCH          | `/api/sources/:id`                                     | Rename / change default modes                                                                                |
-| POST           | `/api/sources/:id/sync`                                | Import + reconcile all items the source reports                                                              |
-| GET            | `/api/sources/:id/probe` · `/api/sources/:id/items`    | Probe a source / inspect its items                                                                           |
-| GET            | `/api/stats`                                           | Aggregate stats (admin)                                                                                      |
-| GET            | `/api/sessions?exclaveId=&active=&limit=`              | Session list across exclaves (default limit 100)                                                             |
-| PATCH          | `/api/exclaves/:id/sudo`                               | Sudo gate: `{enabled?, allowedBins?, policy?}` (v1 policy only `always`; `409` without an elevating posture) |
-| POST           | `/api/exclaves/:id/sudo/revoke`                        | Revoke the gate: `{killInFlight?}` → `{revoked, pushed}`                                                     |
-| GET            | `/api/sudo/requests?exclaveId=&status=&before=&limit=` | Sudo audit history, newest first (opaque `before` cursor → `nextBefore`)                                     |
-| GET            | `/api/sudo/signing-keys`                               | Active/staged grant public keys + a ready `grant-keys.json` snippet                                          |
-| GET            | `/api/sudo/rotation-status?kid=`                       | Grant-key rotation gate over the enabled exclaves' `pinnedGrantKids`                                         |
-| WS             | `/ws/admin`                                            | Live admin event tail (logs page)                                                                            |
+| Method         | Path                                                    | Description                                                                                                         |
+| -------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| GET            | `/api/health`                                           | Public health probe                                                                                                 |
+| GET            | `/api/auth/session`                                     | Current session (`401` when signed out)                                                                             |
+| POST           | `/api/auth/pair/redeem`                                 | Pairing code → `muzzle_session` cookie (login)                                                                      |
+| POST           | `/api/auth/logout`                                      | Revokes the session and clears the cookie                                                                           |
+| GET            | `/api/exclaves`                                         | Exclaves                                                                                                            |
+| POST           | `/api/exclaves/build`                                   | Builds an exclave artifact                                                                                          |
+| GET            | `/api/exclaves/:id/download`                            | Downloads the artifact                                                                                              |
+| POST           | `/api/exclaves/:id/revoke`                              | Revokes the exclave (closes its live session)                                                                       |
+| DELETE         | `/api/exclaves/:id`                                     | Hard-deletes the exclave                                                                                            |
+| GET            | `/api/exclaves/:id/sessions`                            | Session history of one exclave (detail dialog)                                                                      |
+| GET            | `/api/secrets` · POST `/api/secrets`                    | Vault list / create (`409` on duplicate)                                                                            |
+| PATCH · DELETE | `/api/secrets/:id`                                      | Edit / delete one secret                                                                                            |
+| GET            | `/api/logs?exclaveId=&method=&status=&before=&limit=`   | Ops log, newest first (default limit 200, max 1000); live tail rides `/ws/admin`                                    |
+| GET            | `/api/sources` · POST `/api/sources`                    | External sources list / create                                                                                      |
+| GET            | `/api/sources/kinds`                                    | Supported source kinds and their config                                                                             |
+| PATCH          | `/api/sources/:id`                                      | Rename / change default modes                                                                                       |
+| POST           | `/api/sources/:id/sync`                                 | Import + reconcile all items the source reports                                                                     |
+| POST           | `/api/sources/:id/probe` · GET `/api/sources/:id/items` | Probe a source / inspect its items                                                                                  |
+| GET            | `/api/stats`                                            | Aggregate stats (admin)                                                                                             |
+| GET            | `/api/sessions?exclaveId=&active=&limit=`               | Session list across exclaves (default limit 100)                                                                    |
+| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?, allowedBins?, policy?}` (v1 policy only `always`; `409` without an elevating posture)        |
+| POST           | `/api/exclaves/:id/sudo/revoke`                         | Revoke the gate: `{killInFlight?}` → `{revoked, pushed}`                                                            |
+| GET            | `/api/sudo/requests?exclaveId=&status=&before=&limit=`  | Sudo audit history, newest first (opaque `before` cursor → `nextBefore`; `limit` ≤ 200)                             |
+| GET            | `/api/sudo/requests?requestId=`                         | One full audit record (the only surface with the complete `args` argv; list rows carry `argsCount` + `argsPreview`) |
+| GET            | `/api/sudo/signing-keys`                                | Active/staged grant public keys + a ready `grant-keys.json` snippet                                                 |
+| GET            | `/api/sudo/rotation-status?kid=`                        | Grant-key rotation gate over the enabled exclaves' `pinnedGrantKids`                                                |
+| WS             | `/ws/admin`                                             | Live admin event tail (logs page)                                                                                   |
 
 `POST /api/auth/login` still exists for CLI and mobile clients, but this console
 does not use it. The full admin REST contract is in `server/README.md`.
@@ -136,8 +137,9 @@ Two surfaces, both driven by the admin REST/WS above (server side:
 `server/src/features/sudo/`; host side: [`docs/ops/sudo-execd.md`](../docs/ops/sudo-execd.md)):
 
 - **The gate** — `SudoGateSection` inside the exclave detail dialog
-  (`/exclaves` → exclave → Sudo): a posture badge from a live `probe` of the
-  host's `muzzle-execd` (`hostId`, `policyHash`, pinned grant kids), the
+  (`/exclaves` → exclave → Sudo): a posture badge from the exclave's attested
+  `muzzle-execd` posture (`hostId`, `policyHash`, pinned grant kids; Refresh
+  re-reads it via resync/REST), the
   «Allow sudo» toggle, the `allowedBins` allowlist (the server-side ceiling;
   the host's `/etc/muzzle/sudo-policy.json` caps it again locally), «Revoke &
   Kill», and copyable host-setup snippets (`muzzle-execd.service`,
@@ -148,10 +150,13 @@ Two surfaces, both driven by the admin REST/WS above (server side:
   the section in sync.
 - **The history** — the `Sudo` tab of `/logs`: every `sudo_requests` row via
   `GET /api/sudo/requests` (newest first, filters by exclave and status,
-  «Load older» over the opaque cursor, a 2 000-row ceiling in the browser), a
-  detail dialog with the full audit record, and silent first-page refreshes on
-  the `sudo.resolved` admin event. The panel mounts lazily; the Ops tab stays
-  mounted underneath, so its loaded rows and live tail survive the switch.
+  «Load older» over the opaque cursor, a 2 000-row ceiling in the browser).
+  The list carries only `argsCount` + `argsPreview` (F63); opening a row
+  fetches the full record — including the complete `args` argv — with
+  `GET /api/sudo/requests?requestId=<id>`. Silent first-page refreshes ride the
+  minimal `sudo.resolved {id, status}` admin nudge. The panel mounts lazily;
+  the Ops tab stays mounted underneath, so its loaded rows and live tail
+  survive the switch.
 
 ## Build & deploy
 

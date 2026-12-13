@@ -106,7 +106,7 @@ The binary embeds no configuration: every path is a root-owned file under
 | `maxGrantTtlSec`                             | `5..60` — the hard local ceiling on any grant's `exp - iat`                                                                                                      |
 | `clockSkewSec`                               | `0..60` — tolerated `iat` skew into the future                                                                                                                   |
 | `maxConcurrentExecs` / `maxConcurrentPerUid` | `1..64`; per-uid must not exceed the global cap; over the cap → `executor_busy` (retryable)                                                                      |
-| `maxConnections`                             | optional, default `64`, `1..1024`                                                                                                                                |
+| `maxConnections`                             | optional, default `128`, `1..1024`; over the cap → `executor_busy` (retryable)                                                                                   |
 | `maxTimeoutMs`                               | `1_000..600_000` — host ceiling on any grant's `timeoutMs`                                                                                                       |
 | `maxOutputBytes`                             | `1_024..1_048_576` — host ceiling; the runner applies `min(grant, profile, host)`                                                                                |
 | `useSystemdScope`                            | required boolean — run each command in a `systemd-run --scope` (see below)                                                                                       |
@@ -271,16 +271,17 @@ The Hub signs grants with `<dbDir>/sudo-grant-key.pem` (`0600`) and
 | `binary_changed`                     | UDS error                         | the binary changed between `prepare` and `exec` (TOCTOU check) — reinstall or re-profile                                                   |
 | `binary_unsafe` / `binary_not_found` | UDS error                         | not a regular file / not root-owned / group-writable; or not in the fixed system `PATH`                                                    |
 | `peer_unauthorized`                  | audit `refused`                   | `SO_PEERCRED` uid not in `allowedUids` (file permissions already passed — the kernel refused)                                              |
-| `executor_busy`                      | UDS error, **retryable**          | `maxConcurrentExecs`/`maxConcurrentPerUid` reached                                                                                         |
+| `executor_busy`                      | UDS error, **retryable**          | `maxConnections`, `maxConcurrentExecs` or `maxConcurrentPerUid` reached                                                                    |
 | `too_large`                          | UDS error                         | response exceeds the 4 MiB frame cap — lower `maxOutputBytes`                                                                              |
 | `exec_failed {scope_required}`       | UDS error                         | root profile on a host without a systemd scope and `requireSystemdScopeForRoot: true`                                                      |
 
 **Journald is the audit trail:** `journalctl -u muzzle-execd` shows one compact
 JSON line per event (`exec`, `refused`, `cancelled`, `timeout`; statuses `ok`,
 `error`, `cancelled`, `timeout`) with `hostId`, `exclaveId`, `requestId`,
-`jti`, `callerUid`/`callerPid`, `profile`, `execPath`, `binarySha256`, `argv`,
-`cwd`, exit/signal, durations and byte counts — never raw stdout/stderr and
-never env values. Refusals (including `SO_PEERCRED` drops) are audited too.
+`jti`, `callerUid`/`callerPid`, `profile`, `execPath`, `binarySha256`,
+`argvCount`/`argvSha256` (the raw argv stays out of journald), `cwd`,
+exit/signal, durations and byte counts — never raw stdout/stderr and never env
+values. Refusals (including `SO_PEERCRED` drops) are audited too.
 
 ## Smoke and e2e
 
