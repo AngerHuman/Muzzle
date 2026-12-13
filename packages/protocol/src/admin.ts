@@ -1,9 +1,16 @@
 /**
  * The admin wire contract: the record shapes the server produces over REST and
  * the admin WS, plus the admin event union. The web console and the tests pin
- * both sides to these shapes; the runtime guards live in the web (a record
- * crossing the wire is checked before it may touch page state).
+ * both sides to these shapes; wire-crossing guards live next to their types
+ * (see `isSudoRequestsResponse`) or in the web (a record crossing the wire is
+ * checked before it may touch page state).
  */
+import {
+  type ExclaveSudoState,
+  type SudoGrantAlg,
+  type SudoRequestListItem,
+  type SudoRequestStatus,
+} from "./sudo";
 import {
   type BuildTarget,
   type OpLogStatus,
@@ -43,6 +50,11 @@ export interface ExclaveRecord {
   lastSeenAt: string | null;
   conflictCount: number;
   lastConflictAt: string | null;
+  /**
+   * The sudo gate projection of the exclave. Absent when sudo was never
+   * configured for it; present on every record once the sudo feature ships.
+   */
+  sudo?: ExclaveSudoState;
 }
 
 export interface BuildExclaveResponse {
@@ -323,6 +335,18 @@ export type AdminEvent =
       occurredAt: string;
     }
   | { type: "exclave.revoked"; exclave: ExclaveRecord }
+  /**
+   * Sudo gate: any exclave record mutation that is not a lifecycle edge (the
+   * sudo policy patch, a posture update). Carries the full record; the console
+   * may patch its row from it or refetch.
+   */
+  | { type: "exclave.updated"; exclave: ExclaveRecord }
+  /**
+   * Sudo audit nudge (F63): a minimal payload — the console re-reads the
+   * page over REST on this nudge, so the event carries only the id and the
+   * new status, never the (potentially large) audit record.
+   */
+  | { type: "sudo.resolved"; id: string; status: SudoRequestStatus }
   // Secret mutations: the exclaves page ignores them, but they are part of
   // the admin contract (historical: docs/archive/protocol-v1.md, "Admin";
   // current: server/README.md §8) — the union must stay complete so
@@ -346,3 +370,80 @@ export type AdminEvent =
       reqId?: AdminReqId;
     }
   | { type: "pong"; ts: number | null; serverTime: string };
+
+// --- sudo gate REST ---------------------------------------------------------------------
+
+/** One grant-signing public key, as served by `GET /api/sudo/signing-keys`. */
+export interface SudoPublicKeyInfo {
+  /** First 16 hex chars of `sha256(spkiDer)` — what exclave postures pin. */
+  kid: string;
+  /** Signature algorithm the key actually produces (truthful after drift). */
+  alg: SudoGrantAlg;
+  /** SPKI PEM of the public key. */
+  pubPem: string;
+  /** Full 64-hex `sha256` of the SPKI DER. */
+  spkiSha256: string;
+}
+
+/** The `GET /api/sudo/signing-keys` answer: the active/staged key pair plus the keys file. */
+export interface SudoSigningKeysResponse {
+  active: SudoPublicKeyInfo;
+  /** Present but null when no rotation key is staged. */
+  staged: SudoPublicKeyInfo | null;
+  /**
+   * The `/etc/muzzle/grant-keys.json` content as served over REST:
+   * pretty-printed JSON WITHOUT a trailing newline (the `\n` belongs to the
+   * on-disk file format, not to this field).
+   */
+  grantKeysJson: string;
+}
+
+/** The `POST /api/exclaves/:id/sudo/revoke` answer. */
+export interface SudoRevokeResponse {
+  revoked: true;
+  /** Whether the `sudo.revoke` nudge reached a live exclave socket. */
+  pushed: boolean;
+}
+
+/**
+ * The `GET /api/sudo/requests` envelope: one page of the sudo audit history.
+ * List items carry `argsCount`/`argsPreview` instead of the full argv (F63);
+ * a `requestId` query returns the single full record (the detail read).
+ */
+export interface SudoRequestsResponse {
+  requests: SudoRequestListItem[];
+  /** Opaque cursor for the next (older) page; `null` ends the history. */
+  nextBefore: string | null;
+}
+
+/** One exclave in the rotation-status audit: liveness plus upgrade state. */
+export interface SudoRotationExclave {
+  id: string;
+  lastSeenAt: string | null;
+  /** Never seen (or seen outside the rotation window): it cannot block rotation. */
+  stale: boolean;
+  /** Its executor posture already pins the `expectKid` signing key. */
+  upgraded: boolean;
+}
+
+/** The `GET /api/sudo/rotation-status` answer: whether a key rotation is safe. */
+export interface SudoRotationStatus {
+  rotationWindowMs: number;
+  expectKid: string;
+  safeToRotate: boolean;
+  exclaves: SudoRotationExclave[];
+}
+
+/**
+ * Runtime guard for the requests envelope crossing the wire. Deliberately
+ * shallow: individual rows are filtered through `isSudoRequestListItem` at
+ * the consumer level, so a malformed row costs one row, not the whole page.
+ */
+export function isSudoRequestsResponse(value: unknown): value is SudoRequestsResponse {
+  if (value === null || typeof value !== "object") return false;
+  const payload = value as Record<string, unknown>;
+  return (
+    Array.isArray(payload.requests) &&
+    (payload.nextBefore === null || typeof payload.nextBefore === "string")
+  );
+}

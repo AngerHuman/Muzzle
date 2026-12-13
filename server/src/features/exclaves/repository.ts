@@ -4,7 +4,9 @@ import type { ExclaveRow, NewExclaveRow } from "./types";
 const EXCLAVE_SELECT = `
   SELECT id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
          artifact_path, artifact_size, downloads, conflict_count, last_conflict_at,
-         created_at, revoked_at, last_seen_at, last_pins_hash
+         created_at, revoked_at, last_seen_at, last_pins_hash,
+         last_posture_json, last_posture_at,
+         sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at
   FROM exclaves
 `;
 
@@ -119,6 +121,24 @@ export function touchExclaveSeen(
       id,
     );
   }
+}
+
+/**
+ * Persists the posture the exclave attested in an `ATTEST` frame: the JSON
+ * snapshot and its timestamp, atomically. A no-op for an unknown id — UPDATE
+ * simply matches zero rows, so callers never have to pre-check existence.
+ */
+export function updateExclavePosture(
+  db: Database,
+  id: string,
+  postureJson: string,
+  now: string = new Date().toISOString(),
+): void {
+  db.query("UPDATE exclaves SET last_posture_json = ?, last_posture_at = ? WHERE id = ?").run(
+    postureJson,
+    now,
+    id,
+  );
 }
 
 /** Counts a rejected duplicate connection: the detectable "copied binary" event. */

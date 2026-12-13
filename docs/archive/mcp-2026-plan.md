@@ -98,7 +98,7 @@
 
 ## 2. План реализации (Muzzle)
 
-Сервер (`server/`), контракт `docs/protocol-v1.md` и `scripts/contract-bench.ts` изменений не требуют: меняется только stdio MCP-слой в `clients/basic/` и e2e-тесты.
+Сервер (`server/`), контракт `docs/archive/protocol-v1.md` и `scripts/contract-bench.ts` изменений не требуют: меняется только stdio MCP-слой в `clients/basic/` и e2e-тесты.
 
 ### Шаг 1. Вынести обработку JSON-RPC из `clients/basic/src/index.ts` в отдельный модуль
 
@@ -236,4 +236,4 @@
 - **Забытый `cwd` в конфиге OpenCode**: если в `~/.config/opencode/opencode.json` не указать фиксированный `"cwd"` для `muzzle`, `McpPool.key` будет разным для каждого каталога и OpenCode всё равно запустит по процессу на каталог (с теми же 4409). Нужно явно зафиксировать это в инструкции по настройке.
 - **Оставленный `"protocol": "legacy"` в конфиге OpenCode**: полностью отключает `pool: true` на стороне OpenCode (`index.ts:795`).
 - **Переподключение после падения процесса**: в пуле OpenCode падение общего процесса переводит все каталоги в `failed`, а при следующем `connect` поднимается один новый процесс (`pool.test.ts:234-241`). Со стороны Muzzle при закрытии `stdin` вызывается `session.stop()`, поэтому старая exclave-сессия корректно закрывается.
-- **Документация**: `docs/protocol-v1.md` описывает admin WS и exclave TCP (не MCP stdio), поэтому менять её не нужно. Если есть README/docs по настройке OpenCode для Muzzle — стоит добавить примечание про `"pool": true` и `"cwd"`.
+- **Документация**: `docs/archive/protocol-v1.md` описывает admin WS и exclave TCP (не MCP stdio), поэтому менять её не нужно. Если есть README/docs по настройке OpenCode для Muzzle — стоит добавить примечание про `"pool": true` и `"cwd"`.

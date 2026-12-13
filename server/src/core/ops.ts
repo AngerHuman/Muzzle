@@ -8,10 +8,23 @@
  */
 
 import type { OpLogStatus } from "@muzzle/protocol";
+import { MAX_OP_ID, OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import type { ServerConfig } from "./config";
+import { recentInWindow } from "./ratelimit";
+import { isRecord } from "./validation";
+
+/** The wire protocol version every ops handler advertises in `describe()`. */
+export const EXCLAVE_PROTOCOL_VERSION = 1;
 
 /** The slice of a live connection an ops handler is allowed to touch. */
 export interface OpsPeer {
   readonly identity: { readonly exclaveId: string };
+  /**
+   * Transport session id when the peer is session-based (e.g. a v2 tunnel
+   * session); absent for peers without one. Declared here so feature op
+   * handlers can read it without casting to hub-specific types.
+   */
+  readonly sessionId?: string;
   /**
    * Sends a JSON payload; false ⇒ the frame did not leave whole (the socket is gone
    * or its send window is full). Never throws. Not an ack: true means the transport
@@ -51,6 +64,184 @@ export interface OpOutcome {
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
   handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
-  /** An oversized frame; the handler owns the error code/message. */
-  oversize(conn: Peer, bytes: number): void;
+  /**
+   * An oversized frame; the handler owns the error code/message. Optional:
+   * `composeExclaveOps` forwards it to the first composed handler only, so
+   * later handlers need not implement it (the composer answers itself when
+   * the first handler has none).
+   */
+  oversize?(conn: Peer, bytes: number): void;
+}
+
+/**
+ * Narrow hub push port so downstream features (e.g. sudo) never import
+ * `features/hub`. Returns the allocated `eventId`, or `null` when no admitted
+ * tunnel was in an eligible phase or the write failed.
+ */
+export interface ExclaveEventPort {
+  sendEvent(exclaveId: string, kind: string, payload: unknown): number | null;
+}
+
+/**
+ * The single copy of the shared ops error texts: the composer raises them
+ * itself and the feature handlers reuse them, so the wire wording cannot
+ * drift between copies. Vault-specific codes (not_found, upstream_*, …)
+ * stay in the vault handler's own table.
+ */
+export const COMPOSE_ERROR_MESSAGES = {
+  unknown_op: "Unknown operation.",
+  bad_request: "Malformed operation request.",
+  rate_limited: "Operation rate limit exceeded.",
+  server_error: "Internal server error.",
+} as const;
+
+type ComposeErrorCode = keyof typeof COMPOSE_ERROR_MESSAGES;
+
+/**
+ * Frame admission stays hand-written, like the feature handlers: `opId` echoes `null` when unusable.
+ */
+export function parseOpId(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_OP_ID
+    ? raw
+    : null;
+}
+
+/** The limits every ops handler advertises: the shared wire-contract slice of the config. */
+export function buildOpsLimits(config: ServerConfig): ExclaveOpsLimits {
+  return {
+    maxOpFrameBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
+    maxConcurrentOps: config.opsMaxConcurrent,
+    opsPerWindow: config.opsLimit,
+    windowMs: config.opsWindowMs,
+    sessionStaleMs: config.sessionStaleMs,
+  };
+}
+
+/** Sends an `ok` frame; the exact shape the ops wire contract expects. */
+export function sendOpsOk(conn: OpsPeer, opId: number, result: unknown): void {
+  conn.send({ type: "ok", opId, result });
+}
+
+/** Sends an `err` frame; `details` is omitted from the frame entirely when absent. */
+export function sendOpsError(
+  conn: OpsPeer,
+  opId: number | null,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+): void {
+  const frame: Record<string, unknown> = { type: "err", opId, code, message };
+  if (details) frame.details = details;
+  conn.send(frame);
+}
+
+function sendComposeErr(
+  conn: OpsPeer,
+  opId: number | null,
+  code: ComposeErrorCode,
+  details?: Record<string, unknown>,
+): OpOutcome {
+  sendOpsError(conn, opId, code, COMPOSE_ERROR_MESSAGES[code], details);
+  return { status: "err", errorCode: code };
+}
+
+/**
+ * Composes several feature ops handlers (vault + sudo) into one, so the hub
+ * sees a single handler again:
+ *
+ * - `describe()` advertises the **union** of the handlers' capabilities;
+ *   `protocolVersion` and `limits` come from the first handler (the composed
+ *   features agree on the wire contract; the first one defines it).
+ * - `handle()` admits the frame the same way the vault handler does: **one
+ *   shared sliding window** (`opsLimit / opsWindowMs` per exclave) runs
+ *   **before admission and dispatch** — every frame, even a malformed one,
+ *   spends the same per-exclave budget — and then routes by method to the
+ *   handler that advertises it. The shared window is what keeps `sudo.*` from
+ *   doubling the op budget: `secrets.*` and `sudo.*` spend from the same
+ *   window.
+ * - `oversize()` is forwarded to the first handler, which owns the frame cap.
+ *
+ * The composed handler never rejects; a defect inside a sub-handler becomes a
+ * `server_error` frame. `retryable` is not stamped here — the hub's error
+ * matrix owns it.
+ */
+export function composeExclaveOps(
+  handlers: ExclaveOpsHandler[],
+  config: ServerConfig,
+): ExclaveOpsHandler {
+  /** One sliding window across every composed handler, keyed by exclave id. */
+  const opWindows: Map<string, number[]> = new Map();
+  const dispatch = new Map<string, ExclaveOpsHandler>();
+  const capabilities: string[] = [];
+  for (const handler of handlers) {
+    for (const capability of handler.describe().capabilities) {
+      if (!dispatch.has(capability)) {
+        dispatch.set(capability, handler);
+        capabilities.push(capability);
+      }
+    }
+  }
+
+  /** Records one op; returns the milliseconds until the window frees up, or `null` when admitted. */
+  function rateGate(conn: OpsPeer, now: number): number | null {
+    const exclaveId = conn.identity.exclaveId;
+    const recent = recentInWindow(opWindows, exclaveId, now, config.opsWindowMs);
+    if (recent.length < config.opsLimit) {
+      opWindows.set(exclaveId, [...recent, now]);
+      return null;
+    }
+    const oldest = recent[0] ?? now;
+    return Math.max(1, config.opsWindowMs - (now - oldest));
+  }
+
+  return {
+    describe(): ExclaveOpsDescriptor {
+      const [first] = handlers;
+      const base = first?.describe();
+      return {
+        protocolVersion: base?.protocolVersion ?? EXCLAVE_PROTOCOL_VERSION,
+        capabilities: [...capabilities],
+        limits: base?.limits ?? buildOpsLimits(config),
+      };
+    },
+    async handle(conn, payload): Promise<OpOutcome> {
+      const opId = parseOpId(payload.opId);
+      try {
+        // One shared window before admission and dispatch, exactly like the
+        // vault handler: every composed method — and every malformed frame —
+        // spends the same per-exclave budget, so a burst of `sudo.*` cannot
+        // outrun `secrets.*` (nor vice versa) and the pair never double-charges.
+        const retryAfterMs = rateGate(conn, Date.now());
+        if (retryAfterMs !== null) {
+          return sendComposeErr(conn, opId, "rate_limited", { retryAfterMs });
+        }
+
+        const method = payload.method;
+        const params = payload.params;
+        if (opId === null || typeof method !== "string" || !isRecord(params)) {
+          return sendComposeErr(conn, opId, "bad_request");
+        }
+
+        const handler = dispatch.get(method);
+        if (handler === undefined) {
+          return sendComposeErr(conn, opId, "unknown_op");
+        }
+        return await handler.handle(conn, payload);
+      } catch {
+        return sendComposeErr(conn, opId, "server_error");
+      }
+    },
+    oversize(conn, bytes) {
+      const [first] = handlers;
+      if (first?.oversize !== undefined) {
+        first.oversize(conn, bytes);
+        return;
+      }
+      sendComposeErr(conn, null, "bad_request", {
+        reason: "too_large",
+        maxBytes: buildOpsLimits(config).maxOpFrameBytes,
+        bytes,
+      });
+    },
+  };
 }

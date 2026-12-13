@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 
@@ -64,6 +65,20 @@ export interface ServerConfig {
   sourceTimeoutMs: number;
   /** Hard byte cap on stdout/stderr from a provider subprocess. */
   sourceOutputCapBytes: number;
+  /** PEM private key signing sudo grants; absent → generated (or in-memory for `:memory:` DBs). */
+  sudoSigningKeyPath?: string;
+  /** PEM public key matching `sudoSigningKeyPath`; both halves must exist together. */
+  sudoSigningPubPath?: string;
+  /** Staged next private key for the two-step rotation; requires `sudoSigningPubNextPath` too. */
+  sudoSigningKeyNextPath?: string;
+  /** Staged next public key; serves `GET /api/sudo/signing-keys` while rotating. */
+  sudoSigningPubNextPath?: string;
+  /** Algorithm of the grant signature; `ed25519` by default. */
+  sudoSigningAlg: SudoGrantAlg;
+  /** Lifetime of a minted sudo grant, in seconds; clamped to `SUDO_REQUEST_LIMITS` bounds. */
+  sudoGrantTtlSec: number;
+  /** `timeoutMs` applied when a sudo request does not carry one; clamped like `SUDO_REQUEST_LIMITS`. */
+  sudoDefaultTimeoutMs: number;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -110,6 +125,32 @@ function certAlgEnv(
       `falling back to "${fallback}". Valid values: ${CERT_ALGORITHMS.join(", ")}.`,
   );
   return fallback;
+}
+
+/** Reads the sudo grant-signature algorithm env var; junk falls back to ed25519 with a warning. */
+function sudoAlgEnv(raw: string | undefined): SudoGrantAlg {
+  const value = raw?.trim().toLowerCase();
+  if (value === undefined || value === "") return "ed25519";
+  if ((SUDO_GRANT_ALGS as readonly string[]).includes(value)) {
+    return value as SudoGrantAlg;
+  }
+  console.warn(
+    `[config] MUZZLE_SUDO_SIGNING_ALG: unknown grant algorithm ${JSON.stringify(raw)}; ` +
+      `falling back to "ed25519". Valid values: ${SUDO_GRANT_ALGS.join(", ")}.`,
+  );
+  return "ed25519";
+}
+
+/**
+ * Reads an integer env var with a fallback for missing or unparseable values,
+ * then clamps the result into `min..max` — a sudo knob can never drift past a
+ * contract bound (e.g. a grant TTL longer than the one-shot window allows).
+ */
+function clampedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value)) return fallback;
+  return Math.min(Math.max(value, min), max);
 }
 
 /**
@@ -232,5 +273,34 @@ export function loadConfig(
     sourceTimeoutMs: overrides.sourceTimeoutMs ?? positiveInt(env.MUZZLE_SOURCE_TIMEOUT_MS, 15_000),
     sourceOutputCapBytes:
       overrides.sourceOutputCapBytes ?? positiveInt(env.MUZZLE_SOURCE_OUTPUT_CAP, 4_194_304),
+    // `|| undefined`: a whitespace-only env value trims to `""`, which must
+    // read as "not set" (the Boolean() pairing checks treat `""` as set).
+    sudoSigningKeyPath:
+      overrides.sudoSigningKeyPath ?? (env.MUZZLE_SUDO_SIGNING_KEY_PATH?.trim() || undefined),
+    sudoSigningPubPath:
+      overrides.sudoSigningPubPath ?? (env.MUZZLE_SUDO_SIGNING_PUB_PATH?.trim() || undefined),
+    sudoSigningKeyNextPath:
+      overrides.sudoSigningKeyNextPath ??
+      (env.MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH?.trim() || undefined),
+    sudoSigningPubNextPath:
+      overrides.sudoSigningPubNextPath ??
+      (env.MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH?.trim() || undefined),
+    sudoSigningAlg: overrides.sudoSigningAlg ?? sudoAlgEnv(env.MUZZLE_SUDO_SIGNING_ALG),
+    sudoGrantTtlSec:
+      overrides.sudoGrantTtlSec ??
+      clampedInt(
+        env.MUZZLE_SUDO_GRANT_TTL_SEC,
+        SUDO_REQUEST_LIMITS.maxGrantTtlSec,
+        SUDO_REQUEST_LIMITS.minGrantTtlSec,
+        SUDO_REQUEST_LIMITS.maxGrantTtlSec,
+      ),
+    sudoDefaultTimeoutMs:
+      overrides.sudoDefaultTimeoutMs ??
+      clampedInt(
+        env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS,
+        60_000,
+        SUDO_REQUEST_LIMITS.minTimeoutMs,
+        SUDO_REQUEST_LIMITS.maxTimeoutMs,
+      ),
   };
 }

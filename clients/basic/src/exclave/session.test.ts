@@ -16,6 +16,7 @@ import { TcpApi } from "../api/tcp";
 import {
   createDefaultBackoff,
   createExclaveSession,
+  type ExclaveEvent,
   type ExclaveSession,
   type ExclaveSessionOptions,
 } from "./session";
@@ -52,6 +53,8 @@ interface FakeHubOptions {
   conflictReason?: string;
   /** `retryAfterMs` carried by the `4409` bye (the real hub sends one). */
   conflictRetryAfterMs?: number;
+  /** `sudoEnabled` carried by the `READY` (default `false`, like the real hub in Phase 0). */
+  sudoEnabled?: boolean;
 }
 
 interface FakeHub {
@@ -63,6 +66,10 @@ interface FakeHub {
   pings(): Ping[];
   /** OP frames the hub received. */
   ops(): Op[];
+  /** `eventId`s the client acked with an `EventAck`. */
+  eventAcks(): number[];
+  /** The `posture` of every ATTEST the hub received, in handshake order. */
+  postures(): Record<string, unknown>[];
   /** Pushes one v2 message to every open socket. */
   broadcast(message: WireMessage): void;
   /** Abruptly kills every open socket (the client sees close code 1006). */
@@ -137,6 +144,8 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     handshakes: 0,
     pings: [] as Ping[],
     ops: [] as Op[],
+    eventAcks: [] as number[],
+    postures: [] as Record<string, unknown>[],
   };
   const sockets = new Set<FakeSocket>();
 
@@ -239,7 +248,11 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
               socket.write(encodeWireMessage(makeWelcome(handshake, options)));
               break;
             }
+            case MESSAGE_TYPE.EVENT_ACK:
+              state.eventAcks.push(message.eventId);
+              break;
             case MESSAGE_TYPE.ATTEST:
+              state.postures.push(message.posture);
               if (postWelcomeConflict(socket.data.handshake)) {
                 closeWith(
                   socket,
@@ -257,7 +270,7 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
                     "secrets.get",
                     "secrets.inject",
                   ],
-                  sudoEnabled: false,
+                  sudoEnabled: options.sudoEnabled ?? false,
                   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
                 }),
               );
@@ -375,6 +388,8 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
     handshakes: () => state.handshakes,
     pings: () => state.pings,
     ops: () => state.ops,
+    eventAcks: () => state.eventAcks,
+    postures: () => state.postures,
     broadcast(message) {
       const frame = encodeWireMessage(message);
       for (const socket of sockets) socket.write(frame);
@@ -779,6 +794,172 @@ describe("exclave session", () => {
   });
 });
 
+describe("exclave session event plane", () => {
+  test("a server Event reaches onEvent and the client auto-acks it", async () => {
+    const hub = startFakeHub();
+    const session = track(connect(hub));
+    const events: ExclaveEvent[] = [];
+    session.onEvent((event) => events.push(event));
+
+    await waitFor(() => session.isReady());
+
+    hub.broadcast({
+      type: MESSAGE_TYPE.EVENT,
+      eventId: 7,
+      kind: "ops.ping",
+      payload: { note: "opaque to the session layer" },
+    });
+
+    await waitFor(() => events.length === 1);
+    expect(events[0]).toEqual({
+      eventId: 7,
+      kind: "ops.ping",
+      payload: { note: "opaque to the session layer" },
+    });
+    // The kernel acks every delivered event on its own.
+    await waitFor(() => hub.eventAcks().includes(7));
+  });
+
+  test("unsubscribing stops delivery without breaking the tunnel", async () => {
+    const hub = startFakeHub();
+    const session = track(connect(hub));
+    const events: ExclaveEvent[] = [];
+    const unsubscribe = session.onEvent((event) => events.push(event));
+
+    await waitFor(() => session.isReady());
+
+    hub.broadcast({ type: MESSAGE_TYPE.EVENT, eventId: 1, kind: "first", payload: null });
+    await waitFor(() => events.length === 1);
+
+    unsubscribe();
+    hub.broadcast({ type: MESSAGE_TYPE.EVENT, eventId: 2, kind: "second", payload: null });
+    // The second event still travels (the ack proves the tunnel delivered it)…
+    await waitFor(() => hub.eventAcks().includes(2));
+    await Bun.sleep(30);
+    // …but nobody is left to hear it.
+    expect(events).toHaveLength(1);
+    expect(session.isReady()).toBe(true);
+  });
+
+  test("a throwing subscriber never trips the tunnel's 1011 close", async () => {
+    const hub = startFakeHub();
+    const session = track(connect(hub));
+    const received: ExclaveEvent[] = [];
+    session.onEvent(() => {
+      throw new Error("subscriber defect");
+    });
+    session.onEvent((event) => received.push(event));
+
+    await waitFor(() => session.isReady());
+
+    hub.broadcast({ type: MESSAGE_TYPE.EVENT, eventId: 1, kind: "first", payload: null });
+    await waitFor(() => received.length === 1);
+
+    // The tunnel survives: a second event still reaches the healthy subscriber.
+    hub.broadcast({ type: MESSAGE_TYPE.EVENT, eventId: 2, kind: "second", payload: null });
+    await waitFor(() => received.length === 2);
+    expect(session.isReady()).toBe(true);
+    expect(session.state()).toBe("ready");
+  });
+});
+
+describe("exclave session sudo gate", () => {
+  test("sudoEnabled is false before READY, true on Ready.sudoEnabled, false after a drop", async () => {
+    const hub = startFakeHub({ sudoEnabled: true });
+    const session = track(connect(hub, { backoff: () => 50 }));
+
+    // The first dial has not completed: no READY has arrived yet.
+    expect(session.sudoEnabled()).toBe(false);
+
+    await waitFor(() => session.isReady());
+    expect(session.sudoEnabled()).toBe(true);
+
+    hub.terminateAll();
+    // The flag dies with the tunnel, before any reconnect can restore it
+    // (the 50 ms backoff keeps the reset observable).
+    await waitFor(() => !session.sudoEnabled());
+    await waitFor(() => session.isReady());
+    expect(session.sudoEnabled()).toBe(true);
+  });
+
+  test("sudoEnabled stays false when the server advertises false", async () => {
+    const hub = startFakeHub();
+    const session = track(connect(hub));
+
+    await waitFor(() => session.isReady());
+
+    expect(session.sudoEnabled()).toBe(false);
+  });
+});
+
+describe("exclave session lazy posture", () => {
+  test("a posture function is re-probed on every handshake", async () => {
+    const hub = startFakeHub();
+    let probes = 0;
+    const session = track(
+      connect(hub, {
+        identity: {
+          posture: () => {
+            probes += 1;
+            return { probed: probes };
+          },
+        },
+        backoff: () => 5,
+      }),
+    );
+
+    await waitFor(() => session.isReady());
+
+    expect(probes).toBe(1);
+    expect(hub.postures()).toEqual([{ probed: 1 }]);
+
+    hub.terminateAll();
+    await waitFor(() => session.isReady() && hub.handshakes() === 2);
+
+    expect(probes).toBe(2);
+    expect(hub.postures()).toEqual([{ probed: 1 }, { probed: 2 }]);
+  });
+
+  test("an async posture is awaited per attempt", async () => {
+    const hub = startFakeHub();
+    let probes = 0;
+    const session = track(
+      connect(hub, {
+        identity: {
+          posture: async () => {
+            probes += 1;
+            await Bun.sleep(1);
+            return { probed: probes };
+          },
+        },
+      }),
+    );
+
+    await waitFor(() => session.isReady());
+
+    expect(probes).toBe(1);
+    expect(hub.postures()).toEqual([{ probed: 1 }]);
+  });
+
+  test("a throwing posture falls back to an empty posture without breaking the handshake", async () => {
+    const hub = startFakeHub();
+    const session = track(
+      connect(hub, {
+        identity: {
+          posture: () => {
+            throw new Error("execd socket is down");
+          },
+        },
+      }),
+    );
+
+    await waitFor(() => session.isReady());
+
+    expect(session.isReady()).toBe(true);
+    expect(hub.postures()).toEqual([{}]);
+  });
+});
+
 describe("TcpApi over the exclave session", () => {
   function createApi(hub: FakeHub, options: { timeoutMs?: number } = {}) {
     const session = track(connect(hub));
@@ -790,6 +971,7 @@ describe("TcpApi over the exclave session", () => {
         clientKey: CLIENT_CERT.keyPem,
         serverCert: SERVER_CERT.certPem,
         serverCerts: [SERVER_CERT.certPem],
+        execdSocketPath: "/run/muzzle/exec.sock",
       },
       session,
       options,

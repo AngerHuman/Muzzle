@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { type ExclaveSudoState, isExclaveSudoState } from "@muzzle/protocol/sudo";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import { randomHex, sha256Hex } from "../../core/crypto";
+import { parseExclaveSudoState } from "../../core/sudo-state";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS, generateSelfSignedCert } from "../../core/tls";
 import {
   getExclaveRow,
@@ -54,12 +56,46 @@ export async function createExclaveCredentials(
   };
 }
 
+/**
+ * Projects the sudo gate state from the row through the shared
+ * `core/sudo-state` decoder: corrupt or foreign JSON degrades instead of
+ * throwing (a bad posture reads as `null`, a bad bin list as the deny-all
+ * `[]` flagged corrupt), and an unknown policy falls back to `always`.
+ * Imports only `@muzzle/protocol` and `core/` — never `features/sudo` — so
+ * the exclave → sudo cycle the architecture test forbids cannot form.
+ */
+function sudoProjection(row: ExclaveRow): ExclaveSudoState {
+  return parseExclaveSudoState({
+    enabled: row.sudo_enabled,
+    policy: row.sudo_policy,
+    allowedBinsJson: row.sudo_allowed_bins,
+    leaseExpiresAt: row.sudo_lease_expires_at,
+    postureJson: row.last_posture_json,
+    postureAt: row.last_posture_at,
+  }).state;
+}
+
+/**
+ * Whether the record carries a `sudo` projection at all: an exclave that never
+ * touched the gate (fail-closed defaults, no posture) keeps the exact pre-sudo
+ * record shape, so old REST/WS consumers see no new field.
+ */
+function hasSudoState(row: ExclaveRow): boolean {
+  return (
+    row.sudo_enabled === 1 ||
+    row.sudo_policy !== "always" ||
+    row.sudo_allowed_bins !== "[]" ||
+    row.last_posture_json !== null
+  );
+}
+
 export function toExclaveRecord(
   row: ExclaveRow,
   presence: ExclavePresence = EMPTY_PRESENCE,
   fallbackLastSeen: string | null = null,
 ): ExclaveRecord {
   const status: ExclaveStatus = row.revoked_at ? "revoked" : "active";
+  const sudo = hasSudoState(row) ? sudoProjection(row) : null;
 
   return {
     id: row.id,
@@ -77,6 +113,7 @@ export function toExclaveRecord(
     lastSeenAt: presence.lastSeenAt ?? fallbackLastSeen,
     conflictCount: row.conflict_count,
     lastConflictAt: row.last_conflict_at,
+    ...(sudo !== null && isExclaveSudoState(sudo) ? { sudo } : {}),
   };
 }
 
@@ -118,4 +155,5 @@ export {
   recordConflict,
   revokeExclave,
   touchExclaveSeen,
+  updateExclavePosture,
 } from "./repository";

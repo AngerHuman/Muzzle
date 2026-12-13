@@ -6,6 +6,7 @@ import type {
   SourceKindDescriptor,
   SourceRecord,
 } from "@muzzle/protocol/admin";
+import { type ExclaveSudoState, SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
 import {
   type BuildTarget,
   DEFAULT_SOURCE_MODES,
@@ -33,7 +34,35 @@ export type {
   SecretOrigin,
   SessionUser,
   SourceConfigFieldDescriptor,
+  SudoPublicKeyInfo,
+  SudoRequestsResponse,
+  SudoRevokeResponse,
+  SudoRotationExclave,
+  SudoRotationStatus,
+  SudoSigningKeysResponse,
 } from "@muzzle/protocol/admin";
+export { isSudoRequestsResponse } from "@muzzle/protocol/admin";
+// The sudo gate contract itself lives in `@muzzle/protocol/sudo` (the same
+// pure-data module the server, the clients and the tests read); the web console
+// re-exports it so pages import one module for every wire shape.
+export type {
+  ExclaveExecutorPosture,
+  ExclavePosture,
+  ExclaveSudoState,
+  SudoGrantAlg,
+  SudoPolicy,
+  SudoRequestListItem,
+  SudoRequestRecord,
+  SudoRequestStatus,
+} from "@muzzle/protocol/sudo";
+export {
+  canPostureElevate,
+  isExclaveSudoState,
+  isSudoRequestListItem,
+  isSudoRequestRecord,
+  isValidPosture,
+  SUDO_REQUEST_STATUSES,
+} from "@muzzle/protocol/sudo";
 export type { OpLogStatus, OpsMethodName } from "@muzzle/protocol/vocabulary";
 export {
   MAX_FIELD_BYTES,
@@ -43,7 +72,6 @@ export {
   MAX_URI_BYTES,
   MAX_URIS,
 } from "@muzzle/protocol/vocabulary";
-
 // Imported above and re-exported for consumers of `web/src/shared/types`.
 export {
   type BuildTarget,
@@ -62,6 +90,23 @@ export {
   type SourceRecord,
 };
 
+/** A record whose `sudo` was never populated (legacy / untouched gate). */
+export const LEGACY_SUDO: ExclaveSudoState = {
+  enabled: false,
+  policy: "always",
+  allowedBins: [],
+  leaseExpiresAt: null,
+  posture: null,
+  lastPostureAt: null,
+};
+
+/**
+ * Server caps mirrored for client-side feedback — aliases of the shared
+ * `SUDO_REQUEST_LIMITS` (the single source of truth in `@muzzle/protocol/sudo`).
+ */
+export const SUDO_MAX_ALLOWED_BINS = SUDO_REQUEST_LIMITS.maxAllowedBins;
+export const SUDO_MAX_ALLOWED_BIN_LENGTH = SUDO_REQUEST_LIMITS.maxAllowedBinLength;
+
 /** The presence vocabulary the UI derives from a record's live fields. */
 export type ExclavePresenceState = "connected" | "offline" | "revoked";
 
@@ -79,6 +124,10 @@ export function deriveExclavePresence(exclave: ExclaveRecord): ExclavePresenceSt
  * every field the UI dereferences, including the live presence fields that
  * are spread into page state — a record that passes here cannot poison good
  * state with `connected: "yes"` or a non-numeric tally.
+ *
+ * Deliberately not checked: the optional `sudo` field. A record whose sudo
+ * projection is missing or malformed still passes — the sudo section falls
+ * back to `LEGACY_SUDO` rather than the whole row being dropped.
  */
 export function isExclaveRecord(value: unknown): value is ExclaveRecord {
   if (value === null || typeof value !== "object") return false;

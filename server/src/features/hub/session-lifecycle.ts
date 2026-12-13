@@ -114,7 +114,7 @@ export class SessionLifecycle {
   oversize(conn: ExclaveConnection, bytes: number): void {
     const connection = this.slots.slotHolder(conn);
     if (!connection) return;
-    this.ops?.oversize(connection, bytes);
+    this.ops?.oversize?.(connection, bytes);
   }
 
   /** The socket is gone: free the slot and close the session row. */

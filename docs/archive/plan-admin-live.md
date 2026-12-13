@@ -443,7 +443,7 @@ No change expected: `runtime: hub` already passes the hub, which now satisfies
 the widened `ExclaveRuntime`; `registerLogRoutes` is untouched. Typecheck is the
 verification.
 
-### 5.8 `docs/protocol-v1.md`
+### 5.8 `docs/archive/protocol-v1.md`
 
 Append to the **Admin** section (do not touch the frozen header, paths, auth or
 close-code table):

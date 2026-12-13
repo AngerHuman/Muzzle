@@ -29,7 +29,7 @@ import { generateSelfSignedCert } from "../../core/tls";
 import { Auth } from "../auth";
 import type { ExclaveOpsHandler } from "./ports";
 import { Hub } from "./service";
-import { ExclaveTcpTransport } from "./transport-tcp-exclave";
+import { ExclaveTcpTransport, type ExclaveTcpTransportDeps } from "./transport-tcp-exclave";
 
 /**
  * The op handler is irrelevant to the caps and the lifecycle: the cap gate
@@ -66,6 +66,8 @@ interface Harness {
 function makeHarness(
   overrides: Partial<ServerConfig> = {},
   opsHandler: ExclaveOpsHandler = FAKE_OPS,
+  /** Step 0.3 hooks under test: sudo resolver and event-ack subscriber. */
+  hooks: Pick<ExclaveTcpTransportDeps, "resolveSudoEnabled" | "onEventAck"> = {},
 ): Harness {
   const db = openDatabase(":memory:");
   const config = loadConfig({
@@ -98,6 +100,7 @@ function makeHarness(
     maxPerIp: config.exclaveMaxPerIp,
     config,
     ops: opsHandler,
+    ...hooks,
   });
   return {
     db,
@@ -260,6 +263,12 @@ function tlsConnect(
             if (answerPings && message.type === MESSAGE_TYPE.PING) {
               connection.send({ type: MESSAGE_TYPE.PONG, ts: Date.now(), echo: message.ts });
             }
+            // Mirror the kernel's exclave side, which acks every Event right
+            // away (its read loop must not block on subscribers): the server's
+            // `onEventAck` port fires from this inbound ack.
+            if (message.type === MESSAGE_TYPE.EVENT) {
+              connection.send({ type: MESSAGE_TYPE.EVENT_ACK, eventId: message.eventId });
+            }
           }
         },
         close() {
@@ -408,6 +417,81 @@ describe("ExclaveTcpTransport (v2, @muzzle/tunnel)", () => {
       await conn.closed;
       // The slot frees again: presence forgets the exclave.
       await waitForCondition(() => h.hub.connectedExclaveCount() === 0);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Step 0.3: the event plane (sendEvent / EventAck) and the sudo hook
+  // -------------------------------------------------------------------------
+
+  test("sendEvent delivers an Event; the client's EventAck triggers onEventAck", async () => {
+    const acks: Array<{ exclaveId: string; eventId: number }> = [];
+    const h = makeHarness({}, FAKE_OPS, {
+      onEventAck: (exclaveId, eventId) => acks.push({ exclaveId, eventId }),
+    });
+    try {
+      const port = await h.transport.start();
+      const clientCert = generateSelfSignedCert({
+        cn: "exclave-alpha",
+        days: 30,
+        algorithm: "ed25519",
+      });
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem);
+      await handshaken(conn);
+
+      // An exclave with no admitted tunnel: the nudge goes nowhere.
+      expect(h.transport.sendEvent("exclave-ghost", "sudo.request", {})).toBeNull();
+
+      const eventId = h.transport.sendEvent("exclave-alpha", "sudo.request", { requestId: 42 });
+      expect(eventId).toBe(1);
+
+      // The Event reaches the connected client, whole and addressed.
+      const event = await conn.waitFor(MESSAGE_TYPE.EVENT);
+      expect(event).toMatchObject({
+        type: MESSAGE_TYPE.EVENT,
+        eventId: 1,
+        kind: "sudo.request",
+        payload: { requestId: 42 },
+      });
+
+      // The client auto-acked it (the tlsConnect rig); the server-side hook ran.
+      await waitForCondition(() => acks.length === 1);
+      expect(acks[0]).toEqual({ exclaveId: "exclave-alpha", eventId: 1 });
+
+      // Per-tunnel monotonic ids: the next event is 2.
+      expect(h.transport.sendEvent("exclave-alpha", "sudo.revoke", {})).toBe(2);
+
+      conn.close();
+      await conn.closed;
+      await waitForCondition(() => h.hub.connectedExclaveCount() === 0);
+      // The exclave is disconnected: no admitted tunnel, no event id.
+      expect(h.transport.sendEvent("exclave-alpha", "sudo.request", {})).toBeNull();
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test("resolveSudoEnabled flows through the transport into Ready.sudoEnabled", async () => {
+    const h = makeHarness({}, FAKE_OPS, { resolveSudoEnabled: () => true });
+    try {
+      const port = await h.transport.start();
+      const clientCert = generateSelfSignedCert({
+        cn: "exclave-alpha",
+        days: 30,
+        algorithm: "ed25519",
+      });
+      seedExclaveRow(h.db, "exclave-alpha", fingerprintOfPem(clientCert.certPem));
+      const conn = await tlsConnect(port, clientCert, h.serverCertPem);
+      await handshaken(conn);
+
+      const ready = conn.messages.find((message) => message.type === MESSAGE_TYPE.READY);
+      expect(ready).toMatchObject({ type: MESSAGE_TYPE.READY, sudoEnabled: true });
+
+      conn.close();
+      await conn.closed;
     } finally {
       await h.stop();
     }

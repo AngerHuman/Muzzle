@@ -3,7 +3,13 @@ export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
 export interface ReadLinesOptions {
   maxBytes?: number;
-  /** Called once per discarded oversized line. */
+  /**
+   * Called once per oversized line, the moment it crosses the cap — not at
+   * its terminating newline. A line that never ends (> cap bytes without a
+   * newline) still reports, so a caller can classify the stream (e.g. the
+   * execd client answers `malformed` instead of waiting for `closed` or a
+   * timeout) and stop reading before the resynchronisation completes.
+   */
   onOversized?: (bytes: number) => void;
 }
 
@@ -14,9 +20,11 @@ const NEWLINE = 0x0a;
  * more than `maxBytes` of a single message.
  *
  * An oversized line is dropped and the reader is resynchronised to the next
- * newline, so the session stays usable. This mirrors the official Rust MCP SDK;
- * readline-style APIs cannot be bounded, because by the time the length is known
- * the memory has already been committed.
+ * newline, so the session stays usable; `onOversized` fires the moment the
+ * line crosses the cap, before that newline (or before EOF when the line
+ * never ends). This mirrors the official Rust MCP SDK; readline-style APIs
+ * cannot be bounded, because by the time the length is known the memory has
+ * already been committed.
  */
 export async function* readLines(
   stream: AsyncIterable<Uint8Array>,
@@ -38,6 +46,10 @@ export async function* readLines(
         discarding = true;
         pending = [];
         pendingBytes = 0;
+        // Fire on entry into `discarding`: a stalled peer streaming one huge
+        // line must not leave the caller waiting for the newline that never
+        // comes (F14).
+        onOversized?.(maxBytes);
       }
 
       if (!discarding) {
@@ -52,8 +64,8 @@ export async function* readLines(
       offset = end + 1;
 
       if (discarding) {
+        // Resynchronise at the newline; the oversized line already reported.
         discarding = false;
-        onOversized?.(maxBytes);
         continue;
       }
 

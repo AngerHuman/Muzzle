@@ -19,6 +19,13 @@
         "@muzzle/wire": "workspace:*",
       },
     },
+    "clients/execd": {
+      "name": "@muzzle/execd",
+      "version": "0.0.0",
+      "dependencies": {
+        "@muzzle/protocol": "workspace:*",
+      },
+    },
     "e2e": {
       "name": "@muzzle/e2e",
       "dependencies": {
@@ -116,6 +123,8 @@
     "@muzzle/e2e": ["@muzzle/e2e@workspace:e2e"],
 
     "@muzzle/exclave": ["@muzzle/exclave@workspace:clients/basic"],
+
+    "@muzzle/execd": ["@muzzle/execd@workspace:clients/execd"],
 
     "@muzzle/protocol": ["@muzzle/protocol@workspace:packages/protocol"],
 

@@ -322,20 +322,33 @@ idle → connecting → connected → backoff → connecting → …
 
 **Заменено хостами (и YAGNI-упрощения фасада):**
 
-- `clients/basic/src/channel/assemble.ts` → сборка `createExclaveSession` + `createBunDialer`; клиентский фасад не экспонирует `onEvent`/`onDrain` (в `@muzzle/tunnel/exclave` они остаются как библиотечная поверхность), не читает `opsPerWindow`/`windowMs` и не имеет `hasSecretsProtocol`;
+- `clients/basic/src/channel/assemble.ts` → сборка `createExclaveSession` + `createBunDialer`; клиентский фасад экспонирует `onEvent` (нужен sudo-гейту), но не `onDrain`, не читает `opsPerWindow`/`windowMs` и не имеет `hasSecretsProtocol`;
 - `server/src/features/hub/transport-tcp-exclave.ts` + `ports-v2.ts` → `createHubServer` (`createBunListener` + `HubAuthPort` + `HubOpsPort` + `HubNotifyPort`);
-- `enroll`/`renew`/`EVENT` в `@muzzle/tunnel` и placeholder-поля в `@muzzle/wire` сохранены как библиотечная поверхность под будущие фичи (sudo, онлайн-ротация).
+- `enroll`/`renew` в `@muzzle/tunnel` и placeholder-поля в `@muzzle/wire` сохранены как библиотечная поверхность под будущие фичи (онлайн-ротация); event-plane уже используется sudo-гейтом.
 
-## Sudo hooks (wire-only, сервером не реализованы)
+## Sudo hooks (реализованы)
 
-**Статус на `main@6ba1e13`: это reserve на проводе и в дизайне, а не работающая функциональность.** Kernel и хосты держат точки расширения, но сервер их не исполняет — раздел читается как перечень заготовок, а не как описание фичи.
+**Статус на `8e3d83c`:** хуки подключены к работающему sudo-гейту; это описание
+текущей проводки, а не заготовок. Исторический план и rationale —
+`docs/design/sudo-gate.md` и `docs/design/sudo-phase-*.md`.
 
-- `attest.posture` — поле в `Attest` (`packages/wire/src/messages/handshake.ts:170-171`); hub его не читает: `onAttest` разбирает только `attest.pins` (`server/src/features/hub/ports-v2.ts:310-318`).
-- `ready.sudoEnabled` — поле в `Ready` (`packages/wire/src/messages/handshake.ts:188-189`), но hub всегда шлёт `false` (`server/src/features/hub/ports-v2.ts:324`).
-- `event sudo.decision` / `event sudo.revoke` + `eventAck` — `send({ type: "event", … })` / `send({ type: "eventAck", … })` (exclave — `onEvent`, hub — `HubOpsPort.onEventAck`). Но `onEventAck` в сервере не подключён (`server/src/features/hub/ports-v2.ts:395`, «intentionally absent»), `Event.build` в `server/src` не вызывается вовсе — hub не умеет отправить ни одного event-сообщения; клиентский фасад тоже не экспонирует `onEvent` (handlers в `clients/basic/src/channel/assemble.ts:199` — только `onStateChange`/`onWelcome`/`onReady`/`onDisconnected`/`onResult`/`onOpError`).
-- `op sudo.request` / `op sudo.report` — таких методов нет: `OPS_METHOD_NAMES` — только `secrets.list`/`secrets.get`/`secrets.inject` (`packages/protocol/src/vocabulary.ts:45`).
-
-**План, а не реализация:** `docs/design/sudo-gate.md` — дизайн-план sudo (event-plane, posture, grant в `OpResult`), он не описывает текущее состояние кода. Ни одна строка выше не означает, что сервер уже это умеет.
+- `attest.posture` — поле `Attest` (`packages/wire/src/messages/handshake.ts`); hub
+  сохраняет его в `exclaves.last_posture_json`/`last_posture_at` (кап 8 KiB, пустой
+  `{}` не затирает прошлую позу) и использует для `Ready.sudoEnabled` и
+  rotation-status. Разбора posture нет только у битого/слишком большого объекта —
+  такой кадр не ломает handshake.
+- `ready.sudoEnabled` — вычисляется из `sudo_enabled` + elevating posture
+  (`resolveSudoEnabled` в `server/src/features/hub/ports-v2.ts`); по умолчанию
+  `false`, пока оператор не включил гейт.
+- `event sudo.revoke { reason, killInFlight }` и `event sudo.state { enabled }` —
+  идут через `HubServer.sendEvent`/`ExclaveEventPort`; `HubOpsPort.onEventAck`
+  остаётся опциональным и в `app.ts` не подключён. Клиентский фасад
+  (`clients/basic/src/channel/assemble.ts`) экспонирует `onEvent`, а `TcpApi`
+  обрабатывает оба вида событий.
+- `op sudo.request` / `sudo.status` / `sudo.report` — есть в `OPS_METHOD_NAMES`
+  (`packages/protocol/src/vocabulary.ts`). Подписанный grant едет только в
+  `OpResult` (конверт ≤ 16 KiB, кадр ≤ 128 KiB), `Event` несёт только nudge;
+  `approve`/`lease` остаются TODO и в v1 недоступны.
 
 ## Prior art
 

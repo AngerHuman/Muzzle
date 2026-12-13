@@ -7,6 +7,7 @@ export {
   listExclaves,
   recordConflict,
   touchExclaveSeen,
+  updateExclavePosture,
 } from "./service";
 export type { BuildExclaveResponse, ExclavePresence, ExclaveRecord, PresenceSource } from "./types";
 export { SHA256_HEX_RE } from "./types";

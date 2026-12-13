@@ -44,17 +44,8 @@ import {
   type SecretType,
   URI_MATCHES,
   type UriMatch,
+  type ValidatedSecretCreate,
 } from "./types";
-
-export interface ValidatedSecretCreate {
-  key: string;
-  type: SecretType;
-  data: SecretData;
-  modes: SecretModes;
-  allowedDomains: string[];
-  allowedBins: string[];
-  note: string;
-}
 
 export interface ValidatedSecretPatch {
   key?: string;
@@ -70,17 +61,6 @@ export interface ValidatedSecretPatch {
   allowedDomains?: string[];
   allowedBins?: string[];
   /** Non-secret annotation; an explicit `null` clears it to "". */
-  note?: string;
-}
-
-/** Resolved patch handed to the repository: type and data are final. */
-export interface ResolvedSecretPatch {
-  key?: string;
-  type: SecretType;
-  data: SecretData;
-  modes?: Partial<SecretModes>;
-  allowedDomains?: string[];
-  allowedBins?: string[];
   note?: string;
 }
 

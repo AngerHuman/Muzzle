@@ -42,7 +42,14 @@ export type OpLogStatus = (typeof OP_STATUSES)[number];
  * the gateway's capability descriptor, the ops log and the console's method
  * filter — they had already drifted apart once.
  */
-export const OPS_METHOD_NAMES = ["secrets.list", "secrets.get", "secrets.inject"] as const;
+export const OPS_METHOD_NAMES = [
+  "secrets.list",
+  "secrets.get",
+  "secrets.inject",
+  "sudo.request",
+  "sudo.status",
+  "sudo.report",
+] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
 
 // --- the secret field dictionary ----------------------------------------------

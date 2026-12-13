@@ -32,6 +32,14 @@ MUZZLE_WEB_PASSWORD=change-me bun run start
 Sign in to the web console with a one-time pairing code — `bun run pair` prints one
 (valid 5 minutes, single use); see [`web/README.md`](web/README.md).
 
+**Docker:** `docker compose up` now _requires_ `MUZZLE_WEB_PASSWORD` — the
+compose file fails fast (`${MUZZLE_WEB_PASSWORD:?…}`) instead of starting with
+a random printed password; set it in `.env` or the shell. The optional
+`secrets.json` vault seed (`VAULT_SEED_FILE_PATH`) is commented out by
+default: copy `secrets.example.json` to `secrets.json` and uncomment both
+lines to seed on first start (an active mount without the file makes Docker
+create a directory at that path).
+
 The UI is the `web/` workspace: build it (`bun run build:web`) and the server
 serves `web/dist` on the same origin via `MUZZLE_STATIC_DIR`; without the build
 output the API still runs. For development, `bun run dev:web` starts a Vite dev
@@ -45,34 +53,55 @@ deliberately no Vite proxy. See [`web/README.md`](web/README.md).
 | --------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `server/`             | Bun HTTP + WS server, SQLite, exclave build/download/revoke                                                 |
 | `clients/basic/`      | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                    |
+| `clients/execd/`      | `muzzle-execd` — host root executor for the sudo gate (UDS, `SO_PEERCRED`, signed one-shot grants)          |
 | `web/`                | React SPA console (Vite dev server; production bundles served by the server)                                |
 | `packages/wire/`      | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                  |
 | `packages/tunnel/`    | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts |
 | `packages/protocol/`  | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                   |
 | `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class                                     |
-| `scripts/`            | external contract bench and the coverage-manifest gate                                                      |
-| `e2e/`                | compiled binary ↔ separate server process (not part of `bun test`)                                          |
+| `scripts/`            | external contract bench, the coverage-manifest gate and the execd smoke scripts                             |
+| `e2e/`                | compiled binary ↔ separate server process, plus the sudo root suite (not part of `bun test`)                |
 
-Bun workspaces (9): `server`, `clients/basic`, `scripts`, `e2e`, `web`,
-`packages/protocol`, `packages/tunnel`, `packages/wire`, `packages/validator`.
+Bun workspaces (10): `server`, `clients/basic`, `clients/execd`, `scripts`,
+`e2e`, `web`, `packages/protocol`, `packages/tunnel`, `packages/wire`,
+`packages/validator`.
 
 ## Commands
 
-| Command                                            | What it does                                                               |
-| -------------------------------------------------- | -------------------------------------------------------------------------- |
-| `bun run dev:server`                               | server with `--watch`                                                      |
-| `bun run dev:web`                                  | Vite dev server for the console (HMR), CORS + `VITE_API_BASE`              |
-| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions                                |
-| `bun test`                                         | unit + integration suite                                                   |
-| `bun run test:e2e`                                 | compiled binary ↔ real server; budget 30 s wall, 15 s per test, 60 s setup |
-| `bun run typecheck`                                | all nine workspaces                                                        |
-| `bun run check`                                    | Biome                                                                      |
-| `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics            |
-| `bun run pair`                                     | issue a one-time web console pairing code                                  |
-| `bun run build:client`                             | compile the exclave binary (`clients/basic`)                               |
-| `bun run build:web`                                | build the SPA production bundles                                           |
-| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)                             |
-| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e                            |
+| Command                                            | What it does                                                                                                                                                                |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bun run dev:server`                               | server with `--watch`                                                                                                                                                       |
+| `bun run dev:web`                                  | Vite dev server for the console (HMR), CORS + `VITE_API_BASE`                                                                                                               |
+| `bun run seed -- --force`                          | reset + seed demo secrets/exclaves/sessions                                                                                                                                 |
+| `bun test`                                         | unit + integration suite                                                                                                                                                    |
+| `bun run test:e2e`                                 | compiled binaries ↔ real server; binary suite 15 s/test + 60 s setup, sudo suite 30 s/test + 90 s setup (root-gated; `MUZZLE_E2E_REQUIRE_ROOT=1` fails instead of skipping) |
+| `bun run typecheck`                                | all ten workspaces                                                                                                                                                          |
+| `bun run check`                                    | Biome                                                                                                                                                                       |
+| `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics                                                                                                             |
+| `bun run pair`                                     | issue a one-time web console pairing code                                                                                                                                   |
+| `bun run build:client`                             | compile the exclave binary (`clients/basic`)                                                                                                                                |
+| `bun run build:execd`                              | compile the host root executor (`clients/execd`) → `dist/muzzle-execd`                                                                                                      |
+| `bun run smoke:execd-root`                         | root smoke of `muzzle-execd` (sudo; `SMOKE_USER` defaults to `SUDO_USER`)                                                                                                   |
+| `bun run smoke:execd-client`                       | the smoke client half, driven directly (same arguments as the root script)                                                                                                  |
+| `bun run build:web`                                | build the SPA production bundles                                                                                                                                            |
+| `bun run test:coverage` + `bun run coverage:check` | lcov + file-presence manifest (no % threshold)                                                                                                                              |
+| `bun run verify`                                   | check → typecheck → coverage gate → bench → e2e                                                                                                                             |
+
+## Sudo gate
+
+An exclave can run a narrow, allowlisted set of commands as root on its host
+through **`muzzle-execd`** (`clients/execd`): one host-wide root daemon per
+Linux machine, reachable only over a Unix socket (`SO_PEERCRED`; no network,
+no agent keys, deny-all by default). Every run is authorized by a Hub-signed
+one-shot Ed25519 grant (TTL ≤ 60 s) and re-checked locally against the
+root-owned `/etc/muzzle/sudo-policy.json`. Linux-only in v1; `sudo_enabled = 0`
+for every exclave until an operator opts in («Allow sudo» in the console), and
+the protocol/DB changes are additive — existing exclave binaries keep working
+without a rebuild.
+
+- Design: [`docs/design/sudo-gate.md`](docs/design/sudo-gate.md)
+- Operator runbook (install, config, keys, diagnostics):
+  [`docs/ops/sudo-execd.md`](docs/ops/sudo-execd.md)
 
 ## Terminology
 

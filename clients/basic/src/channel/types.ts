@@ -43,6 +43,17 @@ export interface ExclaveLimits {
 /** The op answers delivered to `onMessage` subscribers: a RESULT or an ERROR. */
 export type ExclaveOpAnswer = OpResult | ErrorMessage;
 
+/**
+ * A host-facing push from the hub (the `Event` of `@muzzle/wire`): the
+ * façade shape mirrors the wire message so subscribers never import the
+ * transport types.
+ */
+export interface ExclaveEvent {
+  eventId: number;
+  kind: string;
+  payload: unknown;
+}
+
 /** v2 HELLO/ATTEST identity; every field has a sensible default in `assemble.ts`. */
 export interface ExclaveIdentityOptions {
   /** HELLO `tenant`; the hub ignores it today. */
@@ -57,8 +68,15 @@ export interface ExclaveIdentityOptions {
   binaryVersion?: string;
   /** HELLO `capabilities`; empty by default (the hub ignores them). */
   capabilities?: string[];
-  /** ATTEST `posture` — the reserved sudo hook; empty by default. */
-  posture?: Record<string, unknown>;
+  /**
+   * ATTEST `posture` — static snapshot or per-attempt probe (re-run on
+   * reconnect); empty by default. A throwing probe falls back to `{}`: an
+   * unreachable local source (e.g. the `execd` socket) never breaks the
+   * handshake.
+   */
+  posture?:
+    | Record<string, unknown>
+    | (() => Record<string, unknown> | Promise<Record<string, unknown>>);
   /** ATTEST `inventory`; absent by default. */
   inventory?: unknown;
 }
@@ -114,10 +132,14 @@ export interface ExclaveSession {
   capabilities(): string[];
   /** Limits from the last `welcome`, or the server defaults before one arrives. */
   limits(): ExclaveLimits;
+  /** `Ready.sudoEnabled` of the live tunnel; false before READY and after a drop. */
+  sudoEnabled(): boolean;
   /** Sends one v2 outbound message on the live tunnel; false when there is none. */
   send(message: ExclaveOutboundMessage): boolean;
   /** Calls `callback` for every op answer (RESULT/ERROR) from the server. */
   onMessage(callback: (message: ExclaveOpAnswer) => void): void;
+  /** Calls `callback` for every hub `Event`; returns the unsubscribe function. */
+  onEvent(callback: (event: ExclaveEvent) => void): () => void;
   /** Calls `callback` on every state transition. */
   onStateChange(callback: (change: ExclaveSessionStateChange) => void): void;
   /**

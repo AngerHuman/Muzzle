@@ -388,7 +388,14 @@ describe("exclave ops", () => {
       sendWindowBytes: 0,
       eventWindow: 0,
     });
-    expect(welcome.capabilities).toEqual(["secrets.list", "secrets.get", "secrets.inject"]);
+    expect(welcome.capabilities).toEqual([
+      "secrets.list",
+      "secrets.get",
+      "secrets.inject",
+      "sudo.request",
+      "sudo.status",
+      "sudo.report",
+    ]);
 
     connection.close();
     await connection.closed;
@@ -398,12 +405,16 @@ describe("exclave ops", () => {
     const built = await ctx.buildMockExclave();
     const { connection, welcome } = await openExclave(ctx, built.credentials);
 
-    // The table in secrets/ops.ts is the only source of both capabilities and
-    // dispatch: a 4th method cannot be advertised without a handler entry.
+    // `composeExclaveOps` unions the dispatch tables of the composed feature
+    // handlers (vault + sudo): a method cannot be advertised without a handler
+    // entry somewhere in the composition.
     expect([...welcome.capabilities].sort()).toEqual([
       "secrets.get",
       "secrets.inject",
       "secrets.list",
+      "sudo.report",
+      "sudo.request",
+      "sudo.status",
     ]);
     expect(welcome.capabilities).not.toContain("secrets.rest");
 

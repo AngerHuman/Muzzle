@@ -224,4 +224,97 @@ describe("configuration", () => {
     expect(current.exclaveTcpPort).toBe(9444);
     expect(current.exclaveTcpHost).toBe("10.0.0.1");
   });
+
+  test("sudo knobs default to ed25519, a 60s grant TTL and a 60s request timeout", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.sudoSigningAlg).toBe("ed25519");
+    expect(defaults.sudoGrantTtlSec).toBe(60);
+    expect(defaults.sudoDefaultTimeoutMs).toBe(60_000);
+    expect(defaults.sudoSigningKeyPath).toBeUndefined();
+    expect(defaults.sudoSigningPubPath).toBeUndefined();
+    expect(defaults.sudoSigningKeyNextPath).toBeUndefined();
+    expect(defaults.sudoSigningPubNextPath).toBeUndefined();
+  });
+
+  test("sudo signing paths are trimmed and the algorithm env accepts both algorithms", () => {
+    const config = loadConfig(
+      {},
+      {
+        MUZZLE_SUDO_SIGNING_KEY_PATH: "  /keys/grant.pem  ",
+        MUZZLE_SUDO_SIGNING_PUB_PATH: "/keys/grant-pub.pem",
+        MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH: "/keys/grant-next.pem",
+        MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH: "/keys/grant-next-pub.pem",
+        MUZZLE_SUDO_SIGNING_ALG: " ML-DSA-65 ",
+      },
+    );
+    expect(config.sudoSigningKeyPath).toBe("/keys/grant.pem");
+    expect(config.sudoSigningPubPath).toBe("/keys/grant-pub.pem");
+    expect(config.sudoSigningKeyNextPath).toBe("/keys/grant-next.pem");
+    expect(config.sudoSigningPubNextPath).toBe("/keys/grant-next-pub.pem");
+    expect(config.sudoSigningAlg).toBe("ml-dsa-65");
+
+    expect(loadConfig({}, { MUZZLE_SUDO_SIGNING_ALG: "ed25519" }).sudoSigningAlg).toBe("ed25519");
+    expect(loadConfig({ sudoSigningAlg: "ml-dsa-65" }, {}).sudoSigningAlg).toBe("ml-dsa-65");
+  });
+
+  test("a whitespace-only sudo signing path env reads as unset, not as an empty string", () => {
+    const config = loadConfig(
+      {},
+      {
+        MUZZLE_SUDO_SIGNING_KEY_PATH: "   ",
+        MUZZLE_SUDO_SIGNING_PUB_PATH: "\t",
+        MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH: " ",
+        MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH: "",
+      },
+    );
+    expect(config.sudoSigningKeyPath).toBeUndefined();
+    expect(config.sudoSigningPubPath).toBeUndefined();
+    expect(config.sudoSigningKeyNextPath).toBeUndefined();
+    expect(config.sudoSigningPubNextPath).toBeUndefined();
+  });
+
+  test("an unknown sudo signing algorithm falls back to ed25519 with a warning", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const config = loadConfig({}, { MUZZLE_SUDO_SIGNING_ALG: "rsa-2048" });
+      expect(config.sudoSigningAlg).toBe("ed25519");
+    } finally {
+      console.warn = originalWarn;
+    }
+    const warning = warnings.find((line) => line.includes("MUZZLE_SUDO_SIGNING_ALG"));
+    expect(warning).toBeDefined();
+    expect(warning).toContain('"rsa-2048"');
+    expect(warning).toContain('"ed25519"');
+  });
+
+  test("sudo TTL and default timeout clamp into their contract bounds", () => {
+    // Grant TTL: default 60, clamped to 5..60; junk falls back to the default.
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "30" }).sudoGrantTtlSec).toBe(30);
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "500" }).sudoGrantTtlSec).toBe(60);
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "1" }).sudoGrantTtlSec).toBe(5);
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "nope" }).sudoGrantTtlSec).toBe(60);
+
+    // Request timeout: default 60_000, clamped to 1_000..600_000.
+    expect(loadConfig({}, { MUZZLE_SUDO_DEFAULT_TIMEOUT_MS: "5000" }).sudoDefaultTimeoutMs).toBe(
+      5_000,
+    );
+    expect(loadConfig({}, { MUZZLE_SUDO_DEFAULT_TIMEOUT_MS: "9999999" }).sudoDefaultTimeoutMs).toBe(
+      600_000,
+    );
+    expect(loadConfig({}, { MUZZLE_SUDO_DEFAULT_TIMEOUT_MS: "10" }).sudoDefaultTimeoutMs).toBe(
+      1_000,
+    );
+    expect(loadConfig({}, { MUZZLE_SUDO_DEFAULT_TIMEOUT_MS: "nope" }).sudoDefaultTimeoutMs).toBe(
+      60_000,
+    );
+
+    const override = loadConfig(
+      { sudoGrantTtlSec: 10, sudoDefaultTimeoutMs: 7_500 },
+      { MUZZLE_SUDO_GRANT_TTL_SEC: "30", MUZZLE_SUDO_DEFAULT_TIMEOUT_MS: "9000" },
+    );
+    expect(override.sudoGrantTtlSec).toBe(10);
+    expect(override.sudoDefaultTimeoutMs).toBe(7_500);
+  });
 });
