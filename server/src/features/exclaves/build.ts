@@ -184,6 +184,10 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     MUZZLE_EMBED_CLIENT_CERT: input.clientCert,
     MUZZLE_EMBED_CLIENT_KEY: input.clientKey,
     MUZZLE_EMBED_SERVER_CERT: input.serverCertPem,
+    // The exclave's own id, so `--sudo-gate` knows which `<exclave>` entry of
+    // host.json's allowedExclaves (and which /opt/muzzle/agents/<id>/ path)
+    // belongs to the running binary.
+    MUZZLE_EMBED_EXCLAVE_ID: input.exclaveId,
   };
   delete env.MUZZLE_WEB_PASSWORD;
   delete env.MUZZLE_SERVER_PASSWORD;

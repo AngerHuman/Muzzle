@@ -102,7 +102,10 @@ describe("ExclaveDetailDialog session history", () => {
     await tick();
     expect(document.body.textContent).toContain("Sudo gate");
     expect(document.body.textContent).toContain("No posture reported (legacy binary)");
-    expect(document.body.textContent).toContain("Host setup (Linux / systemd)");
+    expect(document.body.textContent).toContain("Host setup (Linux)");
+    expect(document.body.textContent).toContain(
+      "sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token",
+    );
   });
   test("a live session that lands mid-read survives the slower REST answer", async () => {
     installStubWebSocket();

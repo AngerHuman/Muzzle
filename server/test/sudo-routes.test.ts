@@ -16,11 +16,11 @@ const ctx = useTestServer();
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
+  agentUid: 1000,
   executor: {
     available: true,
-    version: "0.2.0",
+    version: "2.0.0",
     hostId: "host-1234",
-    policyHash: "ph-abc123",
     // canPostureElevate demands at least one pinned grant kid.
     pinnedGrantKids: ["0123456789abcdef"],
     callerUid: 1000,
@@ -38,8 +38,8 @@ function insertExclave(id: string, seed: ExclaveSeed = {}): void {
   ctx.instance.db
     .query(
       `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
-         sudo_enabled, sudo_allowed_bins, last_posture_json, last_posture_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         sudo_enabled, last_posture_json, last_posture_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -50,7 +50,6 @@ function insertExclave(id: string, seed: ExclaveSeed = {}): void {
       "/app",
       "2026-01-01T00:00:00.000Z",
       seed.enabled ?? 1,
-      JSON.stringify(["echo"]),
       posture === null ? null : JSON.stringify(posture),
       "2026-01-01T00:00:00.000Z",
     );

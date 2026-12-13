@@ -3,6 +3,7 @@ import type {
   BuildExclaveResponse,
   ExclaveRecord,
   ExclaveSession,
+  ExecdDownloadTokenResponse,
   OpLogEntry,
   OpLogStatus,
   SecretDraft,
@@ -359,17 +360,31 @@ export async function downloadExclaveArtifact(id: string): Promise<string> {
 // --- sudo gate -----------------------------------------------------------------------
 
 /**
- * Operator mutation of one exclave's sudo gate (v1 opens only `enabled` and
- * the `allowedBins` allowlist). The server confirms with the full record; the
- * caller applies its `sudo` projection through `AdminLive.patchSudo`.
+ * Operator mutation of one exclave's sudo gate. v2 is allow-all: the only
+ * patch field is the `enabled` toggle (no bin allowlist). The server confirms
+ * with the full record; the caller applies its `sudo` projection through
+ * `AdminLive.patchSudo`.
  */
 export function updateExclaveSudo(
   id: string,
-  patch: { enabled?: boolean; allowedBins?: string[] },
+  patch: { enabled?: boolean },
 ): Promise<ExclaveRecord> {
   return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, {
     method: "PATCH",
     body: JSON.stringify(patch),
+  });
+}
+
+/**
+ * Mints a single-use execd download token (admin session; TTL 10 minutes).
+ * The one-line host setup command carries it as `--token`; the binary itself
+ * streams from `GET /api/execd/download?token=…` with an `x-execd-sha256`
+ * header the host verifies before installing.
+ */
+export function mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse> {
+  return request<ExecdDownloadTokenResponse>("/api/execd/download-token", {
+    method: "POST",
+    body: JSON.stringify({ target }),
   });
 }
 
