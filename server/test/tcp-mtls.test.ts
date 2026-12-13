@@ -154,6 +154,7 @@ describe("exclave mTLS TCP channel (muzzle-tcp-v2)", () => {
       {
         baseUrl: ctx.baseUrl,
         tcpPort: ctx.tcpPort,
+        exclaveId: "ex_test",
         clientCert: built.credentials.clientCert,
         clientKey: built.credentials.clientKey,
         serverCert: built.credentials.serverCert,

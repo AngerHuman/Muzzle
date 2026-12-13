@@ -17,10 +17,7 @@ import { OPS_METHOD_NAMES } from "./vocabulary";
 // deliberately malformed rows, which a `Partial<T>` parameter would reject at
 // compile time.
 
-function linuxPosture(
-  overrides: object = {},
-  os: ExclavePosture["os"] = "linux",
-): ExclavePosture {
+function linuxPosture(overrides: object = {}, os: ExclavePosture["os"] = "linux"): ExclavePosture {
   return {
     os,
     arch: "x64",
@@ -163,9 +160,10 @@ describe("isValidPosture", () => {
 
   test("accepts the nullable executor fields and agentUid as null", () => {
     expect(
-      isValidPosture(
-        { ...linuxPosture({ version: null, hostId: null, callerUid: null }), agentUid: null },
-      ),
+      isValidPosture({
+        ...linuxPosture({ version: null, hostId: null, callerUid: null }),
+        agentUid: null,
+      }),
     ).toBe(true);
   });
 });
