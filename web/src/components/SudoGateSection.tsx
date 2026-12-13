@@ -1,15 +1,9 @@
-import {
-  EXECD_UNIT_PATH,
-  execdSystemdUnit,
-  executorJsonExample,
-  sudoPolicyJsonExample,
-} from "@muzzle/protocol/daemon-unit";
-import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   apiErrorStatus,
-  fetchSudoSigningKeys,
   listExclaves,
+  mintExecdDownloadToken,
   revokeExclaveSudo,
   updateExclaveSudo,
 } from "../api";
@@ -22,12 +16,10 @@ import {
   type ExclavePosture,
   type ExclaveRecord,
   type ExclaveSudoState,
+  type ExecdDownloadTokenResponse,
   isExclaveSudoState,
   LEGACY_SUDO,
-  SUDO_MAX_ALLOWED_BIN_LENGTH,
-  SUDO_MAX_ALLOWED_BINS,
   type SudoRevokeResponse,
-  type SudoSigningKeysResponse,
 } from "../shared/types";
 import { Button, IconButton } from "./Button";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -35,20 +27,23 @@ import { ConfirmDialog } from "./ConfirmDialog";
 // --- copy -------------------------------------------------------------------------
 
 const AUTO_APPROVE_CAPTION =
-  "Auto-approve (always): every call is signed by Hub, audited in Logs, and capped by /etc/muzzle/sudo-policy.json on the host.";
-const NON_LINUX_CAPTION = "Sudo gate v1 supports Linux hosts with systemd only.";
-const NO_EXECD_CAPTION = "Install and start muzzle-execd on a Linux host to enable sudo.";
+  "Auto-approve (always): every call is signed by the Hub, audited in Logs, and run as root by the host's muzzle-execd under systemd limits.";
+const NON_LINUX_CAPTION = "Sudo gate v2 supports Linux hosts with systemd only.";
+const NO_EXECD_CAPTION = "Run the one-line host setup below to install muzzle-execd.";
 const REVOKED_CAPTION = "This exclave is revoked and cannot run sudo commands.";
 
 const UPDATE_FALLBACK = "Couldn't update the sudo gate.";
 const REVOKE_FALLBACK = "Couldn't revoke sudo.";
 const GONE_MESSAGE = "This exclave no longer exists.";
+const MINT_FALLBACK = "Couldn't mint a download token.";
 
-const GRANT_KEYS_PLACEHOLDER =
-  "# Could not load Hub signing keys — use GET /api/sudo/signing-keys.";
-const INSTALL_COMMAND =
-  "sudo install -m 0755 muzzle-execd /usr/local/sbin/ && sudo systemctl enable --now muzzle-execd";
-const RELOAD_HINT = "After editing grant-keys.json: sudo systemctl reload muzzle-execd";
+/**
+ * The download token's lifetime, mirrored from the server
+ * (`EXECD_DOWNLOAD_TOKEN_TTL_MS`): single-use, 10 minutes. The setup block
+ * re-mints when it renders and when the command is copied, and re-arms at
+ * expiry, so a token left on screen is never shown dead.
+ */
+const EXECD_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 // --- deps ---------------------------------------------------------------------------
 
@@ -62,33 +57,13 @@ export interface SudoGateSectionDeps {
   patchSudo(exclaveId: string, patch: Partial<ExclaveSudoState>): void;
   /** Ask for a fresh posture: live resync, or REST fallback. */
   refresh(): void | Promise<void>;
-  updateExclaveSudo(
-    id: string,
-    patch: { enabled?: boolean; allowedBins?: string[] },
-  ): Promise<ExclaveRecord>;
+  updateExclaveSudo(id: string, patch: { enabled?: boolean }): Promise<ExclaveRecord>;
   revokeExclaveSudo(id: string, killInFlight?: boolean): Promise<SudoRevokeResponse>;
-  fetchSudoSigningKeys(): Promise<SudoSigningKeysResponse>;
+  /** Mint a single-use execd download token for a build target (admin). */
+  mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse>;
 }
 
 // --- pure helpers ---------------------------------------------------------------------
-
-/** Splits the raw bins text into the canonical array: trim, drop empties, dedupe in order. */
-function parseBins(raw: string): string[] {
-  const seen = new Set<string>();
-  for (const part of raw.split(/[\n,]/)) {
-    const entry = part.trim();
-    if (entry !== "") seen.add(entry);
-  }
-  return [...seen];
-}
-
-/** The server caps, checked before the request so an over-cap list never flies. */
-function validateBins(parsed: string[]): string | null {
-  if (parsed.length > SUDO_MAX_ALLOWED_BINS) return `At most ${SUDO_MAX_ALLOWED_BINS} entries.`;
-  if (parsed.some((entry) => entry.length > SUDO_MAX_ALLOWED_BIN_LENGTH))
-    return `Each entry must be at most ${SUDO_MAX_ALLOWED_BIN_LENGTH} characters.`;
-  return null;
-}
 
 /** The badge the posture earns, and the tone that backs it. */
 interface PostureBadge {
@@ -100,8 +75,8 @@ function postureBadge(sudo: ExclaveSudoState, revoked: boolean): PostureBadge {
   if (revoked) return { tone: "revoked", label: "Revoked" };
   const posture = sudo.posture;
   if (!posture) return { tone: "offline", label: "No posture reported (legacy binary)" };
-  if (posture.os === "darwin") return { tone: "offline", label: "macOS · unsupported in v1" };
-  if (posture.os === "win32") return { tone: "offline", label: "Windows · unsupported in v1" };
+  if (posture.os === "darwin") return { tone: "offline", label: "macOS · unsupported in v2" };
+  if (posture.os === "win32") return { tone: "offline", label: "Windows · unsupported in v2" };
   if (!posture.executor.available) return { tone: "warn", label: "Linux · no executor detected" };
   if (!canPostureElevate(posture)) return { tone: "warn", label: "Linux · executor not ready" };
   return { tone: "active", label: "Linux · muzzle-execd" };
@@ -111,11 +86,23 @@ function postureBadge(sudo: ExclaveSudoState, revoked: boolean): PostureBadge {
 function missingElevationReasons(posture: ExclavePosture): string[] {
   const missing: string[] = [];
   if (posture.executor.hostId === null) missing.push("host identity");
-  if (posture.executor.policyHash === null) missing.push("sudo-policy.json");
   if (posture.executor.pinnedGrantKids.length === 0) missing.push("no pinned signing keys");
   if (posture.executor.callerUid === null || posture.executor.callerUid <= 0)
     missing.push("non-root caller uid");
   return missing;
+}
+
+/**
+ * The one-line host activation command: `--sudo-gate` self-installs
+ * muzzle-execd and registers this exclave in host.json, `--allow-uid` pins the
+ * agent user from the posture, and `--token` fetches the pinned execd binary
+ * from the Hub's token-authenticated download endpoint. `--token-file` is
+ * accepted for hygiene; `--execd-file` is the offline fallback.
+ */
+function setupCommand(agentUid: number | null, token: string | null): string {
+  const uid = agentUid !== null ? String(agentUid) : "<uid>";
+  const tok = token !== null && token !== "" ? token : "<download-token>";
+  return `sudo ./muzzle-mcp --sudo-gate --allow-uid ${uid} --token ${tok}`;
 }
 
 /**
@@ -148,105 +135,90 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-// --- host setup snippets -----------------------------------------------------------------
+// --- host setup command -----------------------------------------------------------------
 
-/** One host-config snippet: path label, monospace content, copy button with feedback. */
-function Snippet({ path, content }: { path: string; content: string }): ReactElement {
+interface HostSetupProps {
+  /** Build target of this exclave: the execd binary is built per target. */
+  target: string;
+  posture: ExclavePosture | null;
+  /** True when the posture already passes the elevation gate. */
+  elevatable: boolean;
+  mintToken: (target: string) => Promise<ExecdDownloadTokenResponse>;
+}
+
+/**
+ * The collapsible one-command host setup. Open by default exactly when the
+ * posture cannot elevate yet (the operator is here because something is
+ * missing); closed when the executor is ready, so the healthy path stays
+ * quiet. The command carries a freshly minted single-use `--token`; the token
+ * is re-minted when the block renders, when it is copied, and when the
+ * previous one hits its 10-minute TTL.
+ */
+function HostSetupBlock({ target, posture, elevatable, mintToken }: HostSetupProps): ReactElement {
+  const [open, setOpen] = useState(!elevatable);
+  const [token, setToken] = useState<string | null>(null);
+  const [mintedAt, setMintedAt] = useState<number | null>(null);
+  const [mintError, setMintError] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
-  const timerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const mint = useCallback(async (): Promise<string | null> => {
+    try {
+      const response = await mintToken(target);
+      setToken(response.token);
+      setMintedAt(Date.now());
+      setMintError(null);
+      return response.token;
+    } catch (cause) {
+      setToken(null);
+      setMintedAt(null);
+      setMintError(cause instanceof ApiError ? cause.message : MINT_FALLBACK);
+      return null;
+    }
+  }, [mintToken, target]);
+
+  // Mint when the block renders open; re-arm at the TTL so an expired token
+  // is replaced while the block sits on screen, never displayed dead.
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    let timer: number | null = null;
+    const age = mintedAt === null ? Number.POSITIVE_INFINITY : Date.now() - mintedAt;
+    const ensure = async (): Promise<void> => {
+      const fresh = await mint();
+      if (!alive || fresh === null) return;
+      timer = window.setTimeout(() => void ensure(), EXECD_TOKEN_TTL_MS);
+    };
+    if (age >= EXECD_TOKEN_TTL_MS) void ensure();
+    else timer = window.setTimeout(() => void ensure(), EXECD_TOKEN_TTL_MS - age);
+    return () => {
+      alive = false;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [open, mintedAt, mint]);
 
   useEffect(
     () => () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     },
     [],
   );
 
   const handleCopy = () => {
-    void copyToClipboard(content).then((ok) => {
+    // Copying re-mints: tokens are single-use, so the copied command always
+    // carries a token that has never been redeemed.
+    void mint().then(async (fresh) => {
+      const ok = await copyToClipboard(setupCommand(posture?.agentUid ?? null, fresh));
       setCopyState(ok ? "copied" : "failed");
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
         setCopyState("idle");
       }, 2_000);
     });
   };
 
-  return (
-    <div className="sudo-snippet">
-      <div className="sudo-snippet__path">{path}</div>
-      <pre>{content}</pre>
-      <Button size="small" variant="ghost" onClick={handleCopy}>
-        {copyState === "copied"
-          ? "Copied"
-          : copyState === "failed"
-            ? "Copy failed — select manually"
-            : "Copy"}
-      </Button>
-    </div>
-  );
-}
-
-interface HostSetupProps {
-  exclaveId: string;
-  posture: ExclavePosture | null;
-  /** True when the posture already passes the elevation gate. */
-  elevatable: boolean;
-  fetchKeys: () => Promise<SudoSigningKeysResponse>;
-}
-
-/**
- * The collapsible `muzzle-execd` installation block. Open by default exactly
- * when the posture cannot elevate yet (the operator is here because something
- * is missing); closed when the executor is ready, so the healthy path stays
- * quiet. A failed key fetch degrades to a placeholder inside the snippet —
- * never a page-level error.
- */
-function HostSetupBlock({
-  exclaveId,
-  posture,
-  elevatable,
-  fetchKeys,
-}: HostSetupProps): ReactElement {
-  const [open, setOpen] = useState(!elevatable);
-  const [keys, setKeys] = useState<SudoSigningKeysResponse | null>(null);
-  const [keysState, setKeysState] = useState<"loading" | "ready" | "error">("loading");
-
-  // The keys are fetched once per mount. The view keys this block by exclave
-  // id, so switching exclaves remounts it and re-runs this effect — the effect
-  // itself depends only on the (stable) fetch function.
-  useEffect(() => {
-    let alive = true;
-    setKeysState("loading");
-    fetchKeys().then(
-      (response) => {
-        if (!alive) return;
-        setKeys(response);
-        setKeysState("ready");
-      },
-      () => {
-        if (alive) setKeysState("error");
-      },
-    );
-    return () => {
-      alive = false;
-    };
-  }, [fetchKeys]);
-
-  // The mismatch that saves hours at install time: the executor pins a set of
-  // kids and the Hub's active one is not in it.
-  const pinnedKidMismatch =
-    keys !== null &&
-    posture !== null &&
-    posture.executor.pinnedGrantKids.length > 0 &&
-    !posture.executor.pinnedGrantKids.includes(keys.active.kid);
-
-  // A stale pin is silent on the host: every grant is refused until the key
-  // file is fixed. Never leave that warning inside a collapsed disclosure.
-  useEffect(() => {
-    if (pinnedKidMismatch) setOpen(true);
-  }, [pinnedKidMismatch]);
+  const command = setupCommand(posture?.agentUid ?? null, token);
 
   return (
     <>
@@ -257,41 +229,32 @@ function HostSetupBlock({
         aria-controls="sudo-host-setup"
         onClick={() => setOpen(!open)}
       >
-        Host setup (Linux / systemd)
+        Host setup (Linux)
       </button>
       {open ? (
         <div className="sudo-setup" id="sudo-host-setup">
-          {keys !== null && pinnedKidMismatch ? (
-            <div className="callout callout--warn" role="status">
+          <div className="sudo-snippet">
+            <div className="sudo-snippet__path">On the host, run</div>
+            <pre>{command}</pre>
+            <Button size="small" variant="ghost" onClick={handleCopy}>
+              {copyState === "copied"
+                ? "Copied"
+                : copyState === "failed"
+                  ? "Copy failed — select manually"
+                  : "Copy"}
+            </Button>
+          </div>
+          <span className="field__hint">
+            Installs muzzle-execd and registers this exclave in host.json. The --token is a
+            single-use download token minted by the Hub (valid 10 minutes); copying re-mints a fresh
+            one. --token-file is accepted for hygiene; --execd-file is the offline fallback.
+          </span>
+          {mintError !== null ? (
+            <div className="form-error" role="alert">
               <Icon name="alert" size={16} />
-              <p>
-                {`Host executor does not pin the Hub's active signing key (${keys.active.kid}). Update /etc/muzzle/grant-keys.json and run sudo systemctl reload muzzle-execd.`}
-              </p>
+              <span>{mintError}</span>
             </div>
           ) : null}
-
-          <Snippet path={EXECD_UNIT_PATH} content={execdSystemdUnit()} />
-
-          <Snippet
-            path="/etc/muzzle/grant-keys.json"
-            content={keysState === "ready" && keys ? keys.grantKeysJson : GRANT_KEYS_PLACEHOLDER}
-          />
-          <p className="field__hint">{RELOAD_HINT}</p>
-
-          <Snippet
-            path="/etc/muzzle/executor.json"
-            content={executorJsonExample({
-              hostId: posture?.executor.hostId ?? undefined,
-              allowedUids: posture?.executor.callerUid ? [posture.executor.callerUid] : undefined,
-            })}
-          />
-
-          <span className="field__hint">
-            {`Replace ex_a1b2c3d4 with this exclave's id (${exclaveId}).`}
-          </span>
-          <Snippet path="/etc/muzzle/sudo-policy.json" content={sudoPolicyJsonExample()} />
-
-          <Snippet path="Install" content={INSTALL_COMMAND} />
         </div>
       ) : null}
     </>
@@ -301,8 +264,8 @@ function HostSetupBlock({
 // --- the view -----------------------------------------------------------------------------
 
 /**
- * The sudo gate section: posture badge, the allow-sudo switch, the allowed
- * binaries allowlist, Revoke & Kill, and the host setup snippets.
+ * The sudo gate section: posture badge, the allow-sudo switch, Revoke & Kill,
+ * and the one-command host setup with a minted download token.
  *
  * Pure view — every side effect goes through `deps`, so the tests render this
  * directly with fakes and no provider. All mutations are server-confirmed:
@@ -371,88 +334,6 @@ export function SudoGateSectionView({
     { fallback: UPDATE_FALLBACK },
   );
 
-  // --- allowed binaries -----------------------------------------------------------------
-
-  const [binsDraft, setBinsDraft] = useState(() =>
-    sudo.allowedBinsCorrupt ? "" : sudo.allowedBins.join(", "),
-  );
-  const [binsValidation, setBinsValidation] = useState<string | null>(null);
-  const [binsSaved, setBinsSaved] = useState(false);
-  const binsFocusedRef = useRef(false);
-  /** JSON of the canonical array the draft was last synced to (H19). */
-  const lastSyncedRef = useRef(JSON.stringify(sudo.allowedBins));
-  const savedTimerRef = useRef<number | null>(null);
-  const binsBusy = useRef(false);
-
-  const bins = useAction(
-    async (id: string, parsedBins: string[]) => {
-      try {
-        return await deps.updateExclaveSudo(id, { allowedBins: parsedBins });
-      } catch (cause) {
-        throw flagGone(cause);
-      }
-    },
-    { fallback: UPDATE_FALLBACK },
-  );
-
-  // H19: server truth may only overwrite the draft while the operator is not
-  // typing in it. A focused input keeps its text; the blur handler saves it.
-  useEffect(() => {
-    if (binsFocusedRef.current) return;
-    setBinsDraft(sudo.allowedBinsCorrupt ? "" : sudo.allowedBins.join(", "));
-    lastSyncedRef.current = JSON.stringify(sudo.allowedBins);
-  }, [sudo.allowedBins, sudo.allowedBinsCorrupt]);
-
-  useEffect(
-    () => () => {
-      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-    },
-    [],
-  );
-
-  const flashSaved = () => {
-    setBinsSaved(true);
-    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
-    savedTimerRef.current = window.setTimeout(() => {
-      savedTimerRef.current = null;
-      setBinsSaved(false);
-    }, 2_000);
-  };
-
-  const saveBins = () => {
-    const parsedBins = parseBins(binsDraft);
-    const validationError = validateBins(parsedBins);
-    if (validationError !== null) {
-      setBinsValidation(validationError);
-      return;
-    }
-    if (binsBusy.current) return;
-    binsBusy.current = true;
-    toggle.reset();
-    void bins.run(exclave.id, parsedBins).then((result) => {
-      binsBusy.current = false;
-      // A failure keeps the draft and lastSynced as they are: the operator
-      // can correct the text and retry without retyping from scratch.
-      if (!result) return;
-      // Per-field patch, not the whole `result.sudo`: `ExclaveRecord` carries
-      // no revision, so a fresher `exclave.updated` that landed mid-request
-      // must not be overwritten by the PATCH response's stale posture fields.
-      // The rest of the sudo state arrives through the WS frame. (Deliberate
-      // until `revision`/`updatedAt` exist on `ExclaveRecord`.)
-      deps.patchSudo(exclave.id, { allowedBins: parsedBins, allowedBinsCorrupt: false });
-      lastSyncedRef.current = JSON.stringify(parsedBins);
-      setBinsValidation(null);
-      flashSaved();
-    });
-  };
-
-  const handleBinsBlur = () => {
-    binsFocusedRef.current = false;
-    if (binsBusy.current) return;
-    if (JSON.stringify(parseBins(binsDraft)) === lastSyncedRef.current) return;
-    saveBins();
-  };
-
   // --- revoke & kill ---------------------------------------------------------------------
 
   const [revokeOpen, setRevokeOpen] = useState(false);
@@ -510,8 +391,6 @@ export function SudoGateSectionView({
 
   const runToggle = (next: boolean) => {
     toggleBusy.current = true;
-    bins.reset();
-    setBinsValidation(null);
     void toggle.run(exclave.id, next).then((result) => {
       toggleBusy.current = false;
       if (!result) return;
@@ -553,13 +432,9 @@ export function SudoGateSectionView({
       ? null
       : [
           `host=${posture.executor.hostId ?? "unknown"}`,
-          `uid=${posture.executor.callerUid ?? "unknown"}`,
-          `policy=${posture.executor.policyHash ? posture.executor.policyHash.slice(0, 8) : "—"}`,
+          `agentUid=${posture.agentUid ?? "unknown"}`,
           `kids=${posture.executor.pinnedGrantKids.length}`,
         ].join(" · ");
-  const metaTitle = posture?.executor.policyHash
-    ? `policy=${posture.executor.policyHash}`
-    : undefined;
   const switchCaption = revoked
     ? REVOKED_CAPTION
     : posture !== null && (posture.os === "darwin" || posture.os === "win32")
@@ -568,20 +443,8 @@ export function SudoGateSectionView({
         ? AUTO_APPROVE_CAPTION
         : NO_EXECD_CAPTION;
 
-  // A degraded posture must not hide the list: with the gate enabled (or the
-  // stored list corrupt) the operator still has to see and repair it. Saving
-  // works the same either way; only *enabling* the gate needs `elevatable`.
-  const showBins = (elevatable || sudo.enabled || sudo.allowedBinsCorrupt === true) && !revoked;
   const showRevoke = sudo.enabled && !revoked;
   const showHostSetup = !revoked && posture?.os !== "darwin" && posture?.os !== "win32";
-
-  const parsedDraft = parseBins(binsDraft);
-  const binsDirty = JSON.stringify(parsedDraft) !== lastSyncedRef.current;
-  // A corrupt list must stay saveable even when the draft equals the stored
-  // (empty) array: saving an empty list is the repair.
-  const saveBinsEnabled = (sudo.allowedBinsCorrupt === true || binsDirty) && !bins.pending && !gone;
-
-  const sharedError = binsValidation ?? toggle.error ?? bins.error;
 
   return (
     <section className="sudo-section" aria-labelledby="sudo-gate-heading">
@@ -609,11 +472,7 @@ export function SudoGateSectionView({
         </span>
       </div>
 
-      {metaLine !== null ? (
-        <div className="sudo-meta" title={metaTitle}>
-          {metaLine}
-        </div>
-      ) : null}
+      {metaLine !== null ? <div className="sudo-meta">{metaLine}</div> : null}
       {missing.length > 0 ? <div className="sudo-meta">Missing: {missing.join(" · ")}</div> : null}
 
       <div className="sudo-row">
@@ -634,70 +493,6 @@ export function SudoGateSectionView({
         </div>
       </div>
 
-      {showBins ? (
-        <div className="field sudo-field">
-          <label className="field__label" htmlFor="sudo-allowed-bins">
-            Allowed binaries
-          </label>
-          <div className="sudo-row">
-            <input
-              id="sudo-allowed-bins"
-              className="input input--mono"
-              value={binsDraft}
-              onChange={(event) => {
-                setBinsDraft(event.target.value);
-                if (binsValidation !== null) setBinsValidation(null);
-              }}
-              onFocus={() => {
-                binsFocusedRef.current = true;
-              }}
-              onBlur={handleBinsBlur}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  saveBins();
-                }
-              }}
-              placeholder="uname, systemctl"
-              autoComplete="off"
-              spellCheck={false}
-              disabled={gone}
-            />
-            <Button
-              variant="ghost"
-              onClick={saveBins}
-              disabled={!saveBinsEnabled}
-              loading={bins.pending}
-            >
-              Save
-            </Button>
-            {binsSaved ? (
-              <span className="sudo-notice" role="status">
-                Saved
-              </span>
-            ) : null}
-          </div>
-          <span className="field__hint">
-            Comma-separated bare binary names, or * for all (max {SUDO_MAX_ALLOWED_BINS}).
-          </span>
-          {sudo.allowedBinsCorrupt ? (
-            <div className="callout callout--warn">
-              <Icon name="alert" size={16} />
-              <p>
-                Stored allowed binaries list is corrupt. All sudo requests are denied until you save
-                a new list.
-              </p>
-            </div>
-          ) : parsedDraft.length === 0 ? (
-            <span className="field__hint">Empty = deny all.</span>
-          ) : parsedDraft.includes("*") ? (
-            <span className="field__hint">
-              Allow all binaries (still capped by host sudo-policy.json).
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-
       {showRevoke ? (
         <div className="sudo-actions">
           <Button variant="danger" icon="trash" onClick={openRevoke} disabled={gone}>
@@ -712,20 +507,20 @@ export function SudoGateSectionView({
         </div>
       ) : null}
 
-      {sharedError !== null ? (
+      {toggle.error !== null ? (
         <div className="form-error" role="alert">
           <Icon name="alert" size={16} />
-          <span>{sharedError}</span>
+          <span>{toggle.error}</span>
         </div>
       ) : null}
 
       {showHostSetup ? (
         <HostSetupBlock
           key={exclave.id}
-          exclaveId={exclave.id}
+          target={exclave.target}
           posture={posture}
           elevatable={elevatable}
-          fetchKeys={deps.fetchSudoSigningKeys}
+          mintToken={deps.mintExecdDownloadToken}
         />
       ) : null}
 
@@ -777,11 +572,11 @@ export function SudoGateSection({ exclave }: { exclave: ExclaveRecord }): ReactE
       },
       updateExclaveSudo,
       revokeExclaveSudo,
-      fetchSudoSigningKeys,
+      mintExecdDownloadToken,
     }),
     [live.patchSudo, live.isLive, live.resync, exclave.id],
   );
   // Keyed by id: switching exclaves under one dialog emits a fresh component
-  // tree, so notices/errors/drafts from the previous gate cannot bleed over.
+  // tree, so notices/errors from the previous gate cannot bleed over.
   return <SudoGateSectionView key={exclave.id} exclave={exclave} deps={deps} />;
 }

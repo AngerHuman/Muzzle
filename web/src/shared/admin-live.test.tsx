@@ -290,19 +290,18 @@ describe("AdminLiveProvider sudo gate", () => {
     act(() => {
       lastSocket().fireOpen();
     });
-    fire(snapshot([record({ sudo: sudoState({ enabled: false, allowedBins: ["uname"] }) })]));
+    fire(snapshot([record({ sudo: sudoState({ enabled: false }) })]));
     await tick();
     expect(live().exclaves?.[0]?.sudo?.enabled).toBe(false);
 
     fire({
       type: "exclave.updated",
-      exclave: record({ sudo: sudoState({ enabled: true, allowedBins: ["uname", "dpkg"] }) }),
+      exclave: record({ sudo: sudoState({ enabled: true }) }),
     });
     await tick();
 
     const row = live().exclaves?.find((item) => item.id === "ex_1");
     expect(row?.sudo?.enabled).toBe(true);
-    expect(row?.sudo?.allowedBins).toEqual(["uname", "dpkg"]);
     // The row is merged, not replaced: its identity survives the refresh.
     expect(row?.token).toBe("ex_live_abcdef1234567890");
   });
@@ -319,7 +318,7 @@ describe("AdminLiveProvider sudo gate", () => {
           connected: false,
           lastSeenAt: null,
           conflictCount: 0,
-          sudo: sudoState({ enabled: false, allowedBins: ["uname"], posture: posture() }),
+          sudo: sudoState({ enabled: false, posture: posture() }),
         }),
       ]),
     );
@@ -338,14 +337,13 @@ describe("AdminLiveProvider sudo gate", () => {
     await tick();
 
     act(() => {
-      live().patchSudo("ex_1", { enabled: true, allowedBins: ["uname", "dpkg"] });
+      live().patchSudo("ex_1", { enabled: true });
     });
     await tick();
 
     const row = live().exclaves?.find((item) => item.id === "ex_1");
     // The sudo section took the patch; the rest of the gate survived.
     expect(row?.sudo?.enabled).toBe(true);
-    expect(row?.sudo?.allowedBins).toEqual(["uname", "dpkg"]);
     expect(row?.sudo?.policy).toBe("always");
     expect(row?.sudo?.posture).toEqual(posture());
     // Presence fields are exactly the fresher frame's — never rolled back.
@@ -365,14 +363,13 @@ describe("AdminLiveProvider sudo gate", () => {
     expect(live().exclaves?.[0]?.sudo).toBeUndefined();
 
     act(() => {
-      live().patchSudo("ex_1", { enabled: true, allowedBins: ["uname"] });
+      live().patchSudo("ex_1", { enabled: true });
     });
     await tick();
 
     expect(live().exclaves?.[0]?.sudo).toEqual({
       ...LEGACY_SUDO,
       enabled: true,
-      allowedBins: ["uname"],
     });
   });
 

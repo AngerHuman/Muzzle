@@ -80,61 +80,54 @@ describe("exclave records", () => {
     expect(record.sudo).toBeUndefined();
   });
 
-  test("a posture-only exclave carries the sudo projection with null posture parsing", () => {
+  test("a posture-only exclave carries the sudo projection (v2 posture: agentUid, no policyHash)", () => {
     const record = toExclaveRecord({
       ...ROW,
       last_posture_json:
-        '{"os":"linux","arch":"x64","executor":{"available":true,"version":null,"hostId":"h1","policyHash":"ph","pinnedGrantKids":["k1"],"callerUid":1000}}',
+        '{"os":"linux","arch":"x64","agentUid":1000,"executor":{"available":true,"version":"2.0.0","hostId":"h1","pinnedGrantKids":["k1"],"callerUid":1000}}',
       last_posture_at: "2026-01-02T00:00:00.000Z",
     });
 
     expect(record.sudo).toEqual({
       enabled: false,
       policy: "always",
-      allowedBins: [],
       leaseExpiresAt: null,
       posture: {
         os: "linux",
         arch: "x64",
+        agentUid: 1000,
         executor: {
           available: true,
-          version: null,
+          version: "2.0.0",
           hostId: "h1",
-          policyHash: "ph",
           pinnedGrantKids: ["k1"],
           callerUid: 1000,
         },
       },
       lastPostureAt: "2026-01-02T00:00:00.000Z",
     });
-    // A healthy (empty) bin list carries no corrupt flag.
-    expect(record.sudo?.allowedBinsCorrupt).toBeUndefined();
   });
 
-  test("the sudo projection degrades corrupt data instead of throwing", () => {
-    // Corrupt bin list and a posture that fails the runtime guard both read as
-    // the deny-all/none defaults, and a foreign policy collapses to `always`.
+  test("the sudo projection degrades a malformed posture instead of throwing", () => {
+    // A posture that fails the runtime guard (here: v1 shape without
+    // agentUid) reads as null, and a foreign policy collapses to `always`.
     const record = toExclaveRecord({
       ...ROW,
       sudo_enabled: 1,
       sudo_policy: "banana",
       sudo_allowed_bins: '{"not":"an array"}',
       sudo_lease_expires_at: "2026-01-03T00:00:00.000Z",
-      last_posture_json: '{"os":"kitchen-sink"}',
+      last_posture_json: '{"os":"linux","arch":"x64","executor":{"available":true}}',
       last_posture_at: "2026-01-02T00:00:00.000Z",
     });
 
     expect(record.sudo).toEqual({
       enabled: true,
       policy: "always",
-      allowedBins: [],
-      allowedBinsCorrupt: true,
       leaseExpiresAt: "2026-01-03T00:00:00.000Z",
       posture: null,
       lastPostureAt: "2026-01-02T00:00:00.000Z",
     });
-    expect(record.sudo?.allowedBins).toEqual([]);
-    expect(record.sudo?.allowedBinsCorrupt).toBe(true);
   });
 
   test("an enabled exclave projects its gate state verbatim", () => {
@@ -149,7 +142,6 @@ describe("exclave records", () => {
     expect(record.sudo).toMatchObject({
       enabled: true,
       policy: "lease",
-      allowedBins: ["systemctl", "*"],
       leaseExpiresAt: "2026-01-03T00:00:00.000Z",
       posture: null,
       lastPostureAt: null,
