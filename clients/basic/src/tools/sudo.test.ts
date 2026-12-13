@@ -27,6 +27,7 @@ function makeConfig() {
     clientKey: "mock-key",
     serverCert: "mock-server-cert",
     serverCerts: ["mock-server-cert"],
+    exclaveId: "ex_test",
     execdSocketPath: "/run/muzzle/exec.sock",
   };
 }
@@ -174,7 +175,6 @@ function makeGrant(jti: string): SudoGrantEnvelope {
     exclaveId: "ex_test",
     hostId: "host_test",
     callerUid: 1000,
-    profile: "readonly",
     execPath: "/usr/bin/id",
     binarySha256: "ab".repeat(32),
     argv: ["id", "-u"],
@@ -196,7 +196,6 @@ function makePrepareResult(overrides?: Partial<ExecdPrepareResult>): ExecdPrepar
   return {
     hostId: "host_test",
     callerUid: 1000,
-    profile: "readonly",
     command: "id",
     execPath: "/usr/bin/id",
     binarySha256: "ab".repeat(32),
@@ -230,7 +229,6 @@ const VALID_INPUT = {
   command: "id",
   args: ["-u"],
   cwd: "/tmp",
-  profile: "readonly",
   reason: "check",
 };
 
@@ -265,7 +263,8 @@ describe("SudoExecTool", () => {
     expect(call?.params.binarySha256).toBe("ab".repeat(32));
     expect(call?.params.hostId).toBe("host_test");
     expect(call?.params.callerUid).toBe(1000);
-    expect(call?.params.profile).toBe("readonly");
+    // No profile rides the request any more: v2 is allow-all, the Hub decides.
+    expect("profile" in (call?.params ?? {})).toBe(false);
     expect(call?.params.args).toEqual(["id", "-u"]);
     expect(call?.params.cwd).toBe("/tmp");
     expect(call?.params.reason).toBe("check");
@@ -309,11 +308,13 @@ describe("SudoExecTool", () => {
     expect(api.requestCalls).toHaveLength(0);
   });
 
-  test("an executor policy denial passes through without a Hub round-trip", async () => {
+  test("an executor refusal passes through without a Hub round-trip", async () => {
     const { api, execd, tool } = harness();
+    // v2 refusals are about the file, the host pairing or the protocol —
+    // never a policy verdict, which no longer exists on the host.
     const denial = new ExecdError(
-      "policy_denied",
-      "muzzle: execd: policy_denied: id not allowed",
+      "binary_unsafe",
+      "muzzle: execd: binary_unsafe: `/usr/bin/id` is on the denylist",
       false,
     );
     execd.prepareError = denial;
@@ -321,6 +322,23 @@ describe("SudoExecTool", () => {
     await expect(tool.execute(VALID_INPUT)).rejects.toBe(denial);
     expect(api.requestCalls).toHaveLength(0);
     expect(execd.execCalls).toHaveLength(0);
+  });
+
+  test("a protocol_mismatch from the executor is terminal and actionable", async () => {
+    const { api, execd, tool } = harness();
+    const mismatch = new ExecdError(
+      "protocol_mismatch",
+      "muzzle: execd: protocol_mismatch: daemon speaks 1.0.0, client requires 2.0.0",
+      false,
+      { daemonVersion: "1.0.0", clientVersion: "2.0.0" },
+    );
+    execd.prepareError = mismatch;
+
+    // Terminal, not a recoverable transport failure: no `sudo.status` polling.
+    await expect(tool.execute(VALID_INPUT)).rejects.toBe(mismatch);
+    expect(api.requestCalls).toHaveLength(0);
+    expect(api.readyCalls).toHaveLength(0);
+    expect(api.statusCalls).toHaveLength(0);
   });
 
   test("a revoke between prepare and sudo.request refuses the exec (Race B)", async () => {
@@ -467,8 +485,8 @@ describe("SudoExecTool", () => {
     expect(execd.execCalls).toHaveLength(0);
   });
 
-  test("timeoutMs is clamped into the profile budget; absent means the profile cap", async () => {
-    // Input over the profile cap: the clamp wins, both on the request and on
+  test("timeoutMs is clamped into the host budget; absent means the host ceiling", async () => {
+    // Input over the host ceiling: the clamp wins, both on the request and on
     // the exec the grant carries.
     {
       const { api, execd, tool } = harness();
@@ -477,7 +495,8 @@ describe("SudoExecTool", () => {
       expect(execd.execCalls[0]?.timeoutMs).toBe(30_000);
     }
 
-    // Absent input: the profile's maxTimeoutMs is the budget.
+    // Absent input: the prepared `maxTimeoutMs` (the host's compiled-in
+    // ceiling) is the budget.
     {
       const { api, execd, tool } = harness();
       await tool.execute(VALID_INPUT);
@@ -585,8 +604,6 @@ describe("SudoExecTool", () => {
       [{ ...VALID_INPUT, args: ["bad\0arg"] }, "args[0] must not contain NUL"],
       [{ ...VALID_INPUT, cwd: 42 }, "cwd must be a string"],
       [{ ...VALID_INPUT, cwd: "x".repeat(1025) }, "cwd must be at most 1024"],
-      [{ ...VALID_INPUT, profile: "" }, "profile must be a non-empty string"],
-      [{ ...VALID_INPUT, profile: "x".repeat(65) }, "profile must be at most 64"],
       [{ ...VALID_INPUT, reason: "" }, "reason is required"],
       [{ ...VALID_INPUT, reason: "x".repeat(513) }, "reason must be at most 512"],
       [{ ...VALID_INPUT, timeoutMs: 500 }, "timeoutMs must be between 1000 and 600000"],
@@ -603,13 +620,13 @@ describe("SudoExecTool", () => {
     expect(execd.execCalls).toHaveLength(0);
   });
 
-  test("empty args and empty profile stay optional and omit the field", async () => {
-    const { api, execd, tool } = harness({ prepare: { profile: "" } });
+  test("empty args stay optional and the request carries no profile", async () => {
+    const { api, execd, tool } = harness();
 
     await tool.execute({ command: "id", reason: "check", args: [] });
 
     // The empty args array reaches the executor; the request carries the
-    // prepared argv, and an empty profile is omitted from the params.
+    // prepared argv and no profile field.
     expect(execd.prepareCalls[0]?.args).toEqual([]);
     expect(api.requestCalls[0]?.params.args).toEqual(["id", "-u"]);
     expect("profile" in (api.requestCalls[0]?.params ?? {})).toBe(false);

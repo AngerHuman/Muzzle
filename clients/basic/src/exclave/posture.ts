@@ -1,9 +1,13 @@
 /**
  * Builds the `Attest.posture` payload from the local executor's `probe`
- * (Phase 3, `docs/design/sudo-phase-3.md` §1.3). Linux-only v1: only `linux`
+ * (Phase 3, `docs/design/sudo-phase-3.md` §1.3). Linux-only: only `linux`
  * ever touches the UDS; every other platform answers `executor.available =
  * false` without opening a socket, so the sudo gate fails closed while
  * secrets keep working.
+ *
+ * `agentUid` is the uid this process runs as — the console prefills
+ * `--sudo-gate --allow-uid <agentUid>` from it, so it is collected even when
+ * the executor is missing (an unpaired host still knows who it runs as).
  *
  * The function never throws: `probe()` reads every failure mode (missing
  * socket, timeout, error frame, malformed frame) as `null`, so an
@@ -25,10 +29,14 @@ function unavailableExecutor(): ExclaveExecutorPosture {
     available: false,
     version: null,
     hostId: null,
-    policyHash: null,
     pinnedGrantKids: [],
     callerUid: null,
   };
+}
+
+/** The uid the agent process runs as; `null` where `getuid` does not exist. */
+function currentAgentUid(): number | null {
+  return typeof process.getuid === "function" ? process.getuid() : null;
 }
 
 /**
@@ -47,34 +55,36 @@ export async function collectPosture(
   execd: ExecdClient,
   platform: string = process.platform,
   arch: string = process.arch,
+  agentUid: number | null = currentAgentUid(),
 ): Promise<ExclavePosture> {
   const os = toPostureOs(platform);
 
   if (platform !== "linux") {
-    return { os, arch, executor: unavailableExecutor() };
+    return { os, arch, agentUid, executor: unavailableExecutor() };
   }
 
   // `probe()` never throws — its contract maps every failure mode to null —
   // so there is no defensive branch here.
   const probe = await execd.probe();
   if (probe === null) {
-    return { os, arch, executor: unavailableExecutor() };
+    return { os, arch, agentUid, executor: unavailableExecutor() };
   }
 
-  // Map only `ExclaveExecutorPosture` fields: the probe's `profiles` list
-  // stays with the executor and never rides the attestation.
+  // Map only the `ExclaveExecutorPosture` fields: the probe is the executor's
+  // self-report, and v2 has no policy to attest (no `policyHash`, no
+  // `profiles`).
   const posture: ExclavePosture = {
     os,
     arch,
+    agentUid,
     executor: {
       available: probe.available,
       version: probe.version,
       hostId: probe.hostId,
-      policyHash: probe.policyHash,
       pinnedGrantKids: [...probe.pinnedGrantKids],
       callerUid: probe.callerUid,
     },
   };
   if (isValidPosture(posture)) return posture;
-  return { os, arch, executor: unavailableExecutor() };
+  return { os, arch, agentUid, executor: unavailableExecutor() };
 }

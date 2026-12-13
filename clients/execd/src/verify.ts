@@ -1,6 +1,7 @@
 import { verify as cryptoVerify } from "node:crypto";
 import type { ExecdErrorCode } from "@muzzle/protocol/execd";
 import { EXECD_MAX_GRANT_ENVELOPE_BYTES } from "@muzzle/protocol/execd";
+import type { HostState } from "@muzzle/protocol/host-state";
 import {
   SUDO_GRANT_ALGS,
   SUDO_GRANT_DOMAIN_PREFIX,
@@ -9,24 +10,27 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
-import type { ExecdConfig, GrantKeySet } from "./config";
-import type { LoadedPolicy, SudoProfile } from "./policy";
-import { selectProfile } from "./policy";
+import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
 
 /**
- * Grant verification: everything the executor does *before* it trusts a
- * single field of a `sudo.request` result. Order matters and mirrors
- * `server/src/features/sudo/signing.ts` byte for byte:
+ * Grant verification: everything the executor does *before* it trusts a single
+ * field of a `sudo.request` result. The v2 allow-all gate has no policy and no
+ * profiles, so the list is short and every check is a binding, not a judgement:
  *
  * 1. envelope hardening (strict base64url, 16 KiB) before decoding;
  * 2. signature over `domainPrefix || payloadB64` with the pinned `kid`;
- * 3. local claims (`v`, `hostId`, `callerUid`, `iat`/`exp`, TTL ceiling);
- * 4. the local policy ceiling (profile, argv, cwd, runAs, caps).
+ * 3. `payload.hostId === host.hostId` — the grant is minted for this machine;
+ * 4. `payload.callerUid === SO_PEERCRED.uid` — the grant names who it runs for;
+ * 5. `host.allowedExclaves.includes(payload.exclaveId)` — this exclave is
+ *    paired with this host (`host.json`, SIGHUP-reloadable);
+ * 6. `iat`/`exp`/TTL against the compiled-in ceiling.
  *
- * Any failure is a typed refusal — never an exception — so the server can
- * answer a stable UDS error code; the message/details still distinguish the
- * failure modes (unknown kid vs algorithm drift vs bad signature) without
- * widening the code vocabulary.
+ * What the command *is* is settled on the Hub, not here: the executor runs
+ * whatever the signed claim says, inside the fixed-PATH/root-owned-binary
+ * envelope `runner.ts` enforces. Any failure is a typed refusal — never an
+ * exception — so the server can answer a stable UDS error code; the
+ * message/details still distinguish the failure modes (unknown kid vs
+ * algorithm drift vs bad signature) without widening the code vocabulary.
  */
 
 /** Strict base64url alphabet; `Buffer.from(..., "base64url")` silently drops anything else. */
@@ -43,19 +47,18 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const JTI_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export type VerifyGrantOutcome =
-  | { ok: true; payload: SudoGrantPayload; profile: SudoProfile }
+  | { ok: true; payload: SudoGrantPayload }
   | { ok: false; code: ExecdErrorCode; message: string; details?: Record<string, unknown> };
 
 export interface VerifyGrantInput {
   envelope: SudoGrantEnvelope;
   keys: GrantKeySet;
-  config: Pick<
-    ExecdConfig,
-    "hostId" | "maxGrantTtlSec" | "clockSkewSec" | "maxTimeoutMs" | "maxOutputBytes"
-  >;
+  /** The host state `host.json` says this machine is (read through the getter). */
+  host: HostState;
+  /** The compiled-in TTL/skew ceilings. */
+  limits: Pick<ExecdRuntimeConfig, "maxGrantTtlSec" | "clockSkewSec">;
   /** `SO_PEERCRED.uid` of the connection that sent the grant. */
   callerUid: number;
-  policy: LoadedPolicy;
   nowMs: number;
 }
 
@@ -76,6 +79,7 @@ function isAbsolutePath(value: string): boolean {
 /**
  * Structural validation of the decoded claim. Lengths come from the shared
  * `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same shapes.
+ * There is no `profile` field to check: v2 dropped it from the contract.
  */
 function isGrantPayload(value: unknown): value is SudoGrantPayload {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -97,9 +101,6 @@ function isGrantPayload(value: unknown): value is SudoGrantPayload {
     return false;
   }
   if (typeof p.callerUid !== "number" || !Number.isSafeInteger(p.callerUid) || p.callerUid < 1) {
-    return false;
-  }
-  if (p.profile !== null && !stringIn("profile", SUDO_REQUEST_LIMITS.maxProfileLength)) {
     return false;
   }
   if (!stringIn("execPath", SUDO_REQUEST_LIMITS.maxExecPathLength)) return false;
@@ -142,8 +143,10 @@ function isGrantPayload(value: unknown): value is SudoGrantPayload {
 }
 
 /**
- * Verifies one envelope end to end and applies the local policy ceiling.
- * The caller must still claim the `jti` atomically before spawning.
+ * Verifies one envelope end to end. The caller must still claim the `jti`
+ * atomically before spawning, and still re-check the binary: this function
+ * proves *who may run what claim*, `runner.ts` proves the file is what the
+ * claim pinned.
  */
 export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   const { envelope } = input;
@@ -213,8 +216,8 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
     });
   }
 
-  // 3. Local claims.
-  if (payload.hostId !== input.config.hostId) {
+  // 3. Local bindings: this host, this caller, this exclave.
+  if (payload.hostId !== input.host.hostId) {
     return refuse("grant_host_mismatch", "Grant is for another host.", {
       reason: "host",
       hostId: payload.hostId,
@@ -226,9 +229,21 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
       callerUid: payload.callerUid,
     });
   }
+  // `host.json` is the whole authorization for the exclave: no policy file, no
+  // profiles. The list is read per call, so a SIGHUP that admits a new exclave
+  // takes effect without a restart.
+  if (!input.host.allowedExclaves.includes(payload.exclaveId)) {
+    return refuse("peer_unauthorized", "Exclave is not allowed on this host.", {
+      reason: "exclave",
+      exclaveId: payload.exclaveId,
+    });
+  }
 
+  // 4. Freshness: no grant from the future, no expired grant, no TTL the host
+  // would never mint (the Hub mints `<= maxGrantTtlSec`; a longer claim means
+  // the signer and this host disagree about the contract).
   const nowSec = Math.floor(input.nowMs / 1000);
-  if (payload.iat > nowSec + input.config.clockSkewSec) {
+  if (payload.iat > nowSec + input.limits.clockSkewSec) {
     return refuse("grant_expired", "Grant is issued in the future.", { reason: "iat" });
   }
   if (nowSec >= payload.exp) {
@@ -237,46 +252,11 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   if (payload.exp <= payload.iat) {
     return refuse("grant_expired", "Grant expires before it was issued.", { reason: "ttl" });
   }
-  if (payload.exp - payload.iat > input.config.maxGrantTtlSec) {
+  if (payload.exp - payload.iat > input.limits.maxGrantTtlSec) {
     return refuse("grant_expired", "Grant TTL exceeds the host ceiling.", { reason: "ttl" });
   }
 
-  // 4. The local policy is the ceiling: it can only narrow the grant.
-  if (input.policy.policyHash === null) {
-    return refuse("policy_unavailable", "Host sudo policy is unavailable.");
-  }
-  if (!input.policy.allowedExclaves.includes(payload.exclaveId)) {
-    return refuse("policy_denied", "Exclave is not allowed by the host policy.", {
-      reason: "exclave",
-      exclaveId: payload.exclaveId,
-    });
-  }
-
-  const profile = selectProfile(input.policy, {
-    execPath: payload.execPath,
-    argv: payload.argv,
-    cwd: payload.cwd,
-    ...(payload.profile === null ? {} : { profile: payload.profile }),
-  });
-  if (profile === null) {
-    return refuse("policy_denied", "Grant does not match any host policy profile.", {
-      reason: "profile",
-      profile: payload.profile,
-      execPath: payload.execPath,
-    });
-  }
-  if (payload.runAsUid !== profile.runAsUid || payload.runAsGid !== profile.runAsGid) {
-    return refuse("policy_denied", "Grant identity differs from the policy profile.", {
-      reason: "run_as",
-    });
-  }
-  // Timeout and output caps are *clamped*, not rejected: the Hub always mints
-  // its own defaults (60 s / 1 MiB), while a narrow host profile may allow
-  // less. `runner.ts` applies `min(grant, profile, config)` at spawn time, so a
-  // generous grant can only be narrowed by the local ceiling — rejecting here
-  // would make every narrow profile unusable.
-
-  return { ok: true, payload, profile };
+  return { ok: true, payload };
 }
 
 /** Re-exported for tests that want the algorithm list next to the verifier. */

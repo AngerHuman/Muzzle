@@ -20,6 +20,7 @@ class MockApi extends Api {
       clientKey: "mock-key",
       serverCert: "mock-server-cert",
       serverCerts: ["mock-server-cert"],
+      exclaveId: "ex_test",
       execdSocketPath: "/run/muzzle/exec.sock",
     });
   }

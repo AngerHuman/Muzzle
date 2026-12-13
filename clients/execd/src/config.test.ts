@@ -3,10 +3,10 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ExecdStartupError, loadExecutorConfig, loadGrantKeys } from "./config";
+import { ExecdStartupError, loadGrantKeys, loadHostState } from "./config";
 
 /**
- * The config loaders under a non-root user: every valid load passes
+ * The two loaders under a non-root user: every valid load passes
  * `enforcePermissions: false` (the test user cannot produce root-owned
  * files), while the permission rule itself is tested through a
  * world-writable file — its mode check fails under any uid, so the test is
@@ -41,21 +41,12 @@ function writeRaw(dir: string, name: string, raw: string, mode = 0o644): string 
   return file;
 }
 
-function validExecutor(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function validHostState(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     v: 1,
     hostId: "host_0194f0c0-1111-7222-8333-444455556666",
-    socketPath: "/run/muzzle/exec.sock",
-    socketGroup: "muzzle-sudo",
-    jtiDbPath: "/var/lib/muzzle-execd/jti.db",
     allowedUids: [1000],
-    maxGrantTtlSec: 60,
-    clockSkewSec: 5,
-    maxConcurrentExecs: 2,
-    maxConcurrentPerUid: 2,
-    maxTimeoutMs: 600_000,
-    maxOutputBytes: 1_048_576,
-    useSystemdScope: true,
+    allowedExclaves: ["ex_b9b8d009"],
     ...overrides,
   };
 }
@@ -79,48 +70,40 @@ function keyEntry(key: TestKey, overrides: Record<string, unknown> = {}): Record
   return { kid: key.kid, alg: "ed25519", pubPem: key.pubPem, ...overrides };
 }
 
-describe("loadExecutorConfig", () => {
-  test("loads a valid executor.json field by field", () => {
-    const file = writeJson(makeDir(), "executor.json", validExecutor());
-    expect(loadExecutorConfig(file, NO_PERMISSIONS)).toEqual({
+describe("loadHostState", () => {
+  test("loads a valid host.json field by field", () => {
+    const file = writeJson(makeDir(), "host.json", validHostState());
+    expect(loadHostState(file, NO_PERMISSIONS)).toEqual({
       v: 1,
       hostId: "host_0194f0c0-1111-7222-8333-444455556666",
-      socketPath: "/run/muzzle/exec.sock",
-      socketGroup: "muzzle-sudo",
-      jtiDbPath: "/var/lib/muzzle-execd/jti.db",
       allowedUids: [1000],
-      maxGrantTtlSec: 60,
-      clockSkewSec: 5,
-      maxConcurrentExecs: 2,
-      maxConcurrentPerUid: 2,
-      maxConnections: 128,
-      maxTimeoutMs: 600_000,
-      maxOutputBytes: 1_048_576,
-      useSystemdScope: true,
-      maxTasksPerExec: 256,
-      maxMemoryBytesPerExec: 536_870_912,
-      requireSystemdScopeForRoot: true,
+      allowedExclaves: ["ex_b9b8d009"],
     });
   });
 
-  test("keeps multiple allowedUids in order and ignores unknown fields", () => {
+  test("keeps the list order, so a re-run only ever appends", () => {
     const file = writeJson(
       makeDir(),
-      "executor.json",
-      // `defaultTimeoutMs` is the removed key: still accepted as a deprecated
-      // no-op so existing executor.json files keep loading.
-      validExecutor({ allowedUids: [1000, 1001], futureField: "x", defaultTimeoutMs: 60_000 }),
+      "host.json",
+      validHostState({ allowedUids: [1001, 1000], allowedExclaves: ["ex_b", "ex_a"] }),
     );
-    const config = loadExecutorConfig(file, NO_PERMISSIONS);
-    expect(config.allowedUids).toEqual([1000, 1001]);
-    expect("defaultTimeoutMs" in config).toBe(false);
+    const state = loadHostState(file, NO_PERMISSIONS);
+    expect(state.allowedUids).toEqual([1001, 1000]);
+    expect(state.allowedExclaves).toEqual(["ex_b", "ex_a"]);
+  });
+
+  test("an empty allow list is a valid deny-all posture, not an error", () => {
+    // The executor boots and serves nobody: the same rule the empty grant-key
+    // set follows. A *broken* file is the startup failure, not an empty one.
+    const file = writeJson(makeDir(), "host.json", validHostState({ allowedUids: [] }));
+    expect(loadHostState(file, NO_PERMISSIONS).allowedUids).toEqual([]);
   });
 
   test("rejects a missing file with a named ExecdStartupError", () => {
     const missing = join(makeDir(), "absent.json");
-    expect(() => loadExecutorConfig(missing, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+    expect(() => loadHostState(missing, NO_PERMISSIONS)).toThrow(ExecdStartupError);
     try {
-      loadExecutorConfig(missing, NO_PERMISSIONS);
+      loadHostState(missing, NO_PERMISSIONS);
       expect.unreachable("the missing file must fail");
     } catch (error) {
       expect(error).toBeInstanceOf(ExecdStartupError);
@@ -135,11 +118,11 @@ describe("loadExecutorConfig", () => {
       writeRaw(dir, "broken.json", "{ nope"),
       writeJson(dir, "array.json", []),
       writeJson(dir, "null.json", null),
-      writeJson(dir, "string.json", "executor"),
+      writeJson(dir, "string.json", "host"),
       writeJson(dir, "number.json", 1),
     ];
     for (const file of cases) {
-      expect(() => loadExecutorConfig(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+      expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
     }
   });
 
@@ -152,80 +135,26 @@ describe("loadExecutorConfig", () => {
       { hostId: undefined },
       { hostId: "host" }, // shorter than 8
       { hostId: "host/one" }, // "/" is outside the alphabet
-      { socketPath: "run/muzzle/exec.sock" }, // not absolute
-      { socketGroup: "" },
-      { jtiDbPath: "var/lib/muzzle-execd/jti.db" }, // not absolute
-      { allowedUids: [] },
+      { allowedUids: undefined },
       { allowedUids: [0] }, // uid 0 is the executor, never a caller
       { allowedUids: [1000, 1000] }, // duplicate
       { allowedUids: [1000.5] }, // not a whole number
       { allowedUids: "1000" }, // not an array
-      { maxGrantTtlSec: 61 },
-      { maxGrantTtlSec: 4 },
-      { clockSkewSec: 61 },
-      { maxConcurrentExecs: 0 },
-      { maxConcurrentExecs: 65 },
-      { maxConcurrentExecs: 2, maxConcurrentPerUid: 3 }, // above the global cap
-      { maxTimeoutMs: 999 },
-      { maxTimeoutMs: 600_001 },
-      { maxOutputBytes: 512 },
-      { maxOutputBytes: 2_097_152 },
-      { useSystemdScope: "yes" },
-      { useSystemdScope: undefined }, // required, no default
-      { maxTasksPerExec: 15 }, // below the 16 floor
-      { maxTasksPerExec: 4_097 }, // above the 4096 ceiling
-      { maxTasksPerExec: 256.5 }, // not a whole number
-      { maxTasksPerExec: "256" }, // not a number
-      { maxMemoryBytesPerExec: 64 * 1024 * 1024 - 1 }, // below 64 MiB
-      { maxMemoryBytesPerExec: 16 * 1024 * 1024 * 1024 + 1 }, // above 16 GiB
-      { maxMemoryBytesPerExec: 0 },
-      { requireSystemdScopeForRoot: "yes" }, // not a boolean
+      { allowedExclaves: undefined },
+      { allowedExclaves: [""] }, // empty id
+      { allowedExclaves: ["ex_a", "ex_a"] }, // duplicate
+      { allowedExclaves: [42] }, // not a string
     ];
     for (const [index, overrides] of cases.entries()) {
-      const file = writeJson(dir, `executor-${index}.json`, validExecutor(overrides));
-      expect(() => loadExecutorConfig(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+      const file = writeJson(dir, `host-${index}.json`, validHostState(overrides));
+      expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
     }
   });
 
   test("names the offending field in the error message", () => {
     const dir = makeDir();
-    const file = writeJson(dir, "executor.json", validExecutor({ allowedUids: [] }));
-    expect(() => loadExecutorConfig(file, NO_PERMISSIONS)).toThrow(/allowedUids/);
-  });
-
-  test("the optional ceiling knobs default when absent", () => {
-    const file = writeJson(makeDir(), "executor.json", validExecutor());
-    const config = loadExecutorConfig(file, NO_PERMISSIONS);
-    expect(config.maxTasksPerExec).toBe(256);
-    expect(config.maxMemoryBytesPerExec).toBe(536_870_912);
-    expect(config.requireSystemdScopeForRoot).toBe(true);
-  });
-
-  test("the optional ceiling knobs accept explicit in-range values", () => {
-    const dir = makeDir();
-    const file = writeJson(
-      dir,
-      "executor.json",
-      validExecutor({
-        // Both integer extremes are valid; the range is inclusive.
-        maxTasksPerExec: 4_096,
-        maxMemoryBytesPerExec: 16 * 1024 * 1024 * 1024,
-        requireSystemdScopeForRoot: false,
-      }),
-    );
-    const config = loadExecutorConfig(file, NO_PERMISSIONS);
-    expect(config.maxTasksPerExec).toBe(4_096);
-    expect(config.maxMemoryBytesPerExec).toBe(17_179_869_184);
-    expect(config.requireSystemdScopeForRoot).toBe(false);
-
-    const narrow = writeJson(
-      dir,
-      "narrow.json",
-      validExecutor({ maxTasksPerExec: 16, maxMemoryBytesPerExec: 64 * 1024 * 1024 }),
-    );
-    const narrowConfig = loadExecutorConfig(narrow, NO_PERMISSIONS);
-    expect(narrowConfig.maxTasksPerExec).toBe(16);
-    expect(narrowConfig.maxMemoryBytesPerExec).toBe(67_108_864);
+    const file = writeJson(dir, "host.json", validHostState({ allowedUids: [0] }));
+    expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(/allowedUids/);
   });
 });
 
@@ -325,28 +254,28 @@ describe("loadGrantKeys", () => {
 describe("the root-owned file rule", () => {
   test("a 0o666 file fails with enforcement and loads without it", () => {
     const dir = makeDir();
-    const executor = writeJson(dir, "executor.json", validExecutor(), 0o666);
+    const hostState = writeJson(dir, "host.json", validHostState(), 0o666);
     const keys = makeEd25519Key();
     const grantKeys = writeJson(dir, "grant-keys.json", { v: 1, keys: [keyEntry(keys)] }, 0o666);
 
     // The default enforces root ownership and the write bits; 0o666 breaks
     // the write bits under any uid, so this is deterministic for root and
     // non-root alike.
-    expect(() => loadExecutorConfig(executor)).toThrow(ExecdStartupError);
+    expect(() => loadHostState(hostState)).toThrow(ExecdStartupError);
     expect(() => loadGrantKeys(grantKeys)).toThrow(ExecdStartupError);
-    expect(() => loadExecutorConfig(executor, NO_PERMISSIONS)).not.toThrow();
+    expect(() => loadHostState(hostState, NO_PERMISSIONS)).not.toThrow();
     expect(() => loadGrantKeys(grantKeys, NO_PERMISSIONS)).not.toThrow();
   });
 
   test("a symlink is rejected even without enforcement", () => {
     const dir = makeDir();
-    const target = writeJson(dir, "target.json", validExecutor());
+    const target = writeJson(dir, "target.json", validHostState());
     const link = join(dir, "link.json");
     symlinkSync(target, link);
-    expect(() => loadExecutorConfig(link, NO_PERMISSIONS)).toThrow(/regular file/);
+    expect(() => loadHostState(link, NO_PERMISSIONS)).toThrow(/regular file/);
   });
 
   test("a directory is rejected", () => {
-    expect(() => loadExecutorConfig(makeDir(), NO_PERMISSIONS)).toThrow(ExecdStartupError);
+    expect(() => loadHostState(makeDir(), NO_PERMISSIONS)).toThrow(ExecdStartupError);
   });
 });
