@@ -197,7 +197,6 @@ describe("parseSudoGateArgs", () => {
       "/tmp/execd",
       "--grant-keys-file=/tmp/keys.json",
       "--force-downgrade",
-      "--keep-v1-config",
     ]);
     expect(options).toEqual({
       allowUid: 1001,
@@ -207,7 +206,6 @@ describe("parseSudoGateArgs", () => {
       execdFile: "/tmp/execd",
       grantKeysFile: "/tmp/keys.json",
       forceDowngrade: true,
-      keepV1Config: true,
       help: false,
     });
   });
@@ -229,7 +227,6 @@ describe("parseSudoGateArgs", () => {
       "--execd-file",
       "--grant-keys-file",
       "--force-downgrade",
-      "--keep-v1-config",
     ]) {
       expect(SUDO_GATE_USAGE).toContain(flag);
     }

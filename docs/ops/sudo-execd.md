@@ -36,7 +36,6 @@ sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
 | `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it   |
 | `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it          |
 | `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present            |
-| `--keep-v1-config`      | leave v1 `executor.json`/`sudo-policy.json` in place instead of archiving them   |
 | `--help`                | print usage text and exit                                                        |
 
 The installer refuses — loudly, before writing anything — when: it is not run
@@ -63,8 +62,7 @@ restart follows three cases:
   (`systemctl reload muzzle-execd`).
 
 On a host upgraded from v1, the installer also archives legacy
-`/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to `*.migrated`
-by default; pass `--keep-v1-config` to leave them in place.
+`/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to `*.migrated`.
 
 ### What lands where
 
