@@ -53,56 +53,12 @@ trap cleanup EXIT
 openssl genpkey -algorithm ed25519 -out "${CONF}/grant-key.pem" 2>/dev/null
 openssl pkey -in "${CONF}/grant-key.pem" -pubout -out "${CONF}/grant-pub.pem" 2>/dev/null
 KID="$(openssl pkey -pubin -in "${CONF}/grant-pub.pem" -outform DER | sha256sum | cut -c1-16)"
-UNAME="$(realpath "$(command -v uname)")"
-SLEEP="$(realpath "$(command -v sleep)")"
-
-cat >"${CONF}/executor.json" <<JSON
+cat >"${STATE}/host.json" <<JSON
 {
   "v": 1,
   "hostId": "host_smoke_0001",
-  "socketPath": "${WORK}/exec.sock",
-  "socketGroup": "${SMOKE_GROUP}",
-  "jtiDbPath": "${STATE}/jti.db",
   "allowedUids": [${SMOKE_UID}],
-  "maxGrantTtlSec": 60,
-  "clockSkewSec": 5,
-  "maxConcurrentExecs": 2,
-  "maxConcurrentPerUid": 1,
-  "maxTimeoutMs": 60000,
-  "maxOutputBytes": 65536,
-  "useSystemdScope": ${SMOKE_SCOPE:-false}
-}
-JSON
-
-cat >"${CONF}/sudo-policy.json" <<JSON
-{
-  "v": 1,
-  "allowedExclaves": ["ex_smoke"],
-  "profiles": [
-    {
-      "name": "uname",
-      "execPath": "${UNAME}",
-      "argv": [ { "literal": "-a" } ],
-      "allowedCwd": ["/"],
-      "runAsUid": ${SMOKE_UID},
-      "runAsGid": ${SMOKE_GID},
-      "env": {},
-      "maxTimeoutMs": 30000,
-      "maxOutputBytes": 65536
-    },
-    {
-      "name": "sleep",
-      "execPath": "${SLEEP}",
-      "argv": [],
-      "rest": { "regex": "^[0-9]+$", "maxItems": 1 },
-      "allowedCwd": ["/"],
-      "runAsUid": ${SMOKE_UID},
-      "runAsGid": ${SMOKE_GID},
-      "env": {},
-      "maxTimeoutMs": 30000,
-      "maxOutputBytes": 4096
-    }
-  ]
+  "allowedExclaves": ["ex_smoke"]
 }
 JSON
 
@@ -116,17 +72,15 @@ fs.writeFileSync(path, JSON.stringify({ v: 1, keys: [{ kid: '${KID}', alg: 'ed25
 "
 
 chmod 0644 "${CONF}"/*.json "${CONF}"/*.pem
-chown root:root "${CONF}"/*.json "${CONF}"/*.pem
-
-"${BIN}" --check-config \
-  --config "${CONF}/executor.json" \
-  --keys "${CONF}/grant-keys.json" \
-  --policy "${CONF}/sudo-policy.json"
+chown root:root "${CONF}"/*.json "${CONF}"/*.pem "${STATE}/host.json"
+chmod 0644 "${STATE}/host.json"
 
 "${BIN}" \
-  --config "${CONF}/executor.json" \
+  --host "${STATE}/host.json" \
   --keys "${CONF}/grant-keys.json" \
-  --policy "${CONF}/sudo-policy.json" \
+  --socket "${WORK}/exec.sock" \
+  --socket-group "${SMOKE_GROUP}" \
+  --jti "${STATE}/jti.db" \
   >"${WORK}/execd.log" 2>&1 &
 SERVER_PID=$!
 
@@ -151,7 +105,6 @@ sudo -u "${SMOKE_USER}" env \
   --gid "${SMOKE_GID}" \
   --host-id "host_smoke_0001" \
   --exclave-id "ex_smoke" \
-  --profile "uname" \
   --run-as-uid "${SMOKE_UID}" \
   --run-as-gid "${SMOKE_GID}"
 
@@ -159,4 +112,4 @@ kill -TERM "${SERVER_PID}"
 wait "${SERVER_PID}" || true
 SERVER_PID=""
 
-echo "SMOKE ROOT PASS (scope=${SMOKE_SCOPE:-false})"
+echo "SMOKE ROOT PASS"

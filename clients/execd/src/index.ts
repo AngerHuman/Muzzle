@@ -11,14 +11,24 @@ import {
   loadHostState,
 } from "./config";
 import { JtiStore } from "./jti-store";
+import { runKeysSet } from "./keys-set";
+import { probeSocket } from "./probe";
 import { Executor } from "./runner";
 import { type ExecdServer, peerCredSupported, startExecdServer } from "./server";
+import { runStatus } from "./status";
+import { runUninstall } from "./uninstall";
 
 /**
  * `muzzle-execd` CLI and process lifecycle. The binary is host-level and
  * root-only: it takes three root-owned paths from systemd (`--host`, `--keys`,
  * `--socket`), never reads the environment for configuration, and refuses to
  * run off Linux.
+ *
+ * With no subcommand it runs the daemon; the operator commands live in their
+ * own modules and share only the flag parsing here: `status` (`./status.ts`,
+ * read-only diagnosis), `keys set` (`./keys-set.ts`, the rotation path) and
+ * `uninstall` (`./uninstall.ts`). `--probe` is the hidden mode `status` spawns
+ * as an allowed uid — one UDS probe, no daemon work.
  *
  * Two inputs, both reloadable, and one that is not:
  * - `--host host.json` — `hostId` + the `allowedUids`/`allowedExclaves` lists.
@@ -30,7 +40,15 @@ import { type ExecdServer, peerCredSupported, startExecdServer } from "./server"
 
 const DEFAULT_KEYS_PATH = "/etc/muzzle/grant-keys.json";
 
-export type CliMode = "run" | "version" | "help";
+export type CliMode =
+  | "run"
+  | "version"
+  | "help"
+  | "status"
+  | "keys-set"
+  | "uninstall"
+  /** Hidden: one UDS probe as the calling uid (`status` spawns this). */
+  | "probe";
 
 export interface CliOptions {
   mode: CliMode;
@@ -39,12 +57,32 @@ export interface CliOptions {
   socketPath: string | null;
   socketGroup: string | null;
   jtiDbPath: string | null;
+  /** `keys set <path>`: the candidate file to validate and install. */
+  sourceKeysPath: string | null;
+  /** `uninstall --purge`: also drop `/etc/muzzle` and `/var/lib/muzzle-execd`. */
+  purge: boolean;
+  /** `uninstall --force`: remove the gate even with several exclaves on the host. */
+  force: boolean;
 }
 
 export const USAGE = `muzzle-execd — Muzzle host root executor (Linux only)
 
-Usage: muzzle-execd [options]
+Usage: muzzle-execd [options]                 run the daemon (what the unit does)
+       muzzle-execd status                    diagnose the host, read-only
+       muzzle-execd keys set <path>           install a grant-keys.json + reload
+       muzzle-execd uninstall [--purge] [--force]
+       muzzle-execd --version | --help
 
+Commands:
+  run                run the executor (the default; this is the systemd unit)
+  status             validate host.json + grant-keys.json, show the socket,
+                     the unit, and probe the socket as every allowed uid
+  keys set <path>    validate <path>, write it to --keys atomically, reload
+  uninstall          disable + remove the unit and the binary
+                     --purge   also remove /etc/muzzle and /var/lib/muzzle-execd
+                     --force   remove it even if host.json lists several exclaves
+
+Options:
   --host <path>      host.json       (default ${DEFAULT_HOST_STATE_PATH})
   --keys <path>      grant-keys.json (default ${DEFAULT_KEYS_PATH})
   --socket <path>    override the default UDS path (${EXECD_DEFAULTS.socketPath})
@@ -53,7 +91,7 @@ Usage: muzzle-execd [options]
   --version          print the execd protocol version, then exit
   --help             this text
 
-Signals:
+Signals (run):
   SIGHUP             re-read host.json and grant-keys.json (a changed hostId
                      is refused, the previous state stays active)
   SIGTERM / SIGINT   drain running execs, then exit
@@ -72,7 +110,15 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     socketPath: null,
     socketGroup: null,
     jtiDbPath: null,
+    sourceKeysPath: null,
+    purge: false,
+    force: false,
   };
+  /** Non-flag words: `status`, `keys set <path>`, `uninstall`. */
+  const positional: string[] = [];
+  let help = false;
+  let version = false;
+  let probe = false;
 
   const takeValue = (flag: string, inline: string | undefined, index: number): [string, number] => {
     if (inline !== undefined && inline !== "") return [inline, index];
@@ -91,11 +137,22 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     switch (flag) {
       case "--help":
       case "-h":
-        options.mode = "help";
+        help = true;
         break;
       case "--version":
       case "-v":
-        options.mode = "version";
+        version = true;
+        break;
+      case "--probe":
+        // Hidden: `status` re-executes this binary as an allowed uid to make
+        // exactly one UDS probe. Not a user-facing command.
+        probe = true;
+        break;
+      case "--purge":
+        options.purge = true;
+        break;
+      case "--force":
+        options.force = true;
         break;
       case "--host": {
         const [value, at] = takeValue(flag, inline, i);
@@ -128,11 +185,57 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         break;
       }
       default:
-        throw new Error(`unknown argument: ${raw}`);
+        // A bare word is a subcommand (`status`, `keys set …`, `uninstall`);
+        // anything that looks like a flag is a typo and must fail loudly — a
+        // unit file with a bad flag must not start the executor on defaults.
+        if (raw.startsWith("-")) throw new Error(`unknown argument: ${raw}`);
+        positional.push(raw);
     }
   }
 
+  const command = resolveCommand(positional);
+  if ((options.purge || options.force) && command.mode !== "uninstall") {
+    throw new Error("--purge and --force are only valid for `uninstall`");
+  }
+
+  options.sourceKeysPath = command.sourceKeysPath;
+  options.mode = help ? "help" : version ? "version" : probe ? "probe" : command.mode;
   return options;
+}
+
+/**
+ * Maps the positional words to a mode. `status` and `uninstall` take no
+ * arguments; `keys` is only meaningful as `keys set <path>` — anything else is
+ * a usage error rather than a silently ignored word.
+ */
+function resolveCommand(positional: readonly string[]): {
+  mode: CliMode;
+  sourceKeysPath: string | null;
+} {
+  const [command, ...rest] = positional;
+  if (command === undefined) return { mode: "run", sourceKeysPath: null };
+  switch (command) {
+    case "run":
+      if (rest.length > 0) throw new Error(`run takes no arguments, got: ${rest.join(" ")}`);
+      return { mode: "run", sourceKeysPath: null };
+    case "status":
+      if (rest.length > 0) throw new Error(`status takes no arguments, got: ${rest.join(" ")}`);
+      return { mode: "status", sourceKeysPath: null };
+    case "uninstall":
+      if (rest.length > 0) throw new Error(`uninstall takes no arguments, got: ${rest.join(" ")}`);
+      return { mode: "uninstall", sourceKeysPath: null };
+    case "keys": {
+      const [subcommand, path, ...extra] = rest;
+      if (subcommand !== "set") {
+        throw new Error(`unknown command: keys ${rest.join(" ")} (expected \`keys set <path>\`)`);
+      }
+      if (path === undefined) throw new Error("keys set requires a <path>");
+      if (extra.length > 0) throw new Error(`unexpected argument: ${extra.join(" ")}`);
+      return { mode: "keys-set", sourceKeysPath: path };
+    }
+    default:
+      throw new Error(`unknown command: ${command}`);
+  }
 }
 
 function log(message: string): void {
@@ -339,12 +442,42 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     return 0;
   }
 
+  if (options.mode === "probe") {
+    // The hidden half of `status`: one probe, printed as one JSON line, exit
+    // 0/1. Runs as whatever uid systemd/sudo gave us — that is the point.
+    const outcome = await probeSocket(options.socketPath ?? EXECD_DEFAULTS.socketPath);
+    process.stdout.write(`${JSON.stringify(outcome)}\n`);
+    if (!outcome.ok) process.stderr.write(`muzzle-execd probe: ${outcome.reason}\n`);
+    return outcome.ok ? 0 : 1;
+  }
+
   if (process.platform !== "linux") {
     process.stderr.write("muzzle-execd supports Linux only in v2\n");
     return 1;
   }
 
-  return run(options);
+  switch (options.mode) {
+    case "status":
+      return runStatus({
+        hostPath: options.hostPath,
+        keysPath: options.keysPath,
+        socketPath: options.socketPath ?? EXECD_DEFAULTS.socketPath,
+      });
+    case "keys-set": {
+      const sourcePath = options.sourceKeysPath;
+      if (sourcePath === null) {
+        // Unreachable through `parseArgs`; kept so the mode carries its own
+        // precondition instead of asserting it away.
+        log("keys set requires a <path>");
+        return 2;
+      }
+      return runKeysSet({ sourcePath, targetPath: options.keysPath });
+    }
+    case "uninstall":
+      return runUninstall({ purge: options.purge, force: options.force });
+    default:
+      return run(options);
+  }
 }
 
 if (import.meta.main) {
