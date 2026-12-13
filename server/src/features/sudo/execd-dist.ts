@@ -175,7 +175,15 @@ export class ExecdDistribution {
     this.hashFile(hash, script);
     this.hashFile(hash, join(repoRoot, "clients/execd/package.json"));
     this.hashFile(hash, join(repoRoot, "bun.lock"));
-    this.hashTree(hash, join(repoRoot, "clients/execd/src"), repoRoot);
+    // A custom MUZZLE_EXECD_BUILD_SCRIPT outside the default layout still gets
+    // a fingerprint of its own directory, so a source change cannot degrade to
+    // `<missing>` and silently re-trust a stale pointer.
+    const execdSrc = join(repoRoot, "clients/execd/src");
+    if (existsSync(execdSrc)) {
+      this.hashTree(hash, execdSrc, repoRoot);
+    } else {
+      this.hashTree(hash, dirname(script), dirname(script));
+    }
     this.hashTree(hash, join(repoRoot, "packages/protocol/src"), repoRoot);
     this.fingerprint = hash.digest("hex");
     return this.fingerprint;
