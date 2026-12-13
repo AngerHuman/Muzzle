@@ -89,15 +89,19 @@ Bun workspaces (10): `server`, `clients/basic`, `clients/execd`, `scripts`,
 
 ## Sudo gate
 
-An exclave can run a narrow, allowlisted set of commands as root on its host
-through **`muzzle-execd`** (`clients/execd`): one host-wide root daemon per
-Linux machine, reachable only over a Unix socket (`SO_PEERCRED`; no network,
-no agent keys, deny-all by default). Every run is authorized by a Hub-signed
-one-shot Ed25519 grant (TTL ≤ 60 s) and re-checked locally against the
-root-owned `/etc/muzzle/sudo-policy.json`. Linux-only in v1; `sudo_enabled = 0`
-for every exclave until an operator opts in («Allow sudo» in the console), and
-the protocol/DB changes are additive — existing exclave binaries keep working
-without a rebuild.
+An exclave can run commands as root on its host through **`muzzle-execd`**
+(`clients/execd`): one host-wide root daemon per Linux machine, reachable only
+over a Unix socket (`SO_PEERCRED`; no network, no agent keys). The gate is
+**allow-all** by design: the Hub is the only switch (`sudo_enabled`), and a
+Hub-signed one-shot Ed25519 grant (TTL ≤ 60 s) authorizes the exact prepared
+spec. `muzzle-execd` re-checks the signature, `hostId`, the caller uid, the
+exclave binding and `jti`, then applies compiled-in invariants (root-owned
+binary + sha256, interpreter denylist, systemd scope) and runs it.
+
+There is no host-side command allowlist and no `/etc/muzzle/sudo-policy.json`.
+A compromised agent or Hub gets root within those invariants; risk scoring and
+approval are a separate Hub-side feature. Protocol 2.0.0 has no backward
+compatibility: old exclave binaries get `protocol_mismatch` and must be rebuilt.
 
 - Design: [`docs/design/sudo-gate.md`](docs/design/sudo-gate.md)
 - Operator runbook (install, config, keys, diagnostics):

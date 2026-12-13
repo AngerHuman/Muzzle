@@ -250,7 +250,7 @@ describe("B: real root muzzle-execd + real Hub", () => {
       // the flag is live on the admitted tunnel).
       const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
         method: "PATCH",
-        body: JSON.stringify({ enabled: true, allowedBins: ["uname", "sleep"] }),
+        body: JSON.stringify({ enabled: true }),
       });
       expect(enable.status).toBe(200);
       await waitFor(async () => {

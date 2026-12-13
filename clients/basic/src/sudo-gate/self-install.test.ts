@@ -190,6 +190,26 @@ describe("selfInstall", () => {
     expect(again.warnings).toEqual([]);
   });
 
+  test("refuses a world-writable target parent before copying", () => {
+    const root = tempRoot();
+    const source = join(root, "Downloads", "muzzle-mcp");
+    mkdirSync(join(root, "Downloads"));
+    writeFileSync(source, "binary");
+    chmodSync(source, 0o755);
+    const parent = join(root, "opt", "muzzle", "agents", "ex_a");
+    mkdirSync(parent, { recursive: true });
+    chmodSync(parent, 0o777);
+    const target = join(parent, "muzzle-mcp");
+    const stat = (path: string) =>
+      path === parent
+        ? { isDirectory: () => true, isFile: () => false, uid: 0, mode: 0o777 }
+        : rootOwnedStat()(path);
+
+    expect(() =>
+      selfInstall({ binaryPath: source, targetPath: target, check: checkOptions(), stat }),
+    ).toThrow(/not a trustworthy install location/);
+  });
+
   test("refuses to run from an install path that is not root/admin-owned", () => {
     const root = tempRoot();
     const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");

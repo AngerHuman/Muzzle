@@ -248,7 +248,7 @@ JSON `{ "error": "..." }`, тело — до 1 000 000 байт, ответы н
 | `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                                |
 | `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id-курсор), `limit` 1..1000 (200)                         |
 | `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`                         |
-| `PATCH /api/exclaves/:id/sudo`          | `{enabled?, allowedBins?, policy?}`; v1 policy only `always`; `409` without elevating posture                |
+| `PATCH /api/exclaves/:id/sudo`          | `{enabled?}`; v1 policy only `always`; `409` without elevating posture                                       |
 | `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                                          |
 | `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit` 1..200, `requestId`) → `{requests, nextBefore}` |
 | `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet                                      |
