@@ -94,6 +94,7 @@ async function expectSessionServesOps(
     {
       baseUrl: server.baseUrl,
       tcpPort: server.tcpPort,
+      exclaveId: "ex_test",
       clientCert: credentials.clientCert,
       clientKey: credentials.clientKey,
       serverCert: credentials.serverCert,

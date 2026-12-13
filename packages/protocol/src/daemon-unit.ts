@@ -1,14 +1,13 @@
 /**
  * Host-level installation snippets for `muzzle-execd`: one systemd unit plus
- * the three root-owned config examples an operator copies into `/etc/muzzle`.
+ * the root-owned `grant-keys.json` example an operator copies into
+ * `/etc/muzzle`.
  *
- * These strings are the single source of truth for both `muzzle-execd
- * --print-unit` and the Phase 4 web console "Host setup" block: a unit that
- * drifts between the binary and the docs is how a pilot host ends up running
- * with a directory no agent group can traverse.
+ * These strings are the single source of truth for the systemd unit and the
+ * web console "Host setup" block: a unit that drifts between the binary and
+ * the docs is how a pilot host ends up running with a directory no agent
+ * group can traverse.
  */
-
-import { DEFAULT_EXECD_SOCKET_PATH } from "./execd";
 
 /** Where the unit belongs on a systemd host. */
 export const EXECD_UNIT_PATH = "/etc/systemd/system/muzzle-execd.service";
@@ -56,9 +55,8 @@ export function execdSystemdUnit(options: ExecdUnitOptions = {}): string {
     "ConfigurationDirectory=muzzle",
     "ConfigurationDirectoryMode=0755",
     `ExecStart=${binaryPath} \\`,
-    `  --config ${configDir}/executor.json \\`,
-    `  --keys ${configDir}/grant-keys.json \\`,
-    `  --policy ${configDir}/sudo-policy.json`,
+    `  --host /var/lib/muzzle-execd/host.json \\`,
+    `  --keys ${configDir}/grant-keys.json`,
     "ExecReload=/bin/kill -HUP $MAINPID",
     "Restart=on-failure",
     "RestartSec=3",
@@ -108,58 +106,4 @@ export function grantKeysJson(
   };
   const json = JSON.stringify(payload, null, 2);
   return options.trailingNewline === false ? json : `${json}\n`;
-}
-
-export interface ExecdExecutorConfigOptions {
-  hostId?: string;
-  allowedUids?: number[];
-}
-
-/** `/etc/muzzle/executor.json` example; the host id is generated at install time. */
-export function executorJsonExample(options: ExecdExecutorConfigOptions = {}): string {
-  const payload = {
-    v: 1,
-    hostId: options.hostId ?? "host_0194f0c0-1111-7222-8333-444455556666",
-    socketPath: DEFAULT_EXECD_SOCKET_PATH,
-    socketGroup: "muzzle-sudo",
-    jtiDbPath: "/var/lib/muzzle-execd/jti.db",
-    allowedUids: options.allowedUids ?? [1000],
-    maxGrantTtlSec: 60,
-    clockSkewSec: 5,
-    maxConcurrentExecs: 2,
-    maxConcurrentPerUid: 2,
-    maxTimeoutMs: 600_000,
-    maxOutputBytes: 1_048_576,
-    useSystemdScope: true,
-  };
-  return `${JSON.stringify(payload, null, 2)}\n`;
-}
-
-/**
- * `/etc/muzzle/sudo-policy.json` example: one narrow, shell-free profile.
- * The local policy is a hard ceiling — a Hub grant may only narrow it.
- */
-export function sudoPolicyJsonExample(): string {
-  const payload = {
-    v: 1,
-    allowedExclaves: ["ex_a1b2c3d4"],
-    profiles: [
-      {
-        name: "systemctl-app",
-        execPath: "/usr/bin/systemctl",
-        argv: [
-          { enum: ["status", "restart", "reload"] },
-          { literal: "--" },
-          { enum: ["my-app.service", "nginx.service"] },
-        ],
-        allowedCwd: ["/"],
-        runAsUid: 0,
-        runAsGid: 0,
-        env: { SYSTEMD_PAGER: "", SYSTEMD_COLORS: "0" },
-        maxTimeoutMs: 30_000,
-        maxOutputBytes: 262_144,
-      },
-    ],
-  };
-  return `${JSON.stringify(payload, null, 2)}\n`;
 }

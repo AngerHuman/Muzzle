@@ -13,11 +13,11 @@ import {
   MAX_UDS_RESPONSE_BYTES,
   parseExecdRequest,
 } from "@muzzle/protocol/execd";
+import type { HostState } from "@muzzle/protocol/host-state";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import type { AuditSink } from "./audit";
-import { DEFAULT_MAX_CONNECTIONS, type ExecdConfig, type GrantKeySet } from "./config";
+import { type ExecdRuntimeConfig, type GrantKeySet } from "./config";
 import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
-import type { LoadedPolicy, SudoProfile } from "./policy";
 import { RunnerError } from "./runner";
 
 /** Per-connection in-flight cap: a pipelining client cannot exhaust root's heap. */
@@ -26,10 +26,13 @@ const MAX_PENDING_PER_CONN = 16;
 /**
  * The local UDS server: NDJSON over `/run/muzzle/exec.sock`, with the kernel's
  * `SO_PEERCRED` as the only caller identity. It is deliberately a thin
- * dispatcher — all policy, verification and spawning live in `Executor` — so
- * the trust boundary is one short file: read the credentials, refuse unknown
- * uids, route `probe|prepare|exec|cancel`, and never let a frame from one
- * connection run in another's name.
+ * dispatcher — verification and spawning live in `Executor` — so the trust
+ * boundary is one short file: read the credentials, refuse unknown uids, route
+ * `probe|prepare|exec|cancel`, and never let a frame from one connection run in
+ * another's name.
+ *
+ * The uid gate and `probe` read `host.json` through a getter, so a SIGHUP that
+ * admits a new exclave (its uid and its exclave id) needs no restart.
  *
  * `node:net` (not `Bun.listen`) because Bun exposes no socket fd, and the fd
  * is exactly what `getsockopt(SO_PEERCRED)` needs.
@@ -38,7 +41,7 @@ const MAX_PENDING_PER_CONN = 16;
 /** What the server needs from the executor; `Executor` satisfies it structurally. */
 export interface ExecdExecutorPort {
   prepare(
-    request: { command: string; args?: string[]; cwd?: string; profile?: string },
+    request: { command: string; args?: string[]; cwd?: string },
     callerUid: number,
   ): Promise<ExecdPrepareResult>;
   exec(
@@ -51,7 +54,10 @@ export interface ExecdExecutorPort {
 }
 
 export interface ExecdServerOptions {
-  config: ExecdConfig;
+  /** The compiled-in ceilings (socket path/group, connection cap). */
+  config: ExecdRuntimeConfig;
+  /** The CURRENT `host.json`: the uid gate and `probe` read through this. */
+  host: () => HostState;
   /**
    * The CURRENT grant keys: SIGHUP rebinds them under the running server and
    * `probe` reads through this getter, so the key set lives in exactly one
@@ -59,8 +65,6 @@ export interface ExecdServerOptions {
    * `RunningServer` copy kept in sync by `reload()` (F07).
    */
   keys: () => GrantKeySet;
-  /** The current policy: the same reload contract as `keys` (F07). */
-  policy: () => LoadedPolicy;
   executor: ExecdExecutorPort;
   audit: AuditSink;
   /** Overrides `config.socketPath` (tests use a temp path). */
@@ -90,7 +94,7 @@ export interface ExecdServerSeams {
   probeConnect?: (socketPath: string) => Socket;
 }
 
-/** The live server handle; keys/policy are reloaded through the options getters. */
+/** The live server handle; host state/keys are read through the options getters. */
 export interface ExecdServer {
   readonly socketPath: string;
   /**
@@ -210,7 +214,9 @@ class Connection {
       return;
     }
     this.cred = cred;
-    if (!serverOptions.config.allowedUids.includes(cred.uid)) {
+    // Read through the getter, not a snapshot: a SIGHUP that adds an exclave's
+    // uid to `host.json` admits it on the next connect without a restart.
+    if (!serverOptions.host().allowedUids.includes(cred.uid)) {
       this.closed = true;
       this.auditRefused(`uid ${cred.uid} is not in allowedUids`, cred);
       socket.destroy();
@@ -228,7 +234,7 @@ class Connection {
     this.serverOptions.audit.write({
       ts: new Date().toISOString(),
       event: "refused",
-      hostId: this.serverOptions.config.hostId,
+      hostId: this.serverOptions.host().hostId,
       status: "error",
       // The constructor already read the peer credentials: a refusal that
       // knows them must name the caller instead of reporting an anonymous
@@ -397,21 +403,18 @@ class Connection {
   }
 
   private probe(): ExecdProbeResult {
-    const config = this.serverOptions.config;
     // The getters, not stored copies: a SIGHUP reload rebinds them and the
     // next probe sees the new set without any `server.reload()` (F07).
+    const host = this.serverOptions.host();
     const keys = this.serverOptions.keys();
-    const policy = this.serverOptions.policy();
     return {
       available: true,
       version: EXECD_PROTOCOL_VERSION,
       os: process.platform,
       arch: process.arch,
-      hostId: config.hostId,
-      policyHash: policy.policyHash,
+      hostId: host.hostId,
       pinnedGrantKids: keys.keys.map((key) => key.kid),
       callerUid: this.cred.uid,
-      profiles: policy.profiles.map((profile: SudoProfile) => profile.name),
     };
   }
 
@@ -428,16 +431,11 @@ class Connection {
     if (cwd !== undefined && typeof cwd !== "string") {
       throw new ExecdProtocolError("bad_request", "`cwd` must be a string.");
     }
-    const profile = params.profile;
-    if (profile !== undefined && typeof profile !== "string") {
-      throw new ExecdProtocolError("bad_request", "`profile` must be a string.");
-    }
     return this.serverOptions.executor.prepare(
       {
         command,
         ...(args === undefined ? {} : { args: args as string[] }),
         ...(cwd === undefined ? {} : { cwd }),
-        ...(profile === undefined ? {} : { profile }),
       },
       this.cred.uid,
     );
@@ -469,9 +467,9 @@ class Connection {
 
 /**
  * The mutable half of the server: accepted connections tracked for `close()`.
- * The keys/policy are NOT stored here — `probe` reads them through the
- * options getters the SIGHUP reload rebinds, so there is a single storage
- * (F07) and no `reload()` to keep in sync.
+ * The host state and keys are NOT stored here — `probe` and the uid gate read
+ * them through the options getters the SIGHUP reload rebinds, so there is a
+ * single storage (F07) and no `reload()` to keep in sync.
  */
 class RunningServer implements ExecdServer {
   /** Every accepted connection, admitted or over-cap; `close()` drains them all. */
@@ -557,11 +555,7 @@ export async function startExecdServer(
   // EPIPE before the client's frame can arrive, so the client reads the
   // saturation as "executor is not reachable" instead of "busy". The cap is
   // an admission cap served through frames — see `Connection.overCap`.
-  const server = new RunningServer(
-    socketPath,
-    net,
-    options.config.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
-  );
+  const server = new RunningServer(socketPath, net, options.config.maxConnections);
   net.on("connection", (socket: Socket) => {
     server.attach(socket, options);
   });

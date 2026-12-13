@@ -421,7 +421,6 @@ function isValidSudoRequestParams(params: SudoRequestParams): boolean {
     params.callerUid >= 1 &&
     (params.args === undefined ||
       (Array.isArray(params.args) && params.args.every((arg) => typeof arg === "string"))) &&
-    (params.profile === undefined || typeof params.profile === "string") &&
     (params.timeoutMs === undefined ||
       (Number.isInteger(params.timeoutMs) && params.timeoutMs > 0)) &&
     (params.requestId === undefined || typeof params.requestId === "string")

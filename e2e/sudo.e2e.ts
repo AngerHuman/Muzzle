@@ -81,7 +81,6 @@ async function unameGrant(
     command: "uname",
     args: ["-a"],
     cwd: "/",
-    profile: "uname",
   });
   const privateKey = await readServerSigningKey(server.dir);
   const now = Math.floor(Date.now() / 1000);
@@ -95,7 +94,6 @@ async function unameGrant(
       exclaveId,
       hostId: plan.hostId,
       callerUid: uid,
-      profile: plan.profile,
       execPath: plan.execPath,
       binarySha256: overrides.binarySha256 ?? plan.binarySha256,
       argv: plan.argv,
@@ -252,7 +250,7 @@ describe("B: real root muzzle-execd + real Hub", () => {
       // the flag is live on the admitted tunnel).
       const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
         method: "PATCH",
-        body: JSON.stringify({ enabled: true, allowedBins: ["uname", "sleep"] }),
+        body: JSON.stringify({ enabled: true }),
       });
       expect(enable.status).toBe(200);
       await waitFor(async () => {
@@ -336,7 +334,6 @@ describe("B: real root muzzle-execd + real Hub", () => {
         command: "uname",
         args: ["-a"],
         cwd: "/",
-        profile: "uname",
       });
       const privateKey = await readServerSigningKey(server.dir);
       const now = Math.floor(Date.now() / 1000);
@@ -350,7 +347,6 @@ describe("B: real root muzzle-execd + real Hub", () => {
           exclaveId: built.exclaveId,
           hostId: plan.hostId,
           callerUid: uid,
-          profile: plan.profile,
           execPath: plan.execPath,
           binarySha256: plan.binarySha256,
           argv: plan.argv,
@@ -380,22 +376,12 @@ describe("B: real root muzzle-execd + real Hub", () => {
   );
 
   rootTest(
-    "local policy denies a command and a swapped binary is refused",
+    "a swapped binary is refused before exec",
     async () => {
-      let denied: unknown;
-      try {
-        await execd.client.prepare({ command: "cat", cwd: "/" });
-      } catch (error) {
-        denied = error;
-      }
-      expect(denied).toBeInstanceOf(ExecdError);
-      expect((denied as ExecdError).code).toBe("policy_denied");
-
       const plan = await execd.client.prepare({
         command: "uname",
         args: ["-a"],
         cwd: "/",
-        profile: "uname",
       });
       const privateKey = await readServerSigningKey(server.dir);
       const now = Math.floor(Date.now() / 1000);
@@ -409,7 +395,6 @@ describe("B: real root muzzle-execd + real Hub", () => {
           exclaveId: built.exclaveId,
           hostId: plan.hostId,
           callerUid: uid,
-          profile: plan.profile,
           execPath: plan.execPath,
           // A hash the file cannot have: the executor must refuse before exec.
           binarySha256: "0".repeat(64),

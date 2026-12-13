@@ -1,0 +1,603 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { Config } from "../config";
+import {
+  compareVersions,
+  type ExecFn,
+  type FetchFn,
+  isSudoGateInvocation,
+  parseSudoGateArgs,
+  parseVersion,
+  runSudoGate,
+  SUDO_GATE_USAGE,
+} from "./index";
+import type { SudoGatePaths } from "./paths";
+
+/**
+ * The installer end to end in a temp root: every root-only effect (apt/group/
+ * systemd) goes through the `exec` seam, the network through `fetch`, and every
+ * file lands under a `SudoGatePaths` temp tree. What is pinned here is the
+ * order and the decisions — self-install/re-exec, the account validation, the
+ * sha256 check, the downgrade refusal, the `host.json` union, "keys only when
+ * absent", the group membership and the systemd verb.
+ */
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), "muzzle-sudo-gate-"));
+  dirs.push(dir);
+  return dir;
+}
+
+const PASSWD = ["root:x:0:0:root:/root:/bin/bash", "hermes:x:1001:1001::/home/hermes:/bin/sh"].join(
+  "\n",
+);
+
+function hostFixture(): { root: string; paths: SudoGatePaths } {
+  const root = tempRoot();
+  const etc = join(root, "etc");
+  mkdirSync(join(etc, "sudoers.d"), { recursive: true });
+  writeFileSync(join(etc, "passwd"), PASSWD);
+  writeFileSync(join(etc, "group"), ["root:x:0:", "users:x:100:", "hermes:x:1001:"].join("\n"));
+  writeFileSync(join(etc, "sudoers"), "Defaults env_reset\n");
+  mkdirSync(join(root, "run", "systemd", "system"), { recursive: true });
+  return {
+    root,
+    paths: {
+      passwd: join(etc, "passwd"),
+      group: join(etc, "group"),
+      sudoers: join(etc, "sudoers"),
+      sudoersDir: join(etc, "sudoers.d"),
+      configDir: etc,
+      grantKeys: join(etc, "grant-keys.json"),
+      execdBinary: join(root, "usr", "local", "sbin", "muzzle-execd"),
+      hostState: join(root, "var", "lib", "muzzle-execd", "host.json"),
+      agentsDir: join(root, "opt", "muzzle", "agents"),
+      unit: join(root, "etc", "systemd", "system", "muzzle-execd.service"),
+      systemdDir: join(root, "run", "systemd", "system"),
+      socket: join(root, "run", "muzzle", "exec.sock"),
+    },
+  };
+}
+
+const CONFIG: Config = {
+  baseUrl: "https://hub.test:8081",
+  exclaveId: "ex_b9b8d009",
+  tcpPort: 8443,
+  clientCert: "cert",
+  clientKey: "key",
+  serverCert: "pin",
+  serverCerts: ["pin"],
+  execdSocketPath: "/run/muzzle/exec.sock",
+};
+
+function sha256(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** A fake `exec` that answers `--version`, systemctl and the group commands. */
+function fakeExec(
+  options: { versions?: Record<string, string>; defaultVersion?: string; active?: boolean } = {},
+): ExecFn {
+  const calls: string[][] = [];
+  const exec: ExecFn = (argv) => {
+    calls.push(argv);
+    const binary = argv[0] ?? "";
+    if (argv[1] === "--version") {
+      const version = options.versions?.[binary] ?? options.defaultVersion ?? "2.0.0";
+      return { status: 0, stdout: `${version}\n`, stderr: "" };
+    }
+    if (binary === "systemctl") {
+      if (argv[1] === "is-active") {
+        return { status: options.active === false ? 3 : 0, stdout: "", stderr: "" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  (exec as unknown as { calls: string[][] }).calls = calls;
+  return exec;
+}
+
+function callsOf(exec: ExecFn): string[][] {
+  return (exec as unknown as { calls: string[][] }).calls ?? [];
+}
+
+/** The download + signing-keys seam; records every URL it was asked for. */
+function fakeFetch(
+  options: {
+    execdVersion?: string;
+    headerSha256?: string | null;
+    status?: number;
+    grantKeysJson?: string;
+    keysStatus?: number;
+  } = {},
+): { fetch: FetchFn; urls: string[] } {
+  const urls: string[] = [];
+  const execdBytes = new TextEncoder().encode("#!/bin/sh\necho execd\n");
+  const fetchFn: FetchFn = async (url) => {
+    urls.push(url);
+    if (url.includes("/api/execd/download")) {
+      const status = options.status ?? 200;
+      return {
+        status,
+        header: (name) =>
+          name.toLowerCase() === "x-execd-sha256"
+            ? options.headerSha256 === undefined
+              ? sha256(execdBytes)
+              : options.headerSha256
+            : null,
+        bytes: async () => execdBytes,
+      };
+    }
+    const keysBody = new TextEncoder().encode(
+      JSON.stringify({
+        grantKeysJson:
+          options.grantKeysJson ??
+          JSON.stringify({
+            v: 1,
+            keys: [{ kid: "0123456789abcdef", alg: "ed25519", pubPem: "PEM" }],
+          }),
+      }),
+    );
+    return {
+      status: options.keysStatus ?? 200,
+      header: () => null,
+      bytes: async () => keysBody,
+    };
+  };
+  return { fetch: fetchFn, urls };
+}
+
+/** The stat seam that makes a temp tree look like a root-owned install path. */
+function rootOwnedStat(): (path: string) => {
+  isDirectory(): boolean;
+  isFile(): boolean;
+  uid: number;
+  mode: number;
+} {
+  return (path: string) => ({
+    isDirectory: () => !path.endsWith("muzzle-mcp"),
+    isFile: () => path.endsWith("muzzle-mcp"),
+    uid: 0,
+    mode: 0o755,
+  });
+}
+
+describe("parseSudoGateArgs", () => {
+  test("is recognised only by the --sudo-gate marker", () => {
+    expect(isSudoGateInvocation(["node", "--sudo-gate", "--allow-uid", "1001"])).toBe(true);
+    expect(isSudoGateInvocation(["--allow-uid", "1001"])).toBe(false);
+  });
+
+  test("parses every flag, spaced and inline", () => {
+    const options = parseSudoGateArgs([
+      "--sudo-gate",
+      "--allow-uid",
+      "1001",
+      "--token=abc",
+      "--execd-file",
+      "/tmp/execd",
+      "--grant-keys-file=/tmp/keys.json",
+      "--force-downgrade",
+    ]);
+    expect(options).toEqual({
+      allowUid: 1001,
+      agentUser: null,
+      token: "abc",
+      tokenFile: null,
+      execdFile: "/tmp/execd",
+      grantKeysFile: "/tmp/keys.json",
+      forceDowngrade: true,
+      help: false,
+    });
+  });
+
+  test("refuses a uid 0, an empty user, both token sources and unknown flags", () => {
+    expect(() => parseSudoGateArgs(["--allow-uid", "0"])).toThrow(/uid 0/);
+    expect(() => parseSudoGateArgs(["--agent-user", "  "])).toThrow(/must not be empty/);
+    expect(() => parseSudoGateArgs(["--token", "a", "--token-file", "/tmp/t"])).toThrow(/not both/);
+    expect(() => parseSudoGateArgs(["--frobnicate"])).toThrow(/unknown argument/);
+    expect(() => parseSudoGateArgs(["--allow-uid"])).toThrow(/requires a value/);
+  });
+
+  test("usage documents every flag and the never-creates rule", () => {
+    for (const flag of [
+      "--allow-uid",
+      "--agent-user",
+      "--token",
+      "--token-file",
+      "--execd-file",
+      "--grant-keys-file",
+      "--force-downgrade",
+    ]) {
+      expect(SUDO_GATE_USAGE).toContain(flag);
+    }
+    expect(SUDO_GATE_USAGE).toContain("never creates the agent user");
+  });
+});
+
+describe("version handling", () => {
+  test("parseVersion accepts a bare, a patch-less and a v-prefixed version", () => {
+    expect(parseVersion("2.0.0")).toEqual([2, 0, 0]);
+    expect(parseVersion("2.1")).toEqual([2, 1, 0]);
+    expect(parseVersion("v1.4.5\n")).toEqual([1, 4, 5]);
+    expect(parseVersion("nightly")).toBeNull();
+  });
+
+  test("compareVersions orders by major, then minor, then patch", () => {
+    expect(compareVersions([2, 0, 0], [1, 9, 9])).toBeGreaterThan(0);
+    expect(compareVersions([2, 0, 0], [2, 0, 0])).toBe(0);
+    expect(compareVersions([2, 0, 0], [2, 1, 0])).toBeLessThan(0);
+    expect(compareVersions([2, 0, 1], [2, 0, 2])).toBeLessThan(0);
+  });
+});
+
+describe("runSudoGate", () => {
+  test("refuses to run as a non-root user", async () => {
+    const { paths } = hostFixture();
+    const lines: string[] = [];
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 1000,
+      config: CONFIG,
+      log: (line) => lines.push(line),
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("run it with sudo");
+  });
+
+  test("refuses on a host without systemd", async () => {
+    const { paths, root } = hostFixture();
+    rmSync(join(root, "run", "systemd"), { recursive: true, force: true });
+    const lines: string[] = [];
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      log: (line) => lines.push(line),
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("no systemd on this host");
+  });
+
+  test("refuses a binary built without an exclave id", async () => {
+    const { paths } = hostFixture();
+    const lines: string[] = [];
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: { ...CONFIG, exclaveId: "" },
+      log: (line) => lines.push(line),
+    });
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("MUZZLE_EMBED_EXCLAVE_ID");
+  });
+
+  test("self-installs, then re-execs from the install path with the same arguments", async () => {
+    const { paths, root } = hostFixture();
+    const source = join(root, "Downloads", "muzzle-mcp");
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, "binary-v2");
+    const lines: string[] = [];
+    let reExecArgs: string[] | null = null;
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: source,
+      stat: rootOwnedStat(),
+      log: (line) => lines.push(line),
+      reExec: (argv) => {
+        reExecArgs = argv;
+        return 7;
+      },
+    });
+
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    expect(code).toBe(7);
+    const invoked = reExecArgs as string[] | null;
+    expect(invoked?.[0]).toBe(target);
+    expect(invoked?.slice(1)).toEqual(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"]);
+    expect(readFileSync(target, "utf8")).toBe("binary-v2");
+    expect(statSync(target).mode & 0o777).toBe(0o755);
+    // Nothing else ran: the installer re-execs before touching the host.
+    expect(existsSync(paths.hostState)).toBe(false);
+  });
+
+  test("the full flow: download, verify, install, union, keys, group, unit, service", async () => {
+    const { paths } = hostFixture();
+    const lines: string[] = [];
+    // The service is not running yet on a first install: `enable --now`.
+    const exec = fakeExec({ active: false });
+    const { fetch: fetchFn, urls } = fakeFetch();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok_1"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fetchFn,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    // Keys first (the token is only validated there), then the single-use
+    // binary download, both over the pinned certificate.
+    expect(urls[0]).toBe("https://hub.test:8081/api/sudo/signing-keys");
+    expect(urls[1]).toBe("https://hub.test:8081/api/execd/download?token=tok_1");
+
+    // The executor binary landed at the install path, mode 0755.
+    expect(existsSync(paths.execdBinary)).toBe(true);
+    expect(statSync(paths.execdBinary).mode & 0o777).toBe(0o755);
+
+    // host.json: this exclave and uid only.
+    const host = JSON.parse(readFileSync(paths.hostState, "utf8"));
+    expect(host.allowedUids).toEqual([1001]);
+    expect(host.allowedExclaves).toEqual([CONFIG.exclaveId]);
+    expect(host.hostId).toMatch(/^host_/);
+
+    // grant-keys.json installed from the Hub, and the unit written from the
+    // protocol snippet (so the daemon and the docs cannot drift).
+    expect(JSON.parse(readFileSync(paths.grantKeys, "utf8")).keys).toHaveLength(1);
+    const unit = readFileSync(paths.unit, "utf8");
+    expect(unit).toContain(`ExecStart=${paths.execdBinary}`);
+    // The unit body comes from `@muzzle/protocol/daemon-unit`, so the daemon,
+    // the installer and the docs cannot disagree about the paths.
+    expect(unit).toContain("--host /var/lib/muzzle-execd/host.json");
+    expect(unit).toContain(`--keys ${paths.grantKeys}`);
+    expect(unit).toContain("ExecReload=/bin/kill -HUP $MAINPID");
+
+    // The socket group was created and the agent added to it; the service was
+    // enabled because it was not running.
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("groupadd --system muzzle-sudo");
+    expect(argv).toContain("usermod -aG muzzle-sudo hermes");
+    expect(argv).toContain("systemctl daemon-reload");
+    expect(argv).toContain("systemctl enable --now muzzle-execd");
+
+    // The summary names the account, the host id and the next step.
+    const summary = lines.join("\n");
+    expect(summary).toContain("host.json — created");
+    expect(summary).toContain("hermes (uid 1001)");
+    expect(summary).toContain("point the agent's MCP config at");
+  });
+
+  test("a downgrade is refused unless --force-downgrade", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old");
+    const lines: string[] = [];
+    // The installed binary reports 2.0.0; the artifact (staged temp) reports 1.9.0.
+    const exec = fakeExec({ versions: { [paths.execdBinary]: "2.0.0" } });
+    // The staged artifact is the older 1.9.0 the operator pointed at.
+    const execWithStaged: ExecFn = (argv) => {
+      if (argv[1] === "--version" && (argv[0] ?? "").includes(".new-")) {
+        return { status: 0, stdout: "1.9.0\n", stderr: "" };
+      }
+      return exec(argv);
+    };
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: execWithStaged,
+      fetch: fakeFetch().fetch,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("refusing to downgrade muzzle-execd 2.0.0 -> 1.9.0");
+    // The working binary was not replaced.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("old");
+  });
+
+  test("a miscalculated sha256 aborts before anything is installed", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+    const { fetch: fetchFn } = fakeFetch({ headerSha256: "0".repeat(64) });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeExec({}),
+      fetch: fetchFn,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("failed its sha256 check");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("an existing grant-keys.json is kept and never re-fetched", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.grantKeys), { recursive: true });
+    const existing = JSON.stringify({
+      v: 1,
+      keys: [{ kid: "aaaaaaaaaaaaaaaa", alg: "ed25519", pubPem: "PEM" }],
+    });
+    writeFileSync(paths.grantKeys, existing);
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeExec({}),
+      fetch: fetchFn,
+      log: () => {},
+    });
+
+    expect(code).toBe(0);
+    expect(urls.some((url) => url.includes("signing-keys"))).toBe(false);
+    expect(readFileSync(paths.grantKeys, "utf8")).toBe(existing);
+  });
+
+  test("re-running for a second exclave only appends to host.json", async () => {
+    const { paths } = hostFixture();
+    const first = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(first), { recursive: true });
+    writeFileSync(first, "binary-v2");
+    const base = {
+      paths,
+      getuid: () => 0,
+      binaryPath: first,
+      stat: rootOwnedStat(),
+      exec: fakeExec({}),
+      fetch: fakeFetch().fetch,
+      log: () => {},
+    };
+
+    expect(
+      await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "a"], {
+        ...base,
+        config: CONFIG,
+      }),
+    ).toBe(0);
+    const afterFirst = JSON.parse(readFileSync(paths.hostState, "utf8"));
+
+    // A second exclave on the same host: new id, new uid, same hostId.
+    const second = { ...CONFIG, exclaveId: "ex_second" };
+    const secondTarget = join(paths.agentsDir, "ex_second", "muzzle-mcp");
+    mkdirSync(dirname(secondTarget), { recursive: true });
+    writeFileSync(secondTarget, "binary-v2");
+    expect(
+      await runSudoGate(["--sudo-gate", "--agent-user", "hermes", "--token", "b"], {
+        ...base,
+        config: second,
+        binaryPath: secondTarget,
+      }),
+    ).toBe(0);
+
+    const afterSecond = JSON.parse(readFileSync(paths.hostState, "utf8"));
+    expect(afterSecond.hostId).toBe(afterFirst.hostId);
+    expect(afterSecond.allowedExclaves).toEqual(["ex_b9b8d009", "ex_second"]);
+    expect(afterSecond.allowedUids).toEqual([1001]);
+  });
+
+  test("a running service is reloaded, a version change restarts it", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old");
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+
+    // Same version (the artifact also reports 2.0.0): a SIGHUP is enough.
+    {
+      const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec,
+        fetch: fakeFetch().fetch,
+        log: () => {},
+      });
+      expect(code).toBe(0);
+      const argv = callsOf(exec).map((call) => call.join(" "));
+      expect(argv).toContain("systemctl reload muzzle-execd");
+      expect(argv).not.toContain("systemctl restart muzzle-execd");
+    }
+  });
+
+  test("an upgrade restarts instead of reloading", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old");
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "1.0.0" } });
+    // The staged artifact reports 2.0.0 (the default fake for any unknown path).
+    const execUpgrade: ExecFn = (argv) => {
+      if (argv[1] === "--version" && (argv[0] ?? "").includes(".new-")) {
+        return { status: 0, stdout: "2.0.0\n", stderr: "" };
+      }
+      return exec(argv);
+    };
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: execUpgrade,
+      fetch: fakeFetch().fetch,
+      log: () => {},
+    });
+    expect(code).toBe(0);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl restart muzzle-execd");
+  });
+
+  test("refuses an agent account that is already root-equivalent", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    writeFileSync(paths.sudoers, "hermes ALL=(ALL) NOPASSWD: ALL\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeExec({}),
+      fetch: fakeFetch().fetch,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("already has a sudoers rule");
+    // Nothing reached the host: no execd, no host.json, no unit.
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.hostState)).toBe(false);
+    expect(existsSync(paths.unit)).toBe(false);
+  });
+});

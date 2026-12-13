@@ -46,6 +46,8 @@ RUN bun install --frozen-lockfile --production
 COPY server/src ./server/src
 COPY server/fixtures ./server/fixtures
 COPY clients/basic ./clients/basic
+# The console mints execd download tokens by building this tree at runtime.
+COPY clients/execd ./clients/execd
 # The server and the exclave build both import @muzzle/protocol at runtime.
 COPY packages/protocol ./packages/protocol
 # The server imports @muzzle/validator at runtime.

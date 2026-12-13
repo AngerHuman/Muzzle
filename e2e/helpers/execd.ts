@@ -1,5 +1,5 @@
 import { sign as cryptoSign, randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -75,9 +75,10 @@ export class RootExecd {
     proc: Bun.Subprocess<"ignore", "pipe", "pipe">,
     private readonly dir: string,
     private readonly binaryPath: string,
-    private readonly configPath: string,
+    private readonly hostPath: string,
     private readonly keysPath: string,
-    private readonly policyPath: string,
+    private readonly jtiDbPath: string,
+    private readonly socketGroup: string,
     readonly socketPath: string,
     readonly hostId: string,
   ) {
@@ -112,71 +113,25 @@ export class RootExecd {
     await chmod(etc, 0o755);
     await chmod(state, 0o700);
 
-    const executor = {
-      v: 1,
-      hostId,
-      socketPath,
-      socketGroup: group,
-      jtiDbPath: join(state, "jti.db"),
-      allowedUids: [uid],
-      maxGrantTtlSec: 60,
-      clockSkewSec: 5,
-      maxConcurrentExecs: 2,
-      maxConcurrentPerUid: 2,
-      maxTimeoutMs: 600_000,
-      maxOutputBytes: 1_048_576,
-      // The root profiles are `runAsUid: 0` and fail closed without a scope:
-      // `rootAvailable()` already requires a real systemd, so the scope is
-      // there — and the fail-closed switch must not silently opt the suite
-      // out of it.
-      useSystemdScope: true,
-      requireSystemdScopeForRoot: true,
-    };
-    const uname = Bun.which("uname", { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" }) ?? "/usr/bin/uname";
-    const sleep = Bun.which("sleep", { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" }) ?? "/usr/bin/sleep";
-    const policy = {
-      v: 1,
-      allowedExclaves: [options.exclaveId],
-      profiles: [
-        {
-          name: "uname",
-          execPath: realpathSync(uname),
-          argv: [{ literal: "-a" }],
-          allowedCwd: ["/"],
-          runAsUid: 0,
-          runAsGid: 0,
-          env: {},
-          maxTimeoutMs: 30_000,
-          maxOutputBytes: 65_536,
-        },
-        {
-          name: "sleep",
-          execPath: realpathSync(sleep),
-          argv: [],
-          rest: { regex: "^[0-9]+$", maxItems: 1 },
-          allowedCwd: ["/"],
-          runAsUid: 0,
-          runAsGid: 0,
-          env: {},
-          maxTimeoutMs: 30_000,
-          maxOutputBytes: 4_096,
-        },
-      ],
-    };
-
-    const configPath = join(etc, "executor.json");
+    const hostPath = join(state, "host.json");
     const keysPath = join(etc, "grant-keys.json");
-    const policyPath = join(etc, "sudo-policy.json");
-    await writeFile(configPath, `${JSON.stringify(executor, null, 2)}\n`);
+    const jtiDbPath = join(state, "jti.db");
+    await writeFile(
+      hostPath,
+      `${JSON.stringify(
+        { v: 1, hostId, allowedUids: [uid], allowedExclaves: [options.exclaveId] },
+        null,
+        2,
+      )}\n`,
+    );
     // The server's own `grantKeysJson` is copied verbatim: the UI/CLI contract
     // is that the operator never reassembles it from keys.
     await writeFile(
       keysPath,
       options.grantKeysJson.endsWith("\n") ? options.grantKeysJson : `${options.grantKeysJson}\n`,
     );
-    await writeFile(policyPath, `${JSON.stringify(policy, null, 2)}\n`);
-    sudo(["chown", "root:root", configPath, keysPath, policyPath], REPO_ROOT);
-    sudo(["chmod", "0644", configPath, keysPath, policyPath], REPO_ROOT);
+    sudo(["chown", "root:root", keysPath, hostPath], REPO_ROOT);
+    sudo(["chmod", "0644", keysPath, hostPath], REPO_ROOT);
     sudo(["chown", "root:root", state], REPO_ROOT);
     sudo(["chmod", "0700", state], REPO_ROOT);
 
@@ -184,9 +139,10 @@ export class RootExecd {
       undefined as unknown as Bun.Subprocess<"ignore", "pipe", "pipe">,
       dir,
       binaryPath,
-      configPath,
+      hostPath,
       keysPath,
-      policyPath,
+      jtiDbPath,
+      group,
       socketPath,
       hostId,
     );
@@ -198,8 +154,9 @@ export class RootExecd {
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         if (execd.proc.exitCode !== null) {
+          const stderr = await new Response(execd.proc.stderr).text();
           execd.removeDir();
-          throw new Error(`muzzle-execd exited early with ${execd.proc.exitCode}`);
+          throw new Error(`muzzle-execd exited early with ${execd.proc.exitCode}: ${stderr}`);
         }
         if ((await client.probe()) !== null) break;
         await Bun.sleep(100);
@@ -236,14 +193,16 @@ export class RootExecd {
         "sudo",
         "-n",
         this.binaryPath,
-        "--config",
-        this.configPath,
+        "--host",
+        this.hostPath,
         "--keys",
         this.keysPath,
-        "--policy",
-        this.policyPath,
+        "--jti",
+        this.jtiDbPath,
         "--socket",
         this.socketPath,
+        "--socket-group",
+        this.socketGroup,
       ],
       { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
     );

@@ -1,0 +1,62 @@
+/**
+ * Every path `sudo ./muzzle-mcp --sudo-gate` touches, in one object.
+ *
+ * The installer runs as root and writes to six different places under three
+ * different trees (`/opt`, `/etc`, `/var/lib`), so the paths are data rather
+ * than literals scattered through the flow: the production defaults live here,
+ * and every other module in this folder takes a `SudoGatePaths` argument. That
+ * is also what makes the installer testable without root — a test hands in a
+ * temp root and gets the same code path.
+ */
+
+/** The install locations the plan pins; overridden only by tests. */
+export interface SudoGatePaths {
+  /** `/etc/passwd` — user lookup (the installer never creates a user). */
+  passwd: string;
+  /** `/etc/group` — group membership and the privileged-group check. */
+  group: string;
+  /** `/etc/sudoers` — the main sudoers file. */
+  sudoers: string;
+  /** `/etc/sudoers.d` — the drop-in directory. */
+  sudoersDir: string;
+  /** `/etc/muzzle` — root-owned config directory. */
+  configDir: string;
+  /** `/etc/muzzle/grant-keys.json` — the pinned grant public keys. */
+  grantKeys: string;
+  /** `/usr/local/sbin/muzzle-execd` — the installed executor binary. */
+  execdBinary: string;
+  /** `/var/lib/muzzle-execd/host.json` — the single host state file. */
+  hostState: string;
+  /** `/opt/muzzle/agents` — one directory per exclave binary. */
+  agentsDir: string;
+  /** `/etc/systemd/system/muzzle-execd.service`. */
+  unit: string;
+  /** `/run/systemd/system` — presence means "a real systemd manages this host". */
+  systemdDir: string;
+  /** The UDS the daemon listens on (`DEFAULT_EXECD_SOCKET_PATH`). */
+  socket: string;
+}
+
+/** What the plan specifies on a real host. */
+export const SUDO_GATE_PATHS: SudoGatePaths = {
+  passwd: "/etc/passwd",
+  group: "/etc/group",
+  sudoers: "/etc/sudoers",
+  sudoersDir: "/etc/sudoers.d",
+  configDir: "/etc/muzzle",
+  grantKeys: "/etc/muzzle/grant-keys.json",
+  execdBinary: "/usr/local/sbin/muzzle-execd",
+  hostState: "/var/lib/muzzle-execd/host.json",
+  agentsDir: "/opt/muzzle/agents",
+  unit: "/etc/systemd/system/muzzle-execd.service",
+  systemdDir: "/run/systemd/system",
+  socket: "/run/muzzle/exec.sock",
+};
+
+/** The group that owns the socket; the agent user must be added to it. */
+export const EXECD_SOCKET_GROUP = "muzzle-sudo";
+
+/** The exclave-installed copy of this binary. */
+export function installedBinaryPath(paths: SudoGatePaths, exclaveId: string): string {
+  return `${paths.agentsDir}/${exclaveId}/muzzle-mcp`;
+}

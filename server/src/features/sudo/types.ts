@@ -30,7 +30,6 @@ export type SudoErrorCode =
   | "not_found"
   | "sudo_unavailable"
   | "sudo_disabled"
-  | "bin_not_allowed"
   | "sudo_expired"
   | "server_error";
 
@@ -113,12 +112,16 @@ export interface NewSudoRequestRow {
   createdAt: string;
 }
 
-/** The sudo-gate columns of one `exclaves` row, as the gate reads them. */
+/**
+ * The sudo-gate columns of one `exclaves` row, as the gate reads them. The
+ * legacy `sudo_allowed_bins` column stays in the schema (nullable
+ * compatibility) but is no longer read: v2 is allow-all, the bin scope is
+ * gone.
+ */
 export interface ExclaveSudoRow {
   id: string;
   sudo_enabled: number;
   sudo_policy: string;
-  sudo_allowed_bins: string;
   sudo_lease_expires_at: string | null;
   last_posture_json: string | null;
   last_posture_at: string | null;

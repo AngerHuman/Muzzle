@@ -9,6 +9,7 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HostState } from "@muzzle/protocol/host-state";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
   type SudoGrantEnvelope,
@@ -16,7 +17,6 @@ import {
 } from "@muzzle/protocol/sudo";
 import { ensureSudoSigningKeys } from "../../../server/src/features/sudo/signing";
 import type { GrantKeySet } from "./config";
-import type { LoadedPolicy, SudoProfile } from "./policy";
 import { verifyGrant } from "./verify";
 
 /**
@@ -45,28 +45,16 @@ function makeKeys(): TestKeys {
   return { keys: { keys: [entry], byKid: new Map([[kid, entry]]) }, kid, privateKey };
 }
 
-function profile(overrides: Partial<SudoProfile> = {}): SudoProfile {
+/**
+ * The host state the executor would have loaded: the grant fixtures all ride
+ * `ex_test`, and an empty `allowedExclaves` is an explicit deny-all.
+ */
+function hostState(overrides: Partial<HostState> = {}): HostState {
   return {
-    name: "git-status",
-    execPath: "/usr/bin/git",
-    argv: [{ literal: "status" }],
-    allowedCwd: ["/repo"],
-    runAsUid: 0,
-    runAsGid: 0,
-    env: {},
-    maxTimeoutMs: 60_000,
-    maxOutputBytes: 1_048_576,
-    ...overrides,
-  };
-}
-
-function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
-  return {
-    policyHash: "a".repeat(64),
-    // The fixture grants all ride `ex_test`; an empty list is deny-all.
+    v: 1,
+    hostId: "host_test",
+    allowedUids: [1000],
     allowedExclaves: ["ex_test"],
-    profiles: [profile()],
-    error: null,
     ...overrides,
   };
 }
@@ -81,7 +69,6 @@ function payload(overrides: Partial<SudoGrantPayload> = {}): SudoGrantPayload {
     exclaveId: "ex_test",
     hostId: "host_test",
     callerUid: 1000,
-    profile: null,
     execPath: "/usr/bin/git",
     binarySha256: "ab".repeat(32),
     argv: ["status"],
@@ -117,28 +104,25 @@ function input(
   return {
     envelope,
     keys: keys.keys,
-    config: {
-      hostId: "host_test",
-      maxGrantTtlSec: 60,
-      clockSkewSec: 5,
-      maxTimeoutMs: 600_000,
-      maxOutputBytes: 1_048_576,
-    },
+    host: hostState(),
+    limits: { maxGrantTtlSec: 60, clockSkewSec: 5 },
     callerUid: 1000,
-    policy: policy(),
     nowMs: NOW_MS,
     ...overrides,
   };
 }
 
 describe("verifyGrant", () => {
-  test("accepts a valid Ed25519 grant and returns the matching profile", () => {
+  test("accepts a valid Ed25519 grant and returns the verified claim", () => {
     const keys = makeKeys();
     const outcome = verifyGrant(input(keys, sign(payload({ kid: keys.kid }), keys.privateKey)));
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("expected a verified grant");
     expect(outcome.payload.exclaveId).toBe("ex_test");
-    expect(outcome.profile.name).toBe("git-status");
+    expect(outcome.payload.hostId).toBe("host_test");
+    expect(outcome.payload.callerUid).toBe(1000);
+    // No profile rides the outcome any more: the claim is the whole answer.
+    expect("profile" in outcome).toBe(false);
   });
 
   test("observes the exact signing input the Hub produces", () => {
@@ -296,60 +280,50 @@ describe("verifyGrant", () => {
     expect(longTtl.code).toBe("grant_expired");
   });
 
-  test("refuses when the host policy is unavailable or excludes the exclave", () => {
+  test("host.json is the whole authorization: an exclave must be allow-listed", () => {
     const keys = makeKeys();
     const envelope = sign(payload({ kid: keys.kid }), keys.privateKey);
 
-    const unavailable = verifyGrant(
-      input(keys, envelope, { policy: policy({ policyHash: null, profiles: [] }) }),
-    );
-    expect(unavailable.ok).toBe(false);
-    if (unavailable.ok) throw new Error("expected refusal");
-    expect(unavailable.code).toBe("policy_unavailable");
-
     const excluded = verifyGrant(
-      input(keys, envelope, { policy: policy({ allowedExclaves: ["ex_other"] }) }),
+      input(keys, envelope, { host: hostState({ allowedExclaves: ["ex_other"] }) }),
     );
     expect(excluded.ok).toBe(false);
     if (excluded.ok) throw new Error("expected refusal");
-    expect(excluded.code).toBe("policy_denied");
+    expect(excluded.code).toBe("peer_unauthorized");
+    expect(excluded.details).toEqual({ reason: "exclave", exclaveId: "ex_test" });
 
-    const denyAll = verifyGrant(input(keys, envelope, { policy: policy({ allowedExclaves: [] }) }));
+    const denyAll = verifyGrant(
+      input(keys, envelope, { host: hostState({ allowedExclaves: [] }) }),
+    );
     expect(denyAll.ok).toBe(false);
     if (denyAll.ok) throw new Error("expected refusal");
-    expect(denyAll.code).toBe("policy_denied");
+    expect(denyAll.code).toBe("peer_unauthorized");
+
+    // A second exclave on the same host is admitted by listing it — that is
+    // the multi-exclave union `--sudo-gate` writes and SIGHUP reloads.
+    const union = verifyGrant(
+      input(keys, envelope, {
+        host: hostState({ allowedExclaves: ["ex_other", "ex_test"] }),
+      }),
+    );
+    expect(union.ok).toBe(true);
   });
 
-  test("the local profile is a hard ceiling (argv, runAs)", () => {
+  test("the claim's argv and identity are accepted as signed (no local policy)", () => {
     const keys = makeKeys();
-    const wrongArgv = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, argv: ["push"] }), keys.privateKey)),
-    );
-    expect(wrongArgv.ok).toBe(false);
-    if (wrongArgv.ok) throw new Error("expected refusal");
-    expect(wrongArgv.code).toBe("policy_denied");
-
-    const wrongUid = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, runAsUid: 1000 }), keys.privateKey)),
-    );
-    expect(wrongUid.ok).toBe(false);
-    if (wrongUid.ok) throw new Error("expected refusal");
-    expect(wrongUid.code).toBe("policy_denied");
-  });
-
-  test("a named profile must exist and match", () => {
-    const keys = makeKeys();
-    const named = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, profile: "git-status" }), keys.privateKey)),
-    );
-    expect(named.ok).toBe(true);
-
-    const missing = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, profile: "other" }), keys.privateKey)),
-    );
-    expect(missing.ok).toBe(false);
-    if (missing.ok) throw new Error("expected refusal");
-    expect(missing.code).toBe("policy_denied");
+    // The Hub decides what may run; the executor only binds the claim to this
+    // host, this caller, this exclave and this freshness window.
+    for (const overrides of [
+      { argv: ["push"] },
+      { runAsUid: 1000, runAsGid: 1000 },
+      { cwd: "/" },
+      { execPath: "/usr/bin/uname" },
+    ]) {
+      const outcome = verifyGrant(
+        input(keys, sign(payload({ kid: keys.kid, ...overrides }), keys.privateKey)),
+      );
+      expect(outcome.ok, JSON.stringify(overrides)).toBe(true);
+    }
   });
 });
 
@@ -395,15 +369,9 @@ describe("verifyGrant interop with the Hub signer", () => {
       const outcome = verifyGrant({
         envelope,
         keys,
-        config: {
-          hostId: "host_test",
-          maxGrantTtlSec: 60,
-          clockSkewSec: 5,
-          maxTimeoutMs: 600_000,
-          maxOutputBytes: 1_048_576,
-        },
+        host: hostState(),
+        limits: { maxGrantTtlSec: 60, clockSkewSec: 5 },
         callerUid: 1000,
-        policy: policy(),
         nowMs: NOW_MS,
       });
       expect(outcome.ok).toBe(true);

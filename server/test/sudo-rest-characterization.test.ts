@@ -18,8 +18,8 @@ function insertExclave(id: string): void {
   ctx.instance.db
     .query(
       `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
-         sudo_enabled, sudo_allowed_bins, last_posture_json, last_posture_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         sudo_enabled, last_posture_json, last_posture_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -30,7 +30,6 @@ function insertExclave(id: string): void {
       "/app",
       "2026-01-01T00:00:00.000Z",
       1,
-      JSON.stringify(["echo"]),
       null,
       null,
     );

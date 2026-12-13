@@ -12,8 +12,6 @@ import {
   isSudoRequestsResponse,
   LEGACY_SUDO,
   requiredFieldsFor,
-  SUDO_MAX_ALLOWED_BIN_LENGTH,
-  SUDO_MAX_ALLOWED_BINS,
   SUDO_REQUEST_STATUSES,
 } from "./types";
 
@@ -210,15 +208,14 @@ describe("sudo gate shapes", () => {
     expect(isExclaveSudoState(LEGACY_SUDO)).toBe(true);
     expect(LEGACY_SUDO.enabled).toBe(false);
     expect(LEGACY_SUDO.policy).toBe("always");
-    expect(LEGACY_SUDO.allowedBins).toEqual([]);
     expect(LEGACY_SUDO.leaseExpiresAt).toBeNull();
     expect(LEGACY_SUDO.posture).toBeNull();
     expect(LEGACY_SUDO.lastPostureAt).toBeNull();
   });
 
-  test("the server caps are mirrored for client-side feedback", () => {
-    expect(SUDO_MAX_ALLOWED_BINS).toBe(64);
-    expect(SUDO_MAX_ALLOWED_BIN_LENGTH).toBe(128);
+  test("the posture carries the agent uid the setup command is prefilled with", () => {
+    expect(posture().agentUid).toBe(1000);
+    expect(isExclaveSudoState(sudoState())).toBe(true);
   });
 
   test("isExclaveRecord does not drop a row over a broken sudo field", () => {

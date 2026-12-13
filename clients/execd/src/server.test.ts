@@ -8,10 +8,10 @@ import {
   type ExecdPrepareResult,
   type ExecdRequest,
 } from "@muzzle/protocol/execd";
+import type { HostState } from "@muzzle/protocol/host-state";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import type { AuditEntry } from "./audit";
-import type { ExecdConfig, GrantKeySet } from "./config";
-import type { LoadedPolicy } from "./policy";
+import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
 import { RunnerError } from "./runner";
 import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
 
@@ -40,17 +40,9 @@ function tempSocket(): string {
   return join(dir, "exec.sock");
 }
 
-function config(overrides: Partial<ExecdConfig> = {}): ExecdConfig {
+function config(overrides: Partial<ExecdRuntimeConfig> = {}): ExecdRuntimeConfig {
   return {
-    v: 1,
-    hostId: "host_test_0001",
-    socketPath: "/run/muzzle/exec.sock",
-    socketGroup: "muzzle-sudo",
-    jtiDbPath: "/var/lib/muzzle-execd/jti.db",
-    allowedUids: [uid],
-    maxGrantTtlSec: 60,
-    clockSkewSec: 5,
-    maxConcurrentExecs: 2,
+    ...EXECD_DEFAULTS,
     maxConcurrentPerUid: 1,
     maxTimeoutMs: 10_000,
     maxOutputBytes: 65_536,
@@ -63,12 +55,14 @@ function keys(): GrantKeySet {
   return { keys: [], byKid: new Map() };
 }
 
-function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
+function hostState(overrides: Partial<HostState> = {}): HostState {
   return {
-    policyHash: "a".repeat(64),
-    allowedExclaves: [],
-    profiles: [],
-    error: null,
+    v: 1,
+    hostId: "host_test_0001",
+    // The test uid is always admitted: every other case drives the uid gate
+    // through an explicit override.
+    allowedUids: uid >= 1 ? [uid] : [1],
+    allowedExclaves: ["ex_test"],
     ...overrides,
   };
 }
@@ -76,7 +70,6 @@ function policy(overrides: Partial<LoadedPolicy> = {}): LoadedPolicy {
 const PREPARE_RESULT: ExecdPrepareResult = {
   hostId: "host_test_0001",
   callerUid: 1000,
-  profile: "echo",
   command: "echo",
   execPath: "/bin/echo",
   binarySha256: "ab".repeat(32),
@@ -118,12 +111,14 @@ class StubExecutor implements ExecdExecutorPort {
   inFlight = 0;
 
   async prepare(
-    request: { command: string; args?: string[]; cwd?: string; profile?: string },
+    request: { command: string; args?: string[]; cwd?: string },
     callerUid: number,
   ): Promise<ExecdPrepareResult> {
     this.state.prepareCalls.push({ request, callerUid });
-    if (request.command === "denied") {
-      throw new RunnerError("policy_denied", "no profile", { reason: "profile" });
+    if (request.command === "refused") {
+      throw new RunnerError("binary_not_found", "`refused` is not on the fixed PATH.", {
+        command: request.command,
+      });
     }
     return PREPARE_RESULT;
   }
@@ -160,7 +155,7 @@ async function start(): Promise<{
     {
       config: config(),
       keys: () => keys(),
-      policy: () => policy(),
+      host: () => hostState(),
       executor,
       audit: { write: () => {} },
       socketPath,
@@ -205,7 +200,7 @@ function request(
 }
 
 describe("execd UDS server", () => {
-  test("answers probe with the host posture and the connected uid", async () => {
+  test("answers probe with the v2 posture and the connected uid", async () => {
     if (!linux) return;
     const { socketPath } = await start();
     const socket = await open(socketPath);
@@ -215,13 +210,16 @@ describe("execd UDS server", () => {
       ok: true,
       result: {
         available: true,
-        version: "1.0.0",
+        version: "2.0.0",
         hostId: "host_test_0001",
-        policyHash: "a".repeat(64),
         pinnedGrantKids: [],
         callerUid: uid,
       },
     });
+    // v2 dropped both policy projections: there is no policy to attest.
+    const result = frame.result as Record<string, unknown>;
+    expect("policyHash" in result).toBe(false);
+    expect("profiles" in result).toBe(false);
   });
 
   test("routes prepare and maps a RunnerError to its UDS code", async () => {
@@ -237,17 +235,17 @@ describe("execd UDS server", () => {
     expect(ok.frame).toMatchObject({ id: 2, ok: true, result: PREPARE_RESULT });
     expect(executor.state.prepareCalls[0]?.callerUid).toBe(uid);
 
-    const denied = await request(socket, {
+    const refused = await request(socket, {
       id: 3,
       op: "prepare",
-      params: { command: "denied" },
+      params: { command: "refused" },
     });
-    expect(denied.frame).toMatchObject({
+    expect(refused.frame).toMatchObject({
       id: 3,
       ok: false,
-      code: "policy_denied",
+      code: "binary_not_found",
       retryable: false,
-      details: { reason: "profile" },
+      details: { command: "refused" },
     });
   });
 
@@ -349,7 +347,7 @@ describe("execd UDS server", () => {
       {
         config: config(),
         keys: () => keys(),
-        policy: () => policy(),
+        host: () => hostState(),
         executor,
         audit: { write: () => {} },
         socketPath,
@@ -384,9 +382,11 @@ describe("execd UDS server", () => {
     const refused: AuditEntry[] = [];
     const server = await startExecdServer(
       {
-        config: config({ allowedUids: [uid + 4242] }),
+        config: config(),
         keys: () => keys(),
-        policy: () => policy(),
+        // The uid gate reads `host.json` through this getter: a list without
+        // the caller is exactly the "exclave not paired with this host" case.
+        host: () => hostState({ allowedUids: [uid + 4242] }),
         executor: new StubExecutor(),
         audit: { write: (entry: AuditEntry) => refused.push(entry) },
         socketPath,
@@ -456,7 +456,7 @@ describe("execd UDS server", () => {
       {
         config: config(),
         keys: () => keys(),
-        policy: () => policy(),
+        host: () => hostState(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -488,7 +488,7 @@ describe("execd UDS server", () => {
       {
         config: config(),
         keys: () => keys(),
-        policy: () => policy(),
+        host: () => hostState(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -522,7 +522,7 @@ describe("execd UDS server", () => {
         {
           config: config(),
           keys: () => keys(),
-          policy: () => policy(),
+          host: () => hostState(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -544,7 +544,7 @@ describe("execd UDS server", () => {
         {
           config: config(),
           keys: () => keys(),
-          policy: () => policy(),
+          host: () => hostState(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -566,7 +566,7 @@ describe("execd UDS server", () => {
         {
           config: config({ socketGroup: "definitely-no-such-group" }),
           keys: () => keys(),
-          policy: () => policy(),
+          host: () => hostState(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -588,7 +588,7 @@ describe("execd UDS server", () => {
         {
           config: config(),
           keys: () => keys(),
-          policy: () => policy(),
+          host: () => hostState(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -610,7 +610,7 @@ describe("execd UDS server", () => {
       {
         config: config({ maxConnections: 1 }),
         keys: () => keys(),
-        policy: () => policy(),
+        host: () => hostState(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -641,7 +641,7 @@ describe("execd UDS server", () => {
       {
         config: config({ maxConnections: 1 }),
         keys: () => keys(),
-        policy: () => policy(),
+        host: () => hostState(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -672,19 +672,19 @@ describe("execd UDS server", () => {
     extra.destroy();
   });
 
-  test("probe follows the reloaded keys and policy (F07)", async () => {
-    if (!linux) return;
+  test("probe and the uid gate follow the reloaded host state and keys (F07)", async () => {
+    if (!linux || uid < 1) return;
     const socketPath = tempSocket();
-    // The SIGHUP path: the reload closure rebinds `currentKeys`/
-    // `currentPolicy`, and the server reads them through the same getters —
-    // one storage, no `server.reload()` to keep in sync (F07).
+    // The SIGHUP path: the reload closure rebinds `currentKeys`/`currentHost`,
+    // and the server reads them through the same getters — one storage, no
+    // `server.reload()` to keep in sync (F07).
     let currentKeys = keys();
-    let currentPolicy = policy();
+    let currentHost = hostState();
     const server = await startExecdServer(
       {
         config: config(),
         keys: () => currentKeys,
-        policy: () => currentPolicy,
+        host: () => currentHost,
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -695,20 +695,55 @@ describe("execd UDS server", () => {
     const socket = await open(socketPath);
 
     const before = await request(socket, { id: 10, op: "probe", params: {} });
-    expect((before.frame.result as { policyHash: string }).policyHash).toBe("a".repeat(64));
+    expect((before.frame.result as { hostId: string }).hostId).toBe("host_test_0001");
     expect((before.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([]);
 
     currentKeys = {
       keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
       byKid: new Map(),
     };
-    currentPolicy = policy({ policyHash: null, profiles: [] });
+    // A second exclave pairing (the union `--sudo-gate` writes): the lists
+    // widen, the immutable hostId stays.
+    currentHost = hostState({ allowedUids: [uid, uid + 1], allowedExclaves: ["ex_test", "ex_2"] });
 
     const after = await request(socket, { id: 11, op: "probe", params: {} });
-    expect((after.frame.result as { policyHash: string | null }).policyHash).toBeNull();
+    expect((after.frame.result as { hostId: string }).hostId).toBe("host_test_0001");
     expect((after.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([
       "0123456789abcdef",
     ]);
+  });
+
+  test("a uid added by a reload is admitted on the next connect", async () => {
+    if (!linux || uid < 1) return;
+    const socketPath = tempSocket();
+    // Start denying the caller, then admit it — the connection gate reads the
+    // getter, so this needs no restart (the multi-exclave host case).
+    let currentHost = hostState({ allowedUids: [uid + 4242] });
+    const server = await startExecdServer(
+      {
+        config: config(),
+        keys: () => keys(),
+        host: () => currentHost,
+        executor: new StubExecutor(),
+        audit: { write: () => {} },
+        socketPath,
+      },
+      { skipSocketOwnership: true },
+    );
+    servers.push(server);
+
+    const denied = await open(socketPath);
+    denied.on("error", () => {});
+    const deniedClosed = new Promise<void>((resolve) => denied.once("close", () => resolve()));
+    denied.write(`${JSON.stringify({ id: 1, op: "probe", params: {} })}\n`);
+    await deniedClosed;
+    expect(server.connectionCount).toBe(0);
+
+    currentHost = hostState({ allowedUids: [uid + 4242, uid] });
+    const admitted = await open(socketPath);
+    const probe = await request(admitted, { id: 2, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 2, ok: true, result: { version: "2.0.0" } });
+    admitted.destroy();
   });
 
   test("rejects a probe frame whose params are not an object", async () => {

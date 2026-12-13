@@ -59,20 +59,19 @@ export async function createExclaveCredentials(
 /**
  * Projects the sudo gate state from the row through the shared
  * `core/sudo-state` decoder: corrupt or foreign JSON degrades instead of
- * throwing (a bad posture reads as `null`, a bad bin list as the deny-all
- * `[]` flagged corrupt), and an unknown policy falls back to `always`.
- * Imports only `@muzzle/protocol` and `core/` — never `features/sudo` — so
- * the exclave → sudo cycle the architecture test forbids cannot form.
+ * throwing (a bad posture reads as `null`), and an unknown policy falls back
+ * to `always`. Imports only `@muzzle/protocol` and `core/` — never
+ * `features/sudo` — so the exclave → sudo cycle the architecture test
+ * forbids cannot form.
  */
 function sudoProjection(row: ExclaveRow): ExclaveSudoState {
   return parseExclaveSudoState({
     enabled: row.sudo_enabled,
     policy: row.sudo_policy,
-    allowedBinsJson: row.sudo_allowed_bins,
     leaseExpiresAt: row.sudo_lease_expires_at,
     postureJson: row.last_posture_json,
     postureAt: row.last_posture_at,
-  }).state;
+  });
 }
 
 /**

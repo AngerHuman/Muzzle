@@ -15,6 +15,8 @@ const ENV_KEYS = [
   "MUZZLE_EMBED_SERVER_CERT",
   "MUZZLE_EMBED_SERVER_CERTS",
   "SERVER_CERTS",
+  "EXCLAVE_ID",
+  "MUZZLE_EMBED_EXCLAVE_ID",
   "MUZZLE_EXECD_SOCKET",
 ] as const;
 
@@ -41,8 +43,11 @@ const CREDS = {
 describe("getConfig", () => {
   test("returns the explicit mTLS config", () => {
     delete process.env.MUZZLE_EXECD_SOCKET;
-    expect(getConfig({ baseUrl: "http://explicit:8081", tcpPort: 9443, ...CREDS })).toEqual({
+    expect(
+      getConfig({ baseUrl: "http://explicit:8081", tcpPort: 9443, exclaveId: "ex_test", ...CREDS }),
+    ).toEqual({
       baseUrl: "http://explicit:8081",
+      exclaveId: "ex_test",
       tcpPort: 9443,
       ...CREDS,
       serverCerts: [CREDS.serverCert],
@@ -60,6 +65,7 @@ describe("getConfig", () => {
 
     expect(getConfig()).toEqual({
       baseUrl: "http://gateway.local:8081",
+      exclaveId: "",
       tcpPort: 8443,
       ...CREDS,
       serverCerts: [CREDS.serverCert],
@@ -76,6 +82,7 @@ describe("getConfig", () => {
 
     expect(getConfig()).toEqual({
       baseUrl: "http://env.example",
+      exclaveId: "",
       tcpPort: 8443,
       ...CREDS,
       serverCerts: [CREDS.serverCert],

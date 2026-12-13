@@ -52,11 +52,11 @@ const PINNED_KID = ensureSudoSigningKeys({
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
+  agentUid: 1000,
   executor: {
     available: true,
-    version: "0.2.0",
+    version: "2.0.0",
     hostId: "host-1234",
-    policyHash: "ph-abc123",
     pinnedGrantKids: [PINNED_KID],
     callerUid: 1000,
   },
@@ -65,12 +65,12 @@ const LINUX_POSTURE: ExclavePosture = {
 const DARWIN_POSTURE: ExclavePosture = {
   os: "darwin",
   arch: "arm64",
+  agentUid: 1000,
   executor: { ...LINUX_POSTURE.executor },
 };
 
 interface ExclaveSeed {
   sudoEnabled?: number;
-  allowedBinsJson?: string;
   posture?: ExclavePosture | null;
 }
 
@@ -79,8 +79,8 @@ function insertExclave(db: Database, id: string, seed: ExclaveSeed = {}): void {
   const posture = seed.posture === undefined ? LINUX_POSTURE : seed.posture;
   db.query(
     `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
-       sudo_enabled, sudo_allowed_bins, last_posture_json, last_posture_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       sudo_enabled, last_posture_json, last_posture_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     `exclave-${id}`,
@@ -90,7 +90,6 @@ function insertExclave(db: Database, id: string, seed: ExclaveSeed = {}): void {
     "/app",
     "2026-01-01T00:00:00.000Z",
     seed.sudoEnabled ?? 1,
-    seed.allowedBinsJson ?? JSON.stringify(["echo"]),
     posture === null ? null : JSON.stringify(posture),
     "2026-01-01T00:00:00.000Z",
   );
@@ -152,8 +151,6 @@ function gateState(overrides: Partial<SudoGateState> = {}): SudoGateState {
   return {
     enabled: true,
     policy: "always",
-    allowedBins: ["echo"],
-    allowedBinsCorrupt: false,
     leaseExpiresAt: null,
     posture: LINUX_POSTURE,
     lastPostureAt: null,
@@ -227,20 +224,17 @@ describe("parseSudoGateState", () => {
     expect(state).toEqual({
       enabled: true,
       policy: "always",
-      allowedBins: ["echo"],
-      allowedBinsCorrupt: false,
       leaseExpiresAt: null,
       posture: LINUX_POSTURE,
       lastPostureAt: "2026-01-01T00:00:00.000Z",
     });
   });
 
-  test("an unknown policy falls back to always; a corrupt bins blob degrades", () => {
+  test("an unknown policy falls back to always; a known one rides through", () => {
     const base = {
       id: EXCLAVE_ID,
       sudo_enabled: 1,
       sudo_policy: "always",
-      sudo_allowed_bins: "[]",
       sudo_lease_expires_at: null,
       last_posture_json: null,
       last_posture_at: null,
@@ -253,20 +247,6 @@ describe("parseSudoGateState", () => {
 
     const knownPolicy = parseSudoGateState({ ...base, sudo_policy: "lease" });
     expect(knownPolicy.policy).toBe("lease");
-
-    // Not a JSON array at all, and an array with a non-string entry: both
-    // degrade to an empty scope flagged corrupt, never throw.
-    const objectBlob = parseSudoGateState({ ...base, sudo_allowed_bins: '{"broken": true}' });
-    expect(objectBlob.allowedBins).toEqual([]);
-    expect(objectBlob.allowedBinsCorrupt).toBe(true);
-
-    const mixedArray = parseSudoGateState({ ...base, sudo_allowed_bins: '["echo", 1]' });
-    expect(mixedArray.allowedBins).toEqual([]);
-    expect(mixedArray.allowedBinsCorrupt).toBe(true);
-
-    const healthy = parseSudoGateState({ ...base, sudo_allowed_bins: '["echo","*"]' });
-    expect(healthy.allowedBins).toEqual(["echo", "*"]);
-    expect(healthy.allowedBinsCorrupt).toBe(false);
   });
 
   test("an absent or malformed posture reads as null", () => {
@@ -274,7 +254,6 @@ describe("parseSudoGateState", () => {
       id: EXCLAVE_ID,
       sudo_enabled: 0,
       sudo_policy: "always",
-      sudo_allowed_bins: "[]",
       sudo_lease_expires_at: null,
       last_posture_at: null,
       last_seen_at: null,
@@ -293,19 +272,15 @@ describe("parseSudoGateState", () => {
 
 describe("evaluateSudoGate", () => {
   test("no posture is sudo_unavailable before anything else", () => {
-    // Posture, OS and executor outrank the switch and the scope: even a
-    // disabled, deny-all gate answers no_posture first.
-    const error = thrownError(() =>
-      evaluateSudoGate(gateState({ posture: null, enabled: false, allowedBins: [] }), "echo"),
-    );
+    // Posture, OS and executor outrank the switch: even a disabled gate
+    // answers no_posture first.
+    const error = thrownError(() => evaluateSudoGate(gateState({ posture: null, enabled: false })));
     expect(error.code).toBe("sudo_unavailable");
     expect(error.details).toEqual({ reason: "no_posture" });
   });
 
   test("a non-linux posture is unsupported_os", () => {
-    const error = thrownError(() =>
-      evaluateSudoGate(gateState({ posture: DARWIN_POSTURE }), "echo"),
-    );
+    const error = thrownError(() => evaluateSudoGate(gateState({ posture: DARWIN_POSTURE })));
     expect(error.code).toBe("sudo_unavailable");
     expect(error.details).toEqual({ reason: "unsupported_os" });
   });
@@ -319,7 +294,6 @@ describe("evaluateSudoGate", () => {
             executor: { ...LINUX_POSTURE.executor, available: false },
           },
         }),
-        "echo",
       ),
     );
     expect(unavailable.code).toBe("sudo_unavailable");
@@ -334,7 +308,6 @@ describe("evaluateSudoGate", () => {
             executor: { ...LINUX_POSTURE.executor, callerUid: 0 },
           },
         }),
-        "echo",
       ),
     );
     expect(root.code).toBe("sudo_unavailable");
@@ -342,32 +315,14 @@ describe("evaluateSudoGate", () => {
   });
 
   test("a disabled gate is sudo_disabled", () => {
-    const error = thrownError(() => evaluateSudoGate(gateState({ enabled: false }), "echo"));
+    const error = thrownError(() => evaluateSudoGate(gateState({ enabled: false })));
     expect(error.code).toBe("sudo_disabled");
     expect(error.details).toEqual({ reason: "disabled" });
   });
 
-  test("an empty scope denies everything; a corrupt scope is server_error", () => {
-    const empty = thrownError(() => evaluateSudoGate(gateState({ allowedBins: [] }), "echo"));
-    expect(empty.code).toBe("bin_not_allowed");
-    expect(empty.details).toEqual({ reason: "scope", scope: "sudo_bins", command: "echo" });
-
-    const corrupt = thrownError(() =>
-      evaluateSudoGate(gateState({ allowedBinsCorrupt: true, allowedBins: [] }), "echo"),
-    );
-    expect(corrupt.code).toBe("server_error");
-    expect(corrupt.details).toEqual({ reason: "scope_corrupt", scope: "sudo_bins" });
-  });
-
-  test("the wildcard allows any command; a listed bin passes; another bin does not", () => {
-    expect(() => evaluateSudoGate(gateState({ allowedBins: ["*"] }), "cat")).not.toThrow();
-    expect(() =>
-      evaluateSudoGate(gateState({ allowedBins: ["echo", "cat"] }), "cat"),
-    ).not.toThrow();
-
-    const denied = thrownError(() => evaluateSudoGate(gateState({ allowedBins: ["echo"] }), "cat"));
-    expect(denied.code).toBe("bin_not_allowed");
-    expect(denied.details).toEqual({ reason: "scope", scope: "sudo_bins", command: "cat" });
+  test("an open gate is allow-all: any command passes without a scope check", () => {
+    expect(() => evaluateSudoGate(gateState())).not.toThrow();
+    expect(() => evaluateSudoGate(gateState({ enabled: true }))).not.toThrow();
   });
 });
 
@@ -381,7 +336,7 @@ describe("handleSudoRequest", () => {
       harness.deps,
       EXCLAVE_ID,
       "sess-1",
-      requestParams({ args: ["hi"], profile: "admin" }),
+      requestParams({ args: ["hi"] }),
       null,
     );
     expect(result.status).toBe("approved");
@@ -395,7 +350,6 @@ describe("handleSudoRequest", () => {
     expect(payload.exclaveId).toBe(EXCLAVE_ID);
     expect(payload.hostId).toBe("host-1234");
     expect(payload.callerUid).toBe(1000);
-    expect(payload.profile).toBe("admin");
     expect(payload.execPath).toBe("/bin/echo");
     expect(payload.binarySha256).toBe("ab".repeat(32));
     expect(payload.argv).toEqual(["hi"]);
@@ -777,52 +731,6 @@ describe("handleSudoRequest idempotency", () => {
     expect(replay.timeoutMs).toBe(5_000);
   });
 
-  test("the profile is signed into the grant: a different profile under the same key mismatches", async () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, EXCLAVE_ID);
-    const harness = makeHarness(db);
-
-    await handleSudoRequest(
-      harness.deps,
-      EXCLAVE_ID,
-      null,
-      requestParams({ profile: "admin" }),
-      "idem-profile",
-    );
-
-    // A replay with a different profile must not ride the admin grant back...
-    const mismatch = await rejectedError(
-      handleSudoRequest(
-        harness.deps,
-        EXCLAVE_ID,
-        null,
-        requestParams({ profile: "operator" }),
-        "idem-profile",
-      ),
-    );
-    expect(mismatch.code).toBe("bad_request");
-    expect(mismatch.details).toMatchObject({ reason: "idempotency_mismatch" });
-
-    // ...nor may an absent profile (the signed payload carries null).
-    const absent = await rejectedError(
-      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), "idem-profile"),
-    );
-    expect(absent.code).toBe("bad_request");
-    expect(absent.details).toMatchObject({ reason: "idempotency_mismatch" });
-
-    // The same profile still replays the very same grant.
-    const replay = await handleSudoRequest(
-      harness.deps,
-      EXCLAVE_ID,
-      null,
-      requestParams({ profile: "admin" }),
-      "idem-profile",
-    );
-    if (replay.status !== "approved") throw new Error("expected an approved result");
-    expect(harness.signer.verifyGrant(replay.grant)?.profile).toBe("admin");
-    expect(harness.broadcasts).toHaveLength(1);
-  });
-
   test("an expired or spent grant on a replay is sudo_expired, not a re-mint", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
@@ -1176,18 +1084,18 @@ describe("updateExclaveSudoPolicy", () => {
     ]);
   });
 
-  test("a scope-only patch reshapes the bins without a revoke event", () => {
+  test("a policy-only patch reshapes the policy without a revoke event", () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
     const harness = makeHarness(db);
 
     const record = updateExclaveSudoPolicy(harness.deps, EXCLAVE_ID, {
-      allowedBins: ["echo", "cat"],
+      policy: "lease",
     });
 
-    expect(record.sudo?.allowedBins).toEqual(["echo", "cat"]);
-    expect(parseSudoGateState(mustGetGateRow(db, EXCLAVE_ID)).allowedBins).toEqual(["echo", "cat"]);
-    // A scope patch carries no revoke nudge — only the `sudo.state` sync of
+    expect(record.sudo?.policy).toBe("lease");
+    expect(parseSudoGateState(mustGetGateRow(db, EXCLAVE_ID)).policy).toBe("lease");
+    // A policy patch carries no revoke nudge — only the `sudo.state` sync of
     // the (unchanged) gate.
     expect(harness.events).toEqual([
       { exclaveId: EXCLAVE_ID, kind: "sudo.state", payload: { enabled: true } },
