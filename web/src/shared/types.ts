@@ -6,7 +6,7 @@ import type {
   SourceKindDescriptor,
   SourceRecord,
 } from "@muzzle/protocol/admin";
-import { type ExclaveSudoState, SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
+import type { ExclaveSudoState } from "@muzzle/protocol/sudo";
 import {
   type BuildTarget,
   DEFAULT_SOURCE_MODES,
@@ -94,18 +94,23 @@ export {
 export const LEGACY_SUDO: ExclaveSudoState = {
   enabled: false,
   policy: "always",
-  allowedBins: [],
   leaseExpiresAt: null,
   posture: null,
   lastPostureAt: null,
 };
 
 /**
- * Server caps mirrored for client-side feedback — aliases of the shared
- * `SUDO_REQUEST_LIMITS` (the single source of truth in `@muzzle/protocol/sudo`).
+ * `POST /api/execd/download-token` response (server side:
+ * `server/src/features/sudo/execd-dist.ts`). The console prefills the
+ * one-line `--sudo-gate` command with the minted `--token`.
  */
-export const SUDO_MAX_ALLOWED_BINS = SUDO_REQUEST_LIMITS.maxAllowedBins;
-export const SUDO_MAX_ALLOWED_BIN_LENGTH = SUDO_REQUEST_LIMITS.maxAllowedBinLength;
+export interface ExecdDownloadTokenResponse {
+  token: string;
+  target: string;
+  version: string;
+  sha256: string;
+  url: string;
+}
 
 /** The presence vocabulary the UI derives from a record's live fields. */
 export type ExclavePresenceState = "connected" | "offline" | "revoked";

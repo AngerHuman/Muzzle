@@ -104,7 +104,6 @@ describe("exclave sudo gate rows", () => {
       id: "ex_1",
       sudo_enabled: 0,
       sudo_policy: "always",
-      sudo_allowed_bins: "[]",
       sudo_lease_expires_at: null,
       last_posture_json: null,
       last_posture_at: null,
@@ -118,10 +117,9 @@ describe("exclave sudo gate rows", () => {
     const db = memoryDb();
     insertExclave(db, "ex_1");
 
-    updateSudoPolicy(db, "ex_1", { policy: "always", allowedBins: ["systemctl", "*"] });
+    updateSudoPolicy(db, "ex_1", { policy: "lease" });
     expect(getExclaveSudoRow(db, "ex_1")).toMatchObject({
-      sudo_policy: "always",
-      sudo_allowed_bins: '["systemctl","*"]',
+      sudo_policy: "lease",
       // Untouched by the patch:
       sudo_enabled: 0,
       sudo_lease_expires_at: null,
@@ -131,7 +129,7 @@ describe("exclave sudo gate rows", () => {
     expect(getExclaveSudoRow(db, "ex_1")).toMatchObject({
       sudo_enabled: 1,
       // Still untouched:
-      sudo_allowed_bins: '["systemctl","*"]',
+      sudo_policy: "lease",
       sudo_lease_expires_at: null,
     });
 
@@ -603,7 +601,7 @@ describe("toSudoRequestRecord", () => {
       newRequestRow({
         id: "sr_1",
         args: ["--no-pager", "status"],
-        profile: "admin",
+        profile: null,
         sessionId: "s1",
         jti: "jti-1",
         grantExpiresAt: T1,
@@ -616,7 +614,7 @@ describe("toSudoRequestRecord", () => {
       sessionId: "s1",
       hostId: "host-1234",
       callerUid: 1000,
-      profile: "admin",
+      profile: null,
       command: "systemctl",
       execPath: "/usr/bin/systemctl",
       binarySha256: "ab".repeat(32),

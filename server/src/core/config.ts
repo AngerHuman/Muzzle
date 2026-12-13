@@ -15,6 +15,8 @@ export interface ServerConfig {
   dbPath: string;
   artifactDir: string;
   buildScript: string;
+  /** Build script for the host-level `muzzle-execd` binary (execd distribution). */
+  execdBuildScript: string;
   buildMock: boolean;
   staticDir: string;
   corsOrigins: string[];
@@ -85,6 +87,11 @@ export type ConfigOverrides = Partial<ServerConfig>;
 
 const DEFAULT_BUILD_SCRIPT = fileURLToPath(
   new URL("../../../clients/basic/build.sh", import.meta.url),
+);
+
+/** The host-level `muzzle-execd` build script used by execd distribution. */
+const DEFAULT_EXECD_BUILD_SCRIPT = fileURLToPath(
+  new URL("../../../clients/execd/build.sh", import.meta.url),
 );
 
 function positiveInt(raw: string | undefined, fallback: number): number {
@@ -229,6 +236,9 @@ export function loadConfig(
     dbPath: overrides.dbPath ?? (env.MUZZLE_DB_PATH?.trim() || "./data/muzzle.db"),
     artifactDir: overrides.artifactDir ?? (env.MUZZLE_ARTIFACT_DIR?.trim() || "./data/artifacts"),
     buildScript: overrides.buildScript ?? (env.MUZZLE_BUILD_SCRIPT?.trim() || DEFAULT_BUILD_SCRIPT),
+    execdBuildScript:
+      overrides.execdBuildScript ??
+      (env.MUZZLE_EXECD_BUILD_SCRIPT?.trim() || DEFAULT_EXECD_BUILD_SCRIPT),
     buildMock: overrides.buildMock ?? boolEnv(env.MUZZLE_BUILD_MOCK),
     staticDir: overrides.staticDir ?? (env.MUZZLE_STATIC_DIR?.trim() || "web/dist"),
     corsOrigins:

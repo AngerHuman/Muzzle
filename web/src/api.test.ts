@@ -6,12 +6,17 @@ import {
   fetchHealth,
   fetchSudoSigningKeys,
   listSudoRequests,
+  mintExecdDownloadToken,
   probeSession,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
 } from "./api";
-import type { SudoRequestRecord, SudoSigningKeysResponse } from "./shared/types";
+import type {
+  ExecdDownloadTokenResponse,
+  SudoRequestRecord,
+  SudoSigningKeysResponse,
+} from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -114,16 +119,33 @@ describe("request()", () => {
 });
 
 describe("sudo endpoints", () => {
-  test("updateExclaveSudo PATCHes the gate and returns the confirmed record", async () => {
+  test("updateExclaveSudo PATCHes only { enabled } and returns the confirmed record", async () => {
     const record = exclave({ sudo: sudoState({ enabled: true }) });
     const calls = mockFetch(() => Response.json(record));
-    const result = await updateExclaveSudo("ex_1", { enabled: true, allowedBins: ["uname"] });
+    const result = await updateExclaveSudo("ex_1", { enabled: true });
     expect(result).toEqual(record);
     expect(calls[0]?.url).toBe("/api/exclaves/ex_1/sudo");
     expect(calls[0]?.init?.method).toBe("PATCH");
-    expect(calls[0]?.init?.body).toBe(JSON.stringify({ enabled: true, allowedBins: ["uname"] }));
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ enabled: true }));
     expect(calls[0]?.init?.credentials).toBe("include");
     expect(new Headers(calls[0]?.init?.headers).get("content-type")).toBe("application/json");
+  });
+
+  test("mintExecdDownloadToken POSTs the target and returns the token payload", async () => {
+    const payload: ExecdDownloadTokenResponse = {
+      token: "exd_abc",
+      target: "bun-linux-x64",
+      version: "2.0.0",
+      sha256: "a".repeat(64),
+      url: "/api/execd/download?token=exd_abc",
+    };
+    const calls = mockFetch(() => Response.json(payload));
+    const result = await mintExecdDownloadToken("bun-linux-x64");
+    expect(result).toEqual(payload);
+    expect(calls[0]?.url).toBe("/api/execd/download-token");
+    expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ target: "bun-linux-x64" }));
+    expect(calls[0]?.init?.credentials).toBe("include");
   });
 
   test("revokeExclaveSudo POSTs killInFlight (true by default) and returns the push flag", async () => {

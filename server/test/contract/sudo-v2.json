@@ -7,15 +7,14 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -36,15 +35,21 @@
       "opId": 1,
       "result": {
         "status": "approved",
-        "requestId": { "$matches": "^sr_[0-9a-f-]{36}$" },
+        "requestId": {
+          "$matches": "^sr_[0-9a-f-]{36}$"
+        },
         "grant": {
           "payloadB64": {
             "$matches": "^[A-Za-z0-9_-]+$",
             "$decoded": {
               "v": 1,
-              "kid": { "$matches": "^[0-9a-f]{16}$" },
+              "kid": {
+                "$matches": "^[0-9a-f]{16}$"
+              },
               "alg": "ed25519",
-              "jti": { "$matches": "^[0-9a-f-]{36}$" },
+              "jti": {
+                "$matches": "^[0-9a-f-]{36}$"
+              },
               "execPath": "/bin/echo",
               "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
               "argv": ["ok"],
@@ -56,10 +61,92 @@
               "maxOutputBytes": 1048576
             }
           },
-          "sigB64": { "$matches": "^[A-Za-z0-9_-]+$" }
+          "sigB64": {
+            "$matches": "^[A-Za-z0-9_-]+$"
+          }
         },
-        "timeoutMs": { "$min": 1000 },
-        "grantExpiresAt": { "$isoFuture": true }
+        "timeoutMs": {
+          "$min": 1000
+        },
+        "grantExpiresAt": {
+          "$isoFuture": true
+        }
+      },
+      "socketAlive": true
+    }
+  },
+  {
+    "id": "request.allow_all_unlisted_command",
+    "exclave": {
+      "posture": {
+        "os": "linux",
+        "arch": "x86_64",
+        "executor": {
+          "available": true,
+          "version": "2.0.0",
+          "hostId": "host-1234",
+          "pinnedGrantKids": ["$signingKid"],
+          "callerUid": 1000
+        },
+        "agentUid": 1000
+      },
+      "sudoEnabled": 1
+    },
+    "send": {
+      "opId": 1,
+      "method": "sudo.request",
+      "params": {
+        "command": "cat",
+        "execPath": "/bin/cat",
+        "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "hostId": "host-1234",
+        "callerUid": 1000,
+        "args": ["ok"],
+        "cwd": "/",
+        "reason": "test"
+      }
+    },
+    "expect": {
+      "type": "ok",
+      "opId": 1,
+      "result": {
+        "status": "approved",
+        "requestId": {
+          "$matches": "^sr_[0-9a-f-]{36}$"
+        },
+        "grant": {
+          "payloadB64": {
+            "$matches": "^[A-Za-z0-9_-]+$",
+            "$decoded": {
+              "v": 1,
+              "kid": {
+                "$matches": "^[0-9a-f]{16}$"
+              },
+              "alg": "ed25519",
+              "jti": {
+                "$matches": "^[0-9a-f-]{36}$"
+              },
+              "execPath": "/bin/cat",
+              "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "argv": ["ok"],
+              "cwd": "/",
+              "hostId": "host-1234",
+              "callerUid": 1000,
+              "runAsUid": 0,
+              "runAsGid": 0,
+              "maxOutputBytes": 1048576
+            }
+          },
+          "sigB64": {
+            "$matches": "^[A-Za-z0-9_-]+$"
+          }
+        },
+        "timeoutMs": {
+          "$min": 1000
+        },
+        "grantExpiresAt": {
+          "$isoFuture": true
+        }
       },
       "socketAlive": true
     }
@@ -72,15 +159,14 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -101,7 +187,9 @@
       "opId": 1,
       "code": "bad_request",
       "retryable": false,
-      "details": { "reason": "basename_mismatch" },
+      "details": {
+        "reason": "basename_mismatch"
+      },
       "socketAlive": true
     }
   },
@@ -113,15 +201,14 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -142,7 +229,9 @@
       "opId": 1,
       "code": "bad_request",
       "retryable": false,
-      "details": { "reason": "callerUid" },
+      "details": {
+        "reason": "callerUid"
+      },
       "socketAlive": true
     }
   },
@@ -154,15 +243,14 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 0,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 0
     },
     "send": {
       "opId": 1,
@@ -183,48 +271,9 @@
       "opId": 1,
       "code": "sudo_disabled",
       "retryable": false,
-      "details": { "reason": "disabled" },
-      "socketAlive": true
-    }
-  },
-  {
-    "id": "request.bin_not_allowed",
-    "exclave": {
-      "posture": {
-        "os": "linux",
-        "arch": "x86_64",
-        "executor": {
-          "available": true,
-          "version": "0.2.0",
-          "hostId": "host-1234",
-          "policyHash": "ph-abc123",
-          "pinnedGrantKids": ["$signingKid"],
-          "callerUid": 1000
-        }
+      "details": {
+        "reason": "disabled"
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
-    },
-    "send": {
-      "opId": 1,
-      "method": "sudo.request",
-      "params": {
-        "command": "cat",
-        "execPath": "/bin/cat",
-        "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "hostId": "host-1234",
-        "callerUid": 1000,
-        "args": ["ok"],
-        "cwd": "/",
-        "reason": "test"
-      }
-    },
-    "expect": {
-      "type": "err",
-      "opId": 1,
-      "code": "bin_not_allowed",
-      "retryable": false,
-      "details": { "reason": "scope", "scope": "sudo_bins", "command": "cat" },
       "socketAlive": true
     }
   },
@@ -232,8 +281,7 @@
     "id": "request.no_posture",
     "exclave": {
       "posture": null,
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -254,7 +302,9 @@
       "opId": 1,
       "code": "sudo_unavailable",
       "retryable": false,
-      "details": { "reason": "no_posture" },
+      "details": {
+        "reason": "no_posture"
+      },
       "socketAlive": true
     }
   },
@@ -266,15 +316,14 @@
         "arch": "arm64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -295,7 +344,9 @@
       "opId": 1,
       "code": "sudo_unavailable",
       "retryable": false,
-      "details": { "reason": "unsupported_os" },
+      "details": {
+        "reason": "unsupported_os"
+      },
       "socketAlive": true
     }
   },
@@ -307,27 +358,31 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
       "method": "sudo.status",
-      "params": { "requestId": "sr_missing" }
+      "params": {
+        "requestId": "sr_missing"
+      }
     },
     "expect": {
       "type": "err",
       "opId": 1,
       "code": "not_found",
       "retryable": false,
-      "details": { "reason": "request", "requestId": "sr_missing" },
+      "details": {
+        "reason": "request",
+        "requestId": "sr_missing"
+      },
       "socketAlive": true
     }
   },
@@ -340,15 +395,14 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -369,7 +423,9 @@
       "opId": 1,
       "result": {
         "status": "approved",
-        "requestId": { "$matches": "^sr_[0-9a-f-]{36}$" }
+        "requestId": {
+          "$matches": "^sr_[0-9a-f-]{36}$"
+        }
       },
       "socketAlive": true
     },
@@ -393,7 +449,11 @@
         "opId": 2,
         "code": "rate_limited",
         "retryable": true,
-        "details": { "retryAfterMs": { "$min": 1 } },
+        "details": {
+          "retryAfterMs": {
+            "$min": 1
+          }
+        },
         "socketAlive": true
       }
     }
@@ -406,15 +466,14 @@
         "arch": "x86_64",
         "executor": {
           "available": true,
-          "version": "0.2.0",
+          "version": "2.0.0",
           "hostId": "host-1234",
-          "policyHash": "ph-abc123",
           "pinnedGrantKids": ["$signingKid"],
           "callerUid": 1000
-        }
+        },
+        "agentUid": 1000
       },
-      "sudoEnabled": 1,
-      "allowedBins": ["echo"]
+      "sudoEnabled": 1
     },
     "send": {
       "opId": 1,
@@ -438,16 +497,26 @@
         "status": "approved",
         "requestId": "sr_contract_expired",
         "grant": {
-          "payloadB64": { "$matches": "^[A-Za-z0-9_-]+$" },
-          "sigB64": { "$matches": "^[A-Za-z0-9_-]+$" }
+          "payloadB64": {
+            "$matches": "^[A-Za-z0-9_-]+$"
+          },
+          "sigB64": {
+            "$matches": "^[A-Za-z0-9_-]+$"
+          }
         },
-        "timeoutMs": { "$min": 1000 },
-        "grantExpiresAt": { "$isoFuture": true }
+        "timeoutMs": {
+          "$min": 1000
+        },
+        "grantExpiresAt": {
+          "$isoFuture": true
+        }
       },
       "socketAlive": true
     },
     "then": {
-      "patch": { "wipeGrants": true },
+      "patch": {
+        "wipeGrants": true
+      },
       "send": {
         "opId": 2,
         "method": "sudo.request",
@@ -468,50 +537,12 @@
         "opId": 2,
         "code": "sudo_expired",
         "retryable": false,
-        "details": { "reason": "grant_expired", "requestId": "sr_contract_expired" },
+        "details": {
+          "reason": "grant_expired",
+          "requestId": "sr_contract_expired"
+        },
         "socketAlive": true
       }
-    }
-  },
-  {
-    "id": "request.scope_corrupt",
-    "exclave": {
-      "posture": {
-        "os": "linux",
-        "arch": "x86_64",
-        "executor": {
-          "available": true,
-          "version": "0.2.0",
-          "hostId": "host-1234",
-          "policyHash": "ph-abc123",
-          "pinnedGrantKids": ["$signingKid"],
-          "callerUid": 1000
-        }
-      },
-      "sudoEnabled": 1,
-      "allowedBins": "not-json"
-    },
-    "send": {
-      "opId": 1,
-      "method": "sudo.request",
-      "params": {
-        "command": "echo",
-        "execPath": "/bin/echo",
-        "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "hostId": "host-1234",
-        "callerUid": 1000,
-        "args": ["ok"],
-        "cwd": "/",
-        "reason": "test"
-      }
-    },
-    "expect": {
-      "type": "err",
-      "opId": 1,
-      "code": "server_error",
-      "retryable": true,
-      "details": { "reason": "scope_corrupt", "scope": "sudo_bins" },
-      "socketAlive": true
     }
   }
 ]

@@ -47,7 +47,6 @@ function samplePayload(kid: string, alg: SudoGrantAlg = "ed25519"): SudoGrantPay
     exclaveId: "ex_test",
     hostId: "host_test",
     callerUid: 1000,
-    profile: null,
     execPath: "/usr/bin/git",
     binarySha256: "ab".repeat(32),
     argv: ["status"],

@@ -13,6 +13,7 @@ fi
 set -- "${BUN_BIN}" build --compile \
   --no-compile-autoload-dotenv \
   --no-compile-autoload-bunfig \
+  --env="MUZZLE_EMBED_EXCLAVE_ID" \
   --env="MUZZLE_EMBED_*" \
   "${ENTRYPOINT}"
 

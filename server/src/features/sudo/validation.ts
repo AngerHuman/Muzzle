@@ -55,11 +55,8 @@ const {
   maxReasonLength: MAX_REASON_LENGTH,
   maxRequestIdLength: MAX_REQUEST_ID_LENGTH,
   maxHostIdLength: MAX_HOST_ID_LENGTH,
-  maxProfileLength: MAX_PROFILE_LENGTH,
   minTimeoutMs: MIN_TIMEOUT_MS,
   maxTimeoutMs: MAX_TIMEOUT_MS,
-  maxAllowedBins: MAX_ALLOWED_BINS,
-  maxAllowedBinLength: MAX_ALLOWED_BIN_LENGTH,
 } = SUDO_REQUEST_LIMITS;
 
 /**
@@ -87,7 +84,6 @@ const CWD_MESSAGE = `cwd must be an absolute path without ".." and at most ${MAX
 const ARGS_MESSAGE = `args must be an array of at most ${MAX_ARGS} NUL-free strings (at most ${MAX_ARG_LENGTH} chars each).`;
 const REASON_MESSAGE = `reason must be a non-empty string of at most ${MAX_REASON_LENGTH} chars.`;
 const TIMEOUT_MESSAGE = "timeoutMs must be a whole number of milliseconds.";
-const PROFILE_MESSAGE = `profile must be a string of at most ${MAX_PROFILE_LENGTH} chars.`;
 const REQUEST_ID_MESSAGE = `requestId must be a non-empty string of at most ${MAX_REQUEST_ID_LENGTH} chars.`;
 const JTI_MESSAGE = "jti must be a string.";
 const EXIT_CODE_MESSAGE = "exitCode must be a whole number or null.";
@@ -98,7 +94,6 @@ const TRUNCATED_MESSAGE = "truncated must be a boolean.";
 const OUTPUT_SHA_MESSAGE = "outputSha256 must be a 64-char lowercase hex digest or null.";
 const ENABLED_MESSAGE = "enabled must be a boolean.";
 const POLICY_MESSAGE = `policy must be one of: ${SUDO_POLICIES.join(", ")}.`;
-const ALLOWED_BINS_MESSAGE = `allowedBins must be an array of at most ${MAX_ALLOWED_BINS} strings (at most ${MAX_ALLOWED_BIN_LENGTH} chars each).`;
 const KILL_MESSAGE = "killInFlight must be a boolean.";
 
 // --- custom predicates ----------------------------------------------------------
@@ -138,15 +133,6 @@ const ARGS_SCOPE: ArrayOfOptions = {
   itemMessage: ARGS_MESSAGE,
   itemMaxLength: MAX_ARG_LENGTH,
   itemMaxLengthMessage: ARGS_MESSAGE,
-};
-
-const ALLOWED_BINS_SCOPE: ArrayOfOptions = {
-  message: ALLOWED_BINS_MESSAGE,
-  maxSize: MAX_ALLOWED_BINS,
-  maxSizeMessage: ALLOWED_BINS_MESSAGE,
-  itemMessage: ALLOWED_BINS_MESSAGE,
-  itemMaxLength: MAX_ALLOWED_BIN_LENGTH,
-  itemMaxLengthMessage: ALLOWED_BINS_MESSAGE,
 };
 
 // --- error lifting ----------------------------------------------------------------
@@ -199,11 +185,6 @@ class SudoRequestParamsDto {
   @Min(1, CALLER_UID_MESSAGE)
   @IsInt(CALLER_UID_MESSAGE)
   callerUid: number;
-
-  @MaxLength(MAX_PROFILE_LENGTH, PROFILE_MESSAGE)
-  @IsString(PROFILE_MESSAGE)
-  @IsOptional()
-  profile?: string;
 
   @Custom(noNulArgs, ARGS_MESSAGE)
   @IsArrayOf("string", ARGS_SCOPE)
@@ -295,10 +276,6 @@ class SudoPolicyPatchDto {
   @IsOptional()
   enabled?: boolean;
 
-  @IsArrayOf("string", ALLOWED_BINS_SCOPE)
-  @IsOptional()
-  allowedBins?: string[];
-
   @IsEnum(SUDO_POLICIES, POLICY_MESSAGE)
   @IsOptional()
   policy?: SudoPolicy;
@@ -322,8 +299,8 @@ class SudoRevokeBodyDto {
 /**
  * Validates `sudo.request` params. `timeoutMs` is clamped into
  * `SUDO_REQUEST_LIMITS` bounds instead of rejected; `basename(execPath)` must
- * equal `command` (the gate matches the allow-list on the bare name, so a
- * mismatched pair would pass the shape checks and fail the scope silently).
+ * equal `command` so the signed spec is self-consistent (the executor's
+ * `prepare` resolves the pair, the grant signs it as-is).
  */
 export function validateSudoRequestParams(params: unknown): SudoRequestParams {
   const value = parseSudoDto(SudoRequestParamsDto.validator, params);
@@ -350,7 +327,6 @@ export function validateSudoReportParams(params: unknown): SudoReportParams {
 /** The v1-gated `PATCH /api/exclaves/:id/sudo` body. */
 export interface ValidatedPolicyPatch {
   enabled?: boolean;
-  allowedBins?: string[];
   policy?: SudoPolicy;
 }
 
