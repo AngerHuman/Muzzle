@@ -50,13 +50,10 @@ import {
 
 /**
  * The gate state of one exclave, decoded from its `exclaves` row: the
- * `ExclaveSudoState` wire projection plus the required corrupt-scope flag the
- * gate answers `server_error` on.
+ * `ExclaveSudoState` wire projection. v2 is allow-all — there is no bin
+ * scope to decode or flag anymore.
  */
-export interface SudoGateState extends ExclaveSudoState {
-  /** `sudo_allowed_bins` was not a string array: the gate answers `server_error`. */
-  allowedBinsCorrupt: boolean;
-}
+export type SudoGateState = ExclaveSudoState;
 
 /** Attempts to allocate a fresh request id before giving up (PK collisions). */
 const REQUEST_ID_ATTEMPTS = 3;
@@ -105,31 +102,29 @@ function requestIdConflict(): SudoError {
 
 /**
  * Decodes the sudo-gate columns of an `exclaves` row through the shared
- * `core/sudo-state` decoder. Nothing here throws: a corrupt
- * `sudo_allowed_bins` blob degrades to an empty scope flagged
- * `allowedBinsCorrupt` (the gate answers `server_error` on it), an unknown
- * policy falls back to `always` (the v1 default), and an absent or malformed
- * posture reads as `null` — the fail-closed shape of "no sudo yet".
+ * `core/sudo-state` decoder. Nothing here throws: an unknown policy falls
+ * back to `always` (the v1 default), and an absent or malformed posture
+ * reads as `null` — the fail-closed shape of "no sudo yet".
  */
 export function parseSudoGateState(row: ExclaveSudoRow): SudoGateState {
-  const parsed = parseExclaveSudoState({
+  return parseExclaveSudoState({
     enabled: row.sudo_enabled,
     policy: row.sudo_policy,
-    allowedBinsJson: row.sudo_allowed_bins,
     leaseExpiresAt: row.sudo_lease_expires_at,
     postureJson: row.last_posture_json,
     postureAt: row.last_posture_at,
   });
-  return { ...parsed.state, allowedBinsCorrupt: parsed.allowedBinsCorrupt };
 }
 
 /**
  * The gate verdict, in order: posture first (the exclave must have attested
- * and the executor must be able to elevate), then the operator switch, then
- * the scope. Every failure is a `SudoError` with a machine `reason`; returning
- * normally means the command is allowed.
+ * and the executor must be able to elevate), then the operator switch.
+ * v2 is an allow-all mediated channel: once the gate is open, every command
+ * is allowed — the audit trail and the host's execd hardening carry the
+ * risk, not a server-side bin list. Every failure is a `SudoError` with a
+ * machine `reason`; returning normally means the command is allowed.
  */
-export function evaluateSudoGate(state: SudoGateState, command: string): void {
+export function evaluateSudoGate(state: SudoGateState): void {
   const posture = state.posture;
   if (posture === null) {
     throw new SudoError("sudo_unavailable", "no posture", { reason: "no_posture" });
@@ -145,29 +140,13 @@ export function evaluateSudoGate(state: SudoGateState, command: string): void {
   if (!state.enabled) {
     throw new SudoError("sudo_disabled", "sudo disabled", { reason: "disabled" });
   }
-  if (state.allowedBinsCorrupt) {
-    throw new SudoError("server_error", "sudo scope corrupt", {
-      reason: "scope_corrupt",
-      scope: "sudo_bins",
-    });
-  }
-  if (
-    state.allowedBins.length === 0 ||
-    (!state.allowedBins.includes("*") && !state.allowedBins.includes(command))
-  ) {
-    throw new SudoError("bin_not_allowed", "command not allowed", {
-      reason: "scope",
-      scope: "sudo_bins",
-      command,
-    });
-  }
 }
 
 /**
  * `sudo.request`: the gate verdict, then one-shot grant minting.
  *
  * Idempotency is `(exclaveId, idempotencyKey ?? params.requestId)`: a replay
- * with the same host/uid/profile/exec/sha/args/cwd returns the very same
+ * with the same host/uid/exec/sha/args/cwd/timeout returns the very same
  * grant (never a new `jti`), a replay with different params is a
  * `bad_request`, and a replay whose grant has expired, been reported or been
  * wiped is `sudo_expired` — the client mints a fresh request instead. A new
@@ -218,10 +197,7 @@ function replayExistingRequest(
     existing.cwd === params.cwd &&
     // The timeout rides into the grant, so a replay with a different one is
     // a different request (F49), not a ride on the old envelope.
-    existing.timeout_ms === timeoutMs &&
-    // The profile is signed into the grant, so a replay with a different one
-    // must not ride the old envelope back.
-    (existing.profile ?? null) === (params.profile ?? null);
+    existing.timeout_ms === timeoutMs;
   if (!sameParams) {
     throw new SudoError("bad_request", "idempotency mismatch", {
       reason: "idempotency_mismatch",
@@ -271,7 +247,7 @@ export async function handleSudoRequest(
   }
   const gateState = parseSudoGateState(exclaveRow);
   try {
-    evaluateSudoGate(gateState, params.command);
+    evaluateSudoGate(gateState);
     // The executor pins the grant-signing kids it accepts, so mint only when
     // the active kid is among them: after a rotation a stale posture would
     // otherwise buy grants the executor refuses as an unknown kid — the
@@ -337,6 +313,10 @@ export async function handleSudoRequest(
     const iat = Math.floor(Date.now() / 1000);
     const exp = iat + deps.config.sudoGrantTtlSec;
     const jti = crypto.randomUUID();
+    // The prepared spec is signed as-is: execPath, binarySha256, argv, cwd,
+    // the root target, the timeout/output ceilings and the host/caller
+    // identity. v2 has no profile — the allow-all channel audits instead of
+    // scoping.
     const payload: SudoGrantPayload = {
       v: 1,
       kid: deps.signer.active.kid,
@@ -346,7 +326,6 @@ export async function handleSudoRequest(
       exclaveId,
       hostId: params.hostId,
       callerUid: params.callerUid,
-      profile: params.profile ?? null,
       execPath: params.execPath,
       binarySha256: params.binarySha256,
       argv: params.args ?? [],
@@ -368,7 +347,8 @@ export async function handleSudoRequest(
       idempotencyKey: idemKey,
       hostId: params.hostId,
       callerUid: params.callerUid,
-      profile: params.profile ?? null,
+      // Legacy column, kept nullable: v2 signs no profile.
+      profile: null,
       command: params.command,
       execPath: params.execPath,
       binarySha256: params.binarySha256,
@@ -575,7 +555,7 @@ interface GateCloseOutcome {
 function closeGateAndBroadcast(
   deps: SudoServiceDeps,
   exclaveId: string,
-  patch: { enabled?: boolean; allowedBins?: string[]; policy?: SudoPolicy },
+  patch: { enabled?: boolean; policy?: SudoPolicy },
   revoke: { reason: SudoRevokeReason; killInFlight: boolean } | null,
   nowIso: string,
   presence: PresenceSource | undefined,
@@ -639,15 +619,14 @@ function requireSudoGateRow(deps: SudoServiceDeps, exclaveId: string): ExclaveSu
 /**
  * `PATCH /api/exclaves/:id/sudo`: reshapes one exclave's gate. Opening it
  * (`enabled: true`) demands a posture that can actually elevate — the REST
- * route maps the refusal to 409 — and a pure scope/policy patch touches
- * nothing else. Closing it (`enabled: false`) is the full revoke triple:
- * grants scrubbed, pendings turned `revoked`, the exclave pushed
- * `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
+ * route maps the refusal to 409. Closing it (`enabled: false`) is the full
+ * revoke triple: grants scrubbed, pendings turned `revoked`, the exclave
+ * pushed `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
  */
 export function updateExclaveSudoPolicy(
   deps: SudoServiceDeps,
   exclaveId: string,
-  patch: { enabled?: boolean; allowedBins?: string[]; policy?: SudoPolicy },
+  patch: { enabled?: boolean; policy?: SudoPolicy },
   presence?: PresenceSource,
 ): ExclaveRecord {
   const row = requireSudoGateRow(deps, exclaveId);

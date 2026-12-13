@@ -15,49 +15,34 @@ import {
  * SQLite storage representation, not a wire contract. Both consumers sit
  * above `core/` in the dependency graph, so the `exclaves ↔ sudo` cycle stays
  * impossible.
+ *
+ * The legacy `sudo_allowed_bins` column is intentionally NOT decoded here:
+ * v2 is an allow-all mediated channel with no bin scope, so the column is
+ * kept in the schema (nullable compatibility for existing databases) but
+ * carries no gate meaning anymore.
  */
 
 /** The raw sudo-gate columns of one `exclaves` row, as the row decoders read them. */
 export interface ExclaveSudoColumns {
   enabled: boolean | number;
   policy: string;
-  allowedBinsJson: string;
   leaseExpiresAt: string | null;
   postureJson: string | null;
   postureAt: string | null;
 }
 
-/** The shared decoder output: the projected state plus the corrupt-scope flag. */
-export interface ParsedExclaveSudo {
-  state: ExclaveSudoState;
-  allowedBinsCorrupt: boolean;
-}
-
 /**
- * The one decoder of the `exclaves` sudo columns. Nothing throws: a corrupt
- * `allowedBinsJson` degrades to an empty scope flagged `allowedBinsCorrupt`
- * (the gate answers `server_error` on it), an unknown policy falls back to
- * `always` (the v1 default), `enabled` accepts the DB `1` or a boolean, and an
- * absent or malformed posture reads as `null` — the fail-closed shape of
- * "no sudo yet".
+ * The one decoder of the `exclaves` sudo columns. Nothing throws: an unknown
+ * policy falls back to `always` (the v1 default), `enabled` accepts the DB
+ * `1` or a boolean, and an absent or malformed posture reads as `null` —
+ * the fail-closed shape of "no sudo yet". The posture carries the agent uid
+ * (`agentUid`) the allow-all gate's setup command is prefilled with; the
+ * executor no longer reports a policy hash.
  */
-export function parseExclaveSudoState(input: ExclaveSudoColumns): ParsedExclaveSudo {
+export function parseExclaveSudoState(input: ExclaveSudoColumns): ExclaveSudoState {
   const policy: SudoPolicy = (SUDO_POLICIES as readonly string[]).includes(input.policy)
     ? (input.policy as SudoPolicy)
     : "always";
-
-  let allowedBins: string[] = [];
-  let allowedBinsCorrupt = false;
-  try {
-    const parsed: unknown = JSON.parse(input.allowedBinsJson);
-    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-      allowedBins = parsed as string[];
-    } else {
-      allowedBinsCorrupt = true;
-    }
-  } catch {
-    allowedBinsCorrupt = true;
-  }
 
   let posture: ExclavePosture | null = null;
   if (input.postureJson !== null) {
@@ -70,15 +55,10 @@ export function parseExclaveSudoState(input: ExclaveSudoColumns): ParsedExclaveS
   }
 
   return {
-    state: {
-      enabled: input.enabled === 1 || input.enabled === true,
-      policy,
-      allowedBins,
-      ...(allowedBinsCorrupt ? { allowedBinsCorrupt: true } : {}),
-      leaseExpiresAt: input.leaseExpiresAt,
-      posture,
-      lastPostureAt: input.postureAt,
-    },
-    allowedBinsCorrupt,
+    enabled: input.enabled === 1 || input.enabled === true,
+    policy,
+    leaseExpiresAt: input.leaseExpiresAt,
+    posture,
+    lastPostureAt: input.postureAt,
   };
 }

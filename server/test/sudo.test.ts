@@ -62,11 +62,11 @@ async function linuxPosture(context: TestContext): Promise<ExclavePosture> {
   return {
     os: "linux",
     arch: "x86_64",
+    agentUid: 1000,
     executor: {
       available: true,
-      version: "0.2.0",
+      version: "2.0.0",
       hostId: "host-1234",
-      policyHash: "ph-abc123",
       pinnedGrantKids: [body.active.kid],
       callerUid: 1000,
     },
@@ -77,11 +77,11 @@ async function linuxPosture(context: TestContext): Promise<ExclavePosture> {
 const DARWIN_POSTURE = {
   os: "darwin",
   arch: "arm64",
+  agentUid: 1000,
   executor: {
     available: true,
-    version: "0.2.0",
+    version: "2.0.0",
     hostId: "host-1234",
-    policyHash: "ph-abc123",
     pinnedGrantKids: ["0123456789abcdef"],
     callerUid: 1000,
   },
@@ -124,7 +124,7 @@ async function connectWithLinuxPosture(
 async function enableSudo(context: TestContext, exclaveId: string): Promise<void> {
   const response = await context.api(`/api/exclaves/${exclaveId}/sudo`, {
     method: "PATCH",
-    body: JSON.stringify({ enabled: true, allowedBins: ["echo"] }),
+    body: JSON.stringify({ enabled: true }),
   });
   expect(response.status).toBe(200);
 }
@@ -177,7 +177,7 @@ describe("posture → Ready.sudoEnabled", () => {
 
     const patch = await ctx.api(`/api/exclaves/${built.exclave.id}/sudo`, {
       method: "PATCH",
-      body: JSON.stringify({ enabled: true, allowedBins: ["echo"] }),
+      body: JSON.stringify({ enabled: true }),
     });
     expect(patch.status).toBe(200);
     const record = (await patch.json()) as { id: string; sudo?: { enabled?: boolean } };

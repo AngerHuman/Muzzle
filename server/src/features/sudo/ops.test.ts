@@ -38,11 +38,11 @@ const PINNED_KID = ensureSudoSigningKeys({
 const LINUX_POSTURE: ExclavePosture = {
   os: "linux",
   arch: "x86_64",
+  agentUid: 1000,
   executor: {
     available: true,
-    version: "0.2.0",
+    version: "2.0.0",
     hostId: "host-1234",
-    policyHash: "ph-abc123",
     pinnedGrantKids: [PINNED_KID],
     callerUid: 1000,
   },
@@ -91,15 +91,11 @@ function makeHarness(db: Database): TestHarness {
 }
 
 /** Inserts one exclave with the sudo gate open by default (fail-open fixture). */
-function insertExclave(
-  db: Database,
-  id: string,
-  seed: { sudoEnabled?: number; allowedBinsJson?: string } = {},
-): void {
+function insertExclave(db: Database, id: string, seed: { sudoEnabled?: number } = {}): void {
   db.query(
     `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
-       sudo_enabled, sudo_allowed_bins, last_posture_json, last_posture_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       sudo_enabled, last_posture_json, last_posture_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     `exclave-${id}`,
@@ -109,7 +105,6 @@ function insertExclave(
     "/app",
     "2026-01-01T00:00:00.000Z",
     seed.sudoEnabled ?? 1,
-    seed.allowedBinsJson ?? JSON.stringify(["echo"]),
     JSON.stringify(LINUX_POSTURE),
     "2026-01-01T00:00:00.000Z",
   );

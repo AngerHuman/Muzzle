@@ -76,7 +76,6 @@ describe("validateSudoRequestParams", () => {
       validateSudoRequestParams(
         validRequest({
           args: ["--no-pager"],
-          profile: "admin",
           timeoutMs: 30_000,
           requestId: "req-1",
         }),
@@ -90,7 +89,6 @@ describe("validateSudoRequestParams", () => {
       cwd: "/home/operator",
       reason: "restart the service",
       args: ["--no-pager"],
-      profile: "admin",
       timeoutMs: 30_000,
       requestId: "req-1",
     });
@@ -244,11 +242,7 @@ describe("validateSudoRequestParams", () => {
     );
   });
 
-  test("profile and requestId honour their caps", () => {
-    expectSudoError(
-      () => validateSudoRequestParams(validRequest({ profile: "p".repeat(65) })),
-      "profile",
-    );
+  test("requestId honours its caps", () => {
     expectSudoError(() => validateSudoRequestParams(validRequest({ requestId: "" })), "requestId");
     expectSudoError(
       () => validateSudoRequestParams(validRequest({ requestId: "r".repeat(129) })),
@@ -338,9 +332,10 @@ describe("validatePolicyPatch", () => {
   test("every field is optional; the v1 gate answers named for approve/lease", () => {
     expect(validatePolicyPatch({})).toEqual({});
     expect(validatePolicyPatch({ enabled: false })).toEqual({ enabled: false });
-    expect(
-      validatePolicyPatch({ enabled: true, allowedBins: ["git", "*"], policy: "always" }),
-    ).toEqual({ enabled: true, allowedBins: ["git", "*"], policy: "always" });
+    expect(validatePolicyPatch({ enabled: true, policy: "always" })).toEqual({
+      enabled: true,
+      policy: "always",
+    });
 
     expectSudoError(
       () => validatePolicyPatch({ policy: "approve" }),
@@ -351,22 +346,6 @@ describe("validatePolicyPatch", () => {
     expectSudoError(() => validatePolicyPatch({ policy: "zombie" }), "policy");
     expectSudoError(() => validatePolicyPatch({ enabled: "yes" }), "enabled");
     expectSudoError(() => validatePolicyPatch(null), "params");
-  });
-
-  test("allowedBins is at most 64 strings of at most 128 chars", () => {
-    expect(
-      validatePolicyPatch({ allowedBins: Array.from({ length: 64 }, (_, i) => `bin${i}`) })
-        .allowedBins,
-    ).toHaveLength(64);
-    expect(validatePolicyPatch({ allowedBins: ["b".repeat(128)] }).allowedBins).toEqual([
-      "b".repeat(128),
-    ]);
-    expectSudoError(
-      () => validatePolicyPatch({ allowedBins: Array.from({ length: 65 }, (_, i) => `bin${i}`) }),
-      "allowedBins",
-    );
-    expectSudoError(() => validatePolicyPatch({ allowedBins: ["b".repeat(129)] }), "allowedBins");
-    expectSudoError(() => validatePolicyPatch({ allowedBins: "git" }), "allowedBins");
   });
 });
 

@@ -24,8 +24,8 @@ import {
  * from the server code — so a divergence between the documented contract and
  * the live server is a real failure on one side or the other. This runner only
  * interprets the case schema: per vector it seeds one exclave's gate state
- * (posture / `sudo_enabled` / `sudo_allowed_bins`, straight into SQLite — the
- * fixtures own their state), opens the mTLS channel, sends the op and asserts
+ * (posture / `sudo_enabled`, straight into SQLite — the fixtures own their
+ * state), opens the mTLS channel, sends the op and asserts
  * the `RESULT`/`ERROR` frame including the wire's `retryable` flag, then
  * proves the socket stayed alive with a ping/pong.
  *
@@ -80,11 +80,6 @@ interface ContractExclaveFixture {
   /** The persisted `Attest.posture`; `null` (or absent) leaves the row posture-less. */
   posture?: ExclavePosture | Record<string, unknown> | null;
   sudoEnabled?: number;
-  /**
-   * An array is stored as JSON (the normal scope); a bare string is stored
-   * raw — the `scope_corrupt` vector corrupts the column on purpose.
-   */
-  allowedBins?: string[] | string;
 }
 
 /**
@@ -128,11 +123,11 @@ async function linuxPosture(context: TestContext): Promise<ExclavePosture> {
   return {
     os: "linux",
     arch: "x86_64",
+    agentUid: 1000,
     executor: {
       available: true,
-      version: "0.2.0",
+      version: "2.0.0",
       hostId: "host-1234",
-      policyHash: "ph-abc123",
       pinnedGrantKids: [await activeSigningKid(context)],
       callerUid: 1000,
     },
@@ -274,20 +269,9 @@ async function seedGateState(
   fixture: ContractExclaveFixture,
 ): Promise<void> {
   const posture = await resolvePosture(context, fixture.posture ?? null);
-  const allowedBins =
-    typeof fixture.allowedBins === "string"
-      ? fixture.allowedBins
-      : JSON.stringify(fixture.allowedBins ?? []);
   context.instance.db
-    .query(
-      "UPDATE exclaves SET sudo_enabled = ?, sudo_allowed_bins = ?, last_posture_json = ? WHERE id = ?",
-    )
-    .run(
-      fixture.sudoEnabled ?? 0,
-      allowedBins,
-      posture === null ? null : JSON.stringify(posture),
-      exclaveId,
-    );
+    .query("UPDATE exclaves SET sudo_enabled = ?, last_posture_json = ? WHERE id = ?")
+    .run(fixture.sudoEnabled ?? 0, posture === null ? null : JSON.stringify(posture), exclaveId);
 }
 
 function checkExpect(response: OkFrame | ErrFrame, expected: ContractExpect, label: string): void {
@@ -387,7 +371,6 @@ describe("sudo.report lifecycle", () => {
     await seedGateState(ctx, built.exclave.id, {
       posture: await linuxPosture(ctx),
       sudoEnabled: 1,
-      allowedBins: ["echo"],
     });
     const { connection } = await openExclave(ctx, built.credentials);
     trackConnection(connection);
@@ -425,7 +408,6 @@ describe("sudo.report lifecycle", () => {
     await seedGateState(ctx, built.exclave.id, {
       posture: await linuxPosture(ctx),
       sudoEnabled: 1,
-      allowedBins: ["echo"],
     });
     const { connection } = await openExclave(ctx, built.credentials);
     trackConnection(connection);

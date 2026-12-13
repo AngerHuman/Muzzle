@@ -1,15 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { EXECD_UNIT_PATH } from "@muzzle/protocol/daemon-unit";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { exclave, posture, settle, sudoState } from "../../test/fixtures";
-import { cleanup, click, interact, type } from "../../test/render";
+import { cleanup, click, interact } from "../../test/render";
 import { ApiError } from "../api";
 import type {
   ExclaveExecutorPosture,
   ExclaveRecord,
   ExclaveSudoState,
-  SudoSigningKeysResponse,
+  ExecdDownloadTokenResponse,
 } from "../shared/types";
 import { type SudoGateSectionDeps, SudoGateSectionView } from "./SudoGateSection";
 
@@ -20,31 +19,15 @@ const NO_EXECUTOR: ExclaveExecutorPosture = {
   available: false,
   version: null,
   hostId: null,
-  policyHash: null,
   pinnedGrantKids: [],
   callerUid: null,
 };
-
-function signingKeys(overrides: Partial<SudoSigningKeysResponse> = {}): SudoSigningKeysResponse {
-  return {
-    active: {
-      kid: "a1b2c3d4e5f60708",
-      alg: "ed25519",
-      pubPem: "PUB-PEM",
-      spkiSha256: "SPKI",
-    },
-    staged: null,
-    grantKeysJson:
-      '{\n  "v": 1,\n  "keys": [\n    { "kid": "a1b2c3d4e5f60708", "alg": "ed25519", "pubPem": "PUB-PEM" }\n  ]\n}\n',
-    ...overrides,
-  };
-}
 
 // --- fake deps ----------------------------------------------------------------------------
 
 interface UpdateCall {
   id: string;
-  patch: { enabled?: boolean; allowedBins?: string[] };
+  patch: { enabled?: boolean };
 }
 interface PatchCall {
   id: string;
@@ -56,12 +39,11 @@ interface RevokeCall {
 }
 
 /** The default sudo a confirmed update returns: the base state with the patch merged. */
-function mergedSudo(patch: { enabled?: boolean; allowedBins?: string[] }): ExclaveSudoState {
+function mergedSudo(patch: { enabled?: boolean }): ExclaveSudoState {
   const base = sudoState();
   return {
     ...base,
     ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-    ...(patch.allowedBins !== undefined ? { allowedBins: patch.allowedBins } : {}),
   };
 }
 
@@ -71,13 +53,14 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
   updates: UpdateCall[];
   revokes: RevokeCall[];
   refreshes: () => number;
-  keyFetches: () => number;
+  mints: () => number;
+  mintTokens: () => string[];
 } {
   const patches: PatchCall[] = [];
   const updates: UpdateCall[] = [];
   const revokes: RevokeCall[] = [];
+  const mintTokens: string[] = [];
   let refreshCount = 0;
-  let keyCount = 0;
   const base: SudoGateSectionDeps = {
     patchSudo(id, patch) {
       patches.push({ id, patch });
@@ -93,9 +76,17 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
       revokes.push({ id, killInFlight });
       return { revoked: true, pushed: true };
     },
-    async fetchSudoSigningKeys() {
-      keyCount += 1;
-      return signingKeys();
+    async mintExecdDownloadToken(target) {
+      const token = `exd_${mintTokens.length + 1}`;
+      mintTokens.push(token);
+      const payload: ExecdDownloadTokenResponse = {
+        token,
+        target,
+        version: "2.0.0",
+        sha256: "a".repeat(64),
+        url: `/api/execd/download?token=${token}`,
+      };
+      return payload;
     },
   };
   return {
@@ -104,7 +95,8 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
     updates,
     revokes,
     refreshes: () => refreshCount,
-    keyFetches: () => keyCount,
+    mints: () => mintTokens.length,
+    mintTokens: () => [...mintTokens],
   };
 }
 
@@ -135,24 +127,6 @@ function renderSection(
 
 function switchButton(scope: ParentNode): HTMLButtonElement | null {
   return scope.querySelector<HTMLButtonElement>(".sudo-switch");
-}
-function binsInput(scope: ParentNode): HTMLInputElement | null {
-  return scope.querySelector<HTMLInputElement>("#sudo-allowed-bins");
-}
-function focusBins(scope: ParentNode): void {
-  interact(() => {
-    binsInput(scope)?.focus();
-  });
-}
-function blurBins(scope: ParentNode): void {
-  interact(() => {
-    const input = binsInput(scope);
-    input?.focus();
-    input?.blur();
-  });
-}
-function saveBins(scope: ParentNode): void {
-  click(".sudo-field button", scope);
 }
 
 afterEach(() => {
@@ -193,29 +167,29 @@ describe("posture states", () => {
       label: "Linux · no executor detected",
       switchDisabled: false,
       setup: "open",
-      contains: "Install and start muzzle-execd on a Linux host to enable sudo.",
+      contains: "Run the one-line host setup below to install muzzle-execd.",
     },
     {
-      name: "linux executor missing the policy",
+      name: "linux executor missing the host identity",
       record: exclave({
         sudo: sudoState({
-          posture: posture({ executor: { ...posture().executor, policyHash: null } }),
+          posture: posture({ executor: { ...posture().executor, hostId: null } }),
         }),
       }),
       tone: "warn",
       label: "Linux · executor not ready",
       switchDisabled: false,
       setup: "open",
-      contains: "Missing: sudo-policy.json",
+      contains: "Missing: host identity",
     },
     {
       name: "macOS",
       record: exclave({ sudo: sudoState({ posture: posture({ os: "darwin" }) }) }),
       tone: "offline",
-      label: "macOS · unsupported in v1",
+      label: "macOS · unsupported in v2",
       switchDisabled: false,
       setup: "hidden",
-      contains: "Sudo gate v1 supports Linux hosts with systemd only.",
+      contains: "Sudo gate v2 supports Linux hosts with systemd only.",
     },
     {
       name: "legacy record with no posture",
@@ -263,21 +237,19 @@ describe("posture states", () => {
     });
   }
 
-  test("the revoked state drops the bins, revoke and host setup controls", () => {
+  test("the revoked state drops the revoke and host setup controls", () => {
     const { deps } = makeDeps();
     const { container } = renderSection(exclave({ status: "revoked", sudo: sudoState() }), deps);
-    expect(binsInput(container)).toBeNull();
     expect(container.textContent).not.toContain("Revoke & Kill");
     expect(container.querySelector(".sudo-setup-toggle")).toBeNull();
   });
 
-  test("the meta line reports host, uid, policy and kids with the full hash in the title", async () => {
+  test("the meta line reports host, agent uid and kids", async () => {
     const { deps } = makeDeps();
     const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
     await settle();
-    const meta = container.querySelector('.sudo-meta[title^="policy="]');
-    expect(meta?.textContent).toBe("host=host_test_0001 · uid=1000 · policy=aaaaaaaa · kids=1");
-    expect(meta?.getAttribute("title")).toBe(`policy=${"a".repeat(64)}`);
+    const metas = [...container.querySelectorAll(".sudo-meta")].map((node) => node.textContent);
+    expect(metas).toContain("host=host_test_0001 · agentUid=1000 · kids=1");
   });
 });
 
@@ -460,225 +432,7 @@ describe("allow sudo switch", () => {
   });
 });
 
-// --- 3. allowed binaries ---------------------------------------------------------------------------------
-
-describe("allowed binaries", () => {
-  test("Save sends the canonical array (trim + dedupe) and applies the server record", async () => {
-    const { deps, updates, patches } = makeDeps();
-    const { container } = renderSection(
-      exclave({ sudo: sudoState({ allowedBins: ["uname"] }) }),
-      deps,
-    );
-
-    // A text input never carries line breaks (browsers and happy-dom both
-    // strip them), so the canonicalisation input is commas with messy spacing
-    // and duplicates.
-    type("#sudo-allowed-bins", "  uname , uname , dpkg, ls  ");
-    saveBins(container);
-    await settle();
-
-    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: ["uname", "dpkg", "ls"] } }]);
-    // Per-field patch: the owned fields plus the corruption repair, never the
-    // full `result.sudo` the server answered with.
-    expect(patches).toEqual([
-      { id: "ex_1", patch: { allowedBins: ["uname", "dpkg", "ls"], allowedBinsCorrupt: false } },
-    ]);
-
-    // lastSynced moved with the server truth: a no-change blur is a no-op.
-    blurBins(container);
-    await settle();
-    expect(updates).toHaveLength(1);
-  });
-
-  test("Enter saves just like the Save button", async () => {
-    const { deps, updates } = makeDeps();
-    const { container } = renderSection(
-      exclave({ sudo: sudoState({ allowedBins: ["uname"] }) }),
-      deps,
-    );
-
-    type("#sudo-allowed-bins", "dpkg");
-    interact(() => {
-      binsInput(container)?.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
-      );
-    });
-    await settle();
-
-    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: ["dpkg"] } }]);
-  });
-
-  test("a 400 keeps the draft for retry, patches nothing and shows the error", async () => {
-    const { deps, patches } = makeDeps({
-      updateExclaveSudo: async () => {
-        throw new ApiError("Allowed binaries invalid", 400);
-      },
-    });
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-
-    type("#sudo-allowed-bins", "dpkg, bad");
-    saveBins(container);
-    await settle();
-
-    expect(binsInput(container)?.value).toBe("dpkg, bad");
-    expect(patches).toEqual([]);
-    expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain(
-      "Allowed binaries invalid",
-    );
-  });
-
-  test("more than 64 entries blocks the request with a field error", async () => {
-    const { deps, updates } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-    await settle();
-
-    const many = Array.from({ length: 65 }, (_, index) => `bin${index}`).join(", ");
-    type("#sudo-allowed-bins", many);
-    saveBins(container);
-
-    expect(container.querySelector(".form-error")?.textContent).toContain("At most 64 entries.");
-    expect(updates).toEqual([]);
-  });
-
-  test("an entry over 128 characters blocks the request", async () => {
-    const { deps, updates } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-    await settle();
-
-    type("#sudo-allowed-bins", "a".repeat(129));
-    saveBins(container);
-
-    expect(container.querySelector(".form-error")?.textContent).toContain(
-      "Each entry must be at most 128 characters.",
-    );
-    expect(updates).toEqual([]);
-  });
-
-  test("an empty list warns deny-all and a wildcard warns about the cap", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(
-      exclave({ sudo: sudoState({ allowedBins: ["uname"] }) }),
-      deps,
-    );
-    await settle();
-
-    type("#sudo-allowed-bins", "");
-    expect(container.textContent).toContain("Empty = deny all.");
-
-    type("#sudo-allowed-bins", "*");
-    expect(container.textContent).toContain(
-      "Allow all binaries (still capped by host sudo-policy.json).",
-    );
-  });
-});
-
-// --- 3b. bins on a degraded gate -----------------------------------------------------------------------
-
-describe("bins on a degraded gate", () => {
-  test("an enabled gate keeps the bins visible and saveable without a ready executor", async () => {
-    const { deps, updates } = makeDeps();
-    const { container } = renderSection(
-      exclave({
-        sudo: sudoState({ enabled: true, posture: posture({ executor: NO_EXECUTOR }) }),
-      }),
-      deps,
-    );
-
-    // The gate is on, the posture degraded: the operator must still see the
-    // list and be able to fix it.
-    expect(binsInput(container)).not.toBeNull();
-
-    type("#sudo-allowed-bins", "dpkg");
-    saveBins(container);
-    await settle();
-
-    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: ["dpkg"] } }]);
-  });
-
-  test("a corrupt list is visible and repairable even when the posture cannot elevate", async () => {
-    const { deps, updates } = makeDeps();
-    const { container } = renderSection(
-      exclave({
-        sudo: sudoState({
-          enabled: false,
-          posture: posture({ executor: NO_EXECUTOR }),
-          allowedBins: [],
-          allowedBinsCorrupt: true,
-        }),
-      }),
-      deps,
-    );
-
-    expect(binsInput(container)).not.toBeNull();
-    expect(container.querySelector(".callout--warn")?.textContent).toContain(
-      "Stored allowed binaries list is corrupt.",
-    );
-
-    // Saving the (empty) list is the repair — no elevatable posture needed.
-    saveBins(container);
-    await settle();
-    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: [] } }]);
-  });
-});
-
-// --- 4. H19 focus guard ------------------------------------------------------------------------------------
-
-describe("H19 focus guard", () => {
-  test("a focused input keeps its draft when server truth arrives; blur saves when dirty", async () => {
-    const { deps, updates } = makeDeps();
-    const { container, setExclave } = renderSection(
-      exclave({ sudo: sudoState({ allowedBins: ["uname"] }) }),
-      deps,
-    );
-    await settle();
-
-    focusBins(container);
-    type("#sudo-allowed-bins", "uname, dpkg");
-
-    // A refresh/WS frame changes the stored bins while the operator is typing.
-    setExclave(exclave({ sudo: sudoState({ allowedBins: ["uname", "ls"] }) }));
-    expect(binsInput(container)?.value).toBe("uname, dpkg");
-
-    blurBins(container);
-    await settle();
-    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: ["uname", "dpkg"] } }]);
-  });
-
-  test("an unfocused input adopts the new server truth", async () => {
-    const { deps } = makeDeps();
-    const { container, setExclave } = renderSection(
-      exclave({ sudo: sudoState({ allowedBins: ["uname"] }) }),
-      deps,
-    );
-    await settle();
-
-    setExclave(exclave({ sudo: sudoState({ allowedBins: ["ls"] }) }));
-    expect(binsInput(container)?.value).toBe("ls");
-  });
-});
-
-// --- 5. corrupt bins -------------------------------------------------------------------------------------------
-
-describe("corrupt bins", () => {
-  test("warns, starts empty, and Save repairs with an empty list", async () => {
-    const { deps, updates } = makeDeps();
-    const { container } = renderSection(
-      exclave({ sudo: sudoState({ allowedBins: [], allowedBinsCorrupt: true }) }),
-      deps,
-    );
-
-    expect(container.querySelector(".callout--warn")?.textContent).toContain(
-      "Stored allowed binaries list is corrupt.",
-    );
-    expect(binsInput(container)?.value).toBe("");
-
-    saveBins(container);
-    await settle();
-    expect(updates).toEqual([{ id: "ex_1", patch: { allowedBins: [] } }]);
-  });
-});
-
-// --- 6. revoke & kill ---------------------------------------------------------------------------------------------
+// --- 3. revoke & kill ---------------------------------------------------------------------------------------------
 
 describe("revoke & kill", () => {
   test("the button only appears while sudo is enabled", async () => {
@@ -745,38 +499,12 @@ describe("revoke & kill", () => {
   });
 });
 
-// --- 7. kid mismatch ---------------------------------------------------------------------------------------------
-
-describe("host signing key mismatch", () => {
-  test("warns when the executor does not pin the active kid", async () => {
-    const { deps } = makeDeps({
-      fetchSudoSigningKeys: async () =>
-        signingKeys({
-          active: { kid: "other_kid", alg: "ed25519", pubPem: "PUB", spkiSha256: "S" },
-        }),
-    });
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-    await settle();
-
-    // A stale pin auto-expands Host setup: the warning is never hidden behind
-    // a collapsed disclosure.
-    expect(container.querySelector(".sudo-setup .callout--warn")?.textContent).toContain(
-      "does not pin the Hub's active signing key (other_kid)",
-    );
-  });
-
-  test("stays quiet when the kid matches", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-    await settle();
-
-    expect(container.querySelector(".sudo-setup .callout--warn")).toBeNull();
-  });
-});
-
-// --- 8. host setup ------------------------------------------------------------------------------------------------
+// --- 4. host setup: the one prefilled command ---------------------------------------------------------------------
 
 describe("host setup", () => {
+  const noExecRecord = (): ExclaveRecord =>
+    exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) });
+
   test("is collapsed for a ready executor and open for a missing one", async () => {
     const { deps } = makeDeps();
     const active = renderSection(exclave({ sudo: sudoState() }), deps);
@@ -786,10 +514,7 @@ describe("host setup", () => {
     ).toBe("false");
     expect(active.container.querySelector("#sudo-host-setup")).toBeNull();
 
-    const noExec = renderSection(
-      exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) }),
-      deps,
-    );
+    const noExec = renderSection(noExecRecord(), deps);
     await settle();
     expect(
       noExec.container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded"),
@@ -797,68 +522,71 @@ describe("host setup", () => {
     expect(noExec.container.querySelector("#sudo-host-setup")).not.toBeNull();
   });
 
-  test("renders the unit, keys, executor and policy snippets", async () => {
-    const { deps } = makeDeps();
-    const { container } = renderSection(exclave({ sudo: sudoState() }), deps);
-
-    click(".sudo-setup-toggle", container);
+  test("prefills the one command with the posture agent uid and a minted token", async () => {
+    const { deps, mints, mintTokens } = makeDeps();
+    const { container } = renderSection(noExecRecord(), deps);
     await settle();
 
-    const setup = container.querySelector("#sudo-host-setup")?.textContent ?? "";
-    expect(setup).toContain(EXECD_UNIT_PATH);
-    expect(setup).toContain("Description=Muzzle Host Root Executor");
-    expect(setup).toContain('"kid": "a1b2c3d4e5f60708"'); // grantKeysJson
-    expect(setup).toContain("/run/muzzle/exec.sock"); // executor.json example
-    expect(setup).toContain("systemctl-app"); // sudo-policy.json example
-    expect(setup).toContain("Replace ex_a1b2c3d4 with this exclave's id (ex_1).");
+    // Rendering the open block mints a token for the exclave's target.
+    expect(mints()).toBe(1);
+    expect(mintTokens()[0]).toBe("exd_1");
+    const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
+    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token exd_1");
+    // The old multi-file setup snippets are gone.
+    expect(container.querySelector("#sudo-host-setup")?.textContent ?? "").not.toContain(
+      "grant-keys.json",
+    );
   });
 
-  test("a failed key fetch degrades to a placeholder instead of crashing", async () => {
-    const { deps } = makeDeps({
-      fetchSudoSigningKeys: async () => {
-        throw new ApiError("no keys", 500);
-      },
-    });
+  test("prefills <uid> when the posture carries no agent uid", async () => {
+    const { deps } = makeDeps();
     const { container } = renderSection(
-      exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) }),
+      exclave({ sudo: sudoState({ posture: posture({ agentUid: null, executor: NO_EXECUTOR }) }) }),
       deps,
     );
     await settle();
 
-    expect(container.querySelector("#sudo-host-setup")?.textContent).toContain(
-      "# Could not load Hub signing keys",
-    );
+    const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
+    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token exd_1");
   });
-});
 
-// --- 9. copy -------------------------------------------------------------------------------------------------------
-
-describe("snippet copy", () => {
-  const noExecRecord = (): ExclaveRecord =>
-    exclave({ sudo: sudoState({ posture: posture({ executor: NO_EXECUTOR }) }) });
-
-  function clickFirstCopy(scope: ParentNode): HTMLButtonElement | null {
-    const button = scope.querySelector<HTMLButtonElement>(".sudo-snippet button");
-    interact(() => {
-      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  test("a failed mint shows the command with a placeholder and the server error", async () => {
+    const { deps } = makeDeps({
+      mintExecdDownloadToken: async () => {
+        throw new ApiError("no token", 500);
+      },
     });
-    return button;
-  }
+    const { container } = renderSection(noExecRecord(), deps);
+    await settle();
 
-  test("a successful clipboard write flips the button to Copied", async () => {
+    const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
+    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>");
+    expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain("no token");
+  });
+
+  test("copying re-mints a fresh single-use token and copies that command", async () => {
     const written: string[] = [];
     Object.defineProperty(globalThis.navigator, "clipboard", {
       value: { writeText: async (text: string) => void written.push(text) },
       configurable: true,
     });
-    const { deps } = makeDeps();
+    const { deps, mints, mintTokens } = makeDeps();
     const { container } = renderSection(noExecRecord(), deps);
+    await settle();
+    expect(mints()).toBe(1);
 
-    const button = clickFirstCopy(container);
+    const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
+    interact(() => {
+      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
     await settle();
 
+    // The copy re-minted: the clipboard carries the fresh token, not the
+    // one shown before the click.
+    expect(mints()).toBe(2);
+    expect(mintTokens()[1]).toBe("exd_2");
+    expect(written).toEqual(["sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token exd_2"]);
     expect(button?.textContent).toBe("Copied");
-    expect(written).toHaveLength(1);
   });
 
   test("a rejected clipboard falls back to execCommand and still succeeds", async () => {
@@ -870,13 +598,16 @@ describe("snippet copy", () => {
     const { deps } = makeDeps();
     const { container } = renderSection(noExecRecord(), deps);
 
-    const button = clickFirstCopy(container);
+    const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
+    interact(() => {
+      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
     await settle();
 
     expect(button?.textContent).toBe("Copied");
   });
 
-  test("when both paths fail the button offers the manual escape", async () => {
+  test("when both clipboard paths fail the button offers the manual escape", async () => {
     Object.defineProperty(globalThis.navigator, "clipboard", {
       value: { writeText: async () => Promise.reject(new Error("denied")) },
       configurable: true,
@@ -885,14 +616,17 @@ describe("snippet copy", () => {
     const { deps } = makeDeps();
     const { container } = renderSection(noExecRecord(), deps);
 
-    const button = clickFirstCopy(container);
+    const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
+    interact(() => {
+      button?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
     await settle();
 
     expect(button?.textContent).toBe("Copy failed — select manually");
   });
 });
 
-// --- 10. 404 --------------------------------------------------------------------------------------------------------
+// --- 5. 404 --------------------------------------------------------------------------------------------------------
 
 describe("gone exclave", () => {
   test("a 404 says the exclave no longer exists and disables the controls", async () => {

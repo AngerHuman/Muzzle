@@ -52,6 +52,7 @@ import { registerStatsRoutes } from "./features/stats";
 import {
   createExpiryCoordinator,
   createSudoOpsHandler,
+  ExecdDistribution,
   ensureSudoSigningKeys,
   isExclaveSudoReady,
   onExclaveRevoked,
@@ -497,7 +498,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
   });
 
-  registerSudoRoutes(router, { db, auth, config, sudo: sudoDeps, presence: hub });
+  // Execd distribution shares the exclave build queue: a ~90 MiB execd
+  // compile must not run next to two exclave builds unthrottled.
+  const execdDist = new ExecdDistribution({ config, buildQueue });
+  registerSudoRoutes(router, { db, auth, config, sudo: sudoDeps, execdDist, presence: hub });
 
   const stopFlag = { stopped: false };
 

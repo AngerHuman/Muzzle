@@ -20,8 +20,10 @@ import type {
 export const SUDO_REQUESTS_RETENTION_DAYS = 30;
 const SUDO_REQUESTS_RETENTION_MS = SUDO_REQUESTS_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
+// `sudo_allowed_bins` is deliberately not selected: the legacy column stays
+// in the schema but v2 is allow-all, so the gate never reads a bin scope.
 const EXCLAVE_SUDO_SELECT = `
-  SELECT id, sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at,
+  SELECT id, sudo_enabled, sudo_policy, sudo_lease_expires_at,
          last_posture_json, last_posture_at, last_seen_at, revoked_at
   FROM exclaves
 `;
@@ -57,15 +59,15 @@ export function listSudoEnabledExclaveRows(db: Database): ExclaveSudoRow[] {
 /** One patchable sudo-gate column; a field absent from the patch stays as is. */
 export interface SudoPolicyPatch {
   enabled?: boolean;
-  allowedBins?: string[];
   policy?: SudoPolicy;
 }
 
 /**
- * Applies a partial policy patch: `allowedBins` is stored as JSON (`[]`
- * denies all, `"*"` allows any), the rest are scalar columns. An empty patch
+ * Applies a partial policy patch to the scalar gate columns. An empty patch
  * is a no-op, and so is an unknown exclave — UPDATE matching zero rows is not
  * an error here; the service pre-checks existence and answers 404 itself.
+ * The legacy `sudo_allowed_bins` column is never written anymore (v2 is
+ * allow-all); it stays nullable in the schema for compatibility.
  */
 export function updateSudoPolicy(db: Database, exclaveId: string, patch: SudoPolicyPatch): void {
   const sets: string[] = [];
@@ -77,10 +79,6 @@ export function updateSudoPolicy(db: Database, exclaveId: string, patch: SudoPol
   if (patch.policy !== undefined) {
     sets.push("sudo_policy = ?");
     values.push(patch.policy);
-  }
-  if (patch.allowedBins !== undefined) {
-    sets.push("sudo_allowed_bins = ?");
-    values.push(JSON.stringify(patch.allowedBins));
   }
   if (sets.length === 0) return;
   values.push(exclaveId);
