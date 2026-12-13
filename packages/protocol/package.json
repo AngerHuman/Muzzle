@@ -10,7 +10,8 @@
     "./admin": "./src/admin.ts",
     "./sudo": "./src/sudo.ts",
     "./execd": "./src/execd.ts",
-    "./daemon-unit": "./src/daemon-unit.ts"
+    "./daemon-unit": "./src/daemon-unit.ts",
+    "./host-state": "./src/host-state.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

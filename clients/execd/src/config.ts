@@ -1,16 +1,28 @@
 import { createHash, createPublicKey, type KeyObject } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
+import { type HostState, validateHostState } from "@muzzle/protocol/host-state";
 import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 
 /**
- * Loading of the two root-owned files `muzzle-execd` cannot boot without:
- * `executor.json` (host identity, socket, resource ceilings) and
- * `grant-keys.json` (the pinned grant-signing public keys). Both are
- * validated by hand — no schema library — because every violation is a
- * startup failure the operator must read in journald: each error names the
- * file and the field that broke the contract.
+ * The two root-owned inputs of `muzzle-execd` and the compiled-in ceilings it
+ * enforces:
  *
- * The file rule (`readRootOwnedConfigFile`) is shared with `policy.ts`: the
+ * - `host.json` (`loadHostState`) — the single host state file: `hostId` plus
+ *   the `allowedUids` / `allowedExclaves` allow lists. Its shape and validator
+ *   live in `@muzzle/protocol/host-state` because the installer in
+ *   `clients/basic` writes the very same file: writer and reader cannot drift.
+ * - `grant-keys.json` (`loadGrantKeys`) — the pinned grant-signing public keys.
+ * - `EXECD_DEFAULTS` — every resource/time ceiling. There is no config file for
+ *   them any more: the allow-all gate has no policy to parse, so the ceilings
+ *   are compiled in and a host cannot be talked into widening them. Tests
+ *   override them through `ExecdRuntimeConfig` literals.
+ *
+ * Both files are validated by hand — no schema library — because every
+ * violation is a startup failure the operator must read in journald: each
+ * error names the file and the field that broke the contract.
+ *
+ * The file rule (`readRootOwnedConfigFile`) is the one from the policy era: the
  * file is opened `O_NOFOLLOW` and checked through the read descriptor —
  * regular file, root-owned, not group/world writable. Unit tests run as a
  * non-root user and cannot produce root-owned files, so the ownership half is
@@ -26,51 +38,77 @@ export class ExecdStartupError extends Error {
 }
 
 /**
- * Shared by both loaders and `policy.ts`. `true` (the default — production)
- * enforces root ownership and the no-group/world-write bits; `false` exists
- * only for unit tests under a non-root user. The regular-file check always
- * applies.
+ * `true` (the default — production) enforces root ownership and the
+ * no-group/world-write bits; `false` exists only for unit tests under a
+ * non-root user. The regular-file check always applies.
  */
 export interface ConfigLoadOptions {
   enforcePermissions?: boolean;
 }
 
-/** `hostId`: operator-generated identity, pinned in every exclave posture. */
-const HOST_ID_RE = /^[A-Za-z0-9_.-]{8,128}$/;
-
 /** `kid`: first 16 hex chars of `sha256(spkiDer)`, lowercase. */
 const KID_RE = /^[0-9a-f]{16}$/;
 
-const MAX_PATH_LENGTH = 1024;
-
-// --- defaults for the optional executor.json knobs ------------------------------------
-//
-// The core ceilings have no defaults (a missing one is an operator decision),
-// but these three were added after the v1 config froze: an existing
-// `executor.json` must keep loading, so the loader fills them in. Exported so
-// `runner.ts` resolves the same values for config literals built in tests.
-
-/** Default `TasksMax` for a systemd scope when `executor.json` omits it. */
-export const DEFAULT_MAX_TASKS_PER_EXEC = 256;
-
-/** Default per-scope memory ceiling (512 MiB) when `executor.json` omits it. */
-export const DEFAULT_MAX_MEMORY_BYTES_PER_EXEC = 512 * 1024 * 1024;
-
-/** Root profiles demand a systemd scope unless the operator opts out. */
-export const DEFAULT_REQUIRE_SYSTEMD_SCOPE_FOR_ROOT = true;
+// --- the compiled-in runtime ceilings -------------------------------------------------
 
 /**
- * Default global cap on concurrently served UDS connections (F23). The MCP
- * side admits 32 concurrent `tools/call`s and every op opens its own
- * connection (plus the cancel side channel), so the default keeps headroom
- * over `32 × 2`; a saturated daemon answers `executor_busy` instead of
- * dropping the socket silently. Exported so `server.ts` resolves the same
- * value for config literals built in tests.
+ * Everything the executor no longer reads from a file. `socketPath`/`jtiDbPath`
+ * are the systemd unit's paths (`RuntimeDirectory=muzzle`, `StateDirectory=
+ * muzzle-execd`); the limits are the v1 defaults the policy era exported per
+ * knob, now one frozen object with no override path on a real host. A test
+ * builds an `ExecdRuntimeConfig` literal instead of editing the file.
  */
-export const DEFAULT_MAX_CONNECTIONS = 128;
+export interface ExecdRuntimeConfig {
+  /** UDS the executor listens on (`--socket` overrides it at the CLI). */
+  socketPath: string;
+  /** Group that owns the socket (`0660`), i.e. who can connect at all. */
+  socketGroup: string;
+  /** `jti.db`: the replay ledger; survives restarts on purpose. */
+  jtiDbPath: string;
+  /** Ceiling on a signed grant's `exp - iat`. */
+  maxGrantTtlSec: number;
+  /** Tolerated `iat` clock skew into the future. */
+  clockSkewSec: number;
+  /** Global concurrent exec slots. */
+  maxConcurrentExecs: number;
+  /** Concurrent exec slots per caller uid (`<= maxConcurrentExecs`). */
+  maxConcurrentPerUid: number;
+  /** Global cap on concurrently served UDS connections. */
+  maxConnections: number;
+  /** Ceiling on a grant's `timeoutMs`. */
+  maxTimeoutMs: number;
+  /** Ceiling on a grant's `maxOutputBytes`. */
+  maxOutputBytes: number;
+  /** Run every exec inside `systemd-run --scope` when a real systemd is present. */
+  useSystemdScope: boolean;
+  /** `TasksMax` for every systemd scope. */
+  maxTasksPerExec: number;
+  /** `MemoryMax` for every systemd scope (bytes). */
+  maxMemoryBytesPerExec: number;
+  /** Fail closed instead of demoting when a root run has no scope available. */
+  requireSystemdScopeForRoot: boolean;
+}
+
+/** The one source of the compiled-in ceilings (`maxConcurrentPerUid <= maxConcurrentExecs`). */
+export const EXECD_DEFAULTS: ExecdRuntimeConfig = {
+  socketPath: DEFAULT_EXECD_SOCKET_PATH,
+  socketGroup: "muzzle-sudo",
+  jtiDbPath: "/var/lib/muzzle-execd/jti.db",
+  maxGrantTtlSec: 60,
+  clockSkewSec: 5,
+  maxConcurrentExecs: 2,
+  maxConcurrentPerUid: 2,
+  maxConnections: 128,
+  maxTimeoutMs: 600_000,
+  maxOutputBytes: 1_048_576,
+  useSystemdScope: true,
+  maxTasksPerExec: 256,
+  maxMemoryBytesPerExec: 512 * 1024 * 1024,
+  requireSystemdScopeForRoot: true,
+};
 
 /**
- * The rule every `/etc/muzzle/` file must satisfy, applied through the open
+ * The rule every root-owned file must satisfy, applied through the open
  * descriptor (F09): `openSync(O_RDONLY | O_NOFOLLOW)` — the kernel refuses a
  * symlinked final component instead of a `lstatSync` that a swap could sneak
  * between — then `fstatSync(fd)` checks the file type, ownership and write
@@ -144,8 +182,8 @@ function requireVersionOne(record: Record<string, unknown>, path: string): void 
 
 /**
  * One string field. `where` is the message locator — the file path plus the
- * field name for the flat `executor.json`, or the indexed entry path for
- * `grant-keys.json` — so every error names where the value was expected.
+ * field name for a flat file, or the indexed entry path for `grant-keys.json` —
+ * so every error names where the value was expected.
  */
 function requireString(
   value: unknown,
@@ -159,195 +197,23 @@ function requireString(
   return value;
 }
 
-function requireInt(
-  record: Record<string, unknown>,
-  path: string,
-  field: string,
-  min: number,
-  max: number,
-): number {
-  const value = record[field];
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw new ExecdStartupError(
-      `[muzzle-execd] ${path}: ${field} must be a whole number between ${min} and ${max}.`,
-    );
-  }
-  return value;
-}
-
-function requireBoolean(record: Record<string, unknown>, path: string, field: string): boolean {
-  const value = record[field];
-  if (typeof value !== "boolean") {
-    throw new ExecdStartupError(`[muzzle-execd] ${path}: ${field} must be a boolean.`);
-  }
-  return value;
-}
-
-// --- executor.json -----------------------------------------------------------------
-
-/** One validated `executor.json` — everything the server needs to boot. */
-export interface ExecdConfig {
-  v: 1;
-  hostId: string;
-  socketPath: string;
-  socketGroup: string;
-  jtiDbPath: string;
-  allowedUids: number[];
-  maxGrantTtlSec: number;
-  clockSkewSec: number;
-  maxConcurrentExecs: number;
-  maxConcurrentPerUid: number;
-  /**
-   * Global cap on concurrently served UDS connections; default
-   * `DEFAULT_MAX_CONNECTIONS` (128, F23). An over-cap peer is answered with
-   * `executor_busy` instead of being dropped silently.
-   */
-  maxConnections?: number;
-  maxTimeoutMs: number;
-  maxOutputBytes: number;
-  useSystemdScope: boolean;
-  /**
-   * `TasksMax` for every systemd scope. Default 256, range 16..4096; the
-   * loader always fills a value in, so the runner can read it unconditionally.
-   */
-  maxTasksPerExec?: number;
-  /**
-   * `MemoryMax` for every systemd scope. Default 512 MiB, range 64 MiB..16 GiB.
-   */
-  maxMemoryBytesPerExec?: number;
-  /**
-   * Fail-closed switch: a `runAsUid: 0` profile refuses (`exec_failed`,
-   * `scope_required`) when no systemd scope is available. Default true.
-   */
-  requireSystemdScopeForRoot?: boolean;
-}
+// --- host.json -----------------------------------------------------------------------
 
 /**
- * The SO_PEERCRED uids the socket accepts. Non-empty, unique, whole numbers
- * `>= 1`: uid 0 is the executor itself and never a caller, so a `0` in the
- * list is a configuration mistake rather than a privilege grant.
+ * Loads and validates `/var/lib/muzzle-execd/host.json` through the shared
+ * `@muzzle/protocol/host-state` validator, so the installer that writes the
+ * file and the daemon that reads it agree on every field. A broken file is a
+ * startup failure, never a silent deny-all: an executor that boots with an
+ * empty `allowedUids` looks healthy in `systemctl status` while refusing every
+ * agent, which is worse than a loud refusal to start.
  */
-function requireAllowedUids(record: Record<string, unknown>, path: string): number[] {
-  const value = record.allowedUids;
-  if (!Array.isArray(value) || value.length === 0) {
-    throw new ExecdStartupError(`[muzzle-execd] ${path}: allowedUids must be a non-empty array.`);
-  }
-  const uids: number[] = [];
-  const seen = new Set<number>();
-  for (const entry of value as unknown[]) {
-    if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry < 1) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: allowedUids entries must be whole numbers >= 1 ` +
-          `(uid 0 is the executor, never a caller).`,
-      );
-    }
-    if (seen.has(entry)) {
-      throw new ExecdStartupError(
-        `[muzzle-execd] ${path}: allowedUids contains the duplicate uid ${entry}.`,
-      );
-    }
-    seen.add(entry);
-    uids.push(entry);
-  }
-  return uids;
-}
-
-/**
- * Loads and validates `/etc/muzzle/executor.json`. The core fields are all
- * required — a missing ceiling is a decision the operator must make, not one
- * the daemon takes silently; the optional knobs (`maxConnections`,
- * `maxTasksPerExec`, `maxMemoryBytesPerExec`, `requireSystemdScopeForRoot`)
- * fall back to the exported defaults when absent and are range-checked when
- * present. The cross-field ceiling `maxConcurrentPerUid <= maxConcurrentExecs`
- * is checked after the ranges, since both values have to exist for it to mean
- * anything. Unknown fields are ignored, so a future schema can add keys without
- * breaking an older binary — and a removed key (the deprecated
- * `defaultTimeoutMs`) keeps loading old configs as a no-op.
- */
-export function loadExecutorConfig(path: string, options?: ConfigLoadOptions): ExecdConfig {
+export function loadHostState(path: string, options?: ConfigLoadOptions): HostState {
   const record = readConfigObject(path, options);
-  requireVersionOne(record, path);
-
-  const hostId = requireString(
-    record.hostId,
-    `${path}: hostId`,
-    '8..128 chars of letters, digits, ".", "_" or "-"',
-    (value) => HOST_ID_RE.test(value),
-  );
-  const socketPath = requireString(
-    record.socketPath,
-    `${path}: socketPath`,
-    `an absolute path of at most ${MAX_PATH_LENGTH} chars`,
-    (value) => value.startsWith("/") && value.length <= MAX_PATH_LENGTH,
-  );
-  const socketGroup = requireString(
-    record.socketGroup,
-    `${path}: socketGroup`,
-    "a non-empty string",
-    (value) => value.length > 0,
-  );
-  const jtiDbPath = requireString(
-    record.jtiDbPath,
-    `${path}: jtiDbPath`,
-    "an absolute path",
-    (value) => value.startsWith("/"),
-  );
-  const allowedUids = requireAllowedUids(record, path);
-  const maxGrantTtlSec = requireInt(record, path, "maxGrantTtlSec", 5, 60);
-  const clockSkewSec = requireInt(record, path, "clockSkewSec", 0, 60);
-  const maxConcurrentExecs = requireInt(record, path, "maxConcurrentExecs", 1, 64);
-  const maxConcurrentPerUid = requireInt(record, path, "maxConcurrentPerUid", 1, 64);
-  const maxConnections =
-    record.maxConnections === undefined
-      ? DEFAULT_MAX_CONNECTIONS
-      : requireInt(record, path, "maxConnections", 1, 1_024);
-  const maxTimeoutMs = requireInt(record, path, "maxTimeoutMs", 1_000, 600_000);
-  const maxOutputBytes = requireInt(record, path, "maxOutputBytes", 1_024, 1_048_576);
-  const useSystemdScope = requireBoolean(record, path, "useSystemdScope");
-  const maxTasksPerExec =
-    record.maxTasksPerExec === undefined
-      ? DEFAULT_MAX_TASKS_PER_EXEC
-      : requireInt(record, path, "maxTasksPerExec", 16, 4_096);
-  const maxMemoryBytesPerExec =
-    record.maxMemoryBytesPerExec === undefined
-      ? DEFAULT_MAX_MEMORY_BYTES_PER_EXEC
-      : requireInt(
-          record,
-          path,
-          "maxMemoryBytesPerExec",
-          64 * 1024 * 1024,
-          16 * 1024 * 1024 * 1024,
-        );
-  const requireSystemdScopeForRoot =
-    record.requireSystemdScopeForRoot === undefined
-      ? DEFAULT_REQUIRE_SYSTEMD_SCOPE_FOR_ROOT
-      : requireBoolean(record, path, "requireSystemdScopeForRoot");
-
-  if (maxConcurrentPerUid > maxConcurrentExecs) {
-    throw new ExecdStartupError(
-      `[muzzle-execd] ${path}: maxConcurrentPerUid (${maxConcurrentPerUid}) must not exceed ` +
-        `maxConcurrentExecs (${maxConcurrentExecs}).`,
-    );
+  const result = validateHostState(record);
+  if (!result.ok) {
+    throw new ExecdStartupError(`[muzzle-execd] ${result.message}`);
   }
-  return {
-    v: 1,
-    hostId,
-    socketPath,
-    socketGroup,
-    jtiDbPath,
-    allowedUids,
-    maxGrantTtlSec,
-    clockSkewSec,
-    maxConcurrentExecs,
-    maxConcurrentPerUid,
-    maxConnections,
-    maxTimeoutMs,
-    maxOutputBytes,
-    useSystemdScope,
-    maxTasksPerExec,
-    maxMemoryBytesPerExec,
-    requireSystemdScopeForRoot,
-  };
+  return result.state;
 }
 
 // --- grant-keys.json -----------------------------------------------------------------

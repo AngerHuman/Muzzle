@@ -9,6 +9,16 @@ import { parseServerCertPins } from "@muzzle/protocol/x509";
  */
 export interface Config {
   baseUrl: string;
+  /**
+   * The exclave id this binary was built for (`MUZZLE_EMBED_EXCLAVE_ID`).
+   *
+   * Not needed to serve MCP calls — the mTLS certificate carries the identity —
+   * but `sudo ./muzzle-mcp --sudo-gate` needs it to name itself in
+   * `/opt/muzzle/agents/<exclaveId>/` and in `host.json`'s `allowedExclaves`.
+   * Empty when the binary was built without it; the installer refuses rather
+   * than guessing.
+   */
+  exclaveId: string;
   /** Exclave mTLS TCP port (muzzle-tcp-v1). */
   tcpPort: number;
   /** Self-signed client certificate (PEM), embedded at build time. */
@@ -25,6 +35,7 @@ export interface Config {
 
 export interface ConfigInput {
   baseUrl?: string;
+  exclaveId?: string;
   tcpPort?: number;
   clientCert?: string;
   clientKey?: string;
@@ -106,5 +117,23 @@ export function getConfig(input: ConfigInput = {}): Config {
   const execdSocketPath =
     input.execdSocketPath ?? (execdSocketFromEnv ? execdSocketFromEnv : DEFAULT_EXECD_SOCKET_PATH);
 
-  return { baseUrl, tcpPort, clientCert, clientKey, serverCert, serverCerts, execdSocketPath };
+  // Trimmed like the socket path: an empty-after-trim build variable reads as
+  // "not embedded" instead of pointing at `/opt/muzzle/agents//`.
+  const exclaveId = (
+    input.exclaveId ??
+    process.env.MUZZLE_EMBED_EXCLAVE_ID ??
+    process.env.EXCLAVE_ID ??
+    ""
+  ).trim();
+
+  return {
+    baseUrl,
+    exclaveId,
+    tcpPort,
+    clientCert,
+    clientKey,
+    serverCert,
+    serverCerts,
+    execdSocketPath,
+  };
 }

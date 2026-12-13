@@ -16,20 +16,17 @@ import { createExecdClient, ExecdError, ExecdUnavailableError } from "./client";
 
 const PROBE_RESULT: ExecdProbeResult = {
   available: true,
-  version: "1.0.0",
+  version: "2.0.0",
   os: "linux",
   arch: "x64",
   hostId: "host_test_0001",
-  policyHash: "a".repeat(64),
   pinnedGrantKids: ["kid-1"],
   callerUid: 1000,
-  profiles: ["systemctl-app"],
 };
 
 const PREPARE_RESULT: ExecdPrepareResult = {
   hostId: "host_test_0001",
   callerUid: 1000,
-  profile: "systemctl-app",
   command: "systemctl",
   execPath: "/usr/bin/systemctl",
   binarySha256: "ab".repeat(32),
@@ -202,7 +199,6 @@ describe("createExecdClient", () => {
       command: "systemctl",
       args: ["restart", "--", "nginx.service"],
       cwd: "/etc",
-      profile: "systemctl-app",
     });
     expect(result).toEqual(PREPARE_RESULT);
 
@@ -217,7 +213,6 @@ describe("createExecdClient", () => {
           command: "systemctl",
           args: ["restart", "--", "nginx.service"],
           cwd: "/etc",
-          profile: "systemctl-app",
         },
         connection: 0,
       },
@@ -441,8 +436,10 @@ describe("createExecdClient", () => {
   });
 
   test("an executor with a different protocol major reads as unavailable", async () => {
+    // A v1 daemon is the real-world case: it answers a different contract, so
+    // the posture reports "no executor" instead of half-trusting it.
     const execd = await startFakeExecd((request, socket) => {
-      socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "2.0.0" }));
+      socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "1.0.0" }));
     });
     const client = createExecdClient({ socketPath: execd.socketPath });
     expect(await client.probe()).toBeNull();
@@ -452,7 +449,7 @@ describe("createExecdClient", () => {
   test("a probe-visible version skew fails the next op with execd_protocol_mismatch (F17)", async () => {
     const execd = await startFakeExecd((request, socket) => {
       if (request.op === "probe") {
-        socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "2.5.0" }));
+        socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "3.1.0" }));
       } else {
         socket.write(okFrame(request.id, PREPARE_RESULT));
       }
@@ -463,17 +460,21 @@ describe("createExecdClient", () => {
     expect(await client.probe()).toBeNull();
 
     // …but the op path now names the mismatch with both versions instead of
-    // drifting into a bare malformed_response.
+    // drifting into a bare malformed_response: a terminal `protocol_mismatch`
+    // `ExecdError`, which the sudo tool reports as "upgrade the host".
     let rejected: unknown;
     try {
       await client.prepare({ command: "true" });
     } catch (error) {
       rejected = error;
     }
-    expect(rejected).toBeInstanceOf(Error);
-    expect((rejected as Error).message).toBe(
-      "muzzle: execd: execd_protocol_mismatch: daemon speaks 2.5.0, client requires 1.0.0",
-    );
+    expect(rejected).toBeInstanceOf(ExecdError);
+    const mismatch = rejected as ExecdError;
+    expect(mismatch.code).toBe("protocol_mismatch");
+    expect(mismatch.retryable).toBe(false);
+    expect(mismatch.details).toEqual({ daemonVersion: "3.1.0", clientVersion: "2.0.0" });
+    expect(mismatch.message).toContain("daemon speaks 3.1.0");
+    expect(mismatch.message).toContain("client requires 2.0.0");
     // The mismatch is caught before any op frame rides the wire.
     expect(execd.requests.every((request) => request.op === "probe")).toBe(true);
     await execd.close();
