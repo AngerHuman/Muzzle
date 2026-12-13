@@ -1,6 +1,11 @@
 # Sudo Gate v2 — План Фазы 2 (Host Root Executor `clients/execd/`)
 
-> **Status (на базе `main@6ba1e13`):** sudo и `clients/execd/` **не реализованы**. В `main@6ba1e13` `Ready.sudoEnabled` захардкожен в `false` (`server/src/features/hub/ports-v2.ts:324`), `Attest.posture` игнорируется (`:310-318`), `onEventAck` не подключён (`:395`), `Event.build` и `sudo.*` отсутствуют (`packages/protocol/src/vocabulary.ts:45`). Этот документ описывает **план Фазы 2**, которая выполняется **после Фазы 0** (`docs/design/sudo-phase-0.md`) и **Фазы 1** (`docs/design/sudo-phase-1.md`, контракты `@muzzle/protocol/sudo`). Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (исторический план).** `clients/execd/` и sudo-гейт
+> shipped в `feat/sudo-gate-v2`; `Ready.sudoEnabled`, `Attest.posture` и `sudo.*` подключены;
+> `onEventAck` остаётся опциональным и в `app.ts` не подключён. Ниже — план Фазы 2; текущий контракт —
+> `docs/ops/sudo-execd.md`, `docs/design/sudo-gate.md` и
+> `packages/protocol/src/execd.ts`. Нормативный транспортный контракт —
+> `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фаза 0 + Фаза 1 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  

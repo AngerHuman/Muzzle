@@ -1,6 +1,12 @@
 # Sudo Gate v2 — План Фазы 1 (Серверный срез `features/sudo`, подпись грантов, миграция БД)
 
-> **Status (на базе `main@6ba1e13`):** sudo на сервере **не реализован**. В `main@6ba1e13` `Ready.sudoEnabled` захардкожен в `false` (`server/src/features/hub/ports-v2.ts:324`), `Attest.posture` игнорируется (`:310-318`), `onEventAck` не подключён (`:395`), `Event.build` сервером не вызывается, методов `sudo.*` нет в `OPS_METHOD_NAMES` (`packages/protocol/src/vocabulary.ts:45`). Этот документ описывает **план Фазы 1**, которая выполняется **строго после Фазы 0** (`docs/design/sudo-phase-0.md`). Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (исторический план).** Серверный срез sudo, подпись
+> грантов, миграции и REST-роуты shipped в `feat/sudo-gate-v2`;
+> `Ready.sudoEnabled` вычисляется, `Attest.posture` сохраняется;
+> `onEventAck` остаётся опциональным и в `app.ts` не подключён; `sudo.*` есть в `OPS_METHOD_NAMES`. Ниже — план Фазы 1; текущий
+> контракт — `server/README.md`, `docs/design/sudo-gate.md` и
+> `packages/protocol/src/*`. Нормативный транспортный контракт —
+> `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + завершённая Фаза 0 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  
@@ -10,10 +16,10 @@
 
 ## 0. Ограничения из docs-audit (2026-12), влияющие на Фазу 1
 
-1. **Никаких ссылок и допущений из `docs/protocol-v1.md`:** только v2 wire (`MZ2\0`, `docs/design/muzzle-tunnel.md`, `packages/wire/src/*`). Фреймов `0x08`/`0x09`/`0x0a` из старого `5b0672f` нет — используются `Attest.posture` (`0x03`), `Ready.sudoEnabled` (`0x04`), `Op`/`OpResult`/`ErrorMessage` (`0x10..0x12`), `Event`/`EventAck` (`0x20..0x21`).
+1. **Никаких ссылок и допущений из `docs/archive/protocol-v1.md`:** только v2 wire (`MZ2\0`, `docs/design/muzzle-tunnel.md`, `packages/wire/src/*`). Фреймов `0x08`/`0x09`/`0x0a` из старого `5b0672f` нет — используются `Attest.posture` (`0x03`), `Ready.sudoEnabled` (`0x04`), `Op`/`OpResult`/`ErrorMessage` (`0x10..0x12`), `Event`/`EventAck` (`0x20..0x21`).
 2. **Лимиты кадров и доставка гранта:**
    - Глобальный wire-кап 512 KiB, `Op`/`OpResult` — **128 KiB** (`OP_FRAME_MAX_BYTES`, `packages/wire/src/messages/ops.ts:24`), `Event` — **8 KiB** (`packages/wire/src/messages/events.ts:8`).
-   - Подписанный grant (`{ payloadB64, sigB64 }`) возвращается **только в `OpResult`** (`sudo.request` и `sudo.status`), **никогда в `Event`**. `Event` несёт только компактные nudge-пейлоады (`sudo.revoke` в v1; `sudo.decision` — в TODO).
+   - Подписанный grant (`{ payloadB64, sigB64 }`) возвращается **только в `OpResult`** (`sudo.request` и `sudo.status`), **никогда в `Event`**. `Event` несёт только компактные nudge-пейлоады (`sudo.revoke`/`sudo.state` в v1; nudge решения — в TODO `approve`).
 3. **`ErrorMessage.retryable` обязателен** (`packages/wire/src/messages/ops.ts:90-91`): каждый sudo-код обязан иметь явный флаг `retryable` в `ports-v2.ts` (`RETRYABLE_OP_ERRORS`, `server/src/features/hub/ports-v2.ts:70-77`), а `overloaded` (`retryable: true`, `packages/tunnel/src/hub.ts:670-672`) учитывается в матрице ошибок.
 4. **Close-коды не изобретаем:** единственный источник — `packages/wire/src/close.ts:12-24`. Sudo ops **никогда не закрывают сокет**; отзыв всего эксклава использует существующий `4403 revoked`, дубликат сессии — `4409 session_conflict` со структурным `retryAfterMs` (`packages/tunnel/src/hub.ts:439`).
 5. **`Op.deadlineMs` — клиентский:** сервер не исполняет дедлайн по `Op.deadlineMs` (`clients/basic/src/api/tcp.ts:22`). В Фазе 1 бюджет исполнения команды задаётся через `params.timeoutMs` (клампится на сервере), а срок годности гранта — через `grantTtlSec` (≤ 60 s).
@@ -38,13 +44,13 @@
 - **Отзыв и очистка:**
   - `PATCH /api/exclaves/:id/sudo` (`enabled`, `allowedBins`; `policy` в v1 принимает только `'always'`, `'approve'`/`'lease'` возвращают `422` до реализации TODO).
   - `POST /api/exclaves/:id/sudo/revoke` (`{ killInFlight }`): ставит `sudo_enabled = 0`, стирает неиспользованные `grant_payload_b64`/`grant_sig_b64`, шлёт `Event sudo.revoke { reason: "operator_revoked", killInFlight }` через `ExclaveEventPort`, шлёт `exclave.updated`.
-  - `GET /api/sudo/requests?exclaveId=&status=&before=&limit=` — аудит-история (курсорная пагинация, без COUNT).
+  - `GET /api/sudo/requests?exclaveId=&status=&before=&limit=&requestId=` — аудит-история (курсорная пагинация, без COUNT; `limit` 1..200, `requestId` — detail-чтение).
   - `ExpiryCoordinator` (порт из `5b0672f`): активная зачистка `grant_payload_b64`/`grant_sig_b64` по `grant_expires_at` + prune записей старше 30 дней; каскадная зачистка и отзыв при `revokeExclave` (`4403`).
 - **Общий rate-gate:** `composeExclaveOps(vaultOps, sudoOps)` в `app.ts` применяет единое скользящее окно `opsLimit / opsWindowMs` ко всем `op` (и `secrets.*`, и `sudo.*`), чтобы `sudo.*` не удваивал бюджет.
 
 ### Остаётся в TODO (не активируется в v1)
 
-- [ ] Режимы `policy = "approve"` (состояние `pending`, `POST /api/sudo/requests/:id/decide`, `Event sudo.decision { requestId, decision }` nudge) и `policy = "lease"` (`POST /api/exclaves/:id/sudo/grant`). Колонка `sudo_policy` уже допускает `'always'|'approve'|'lease'` в `CHECK`, и каркас `ExpiryCoordinator` сохраняет переходы для `pending`/`lease`, но REST-мутации `approve`/`lease` не открываются в v1.
+- [ ] Режимы `policy = "approve"` (состояние `pending`, `POST /api/sudo/requests/:id/decide`, nudge решения) и `policy = "lease"` (`POST /api/exclaves/:id/sudo/grant`). Колонка `sudo_policy` уже допускает `'always'|'approve'|'lease'` в `CHECK`, но speculative pending/lease-expiry код удалён в pre-merge cleanup (F43), а REST-мутации `approve`/`lease` не открываются в v1.
 - [ ] Step-up аутентификация для `approve`/`grant` (свежесть `admin_sessions` + повторный пароль, позже WebAuthn). `revoke` остаётся без step-up.
 - [ ] Каналы подтверждения (UI `ApprovalsPage`, Telegram/out-of-band).
 
@@ -71,7 +77,7 @@
   - `POSTURE_OSES = ["linux", "darwin", "win32"] as const`
   - `SUDO_POLICIES = ["always", "approve", "lease"] as const` (в v1 активен только `"always"`)
   - `SUDO_REQUEST_STATUSES = ["pending", "approved", "denied", "expired", "revoked"] as const`
-  - `SUDO_DECISIONS = ["approve", "deny", "expired"] as const` (для будущего `Event sudo.decision` nudge)
+  - `SUDO_DECISIONS = ["approve", "deny", "expired"] as const` — планировалось для nudge решения; в shipped-контракт не вошло (вернётся с `approve`)
   - `SUDO_REVOKE_REASONS = ["operator_revoked", "policy_disabled", "lease_expired"] as const`
   - `SUDO_GRANT_ALGS = ["ed25519", "ml-dsa-65"] as const`
   - `SUDO_GRANT_DOMAIN_PREFIX = "muzzle-sudo-grant-v1\0"`
@@ -89,13 +95,12 @@
     - `SudoStatusResult`: `{ requestId: string; status: SudoRequestStatus; grant: SudoGrantEnvelope | null; timeoutMs: number | null; grantExpiresAt: string | null; expiresAt: string | null; reported: boolean }`.
     - `SudoReportParams`: `{ requestId: string; jti?: string; exitCode: number | null; signal?: string | null; durationMs: number; stdoutBytes: number; stderrBytes: number; truncated: boolean; outputSha256: string | null }`.
     - Event-пейлоады (оба маленькие, << 8 KiB, **без гранта**):
-      - `SudoDecisionEventPayload`: `{ requestId: string; decision: SudoDecision }` (TODO)
+      - payload решения `{ requestId, decision }` — только TODO `approve`, в v1 не существует
       - `SudoRevokeEventPayload`: `{ reason: SudoRevokeReason; killInFlight: boolean }`
     - `ExclaveSudoState`, `SudoRequestRecord`, `isExclaveSudoState`, `isSudoRequestRecord`.
 - **`packages/protocol/src/admin.ts:304-347`:** аддитивно добавить в `AdminEvent`:
   - `{ type: "exclave.updated"; exclave: ExclaveRecord }`
-  - `{ type: "sudo.requested"; request: SudoRequestRecord }`
-  - `{ type: "sudo.resolved"; request: SudoRequestRecord }`
+  - `{ type: "sudo.resolved"; id: string; status: SudoRequestStatus }` — shipped-форма F63: минимальный nudge, не запись аудита
   - опциональное поле `sudo?: ExclaveSudoState` на `ExclaveRecord` (`packages/protocol/src/admin.ts:29-46`).
 
 ### 2.2. SQLite-схема и миграции (`server/src/core/db.ts`)
@@ -183,7 +188,7 @@
   - `validateSudoRequestParams`: строгая проверка `command` (без `/`), `execPath` (абсолютный, без `..`, без NUL/управляющих символов, **`basename(execPath) === command`**), `binarySha256` (`^[0-9a-f]{64}$`), `hostId`, `callerUid` (целое `>= 1`), `cwd` (абсолютный, без `..`), `args` (`≤ 128 × 1024`), `reason` (непустая, `≤ 512`), `timeoutMs` (клампится в `1_000..600_000`, не отвергается).
   - `validateSudoStatusParams`: `{ requestId }`.
   - `validateSudoReportParams`: `{ requestId, jti?, exitCode, signal?, durationMs, stdoutBytes, stderrBytes, truncated, outputSha256? }`.
-  - REST DTO: `validatePolicyPatch` (в v1 `policy` может быть только `"always"` или отсутствовать; `"approve"`/`"lease"` → `422 "Only policy 'always' is enabled in v1."`), `validateRevokeBody`, `parseRequestsQuery` (`before` cursor + `limit 1..1000`, default `200`).
+  - REST DTO: `validatePolicyPatch` (в v1 `policy` может быть только `"always"` или отсутствовать; `"approve"`/`"lease"` → `422 "Only policy 'always' is enabled in v1."`), `validateRevokeBody`, `parseRequestsQuery` (`before` cursor + `limit 1..200`, default `200`; `requestId` — detail-чтение по F63).
 - **`repository.ts`:** весь SQL фичи (`getExclaveSudoRow`, `updateSudoPolicy`, `createSudoRequest`, `findSudoRequestByIdempotency`, `getSudoRequestForExclave`, `recordSudoReportAndScrubGrant`, `scrubExpiredGrants`, `scrubGrantsForExclave`, `revokePendingForExclave`, `getNextSudoDeadlines`, `listSudoRequestRows`, `pruneSudoRequests(db, nowMs)` — 30 дней).
 - **`service.ts`:**
   - `evaluateSudoGate(state, command, nowMs)`:
@@ -205,7 +210,7 @@
       - `jti = crypto.randomUUID()`, `iat = Math.floor(nowMs / 1000)`, `exp = iat + config.sudoGrantTtlSec`;
       - `envelope = deps.signer.signGrant({ v: 1, kid, alg, jti, requestId, exclaveId, hostId, callerUid, profile: params.profile ?? null, execPath, binarySha256, argv: params.args ?? [], cwd, runAsUid: 0, runAsGid: 0, timeoutMs, maxOutputBytes: SUDO_REQUEST_LIMITS.maxOutputBytes, iat, exp })`;
       - `createSudoRequest(...)` со `status: "approved"`, `decisionActor: "auto"`, `grantExpiresAt: new Date(exp * 1000).toISOString()`;
-      - `deps.adminEvents.broadcast({ type: "sudo.resolved", request })`; `deps.expiry?.arm()`;
+      - `deps.adminEvents.broadcast({ type: "sudo.resolved", id: requestId, status: "approved" })`; `deps.expiry?.arm()`;
       - вернуть `{ status: "approved", requestId, grant: envelope, timeoutMs, grantExpiresAt }`.
   - `handleSudoStatus(deps, exclaveId, requestId)`:
     - Ищет по `(exclaveId, requestId)`; нет → `not_found`.

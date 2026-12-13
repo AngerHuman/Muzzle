@@ -1,5 +1,10 @@
 # Sudo Gate v2 — План Фазы 0 (v2 Event-plane, Posture, Конкурентный MCP)
 
+> **Status: РЕАЛИЗОВАНО (исторический план).** Фаза 0 закрыта в
+> `feat/sudo-gate-v2`; event-plane, posture, клиентский `onEvent` и конкурентный
+> MCP работают; `onEventAck` остаётся опциональным и в `app.ts` не подключён.
+> Ниже — план того, как это делалось, а не описание текущего контракта.
+
 **База:** `main@6ba1e13` (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  
 **Инвариант Фазы 0 — строго zero-behavior-change:**
@@ -50,7 +55,7 @@
   2. Разрешать отправку только при `phaseState.phase === "ready" || phaseState.phase === "draining"` (нормативная матрица в `docs/design/muzzle-tunnel.md:168, 180` — `sudo.revoke` обязан уходить и в `draining`, но никогда в `handshaking`).
   3. Выделить следующий `eventId`: `const prev = eventSeqByTunnel.get(tunnel) ?? 0; const eventId = prev >= MAX_OP_ID ? 1 : prev + 1;`.
   4. Отправить `tunnel.send(Event.build({ eventId, kind: event.kind, payload: event.payload }))`. Если `false` — вернуть `null` (не инкрементировать счётчик); иначе сохранить `eventId` и вернуть его.
-  - _Важно:_ `tunnel.send()` в `packages/tunnel/src/tunnel.ts:403-408` закрывает туннель при ошибке кодирования (`maxBody` 8 KiB у `Event`). Вызывающий код (и `sudo.decision`/`sudo.revoke` в будущем) обязан слать только компактные nudge-пейлоады — гранты через `Event` не ходят.
+  - _Важно:_ `tunnel.send()` в `packages/tunnel/src/tunnel.ts:403-408` закрывает туннель при ошибке кодирования (`maxBody` 8 KiB у `Event`). Вызывающий код (nudge'и решения/`sudo.revoke` в будущем) обязан слать только компактные пейлоады — гранты через `Event` не ходят.
 - `onEventAck` уже обрабатывается inline в `packages/tunnel/src/hub.ts:685-698` — без изменений.
 
 **Тесты (`packages/tunnel/src/hub.test.ts`):**

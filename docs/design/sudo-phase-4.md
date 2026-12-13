@@ -2,16 +2,21 @@
 
 > **Planning synthesis (2026-12-12):** два независимых планировщика (Antigravity + Vibe Mistral) сверили этот план с кодом Фаз 1–3. Итоговые решения, обязательные к реализации:
 > - **Posture не пушится по WS** (`updateExclavePosture` пишет только в БД): показывать `Posture as of …` и кнопку Refresh (`resync` / REST list), иначе бейдж stale после re-attest.
-> - **`sudo.requested` в v1 не рассылается** (есть только `sudo.resolved` при idempotent replay): UI не строит на них состояние; `notify` pass-through, аудит — Logs.
+> - **Отдельного события создания sudo-запроса нет:** `sudo.resolved` — минимальный nudge `{id, status}` на approved-mint (F63); UI не строит на нём состояние, `notify` pass-through, аудит — Logs.
 > - **410 на sudo-REST не существует**: обрабатывать 400/404/409/422/500 + network, 401 — глобально.
 > - `GET /api/sudo/signing-keys` → `{ active, staged: … | null, grantKeysJson }`; `grant-keys.json` брать готовым `grantKeysJson`, не собирать вручную.
 > - `isExclaveRecord`: невалидный `sudo` не должен ронять всю строку — UI падает на `LEGACY_SUDO` (guard в секции).
 > - `Revoke & Kill` — с `ConfirmDialog` (не step-up), `pushed:false` показывать честно.
-> - `rotation-status` UI и `/api/sudo/requests` UI — НЕ в v1 (Phase 5).
+> - `rotation-status` UI и `/api/sudo/requests` UI — НЕ в Фазе 4; история запросов добавлена в Phase 5 (shipped).
 > - Мутации гейта — только server-confirmed; после PATCH применять `record.sudo` через `patchSudo`, не полный `upsert` (H29).
 > - Posture-состояния: active / Linux no-executor / Linux executor-not-ready / macOS-Windows unsupported / legacy null / revoked.
 
-> **Status (на базе `main@6ba1e13`):** в Web Console sudo UI **не реализован**. В `main@6ba1e13` `ExclaveDetailDialog.tsx` показывает только присутствие, метаданные и историю сессий, `AdminLiveProvider` (`web/src/shared/admin-live.tsx:135-156`) не обрабатывает `exclave.updated` и не имеет `patchSudo`, а `web/src/api.ts` не содержит `/api/sudo/*` вызовов. Этот документ описывает **план Фазы 4**, выполняемой **после Фаз 0 и 1** (и параллельно или после Фаз 2–3). Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (включая историю Phase 5).** Web Console содержит
+> `SudoGateSection` в диалоге эксклава и вкладку `Sudo` в Logs; `AdminLive`
+> обрабатывает `exclave.updated` и патчит `sudo`, `web/src/api.ts` ходит в
+> `/api/sudo/*`. Ниже — план Фазы 4; текущее поведение — [`../../web/README.md`](../../web/README.md).
+> Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` +
+> `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–1 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  
@@ -61,7 +66,7 @@
 - Реэкспортировать типы и guard'ы из `@muzzle/protocol/sudo`: `ExclavePosture`, `ExclaveSudoState`, `SudoPolicy`, `SudoRequestRecord`, `isExclaveSudoState`, `isSudoRequestRecord`, `canPostureElevate`.
 - Константа `LEGACY_SUDO: ExclaveSudoState = { enabled: false, policy: "always", allowedBins: [], leaseExpiresAt: null, posture: null, lastPostureAt: null }`.
 - В `isExclaveRecord` проверять опциональное поле `sudo`: если присутствует — обязано проходить `isExclaveSudoState` (половинчатый/битый `sudo`-объект отбрасывается целиком).
-- Типы REST-ответов `SudoSigningKeysResponse` (`{ active, staged?, grantKeysJson }`) и `SudoRotationStatusResponse`.
+- Типы REST-ответов `SudoSigningKeysResponse` (`{ active, staged?, grantKeysJson }`) и `SudoRotationStatus`.
 
 ### 1.2. `web/src/shared/admin-live.tsx` (+ `admin-live.test.tsx`)
 
@@ -73,7 +78,7 @@
   ```
 - В `switch (event.type)` (`:136-155`) при `phaseRef.current === "live"`:
   - Добавить `case "exclave.updated":` → `if (isExclaveRecord(event.exclave)) setExclaves((current) => mergeExclave(current, event.exclave));`
-  - `sudo.requested` / `sudo.resolved` пробрасываются в `notify(event)` без мутации `exclaves`.
+  - `exclave.updated` мутирует запись; минимальный `sudo.resolved` пробрасывается в `notify(event)` без мутации `exclaves`.
 - Реализовать `patchSudo` через функциональный `setExclaves((current) => ...)` (обновляет только `item.sudo = { ...(item.sudo ?? LEGACY_SUDO), ...patch }`).
 
 ### 1.3. `web/src/api.ts` (+ `api.test.ts`)
@@ -83,7 +88,7 @@
 - `updateExclaveSudo(id: string, patch: { enabled?: boolean; allowedBins?: string[] }): Promise<ExclaveRecord>` → `PATCH /api/exclaves/:id/sudo`
 - `revokeExclaveSudo(id: string, killInFlight = true): Promise<{ revoked: true; pushed: boolean }>` → `POST /api/exclaves/:id/sudo/revoke`
 - `fetchSudoSigningKeys(): Promise<SudoSigningKeysResponse>` → `GET /api/sudo/signing-keys`
-- `fetchSudoRotationStatus(kid?: string): Promise<SudoRotationStatusResponse>` → `GET /api/sudo/rotation-status`
+- `fetchSudoRotationStatus(kid?: string): Promise<SudoRotationStatus>` → `GET /api/sudo/rotation-status`
 
 ### 1.4. `web/src/components/SudoGateSection.tsx` (+ `SudoGateSection.test.tsx`)
 

@@ -1,6 +1,6 @@
 # Sudo Gate v2 — План Фазы 5 (E2E, Root VM/CI, Cutover, Пилот и Rollback)
 
-> **Status: РЕАЛИЗОВАНО (автоматизированное ядро).** `e2e/sudo.e2e.ts` покрывает A1 и root-цикл B (полный auto-approve, audit-scrub, replay, policy/binary, restart-replay, refused UID, 422, revoke + concurrency). Root-сценарии идут через настоящий скомпилированный `muzzle-execd` под `sudo -n` и скипаются без sudo. Остаются ручными: A4 (`sudo.status` recovery после обрыва), A6 (2-шаговая ротация ключа), B3 (битые права policy на диске), B4 (`systemd-run --scope` kill) — они покрыты unit/smoke-тестами и `scripts/smoke-execd-root.sh`. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (автоматизированное ядро).** `e2e/sudo.e2e.ts` покрывает A1 и root-цикл B (полный auto-approve, audit-scrub, replay, policy/binary, restart-replay, refused UID, 422, revoke + concurrency). Root-сценарии идут через настоящий скомпилированный `muzzle-execd` под `sudo -n` и скипаются без sudo; `MUZZLE_E2E_REQUIRE_ROOT=1` в release-gate превращает этот skip в падение. Остаются ручными: A4 (`sudo.status` recovery после обрыва), A6 (2-шаговая ротация ключа), B3 (битые права policy на диске), B4 (`systemd-run --scope` kill) — они покрыты unit/smoke-тестами и `scripts/smoke-execd-root.sh`. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–4 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  

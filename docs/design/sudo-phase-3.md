@@ -1,6 +1,6 @@
 # Sudo Gate v2 — План Фазы 3 (Клиент `clients/basic/`: UDS-клиент, Posture, `TcpApi`, `SudoExecTool`)
 
-> **Status: РЕАЛИЗОВАНО (шаги 3.0–3.4; e2e — Фаза 5).** База `feat/sudo-gate-v2` после Фаз 0–2. Фаза 0 уже пробросила ленивый `identity.posture`, `onEvent` и `sudoEnabled()` в `clients/basic/src/channel/assemble.ts`; Фаза 2 реализовала `muzzle-execd` и перенесла UDS-контракт в `@muzzle/protocol/execd`. Клиентская часть sudo (`execd`-клиент, posture, `TcpApi.sudo.*`, `SudoExecTool`) реализована в этой Фазе. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+> **Status: РЕАЛИЗОВАНО (шаги 3.0–3.4; e2e — Фаза 5).** База `feat/sudo-gate-v2` после Фаз 0–2. Фаза 0 уже пробросила ленивый `identity.posture`, `onEvent` и `sudoEnabled()` в `clients/basic/src/channel/assemble.ts`; Фаза 2 реализовала `muzzle-execd` и перенесла UDS-контракт в `@muzzle/protocol/execd`. Клиентская часть sudo (`execd`-клиент, posture, `TcpApi.sudo.*`, `SudoExecTool`) реализована в этой Фазе. Часть плана про коррелятор отложенных решений удалена как мёртвая в pre-merge cleanup (F31) и в текущий клиент не входит. Нормативный транспортный контракт — `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 
 **База:** `main@6ba1e13` + Фазы 0–2 (ветка `feat/sudo-gate-v2`).  
 **Родительский дизайн:** [`docs/design/sudo-gate.md`](./sudo-gate.md).  
@@ -55,7 +55,7 @@ export interface ExecdClient {
   - Валидируется через `isValidPosture` из `@muzzle/protocol/sudo` до отправки в `Attest.posture`.
 - Передаётся в `createExclaveSession({ ..., identity: { posture: () => collectPosture(execd) } })` (ленивый хук из Фазы 0 Шаг 0.4), поэтому после `SIGHUP` (ротация `grant-keys.json` или смена `sudo-policy.json`) и реконнекта Hub получает свежие `pinnedGrantKids` и `policyHash`.
 
-### 1.4. `clients/basic/src/api/{index,sudo-correlation,tcp}.ts`
+### 1.4. `clients/basic/src/api/{index,tcp}.ts` (планировавшийся модуль корреляции удалён, F31)
 
 - **`clients/basic/src/api/index.ts` (`:53-67`):** добавить методы в абстрактный `Api`:
 
@@ -71,16 +71,16 @@ export interface ExecdClient {
   /** Resolves true once the session is `ready` again (Phase 0 hook), false on timeout/abort. */
   abstract waitForReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
   ```
-- **`clients/basic/src/api/sudo-correlation.ts`:** порт `SudoDecisionCorrelator` из `5b0672f` с обновлением типа на `SudoDecisionEventPayload` (`{ requestId, decision }`, **без гранта** — каркас готов под будущий TODO `approve`, в v1 auto-approve не активируется, но покрывается unit-тестами).
+- **Планировавшийся модуль корреляции (удалён, F31):** коррелятор отложенных решений (`{ requestId, decision }`, **без гранта**) — каркас под будущий TODO `approve`.
 
-  > **Примечание (pre-merge cleanup, F31):** этот каркас (`sudo-correlation.ts`, `SUDO_DECISIONS`/`SudoDecision`/`SudoDecisionEventPayload`, wiring `sudo.decision` в `tcp.ts`) удалён как мёртвый — в v1 `wait()` никто не вызывает. Nudge `sudo.decision` вернётся вместе с реализацией `approve`.
+  > **Примечание (pre-merge cleanup, F31):** этот каркас (модуль корреляции, типы решений и wiring nudge'а решения в `tcp.ts`) удалён как мёртвый — в v1 `wait()` никто не вызывает. Nudge решения вернётся вместе с реализацией `approve`.
 - **`clients/basic/src/api/tcp.ts`:**
   - Расширить `private request(method, params, options?: { idempotencyKey?: string })`: прокинуть `idempotencyKey` в `Op.build({ opId, method, params, deadlineMs: this.timeoutMs, ...(idempotencyKey ? { idempotencyKey } : {}) })` (`packages/wire/src/messages/ops.ts:50`).
   - В конструкторе подписаться на `session.onEvent((event) => this.handleEvent(event))` (Фаза 0):
-    - `event.kind === "sudo.revoke"`: валидировать `{ reason, killInFlight }`, отклонить ожидающих в корреляторе и оповестить всех `revokeListeners`.
-    - `event.kind === "sudo.decision"`: валидировать `{ requestId, decision }` и передать в `SudoDecisionCorrelator.resolve(...)` (резерв под TODO `approve`).
+    - `event.kind === "sudo.revoke"`: валидировать `{ reason, killInFlight }`, закрыть гейт и оповестить всех `revokeListeners`.
+    - `event.kind === "sudo.state"`: применить `{ enabled }` к live-сессии (гейт переключается без реконнекта).
     - Неизвестные `event.kind` молча игнорируются (deny-by-default).
-  - При `session.onStateChange` (переход из `"ready"`): `rejectAll(...)` и `correlator.rejectAll("session_lost")`. **Не** уведомлять `revokeListeners` и **не** инкрементировать `revokeEpoch`: транзиентный разрыв не является revoke и не должен срывать `sudo.status` recovery. Уже запущенная в `muzzle-execd` команда управляется таймаутом/`cancel`.
+  - При `session.onStateChange` (переход из `"ready"`): `rejectAll(...)`. **Не** уведомлять `revokeListeners` и **не** инкрементировать `revokeEpoch`: транзиентный разрыв не является revoke и не должен срывать `sudo.status` recovery. Уже запущенная в `muzzle-execd` команда управляется таймаутом/`cancel`.
   - `sudoRequest`: проверяет `capabilities.includes("sudo.request")` (per-call gate, `tcp.ts:110-113`), проверяет `session.sudoEnabled()` (быстрый локальный отказ `muzzle: sudo_disabled: sudo is not enabled for this exclave`), отправляет `OP sudo.request` с `idempotencyKey` и валидирует `SudoRequestResult`.
   - `sudoStatus`: отправляет `OP sudo.status { requestId }` и валидирует `SudoStatusResult`.
   - `sudoReport`: отправляет `OP sudo.report` (ошибки логируются в stderr и не пробрасываются поверх результата команды).
@@ -105,7 +105,7 @@ export interface ExecdClient {
      - **Recovery при разрыве связи после отправки `OP`:** если `sudoRequest` упал с потерей сессии/таймаутом (`exclave session lost` / `timed out`), инструмент ждёт переподключения сессии до `RECOVERY_WAIT_MS = 10_000` (уважая `signal` и `revokeEpoch`), затем вызывает `api.sudoStatus(requestId)`:
        - если `status === "approved"` и `grant !== null` → используем **тот же** grant (без минта нового `jti`!);
        - если `not_found` или `grant === null` → возвращаем ошибку агенту (никакого авто-повтора с новым `jti`).
-     - Если сервер вернул `status === "pending"` (будущий TODO `approve`): в v1 это недостижимо; при появлении `approve` инструмент ждёт nudge в `SudoDecisionCorrelator`, затем забирает grant через `sudoStatus(requestId)`.
+     - Если сервер вернул `status === "pending"` (будущий TODO `approve`): в v1 это недостижимо; при появлении `approve` инструмент будет ждать nudge решения, затем заберёт grant через `sudoStatus(requestId)`.
   5. **Шаг 3 (Финальный fail-closed gate до запуска):**
      - Проверить `this.revokeEpoch === epochBefore` и `!signal?.aborted` — иначе бросить `muzzle: sudo_denied: revoked before execution` (грант не отправляется в `muzzle-execd`).
      - Извлечь `jti` из `grant.payloadB64` (для `cancel(jti)`).
@@ -145,9 +145,9 @@ export interface ExecdClient {
 - **Шаг 3.2 — `clients/basic/src/exclave/posture.ts`:**
   - Реализовать `collectPosture`, подключить в `index.ts` через ленивый `identity.posture`.
   - **Чекпоинт 3.2:** `bun test clients/basic/src/exclave/posture.test.ts clients/basic/src/exclave/session.test.ts`.
-- **Шаг 3.3 — `TcpApi` sudo-методы + `sudo-correlation.ts`:**
-  - Портировать `sudo-correlation.ts` (nudge-only), добавить `sudoRequest`/`sudoStatus`/`sudoReport`/`onSudoRevoke` и `idempotencyKey` в `clients/basic/src/api/{index,tcp}.ts`.
-  - **Чекпоинт 3.3:** `bun test clients/basic/src/api/` (unit с mock `ExclaveSession`: `idempotencyKey` в `Op`, `sudoEnabled` gate, `EVENT sudo.revoke`, `EVENT sudo.decision` nudge, неизвестный `event.kind` игнорируется).
+- **Шаг 3.3 — `TcpApi` sudo-методы (без удалённого модуля корреляции):**
+  - Добавить `sudoRequest`/`sudoStatus`/`sudoReport`/`onSudoRevoke` и `idempotencyKey` в `clients/basic/src/api/{index,tcp}.ts`; коррелятор решений не портируется (F31), вместо него — `sudo.status` recovery.
+  - **Чекпоинт 3.3:** `bun test clients/basic/src/api/` (unit с mock `ExclaveSession`: `idempotencyKey` в `Op`, `sudoEnabled` gate, `EVENT sudo.revoke`, `EVENT sudo.state`, неизвестный `event.kind` игнорируется).
 - **Шаг 3.4 — `SudoExecTool` (`clients/basic/src/tools/sudo.ts`) + подключение в `index.ts`:**
   - Реализовать `SudoExecTool` с `prepare → sudoRequest (+ sudoStatus recovery) → exec → sudoReport`, `revokeEpoch` (Race B), `cancel(jti)` на `sudo.revoke` и `notifications/cancelled`; Linux-only регистрация в `index.ts`.
   - **Чекпоинт 3.4:** `bun test clients/basic/src/tools/sudo.test.ts clients/basic/src/tools/tools.test.ts`.

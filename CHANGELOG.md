@@ -8,7 +8,7 @@ one-shot grant'ом, подписанным Hub (Ed25519 по умолчанию
 replay-защита). v1 — Linux-only, auto-approve (`always`), deny-all по
 умолчанию; `approve`/`lease` + step-up — TODO.
 
-- **`muzzle-execd`** — новый workspace `clients/execd`: один host-level
+- **`muzzle-execd`** — новый (десятый) workspace `clients/execd`: один host-level
   root-демон на машину, UDS `/run/muzzle/exec.sock` (каталог `0750`, сокет
   `0660 root:<socketGroup>`, `SO_PEERCRED` + `allowedUids`), без сети, без
   mTLS и без ключей агентов. NDJSON-протокол `probe`/`prepare`/`exec`/`cancel`;
@@ -21,30 +21,35 @@ replay-защита). v1 — Linux-only, auto-approve (`always`), deny-all по
   остаются, битая политика → deny-all); `--check-config`/`--print-unit`.
   Отсутствующая/битая/не-root `sudo-policy.json` → deny-all
   (`policy_unavailable`); grant может только сужать локальный потолок.
+  `maxConnections` по умолчанию `128`; переполнение отвечает retryable
+  `executor_busy`, а не молчаливым обрывом (F23).
 - **5 REST-роутов** (admin): `PATCH /api/exclaves/:id/sudo` (`enabled`/
   `allowedBins`; политика v1 только `always`, `approve`/`lease` → `422`; `409`
   без elevating posture), `POST /api/exclaves/:id/sudo/revoke`
   (`killInFlight` → `{revoked, pushed}`), `GET /api/sudo/requests` (аудит,
-  непрозрачный курсор `before`/`nextBefore`), `GET /api/sudo/signing-keys`
+  непрозрачный курсор `before`/`nextBefore`; список отдаёт `argsCount` +
+  `argsPreview` с `MAX_REQUESTS_LIMIT = 200`, полный argv — только через
+  `?requestId=`), `GET /api/sudo/signing-keys`
   (+ готовый фрагмент `/etc/muzzle/grant-keys.json`),
   `GET /api/sudo/rotation-status?kid=`.
 - **События:** эксклав-события `sudo.revoke` (`{reason, killInFlight}`) и
   `sudo.state` (`{enabled}` — live-переключение гейта без реконнекта);
-  admin WS получает `sudo.resolved` и `exclave.updated`.
+  admin WS получает минимальный nudge `sudo.resolved {id, status}` и
+  `exclave.updated`; события больше 64 KiB admin-bus дропает, не разрывая канал (F63).
 - **БД:** таблица `sudo_requests` (аудит на 30 дней; grant-блобы стираются
   после `sudo.report`/истечения) + колонки `exclaves.sudo_enabled`/
   `sudo_policy`/`sudo_allowed_bins` и `last_posture_json`/`last_posture_at`;
   миграция аддитивная (`ALTER TABLE` + новая таблица), старые БД мигрируются
   на месте.
 - **MCP-тул `sudo_exec`** (`clients/basic`, регистрируется только на Linux):
-  `prepare` → `sudo.request` (подписанный grant в `OpResult`, ≤ 128 KiB) →
-  `exec` через UDS → `sudo.report`; recovery через `sudo.status` после
+  `prepare` → `sudo.request` (подписанный grant в `OpResult`; конверт ≤ 16 KiB,
+  кадр `OpResult` ≤ 128 KiB) → `exec` через UDS → `sudo.report`; recovery через `sudo.status` после
   реконнекта (тот же `jti`, без перевыпуска); `revokeEpoch`-гард против
   revoke-во-время-запроса; `cancel(jti)` при revoke и MCP-отмене.
-- **7 env `MUZZLE_SUDO_*`:** `MUZZLE_SUDO_SIGNING_KEY_PATH`/`_PUB_PATH`
+- **7 env `MUZZLE_SUDO_*`:** `MUZZLE_SUDO_SIGNING_KEY_PATH`/`MUZZLE_SUDO_SIGNING_PUB_PATH`
   (дефолт `<dbDir>/sudo-grant-key.pem`/`sudo-grant-pub.pem`; автогенерация
   один раз, половинная пара или битый PEM → abort старта),
-  `MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH`/`_PUB_NEXT_PATH` (staged-ротация),
+  `MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH`/`MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH` (staged-ротация),
   `MUZZLE_SUDO_SIGNING_ALG` (`ed25519`|`ml-dsa-65`, дефолт `ed25519`),
   `MUZZLE_SUDO_GRANT_TTL_SEC` (5..60, дефолт 60),
   `MUZZLE_SUDO_DEFAULT_TIMEOUT_MS` (1 000..600 000, дефолт 60 000).
@@ -53,11 +58,17 @@ replay-защита). v1 — Linux-only, auto-approve (`always`), deny-all по
   (история запросов, фильтры, detail-диалог, live-обновления).
 - **E2E и смоки:** `e2e/sudo.e2e.ts` — unprivileged-набор исполняется всегда,
   root-набор (скомпилированный демон под `sudo -n`, реальные `0644 root:root`
-  конфиги) гейтится Linux+systemd+`sudo -n` и обязателен в release-gate;
-  root-смок — `bun run smoke:execd-root` (+ `smoke:execd-client`).
+  конфиги) гейтится Linux+systemd+`sudo -n`, Linux-only assertions имеют
+  платформенный guard, а `MUZZLE_E2E_REQUIRE_ROOT=1` превращает skip в падение
+  (release-gate); root-смок — `bun run smoke:execd-root` (+ `smoke:execd-client`).
 - **Старые клиенты работают:** изменения протокола и БД аддитивны —
   до-sudo бинари `clients/basic` подключаются и обслуживают секреты как
   раньше, без пересборки; `sudo_enabled = 0` по умолчанию у всех эксклавов.
+- **Pre-merge cleanup (Move A / Move B):** контракты `/admin`, `/sudo`, `/execd`
+  принадлежат `@muzzle/protocol`; SQLite-декодер sudo-проекций — `server/src/core/sudo-state.ts`;
+  `allowUnsafeInterpreter` и `defaultTimeoutMs` в `executor.json` — deprecated no-op;
+  удалены мёртвый коррелятор решений с его nudge, дублирующий vault rate-gate и
+  недостижимый `sudoOps.oversize()`. Тесты — 1778 в 140 файлах, e2e 18/18.
 - **Docs:** операторский runbook `docs/ops/sudo-execd.md` (установка,
   `/etc/muzzle/*`, backup ключей подписи, диагностика); phase-планы
   согласованы с кодом; одноразовые артефакты (`docs/audit/*`,
@@ -388,7 +399,7 @@ BREAKING: `enclave` переименован в `exclave` во всём: таб�
   держать там адрес хоста — `http://192.0.2.10:8096`. Работает на create/PATCH
   REST (`null` в PATCH чистит), видно в REST-записи, в `secrets.list` агентам и
   в web-диалоге. Миграция добавляет колонку `note` к существующим БД.
-- Описание `get_plain_secret`/`inject_secret` и `docs/protocol-v1.md` теперь
+- Описание `get_plain_secret`/`inject_secret` и `docs/archive/protocol-v1.md` теперь
   содержат рецепт curl для inject-режима: args идут процессу напрямую без
   shell, поэтому `$VAR` не раскрывается — используйте
   `curl --variable %EMBY_TOKEN --expand-header "X-Emby-Token: {{EMBY_TOKEN}}"`.
