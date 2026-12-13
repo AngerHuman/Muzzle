@@ -17,15 +17,18 @@ import { OPS_METHOD_NAMES } from "./vocabulary";
 // deliberately malformed rows, which a `Partial<T>` parameter would reject at
 // compile time.
 
-function linuxPosture(overrides: object = {}, os: ExclavePosture["os"] = "linux"): ExclavePosture {
+function linuxPosture(
+  overrides: object = {},
+  os: ExclavePosture["os"] = "linux",
+): ExclavePosture {
   return {
     os,
     arch: "x64",
+    agentUid: 1000,
     executor: {
       available: true,
-      version: "1.0.0",
+      version: "2.0.0",
       hostId: "host_1",
-      policyHash: "a".repeat(64),
       pinnedGrantKids: ["kid1"],
       callerUid: 1000,
       ...overrides,
@@ -37,7 +40,6 @@ function sudoState(overrides: object = {}): ExclaveSudoState {
   return {
     enabled: false,
     policy: "always",
-    allowedBins: [],
     leaseExpiresAt: null,
     posture: null,
     lastPostureAt: null,
@@ -91,9 +93,7 @@ describe("sudo vocabulary", () => {
     expect(SUDO_REQUEST_LIMITS.maxOutputBytes).toBe(1_048_576);
   });
 
-  test("the request limits pin the scope and envelope caps", () => {
-    expect(SUDO_REQUEST_LIMITS.maxAllowedBins).toBe(64);
-    expect(SUDO_REQUEST_LIMITS.maxAllowedBinLength).toBe(128);
+  test("the request limits pin the envelope cap", () => {
     expect(SUDO_REQUEST_LIMITS.maxGrantEnvelopeBytes).toBe(16 * 1024);
   });
 });
@@ -149,17 +149,22 @@ describe("isValidPosture", () => {
     expect(isValidPosture(linuxPosture({ available: "yes" }))).toBe(false);
     expect(isValidPosture(linuxPosture({ version: 7 }))).toBe(false);
     expect(isValidPosture(linuxPosture({ hostId: undefined }))).toBe(false);
-    expect(isValidPosture(linuxPosture({ policyHash: 1 }))).toBe(false);
     expect(isValidPosture(linuxPosture({ pinnedGrantKids: "kid1" }))).toBe(false);
     expect(isValidPosture(linuxPosture({ pinnedGrantKids: [1] }))).toBe(false);
     expect(isValidPosture(linuxPosture({ callerUid: "1000" }))).toBe(false);
     expect(isValidPosture(linuxPosture({ callerUid: 1.5 }))).toBe(false);
   });
 
-  test("accepts the nullable executor fields as null", () => {
+  test("rejects a wrongly-typed agentUid", () => {
+    expect(isValidPosture({ ...linuxPosture(), agentUid: "1000" })).toBe(false);
+    expect(isValidPosture({ ...linuxPosture(), agentUid: 1.5 })).toBe(false);
+    expect(isValidPosture({ ...linuxPosture(), agentUid: undefined })).toBe(false);
+  });
+
+  test("accepts the nullable executor fields and agentUid as null", () => {
     expect(
       isValidPosture(
-        linuxPosture({ version: null, hostId: null, policyHash: null, callerUid: null }),
+        { ...linuxPosture({ version: null, hostId: null, callerUid: null }), agentUid: null },
       ),
     ).toBe(true);
   });
@@ -179,9 +184,8 @@ describe("canPostureElevate", () => {
     expect(canPostureElevate(linuxPosture({ available: false }))).toBe(false);
   });
 
-  test("refuses an unpinned host or policy identity", () => {
+  test("refuses an unpinned host identity", () => {
     expect(canPostureElevate(linuxPosture({ hostId: null }))).toBe(false);
-    expect(canPostureElevate(linuxPosture({ policyHash: null }))).toBe(false);
   });
 
   test("refuses an empty pinned grant kid list", () => {
@@ -201,7 +205,6 @@ describe("isExclaveSudoState", () => {
       isExclaveSudoState(
         sudoState({
           enabled: true,
-          allowedBins: ["*"],
           posture: linuxPosture(),
           lastPostureAt: "2026-12-11T00:00:00.000Z",
         }),
@@ -214,10 +217,9 @@ describe("isExclaveSudoState", () => {
     expect(isExclaveSudoState([])).toBe(false);
   });
 
-  test("rejects a wrong policy, bins or timestamps", () => {
+  test("rejects a wrong policy or timestamps", () => {
     expect(isExclaveSudoState(sudoState({ policy: "instant" }))).toBe(false);
     expect(isExclaveSudoState(sudoState({ enabled: "yes" }))).toBe(false);
-    expect(isExclaveSudoState(sudoState({ allowedBins: "*" }))).toBe(false);
     expect(isExclaveSudoState(sudoState({ leaseExpiresAt: 42 }))).toBe(false);
     expect(isExclaveSudoState(sudoState({ lastPostureAt: 42 }))).toBe(false);
   });
@@ -225,12 +227,6 @@ describe("isExclaveSudoState", () => {
   test("rejects a malformed nested posture but accepts null", () => {
     expect(isExclaveSudoState(sudoState({ posture: { os: "linux" } }))).toBe(false);
     expect(isExclaveSudoState(sudoState({ posture: undefined }))).toBe(false);
-  });
-
-  test("accepts the corrupt-scope flag and rejects a non-boolean one", () => {
-    expect(isExclaveSudoState(sudoState({ allowedBinsCorrupt: true }))).toBe(true);
-    expect(isExclaveSudoState(sudoState({ allowedBinsCorrupt: false }))).toBe(true);
-    expect(isExclaveSudoState(sudoState({ allowedBinsCorrupt: "yes" }))).toBe(false);
   });
 });
 

@@ -13,7 +13,7 @@ import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
  */
 
 /** Advertised by `probe`; bump on any incompatible frame change. */
-export const EXECD_PROTOCOL_VERSION = "1.0.0";
+export const EXECD_PROTOCOL_VERSION = "2.0.0";
 
 /**
  * The default Unix domain socket of a host-wide `muzzle-execd` (the systemd
@@ -50,8 +50,7 @@ export type ExecdOp = (typeof EXECD_OPS)[number];
 export const EXECD_ERROR_CODES = [
   "bad_request",
   "peer_unauthorized",
-  "policy_unavailable",
-  "policy_denied",
+  "protocol_mismatch",
   "binary_not_found",
   "binary_unsafe",
   "binary_changed",
@@ -174,24 +173,20 @@ export interface ExecdProbeResult {
   os: string;
   arch: string;
   hostId: string;
-  policyHash: string | null;
   pinnedGrantKids: string[];
   callerUid: number;
-  profiles: string[];
 }
 
 export interface ExecdPrepareParams {
   command: string;
   args?: string[];
   cwd?: string;
-  profile?: string;
 }
 
-/** `prepare` answer: the resolved, policy-checked execution plan. */
+/** `prepare` answer: the resolved execution plan plus the host's compiled ceilings. */
 export interface ExecdPrepareResult {
   hostId: string;
   callerUid: number;
-  profile: string;
   command: string;
   execPath: string;
   binarySha256: string;
@@ -246,17 +241,14 @@ const isFiniteNumber = (value: unknown): value is number =>
 export function isExecdProbeResult(value: unknown): value is ExecdProbeResult {
   if (!isRecord(value) || value.available !== true) return false;
   if (!isString(value.version) || !isString(value.os) || !isString(value.arch)) return false;
-  if (!isString(value.hostId) || !isNullableString(value.policyHash)) return false;
-  if (!isStringArray(value.pinnedGrantKids) || !isSafeInteger(value.callerUid)) return false;
-  return isStringArray(value.profiles);
+  if (!isString(value.hostId)) return false;
+  return isStringArray(value.pinnedGrantKids) && isSafeInteger(value.callerUid);
 }
 
 /** Runtime guard for a `prepare` result crossing the UDS. */
 export function isExecdPrepareResult(value: unknown): value is ExecdPrepareResult {
   if (!isRecord(value)) return false;
-  if (!isString(value.hostId) || !isSafeInteger(value.callerUid) || !isString(value.profile)) {
-    return false;
-  }
+  if (!isString(value.hostId) || !isSafeInteger(value.callerUid)) return false;
   if (!isString(value.command) || !isString(value.execPath) || !isString(value.binarySha256)) {
     return false;
   }
