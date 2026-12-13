@@ -46,7 +46,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import { EXECD_PROTOCOL_VERSION } from "@muzzle/protocol/execd";
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
@@ -73,6 +73,7 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --execd-file <path>     offline fallback: install this muzzle-execd binary
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
   --force-downgrade       allow installing an older muzzle-execd than the installed one
+  --keep-v1-config        leave v1 executor.json/sudo-policy.json in place
   --help                  this text
 
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
@@ -133,6 +134,7 @@ export interface SudoGateOptions {
   execdFile: string | null;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
+  keepV1Config: boolean;
   help: boolean;
 }
 
@@ -155,6 +157,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     execdFile: null,
     grantKeysFile: null,
     forceDowngrade: false,
+    keepV1Config: false,
     help: false,
   };
 
@@ -180,6 +183,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         break;
       case "--force-downgrade":
         options.forceDowngrade = true;
+        break;
+      case "--keep-v1-config":
+        options.keepV1Config = true;
         break;
       case "--allow-uid": {
         const [value, at] = takeValue(flag, inline, i);
@@ -385,7 +391,14 @@ function installExecd(options: {
   forceDowngrade: boolean;
   log: (line: string) => void;
 }): { version: string; previous: string | null; action: "installed" | "upgraded" | "unchanged" } {
-  const previous = installedExecdVersion(options.exec, options.paths.execdBinary);
+  // A v1 binary has no `--version`, so `installedExecdVersion` returns null for
+  // it exactly as for an absent file. The presence check keeps the two apart:
+  // an installed binary with an unreadable version is a pre-2.0 executor and
+  // must be replaced with a restart, not treated as a fresh install.
+  const installed = existsSync(options.paths.execdBinary);
+  const previous = installed
+    ? installedExecdVersion(options.exec, options.paths.execdBinary)
+    : null;
 
   // Stage the new binary next to the target and read its version before it
   // replaces anything, so a corrupt download never overwrites a working host.
@@ -426,11 +439,10 @@ function installExecd(options: {
       // Non-root tests only.
     }
 
-    const action =
-      previous === null ? "installed" : previous === version ? "unchanged" : "upgraded";
+    const action = !installed ? "installed" : previous === version ? "unchanged" : "upgraded";
     options.log(
       `muzzle-execd ${options.paths.execdBinary} — ${action}` +
-        (previous === null ? ` ${version}` : ` ${previous} -> ${version}`) +
+        (installed ? ` ${previous ?? "pre-2.0"} -> ${version}` : ` ${version}`) +
         ` (protocol ${EXECD_PROTOCOL_VERSION})`,
     );
     return { version, previous, action };
@@ -585,6 +597,42 @@ function ensureSocketGroup(options: {
 }
 
 /** Writes the unit, reloads systemd and applies the right verb to the service. */
+/**
+ * A v1 host leaves `/etc/muzzle/executor.json` and `sudo-policy.json` behind.
+ * v2 never reads them; renaming keeps them for inspection without implying
+ * they are active configuration. `--keep-v1-config` opts out.
+ */
+function archiveV1Config(options: {
+  paths: SudoGatePaths;
+  keep: boolean;
+  log: (line: string) => void;
+}): void {
+  if (options.keep) return;
+  for (const name of ["executor.json", "sudo-policy.json"]) {
+    const path = join(options.paths.configDir, name);
+    if (!existsSync(path)) continue;
+    const archived = `${path}.migrated`;
+    try {
+      renameSync(path, archived);
+      try {
+        chmodSync(archived, 0o644);
+      } catch {
+        // Best effort: the file is inert either way.
+      }
+      try {
+        chownSync(archived, 0, 0);
+      } catch {
+        // Non-root tests only.
+      }
+      options.log(`archived v1 config — ${archived}`);
+    } catch (error) {
+      options.log(
+        `warning — could not archive ${path}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}
+
 function applyService(options: {
   paths: SudoGatePaths;
   execdAction: "installed" | "upgraded" | "unchanged";
@@ -595,6 +643,13 @@ function applyService(options: {
     binaryPath: options.paths.execdBinary,
     configDir: options.paths.configDir,
   });
+  // A v1 unit differs in its flags (`--config/--policy` vs `--host/--keys`).
+  // The running process keeps the old command line until a restart, so a unit
+  // change is a restart trigger even when the binary version did not change.
+  const previousUnit = existsSync(options.paths.unit)
+    ? readFileSync(options.paths.unit, "utf8")
+    : null;
+  const unitChanged = previousUnit !== unit;
   writeRootOwned(options.paths.unit, unit, 0o644);
   options.log(`unit — wrote ${options.paths.unit}`);
 
@@ -613,12 +668,16 @@ function applyService(options: {
     }
     return "enabled + started";
   }
-  if (options.execdAction === "upgraded") {
+  if (options.execdAction === "upgraded" || unitChanged) {
     const restarted = options.exec(["systemctl", "restart", "muzzle-execd"]);
     if (restarted.status !== 0) {
       throw new Error(`systemctl restart muzzle-execd failed: ${restarted.stderr.trim()}`);
     }
-    return "restarted (binary upgraded)";
+    const reasons = [
+      options.execdAction === "upgraded" ? "binary upgraded" : null,
+      unitChanged ? "unit changed" : null,
+    ].filter((reason): reason is string => reason !== null);
+    return `restarted (${reasons.join(" + ")})`;
   }
   // Same binary (or an equal-version reinstall): a SIGHUP re-reads host.json and
   // grant-keys.json, which is exactly what changed.
@@ -831,8 +890,11 @@ export async function runSudoGate(
 
     // 7. Unit + service.
     const service = applyService({ paths, execdAction: install.action, exec, log });
+    // 8. A v1 host's policy files are inert under v2; archive them so nobody
+    //    mistakes them for active configuration.
+    archiveV1Config({ paths, keep: options.keepV1Config, log });
 
-    // 8. Posture.
+    // 9. Posture.
     await reportPosture({
       paths,
       host: hostOutcome.state,

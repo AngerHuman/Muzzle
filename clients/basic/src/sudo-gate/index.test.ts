@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import type { Config } from "../config";
 import {
   compareVersions,
@@ -196,6 +197,7 @@ describe("parseSudoGateArgs", () => {
       "/tmp/execd",
       "--grant-keys-file=/tmp/keys.json",
       "--force-downgrade",
+      "--keep-v1-config",
     ]);
     expect(options).toEqual({
       allowUid: 1001,
@@ -205,6 +207,7 @@ describe("parseSudoGateArgs", () => {
       execdFile: "/tmp/execd",
       grantKeysFile: "/tmp/keys.json",
       forceDowngrade: true,
+      keepV1Config: true,
       help: false,
     });
   });
@@ -226,6 +229,7 @@ describe("parseSudoGateArgs", () => {
       "--execd-file",
       "--grant-keys-file",
       "--force-downgrade",
+      "--keep-v1-config",
     ]) {
       expect(SUDO_GATE_USAGE).toContain(flag);
     }
@@ -325,6 +329,10 @@ describe("runSudoGate", () => {
   test("the full flow: download, verify, install, union, keys, group, unit, service", async () => {
     const { paths } = hostFixture();
     const lines: string[] = [];
+    // A v1 host still has these two files; v2 ignores them and archives them.
+    mkdirSync(paths.configDir, { recursive: true });
+    writeFileSync(join(paths.configDir, "executor.json"), "{}\n");
+    writeFileSync(join(paths.configDir, "sudo-policy.json"), "{}\n");
     // The service is not running yet on a first install: `enable --now`.
     const exec = fakeExec({ active: false });
     const { fetch: fetchFn, urls } = fakeFetch();
@@ -383,6 +391,13 @@ describe("runSudoGate", () => {
     expect(summary).toContain("host.json — created");
     expect(summary).toContain("hermes (uid 1001)");
     expect(summary).toContain("point the agent's MCP config at");
+
+    // The v1 files are archived, not left looking like active configuration.
+    expect(existsSync(join(paths.configDir, "executor.json"))).toBe(false);
+    expect(existsSync(join(paths.configDir, "sudo-policy.json"))).toBe(false);
+    expect(existsSync(join(paths.configDir, "executor.json.migrated"))).toBe(true);
+    expect(existsSync(join(paths.configDir, "sudo-policy.json.migrated"))).toBe(true);
+    expect(summary).toContain("archived v1 config");
   });
 
   test("a downgrade is refused unless --force-downgrade", async () => {
@@ -522,6 +537,13 @@ describe("runSudoGate", () => {
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
+    // The unit already matches what this reinstall writes: only host.json and
+    // grant-keys.json changed, so a SIGHUP is enough.
+    mkdirSync(dirname(paths.unit), { recursive: true });
+    writeFileSync(
+      paths.unit,
+      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
+    );
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
 
     // Same version (the artifact also reports 2.0.0): a SIGHUP is enough.
@@ -572,6 +594,65 @@ describe("runSudoGate", () => {
     expect(code).toBe(0);
     const argv = callsOf(exec).map((call) => call.join(" "));
     expect(argv).toContain("systemctl restart muzzle-execd");
+  });
+
+  test("a v1 binary without --version is replaced and the service restarts", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old-v1");
+    const base = fakeExec({ active: true });
+    const execV1: ExecFn = (argv) => {
+      if (argv[0] === paths.execdBinary && argv[1] === "--version") {
+        // v1 has no --version: the old binary answers with its usage text.
+        return { status: 2, stdout: "", stderr: "usage: muzzle-execd" };
+      }
+      return base(argv);
+    };
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: execV1,
+      fetch: fakeFetch().fetch,
+      log: () => {},
+    });
+    expect(code).toBe(0);
+    const argv = callsOf(base).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl restart muzzle-execd");
+    expect(argv).not.toContain("systemctl reload muzzle-execd");
+  });
+
+  test("a changed unit restarts even when the binary version is unchanged", async () => {
+    const { paths } = hostFixture();
+    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old");
+    mkdirSync(dirname(paths.unit), { recursive: true });
+    writeFileSync(paths.unit, "[Unit]\nDescription=old v1 unit\n");
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      log: () => {},
+    });
+    expect(code).toBe(0);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl restart muzzle-execd");
+    expect(argv).not.toContain("systemctl reload muzzle-execd");
   });
 
   test("refuses an agent account that is already root-equivalent", async () => {
