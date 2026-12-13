@@ -56,9 +56,8 @@ export const SUDO_GRANT_DOMAIN_PREFIX = "muzzle-sudo-grant-v1\0";
  * Bounds every sudo param and row must satisfy. The server validates against
  * them (clamping `timeoutMs` into range instead of rejecting it); the client
  * reads the same numbers, so a frame can never drift past a cap silently.
- * The command/arg caps come from the shared vocabulary; the bin-scope caps and
- * the grant-envelope cap live here because the Hub, the web console and the
- * executor all enforce them.
+ * The command/arg caps come from the shared vocabulary; the grant-envelope cap
+ * lives here because the Hub, the web console and the executor all enforce it.
  */
 export const SUDO_REQUEST_LIMITS = {
   maxCommandLength: MAX_COMMAND_LENGTH,
@@ -69,15 +68,11 @@ export const SUDO_REQUEST_LIMITS = {
   maxReasonLength: 512,
   maxRequestIdLength: 128,
   maxHostIdLength: 128,
-  maxProfileLength: 64,
   minTimeoutMs: 1_000,
   maxTimeoutMs: 600_000,
   minGrantTtlSec: 5,
   maxGrantTtlSec: 60,
   maxOutputBytes: 1_048_576,
-  /** `allowedBins` caps: at most 64 names, 128 chars each (`"*"` is the wildcard). */
-  maxAllowedBins: 64,
-  maxAllowedBinLength: 128,
   /** One grant envelope (`payloadB64` + `sigB64`) is a short claim plus a signature. */
   maxGrantEnvelopeBytes: 16 * 1024,
 } as const;
@@ -89,7 +84,6 @@ export interface ExclaveExecutorPosture {
   available: boolean;
   version: string | null;
   hostId: string | null;
-  policyHash: string | null;
   /** Grant-signing kids the executor pins; rotation refuses on an unpinned kid. */
   pinnedGrantKids: string[];
   callerUid: number | null;
@@ -99,6 +93,8 @@ export interface ExclaveExecutorPosture {
 export interface ExclavePosture {
   os: PostureOs;
   arch: string;
+  /** The uid the agent process runs as (`null` when it cannot be determined). */
+  agentUid: number | null;
   executor: ExclaveExecutorPosture;
 }
 
@@ -117,7 +113,6 @@ export interface SudoGrantPayload {
   exclaveId: string;
   hostId: string;
   callerUid: number;
-  profile: string | null;
   execPath: string;
   binarySha256: string;
   argv: string[];
@@ -167,7 +162,6 @@ export interface SudoRequestParams {
   binarySha256: string;
   hostId: string;
   callerUid: number;
-  profile?: string;
   args?: string[];
   cwd: string;
   reason: string;
@@ -237,9 +231,6 @@ export interface SudoRevokeEventPayload {
 export interface ExclaveSudoState {
   enabled: boolean;
   policy: SudoPolicy;
-  allowedBins: string[];
-  /** Present only when `sudo_allowed_bins` was not a string array. */
-  allowedBinsCorrupt?: boolean;
   leaseExpiresAt: string | null;
   posture: ExclavePosture | null;
   lastPostureAt: string | null;
@@ -315,6 +306,7 @@ export function isValidPosture(value: unknown): value is ExclavePosture {
   if (value === null || typeof value !== "object") return false;
   const posture = value as Record<string, unknown>;
   if (!isOneOf(POSTURE_OSES, posture.os) || !isString(posture.arch)) return false;
+  if (!isNullableSafeInteger(posture.agentUid)) return false;
   const executor = posture.executor;
   if (executor === null || typeof executor !== "object") return false;
   const exec = executor as Record<string, unknown>;
@@ -322,7 +314,6 @@ export function isValidPosture(value: unknown): value is ExclavePosture {
     typeof exec.available === "boolean" &&
     isNullableString(exec.version) &&
     isNullableString(exec.hostId) &&
-    isNullableString(exec.policyHash) &&
     isStringArray(exec.pinnedGrantKids) &&
     isNullableSafeInteger(exec.callerUid)
   );
@@ -330,7 +321,7 @@ export function isValidPosture(value: unknown): value is ExclavePosture {
 
 /**
  * The elevation gate on the posture alone: Linux, an available executor, a
- * pinned host/policy identity, at least one pinned grant kid and a real
+ * pinned host identity, at least one pinned grant kid and a real
  * caller uid — `callerUid === 0` (root) is rejected, sudo must not widen an
  * already-root call.
  */
@@ -339,7 +330,6 @@ export function canPostureElevate(posture: ExclavePosture): boolean {
     posture.os === "linux" &&
     posture.executor.available &&
     posture.executor.hostId !== null &&
-    posture.executor.policyHash !== null &&
     posture.executor.pinnedGrantKids.length > 0 &&
     posture.executor.callerUid !== null &&
     posture.executor.callerUid > 0
@@ -353,8 +343,6 @@ export function isExclaveSudoState(value: unknown): value is ExclaveSudoState {
   return (
     typeof state.enabled === "boolean" &&
     isOneOf(SUDO_POLICIES, state.policy) &&
-    isStringArray(state.allowedBins) &&
-    (state.allowedBinsCorrupt === undefined || typeof state.allowedBinsCorrupt === "boolean") &&
     isNullableString(state.leaseExpiresAt) &&
     (state.posture === null || isValidPosture(state.posture)) &&
     isNullableString(state.lastPostureAt)

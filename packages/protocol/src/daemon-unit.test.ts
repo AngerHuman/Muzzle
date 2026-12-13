@@ -1,11 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  EXECD_UNIT_PATH,
-  execdSystemdUnit,
-  executorJsonExample,
-  grantKeysJson,
-  sudoPolicyJsonExample,
-} from "./daemon-unit";
+import { EXECD_UNIT_PATH, execdSystemdUnit, grantKeysJson } from "./daemon-unit";
 
 describe("execdSystemdUnit", () => {
   test("is a root service in the socket group with matching runtime dir modes", () => {
@@ -24,11 +18,14 @@ describe("execdSystemdUnit", () => {
     expect(unit).toMatch(/Group=muzzle-sudo[\s\S]*RuntimeDirectory=muzzle/);
   });
 
-  test("passes the three config files as arguments, never as environment", () => {
+  test("passes host state and grant keys as arguments, never as environment", () => {
     const unit = execdSystemdUnit();
-    expect(unit).toContain("--config /etc/muzzle/executor.json");
+    expect(unit).toContain("--host /var/lib/muzzle-execd/host.json");
     expect(unit).toContain("--keys /etc/muzzle/grant-keys.json");
-    expect(unit).toContain("--policy /etc/muzzle/sudo-policy.json");
+    expect(unit).not.toContain("--config");
+    expect(unit).not.toContain("--policy");
+    expect(unit).not.toContain("executor.json");
+    expect(unit).not.toContain("sudo-policy.json");
     expect(unit).not.toContain("Environment=");
   });
 
@@ -41,7 +38,8 @@ describe("execdSystemdUnit", () => {
       stateDir: "muzzle-state",
     });
     expect(unit).toContain("ExecStart=/opt/muzzle/muzzle-execd");
-    expect(unit).toContain("--config /etc/muzzle-custom/executor.json");
+    expect(unit).toContain("--host /var/lib/muzzle-execd/host.json");
+    expect(unit).toContain("--keys /etc/muzzle-custom/grant-keys.json");
     expect(unit).toContain("Group=agents");
     expect(unit).toContain("RuntimeDirectory=muzzle-run");
     expect(unit).toContain("StateDirectory=muzzle-state");
@@ -81,31 +79,3 @@ describe("grantKeysJson", () => {
   });
 });
 
-describe("executorJsonExample", () => {
-  test("defaults are a parseable, sandboxed host config", () => {
-    const parsed = JSON.parse(executorJsonExample());
-    expect(parsed.v).toBe(1);
-    expect(parsed.socketPath).toBe("/run/muzzle/exec.sock");
-    expect(parsed.allowedUids).toEqual([1000]);
-    expect(parsed.maxGrantTtlSec).toBeLessThanOrEqual(60);
-    expect(parsed.jtiDbPath).toBe("/var/lib/muzzle-execd/jti.db");
-  });
-
-  test("honours hostId and allowedUids overrides", () => {
-    const parsed = JSON.parse(executorJsonExample({ hostId: "host_test", allowedUids: [1001] }));
-    expect(parsed.hostId).toBe("host_test");
-    expect(parsed.allowedUids).toEqual([1001]);
-  });
-});
-
-describe("sudoPolicyJsonExample", () => {
-  test("is a narrow, shell-free profile", () => {
-    const parsed = JSON.parse(sudoPolicyJsonExample());
-    expect(parsed.v).toBe(1);
-    expect(parsed.profiles).toHaveLength(1);
-    expect(parsed.profiles[0].execPath).toBe("/usr/bin/systemctl");
-    expect(parsed.profiles[0].argv.length).toBeGreaterThan(0);
-    // No interpreter may appear as an exec path in the shipped example.
-    expect(parsed.profiles[0].execPath).not.toMatch(/\b(?:sh|bash|python|perl|node|bun)$/);
-  });
-});
