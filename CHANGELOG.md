@@ -57,6 +57,18 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   and cached by target + sha256. `allowedBins` was removed from the API and
   validation; the legacy `sudo_allowed_bins` SQLite column remains in the
   schema as `TEXT NOT NULL DEFAULT '[]'` for compatibility and is never written.
+- **Hub posture identity check (`posture_mismatch`):** `sudo.request` no longer
+  signs whatever `hostId`/`callerUid` the agent claims. Before the idempotency
+  replay and before any mint, the stored `Attest.posture` must confirm
+  `executor.hostId`, `executor.callerUid` (the execd probe's `SO_PEERCRED` uid)
+  and `agentUid`; a null `agentUid` fails closed. A disagreement answers
+  `sudo_unavailable` with `details.reason = "posture_mismatch"` and
+  `details.field` (409 over REST), logs `[sudo] gate refused` with the
+  `exclaveId`, and writes no `sudo_requests` row — so a replay cannot ride a
+  posture that has changed since the original request. Residual limit: the
+  posture is self-attested and not bound to an execd host key, so this closes
+  accidental, stale and inflated claims rather than a fully malicious execd;
+  execd's own `host.json`/`SO_PEERCRED` verification is still the boundary.
 - **Web console:** one toggle and one copyable command prefilled with
   `--allow-uid` and a one-shot token; the allowlist editor and host-setup
   snippets were removed; the token is re-minted on render/copy.
@@ -65,7 +77,7 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   denylist, systemd scope, `hostId`/`callerUid`/`exclaveId`/`jti`, ≤ 60 s).
   Preventive command restrictions belong in a separate Hub-side risk engine
   before signing.
-- **Tests:** 1863 unit / 18 e2e, clean typecheck.
+- **Tests:** 1872 unit / 18 e2e, clean typecheck.
 - **Docs:** `docs/ops/sudo-execd.md` and `docs/design/sudo-gate.md` updated
   for allow-all; `sudo-phase-*.md` and `spike-fexecve-result.md` marked as
   historical.

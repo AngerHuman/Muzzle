@@ -2,6 +2,7 @@ import { SQLiteError } from "bun:sqlite";
 import type { SudoRotationExclave, SudoRotationStatus } from "@muzzle/protocol/admin";
 import {
   canPostureElevate,
+  type ExclavePosture,
   type ExclaveSudoState,
   SUDO_REQUEST_LIMITS,
   type SudoGrantEnvelope,
@@ -143,6 +144,53 @@ export function evaluateSudoGate(state: SudoGateState): void {
 }
 
 /**
+ * One refusal for every identity comparison of `assertPostureMatchesRequest`
+ * below: `sudo_unavailable` (409 over REST), the `posture_mismatch` machine
+ * reason and the attested `field` that disagreed. No value is echoed — the
+ * field alone is what an operator needs to tell a stale posture from a buggy
+ * agent, and the request's own ids are already in the audit trail.
+ */
+function postureMismatch(field: "hostId" | "callerUid" | "agentUid"): SudoError {
+  return new SudoError("sudo_unavailable", `the attested posture does not confirm ${field}.`, {
+    reason: "posture_mismatch",
+    field,
+  });
+}
+
+/**
+ * The posture-vs-request identity gate: a grant asserts `hostId`/`callerUid`
+ * from the request, so the attested posture has to confirm both before the Hub
+ * signs anything. `executor.hostId` and `executor.callerUid` come from execd's
+ * probe (the caller uid is the socket's `SO_PEERCRED`), and `agentUid` is the
+ * agent's own `getuid()`; a disagreement means the request carries an identity
+ * no local party attested — a stale posture after a host/uid change, or an
+ * agent inflating its claim.
+ *
+ * A null `agentUid` fails closed, like the null `executor.hostId`/`callerUid`
+ * that `canPostureElevate` already refuses. The gate only opens on Linux
+ * (`evaluateSudoGate`), where `process.getuid()` always exists, so a null
+ * `agentUid` cannot come from a legitimate elevating host — it is a malformed
+ * or hand-built posture, and "cannot be checked" must not read as "matches".
+ */
+function assertPostureMatchesRequest(
+  posture: ExclavePosture | null,
+  params: SudoRequestParams,
+): asserts posture is ExclavePosture {
+  if (posture === null) {
+    throw new SudoError("sudo_unavailable", "no posture", { reason: "no_posture" });
+  }
+  if (posture.executor.hostId !== params.hostId) {
+    throw postureMismatch("hostId");
+  }
+  if (posture.executor.callerUid !== params.callerUid) {
+    throw postureMismatch("callerUid");
+  }
+  if (posture.agentUid === null || posture.agentUid !== params.callerUid) {
+    throw postureMismatch("agentUid");
+  }
+}
+
+/**
  * `sudo.request`: the gate verdict, then one-shot grant minting.
  *
  * Idempotency is `(exclaveId, idempotencyKey ?? params.requestId)`: a replay
@@ -153,6 +201,10 @@ export function evaluateSudoGate(state: SudoGateState): void {
  * request is approved behind the v1 `always` policy: `decision_actor = "auto"`,
  * the grant blob persisted, the row broadcast as `sudo.resolved` and the expiry
  * coordinator re-armed.
+ *
+ * The gate verdict also pins the identity the grant will claim: the attested
+ * posture must confirm the request's `hostId`, `callerUid` and `agentUid`
+ * (`posture_mismatch`, 409) before the replay is served or a grant is signed.
  */
 /**
  * The one "live grant" predicate (F41), shared by the idempotent replay and
@@ -248,12 +300,18 @@ export async function handleSudoRequest(
   const gateState = parseSudoGateState(exclaveRow);
   try {
     evaluateSudoGate(gateState);
+    // The attested posture must confirm the host/uid the request claims, and it
+    // must do so before the idempotency replay and before any mint: a replay
+    // rides the stored grant back, so a posture that has gone stale since the
+    // first request would otherwise keep buying grants for an identity the
+    // exclave no longer attests.
+    const posture = gateState.posture;
+    assertPostureMatchesRequest(posture, params);
     // The executor pins the grant-signing kids it accepts, so mint only when
     // the active kid is among them: after a rotation a stale posture would
     // otherwise buy grants the executor refuses as an unknown kid — the
     // refusal is named here, not masked as a bad signature downstream (F47).
-    const posture = gateState.posture;
-    if (posture === null || !posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
+    if (!posture.executor.pinnedGrantKids.includes(deps.signer.active.kid)) {
       throw new SudoError(
         "sudo_unavailable",
         "executor does not pin the active grant signing kid.",
@@ -261,12 +319,16 @@ export async function handleSudoRequest(
       );
     }
   } catch (error) {
-    // Every gate refusal is logged with its machine reason (F53).
+    // Every gate refusal is logged with its machine reason (F53); a refusal
+    // that names the conflicting identity field carries it too, so an operator
+    // can tell a stale posture from a buggy agent without the wire frame.
     if (error instanceof SudoError) {
+      const field = error.details?.field;
       warnSudo("gate refused", {
         exclaveId,
         reason: error.details?.reason ?? error.code,
         command: params.command,
+        ...(typeof field === "string" ? { field } : {}),
       });
     }
     throw error;
