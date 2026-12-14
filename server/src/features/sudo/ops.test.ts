@@ -213,6 +213,31 @@ describe("sudo.request op", () => {
     expect(secondResult.payloadB64).toBe(firstResult.payloadB64);
   });
 
+  test("a request whose identity the posture does not attest is a sudo_unavailable frame", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler(deps);
+    const peer = makePeer();
+
+    const outcome = await handler.handle(
+      peer,
+      requestPayload({ params: requestParams({ hostId: "host-9999" }) }),
+    );
+
+    // The machine reason crosses the wire with the frame, so the client can
+    // tell a stale posture from a rejected command.
+    expect(outcome).toEqual({ status: "err", errorCode: "sudo_unavailable" });
+    const frame = onlyFrame(peer);
+    expect(frame.type).toBe("err");
+    expect(frame.code).toBe("sudo_unavailable");
+    expect(frame.details).toEqual({ reason: "posture_mismatch", field: "hostId" });
+    // Nothing was persisted: the refusal happens before the mint.
+    expect(db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).toEqual({
+      n: 0,
+    });
+  });
+
   test("an oversized idempotencyKey is a named bad_request, not a stored row", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
