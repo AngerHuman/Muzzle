@@ -863,6 +863,38 @@ describe("re-running without a token", () => {
     // The artifact went through the staging + version comparison path.
     expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0 (protocol 2.0.0)");
   });
+
+  test("no installed binary and no token is refused with both sources named", async () => {
+    const { paths, target } = installedFixture();
+    // grant-keys.json still exists: this test isolates the executor step, so
+    // the failure must name the missing muzzle-execd, not the keys.
+    rmSync(paths.execdBinary);
+    const lines: string[] = [];
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fetchFn,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain(`no muzzle-execd is installed at ${paths.execdBinary}`);
+    expect(summary).toContain("--token");
+    expect(summary).toContain("--execd-file");
+    // Nothing was downloaded and no host state was written.
+    expect(urls).toEqual([]);
+    expect(existsSync(paths.hostState)).toBe(false);
+  });
 });
 
 describe("the posture probe", () => {
@@ -995,5 +1027,33 @@ describe("the posture probe", () => {
     expect(code).toBe(0);
     expect(probeCalls(exec)).toEqual([]);
     expect(lines.join("\n")).toContain("probe             skipped (no sudo/runuser)");
+  });
+
+  test("a malformed non-JSON probe line is informational, not a crash", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: { status: 0, stdout: "this is not a ProbeOutcome\n", stderr: "" },
+    });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      exists: (path) => path === "/usr/bin/sudo",
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    const summary = lines.join("\n");
+    expect(summary).toContain(
+      "probe             not answerable as uid 1001: this is not a ProbeOutcome",
+    );
+    expect(summary).not.toContain("error —");
+    expect(summary).not.toContain("as root");
   });
 });
