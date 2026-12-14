@@ -48,8 +48,10 @@ existing parent directory up to `/` is group/world-writable or foreign-owned; an
 already-installed `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` fails ownership or
 mode checks; the uid/account does not exist or is uid `0`; the account is in
 `sudo`/`wheel`/`admin`/`root` or has any `sudoers` rule (including one it
-reaches through a group such as `%sudo`); there is no token and no
-`--execd-file`/`--grant-keys-file`. **It never creates a user.** It also never
+reaches through a group such as `%sudo`); there is no `muzzle-execd` source —
+neither `--token` nor `--execd-file`, and the installed binary is absent or does
+not report `2.0.0`; `grant-keys.json` is missing and there is no token and no
+`--grant-keys-file`. **It never creates a user.** It also never
 overwrites an existing `grant-keys.json` — that file is owned by rotation (see
 `keys set` below) and by the two-step key dance.
 
@@ -65,6 +67,58 @@ restart follows three cases:
 
 On a host upgraded from v1, the installer also archives legacy
 `/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to `*.migrated`.
+
+### Re-running without a token
+
+A re-run that only has to update `host.json`, the socket group or the unit does
+not need the Console at all. With neither `--token` nor `--execd-file`, the
+installer keeps `/usr/local/sbin/muzzle-execd` when it already reports `2.0.0`
+and prints:
+
+```
+muzzle-execd /usr/local/sbin/muzzle-execd — unchanged 2.0.0 (installed; no token needed)
+```
+
+An older installed binary, a pre-2.0 one (it has no `--version`) or a missing
+one is **refused** instead of quietly reused — such a host answers
+`protocol_mismatch` to every grant — and the refusal names the installed version
+and points at `--token` / `--execd-file`. Passing either flag always installs
+the bytes it names (the downgrade guard still applies). `grant-keys.json` keeps
+its own rule: never overwritten, and fetched only when it is absent and a token
+is given.
+
+### The posture summary
+
+The installer ends with what the Console will show, read back from the files it
+just wrote:
+
+```
+sudo gate posture
+  agent account     agent (uid 1001)
+  exclave           ex_b9b8d009
+  muzzle-execd      /usr/local/sbin/muzzle-execd (2.0.0)
+  service           muzzle-execd reloaded (SIGHUP: host.json + grant-keys.json)
+  socket            /run/muzzle/exec.sock
+  host.json         host host_0194f0c0-… · uids [1001] · exclaves [ex_b9b8d009]
+  grant keys        1 key(s): a1b2c3d4e5f60708
+  probe             v2.0.0 · hostId host_0194f0c0-…
+```
+
+`probe` is a live reachability check, and it runs **as the agent uid** — the
+same way [`muzzle-execd status`](#status) does it:
+
+```bash
+sudo -n -u #<uid> -- /usr/local/sbin/muzzle-execd --probe --socket /run/muzzle/exec.sock
+```
+
+(or `runuser -u <account> -- …` where sudo is absent; both are `no shell` argv
+invocations). Root is never a caller: a probe as uid `0` is refused
+(`peer_unauthorized`) and writes a `refused` line with `callerUid: 0` to
+journald — on every install — so the installer does not do it. A probe that
+cannot answer prints an informational line (`probe not answerable as uid 1001:
+…`) and the install still exits `0`; a host with neither `sudo` nor `runuser`
+prints `probe skipped (no sudo/runuser)` instead of falling back to root. A
+missing socket still prints the `warning` line just above the probe result.
 
 ### What lands where
 
