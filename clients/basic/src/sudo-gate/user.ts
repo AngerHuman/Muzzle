@@ -17,9 +17,10 @@
  * - group rules (`%sudo`, `%wheel`, …) count too: a `%sudo ALL=(ALL) ALL` line
  *   already gives the user full sudo, so the gate would be a downgrade.
  *
- * Comments, `Defaults` lines and `#include`/`@includedir` directives grant
- * nothing and are skipped, and the drop-ins are scanned directly, so an
- * `#includedir` line cannot hide a rule there.
+ * Comments — whole-line, and inline from an unquoted, unescaped `#` that is not
+ * an id — `Defaults` lines and `#include`/`@includedir` directives grant nothing
+ * and are skipped, and the drop-ins are scanned directly, so an `#includedir`
+ * line cannot hide a rule there.
  *
  * The parser follows the forms sudoers actually accepts, and fails closed on
  * each one:
@@ -180,17 +181,45 @@ function logicalLines(text: string): string[] {
   const lines: string[] = [];
   let index = 0;
   while (index < physical.length) {
-    let line: string = physical[index] ?? "";
+    // Strip the inline comment per physical line, before joining: in sudo the
+    // comment runs to the end of its own line, so it must not swallow a `\`
+    // continuation and the rule on the next line.
+    let line: string = stripInlineComment(physical[index] ?? "");
     index++;
     while (endsWithContinuation(line)) {
       // `?? ""` keeps a dangling continuation at end of file: the rule is still
       // one logical line, which is what a fail-closed read wants.
-      line = `${line.slice(0, -1)} ${physical[index] ?? ""}`;
+      line = `${line.slice(0, -1)} ${stripInlineComment(physical[index] ?? "")}`;
       index++;
     }
     lines.push(line);
   }
   return lines;
+}
+
+/**
+ * Truncates a line at sudo's inline comment: the first `#` that is unquoted,
+ * unescaped and not the start of an id. `#<digits>` and `#-<digits>` are user
+ * specs (the ID rule), so `#1001 …` and `%#1001 …` survive; a `#` inside a quoted
+ * string or after a backslash is literal and survives too.
+ */
+function stripInlineComment(line: string): string {
+  let quoted = false;
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index] ?? "";
+    if (char === "\\" && index + 1 < line.length) {
+      index++;
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (char === "#" && !quoted && !/^#-?[0-9]/.test(line.slice(index))) {
+      return line.slice(0, index);
+    }
+  }
+  return line;
 }
 
 /**
@@ -263,10 +292,11 @@ function userListEnd(trimmed: string): number {
       continue;
     }
     // So does a token made only of `!`: sudo discards whitespace globally, so in
-    // `! hermes, ALL …` the `!` negates `hermes` and the list runs on. A token that
+    // `! hermes, ALL …` the `!` negates `hermes` and the list runs on. The token is
+    // delimited by whitespace or a comma (`alice,! ! hermes`), and a token that
     // merely ends with `!` (`alice!`) is a name, not a negation run.
     let start = index;
-    while (start > 0 && !/\s/.test(trimmed[start - 1] ?? "")) start--;
+    while (start > 0 && !/[\s,]/.test(trimmed[start - 1] ?? "")) start--;
     if (/^!+$/.test(trimmed.slice(start, index))) {
       index = next;
       continue;
