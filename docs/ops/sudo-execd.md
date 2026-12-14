@@ -2,8 +2,10 @@
 
 **`muzzle-execd`** is the host root executor of the Sudo Gate: one root daemon
 per Linux host, reachable only through a Unix domain socket
-(`/run/muzzle/exec.sock`), with no network listener, no mTLS and no agent keys.
-An exclave agent (`clients/basic`, unprivileged) asks the Hub what to run, the
+(`/run/muzzle/exec.sock`), with no network listener, no mTLS and no agent keys
+(the daemon itself opens no network socket; commands it runs may use the
+network — see "The invariants the runner applies" below). An exclave agent
+(`clients/basic`, unprivileged) asks the Hub what to run, the
 Hub signs the exact spec, and the daemon verifies that signature against
 `SO_PEERCRED` and its pinned keys before it spawns anything. Design and
 rationale: [`docs/design/sudo-gate.md`](../design/sudo-gate.md); the wire
@@ -296,6 +298,15 @@ rules left — and they are **sanity guards, not a security boundary**:
   32-hex `jti` without hyphens) with `TasksMax`/`MemoryMax` from the compiled-in
   defaults. A root run on a host without a real systemd scope is refused
   (`exec_failed {reason: "scope_required"}`) rather than silently demoted.
+- the command **can use the network** (`AF_INET`/`AF_INET6` — `apt-get update`,
+  `curl`, package mirrors all work). The generated unit deliberately carries no
+  `RestrictAddressFamilies` (nor `ProtectHome=read-only` or a restrictive
+  `UMask`): a `systemd-run --scope` child is forked inside the execd unit and
+  inherits its seccomp filter, mount namespace and umask, so such a directive
+  would constrain the payload (`EAFNOSUPPORT` for IPv4/IPv6, read-only `/root`,
+  0640 file modes), not just the daemon — and a root payload could bypass it
+  anyway, so it was never a boundary. The daemon binary itself still opens no
+  network listener; what a command may do is decided on the Hub, not here.
 
 ## Blast radius
 

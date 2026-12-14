@@ -214,6 +214,17 @@ about command safety:
 | Resource ceilings    | compiled into `EXECD_DEFAULTS` (`config.ts`), no config file and no live override                                                                     | `config.ts`     |
 | Audit                | one JSON line to journald per `exec`/`refused`/`cancelled`/`timeout`, without raw stdout/stderr/argv                                                  | `audit.ts`      |
 
+The systemd unit is likewise kept free of sandboxing the payload would inherit:
+`systemd-run --scope` forks the command inside `muzzle-execd.service`, so a
+`RestrictAddressFamilies`, `ProtectHome`, restrictive `UMask` or
+`SystemCallFilter` on the unit reaches the payload through fork/exec (seccomp
+is irrevocable — with `RestrictAddressFamilies=AF_UNIX AF_NETLINK` the payload
+got `EAFNOSUPPORT` for `AF_INET`/`AF_INET6`) and would amount to hidden local
+command policy on top of the invariants above. The unit therefore carries only
+explicitly neutral directives (`PrivateTmp=no`, `NoNewPrivileges=no`); the
+daemon opens no network listener itself, and every file it creates is chmod'd
+explicitly (`jti.db` `0600`, socket `0660`, `grant-keys.json` `0644`).
+
 **The denylist is a sanity guard, not a boundary.** It blocks the obvious
 foot-gun ("spawn a shell and run anything") and keeps audit lines readable, but
 it is trivially bypassable (`busybox sh`, a compiled wrapper, `awk`'s
