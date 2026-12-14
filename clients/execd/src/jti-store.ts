@@ -48,8 +48,8 @@ export class JtiStore {
 
   /**
    * Opens (creating when needed) the store: `mkdir -p` the parent at `0700`
-   * (the umask only masks bits inside it, and outside systemd's `ProtectHome`
-   * a mode-less mkdir would land 0755), apply the schema, pin the file and
+   * (the umask only masks bits inside it; under the default `UMask=0022` a
+   * mode-less mkdir would land 0755), apply the schema, pin the file and
    * its WAL sidecars to `0600` (the write modes are umask-masked, so the
    * chmod is what makes it exact) and prune on open — a restart must not
    * carry stale jtis into the new session.

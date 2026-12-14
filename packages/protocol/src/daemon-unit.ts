@@ -28,9 +28,19 @@ export interface ExecdUnitOptions {
 /**
  * The unit is deliberately boring: `User=root` because the executor exists to
  * elevate, `Group=<socketGroup>` so the 0750 runtime directory and the 0660
- * socket share one traversable group, and no network address family beyond
- * AF_UNIX/AF_NETLINK (`systemd-run` needs the latter). Configuration is a
- * command-line argument, never an embedded env: the binary carries no keys.
+ * socket share one traversable group. Configuration is a command-line
+ * argument, never an embedded env: the binary carries no keys.
+ *
+ * The unit carries no sandboxing beyond the two explicitly neutral directives
+ * below: the payload is spawned via `systemd-run --scope`, whose child is
+ * forked inside this unit, so seccomp filters (`RestrictAddressFamilies`,
+ * `SystemCallFilter`), mount-namespace options (`ProtectHome`,
+ * `ProtectSystem`, …) and `UMask` are inherited by the payload and would
+ * constrain the command, not just the daemon (e.g. `EAFNOSUPPORT` for
+ * AF_INET/AF_INET6, read-only `/root`, 0640 file modes). Command policy
+ * belongs to the Hub alone; the daemon itself still opens no network
+ * listener. Every file the daemon creates is chmod'd explicitly, so no
+ * restrictive umask is needed for its own hygiene.
  */
 export function execdSystemdUnit(options: ExecdUnitOptions = {}): string {
   const binaryPath = options.binaryPath ?? "/usr/local/sbin/muzzle-execd";
@@ -60,11 +70,10 @@ export function execdSystemdUnit(options: ExecdUnitOptions = {}): string {
     "ExecReload=/bin/kill -HUP $MAINPID",
     "Restart=on-failure",
     "RestartSec=3",
-    "UMask=0027",
-    "# Hardening (compatible with launching systemctl from the executor):",
+    "# Deliberately NOT sandboxed (a `systemd-run --scope` child inherits the",
+    "# unit's seccomp filter, mount namespace and umask, so any restrictive",
+    "# directive here would also constrain the spawned command):",
     "PrivateTmp=no",
-    "ProtectHome=read-only",
-    "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
     "NoNewPrivileges=no",
     "",
     "[Install]",
