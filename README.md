@@ -111,17 +111,17 @@ compatibility: old exclave binaries get `protocol_mismatch` and must be rebuilt.
 
 One name per entity, across code, API, UI and docs:
 
-| Term                    | Meaning                                                                                                                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Hub** / server        | the Muzzle process: REST + admin WS on `:8081`, mTLS TCP on `:8443`, SQLite                                                                                                    |
-| **host**                | a Linux machine where an agent runs an exclave artifact (and optionally `muzzle-execd`)                                                                                        |
-| **exclave**             | a registered outpost: row in `exclaves`, REST `/api/exclaves/*`, id `ex_…` — a detached piece of the Hub running on an agent's host (the geopolitical meaning of "exclave")    |
-| **exclave artifact**    | the compiled binary `muzzle-<name>-<tokenPrefix>` built for one exclave (`clients/basic`)                                                                                      |
-| **execd**               | `muzzle-execd` (`clients/execd`) — the host-wide root executor daemon for the sudo gate                                                                                        |
-| **session**             | one live mTLS connection of an exclave (max one active; conflict → close `4409`)                                                                                               |
-| **agent**               | the LLM agent (Hermes, Claude Code, …) that runs the artifact and calls its MCP tools                                                                                          |
-| **secrets store**       | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                             |
-| **frame**               | the v2 wire unit: 10-byte header (`MZ2\0`, version, type, body length) + body (not "binary file")                                                                              |
+| Term                 | Meaning                                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Hub** / server     | the Muzzle process: REST + admin WS on `:8081`, mTLS TCP on `:8443`, SQLite                                                                                                 |
+| **host**             | a Linux machine where an agent runs an exclave artifact (and optionally `muzzle-execd`)                                                                                     |
+| **exclave**          | a registered outpost: row in `exclaves`, REST `/api/exclaves/*`, id `ex_…` — a detached piece of the Hub running on an agent's host (the geopolitical meaning of "exclave") |
+| **exclave artifact** | the compiled binary `muzzle-<name>-<tokenPrefix>` built for one exclave (`clients/basic`)                                                                                   |
+| **execd**            | `muzzle-execd` (`clients/execd`) — the host-wide root executor daemon for the sudo gate                                                                                     |
+| **session**          | one live mTLS connection of an exclave (max one active; conflict → close `4409`)                                                                                            |
+| **agent**            | the LLM agent (Hermes, Claude Code, …) that runs the artifact and calls its MCP tools                                                                                       |
+| **secrets store**    | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                          |
+| **frame**            | the v2 wire unit: 10-byte header (`MZ2\0`, version, type, body length) + body (not "binary file")                                                                           |
 
 Legacy id/token prefixes `cl_` and `ag_live_` remain valid (they are baked into
 existing certificates) but must not be used in new code/docs. Historical names
