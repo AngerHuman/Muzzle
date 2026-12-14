@@ -165,8 +165,9 @@ describe("resolveAgentUser", () => {
   });
 
   test("refuses an ALL subject and every group-rule shape", () => {
-    // A leading `#` subject is a comment in sudoers, so it cannot grant: the
-    // "ignores comments" case below covers it explicitly.
+    // A `#` followed by a non-digit starts a comment and grants nothing (covered
+    // by the "ignores comments" case below); a `#<id>` is a user spec instead —
+    // see the numeric-spec tests.
     for (const rule of [
       "ALL ALL=(ALL) ALL",
       "%agent ALL=(ALL) ALL",
@@ -542,11 +543,68 @@ describe("sudoers negation", () => {
     expect(refusal(fixture({ sudoers: "alice! agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
   });
 
+  test("a comma directly before a ! run does not end the user list", () => {
+    const refused = "already has a sudoers rule";
+    // `alice,! ! agent`: the backward scan must stop at the comma, so the token
+    // is `!` — two bangs cancel, agent is allowed.
+    expect(refusal(fixture({ sudoers: "alice,! ! agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    expect(refusal(fixture({ sudoers: "alice,!! agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    // `ALL,! agent`: the last matching subject is `!agent`, so agent is denied.
+    expect(refusal(fixture({ sudoers: "ALL,! agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
   test("still terminates on a negated alias cycle", () => {
     const files = fixture({
       sudoers: ["User_Alias A = !B, agent", "User_Alias B = A", "A ALL=(ALL) ALL", ""].join("\n"),
     });
     expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+});
+
+describe("sudoers inline comments", () => {
+  const refused = "already has a sudoers rule";
+
+  test("an unquoted # in an alias member list starts a comment", () => {
+    const files = fixture({
+      sudoers: "User_Alias AGENTS = alice, agent # agent accounts\nAGENTS ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+
+  test("an unquoted # in a rule's user list starts a comment, agent is still seen", () => {
+    expect(refusal(fixture({ sudoers: "alice, agent#comment ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    expect(
+      refusal(fixture({ sudoers: "alice, #1001 ALL=(ALL) ALL # trailing comment\n" }), 1001),
+    ).toContain(refused);
+  });
+
+  test("a # inside quotes is not a comment", () => {
+    expect(refusal(fixture({ sudoers: '"a#b", agent ALL=(ALL) ALL\n' }), 1001)).toContain(refused);
+  });
+
+  test("#<id> and %#<gid> are ids, not comments", () => {
+    expect(refusal(fixture({ sudoers: "#1001 ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "%#1001 ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(
+      refusal(fixture({ sudoers: "alice, #1002 # not agent\nALL=(ALL) ALL\n" }), 1001),
+    ).toBeNull();
+  });
+
+  test("an escaped # is a literal name, not a comment and not a grant", () => {
+    expect(refusal(fixture({ sudoers: "\\#agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("a comment does not swallow a continuation and the rule after it", () => {
+    const files = fixture({
+      sudoers: "alice ALL=(ALL) ALL # trailing \\\nagent ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1001)).toContain(refused);
   });
 });
 
