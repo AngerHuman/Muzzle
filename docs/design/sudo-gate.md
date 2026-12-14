@@ -6,9 +6,9 @@ the design record of shipped behavior, not a plan. Operations:
 `packages/protocol/src/{sudo,execd,host-state,daemon-unit}.ts`.
 
 The defining change from v1: **there is no local command policy**.
-`muzzle-execd` does not decide *which* command may run — it verifies that the
+`muzzle-execd` does not decide _which_ command may run — it verifies that the
 presented grant was signed by the Hub, bound to this host and this caller uid,
-and that the binary on disk matches the signed hash. Deciding *what* to run
+and that the binary on disk matches the signed hash. Deciding _what_ to run
 belongs on the Hub, where the future risk engine attaches (§7).
 
 **Related decisions:** the multiplexer (`feat/mcp-multiplexer`) is paused. Sudo
@@ -171,7 +171,7 @@ across Hub, Console, and executor: envelope ≤ 16 KiB, `timeoutMs`
 `verifyGrant` (`clients/execd/src/verify.ts`) runs six fail-closed checks, all
 about bindings rather than command intent:
 
-1. **Envelope hardening:** strict base64url and size ≤ 16 KiB *before*
+1. **Envelope hardening:** strict base64url and size ≤ 16 KiB _before_
    decoding.
 2. **Signature:** `kid` exists in `grant-keys.json`, `alg` matches the pinned
    key's algorithm, and `sigB64` verifies over `prefix || payloadB64` verbatim.
@@ -189,7 +189,7 @@ about bindings rather than command intent:
 Then `runner.exec`:
 
 7. **`jti`** is inserted atomically into `jti.db` (SQLite WAL, `0600 root:root`)
-   *before* spawn; conflict → `grant_replayed`. Rows are pruned only after
+   _before_ spawn; conflict → `grant_replayed`. Rows are pruned only after
    `exp + 300 s`, so restarting the daemon does not open a replay window.
 8. **Same file on disk:** re-runs `realpath`, verifies the root-owned directory
    chain, compares `sha256` against `payload.binarySha256` (`binary_changed`),
@@ -203,16 +203,16 @@ With local policy gone, the executor has two jobs: prove authorization (§4) and
 enforce execution invariants. Invariants are command-shape rules, not judgments
 about command safety:
 
-| Invariant            | What it enforces                                                                                                                                      | Where           |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| Fixed `PATH`         | `/usr/sbin:/usr/bin:/sbin:/bin`, never `process.env.PATH`                                                                                             | `runner.ts`     |
-| Root-owned chain     | binary is a regular file, `uid 0`, not group/world-writable; **entire** parent directory chain is root-owned and non-writable                         | `runner.ts`     |
-| `sha256` twice       | hashed during `prepare`, re-checked immediately before spawn                                                                                          | `runner.ts`     |
-| Clean env            | builds `PATH`/`HOME`/`LANG` only — no `LD_*`, no inherited variables                                                                                  | `invariants.ts` |
+| Invariant            | What it enforces                                                                                                                                          | Where           |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
+| Fixed `PATH`         | `/usr/sbin:/usr/bin:/sbin:/bin`, never `process.env.PATH`                                                                                                 | `runner.ts`     |
+| Root-owned chain     | binary is a regular file, `uid 0`, not group/world-writable; **entire** parent directory chain is root-owned and non-writable                             | `runner.ts`     |
+| `sha256` twice       | hashed during `prepare`, re-checked immediately before spawn                                                                                              | `runner.ts`     |
+| Clean env            | builds `PATH`/`HOME`/`LANG` only — no `LD_*`, no inherited variables                                                                                      | `invariants.ts` |
 | Interpreter denylist | `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, `python*`, `perl`, `ruby`, `node`, `bun`, `deno`, `env`, `sudo`, `su`, `doas`, `chroot`, `nsenter`, `unshare` | `invariants.ts` |
-| systemd scope        | `systemd-run --scope` with `TasksMax`/`MemoryMax`, `KillMode=control-group`; root runs refuse without a real systemd scope (`scope_required`)         | `runner.ts`     |
-| Resource ceilings    | compiled into `EXECD_DEFAULTS` (`config.ts`), no config file and no live override                                                                     | `config.ts`     |
-| Audit                | one JSON line to journald per `exec`/`refused`/`cancelled`/`timeout`, without raw stdout/stderr/argv                                                  | `audit.ts`      |
+| systemd scope        | `systemd-run --scope` with `TasksMax`/`MemoryMax`, `KillMode=control-group`; root runs refuse without a real systemd scope (`scope_required`)             | `runner.ts`     |
+| Resource ceilings    | compiled into `EXECD_DEFAULTS` (`config.ts`), no config file and no live override                                                                         | `config.ts`     |
+| Audit                | one JSON line to journald per `exec`/`refused`/`cancelled`/`timeout`, without raw stdout/stderr/argv                                                      | `audit.ts`      |
 
 The systemd unit is likewise kept free of sandboxing the payload would inherit:
 `systemd-run --scope` forks the command inside `muzzle-execd.service`, so a
@@ -240,14 +240,14 @@ are compiled into the binary, so nothing on disk can widen them.
 This section describes what happens when something is compromised. Sudo Gate v2
 is intentionally a mediated root channel, not a sandbox.
 
-| Scenario                           | Impact                                                                                                | What still limits it                                                                                                                               |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Compromised **agent**              | Gets root on this host: requests any command from the Hub, and while `sudo_enabled = 1` the Hub signs | Invariants only (`hostId`, `callerUid`, `allowedExclaves`, pinned `kid`, `jti`, root-owned binary) and ≤ 60 s per grant. No local command policy.  |
+| Scenario                           | Impact                                                                                                | What still limits it                                                                                                                                  |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Compromised **agent**              | Gets root on this host: requests any command from the Hub, and while `sudo_enabled = 1` the Hub signs | Invariants only (`hostId`, `callerUid`, `allowedExclaves`, pinned `kid`, `jti`, root-owned binary) and ≤ 60 s per grant. No local command policy.     |
 | Compromised **Hub**                | Gets root on every host whose `grant-keys.json` pins its key, for every exclave in `allowedExclaves`  | Locally: `host.json` (`allowedUids`/`allowedExclaves`), deny-all shapes (empty `keys`/`allowedUids`/`allowedExclaves`), `systemctl stop muzzle-execd` |
-| Agent ignores `EVENT sudo.revoke`  | Uses an already-issued grant at most once                                                             | `exp ≤ 60 s`; running command bounded by `timeoutMs` or `cancel`                                                                                   |
-| Agent executes a different command | Cannot: grant binds `execPath` + `binarySha256` + `argv` + `cwd`, and the host re-checks the binary   | Signature + `sha256` re-check + root-owned path chain                                                                                              |
+| Agent ignores `EVENT sudo.revoke`  | Uses an already-issued grant at most once                                                             | `exp ≤ 60 s`; running command bounded by `timeoutMs` or `cancel`                                                                                      |
+| Agent executes a different command | Cannot: grant binds `execPath` + `binarySha256` + `argv` + `cwd`, and the host re-checks the binary   | Signature + `sha256` re-check + root-owned path chain                                                                                                 |
 
-What *does* hold: a short-lived signed one-shot grant per call, root-owned
+What _does_ hold: a short-lived signed one-shot grant per call, root-owned
 paths with `sha256` re-check, a restart-safe replay ledger, a full audit line
 per call, and the gate off by default (`sudo_enabled = 0`) on every exclave.
 
@@ -286,15 +286,15 @@ between those two lines.**
 
 ## 8. What was removed in 2.0.0 (and why)
 
-| Removed                                                                                                     | Why                                                                                                                                            |
-| ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/etc/muzzle/sudo-policy.json`, `clients/execd/src/policy.ts`, profiles, `argv` matchers                    | Allow-all: command policy belongs on the Hub as a future risk engine; a local file gave a false sense of containment and drifted from reality  |
-| `allowedBins` / `allowedBinsCorrupt` (`ExclaveSudoState`, `bin_not_allowed`, `scope_corrupt`)               | Same: no binary allowlist on server or UI                                                                                                      |
-| `profile` in `SudoGrantPayload`, `SudoRequestParams`, `ExecdPrepare*`                                       | Spec is explicit; the Hub signs the exact spec                                                                                                 |
-| `policyHash` in posture                                                                                     | Nothing to hash; posture reports `hostId`, `pinnedGrantKids`, `agentUid`, `version`                                                            |
-| `policy_unavailable`, `policy_denied` error codes                                                           | Replaced by `protocol_mismatch`; there is no policy file to miss or fail                                                                       |
-| `/etc/muzzle/executor.json`, `loadExecutorConfig`, `--config`, `--policy`, `--print-unit`, `--check-config` | All ceilings are compiled in (`EXECD_DEFAULTS`); CLI commands are `run`, `status`, `keys set`, `uninstall` (plus the `--version`/`-v` flag)    |
-| `1.0.0` backward compatibility                                                                              | No dual-protocol shim: older agents receive `protocol_mismatch` (accepted rollout break)                                                       |
+| Removed                                                                                                     | Why                                                                                                                                              |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/etc/muzzle/sudo-policy.json`, `clients/execd/src/policy.ts`, profiles, `argv` matchers                    | Allow-all: command policy belongs on the Hub as a future risk engine; a local file gave a false sense of containment and drifted from reality    |
+| `allowedBins` / `allowedBinsCorrupt` (`ExclaveSudoState`, `bin_not_allowed`, `scope_corrupt`)               | Same: no binary allowlist on server or UI                                                                                                        |
+| `profile` in `SudoGrantPayload`, `SudoRequestParams`, `ExecdPrepare*`                                       | Spec is explicit; the Hub signs the exact spec                                                                                                   |
+| `policyHash` in posture                                                                                     | Nothing to hash; posture reports `hostId`, `pinnedGrantKids`, `agentUid`, `version`                                                              |
+| `policy_unavailable`, `policy_denied` error codes                                                           | Replaced by `protocol_mismatch`; there is no policy file to miss or fail                                                                         |
+| `/etc/muzzle/executor.json`, `loadExecutorConfig`, `--config`, `--policy`, `--print-unit`, `--check-config` | All ceilings are compiled in (`EXECD_DEFAULTS`); CLI commands are `run`, `status`, `keys set`, `uninstall` (plus the `--version`/`-v` flag)      |
+| `1.0.0` backward compatibility                                                                              | No dual-protocol shim: older agents receive `protocol_mismatch` (accepted rollout break)                                                         |
 | `fexecve`/`execveat` TOCTOU closure                                                                         | Deferred follow-up: current mitigation is root-owned path chain + `sha256` re-check (see [`spike-fexecve-result.md`](./spike-fexecve-result.md)) |
 
 ---

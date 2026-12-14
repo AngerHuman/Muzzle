@@ -128,7 +128,7 @@ binaries without explicit `sigalgs` will not connect to an ML-DSA-65 server —
   the DB) serves only the exclave TCP port; HTTPS/WSS is enabled only with
   explicit `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
 - RFC 5280: validity encoded as UTCTime for 1950–2049 and GeneralizedTime for
-  >= 2050; IPv6 in `IP:` SAN supports 16 bytes, `::`, IPv4-mapped
+  > = 2050; IPv6 in `IP:` SAN supports 16 bytes, `::`, IPv4-mapped
   (`::ffff:127.0.0.1`), and `%zone`. `MUZZLE_TLS_CERT_DAYS` applies to both
   server and client certificates.
 - Verified live on Bun 1.4.5: all 4 Ed/ML-DSA combinations carry traffic; a
