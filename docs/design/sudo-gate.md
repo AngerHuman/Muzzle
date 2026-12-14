@@ -76,6 +76,11 @@ truth.
    root-owned directory chain and binary, `sha256` re-check before spawn,
    clean env, `systemd-run --scope` for root runs, and an interpreter denylist
    that is a **sanity guard, not a security boundary**.
+7. **The Hub signs only an identity it has attested.** `handleSudoRequest`
+   refuses a request whose `hostId`/`callerUid` the stored `Attest.posture`
+   does not confirm (`posture_mismatch`, 409) before any replay or mint, so the
+   grant's identity can never be a value only the agent asserted (§2). The
+   posture itself is self-attested — see the residual limit there.
 
 ---
 
@@ -91,7 +96,7 @@ Agent ──MCP──► clients/basic (agent UID, mTLS) ──UDS (SO_PEERCRED)
                      │      binarySha256, argv, cwd}                          │
                      │                                                        │
                      │ 2. OP sudo.request (mTLS) ──► Hub                      │
-                     │      gate: posture → canPostureElevate → sudo_enabled   │
+                     │      gate: posture → identity → sudo_enabled            │
                      │      ┌──────────────────────────────────────────────┐   │
                      │      │ RISK ENGINE / APPROVAL SEAM (see §7)         │   │
                      │      └──────────────────────────────────────────────┘   │
@@ -114,7 +119,53 @@ a compromised agent lies in `sudo.request` (spoofs `hostId`, `callerUid`,
 `execPath`, `binarySha256`, or `argv`), the Hub signs those exact values — and
 `muzzle-execd` rejects the grant in step 3 because they do not match the real
 `SO_PEERCRED`, local `hostId`, or `sha256` on disk (fail-closed). No second
-host-side policy is needed for this: the bindings are the check.
+host-side policy is needed for this: the bindings are the check. The Hub also
+refuses the request when the identity it claims contradicts the attested
+posture (see the identity check below); that check is a fail-fast courtesy, not
+the boundary.
+
+**Hub-side identity check (`posture_mismatch`).**
+
+`handleSudoRequest` (`server/src/features/sudo/service.ts`) will not sign a
+`hostId`/`callerUid` the exclave's stored `Attest.posture` does not confirm. The
+comparison runs after `evaluateSudoGate` and **before the idempotency replay**,
+so a replay of an earlier request cannot ride a posture that has since changed:
+
+| Attested field       | Must equal         | Source of the attestation          |
+| -------------------- | ------------------ | ---------------------------------- |
+| `executor.hostId`    | `params.hostId`    | `host.json` via the execd `probe`  |
+| `executor.callerUid` | `params.callerUid` | the UDS caller uid (`SO_PEERCRED`) |
+| `agentUid`           | `params.callerUid` | the agent process's own `getuid()` |
+
+- A missing posture is still the gate's `no_posture`; the identity check never
+  runs without one.
+- A **null `agentUid` fails closed**: the gate only opens on Linux, where
+  `process.getuid()` always exists, so an absent `agentUid` is a malformed or
+  hand-built posture rather than a legitimate host. "Cannot be checked" is not
+  "matches".
+- Every disagreement answers `SudoError("sudo_unavailable", …)` with
+  `details.reason = "posture_mismatch"` and `details.field` naming the field
+  (409 over REST, an `err` frame with the same details on the op wire). No
+  `sudo_requests` row is written, no `jti` is minted, no `sudo.resolved` event
+  is broadcast and the expiry coordinator is not re-armed. The refusal is
+  logged as `[sudo] gate refused {exclaveId, reason, command, field}`.
+- The existing `evaluateSudoGate` verdict and the `pinnedGrantKids` check run
+  unchanged around it.
+
+**Residual limit — the posture is self-attested.** `Attest.posture` arrives
+from `clients/basic` over the mTLS channel; nothing cryptographically binds it
+to the execd host key, so a fully compromised execd (or an agent that lies
+about the probe result) can attest any `hostId`/`callerUid` it likes and this
+check will agree with the request. What it does close is the accidental and the
+stale: an agent that inflates its `callerUid`, a request minted before a host's
+identity changed, and a buggy client that hardcodes one uid — all of which used
+to be signed silently. The binding that still holds for a malicious host is
+execd's own verification in step 3: the grant's `hostId` and `callerUid` must
+match `host.json` and the real `SO_PEERCRED`, so a grant minted for an
+unattested identity is refused at execution rather than escalated. Making the
+posture itself unforgeable needs a signed `probe` response (an execd host key
+signing the posture, verified by the Hub) — not implemented; it sits in the
+TODO list at the end of this document.
 
 **Client concurrency (`clients/basic`):** `sudo.request` returns immediately
 (`approved` + grant) without occupying a `maxInflight` slot; `tools/call`
@@ -251,6 +302,14 @@ What _does_ hold: a short-lived signed one-shot grant per call, root-owned
 paths with `sha256` re-check, a restart-safe replay ledger, a full audit line
 per call, and the gate off by default (`sudo_enabled = 0`) on every exclave.
 
+The Hub's `posture_mismatch` check (§2) narrows the **agent** row without
+changing this table: it refuses a request whose `hostId`/`callerUid` the
+attested posture contradicts, which stops an agent inflating its claim and a
+replay under a stale posture. It does not stop a compromised `muzzle-execd`,
+which reports the posture in the first place and can attest whatever identity
+the request will claim; there the only remaining check is execd's own
+verification of `host.json`/`SO_PEERCRED` before it executes.
+
 Expecting `muzzle-execd` to block dangerous commands is **wrong by design**. If
 you need "only these commands," that restriction belongs on the Hub (§7), not
 on the host.
@@ -385,11 +444,14 @@ Three independent audits (removed from the repo; history lives in git) found
 
 ### Locked decisions and TODO
 
-**Locked:** allow-all with mediation; grant carries the exact spec; Ed25519
-default, ML-DSA-65 optional; `Event` unchanged; Linux-only; scrub grant blobs
-after `sudo.report` and in `ExpiryCoordinator`.
+**Locked:** allow-all with mediation; grant carries the exact spec; the Hub
+signs only an identity the attested posture confirms (`posture_mismatch`);
+Ed25519 default, ML-DSA-65 optional; `Event` unchanged; Linux-only; scrub grant
+blobs after `sudo.report` and in `ExpiryCoordinator`.
 
 **TODO:** capability-level risk engine and `approve`/`lease` + step-up (seam in
-§7); `ApprovalsPage` and per-token `argv` rendering; `fexecve`/`execveat`
-hardening; macOS executor (`launchd`, `getpeereid`); live ML-DSA-65
-verification in `node:crypto`; grant-blob retention policy if audit requires it.
+§7); an execd-signed posture (host key over the `probe` answer, verified by the
+Hub) so `posture_mismatch` also covers a malicious execd; `ApprovalsPage` and
+per-token `argv` rendering; `fexecve`/`execveat` hardening; macOS executor
+(`launchd`, `getpeereid`); live ML-DSA-65 verification in `node:crypto`;
+grant-blob retention policy if audit requires it.
