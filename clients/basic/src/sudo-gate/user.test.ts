@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { groupNamesOf, parseGroup, parsePasswd, resolveAgentUser } from "./user";
+import { groupIdsOf, groupNamesOf, parseGroup, parsePasswd, resolveAgentUser } from "./user";
 
 /**
  * The agent-account validator. Every case drives the real parser against
@@ -88,6 +88,17 @@ describe("parsePasswd / parseGroup", () => {
     // Only the primary group: `users` never lists agent as a member.
     expect(groupNamesOf(agent, groups)).toEqual(["agent"]);
   });
+
+  test("groupIdsOf unions the passwd gid with every membership gid", () => {
+    const users = parsePasswd(PASSWD);
+    const agent = users.find((user) => user.name === "agent");
+    expect(agent).toBeDefined();
+    if (agent === undefined) return;
+    expect(groupIdsOf(agent, parseGroup(GROUP))).toEqual([1001]);
+    // A supplementary membership contributes its gid too: `%#100` must match.
+    const joined = parseGroup(GROUP.replace("users:x:100:", "users:x:100:agent"));
+    expect(groupIdsOf(agent, joined)).toEqual([1001, 100]);
+  });
 });
 
 describe("resolveAgentUser", () => {
@@ -154,8 +165,9 @@ describe("resolveAgentUser", () => {
   });
 
   test("refuses an ALL subject and every group-rule shape", () => {
-    // A leading `#` subject is a comment in sudoers, so it cannot grant: the
-    // "ignores comments" case below covers it explicitly.
+    // A `#` followed by a non-digit starts a comment and grants nothing (covered
+    // by the "ignores comments" case below); a `#<id>` is a user spec instead —
+    // see the numeric-spec tests.
     for (const rule of [
       "ALL ALL=(ALL) ALL",
       "%agent ALL=(ALL) ALL",
@@ -220,5 +232,462 @@ describe("resolveAgentUser", () => {
     // With no /etc/group the only group name known is… none: the check cannot
     // invent one, so the account passes the group gate.
     expect(user.groups).toEqual([]);
+    // The gid still comes from /etc/passwd, so `%#1001` remains catchable.
+    expect(user.gids).toEqual([1001]);
+  });
+});
+
+/**
+ * The shapes sudoers accepts and the v1 gate used to miss. Each test drives the
+ * real validator against a fixture, so a "not refused" assertion proves the
+ * parser did not invent a grant either.
+ */
+
+/** The refusal message for `allowUid`, or `null` when the account is admitted. */
+function refusal(files: Fixture, allowUid: number): string | null {
+  try {
+    resolveAgentUser({ ...files, allowUid });
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+describe("sudoers user lists", () => {
+  test("refuses the second name of `alice,bob ALL=(ALL) ALL`", () => {
+    const files = fixture({
+      passwd: `${PASSWD}\nbob:x:1010:1010::/home/bob:/bin/sh`,
+      sudoers: "alice,bob ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1010)).toContain("bob already has a sudoers rule");
+  });
+
+  test("refuses every account in a comma-separated list, not just the first", () => {
+    const files = fixture({ sudoers: "alice,agent ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+
+  test("does not flag an account that is not in the list", () => {
+    const files = fixture({ sudoers: "alice,builder ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toBeNull();
+  });
+
+  test("tolerates whitespace around the commas", () => {
+    expect(refusal(fixture({ sudoers: "alice,  agent ALL=(ALL) NOPASSWD: ALL\n" }), 1001)).toMatch(
+      /agent\s+ALL=\(ALL\) NOPASSWD: ALL/,
+    );
+    expect(refusal(fixture({ sudoers: "alice , agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      "already has a sudoers rule",
+    );
+  });
+
+  test("reads a subject that follows another subject's group rule", () => {
+    const files = fixture({ sudoers: "alice,%builder,agent ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("already has a sudoers rule");
+  });
+});
+
+describe("sudoers numeric user and group specs", () => {
+  test("refuses a #<uid> subject matching the account's uid", () => {
+    const files = fixture({ sudoers: "alice, #1001 ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+
+  test("does not flag a #<uid> subject for another uid", () => {
+    expect(refusal(fixture({ sudoers: "alice, #1002 ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+    // A non-numeric `#` subject is not an id either.
+    expect(refusal(fixture({ sudoers: "alice, #agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("refuses a #<uid> rule at the start of a line — sudo's lexer reads it as a user spec", () => {
+    const files = fixture({ sudoers: "#1001 ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+    // Also as a later member of the list, and with the optional minus parsed as an id.
+    expect(refusal(fixture({ sudoers: "#1001,builder ALL=(ALL) ALL\n" }), 1001)).toContain(
+      "already has a sudoers rule",
+    );
+  });
+
+  test("a negative uid spec only matches an account whose passwd uid really is negative", () => {
+    // `#-1` is an id per the ID regex, not a comment — but no normal account
+    // has uid -1, so it grants nothing and must not refuse agent.
+    expect(refusal(fixture({ sudoers: "#-1 ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+    // Fail-closed: if an account with that uid exists, the rule is its.
+    const files = fixture({
+      passwd: `${PASSWD}\nneg:x:-1:-1::/home/neg:/bin/sh`,
+      sudoers: "#-1 ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, -1)).toContain("neg already has a sudoers rule");
+  });
+
+  test("# followed by a non-digit is still a comment or an include directive", () => {
+    const files = fixture({
+      sudoers: [
+        "# agent ALL=(ALL) ALL",
+        "#agent ALL=(ALL) ALL",
+        "#includedir /etc/sudoers.d",
+        "#include /etc/sudoers.other",
+        "#- agent ALL=(ALL) ALL",
+      ].join("\n"),
+    });
+    expect(refusal(files, 1001)).toBeNull();
+  });
+
+  test("refuses a %#<gid> subject matching the account's primary gid", () => {
+    const files = fixture({ sudoers: "%#1001 ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("already has a sudoers rule");
+  });
+
+  test("refuses a %#<gid> subject matching a supplementary gid", () => {
+    const files = fixture({
+      sudoers: "%#100 ALL=(ALL) ALL\n",
+      group: GROUP.replace("users:x:100:", "users:x:100:agent"),
+    });
+    expect(refusal(files, 1001)).toContain("already has a sudoers rule");
+  });
+
+  test("does not flag a %#<gid> subject for a gid the account does not hold", () => {
+    expect(refusal(fixture({ sudoers: "%#999 ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+});
+
+describe("sudoers User_Alias resolution", () => {
+  test("refuses a member of an alias defined below the rule that uses it", () => {
+    const files = fixture({
+      sudoers: "AGENTS ALL=(ALL) ALL\nUser_Alias AGENTS = agent, builder\n",
+    });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+    expect(refusal(files, 1002)).toContain("builder already has a sudoers rule");
+  });
+
+  test("does not flag an account that is in no alias the rule names", () => {
+    const files = fixture({
+      sudoers: "AGENTS ALL=(ALL) ALL\nUser_Alias AGENTS = alice, builder\n",
+    });
+    expect(refusal(files, 1001)).toBeNull();
+  });
+
+  test("an alias definition alone grants nothing", () => {
+    const files = fixture({ sudoers: "User_Alias AGENTS = agent, builder\n" });
+    expect(refusal(files, 1001)).toBeNull();
+  });
+
+  test("follows nested aliases", () => {
+    const files = fixture({
+      sudoers: [
+        "User_Alias INNER = agent",
+        "User_Alias OUTER = INNER, builder",
+        "OUTER ALL=(ALL) ALL",
+        "",
+      ].join("\n"),
+    });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+    expect(refusal(files, 1002)).toContain("builder already has a sudoers rule");
+  });
+
+  test("terminates on alias cycles and still finds the real member", () => {
+    const cyclic = fixture({
+      sudoers: ["User_Alias A = B, agent", "User_Alias B = A", "A ALL=(ALL) ALL", ""].join("\n"),
+    });
+    expect(refusal(cyclic, 1001)).toContain("agent already has a sudoers rule");
+
+    // A pure cycle covers nobody: the parser must stop, not hang.
+    const empty = fixture({
+      sudoers: ["User_Alias A = B", "User_Alias B = A", "A ALL=(ALL) ALL", ""].join("\n"),
+    });
+    expect(refusal(empty, 1001)).toBeNull();
+  });
+
+  test("resolves an alias across files with numeric and group members", () => {
+    const files = fixture({
+      sudoers: "User_Alias AGENTS = %agent, #1001, alice\n",
+      dropIns: { agents: "AGENTS ALL=(ALL) ALL\n" },
+    });
+    expect(refusal(files, 1001)).toContain("sudoers.d/agents");
+  });
+
+  test("collects every colon-separated alias on one User_Alias line", () => {
+    // `User_Alias A = alice : B = agent` defines two aliases, not one whose
+    // members are "alice" and "B = agent".
+    const files = fixture({ sudoers: "User_Alias A = alice : B = agent\nB ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+
+  test("handles several colon-separated specs and a negative case", () => {
+    const files = fixture({
+      sudoers: "User_Alias A = alice : B = agent : C = builder\nC ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1002)).toContain("builder already has a sudoers rule");
+    // A and B hold accounts that are not the one being validated.
+    const others = fixture({
+      sudoers: "User_Alias A = alice : B = builder : C = ops\nC ALL=(ALL) ALL\n",
+    });
+    expect(refusal(others, 1001)).toBeNull();
+  });
+
+  test("does not split the ':' of %:group or an escaped colon", () => {
+    // `%:agent` is one subject; splitting it would lose the group and let the
+    // rule through.
+    const files = fixture({ sudoers: "User_Alias A = %:agent\nA ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("already has a sudoers rule");
+    const escaped = fixture({ sudoers: "User_Alias A = alice\\:bob\nA ALL=(ALL) ALL\n" });
+    expect(refusal(escaped, 1001)).toBeNull();
+  });
+});
+
+describe("sudoers negation", () => {
+  test("the LAST matching subject decides: !agent, ALL grants; ALL, !agent does not", () => {
+    // sudo's userlist_matches() keeps the verdict of the last matching item in
+    // source order, so order matters — this is not a positive/negative set.
+    const refused = "already has a sudoers rule";
+    expect(refusal(fixture({ sudoers: "!agent, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "ALL, !agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+    expect(refusal(fixture({ sudoers: "!agent, agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    expect(refusal(fixture({ sudoers: "agent, !agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("!!agent and !!ALL are grants; !!!agent is not", () => {
+    for (const rule of ["!!agent ALL=(ALL) ALL", "!!ALL ALL=(ALL) ALL"]) {
+      expect(refusal(fixture({ sudoers: `${rule}\n` }), 1001), rule).toContain(
+        "already has a sudoers rule",
+      );
+    }
+    // Three `!`s flip twice and once: deny.
+    expect(refusal(fixture({ sudoers: "!!!agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("a negated subject of another kind only excludes that kind", () => {
+    // agent is allowed by name and excluded by nothing that matches her.
+    const files = fixture({ sudoers: "agent, !builder ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("already has a sudoers rule");
+    // The same shape excludes by group, uid and gid.
+    for (const rule of [
+      "ALL, !%agent ALL=(ALL) ALL",
+      "ALL, !#1001 ALL=(ALL) ALL",
+      "ALL, !%#1001 ALL=(ALL) ALL",
+    ]) {
+      expect(refusal(fixture({ sudoers: `${rule}\n` }), 1001), rule).toBeNull();
+    }
+  });
+
+  test("negation applies to an alias used in the rule", () => {
+    const defs = "User_Alias AGENTS = agent\n";
+    expect(refusal(fixture({ sudoers: `${defs}!AGENTS ALL=(ALL) ALL\n` }), 1001)).toBeNull();
+    expect(refusal(fixture({ sudoers: `${defs}!!AGENTS ALL=(ALL) ALL\n` }), 1001)).toContain(
+      "already has a sudoers rule",
+    );
+  });
+
+  test("an alias contributes its own last-match verdict, and an outer ! flips it", () => {
+    // A = ALL, !agent: A's verdict for agent is deny (its last matching member),
+    // for builder it is allow.
+    const defs = "User_Alias A = ALL, !agent\n";
+    const withA = fixture({ sudoers: `${defs}A ALL=(ALL) ALL\n` });
+    expect(refusal(withA, 1001)).toBeNull();
+    expect(refusal(withA, 1002)).toContain("builder already has a sudoers rule");
+    // ALL after A re-allows agent; A after ALL denies her again.
+    expect(refusal(fixture({ sudoers: `${defs}A, ALL ALL=(ALL) ALL\n` }), 1001)).toContain(
+      "already has a sudoers rule",
+    );
+    expect(refusal(fixture({ sudoers: `${defs}ALL, A ALL=(ALL) ALL\n` }), 1001)).toBeNull();
+    // !A flips the alias's deny into an allow, so agent is granted.
+    expect(refusal(fixture({ sudoers: `${defs}!A ALL=(ALL) ALL\n` }), 1001)).toContain(
+      "already has a sudoers rule",
+    );
+  });
+
+  test("carries negation through alias member lists and nesting", () => {
+    // A = ALL, !agent: the alias covers everyone except agent.
+    const files = fixture({
+      sudoers: "User_Alias A = ALL, !agent\nA ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1001)).toBeNull();
+    expect(refusal(files, 1002)).toContain("builder already has a sudoers rule");
+
+    // Nested: OUTER = INNER, INNER = ALL, !agent — agent stays excluded.
+    const nested = fixture({
+      sudoers: [
+        "User_Alias INNER = ALL, !agent",
+        "User_Alias OUTER = INNER",
+        "OUTER ALL=(ALL) ALL",
+        "",
+      ].join("\n"),
+    });
+    expect(refusal(nested, 1001)).toBeNull();
+    expect(refusal(nested, 1002)).toContain("already has a sudoers rule");
+  });
+
+  test("whitespace between the ! run and its subject does not end the user list", () => {
+    // sudo's lexer discards whitespace globally: `! agent` is `!agent`.
+    const refused = "already has a sudoers rule";
+    expect(refusal(fixture({ sudoers: "! agent, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "ALL, ! agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+    expect(refusal(fixture({ sudoers: "!! agent ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "!! ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "! #1001, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "! %agent, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    // Bangs apart from each other still XOR: `! ! agent` allows agent.
+    expect(refusal(fixture({ sudoers: "! ! agent, !agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+    expect(refusal(fixture({ sudoers: "! ! agent ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    // A lone negation that matches is a deny, never a grant.
+    expect(refusal(fixture({ sudoers: "! agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("a token that merely ends with ! is a name, not a negation run", () => {
+    // `alice!` is not `!` applied to `agent`: the list ends at the whitespace, so
+    // the rest of the line is the host list and agent is not granted.
+    expect(refusal(fixture({ sudoers: "alice! agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("a comma directly before a ! run does not end the user list", () => {
+    const refused = "already has a sudoers rule";
+    // `alice,! ! agent`: the backward scan must stop at the comma, so the token
+    // is `!` — two bangs cancel, agent is allowed.
+    expect(refusal(fixture({ sudoers: "alice,! ! agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    expect(refusal(fixture({ sudoers: "alice,!! agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    // `ALL,! agent`: the last matching subject is `!agent`, so agent is denied.
+    expect(refusal(fixture({ sudoers: "ALL,! agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("still terminates on a negated alias cycle", () => {
+    const files = fixture({
+      sudoers: ["User_Alias A = !B, agent", "User_Alias B = A", "A ALL=(ALL) ALL", ""].join("\n"),
+    });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+});
+
+describe("sudoers inline comments", () => {
+  const refused = "already has a sudoers rule";
+
+  test("an unquoted # in an alias member list starts a comment", () => {
+    const files = fixture({
+      sudoers: "User_Alias AGENTS = alice, agent # agent accounts\nAGENTS ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
+  });
+
+  test("an unquoted # in a rule's user list starts a comment, agent is still seen", () => {
+    expect(refusal(fixture({ sudoers: "alice, agent#comment ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    expect(
+      refusal(fixture({ sudoers: "alice, #1001 ALL=(ALL) ALL # trailing comment\n" }), 1001),
+    ).toContain(refused);
+  });
+
+  test("a # inside quotes is not a comment", () => {
+    expect(refusal(fixture({ sudoers: '"a#b", agent ALL=(ALL) ALL\n' }), 1001)).toContain(refused);
+  });
+
+  test("#<id> and %#<gid> are ids, not comments", () => {
+    expect(refusal(fixture({ sudoers: "#1001 ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: "%#1001 ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
+    expect(
+      refusal(fixture({ sudoers: "alice, #1002 # not agent\nALL=(ALL) ALL\n" }), 1001),
+    ).toBeNull();
+  });
+
+  test("an escaped # is a literal name, not a comment and not a grant", () => {
+    expect(refusal(fixture({ sudoers: "\\#agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+
+  test("a comment does not swallow a continuation and the rule after it", () => {
+    const files = fixture({
+      sudoers: "alice ALL=(ALL) ALL # trailing \\\nagent ALL=(ALL) ALL\n",
+    });
+    expect(refusal(files, 1001)).toContain(refused);
+  });
+});
+
+describe("sudoers quoted and escaped subjects", () => {
+  const refused = "already has a sudoers rule";
+
+  test("a double-quoted user spec grants the named account", () => {
+    expect(refusal(fixture({ sudoers: '"agent" ALL=(ALL) ALL\n' }), 1001)).toContain(refused);
+    // A quoted other account is not flagged.
+    expect(refusal(fixture({ sudoers: '"builder" ALL=(ALL) ALL\n' }), 1001)).toBeNull();
+  });
+
+  test("a quoted member of a comma-separated list", () => {
+    expect(refusal(fixture({ sudoers: 'alice, "agent" ALL=(ALL) ALL\n' }), 1001)).toContain(
+      refused,
+    );
+  });
+
+  test("whitespace and commas inside quotes do not end or split the list", () => {
+    expect(
+      refusal(fixture({ sudoers: 'alice, "bob smith", agent ALL=(ALL) ALL\n' }), 1001),
+    ).toContain(refused);
+    expect(
+      refusal(fixture({ sudoers: 'alice, "bob,smith", agent ALL=(ALL) ALL\n' }), 1001),
+    ).toContain(refused);
+  });
+
+  test("quoted uid and group specs still match", () => {
+    expect(refusal(fixture({ sudoers: '"#1001" ALL=(ALL) ALL\n' }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: '"%agent" ALL=(ALL) ALL\n' }), 1001)).toContain(refused);
+    expect(refusal(fixture({ sudoers: '"%#1001" ALL=(ALL) ALL\n' }), 1001)).toContain(refused);
+  });
+
+  test("a quoted alias member is unquoted before matching", () => {
+    const files = fixture({ sudoers: 'User_Alias A = "agent"\nA ALL=(ALL) ALL\n' });
+    expect(refusal(files, 1001)).toContain(refused);
+  });
+
+  test("a comma inside a quoted alias member is not a separator", () => {
+    // `"a,b"` is the single name `a,b`, so the alias grants nobody here …
+    const oneMember = fixture({ sudoers: 'User_Alias A = "a,b"\nA ALL=(ALL) ALL\n' });
+    expect(refusal(oneMember, 1001)).toBeNull();
+    // … while the unquoted member after it still counts.
+    const files = fixture({ sudoers: 'User_Alias A = "a,b", agent\nA ALL=(ALL) ALL\n' });
+    expect(refusal(files, 1001)).toContain(refused);
+  });
+
+  test("a backslash-escaped character is part of the name, not a delimiter", () => {
+    expect(refusal(fixture({ sudoers: "ali\\ ce, agent ALL=(ALL) ALL\n" }), 1001)).toContain(
+      refused,
+    );
+    // An escaped space inside a quoted name, and an escaped comma.
+    expect(refusal(fixture({ sudoers: '"ali\\ ce", agent ALL=(ALL) ALL\n' }), 1001)).toContain(
+      refused,
+    );
+    expect(refusal(fixture({ sudoers: '"ali\\,ce", agent ALL=(ALL) ALL\n' }), 1001)).toContain(
+      refused,
+    );
+    // `\!` is a literal bang, not a negation: the account is not denied by it.
+    expect(refusal(fixture({ sudoers: "\\!agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
+  });
+});
+
+describe("sudoers line continuations", () => {
+  test("finds a rule split by a trailing backslash", () => {
+    const files = fixture({ sudoers: "agent \\\n  ALL=(ALL) NOPASSWD: ALL\n" });
+    expect(refusal(files, 1001)).toMatch(/agent\s+ALL=\(ALL\) NOPASSWD: ALL/);
+  });
+
+  test("finds a user list split by a trailing backslash", () => {
+    const files = fixture({ sudoers: "alice, \\\n  agent ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("already has a sudoers rule");
+  });
+
+  test("does not flag an account the split rule does not name", () => {
+    const files = fixture({ sudoers: "builder \\\n  ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toBeNull();
+  });
+
+  test("does not join an escaped backslash at end of line", () => {
+    // `\\` is a literal backslash: the next line is a rule of its own, so a
+    // parser that joined it would report only `builder` and miss `agent`.
+    const files = fixture({ sudoers: "builder ALL=(ALL) ALL\\\\\nagent ALL=(ALL) ALL\n" });
+    expect(refusal(files, 1001)).toContain("agent already has a sudoers rule");
   });
 });
