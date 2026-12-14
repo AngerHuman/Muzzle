@@ -16,6 +16,7 @@ import type { Config } from "../config";
 import {
   compareVersions,
   type ExecFn,
+  type ExecResult,
   type FetchFn,
   isSudoGateInvocation,
   parseSudoGateArgs,
@@ -179,6 +180,66 @@ function rootOwnedStat(): (path: string) => {
     uid: 0,
     mode: 0o755,
   });
+}
+
+/** The installed binary's bytes, so a test can see whether they were rewritten. */
+const INSTALLED_BYTES = "installed-execd\n";
+
+/**
+ * A host that has already been installed once: the exclave copy, an executor
+ * binary and a `grant-keys.json` are all in place, so a re-run needs no token.
+ */
+function installedFixture(): { root: string; paths: SudoGatePaths; target: string } {
+  const { root, paths } = hostFixture();
+  const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, "binary-v2");
+  mkdirSync(dirname(paths.execdBinary), { recursive: true });
+  writeFileSync(paths.execdBinary, INSTALLED_BYTES);
+  mkdirSync(dirname(paths.grantKeys), { recursive: true });
+  writeFileSync(
+    paths.grantKeys,
+    JSON.stringify({ v: 1, keys: [{ kid: "aaaaaaaaaaaaaaaa", alg: "ed25519", pubPem: "PEM" }] }),
+  );
+  return { root, paths, target };
+}
+
+/** One `--probe` answer, shaped exactly as `muzzle-execd --probe` prints it. */
+const PROBE_OK = {
+  ok: true,
+  result: {
+    available: true,
+    version: "2.0.0",
+    os: "linux",
+    arch: "x64",
+    hostId: "host_probe",
+    pinnedGrantKids: ["aaaaaaaaaaaaaaaa"],
+    callerUid: 1001,
+  },
+};
+
+/**
+ * A fake `exec` for the two commands these tests are about: the installed
+ * binary's `--version` and the agent-uid probe. Everything else (systemctl,
+ * groupadd, usermod) succeeds silently.
+ */
+function fakeHostExec(options: { version?: string; probe: ExecResult }): ExecFn {
+  const calls: string[][] = [];
+  const exec: ExecFn = (argv) => {
+    calls.push(argv);
+    if (argv[1] === "--version") {
+      return { status: 0, stdout: `${options.version ?? "2.0.0"}\n`, stderr: "" };
+    }
+    if (argv.includes("--probe")) return options.probe;
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  (exec as unknown as { calls: string[][] }).calls = calls;
+  return exec;
+}
+
+/** The probe argv, i.e. every call that carries `--probe`. */
+function probeCalls(exec: ExecFn): string[][] {
+  return callsOf(exec).filter((call) => call.includes("--probe"));
 }
 
 describe("parseSudoGateArgs", () => {
@@ -677,5 +738,322 @@ describe("runSudoGate", () => {
     expect(existsSync(paths.execdBinary)).toBe(false);
     expect(existsSync(paths.hostState)).toBe(false);
     expect(existsSync(paths.unit)).toBe(false);
+  });
+});
+
+describe("re-running without a token", () => {
+  test("an installed current muzzle-execd is reused and nothing is downloaded", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: { status: 1, stdout: '{"ok":false,"reason":"connect ENOENT"}\n', stderr: "" },
+    });
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fetchFn,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    // Neither the binary nor the keys are fetched: the whole point of the
+    // re-run is host.json/unit.
+    expect(urls).toEqual([]);
+    expect(lines.join("\n")).toContain(
+      `muzzle-execd ${paths.execdBinary} — unchanged 2.0.0 (installed; no token needed)`,
+    );
+    // The installed bytes were not rewritten; the rest of the flow still ran.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(JSON.parse(readFileSync(paths.hostState, "utf8")).allowedUids).toEqual([1001]);
+    expect(existsSync(paths.unit)).toBe(true);
+  });
+
+  test("an older installed muzzle-execd is refused, naming its version and the two sources", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        version: "1.9.0",
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fetchFn,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain(`the muzzle-execd installed at ${paths.execdBinary} is 1.9.0`);
+    expect(summary).toContain("--token");
+    expect(summary).toContain("--execd-file");
+    // An old binary is never silently kept and never downloaded around.
+    expect(urls).toEqual([]);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(existsSync(paths.hostState)).toBe(false);
+  });
+
+  test("an unreadable (pre-2.0) installed muzzle-execd is refused the same way", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const base = fakeHostExec({
+      probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+    });
+    const execV1: ExecFn = (argv) => {
+      if (argv[0] === paths.execdBinary && argv[1] === "--version") {
+        // A v1 binary answers --version with its usage text and exit 2.
+        return { status: 2, stdout: "", stderr: "usage: muzzle-execd" };
+      }
+      return base(argv);
+    };
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: execV1,
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("reports no version (a pre-2.0 build)");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+  });
+
+  test("an explicit --execd-file still replaces the installed binary", async () => {
+    const { paths, target } = installedFixture();
+    const source = join(paths.configDir, "muzzle-execd.download");
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, "execd-from-file\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", source], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-from-file\n");
+    // The artifact went through the staging + version comparison path.
+    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0 (protocol 2.0.0)");
+  });
+
+  test("no installed binary and no token is refused with both sources named", async () => {
+    const { paths, target } = installedFixture();
+    // grant-keys.json still exists: this test isolates the executor step, so
+    // the failure must name the missing muzzle-execd, not the keys.
+    rmSync(paths.execdBinary);
+    const lines: string[] = [];
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fetchFn,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain(`no muzzle-execd is installed at ${paths.execdBinary}`);
+    expect(summary).toContain("--token");
+    expect(summary).toContain("--execd-file");
+    // Nothing was downloaded and no host state was written.
+    expect(urls).toEqual([]);
+    expect(existsSync(paths.hostState)).toBe(false);
+  });
+});
+
+describe("the posture probe", () => {
+  test("runs the installed executor as the agent uid through sudo, never as root", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
+    });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      // Only sudo exists: the installer must not need runuser on this host.
+      exists: (path) => path === "/usr/bin/sudo",
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    expect(probeCalls(exec)).toEqual([
+      [
+        "/usr/bin/sudo",
+        "-n",
+        "-u",
+        "#1001",
+        "--",
+        paths.execdBinary,
+        "--probe",
+        "--socket",
+        paths.socket,
+      ],
+    ]);
+    // Never the production socket, and never a root client connection: the one
+    // probe call carries the agent uid.
+    expect(probeCalls(exec)[0]).not.toContain("/run/muzzle/exec.sock");
+    const summary = lines.join("\n");
+    expect(summary).toContain("probe             v2.0.0 · hostId host_probe");
+    // The socket-missing warning still prints (a temp tree has no socket).
+    expect(summary).toContain(`${paths.socket} is missing`);
+  });
+
+  test("runuser stands in for sudo on a host without it", async () => {
+    const { paths, target } = installedFixture();
+    const exec = fakeHostExec({
+      probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
+    });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      exists: (path) => path === "/usr/sbin/runuser",
+      log: () => {},
+    });
+
+    expect(code).toBe(0);
+    expect(probeCalls(exec)).toEqual([
+      [
+        "/usr/sbin/runuser",
+        "-u",
+        "hermes",
+        "--",
+        paths.execdBinary,
+        "--probe",
+        "--socket",
+        paths.socket,
+      ],
+    ]);
+  });
+
+  test("a refused probe is one informational line and the install still exits 0", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: {
+        status: 1,
+        stdout: '{"ok":false,"reason":"peer_unauthorized"}\n',
+        stderr: "muzzle-execd probe: peer_unauthorized\n",
+      },
+    });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      exists: (path) => path === "/usr/bin/sudo",
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    const summary = lines.join("\n");
+    expect(summary).toContain("probe             not answerable as uid 1001: peer_unauthorized");
+    // The uid-0 line (and the journald refusal behind it) is gone for good.
+    expect(summary).not.toContain("as root");
+    expect(summary).not.toContain("error —");
+  });
+
+  test("without sudo or runuser the probe is skipped, never retried as root", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: { status: 0, stdout: `${JSON.stringify(PROBE_OK)}\n`, stderr: "" },
+    });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      exists: () => false,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    expect(probeCalls(exec)).toEqual([]);
+    expect(lines.join("\n")).toContain("probe             skipped (no sudo/runuser)");
+  });
+
+  test("a malformed non-JSON probe line is informational, not a crash", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const exec = fakeHostExec({
+      probe: { status: 0, stdout: "this is not a ProbeOutcome\n", stderr: "" },
+    });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      exists: (path) => path === "/usr/bin/sudo",
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    const summary = lines.join("\n");
+    expect(summary).toContain(
+      "probe             not answerable as uid 1001: this is not a ProbeOutcome",
+    );
+    expect(summary).not.toContain("error —");
+    expect(summary).not.toContain("as root");
   });
 });

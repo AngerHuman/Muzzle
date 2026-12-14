@@ -16,7 +16,10 @@
  *      exist, be non-root, and be root-equivalent nowhere. Never created;
  *   4. install `muzzle-execd` — downloaded with the console's `--token`
  *      (`GET /api/execd/download?token=…`, sha256 from `x-execd-sha256`) or
- *      copied from `--execd-file`; a downgrade needs `--force-downgrade`;
+ *      copied from `--execd-file`; a downgrade needs `--force-downgrade`. With
+ *      neither flag, an already-installed binary that reports this protocol
+ *      version is reused, so a re-run that only updates host.json/unit needs no
+ *      token;
  *   5. union this exclave and uid into `/var/lib/muzzle-execd/host.json`
  *      (immutable `hostId`, exclusive lock);
  *   6. write `/etc/muzzle/grant-keys.json` only when absent (`--grant-keys-file`,
@@ -24,7 +27,10 @@
  *   7. ensure the `muzzle-sudo` group exists and the agent is in it;
  *   8. write the systemd unit, `daemon-reload`, then reload the running service
  *      (same/older binary) or `enable --now` / `restart` it (absent / upgrade);
- *   9. print the posture the operator should see in the Console.
+ *   9. print the posture the operator should see in the Console — including a
+ *      `probe` run *as the agent uid* (`sudo -n -u #<uid> -- … --probe`), since
+ *      the daemon admits nobody else and a root probe would be a refused line
+ *      in journald on every install.
  *
  * The token is the only remote credential: the Console mints it
  * (`POST /api/execd/download-token`) and prefills it into this command. It is
@@ -48,14 +54,19 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
-import { EXECD_PROTOCOL_VERSION } from "@muzzle/protocol/execd";
+import {
+  EXECD_PROTOCOL_VERSION,
+  type ExecdProbeResult,
+  isExecdProbeResult,
+} from "@muzzle/protocol/execd";
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
 import { type Config, getConfig } from "../config";
-import { createExecdClient } from "../execd/client";
 import { ensureHostState } from "./host-state";
 import {
   EXECD_SOCKET_GROUP,
   installedBinaryPath,
+  RUNUSER_CANDIDATES,
+  SUDO_CANDIDATES,
   SUDO_GATE_PATHS,
   type SudoGatePaths,
 } from "./paths";
@@ -76,6 +87,8 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --help                  this text
 
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
+Without --token or --execd-file it keeps an installed muzzle-execd that already reports
+the current version, so a host.json/unit update needs no token.
 It never creates the agent user, never edits an existing grant-keys.json, and refuses
 an account that is already root-equivalent (sudo/wheel/admin group or a sudoers rule).
 `;
@@ -122,6 +135,11 @@ export interface SudoGateDeps {
   binaryPath?: string;
   /** `statSync` seam for the install-path ownership checks. */
   stat?: (path: string) => { isDirectory(): boolean; isFile(): boolean; uid: number; mode: number };
+  /**
+   * `existsSync` seam for the two lookups that decide what *can* run: the
+   * socket file and the `sudo`/`runuser` used for the posture probe.
+   */
+  exists?: (path: string) => boolean;
 }
 
 /** The parsed CLI of `--sudo-gate`. */
@@ -374,6 +392,16 @@ async function resolveExecdArtifact(options: {
 }
 
 /**
+ * What the binary step settled on: the version the host now runs, and which
+ * systemd verb that implies. `unchanged` covers both an equal-version reinstall
+ * and the reuse path, where nothing was written at all.
+ */
+interface ExecdInstall {
+  version: string;
+  action: "installed" | "upgraded" | "unchanged";
+}
+
+/**
  * Installs the artifact and reports the version transition. A downgrade is
  * refused unless `--force-downgrade`: an older executor would answer
  * `protocol_mismatch` to every v2 agent on the host.
@@ -384,7 +412,7 @@ function installExecd(options: {
   exec: ExecFn;
   forceDowngrade: boolean;
   log: (line: string) => void;
-}): { version: string; previous: string | null; action: "installed" | "upgraded" | "unchanged" } {
+}): ExecdInstall {
   // A v1 binary has no `--version`, so `installedExecdVersion` returns null for
   // it exactly as for an absent file. The presence check keeps the two apart:
   // an installed binary with an unreadable version is a pre-2.0 executor and
@@ -439,7 +467,7 @@ function installExecd(options: {
         (installed ? ` ${previous ?? "pre-2.0"} -> ${version}` : ` ${version}`) +
         ` (protocol ${EXECD_PROTOCOL_VERSION})`,
     );
-    return { version, previous, action };
+    return { version, action };
   } catch (error) {
     // A refused staged binary must not litter the install directory.
     try {
@@ -449,6 +477,48 @@ function installExecd(options: {
     }
     throw error;
   }
+}
+
+/**
+ * The no-source path: a re-run that only has to update `host.json`, the unit or
+ * the group keeps the installed executor when it already speaks this
+ * installer's protocol version. Demanding a fresh single-use Console token for
+ * that would be pointless — nothing about the binary changed.
+ *
+ * "Current" is the protocol version, not the newest one: an installed 2.0.0 is
+ * the binary this agent talks to. Anything else — older, a pre-2.0 build
+ * without `--version`, or no binary at all — is refused instead of being
+ * quietly kept, because that host would answer `protocol_mismatch` to every
+ * grant and the operator would see a green install over a dead gate.
+ */
+function reuseInstalledExecd(options: {
+  paths: SudoGatePaths;
+  exec: ExecFn;
+  log: (line: string) => void;
+}): ExecdInstall {
+  const installed = options.paths.execdBinary;
+  const previous = installedExecdVersion(options.exec, installed);
+  const current = parseVersion(EXECD_PROTOCOL_VERSION);
+  const found = previous === null ? null : parseVersion(previous);
+  if (
+    previous !== null &&
+    (previous === EXECD_PROTOCOL_VERSION ||
+      (found !== null && current !== null && compareVersions(found, current) === 0))
+  ) {
+    options.log(`muzzle-execd ${installed} — unchanged ${previous} (installed; no token needed)`);
+    return { version: previous, action: "unchanged" };
+  }
+
+  const state = !existsSync(installed)
+    ? `no muzzle-execd is installed at ${installed}`
+    : previous === null
+      ? `the muzzle-execd installed at ${installed} reports no version (a pre-2.0 build)`
+      : `the muzzle-execd installed at ${installed} is ${previous}, but this installer needs ` +
+        EXECD_PROTOCOL_VERSION;
+  throw new Error(
+    `${state}. Re-run with --token (from the Console) or --execd-file <path> to install ` +
+      `${EXECD_PROTOCOL_VERSION}.`,
+  );
 }
 
 /**
@@ -677,12 +747,78 @@ function applyService(options: {
   return "reloaded (SIGHUP: host.json + grant-keys.json)";
 }
 
+/** What the posture probe settled on: an answer, a refusal, or no way to ask. */
+type PostureProbe =
+  | { kind: "ok"; result: ExecdProbeResult }
+  | { kind: "failed"; reason: string }
+  | { kind: "skipped" };
+
+/**
+ * `--probe` prints one JSON `ProbeOutcome` line and exits `0`/`1`. The line is
+ * re-checked rather than trusted: the child runs as a different uid, and a
+ * truncated or foreign line must read as a reason, never as a crash in the
+ * summary.
+ */
+function readProbeOutcome(result: ExecResult): PostureProbe {
+  const line = result.stdout.trim().split("\n").pop() ?? "";
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed === "object" && parsed !== null) {
+      const record = parsed as Record<string, unknown>;
+      if (record.ok === true && isExecdProbeResult(record.result)) {
+        return { kind: "ok", result: record.result };
+      }
+      if (record.ok === false && typeof record.reason === "string") {
+        return { kind: "failed", reason: record.reason };
+      }
+    }
+  } catch {
+    // Fall through to the spawn-failure reading below.
+  }
+  return {
+    kind: "failed",
+    reason: result.stderr.trim() || result.stdout.trim() || `exit ${result.status}`,
+  };
+}
+
+/**
+ * The honest reachability check: the daemon admits only the uids in `host.json`
+ * (`SO_PEERCRED`), so root can never prove the gate works by connecting itself —
+ * it would be refused, and that refusal would land in journald as a uid-0 audit
+ * line on every install. Instead this becomes the agent uid for exactly one
+ * probe, the way `muzzle-execd status` does it:
+ *
+ *     sudo -n -u #<uid> -- <execdBinary> --probe --socket <socket>
+ *
+ * with `runuser -u <account> -- …` where sudo is absent. Both are argv arrays,
+ * never a shell. With neither installed the probe is skipped: falling back to a
+ * root probe would only manufacture the refusal this replaces.
+ */
+function probeAsAgentUid(options: {
+  paths: SudoGatePaths;
+  uid: number;
+  account: string;
+  exec: ExecFn;
+  exists: (path: string) => boolean;
+}): PostureProbe {
+  const probeArgv = [options.paths.execdBinary, "--probe", "--socket", options.paths.socket];
+  const sudo = SUDO_CANDIDATES.find((candidate) => options.exists(candidate));
+  if (sudo !== undefined) {
+    return readProbeOutcome(
+      options.exec([sudo, "-n", "-u", `#${options.uid}`, "--", ...probeArgv]),
+    );
+  }
+  const runuser = RUNUSER_CANDIDATES.find((candidate) => options.exists(candidate));
+  if (runuser === undefined) return { kind: "skipped" };
+  return readProbeOutcome(options.exec([runuser, "-u", options.account, "--", ...probeArgv]));
+}
+
 /**
  * Prints what the operator should see in the Console afterwards. It reads the
  * files it just wrote instead of trusting the in-memory values, so a mismatch
  * (someone edited `host.json` between the write and the print) is visible.
  */
-async function reportPosture(options: {
+function reportPosture(options: {
   paths: SudoGatePaths;
   host: HostState;
   user: AgentUser;
@@ -690,8 +826,10 @@ async function reportPosture(options: {
   execdVersion: string;
   kids: string[];
   service: string;
+  exec: ExecFn;
+  exists: (path: string) => boolean;
   log: (line: string) => void;
-}): Promise<void> {
+}): void {
   const host = options.host;
   options.log("");
   options.log("sudo gate posture");
@@ -706,25 +844,33 @@ async function reportPosture(options: {
   );
   options.log(`  grant keys        ${options.kids.length} key(s): ${options.kids.join(", ")}`);
 
-  // A probe here would be refused: uid 0 is the executor itself and never an
-  // admitted caller, so the daemon answers `peer_unauthorized`. The socket file
-  // existing plus the unit being active is the honest check available to root.
-  if (!existsSync(options.paths.socket)) {
+  if (!options.exists(options.paths.socket)) {
     options.log(
       `  warning           ${options.paths.socket} is missing; check ` +
         "`journalctl -u muzzle-execd` for the startup error",
     );
   }
-  const probe = await createExecdClient({
-    socketPath: options.paths.socket,
-    timeoutMs: 1_500,
-  }).probe();
-  if (probe !== null) {
-    options.log(`  probe             v${probe.version} · hostId ${probe.hostId}`);
-  } else {
-    options.log(
-      "  probe             not answerable as root (expected: only agent uids are admitted)",
-    );
+
+  const probe = probeAsAgentUid({
+    paths: options.paths,
+    uid: options.user.uid,
+    account: options.user.name,
+    exec: options.exec,
+    exists: options.exists,
+  });
+  switch (probe.kind) {
+    case "ok":
+      options.log(`  probe             v${probe.result.version} · hostId ${probe.result.hostId}`);
+      break;
+    // An unanswerable probe is information, not a failure: the install itself
+    // succeeded, and the probe now carries the admitted uid, so nothing was
+    // refused (and nothing was written to journald).
+    case "failed":
+      options.log(`  probe             not answerable as uid ${options.user.uid}: ${probe.reason}`);
+      break;
+    case "skipped":
+      options.log("  probe             skipped (no sudo/runuser)");
+      break;
   }
 
   options.log("");
@@ -752,6 +898,7 @@ export async function runSudoGate(
     });
   const exec = deps.exec ?? defaultExec;
   const fetchFn = deps.fetch ?? defaultFetch;
+  const exists = deps.exists ?? ((path: string) => existsSync(path));
   const getuid =
     deps.getuid ?? (() => (typeof process.getuid === "function" ? process.getuid() : null));
   const paths: SudoGatePaths = { ...SUDO_GATE_PATHS, ...deps.paths };
@@ -844,21 +991,26 @@ export async function runSudoGate(
       log,
     });
 
-    // 4. The executor binary (consumes the single-use token).
-    const artifact = await resolveExecdArtifact({
-      paths,
-      token,
-      execdFile: options.execdFile,
-      fetch: fetchFn,
-      config: cfg,
-    });
-    const install = installExecd({
-      paths,
-      artifact,
-      exec: exec,
-      forceDowngrade: options.forceDowngrade,
-      log,
-    });
+    // 4. The executor binary (consumes the single-use token). Only an explicit
+    //    source installs bytes: with neither `--token` nor `--execd-file` this
+    //    keeps an installed binary that already speaks this protocol version,
+    //    so a re-run that only updates host.json/unit needs no token at all.
+    const install =
+      options.execdFile === null && token === null
+        ? reuseInstalledExecd({ paths, exec, log })
+        : installExecd({
+            paths,
+            artifact: await resolveExecdArtifact({
+              paths,
+              token,
+              execdFile: options.execdFile,
+              fetch: fetchFn,
+              config: cfg,
+            }),
+            exec,
+            forceDowngrade: options.forceDowngrade,
+            log,
+          });
 
     // 5. The host state: union this exclave + uid, keep the hostId.
     const hostOutcome = ensureHostState({
@@ -884,7 +1036,7 @@ export async function runSudoGate(
     archiveV1Config({ paths, log });
 
     // 9. Posture.
-    await reportPosture({
+    reportPosture({
       paths,
       host: hostOutcome.state,
       user,
@@ -892,6 +1044,8 @@ export async function runSudoGate(
       execdVersion: install.version,
       kids: keys.kids,
       service,
+      exec,
+      exists,
       log,
     });
     return 0;
