@@ -199,6 +199,19 @@ function setLastSeenAt(db: Database, id: string, lastSeenAt: string | null): voi
   db.query("UPDATE exclaves SET last_seen_at = ? WHERE id = ?").run(lastSeenAt, id);
 }
 
+/** Rewrites the stored `Attest.posture` of one exclave (a later attestation). */
+function setStoredPosture(db: Database, id: string, posture: ExclavePosture): void {
+  db.query("UPDATE exclaves SET last_posture_json = ? WHERE id = ?").run(
+    JSON.stringify(posture),
+    id,
+  );
+}
+
+/** How many `sudo_requests` rows exist: a refusal must never add one. */
+function requestCount(db: Database): number {
+  return (db.query("SELECT COUNT(*) AS n FROM sudo_requests").get() as { n: number }).n;
+}
+
 /** Moves one exclave into the revoked state (the 4403 cascade input). */
 function setRevokedAt(db: Database, id: string, revokedAt = "2026-06-01T00:00:00.000Z"): void {
   db.query("UPDATE exclaves SET revoked_at = ? WHERE id = ?").run(revokedAt, id);
@@ -606,6 +619,151 @@ describe("handleSudoRequest", () => {
     );
     if (clamped.status !== "approved") throw new Error("expected an approved result");
     expect(clamped.timeoutMs).toBe(1_000);
+  });
+});
+
+describe("handleSudoRequest posture identity", () => {
+  test("a hostId the posture does not attest is posture_mismatch and mints nothing", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(
+        harness.deps,
+        EXCLAVE_ID,
+        null,
+        requestParams({ hostId: "host-9999" }),
+        null,
+      ),
+    );
+    // `sudo_unavailable` is the 409 code; the machine reason names the field.
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "posture_mismatch", field: "hostId" });
+    // No value is echoed in the message (the request's own ids stay in audit).
+    expect(error.message).not.toContain("host-9999");
+
+    expect(requestCount(db)).toBe(0);
+    expect(harness.broadcasts).toHaveLength(0);
+    expect(harness.armedCount()).toBe(0);
+  });
+
+  test("a callerUid the executor did not see is posture_mismatch", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams({ callerUid: 1001 }), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "posture_mismatch", field: "callerUid" });
+    expect(requestCount(db)).toBe(0);
+  });
+
+  test("an agentUid that disagrees with the caller uid is posture_mismatch", async () => {
+    const db = openDatabase(":memory:");
+    // The executor attested hostId + callerUid 1000; the agent claims to run
+    // as 2000, so the two local views of the caller disagree.
+    insertExclave(db, EXCLAVE_ID, { posture: { ...LINUX_POSTURE, agentUid: 2000 } });
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "posture_mismatch", field: "agentUid" });
+    expect(requestCount(db)).toBe(0);
+  });
+
+  test("a null agentUid fails closed: an uncheckable identity is not a matching one", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { posture: { ...LINUX_POSTURE, agentUid: null } });
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "posture_mismatch", field: "agentUid" });
+    expect(requestCount(db)).toBe(0);
+  });
+
+  test("a missing posture is still the gate's no_posture, before the identity check", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { posture: null });
+    const harness = makeHarness(db);
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), null),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "no_posture" });
+    expect(requestCount(db)).toBe(0);
+  });
+
+  test("an exact match mints, and the replay of that request still answers", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const first = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams(),
+      "idem-1",
+    );
+    if (first.status !== "approved") throw new Error("expected an approved result");
+    // The signed claim is exactly the attested identity.
+    const payload = harness.signer.verifyGrant(first.grant);
+    expect(payload?.hostId).toBe("host-1234");
+    expect(payload?.callerUid).toBe(1000);
+    expect(requestCount(db)).toBe(1);
+
+    const replay = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams(),
+      "idem-1",
+    );
+    if (replay.status !== "approved") throw new Error("expected an approved result");
+    expect(replay.grant).toEqual(first.grant);
+    expect(requestCount(db)).toBe(1);
+  });
+
+  test("a replay under a now-mismatched posture is refused, not served from the row", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const first = await handleSudoRequest(
+      harness.deps,
+      EXCLAVE_ID,
+      null,
+      requestParams(),
+      "idem-1",
+    );
+    if (first.status !== "approved") throw new Error("expected an approved result");
+
+    // The host re-attested on another machine (or the agent inflated its
+    // claim): the stored posture no longer confirms this request.
+    setStoredPosture(db, EXCLAVE_ID, {
+      ...LINUX_POSTURE,
+      executor: { ...LINUX_POSTURE.executor, hostId: "host-9999" },
+    });
+
+    const error = await rejectedError(
+      handleSudoRequest(harness.deps, EXCLAVE_ID, null, requestParams(), "idem-1"),
+    );
+    expect(error.code).toBe("sudo_unavailable");
+    expect(error.details).toEqual({ reason: "posture_mismatch", field: "hostId" });
+
+    // The check runs before the replay: nothing new was signed or persisted.
+    expect(requestCount(db)).toBe(1);
+    expect(harness.broadcasts).toHaveLength(1);
+    expect(harness.armedCount()).toBe(1);
   });
 });
 
@@ -1408,6 +1566,37 @@ describe("structured logging (F53)", () => {
       exclaveId: "ex_off",
       reason: "disabled",
       command: "echo",
+    });
+  });
+
+  test("a posture mismatch logs the exclaveId, the reason and the conflicting field", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const harness = makeHarness(db);
+
+    const original = console.warn;
+    const lines: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    try {
+      await handleSudoRequest(
+        harness.deps,
+        EXCLAVE_ID,
+        null,
+        requestParams({ callerUid: 1001 }),
+        null,
+      ).catch(() => {});
+    } finally {
+      console.warn = original;
+    }
+    const refusal = lines.filter((line) => line.startsWith("[sudo] gate refused "));
+    expect(refusal).toHaveLength(1);
+    expect(JSON.parse(refusal[0]?.replace("[sudo] gate refused ", "") ?? "{}")).toEqual({
+      exclaveId: EXCLAVE_ID,
+      reason: "posture_mismatch",
+      command: "echo",
+      field: "callerUid",
     });
   });
 
