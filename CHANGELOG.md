@@ -92,7 +92,7 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   denylist, systemd scope, `hostId`/`callerUid`/`exclaveId`/`jti`, ≤ 60 s).
   Preventive command restrictions belong in a separate Hub-side risk engine
   before signing.
-- **Tests:** 1930 unit / 18 e2e, clean typecheck.
+- **Tests:** 1932 unit / 18 e2e, clean typecheck.
 - **Docs:** `docs/ops/sudo-execd.md` and `docs/design/sudo-gate.md` updated
   for allow-all; `sudo-phase-*.md` and `spike-fexecve-result.md` marked as
   historical.
