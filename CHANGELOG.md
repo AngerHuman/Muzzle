@@ -36,6 +36,16 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   when the binary version changes. On upgraded hosts it archives legacy
   `/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to
   `*.migrated`.
+- **`sudo_exec` network fix:** the generated `muzzle-execd.service` no longer
+  sets `RestrictAddressFamilies=AF_UNIX AF_NETLINK` — nor the likewise
+  payload-inherited `ProtectHome=read-only` and `UMask=0027`. A
+  `systemd-run --scope` child is forked inside the execd unit, so the unit's
+  seccomp filter (and mount namespace / umask) is inherited by the payload:
+  root commands got `EAFNOSUPPORT` for `AF_INET`/`AF_INET6` and `apt-get update`
+  failed with a misleading "Temporary failure resolving". `sudo_exec` commands
+  can use the network again (and write `$HOME` / get normal file modes); the
+  daemon itself still opens no network listener, and command policy stays
+  Hub-only.
 - **`execd` CLI:** `status` (read-only, no Hub session), `keys set <path>`
   (atomic rotation + `SIGHUP`), `uninstall [--purge] [--force]`, and
   `--version`/`-v`; global flags `--host`, `--keys`, `--socket`,
@@ -55,7 +65,7 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   denylist, systemd scope, `hostId`/`callerUid`/`exclaveId`/`jti`, ≤ 60 s).
   Preventive command restrictions belong in a separate Hub-side risk engine
   before signing.
-- **Tests:** 1861 unit / 18 e2e, clean typecheck.
+- **Tests:** 1863 unit / 18 e2e, clean typecheck.
 - **Docs:** `docs/ops/sudo-execd.md` and `docs/design/sudo-gate.md` updated
   for allow-all; `sudo-phase-*.md` and `spike-fexecve-result.md` marked as
   historical.

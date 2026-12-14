@@ -48,6 +48,49 @@ describe("execdSystemdUnit", () => {
   test("exposes the canonical unit path", () => {
     expect(EXECD_UNIT_PATH).toBe("/etc/systemd/system/muzzle-execd.service");
   });
+
+  test("does not restrict address families (regression: scope payload inherits the unit's seccomp)", () => {
+    // `systemd-run --scope` forks the payload inside the execd unit, so a
+    // `RestrictAddressFamilies=AF_UNIX AF_NETLINK` line here was inherited by
+    // the payload as an irrevocable seccomp filter: root commands got
+    // EAFNOSUPPORT for AF_INET/AF_INET6 (`apt-get update` failed with
+    // "Temporary failure resolving"). The daemon still opens no network
+    // listener on its own — that is a property of the binary, not of the unit.
+    const unit = execdSystemdUnit();
+    expect(unit).not.toContain("RestrictAddressFamilies");
+    expect(unit).not.toMatch(/AF_INET|AF_NETLINK/);
+  });
+
+  test("carries no sandboxing a `systemd-run --scope` child would inherit", () => {
+    // Seccomp filters, mount-namespace options and the umask of this unit all
+    // cross fork/exec into the `systemd-run` wrapper and the payload it spawns,
+    // so any of them would constrain the command, not just the daemon
+    // (read-only /root via ProtectHome, 0640 file modes via UMask=0027, …).
+    // Command policy belongs to the Hub; only explicitly neutral directives
+    // stay, so the payload runs like a plain root process on the host.
+    const unit = execdSystemdUnit();
+    const inheritedKeys = [
+      "RestrictAddressFamilies",
+      "SystemCallFilter",
+      "ProtectHome",
+      "ProtectSystem",
+      "PrivateDevices",
+      "PrivateTmp=yes",
+      "PrivateUsers",
+      "RestrictNamespaces",
+      "IPAddressDeny",
+      "CapabilityBoundingSet",
+      "MemoryDenyWriteExecute",
+    ];
+    for (const key of inheritedKeys) {
+      expect(unit).not.toContain(key);
+    }
+    expect(unit).not.toMatch(/^UMask=/m);
+    // The two deliberately neutral directives remain, so nobody re-sandboxes
+    // the payload by flipping them.
+    expect(unit).toContain("PrivateTmp=no");
+    expect(unit).toContain("NoNewPrivileges=no");
+  });
 });
 
 describe("grantKeysJson", () => {
