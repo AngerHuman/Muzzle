@@ -36,6 +36,21 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   when the binary version changes. On upgraded hosts it archives legacy
   `/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to
   `*.migrated`.
+- **Re-run without a token, probe as the agent uid:** `--sudo-gate` with neither
+  `--token` nor `--execd-file` now reuses an installed `muzzle-execd` that
+  already reports `2.0.0`
+  (`muzzle-execd /usr/local/sbin/muzzle-execd — unchanged 2.0.0 (installed; no
+  token needed)`), so updating `host.json`/the unit no longer needs a fresh
+  single-use Console token. An older, pre-2.0 or missing binary is still
+  refused, naming the installed version and pointing at
+  `--token`/`--execd-file`; an explicit source still installs those bytes (with
+  the downgrade guard). The posture summary no longer probes as root: it runs
+  `sudo -n -u #<uid> -- /usr/local/sbin/muzzle-execd --probe --socket …` (or
+  `runuser` where sudo is absent), so the check carries an admitted uid and no
+  `{"event":"refused","callerUid":0}` audit line lands in journald on every
+  install. A probe that cannot answer is informational, and a host with neither
+  sudo nor runuser prints `probe skipped (no sudo/runuser)` instead of falling
+  back to root.
 - **`sudo_exec` network fix:** the generated `muzzle-execd.service` no longer
   sets `RestrictAddressFamilies=AF_UNIX AF_NETLINK` — nor the likewise
   payload-inherited `ProtectHome=read-only` and `UMask=0027`. A
@@ -77,7 +92,7 @@ out the Hub first, then upgrade each host with the new `--sudo-gate` command.
   denylist, systemd scope, `hostId`/`callerUid`/`exclaveId`/`jti`, ≤ 60 s).
   Preventive command restrictions belong in a separate Hub-side risk engine
   before signing.
-- **Tests:** 1922 unit / 18 e2e, clean typecheck.
+- **Tests:** 1930 unit / 18 e2e, clean typecheck.
 - **Docs:** `docs/ops/sudo-execd.md` and `docs/design/sudo-gate.md` updated
   for allow-all; `sudo-phase-*.md` and `spike-fexecve-result.md` marked as
   historical.

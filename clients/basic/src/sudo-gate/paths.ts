@@ -56,6 +56,20 @@ export const SUDO_GATE_PATHS: SudoGatePaths = {
 /** The group that owns the socket; the agent user must be added to it. */
 export const EXECD_SOCKET_GROUP = "muzzle-sudo";
 
+/**
+ * `/usr/bin/sudo`, `/bin/sudo`: the first way to become the agent uid for the
+ * posture probe. Mirrored from `clients/execd/src/paths.ts` because the two
+ * packages must not link each other (the root executor never links the agent).
+ */
+export const SUDO_CANDIDATES = ["/usr/bin/sudo", "/bin/sudo"] as const;
+
+/** The fallback when sudo is absent: `/usr/sbin/runuser`, `/sbin/runuser`, … */
+export const RUNUSER_CANDIDATES = [
+  "/usr/sbin/runuser",
+  "/sbin/runuser",
+  "/usr/bin/runuser",
+] as const;
+
 /** The exclave-installed copy of this binary. */
 export function installedBinaryPath(paths: SudoGatePaths, exclaveId: string): string {
   return `${paths.agentsDir}/${exclaveId}/muzzle-mcp`;
