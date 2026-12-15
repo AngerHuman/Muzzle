@@ -209,3 +209,89 @@ describe("op request forms", () => {
     expect((await opResponse<ErrFrame>(connection, 9)).code).toBe("not_found");
   });
 });
+
+describe("secrets.inject multi-field env map forms", () => {
+  test("env + envVar, env + field, or neither is bad_request", async () => {
+    const connection = await connect();
+
+    // Mixed forms.
+    sendOp(connection, 1, "secrets.inject", {
+      key: "k",
+      env: { A: "password" },
+      envVar: "B",
+      command: "sh",
+    });
+    expect((await opResponse<ErrFrame>(connection, 1)).code).toBe("bad_request");
+
+    sendOp(connection, 2, "secrets.inject", {
+      key: "k",
+      env: { A: "password" },
+      field: "password",
+      command: "sh",
+    });
+    expect((await opResponse<ErrFrame>(connection, 2)).code).toBe("bad_request");
+
+    // Neither form.
+    sendOp(connection, 3, "secrets.inject", { key: "k", command: "sh" });
+    expect((await opResponse<ErrFrame>(connection, 3)).code).toBe("bad_request");
+
+    // Legacy envVar alone still validates: the missing key decides.
+    sendOp(connection, 4, "secrets.inject", {
+      key: "definitely_absent",
+      envVar: "OK",
+      command: "sh",
+    });
+    expect((await opResponse<ErrFrame>(connection, 4)).code).toBe("not_found");
+  });
+
+  test("the env map shape is validated before any lookup", async () => {
+    const connection = await connect();
+
+    const badMaps: Record<string, unknown>[] = [
+      {}, // empty
+      {
+        A: "password",
+        ...Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`V${i}`, "password"])),
+      }, // 17 entries
+      { LD_PRELOAD: "password" }, // denied env name
+      { PATH: "value" }, // denied env name
+      { "1BAD": "password" }, // bad syntax
+      { OK: "bad field!" }, // invalid field name
+      { OK: 42 }, // non-string field
+      // Prototype member as an own env key (a decoded JSON body can carry it).
+      JSON.parse('{"__proto__":"password"}'),
+    ];
+    let opId = 10;
+    for (const env of badMaps) {
+      sendOp(connection, opId, "secrets.inject", { key: "definitely_absent", env, command: "sh" });
+      expect((await opResponse<ErrFrame>(connection, opId)).code).toBe("bad_request");
+      opId += 1;
+    }
+
+    // Non-record env values.
+    for (const env of [[["A", "password"]], "A", 42, null]) {
+      sendOp(connection, opId, "secrets.inject", { key: "definitely_absent", env, command: "sh" });
+      expect((await opResponse<ErrFrame>(connection, opId)).code).toBe("bad_request");
+      opId += 1;
+    }
+
+    // A well-formed map (16 entries) passes validation: the missing key decides.
+    sendOp(connection, opId, "secrets.inject", {
+      key: "definitely_absent",
+      env: Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`V${i}`, "password"])),
+      command: "sh",
+    });
+    expect((await opResponse<ErrFrame>(connection, opId)).code).toBe("not_found");
+  });
+
+  test("a duplicate env name in the raw body collapses to one key and cannot inject twice", async () => {
+    const connection = await connect();
+    // JSON keeps the last duplicate key, so the map is a single entry: the
+    // request is well-formed and the absent key decides — it never becomes a
+    // two-value injection.
+    const body = `{"opId":30,"method":"secrets.inject","params":{"key":"definitely_absent","env":{"DUP":"username","DUP":"password"},"command":"sh"},"deadlineMs":${TEST_OP_DEADLINE_MS}}`;
+    connection.sendRaw(body, MESSAGE_TYPE.OP);
+    const frame = await opResponse<ErrFrame>(connection, 30);
+    expect(frame.code).toBe("not_found");
+  });
+});

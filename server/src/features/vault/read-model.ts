@@ -8,6 +8,7 @@ import {
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { bindingsForSecrets, getBindingView } from "../external";
 import {
+  asSecretType,
   authorizePolicyAccess,
   authorizePolicyField,
   FIELD_EMPTY,
@@ -17,11 +18,13 @@ import {
   isSafeFieldName,
   listSecretSummaries,
   revealSecret,
+  revealSecretFields,
   SECRET_FIELD_NAMES,
   type SecretListQuery,
   type SecretRevealResult,
   type SecretSummaryList,
   type SecretType,
+  sensitiveFieldsForType,
   stripUriForAgents,
 } from "../secrets";
 
@@ -36,6 +39,14 @@ import {
 
 export interface VaultValue {
   value: string;
+  sourceId?: string;
+}
+
+/** The multi-field reveal payload: one value per requested field of ONE secret. */
+export interface VaultFieldsValue {
+  values: Record<string, string>;
+  type: SecretType;
+  sensitiveFields: string[];
   sourceId?: string;
 }
 
@@ -59,6 +70,7 @@ export type VaultFailure =
   | ExternalFailure
   | PendingFailure;
 export type VaultRevealResult = VaultValue | VaultFailure;
+export type VaultFieldsRevealResult = VaultFieldsValue | VaultFailure;
 
 export async function revealFromVault(
   db: Database,
@@ -150,6 +162,120 @@ export async function revealFromVault(
   }
 
   return { value, sourceId };
+}
+
+/**
+ * Atomic multi-field reveal of ONE secret: the row is looked up once, policy
+ * (mode + binary) runs once, and every requested field is authorized against
+ * the same snapshot (the row plus the binding's presence map). For an external
+ * source a single `provider.reveal` call serves all fields; any failure — a
+ * missing, denied or empty field, upstream or corrupt — returns the error with
+ * no values at all, so a child is never spawned with a partial injection.
+ */
+export async function revealFieldsFromVault(
+  db: Database,
+  registry: ProviderRegistry | undefined,
+  key: string,
+  mode: "plain" | "inject",
+  command: string | undefined,
+  fields: readonly string[],
+  flight?: SingleFlight,
+): Promise<VaultFieldsRevealResult> {
+  const row = getSecretRowByKey(db, key);
+  if (!row) return { error: "not_found" };
+
+  const binding = getBindingView(db, row.id);
+
+  // Local value store path — pass the row we already fetched.
+  if (!binding) return revealSecretFields(db, key, mode, command, fields, row);
+
+  // 1. Policy access gate FIRST — pure, local, zero subprocesses.
+  const access = authorizePolicyAccess(row, mode, command);
+  if ("error" in access) return access;
+
+  const sourceId = binding.sourceId;
+  const fail = (code: ProviderError | "inflight_overflow", detail?: string): ExternalFailure => ({
+    error: "external_error",
+    code,
+    ...(detail ? { detail } : {}),
+    sourceId,
+  });
+
+  // 2. Cheap binding/source checks — still zero subprocesses.
+  if (!binding.sourceEnabled) return fail("disabled", "source is disabled");
+  if (binding.deletedAt) return fail("deleted", "item is in the upstream trash");
+  if (binding.missing) return fail("missing", "item is no longer reported by source");
+  if (!binding.decryptable) return fail("not_decryptable", "source cannot decrypt items");
+  if (binding.pendingReason && binding.pendingReason !== "not_decryptable") {
+    return {
+      error: "secret_pending",
+      reason: binding.pendingReason,
+      sourceId,
+      ...(binding.itemType === "custom" && binding.providerItemType
+        ? { providerType: binding.providerItemType }
+        : {}),
+    };
+  }
+  if (!registry) return fail("disabled", "sources are disabled");
+
+  // 3. Field resolution for EVERY requested field, against the same snapshot:
+  // the first failure aborts the whole op before any provider call.
+  const type = asSecretType(row.type, "text");
+  const targets: string[] = [];
+  for (const field of fields) {
+    const resolved = authorizePolicyField(row, field, binding.presence);
+    if ("error" in resolved) return resolved;
+    if (binding.presence[resolved.target] !== true) {
+      return { error: "field_not_found", field: resolved.target };
+    }
+    targets.push(resolved.target);
+  }
+  const firstTarget = targets[0];
+  if (firstTarget === undefined) return { error: "field_required", type };
+
+  // 4. External value resolution: ONE reveal call serves every field.
+  let revealed: ProviderReveal;
+  try {
+    const call = (): Promise<ProviderReveal> =>
+      registry.withProvider(sourceId, (provider) =>
+        provider.reveal({
+          sourceId,
+          ref: binding.externalRef,
+          // A revision guards a *cached* copy against going stale. An `op` read
+          // is fresh by definition, so demanding a token there would turn every
+          // upstream edit into an unreadable secret until the next sync pass.
+          ...(binding.refreshMode === "cache" && binding.revision
+            ? { revision: binding.revision }
+            : {}),
+        }),
+      );
+    revealed = flight ? await flight.run(`${sourceId} ${binding.externalRef}`, call) : await call();
+  } catch (error) {
+    if (error instanceof RegistryError) return fail(error.code, error.message);
+    return fail("upstream_unavailable", "driver failed");
+  }
+
+  if ("error" in revealed) {
+    if (revealed.error === "field_missing") {
+      // Presence was validated above, so the provider's word is the only
+      // signal about which field went missing upstream; name the first one.
+      return { error: "field_not_found", field: firstTarget };
+    }
+    return fail(revealed.error, revealed.detail);
+  }
+
+  // 5. Validate every value BEFORE returning any of them: one bad field
+  // fails the whole reveal with zero values.
+  const values: Record<string, string> = {};
+  for (const target of targets) {
+    const value = revealed.fields[target];
+    if (typeof value !== "string" || value === "") {
+      return { error: "field_not_found", field: target };
+    }
+    values[target] = value;
+  }
+
+  return { values, type, sensitiveFields: sensitiveFieldsForType(type, targets), sourceId };
 }
 
 function presenceProjection(

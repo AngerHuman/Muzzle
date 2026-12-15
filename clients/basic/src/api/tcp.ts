@@ -7,6 +7,7 @@ import type {
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
 import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
+import { SECRET_TYPES } from "@muzzle/protocol/vocabulary";
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
@@ -15,7 +16,9 @@ import {
   Api,
   ApiTransportError,
   assertValidField,
+  assertValidInjectEnvMap,
   assertValidInjectEnvVar,
+  type InjectEnvResult,
   type SecretListPaging,
   type SecretSummary,
   type SecretSummaryList,
@@ -142,6 +145,21 @@ export class TcpApi extends Api {
     if (field !== undefined) params.field = field;
     const result = await this.request("secrets.inject", params);
     return readValue(result, "secrets.inject");
+  }
+
+  async getForInjectMany(
+    key: string,
+    env: Record<string, string>,
+    command: string,
+    args?: string[],
+  ): Promise<InjectEnvResult> {
+    // Validated before the op is sent, so a name the Hub would refuse never
+    // reaches the wire (the same policy the Hub's DTO applies).
+    assertValidInjectEnvMap(env);
+    const params: Record<string, unknown> = { key, env, command };
+    if (args !== undefined) params.args = args;
+    const result = await this.request("secrets.inject", params);
+    return readInjectEnvResult(result, env);
   }
 
   // --- sudo gate ----------------------------------------------------------------
@@ -363,6 +381,51 @@ function readValue(result: Record<string, unknown>, method: string): string {
     throw new Error(`muzzle: ${method} returned a malformed result`);
   }
   return value;
+}
+
+/**
+ * Validates the multi-field `secrets.inject` answer (`{values, type,
+ * sensitiveFields}`) against what was asked: every requested field must come
+ * back as a string. Sensitivity is the Hub's call — never derived from agent
+ * input — and a Hub that omits the metadata fails closed: every field is
+ * reported sensitive so the tool redacts all of them.
+ */
+function readInjectEnvResult(
+  result: Record<string, unknown>,
+  env: Record<string, string>,
+): InjectEnvResult {
+  const malformed = new Error("muzzle: secrets.inject returned a malformed result");
+  const values = result.values;
+  if (!isRecord(values)) throw malformed;
+  const requested = [...new Set(Object.values(env))];
+  // Null prototype: a field name like `__proto__` must never shape this object.
+  const picked: Record<string, string> = Object.create(null);
+  for (const field of requested) {
+    const value = values[field];
+    if (typeof value !== "string") throw malformed;
+    picked[field] = value;
+  }
+  // No unexpected extra values ride along unredacted.
+  for (const key of Object.keys(values)) {
+    if (!Object.hasOwn(picked, key)) throw malformed;
+  }
+  const type = result.type;
+  if (typeof type !== "string" || !(SECRET_TYPES as readonly string[]).includes(type)) {
+    throw malformed;
+  }
+  const sensitiveFields = result.sensitiveFields;
+  if (sensitiveFields === undefined) {
+    // Fail closed: no sensitivity metadata means redact everything.
+    return { values: picked, type: type as InjectEnvResult["type"], sensitiveFields: requested };
+  }
+  if (!Array.isArray(sensitiveFields) || !sensitiveFields.every((f) => typeof f === "string")) {
+    throw malformed;
+  }
+  return {
+    values: picked,
+    type: type as InjectEnvResult["type"],
+    sensitiveFields: [...new Set(sensitiveFields)],
+  };
 }
 
 /**

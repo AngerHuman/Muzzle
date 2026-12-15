@@ -183,4 +183,45 @@ describe("ops log", () => {
     const response = await fetch(`${ctx.baseUrl}/api/logs`);
     expect(response.status).toBe(401);
   });
+
+  test("a multi-field secrets.inject logs one record with the env mapping and never values", async () => {
+    const key = `log_${crypto.randomUUID().slice(0, 8)}`;
+    const created = await ctx.api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({
+        key,
+        type: "login",
+        data: { username: "log-audit-user", password: "log-audit-pw" },
+        modes: { plain: false, inject: true, rest: false },
+        allowedBins: ["sh"],
+      }),
+    });
+    expect(created.status).toBe(201);
+
+    const { connection } = await connectExclave(ctx);
+    const conn = trackConnection(connection);
+
+    sendOp(conn, 31, "secrets.inject", {
+      key,
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+    });
+    const ok = await opResponse<OkFrame>(conn, 31);
+    expect(ok.result.values).toEqual({ username: "log-audit-user", password: "log-audit-pw" });
+
+    const logs = await listLogs("?method=secrets.inject");
+    const mine = logs.filter((entry) => entry.opId === 31);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]?.status).toBe("ok");
+    expect(mine[0]?.errorCode).toBeNull();
+    // The audit row carries the {envVar -> field} mapping as sent — metadata
+    // only; the revealed values never enter the log.
+    expect(JSON.parse(mine[0]?.params ?? "{}")).toEqual({
+      key,
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+    });
+    expect(mine[0]?.params).not.toContain("log-audit-user");
+    expect(mine[0]?.params).not.toContain("log-audit-pw");
+  });
 });

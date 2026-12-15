@@ -757,6 +757,183 @@ describe("exclave ops", () => {
     await connection.closed;
   });
 
+  test("secrets.inject with an env map reveals several fields of one login atomically", async () => {
+    const key = await createSecret({
+      type: "login",
+      data: { username: "ws-user@example.com", password: "ws-login-pw", totp: "ws-totp-999" },
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    const { connection } = await connectExclave(ctx);
+
+    sendOp(connection, 51, "secrets.inject", {
+      key,
+      env: { SITE_USER: "username", SITE_PASS: "password", SITE_TOTP: "totp" },
+      command: "sh",
+    });
+    const frame = await opResponse<OkFrame>(connection, 51);
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
+    // The new response shape: values per field, the type, and the
+    // Hub-computed sensitive list (password + totp for a login; username is not).
+    expect(frame.result).toEqual({
+      values: {
+        username: "ws-user@example.com",
+        password: "ws-login-pw",
+        totp: "ws-totp-999",
+      },
+      type: "login",
+      sensitiveFields: ["password", "totp"],
+    });
+
+    // The legacy single-field form on the same secret is untouched.
+    sendOp(connection, 52, "secrets.inject", {
+      key,
+      envVar: "ONE",
+      field: "password",
+      command: "sh",
+    });
+    const legacy = await opResponse<OkFrame>(connection, 52);
+    expect(legacy.result).toEqual({ value: "ws-login-pw" });
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.inject env map on a card redacts only number/code as sensitive", async () => {
+    const key = await createSecret({
+      type: "card",
+      data: {
+        number: "ws-card-4111",
+        code: "ws-cvv-321",
+        expMonth: "05",
+        expYear: "2031",
+        brand: "Visa",
+        cardholderName: "Ws Holder",
+      },
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: [],
+    });
+    const { connection } = await connectExclave(ctx);
+
+    sendOp(connection, 53, "secrets.inject", {
+      key,
+      env: {
+        NUM: "number",
+        CVV: "code",
+        MONTH: "expMonth",
+        BRAND: "brand",
+        HOLDER: "cardholderName",
+      },
+      command: "curl",
+    });
+    const frame = await opResponse<OkFrame>(connection, 53);
+    expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(frame.result.type).toBe("card");
+    // number + code are sensitive; expMonth/expYear/brand/cardholderName are not.
+    expect(frame.result.sensitiveFields).toEqual(["number", "code"]);
+    expect(frame.result.values).toEqual({
+      number: "ws-card-4111",
+      code: "ws-cvv-321",
+      expMonth: "05",
+      brand: "Visa",
+      cardholderName: "Ws Holder",
+    });
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.inject env map is atomic: one missing or denied field fails the whole op with zero values", async () => {
+    const key = await createSecret({
+      type: "login",
+      data: { username: "ws-atomic-user", password: "ws-atomic-pw" },
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    const { connection } = await connectExclave(ctx);
+
+    // totp is a legal login field but absent on this secret.
+    sendOp(connection, 54, "secrets.inject", {
+      key,
+      env: { U: "username", T: "totp" },
+      command: "sh",
+    });
+    const missing = await opResponse<ErrFrame>(connection, 54);
+    expect(missing.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(missing.code).toBe("bad_request");
+    expect(missing.details?.reason).toBe("field");
+    expect(JSON.stringify(missing)).not.toContain("ws-atomic-user");
+    expect(JSON.stringify(missing)).not.toContain("ws-atomic-pw");
+    expect(JSON.stringify(missing)).not.toContain("values");
+
+    // A field outside the type vocabulary is denied the same way.
+    sendOp(connection, 55, "secrets.inject", {
+      key,
+      env: { U: "username", X: "number" },
+      command: "sh",
+    });
+    const denied = await opResponse<ErrFrame>(connection, 55);
+    expect(denied.code).toBe("bad_request");
+    expect(JSON.stringify(denied)).not.toContain("ws-atomic-user");
+    expect(JSON.stringify(denied)).not.toContain("ws-atomic-pw");
+
+    // The binary gate still runs first and leaks nothing.
+    sendOp(connection, 56, "secrets.inject", {
+      key,
+      env: { U: "username", P: "password" },
+      command: "curl",
+    });
+    const gated = await opResponse<ErrFrame>(connection, 56);
+    expect(gated.code).toBe("bin_not_allowed");
+    expect(JSON.stringify(gated)).not.toContain("ws-atomic-pw");
+
+    // The healthy op still works afterwards on the same socket.
+    sendOp(connection, 57, "secrets.inject", {
+      key,
+      env: { U: "username", P: "password" },
+      command: "sh",
+    });
+    const ok = await opResponse<OkFrame>(connection, 57);
+    expect(ok.result.values).toEqual({ username: "ws-atomic-user", password: "ws-atomic-pw" });
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("secrets.inject env map answer is refused when it would exceed the ops frame budget", async () => {
+    // Two max-size fields (64 KiB each) make the {values,…} body larger than the
+    // 128 KiB frame cap, so the hub must refuse instead of emitting an
+    // unencodable (or truncated, value-leaking) frame.
+    const big = "b".repeat(64 * 1024);
+    const key = await createSecret({
+      type: "login",
+      data: { username: big, password: big },
+      modes: { plain: false, inject: true, rest: false },
+      allowedBins: ["sh"],
+    });
+    const { connection } = await connectExclave(ctx);
+
+    sendOp(connection, 58, "secrets.inject", {
+      key,
+      env: { U: "username", P: "password" },
+      command: "sh",
+    });
+    const frame = await opResponse<ErrFrame>(connection, 58);
+    expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(frame.code).toBe("bad_request");
+    expect(frame.details?.reason).toBe("too_large");
+    expect(JSON.stringify(frame)).not.toContain(big.slice(0, 64));
+
+    // A single max-size field still fits and is served.
+    sendOp(connection, 59, "secrets.inject", { key, env: { P: "password" }, command: "sh" });
+    const ok = await opResponse<OkFrame>(connection, 59);
+    expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(ok.result.values).toEqual({ password: big });
+
+    connection.close();
+    await connection.closed;
+  });
+
   test("an unknown method is unknown_op and the socket stays usable", async () => {
     const { connection } = await connectExclave(ctx);
 

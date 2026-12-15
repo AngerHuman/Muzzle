@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## Unreleased — `inject_secret` can inject several fields of one typed secret (`feat/inject-multi-field`)
+
+`secrets.inject` (MCP `inject_secret`) gains an additive, mutually exclusive
+`env: Record<envVar, field>` map next to the legacy `envVar` + optional `field`,
+so an agent can hand one child process several fields of ONE typed secret
+(`login`, `card`, multi-field `custom`) in a single atomic op — without any value
+entering model context.
+
+- **Forms:** legacy `envVar` (+ `field`) keeps working verbatim and still answers
+  `{value}`; the new `env` form answers
+  `{values: Record<field, string>, type, sensitiveFields}`. Mixing `env` with
+  `envVar`/`field`, an empty `env`, or neither answers `bad_request`.
+- **Atomicity:** one key per call; the Hub reads the row once, checks
+  mode/`allowed_bins` once and authorizes every field from the same snapshot (one
+  `provider.reveal` call for an external source). One missing/denied/empty field
+  fails the whole op with zero values — the child is never spawned.
+- **Sensitivity is the Hub's call:** `sensitiveFields` comes from
+  `SENSITIVE_FIELD_NAMES_BY_TYPE[type]`; foreign (`custom`/provider-declared)
+  fields fail closed as sensitive. The exclave redacts only those values from
+  child output (deduplicated, longest-first, before the 1 MiB truncation;
+  `username`, `expMonth`, `expYear`, `brand`, `cardholderName` stay readable).
+  A Hub that omits the metadata fails closed on the client (all redacted).
+- **Limits:** at most `MAX_INJECT_ENV_FIELDS = 16` entries, every env name
+  passing the shared `isAllowedInjectEnvMapKey` policy (Ticket A's denylist plus
+  prototype-member names), every field matching `FIELD_RE`, and the answer
+  must fit the 128 KiB ops frame budget (`bad_request {reason:"too_large"}`
+  otherwise). `args` stay shell-free.
+- **Audit:** one `secrets.inject` ops-log record carries the `{envVar -> field}`
+  mapping as sent — metadata only, never values.
+
 ## Unreleased — `inject_secret` refuses reserved environment names (`feat/inject-env-denylist`)
 
 A well-formed env name is not always a safe one: `LD_PRELOAD`, `NODE_OPTIONS`,

@@ -1,17 +1,40 @@
 import { describe, expect, test } from "bun:test";
 import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
-import { Api, type SecretSummaryList } from "../api";
+import { SENSITIVE_FIELD_NAMES_BY_TYPE, type SecretType } from "@muzzle/protocol/vocabulary";
+import { Api, type InjectEnvResult, type SecretSummaryList } from "../api";
 import { InjectSecretTool } from "./inject";
 import { ListSecretsTool } from "./list";
 import { GetPlainSecretTool } from "./plain";
 
 class MockApi extends Api {
-  private readonly secrets: Record<string, Record<string, string>> = {
-    my_token: { value: "top-secret-xyz" },
-    site_login: { username: "alice@example.com", password: "login-pw-value" },
+  readonly secrets: Record<string, { type: SecretType; fields: Record<string, string> }> = {
+    my_token: { type: "text", fields: { value: "top-secret-xyz" } },
+    site_login: {
+      type: "login",
+      fields: {
+        username: "alice@example.com",
+        password: "login-pw-value",
+        totp: "totp-code-123456",
+      },
+    },
+    site_card: {
+      type: "card",
+      fields: {
+        number: "4111-1111-1111-1111",
+        code: "card-cvv-321",
+        expMonth: "05",
+        expYear: "2031",
+        brand: "Visa",
+        cardholderName: "Alice Example",
+      },
+    },
   };
   lastInjectField: string | undefined;
   injectCalls = 0;
+  injectManyCalls = 0;
+  lastInjectEnv: Record<string, string> | undefined;
+  /** When true, getForInjectMany reports every field sensitive (the fail-closed shape the Api layer produces when the Hub omits the metadata). */
+  failClosedSensitive = false;
 
   constructor() {
     super({
@@ -26,9 +49,14 @@ class MockApi extends Api {
     });
   }
 
+  private recordFor(key: string): { type: SecretType; fields: Record<string, string> } {
+    const entry = this.secrets[key];
+    if (entry === undefined) throw new Error(`muzzle: not_found: Secret not found.`);
+    return entry;
+  }
+
   async get(key: string, field?: string): Promise<string> {
-    const fields = this.secrets[key];
-    if (fields === undefined) throw new Error(`muzzle: not_found: Secret not found.`);
+    const { fields } = this.recordFor(key);
     // Mirror the server: multi-field types (login) have no implicit field.
     const name = field ?? (fields.password !== undefined ? undefined : "value");
     if (name === undefined) {
@@ -41,9 +69,9 @@ class MockApi extends Api {
 
   async list(_paging?: { limit?: number; offset?: number }): Promise<SecretSummaryList> {
     return {
-      secrets: Object.entries(this.secrets).map(([key, fields]) => ({
+      secrets: Object.entries(this.secrets).map(([key, { type, fields }]) => ({
         key,
-        type: key === "site_login" ? "login" : "text",
+        type,
         modes: { plain: true, inject: true, rest: false },
         fields: Object.fromEntries(
           Object.entries(fields).map(([name, value]) => [
@@ -70,6 +98,31 @@ class MockApi extends Api {
     this.injectCalls += 1;
     this.lastInjectField = field;
     return this.get(key, field);
+  }
+
+  async getForInjectMany(
+    key: string,
+    env: Record<string, string>,
+    _command: string,
+    _args?: string[],
+  ): Promise<InjectEnvResult> {
+    this.injectManyCalls += 1;
+    this.lastInjectEnv = env;
+    const { type, fields } = this.recordFor(key);
+    const requested = [...new Set(Object.values(env))];
+    const values: Record<string, string> = {};
+    for (const name of requested) {
+      const value = fields[name];
+      if (value === undefined) throw new Error(`muzzle: bad_request: field "${name}" not present.`);
+      values[name] = value;
+    }
+    // Mirror the Hub: sensitivity comes from the type vocabulary, never from
+    // the request; foreign fields fail closed as sensitive.
+    const vocabulary = SENSITIVE_FIELD_NAMES_BY_TYPE[type];
+    const sensitiveFields = this.failClosedSensitive
+      ? requested
+      : requested.filter((name) => vocabulary.includes(name));
+    return { values, type, sensitiveFields };
   }
 
   // The secrets-only tools never call the sudo gate; the stubs exist so
@@ -105,12 +158,16 @@ describe("client tools", () => {
   test("list_secrets returns the paging envelope with keys, modes and type metadata", async () => {
     const tool = new ListSecretsTool(api);
     const result = (await tool.execute()) as SecretSummaryList;
-    expect(result.total).toBe(2);
+    expect(result.total).toBe(3);
     expect(result.truncated).toBe(false);
     const login = result.secrets.find((entry) => entry.key === "site_login");
     expect(login?.type).toBe("login");
     // Presence markers, never sizes or values.
-    expect(login?.fields).toEqual({ username: "<REDACTED>", password: "<REDACTED>" });
+    expect(login?.fields).toEqual({
+      username: "<REDACTED>",
+      password: "<REDACTED>",
+      totp: "<REDACTED>",
+    });
     expect(login?.uris).toEqual([{ uri: "https://example.com/login", match: "host" }]);
     expect(login?.modes).toEqual({ plain: true, inject: true, rest: false });
   });
@@ -120,13 +177,13 @@ describe("client tools", () => {
     // Simulate a paged server answer: fewer rows than the vault holds.
     pagingApi.list = async () => ({
       secrets: (await MockApi.prototype.list.call(pagingApi)).secrets.slice(0, 1),
-      total: 2,
+      total: 3,
       truncated: true,
     });
     const tool = new ListSecretsTool(pagingApi);
     const result = (await tool.execute()) as SecretSummaryList;
     expect(result.secrets).toHaveLength(1);
-    expect(result.total).toBe(2);
+    expect(result.total).toBe(3);
     expect(result.truncated).toBe(true);
   });
 
@@ -147,8 +204,9 @@ describe("client tools", () => {
     expect(await tool.execute({ key: "site_login", field: "username" })).toBe("alice@example.com");
     // Multi-field types have no implicit field: the caller names one.
     await expect(tool.execute({ key: "site_login" })).rejects.toThrow("requires an explicit");
-    await expect(tool.execute({ key: "site_login", field: "totp" })).rejects.toThrow(
-      'field "totp" not present',
+    // A field the secret does not carry is denied.
+    await expect(tool.execute({ key: "site_login", field: "uris" })).rejects.toThrow(
+      'field "uris" not present',
     );
   });
 
@@ -278,5 +336,170 @@ describe("client tools", () => {
     expect(result.stdout).toContain("[output truncated at 1048576 bytes]");
     expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(1_100_000);
     expect(result.stdout.startsWith("a".repeat(1024))).toBe(true);
+  });
+});
+
+describe("inject_secret multi-field env form", () => {
+  test("one spawn receives both mapped variables; only sensitive values are redacted", async () => {
+    const mock = new MockApi();
+    const tool = new InjectSecretTool(mock);
+    const result = await tool.execute({
+      key: "site_login",
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+      args: ["-c", 'printf "%s|%s\\n" "$SITE_USER" "$SITE_PASS"'],
+    });
+
+    expect(mock.injectManyCalls).toBe(1);
+    expect(mock.injectCalls).toBe(0);
+    expect(mock.lastInjectEnv).toEqual({ SITE_USER: "username", SITE_PASS: "password" });
+    expect(result.exitCode).toBe(0);
+    // username is not sensitive for a login: it stays readable; the password is redacted.
+    expect(result.stdout.trim()).toBe("alice@example.com|[REDACTED]");
+    expect(result.stdout).not.toContain("login-pw-value");
+  });
+
+  test("card fields redact selectively: number/code redacted, expMonth/expYear/brand/cardholderName stay", async () => {
+    const tool = new InjectSecretTool(new MockApi());
+    const result = await tool.execute({
+      key: "site_card",
+      env: {
+        CARD_NUMBER: "number",
+        CARD_CVV: "code",
+        CARD_MONTH: "expMonth",
+        CARD_YEAR: "expYear",
+        CARD_BRAND: "brand",
+        CARD_HOLDER: "cardholderName",
+      },
+      command: "sh",
+      args: [
+        "-c",
+        'printf "%s|%s|%s|%s|%s|%s\\n" "$CARD_NUMBER" "$CARD_CVV" "$CARD_MONTH" "$CARD_YEAR" "$CARD_BRAND" "$CARD_HOLDER"',
+      ],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("[REDACTED]|[REDACTED]|05|2031|Visa|Alice Example");
+    expect(result.stdout).not.toContain("4111-1111-1111-1111");
+    expect(result.stdout).not.toContain("card-cvv-321");
+    // The "05" month survives whole — no partial-redaction oracle.
+    expect(result.stdout).toContain("|05|");
+  });
+
+  test("redaction is longest-first: a sensitive value containing another is redacted whole", async () => {
+    const mock = new MockApi();
+    // password "login-pw-value" and totp "login-pw-value-123" — the shorter is
+    // a prefix of the longer; redacting short-first would leave "-123" behind.
+    const login = mock.secrets.site_login;
+    if (login) login.fields.totp = "login-pw-value-123";
+    const tool = new InjectSecretTool(mock);
+    const result = await tool.execute({
+      key: "site_login",
+      env: { P: "password", T: "totp" },
+      command: "sh",
+      args: ["-c", 'printf "%s:%s\\n" "$P" "$T"'],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("[REDACTED]:[REDACTED]");
+    expect(result.stdout).not.toContain("login-pw-value");
+    expect(result.stdout).not.toContain("-123");
+  });
+
+  test("a fail-closed sensitivity list redacts every injected value", async () => {
+    const mock = new MockApi();
+    mock.failClosedSensitive = true;
+    const tool = new InjectSecretTool(mock);
+    const result = await tool.execute({
+      key: "site_login",
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+      args: ["-c", 'printf "%s|%s\\n" "$SITE_USER" "$SITE_PASS"'],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("[REDACTED]|[REDACTED]");
+    expect(result.stdout).not.toContain("alice@example.com");
+  });
+
+  test("mixed, empty or malformed env forms are refused before any api call or spawn", async () => {
+    const probe = new MockApi();
+    const tool = new InjectSecretTool(probe);
+
+    await expect(
+      tool.execute({
+        key: "site_login",
+        envVar: "X",
+        env: { Y: "password" },
+        command: "/nonexistent/muzzle-probe",
+      }),
+    ).rejects.toThrow("exactly one of envVar or env");
+    await expect(
+      tool.execute({ key: "site_login", env: { Y: "password" }, field: "password", command: "sh" }),
+    ).rejects.toThrow("env cannot be combined");
+    await expect(tool.execute({ key: "site_login", command: "sh" })).rejects.toThrow(
+      "exactly one of envVar or env",
+    );
+    await expect(
+      tool.execute({ key: "site_login", env: {}, command: "/nonexistent/muzzle-probe" }),
+    ).rejects.toThrow("at least one");
+    await expect(
+      tool.execute({
+        key: "site_login",
+        env: { LD_PRELOAD: "password" },
+        command: "/nonexistent/muzzle-probe",
+      }),
+    ).rejects.toThrow("not allowed");
+    await expect(
+      tool.execute({
+        key: "site_login",
+        env: { OK: "bad field!" },
+        command: "/nonexistent/muzzle-probe",
+      }),
+    ).rejects.toThrow("field name");
+    const tooMany = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`V${i}`, "password"]));
+    await expect(
+      tool.execute({ key: "site_login", env: tooMany, command: "/nonexistent/muzzle-probe" }),
+    ).rejects.toThrow("at most 16");
+
+    expect(probe.injectManyCalls).toBe(0);
+    expect(probe.injectCalls).toBe(0);
+  });
+
+  test("both secrets straddling the 1 MiB boundary are redacted before truncation", async () => {
+    const tool = new InjectSecretTool(new MockApi());
+    // 1 048 560 bytes of `a`, then both sensitive values, then one byte: each
+    // value starts before the cap and ends after it.
+    const result = await tool.execute({
+      key: "site_login",
+      env: { P: "password", T: "totp" },
+      command: "sh",
+      args: [
+        "-c",
+        "head -c 1048560 /dev/zero | tr '\\0' 'a'; printf '%s' \"$P\"; printf '%s' \"$T\"; printf 'b'",
+      ],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).not.toContain("login-pw-value");
+    expect(result.stdout).not.toContain("totp-code-123456");
+    expect(result.stdout).toContain("[output truncated at 1048576 bytes]");
+    expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(1_100_000);
+  });
+
+  test("an empty value is ignored by redaction and never crashes the spawn path", async () => {
+    const mock = new MockApi();
+    const loginEmpty = mock.secrets.site_login;
+    if (loginEmpty) loginEmpty.fields.totp = "";
+    const tool = new InjectSecretTool(mock);
+    const result = await tool.execute({
+      key: "site_login",
+      env: { P: "password", T: "totp" },
+      command: "sh",
+      args: ["-c", 'printf "[%s][%s]\\n" "$P" "$T"'],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("[[REDACTED]][]");
   });
 });

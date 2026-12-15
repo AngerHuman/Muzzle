@@ -2,9 +2,11 @@ import type { Database } from "bun:sqlite";
 import {
   ENV_VAR_RE,
   FIELD_RE,
+  isAllowedInjectEnvMapKey,
   isDeniedInjectEnvVar,
   MAX_ARGS,
   MAX_COMMAND_LENGTH,
+  MAX_INJECT_ENV_FIELDS,
   MAX_INT31,
   MAX_LIST_ENTRIES,
   OPS_METHOD_NAMES,
@@ -38,7 +40,7 @@ import type { ProviderError, ProviderRegistry } from "../../core/providers/port"
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
-import { listVault, revealFromVault, type VaultFailure } from "./read-model";
+import { listVault, revealFieldsFromVault, revealFromVault, type VaultFailure } from "./read-model";
 
 /** Paging offset cap — the same 2^31-1 window as op ids. */
 
@@ -243,11 +245,41 @@ const isUnpadded = (value: unknown): boolean => typeof value === "string" && val
 const isNotDeniedEnvVar = (value: unknown): boolean =>
   typeof value !== "string" || !isDeniedInjectEnvVar(value);
 
-/** `secrets.inject` adds the exec envelope the hub gates on. */
+/**
+ * The multi-field `env: Record<envVar, field>` map: a plain object of 1..16
+ * entries, every env name allowed by the shared policy (syntax + denylist +
+ * never a prototype member) and every field name a legal field identifier.
+ * Duplicate env names cannot survive JSON decoding (an object keeps one key),
+ * so uniqueness holds by construction; the prototype-member guard is what a
+ * decoded `{"__proto__": …}` actually needs.
+ */
+const isValidInjectEnvMap = (value: unknown): boolean => {
+  if (!isRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length < 1 || entries.length > MAX_INJECT_ENV_FIELDS) return false;
+  for (const [envVar, field] of entries) {
+    if (!isAllowedInjectEnvMapKey(envVar)) return false;
+    if (typeof field !== "string" || !FIELD_RE.test(field) || field in Object.prototype) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/**
+ * `secrets.inject` adds the exec envelope the hub gates on. Two additive,
+ * mutually exclusive forms share it: the legacy `envVar` (+ optional `field`)
+ * and the multi-field `env` map — the handler rejects a mix or neither.
+ */
 class InjectParamsDto extends SecretParamsDto {
   @Custom(isNotDeniedEnvVar)
   @Matches(ENV_VAR_RE)
-  envVar: string;
+  @IsOptional()
+  envVar?: string;
+
+  @Custom(isValidInjectEnvMap)
+  @IsOptional()
+  env?: Record<string, string>;
 
   // A command is executed as-is, so padding is a client bug, not a path to trim.
   @Custom(isUnpadded)
@@ -293,12 +325,56 @@ async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
   return sendOpOk(ctx.conn, ctx.opId, { value: revealed.value }, revealed.sourceId);
 }
 
-async function opSecretsInject(db: Database, ctx: OpContext): Promise<OpOutcome> {
+async function opSecretsInject(
+  db: Database,
+  ctx: OpContext,
+  config: ServerConfig,
+): Promise<OpOutcome> {
   const params = InjectParamsDto.validator.validate(ctx.params);
   if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   // `args` is validated but not forwarded: the hub gates on the command, the
   // exclave builds the argv.
-  const { key, command, field } = params.value;
+  const { key, command, field, envVar, env } = params.value;
+  // Exactly one injection form: the legacy `envVar` (+ optional `field`) or the
+  // multi-field `env` map. Both together or neither is a bad_request.
+  if ((env !== undefined) === (envVar !== undefined)) {
+    return sendOpErr(ctx.conn, ctx.opId, "bad_request");
+  }
+  if (env !== undefined && field !== undefined) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
+
+  if (env !== undefined) {
+    // One atomic op: every field is authorized and read from the same
+    // snapshot; a single failure returns the error and zero values.
+    const fields = [...new Set(Object.values(env))];
+    const revealed = await revealFieldsFromVault(
+      db,
+      ctx.registry,
+      key,
+      "inject",
+      command,
+      fields,
+      ctx.flight,
+    );
+    if ("error" in revealed) return sendRevealFailure(ctx.conn, ctx.opId, revealed);
+    const result = {
+      values: revealed.values,
+      type: revealed.type,
+      sensitiveFields: revealed.sensitiveFields,
+    };
+    // The answer must fit the ops frame budget like any other result: refuse
+    // (without any value) rather than emit a frame the wire would reject.
+    const budget = Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES);
+    const resultBytes = Buffer.byteLength(JSON.stringify(result), "utf8");
+    // Headroom for the RESULT envelope (opId + durationMs + punctuation).
+    if (resultBytes + 64 > budget) {
+      return sendOpErr(ctx.conn, ctx.opId, "bad_request", {
+        reason: "too_large",
+        maxBytes: budget,
+      });
+    }
+    return sendOpOk(ctx.conn, ctx.opId, result, revealed.sourceId);
+  }
+
   const revealed = await revealFromVault(
     db,
     ctx.registry,

@@ -9,8 +9,11 @@ import {
   ENV_VAR_RE,
   FIELD_MAX_LENGTH,
   FIELD_RE,
+  isAllowedInjectEnvMapKey,
   isDeniedInjectEnvVar,
+  MAX_INJECT_ENV_FIELDS,
   type SecretModes,
+  type SecretType,
 } from "@muzzle/protocol/vocabulary";
 import type { Config } from "../config";
 
@@ -75,6 +78,51 @@ export function assertValidInjectEnvVar(envVar: string): void {
   }
 }
 
+/**
+ * The result of the multi-field `secrets.inject` (`env` map) form: one value per
+ * requested field of one secret, the secret's type, and the Hub-computed list of
+ * sensitive fields. Only the sensitive values are redacted from child output.
+ */
+export interface InjectEnvResult {
+  values: Record<string, string>;
+  type: SecretType;
+  /** Hub-computed; when absent the caller must fail closed and treat all as sensitive. */
+  sensitiveFields: string[];
+}
+
+/**
+ * Client-side gate on the `env: Record<envVar, field>` map, checked before the
+ * op is sent: a plain object of 1..MAX_INJECT_ENV_FIELDS entries, every env
+ * name allowed by the shared policy (`isAllowedInjectEnvMapKey`: syntax +
+ * denylist + never a prototype member) and every field a legal field name. The
+ * same rules the Hub's `InjectParamsDto` enforces, so a name the Hub would
+ * refuse never reaches the wire.
+ */
+export function assertValidInjectEnvMap(env: Record<string, string>): void {
+  if (typeof env !== "object" || env === null || Array.isArray(env)) {
+    throw new Error("muzzle: env must be an object mapping env var names to secret fields");
+  }
+  const entries = Object.entries(env);
+  if (entries.length < 1) {
+    throw new Error("muzzle: env must map at least one env var to a secret field");
+  }
+  if (entries.length > MAX_INJECT_ENV_FIELDS) {
+    throw new Error(`muzzle: env can map at most ${MAX_INJECT_ENV_FIELDS} fields`);
+  }
+  for (const [envVar, field] of entries) {
+    if (!isAllowedInjectEnvMapKey(envVar)) {
+      throw new Error(
+        `muzzle: env name "${envVar}" is not allowed: it must be a shell-safe identifier (1–256 chars, not starting with a digit), not a reserved name such as LD_*, PATH or NODE_OPTIONS, and not a prototype member`,
+      );
+    }
+    if (typeof field !== "string" || !FIELD_RE.test(field) || field in Object.prototype) {
+      throw new Error(
+        `muzzle: env value for "${envVar}" must be a field name of 1–${FIELD_MAX_LENGTH} chars of letters, numbers, dots, dashes or underscores`,
+      );
+    }
+  }
+}
+
 export interface SecretListPaging {
   /** Page size, 1..512 (server default 512). */
   limit?: number;
@@ -110,6 +158,18 @@ export abstract class Api {
     args?: string[],
     field?: string,
   ): Promise<string>;
+
+  /**
+   * The multi-field form of `secrets.inject`: one atomic op that reveals
+   * several fields of ONE secret and returns them with the Hub-computed
+   * `sensitiveFields`. Never combines with `envVar`/`field`.
+   */
+  abstract getForInjectMany(
+    key: string,
+    env: Record<string, string>,
+    command: string,
+    args?: string[],
+  ): Promise<InjectEnvResult>;
 
   // --- sudo gate (Phase 3) ---------------------------------------------------
 

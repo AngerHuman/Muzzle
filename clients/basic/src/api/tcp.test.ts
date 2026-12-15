@@ -565,6 +565,135 @@ describe("TcpApi secrets.inject env-name gate", () => {
   });
 });
 
+describe("TcpApi getForInjectMany (multi-field env map)", () => {
+  const ENV = { SITE_USER: "username", SITE_PASS: "password" } as const;
+
+  test("an invalid env map is rejected before any op frame is sent", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    // Denied / malformed env names.
+    await expect(api.getForInjectMany("k", { LD_PRELOAD: "password" }, "sh")).rejects.toThrow(
+      "not allowed",
+    );
+    await expect(api.getForInjectMany("k", { "1BAD": "password" }, "sh")).rejects.toThrow(
+      "not allowed",
+    );
+    // An own `__proto__` key (as a decoded JSON body can carry) is refused.
+    await expect(
+      api.getForInjectMany("k", JSON.parse('{"__proto__":"password"}'), "sh"),
+    ).rejects.toThrow("not allowed");
+    // Bad field values.
+    await expect(api.getForInjectMany("k", { OK: "bad field!" }, "sh")).rejects.toThrow(
+      "field name",
+    );
+    // Empty and oversized maps.
+    await expect(api.getForInjectMany("k", {}, "sh")).rejects.toThrow("at least one");
+    await expect(
+      api.getForInjectMany(
+        "k",
+        Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`V${i}`, "password"])),
+        "sh",
+      ),
+    ).rejects.toThrow("at most 16");
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("sends one secrets.inject op with the env map and parses the multi-field result", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInjectMany("site_login", { ...ENV }, "sh", ["-c", "true"]);
+    const op = session.lastOp();
+    expect(op.method).toBe("secrets.inject");
+    expect(op.params).toEqual({
+      key: "site_login",
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+      args: ["-c", "true"],
+    });
+    // No legacy envVar/field keys ride along.
+    expect(op.params).not.toHaveProperty("envVar");
+    expect(op.params).not.toHaveProperty("field");
+
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: {
+          values: { username: "alice", password: "pw" },
+          type: "login",
+          sensitiveFields: ["password"],
+        },
+      }),
+    );
+    expect(await pending).toEqual({
+      values: { username: "alice", password: "pw" },
+      type: "login",
+      sensitiveFields: ["password"],
+    });
+  });
+
+  test("a requested field missing from values is a malformed result", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInjectMany("site_login", { ...ENV }, "sh");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: {
+          values: { username: "alice" }, // password missing
+          type: "login",
+          sensitiveFields: ["password"],
+        },
+      }),
+    );
+    await expect(pending).rejects.toThrow("malformed result");
+  });
+
+  test("a non-record values payload, an unknown type or extra values are malformed", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const cases: Record<string, unknown>[] = [
+      { values: "nope", type: "login", sensitiveFields: [] },
+      { values: { username: "a", password: "b" }, type: "bogus", sensitiveFields: [] },
+      { values: { username: "a", password: "b", extra: "c" }, type: "login", sensitiveFields: [] },
+      { values: { username: "a", password: 42 }, type: "login", sensitiveFields: [] },
+      { values: { username: "a", password: "b" }, type: "login", sensitiveFields: ["ok", 5] },
+    ];
+    for (const result of cases) {
+      const pending = api.getForInjectMany("site_login", { ...ENV }, "sh");
+      const op = session.lastOp();
+      session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+      await expect(pending).rejects.toThrow("malformed result");
+    }
+  });
+
+  test("an omitted sensitiveFields list fails closed: every requested field is sensitive", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInjectMany("site_login", { ...ENV }, "sh");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { values: { username: "alice", password: "pw" }, type: "login" },
+      }),
+    );
+    expect(await pending).toEqual({
+      values: { username: "alice", password: "pw" },
+      type: "login",
+      sensitiveFields: ["username", "password"],
+    });
+  });
+});
+
 describe("TcpApi waitForReady", () => {
   test("resolves true immediately when the session is ready", async () => {
     const session = new FakeExclaveSession();

@@ -217,6 +217,36 @@ describe("compiled binary against a separate server process", () => {
   );
 
   test(
+    "2c. inject_secret with an env map injects several fields of one login in one call",
+    async () => {
+      // One atomic op: USER gets the (non-sensitive) username, PASS the
+      // password; only the password is redacted from the child's output.
+      const raw = await primary.callTool("inject_secret", {
+        key: "e2e_login",
+        env: { SITE_USER: "username", SITE_PASS: "password" },
+        command: "sh",
+        args: ["-c", 'printf "%s|%s\\n" "$SITE_USER" "$SITE_PASS"'],
+      });
+      const result = JSON.parse(raw) as { exitCode: number; stdout: string; stderr: string };
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe(`${values.loginUser}|[REDACTED]`);
+      expect(result.stdout).not.toContain(values.loginPassword);
+      expect(result.stderr).not.toContain(values.loginPassword);
+
+      // Mixed forms are refused by the tool before any op is sent.
+      await expect(
+        primary.callTool("inject_secret", {
+          key: "e2e_login",
+          envVar: "X",
+          env: { Y: "password" },
+          command: "sh",
+        }),
+      ).rejects.toThrow("exactly one of envVar or env");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "3. inject_secret redacts output and scrubs the gateway environment",
     async () => {
       const raw = await primary.callTool("inject_secret", {

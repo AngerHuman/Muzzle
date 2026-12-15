@@ -359,10 +359,28 @@ closes with `4410 superseded` and the new one is admitted.
 
 **Ops.** Six methods: `secrets.list {limit?, offset?}`,
 `secrets.get {key, field?}`,
-`secrets.inject {key, envVar, command, args?, field?}`, `sudo.request`,
-`sudo.status`, `sudo.report`. Sudo returns the signed one-shot grant in
-`OpResult` (never in `Event`). Per-exclave rate limiting (`MUZZLE_OPS_LIMIT` /
-`MUZZLE_OPS_WINDOW_MS`) runs before param validation. Error codes: `unknown_op`,
+`secrets.inject {key, envVar, command, args?, field?}` (legacy single-field
+form) **or** `secrets.inject {key, env: {ENV: field, …}, command, args?}`
+(multi-field form), `sudo.request`, `sudo.status`, `sudo.report`. Sudo returns
+the signed one-shot grant in `OpResult` (never in `Event`).
+
+`secrets.inject` multi-field form: `env` is a plain map of 1..16 entries
+(`MAX_INJECT_ENV_FIELDS`), each key an allowed env name (the shared
+`isAllowedInjectEnvMapKey` policy: `ENV_VAR_RE` syntax, not on the inject
+denylist, never a prototype member) and each value a field name matching
+`FIELD_RE`. It is mutually exclusive with `envVar`/`field`; mixing or omitting
+both answers `bad_request`. One key per call, one atomic reveal: the Hub reads
+the row once, authorizes mode/`allowed_bins` once and every field from the same
+snapshot (for an external source a single `provider.reveal` call serves all
+fields); if any field is missing, denied or empty the op errors and zero
+values are returned. The result is `{values: Record<field, string>, type,
+sensitiveFields: string[]}` — `sensitiveFields` is computed by the Hub from
+`SENSITIVE_FIELD_NAMES_BY_TYPE[type]`, with foreign (`custom`/provider-declared)
+fields failing closed as sensitive; the legacy form still answers
+`{value: string}`. An answer that would exceed the ops frame budget
+(128 KiB, `OP_FRAME_MAX_BYTES`) is refused with `bad_request {reason:
+"too_large"}` instead of sending values. Per-exclave rate limiting
+(`MUZZLE_OPS_LIMIT` / `MUZZLE_OPS_WINDOW_MS`) runs before param validation. Error codes: `unknown_op`,
 `bad_request`, `not_found`, `mode_forbidden`, `bin_not_allowed`,
 `secret_pending`, `busy`, `rate_limited`, `server_error`, `sudo_unavailable`,
 `sudo_disabled`, `sudo_expired`, `upstream_unavailable`, `upstream_auth`,

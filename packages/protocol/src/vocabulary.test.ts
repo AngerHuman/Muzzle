@@ -3,8 +3,11 @@ import {
   DENIED_INJECT_ENV_NAMES,
   DENIED_INJECT_ENV_PREFIXES,
   ENV_VAR_RE,
+  isAllowedInjectEnvMapKey,
   isAllowedInjectEnvVar,
   isDeniedInjectEnvVar,
+  MAX_INJECT_ENV_FIELDS,
+  UNSAFE_INJECT_ENV_NAMES,
 } from "./vocabulary";
 
 /**
@@ -60,5 +63,24 @@ describe("inject env var denylist", () => {
     expect(isAllowedInjectEnvVar("1BAD")).toBe(false);
     expect(isAllowedInjectEnvVar("LD_PRELOAD")).toBe(false);
     expect(isAllowedInjectEnvVar("PATH")).toBe(false);
+  });
+});
+
+describe("multi-field inject env map", () => {
+  test("MAX_INJECT_ENV_FIELDS is 16", () => {
+    expect(MAX_INJECT_ENV_FIELDS).toBe(16);
+  });
+
+  test("map keys must be allowed env names and never prototype members", () => {
+    for (const name of ["TOKEN", "SITE_USER", "MY_LD_VAR", "A"]) {
+      expect(isAllowedInjectEnvMapKey(name)).toBe(true);
+    }
+    for (const name of ["LD_PRELOAD", "PATH", "1BAD", "", ...UNSAFE_INJECT_ENV_NAMES]) {
+      expect(isAllowedInjectEnvMapKey(name)).toBe(false);
+    }
+    // The single-var policy is unchanged: `__proto__` passes the denylist (the
+    // map layer refuses it instead).
+    expect(isAllowedInjectEnvVar("__proto__")).toBe(true);
+    expect(isAllowedInjectEnvMapKey("__proto__")).toBe(false);
   });
 });

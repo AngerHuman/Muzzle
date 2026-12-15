@@ -199,6 +199,29 @@ export function isAllowedInjectEnvVar(name: string): boolean {
   return ENV_VAR_RE.test(name) && !isDeniedInjectEnvVar(name);
 }
 
+/**
+ * Names that pass the syntax and the denylist but would still mutate an object
+ * when used as a record key or assignment target (`obj["__proto__"] = …`). A
+ * decoded JSON object can carry `__proto__` as an own key, so the multi-field
+ * `env` map refuses these on top of `isAllowedInjectEnvVar`.
+ */
+export const UNSAFE_INJECT_ENV_NAMES: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/** A key of the `env: Record<envVar, field>` map: an allowed env name and not a prototype member. */
+export function isAllowedInjectEnvMapKey(name: string): boolean {
+  return isAllowedInjectEnvVar(name) && !UNSAFE_INJECT_ENV_NAMES.has(name);
+}
+
+/**
+ * Max entries of the multi-field `env` map on `secrets.inject` / `inject_secret`:
+ * one secret key, up to 16 env names mapped to its fields in a single atomic op.
+ */
+export const MAX_INJECT_ENV_FIELDS = 16;
+
 // --- source names and limits -------------------------------------------------------
 
 export const SOURCE_NAME_MIN_LENGTH = 1;

@@ -4,6 +4,7 @@ import {
   FIELD_EMPTY,
   FIELD_PRESENT,
   MAX_LIST_ENTRIES,
+  SECRET_FIELD_NAMES_BY_TYPE,
   SENSITIVE_FIELD_NAMES_BY_TYPE,
 } from "@muzzle/protocol";
 import { HttpError } from "../../core/errors";
@@ -580,6 +581,76 @@ export function revealSecret(
   const value = (data as Record<string, unknown>)[auth.target];
   if (typeof value !== "string") return { error: "field_not_found", field: auth.target };
   return { value };
+}
+
+/** The multi-field reveal payload: one value per requested field, plus the sensitivity metadata. */
+export interface SecretFieldsReveal {
+  values: Record<string, string>;
+  type: SecretType;
+  sensitiveFields: string[];
+}
+
+export type SecretFieldsRevealResult =
+  | SecretFieldsReveal
+  | Exclude<SecretRevealResult, { value: string }>;
+
+/**
+ * The sensitivity verdict for a reveal, computed from the type vocabulary only —
+ * never from caller input. A requested field the type does not own (a `custom`
+ * item's provider-declared fields) fails closed: it is treated as sensitive.
+ */
+export function sensitiveFieldsForType(type: SecretType, fields: readonly string[]): string[] {
+  const vocabulary = SECRET_FIELD_NAMES_BY_TYPE[type];
+  const sensitive = SENSITIVE_FIELD_NAMES_BY_TYPE[type];
+  const out: string[] = [];
+  for (const field of fields) {
+    if (!vocabulary.includes(field) || sensitive.includes(field)) out.push(field);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Atomic multi-field reveal of one local secret: the row is read once, mode
+ * and binary access are authorized once, and every requested field is
+ * authorized and read from the same parsed snapshot. Any failure (missing,
+ * denied or empty field) returns the error with no values at all.
+ */
+export function revealSecretFields(
+  db: Database,
+  key: string,
+  mode: "plain" | "inject",
+  command: string | undefined,
+  fields: readonly string[],
+  existingRow?: SecretRow,
+): SecretFieldsRevealResult {
+  const row = existingRow ?? getSecretRowByKey(db, key);
+  if (!row) return { error: "not_found" };
+
+  // Mode check precedes corruption check (existing contract).
+  if (mode === "plain" && row.plain !== 1) return { error: "mode_forbidden", mode: "plain" };
+  if (mode === "inject" && row.inject !== 1) return { error: "mode_forbidden", mode: "inject" };
+
+  if (row.data === null) return { error: "not_found" };
+
+  const { data, corrupt } = parseStoredData(row);
+  if (corrupt) return { error: "data_corrupt" };
+
+  const access = authorizePolicyAccess(row, mode, command);
+  if ("error" in access) return access;
+
+  const type = asSecretType(row.type, "text");
+  const values: Record<string, string> = {};
+  for (const field of fields) {
+    const resolved = authorizePolicyField(row, field, undefined);
+    if ("error" in resolved) return resolved;
+    const value = (data as Record<string, unknown>)[resolved.target];
+    // Empty is as unrevealable as absent: an empty env var would look set.
+    if (typeof value !== "string" || value === "") {
+      return { error: "field_not_found", field: resolved.target };
+    }
+    values[resolved.target] = value;
+  }
+  return { values, type, sensitiveFields: sensitiveFieldsForType(type, fields) };
 }
 
 /**

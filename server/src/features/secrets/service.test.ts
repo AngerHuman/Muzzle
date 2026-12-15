@@ -14,6 +14,8 @@ import {
   listSecrets,
   maskSecretValue,
   revealSecret,
+  revealSecretFields,
+  sensitiveFieldsForType,
   toSecretRecord,
   updateSecret,
 } from "./service";
@@ -725,5 +727,123 @@ describe("typed secrets", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("multi-field reveal (revealSecretFields)", () => {
+  test("reveals several fields of one login from one snapshot and computes sensitivity from the type", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "site_login",
+          type: "login",
+          data: { username: "alice@example.com", password: "hunter2hunter2", totp: "TOTPSECRET" },
+          modes: { plain: true, inject: true, rest: false },
+          allowedBins: ["sh"],
+        }),
+      );
+
+      const result = revealSecretFields(db, "site_login", "inject", "sh", [
+        "username",
+        "password",
+        "totp",
+      ]);
+      expect(result).toEqual({
+        values: {
+          username: "alice@example.com",
+          password: "hunter2hunter2",
+          totp: "TOTPSECRET",
+        },
+        type: "login",
+        sensitiveFields: ["password", "totp"],
+      });
+
+      // Card: only number + code are sensitive; the "05"-style fields are not.
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "site_card",
+          type: "card",
+          data: { number: "4111111111111111", code: "321", expMonth: "05", brand: "Visa" },
+          modes: { plain: false, inject: true, rest: false },
+        }),
+      );
+      const card = revealSecretFields(db, "site_card", "inject", undefined, [
+        "number",
+        "code",
+        "expMonth",
+        "brand",
+      ]);
+      expect(card).toMatchObject({
+        type: "card",
+        sensitiveFields: ["number", "code"],
+        values: { number: "4111111111111111", code: "321", expMonth: "05", brand: "Visa" },
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("is atomic: one missing, denied or empty field returns the error and no values", () => {
+    const db = openDatabase(":memory:");
+    try {
+      createSecret(
+        db,
+        validateSecretCreate({
+          key: "site_login",
+          type: "login",
+          data: { username: "alice@example.com", password: "hunter2hunter2" },
+          modes: { plain: false, inject: true, rest: false },
+          allowedBins: ["sh"],
+        }),
+      );
+
+      // totp is a legal login field but absent on this secret.
+      expect(revealSecretFields(db, "site_login", "inject", "sh", ["username", "totp"])).toEqual({
+        error: "field_not_found",
+        field: "totp",
+      });
+      // A field the type vocabulary does not own.
+      expect(revealSecretFields(db, "site_login", "inject", "sh", ["username", "number"])).toEqual({
+        error: "field_not_found",
+        field: "number",
+      });
+      // Mode gate first, before any field work.
+      expect(revealSecretFields(db, "site_login", "plain", "sh", ["password"])).toEqual({
+        error: "mode_forbidden",
+        mode: "plain",
+      });
+      // Binary gate.
+      expect(revealSecretFields(db, "site_login", "inject", "curl", ["password"])).toEqual({
+        error: "bin_not_allowed",
+        command: "curl",
+      });
+      // Unknown key.
+      expect(revealSecretFields(db, "absent", "inject", "sh", ["password"])).toEqual({
+        error: "not_found",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("sensitiveFieldsForType fails closed for foreign (custom) fields", () => {
+    expect(sensitiveFieldsForType("login", ["username", "password", "totp"])).toEqual([
+      "password",
+      "totp",
+    ]);
+    expect(
+      sensitiveFieldsForType("card", ["number", "expMonth", "brand", "cardholderName"]),
+    ).toEqual(["number"]);
+    // A custom item has no vocabulary: every field is sensitive.
+    expect(sensitiveFieldsForType("custom", ["password", "api_key", "anything"])).toEqual([
+      "password",
+      "api_key",
+      "anything",
+    ]);
+    // Deduplicated.
+    expect(sensitiveFieldsForType("login", ["password", "password"])).toEqual(["password"]);
   });
 });
