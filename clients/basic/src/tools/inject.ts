@@ -1,4 +1,4 @@
-import { assertValidField } from "../api";
+import { assertValidField, assertValidInjectEnvVar } from "../api";
 import { Tool } from ".";
 
 interface InjectInput {
@@ -33,7 +33,7 @@ export class InjectSecretTool extends Tool {
   description =
     "Execute a command with a secret injected into an environment variable; redacts the secret from stdout/stderr. " +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
-    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (any envVar name works)';
+    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (the envVar must be an identifier; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused)';
   inputSchema = {
     type: "object",
     properties: {
@@ -73,6 +73,9 @@ export class InjectSecretTool extends Tool {
     if (!key) throw new Error("key is required");
     if (!envVar) throw new Error("envVar is required");
     if (!command) throw new Error("command is required");
+    // Checked here as well as in `TcpApi.getForInject`: a custom `Api` must not
+    // be able to reach `Bun.spawn` with a name the Hub would refuse.
+    assertValidInjectEnvVar(envVar);
     if (field !== undefined) assertValidField(field);
 
     const secret = await this.api.getForInject(key, envVar, command, args, field);

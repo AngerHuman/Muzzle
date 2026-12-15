@@ -70,6 +70,48 @@ describe("op request forms", () => {
     expect((await opResponse<ErrFrame>(connection, 3)).code).toBe("bad_request");
   });
 
+  test("a denied envVar is bad_request before the vault is read, a safe one still injects", async () => {
+    const key = `op_${crypto.randomUUID().slice(0, 8)}`;
+    const created = await ctx.api("/api/secrets", {
+      method: "POST",
+      body: JSON.stringify({ key, value: "denylist-probe-value" }),
+    });
+    expect(created.status).toBe(201);
+
+    const connection = await connect();
+
+    // A denied name on a key that does not exist answers bad_request, not
+    // not_found: the name gate runs before `revealFromVault`.
+    sendOp(connection, 1, "secrets.inject", {
+      key: "definitely_absent",
+      envVar: "LD_PRELOAD",
+      command: "sh",
+    });
+    expect((await opResponse<ErrFrame>(connection, 1)).code).toBe("bad_request");
+
+    // Every denied family is the same opaque bad_request as a malformed name,
+    // and no value comes back.
+    for (const [opId, envVar] of [
+      [2, "LD_PRELOAD"],
+      [3, "DYLD_INSERT_LIBRARIES"],
+      [4, "NODE_OPTIONS"],
+      [5, "PATH"],
+      [6, "IFS"],
+    ] as const) {
+      sendOp(connection, opId, "secrets.inject", { key, envVar, command: "sh" });
+      const frame = await opResponse<ErrFrame>(connection, opId);
+      expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(frame.code).toBe("bad_request");
+      expect(JSON.stringify(frame)).not.toContain("denylist-probe-value");
+    }
+
+    // The gate is the name, not the key: the same secret injects as TOKEN.
+    sendOp(connection, 7, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
+    const ok = await opResponse<OkFrame>(connection, 7);
+    expect(ok.type).toBe(MESSAGE_TYPE.RESULT);
+    expect(ok.result.value).toBe("denylist-probe-value");
+  });
+
   test("inject on an unknown key is not_found and leaks no value", async () => {
     const connection = await connect();
 

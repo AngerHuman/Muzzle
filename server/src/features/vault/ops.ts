@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import {
+  ENV_VAR_RE,
   FIELD_RE,
+  isDeniedInjectEnvVar,
   MAX_ARGS,
   MAX_COMMAND_LENGTH,
   MAX_INT31,
@@ -37,8 +39,6 @@ import type { SingleFlight } from "../../core/providers/singleflight";
 import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFromVault, type VaultFailure } from "./read-model";
-
-const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
 
 /** Paging offset cap — the same 2^31-1 window as op ids. */
 
@@ -234,8 +234,18 @@ class SecretParamsDto {
 
 const isUnpadded = (value: unknown): boolean => typeof value === "string" && value.trim() === value;
 
+/**
+ * `@Matches(ENV_VAR_RE)` only checks syntax: a well-formed `LD_PRELOAD` would
+ * hand the secret to the child's loader instead of to the command, so the
+ * shared denylist runs on top. A non-string is left to `@Matches` so the same
+ * bad value is not reported twice.
+ */
+const isNotDeniedEnvVar = (value: unknown): boolean =>
+  typeof value !== "string" || !isDeniedInjectEnvVar(value);
+
 /** `secrets.inject` adds the exec envelope the hub gates on. */
 class InjectParamsDto extends SecretParamsDto {
+  @Custom(isNotDeniedEnvVar)
   @Matches(ENV_VAR_RE)
   envVar: string;
 

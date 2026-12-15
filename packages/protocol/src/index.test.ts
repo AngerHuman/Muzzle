@@ -11,6 +11,11 @@ describe("@muzzle/protocol barrel", () => {
   test("re-exports the vocabulary", () => {
     expect(Array.isArray(protocol.FIELD_MARKERS)).toBe(true);
     expect(protocol.OP_STATUSES).toContain("ok");
+    // The inject env-name policy is one shared source of truth: the Hub and the
+    // exclave both read it from here.
+    expect(typeof protocol.isAllowedInjectEnvVar).toBe("function");
+    expect(typeof protocol.isDeniedInjectEnvVar).toBe("function");
+    expect(protocol.ENV_VAR_RE.test("TOKEN")).toBe(true);
   });
 
   test("re-exports the sudo contract", () => {

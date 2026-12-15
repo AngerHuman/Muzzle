@@ -15,6 +15,7 @@ import {
   Api,
   ApiTransportError,
   assertValidField,
+  assertValidInjectEnvVar,
   type SecretListPaging,
   type SecretSummary,
   type SecretSummaryList,
@@ -135,6 +136,7 @@ export class TcpApi extends Api {
     field?: string,
   ): Promise<string> {
     if (field !== undefined) assertValidField(field);
+    assertValidInjectEnvVar(envVar);
     const params: Record<string, unknown> = { key, envVar, command };
     if (args !== undefined) params.args = args;
     if (field !== undefined) params.field = field;

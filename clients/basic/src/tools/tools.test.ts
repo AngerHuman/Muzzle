@@ -11,6 +11,7 @@ class MockApi extends Api {
     site_login: { username: "alice@example.com", password: "login-pw-value" },
   };
   lastInjectField: string | undefined;
+  injectCalls = 0;
 
   constructor() {
     super({
@@ -66,6 +67,7 @@ class MockApi extends Api {
     _args?: string[],
     field?: string,
   ): Promise<string> {
+    this.injectCalls += 1;
     this.lastInjectField = field;
     return this.get(key, field);
   }
@@ -215,6 +217,31 @@ describe("client tools", () => {
       if (savedBaseUrl === undefined) delete process.env.BASE_URL;
       else process.env.BASE_URL = savedBaseUrl;
     }
+  });
+
+  test("inject_secret refuses a reserved envVar before the api call and the spawn", async () => {
+    const probeApi = new MockApi();
+    const tool = new InjectSecretTool(probeApi);
+
+    for (const envVar of ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PATH", "NODE_OPTIONS", "1BAD"]) {
+      await expect(
+        // A missing binary on purpose: a spawn attempt would surface ENOENT
+        // instead of the env-name verdict.
+        tool.execute({ key: "my_token", envVar, command: "/nonexistent/muzzle-inject-probe" }),
+      ).rejects.toThrow("muzzle: envVar");
+    }
+    expect(probeApi.injectCalls).toBe(0);
+
+    // The guard is precise: a name that only looks loader-ish still injects.
+    const result = await tool.execute({
+      key: "my_token",
+      envVar: "MY_LD_VAR",
+      command: "sh",
+      args: ["-c", 'printf "%s" "$MY_LD_VAR"'],
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("[REDACTED]");
+    expect(probeApi.injectCalls).toBe(1);
   });
 
   test("inject_secret caps child output at 1 MiB with a marker", async () => {

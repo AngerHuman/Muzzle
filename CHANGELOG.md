@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## Unreleased — `inject_secret` refuses reserved environment names (`feat/inject-env-denylist`)
+
+A well-formed env name is not always a safe one: `LD_PRELOAD`, `NODE_OPTIONS`,
+`PATH` or `SSL_CERT_FILE` change how the child runs instead of handing it a
+value, so a secret written into one of them becomes loaded code or a hijacked
+lookup rather than an injected credential.
+
+- **New:** `inject_secret` (and `secrets.inject`) now applies a shared denylist
+  on top of the existing `^[A-Za-z_][A-Za-z0-9_]{0,255}$` syntax rule. Denied:
+  the `LD_`/`DYLD_` prefixes and the exact names `NODE_OPTIONS`, `NODE_PATH`,
+  `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`,
+  `BASH_ENV`, `ENV`, `IFS`, `PATH`, `HOME`, `SHELL`, `PWD`, `OLDPWD`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `HTTPS_PROXY`,
+  `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`. Ordinary names stay legal, including
+  `TOKEN`, `LI_PASS`, `API_KEY`, `MY_LD_VAR`, `MY_PATH` and `NODE_ENV`.
+- **Where:** the Hub answers `bad_request` before `revealFromVault`, and the
+  exclave rejects locally before sending an op or spawning, both from the one
+  policy in `@muzzle/protocol/vocabulary` (`isDeniedInjectEnvVar`,
+  `isAllowedInjectEnvVar`).
+
 ## Unreleased — Sudo Gate v2: allow-all mediated root channel (`feat/sudo-gate-allow-all`)
 
 The Sudo Gate is now **allow-all**. The Hub is the single switch and source of

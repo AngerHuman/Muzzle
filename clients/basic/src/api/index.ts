@@ -5,7 +5,13 @@ import type {
   SudoRevokeEventPayload,
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
-import { FIELD_MAX_LENGTH, FIELD_RE, type SecretModes } from "@muzzle/protocol/vocabulary";
+import {
+  ENV_VAR_RE,
+  FIELD_MAX_LENGTH,
+  FIELD_RE,
+  isDeniedInjectEnvVar,
+  type SecretModes,
+} from "@muzzle/protocol/vocabulary";
 import type { Config } from "../config";
 
 export interface SecretUri {
@@ -46,6 +52,25 @@ export function assertValidField(field: string): void {
   if (!FIELD_RE.test(field)) {
     throw new Error(
       `muzzle: field must be 1–${FIELD_MAX_LENGTH} chars of letters, numbers, dots, dashes or underscores`,
+    );
+  }
+}
+
+/**
+ * The `inject_secret` env-name gate, checked before the op is sent and before a
+ * child is spawned: the same `@muzzle/protocol` policy the Hub enforces, so a
+ * name the Hub would refuse never reaches the wire and a mocked `Api` cannot
+ * smuggle one past the tool.
+ */
+export function assertValidInjectEnvVar(envVar: string): void {
+  if (!ENV_VAR_RE.test(envVar)) {
+    throw new Error(
+      "muzzle: envVar must be 1–256 chars of letters, numbers or underscores, not starting with a digit",
+    );
+  }
+  if (isDeniedInjectEnvVar(envVar)) {
+    throw new Error(
+      `muzzle: envVar "${envVar}" is reserved: the child's runtime, shell or TLS stack reads it`,
     );
   }
 }

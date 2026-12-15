@@ -528,6 +528,43 @@ describe("TcpApi sudo.state gate push", () => {
   });
 });
 
+describe("TcpApi secrets.inject env-name gate", () => {
+  test("a denied envVar is rejected before any op frame is sent", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    for (const envVar of ["LD_PRELOAD", "PATH", "NO_PROXY"]) {
+      await expect(api.getForInject("my_token", envVar, "sh")).rejects.toThrow(
+        "is reserved: the child's runtime, shell or TLS stack reads it",
+      );
+    }
+    await expect(api.getForInject("my_token", "1BAD", "sh")).rejects.toThrow(
+      "muzzle: envVar must be 1–256 chars",
+    );
+    expect(session.sentOps).toHaveLength(0);
+  });
+
+  test("a safe envVar still sends the op and returns the value", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInject("my_token", "LI_PASS", "sh", ["-c", "true"]);
+    const op = session.lastOp();
+    expect(op.method).toBe("secrets.inject");
+    expect(op.params).toEqual({
+      key: "my_token",
+      envVar: "LI_PASS",
+      command: "sh",
+      args: ["-c", "true"],
+    });
+
+    session.emitAnswer(
+      OpResult.build({ opId: op.opId, durationMs: 1, result: { value: "s3cret" } }),
+    );
+    expect(await pending).toBe("s3cret");
+  });
+});
+
 describe("TcpApi waitForReady", () => {
   test("resolves true immediately when the session is ready", async () => {
     const session = new FakeExclaveSession();
