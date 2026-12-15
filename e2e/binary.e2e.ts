@@ -200,18 +200,24 @@ describe("compiled binary against a separate server process", () => {
         primary.callTool("get_plain_secret", { key: "e2e_login", field: "totp" }),
       ).rejects.toThrow("bad_request");
 
-      // inject_secret honours `field` too and redacts the revealed field value.
+      // inject_secret takes the same `env` map: USER gets the (non-sensitive)
+      // username, PASS the password, and only the password is redacted.
       const raw = await primary.callTool("inject_secret", {
         key: "e2e_login",
-        field: "username",
-        envVar: "SITE_USER",
+        env: { SITE_USER: "username", SITE_PASS: "password" },
         command: "sh",
-        args: ["-c", 'printf "%s\\n" "$SITE_USER"'],
+        args: ["-c", 'printf "%s|%s\\n" "$SITE_USER" "$SITE_PASS"'],
       });
-      const result = JSON.parse(raw) as { exitCode: number; stdout: string };
+      const result = JSON.parse(raw) as { exitCode: number; stdout: string; stderr: string };
       expect(result.exitCode).toBe(0);
-      expect(result.stdout).toContain("[REDACTED]");
-      expect(result.stdout).not.toContain(values.loginUser);
+      expect(result.stdout.trim()).toBe(`${values.loginUser}|[REDACTED]`);
+      expect(result.stdout).not.toContain(values.loginPassword);
+      expect(result.stderr).not.toContain(values.loginPassword);
+
+      // The legacy single-variable form is gone: the tool requires `env`.
+      await expect(
+        primary.callTool("inject_secret", { key: "e2e_login", command: "sh" }),
+      ).rejects.toThrow(/env is required/);
     },
     TEST_TIMEOUT,
   );
@@ -221,7 +227,7 @@ describe("compiled binary against a separate server process", () => {
     async () => {
       const raw = await primary.callTool("inject_secret", {
         key: "e2e_inject",
-        envVar: "E2E_SECRET",
+        env: { E2E_SECRET: "value" },
         command: "sh",
         args: ["-c", 'printf "%s\\n" "$E2E_SECRET"; env'],
       });
@@ -247,7 +253,7 @@ describe("compiled binary against a separate server process", () => {
       await expect(
         primary.callTool("inject_secret", {
           key: "e2e_denied_inject",
-          envVar: "X",
+          env: { X: "value" },
           command: "sh",
         }),
       ).rejects.toThrow("mode_forbidden");
@@ -255,7 +261,7 @@ describe("compiled binary against a separate server process", () => {
       await expect(
         primary.callTool("inject_secret", {
           key: "e2e_gated",
-          envVar: "X",
+          env: { X: "value" },
           command: "/bin/sh",
         }),
       ).rejects.toThrow("bin_not_allowed");
@@ -263,7 +269,7 @@ describe("compiled binary against a separate server process", () => {
       await expect(
         primary.callTool("inject_secret", {
           key: "e2e_inject",
-          envVar: "X",
+          env: { X: "value" },
           command: "sh",
           args: Array.from({ length: 129 }, () => "a"),
         }),
@@ -272,7 +278,7 @@ describe("compiled binary against a separate server process", () => {
       await expect(
         primary.callTool("inject_secret", {
           key: "e2e_inject",
-          envVar: "X",
+          env: { X: "value" },
           command: "sh",
           args: ["a".repeat(140_000)],
         }),

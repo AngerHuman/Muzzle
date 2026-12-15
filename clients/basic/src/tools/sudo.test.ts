@@ -13,7 +13,7 @@ import type {
   SudoRevokeEventPayload,
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
-import { Api, ApiTransportError, type SecretSummaryList } from "../api";
+import { Api, ApiTransportError, type InjectResult, type SecretSummaryList } from "../api";
 import { type ExecdClient, ExecdError } from "../execd/client";
 import { SudoExecTool } from "./sudo";
 
@@ -76,7 +76,7 @@ class FakeApi extends Api {
   async list(): Promise<SecretSummaryList> {
     throw new Error("muzzle: not wired");
   }
-  async getForInject(): Promise<string> {
+  async getForInject(): Promise<InjectResult> {
     throw new Error("muzzle: not wired");
   }
 

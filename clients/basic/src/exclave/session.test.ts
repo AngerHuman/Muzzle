@@ -320,7 +320,50 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
       return;
     }
 
-    if (op.method === "secrets.get" || op.method === "secrets.inject") {
+    if (op.method === "secrets.inject") {
+      if (params.key === "silent-forever" || params.key === "hang") return;
+      if (params.key !== "my_token") {
+        send({
+          type: MESSAGE_TYPE.ERROR,
+          opId: op.opId,
+          code: "mode_forbidden",
+          message: "Secret mode is disabled for this key.",
+          retryable: false,
+          details: { reason: "mode", mode: "plain" },
+        });
+        return;
+      }
+      // The v2 multi-field answer: one value per requested field, and the
+      // Hub's own sensitivity verdict (a username is not sensitive).
+      const env = (params.env ?? {}) as Record<string, string>;
+      if (Object.values(env).includes("missing")) {
+        send({
+          type: MESSAGE_TYPE.ERROR,
+          opId: op.opId,
+          code: "bad_request",
+          message: "Malformed operation request.",
+          retryable: false,
+          details: { reason: "field", field: "missing" },
+        });
+        return;
+      }
+      const values: Record<string, string> = {};
+      for (const field of new Set(Object.values(env))) {
+        values[field] = field === "username" ? "fake-user" : "fake-secret-value";
+      }
+      send({
+        type: MESSAGE_TYPE.RESULT,
+        opId: op.opId,
+        durationMs: 1,
+        result: {
+          values,
+          sensitiveFields: Object.keys(values).filter((field) => field !== "username"),
+        },
+      });
+      return;
+    }
+
+    if (op.method === "secrets.get") {
       if (params.key === "silent-forever" || params.key === "hang") return;
       if (params.key === "no-code") {
         send({
@@ -1038,39 +1081,43 @@ describe("TcpApi over the exclave session", () => {
     expect(hub.ops().length).toBe(before);
   });
 
-  test("getForInject forwards field in secrets.inject params", async () => {
+  test("getForInject sends the env map in one atomic secrets.inject op", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
-    expect(await api.getForInject("my_token", "SITE_USER", "sh", undefined, "username")).toBe(
-      "fake-user",
-    );
-    const op = hub.ops().at(-1);
-    expect(op?.params).toEqual({
-      key: "my_token",
-      envVar: "SITE_USER",
-      command: "sh",
-      field: "username",
+    expect(
+      await api.getForInject("my_token", { SITE_USER: "username", SITE_PASS: "password" }, "sh", [
+        "-c",
+        "true",
+      ]),
+    ).toEqual({
+      values: { username: "fake-user", password: "fake-secret-value" },
+      // The Hub's verdict, carried through verbatim: the username is readable.
+      sensitiveFields: ["password"],
     });
-  });
-
-  test("getForInject sends secrets.inject and returns the value", async () => {
-    const hub = startFakeHub();
-    const { api, session } = createApi(hub);
-    await waitFor(() => session.isReady());
-
-    expect(await api.getForInject("my_token", "TOKEN", "sh", ["-c", "true"])).toBe(
-      "fake-secret-value",
-    );
     const op = hub.ops().at(-1);
     expect(op?.method).toBe("secrets.inject");
     expect(op?.params).toEqual({
       key: "my_token",
-      envVar: "TOKEN",
+      env: { SITE_USER: "username", SITE_PASS: "password" },
       command: "sh",
       args: ["-c", "true"],
     });
+    // No legacy envVar/field keys ride along.
+    expect(op?.params).not.toHaveProperty("envVar");
+    expect(op?.params).not.toHaveProperty("field");
+  });
+
+  test("getForInject answers a malformed multi-field result", async () => {
+    const hub = startFakeHub();
+    const { api, session } = createApi(hub);
+    await waitFor(() => session.isReady());
+
+    // A field the Hub did not reveal is a malformed answer, never an empty value.
+    await expect(api.getForInject("my_token", { TOKEN: "missing" }, "sh")).rejects.toThrow(
+      "bad_request",
+    );
   });
 
   test("server error codes are rendered verbatim", async () => {
@@ -1145,9 +1192,9 @@ describe("TcpApi over the exclave session", () => {
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
-    await expect(api.getForInject("my_token", "TOKEN", "sh", ["x".repeat(200)])).rejects.toThrow(
-      "muzzle: op secrets.inject exceeds 100 bytes",
-    );
+    await expect(
+      api.getForInject("my_token", { TOKEN: "value" }, "sh", ["x".repeat(200)]),
+    ).rejects.toThrow("muzzle: op secrets.inject exceeds 100 bytes");
     expect(hub.ops()).toHaveLength(0);
   });
 
