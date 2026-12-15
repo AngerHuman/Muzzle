@@ -39,7 +39,7 @@ const LOGS: OpLogEntry[] = [
     id: 30,
     opId: 42,
     method: "secrets.inject",
-    params: '{"key":"qbit_pass","command":"qbittorrent-nox","envVar":"QBIT_PASS"}',
+    params: '{"key":"qbit_pass","command":"qbittorrent-nox","env":{"QBIT_PASS":"value"}}',
     status: "err",
     errorCode: "mode_forbidden",
   }),

@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
   FIELD_RE,
+  isAllowedInjectEnvVar,
   MAX_ARGS,
   MAX_COMMAND_LENGTH,
+  MAX_INJECT_ENV_FIELDS,
   MAX_INT31,
   MAX_LIST_ENTRIES,
   OPS_METHOD_NAMES,
@@ -36,9 +38,7 @@ import type { ProviderError, ProviderRegistry } from "../../core/providers/port"
 import type { SingleFlight } from "../../core/providers/singleflight";
 import { compileDto, isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
-import { listVault, revealFromVault, type VaultFailure } from "./read-model";
-
-const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+import { listVault, revealFieldsFromVault, revealFromVault, type VaultFailure } from "./read-model";
 
 /** Paging offset cap — the same 2^31-1 window as op ids. */
 
@@ -215,10 +215,9 @@ class ListParamsDto {
 }
 
 /**
- * The envelope `secrets.get` and `secrets.inject` share. `key` goes through
- * `parseSecretKey` — the same rule REST uses, including its trim — and the
- * transform output (`string | null`) is what `@IsString` rejects, so ops and
- * REST cannot drift apart.
+ * `secrets.get` params. `key` goes through `parseSecretKey` — the same rule
+ * REST uses, including its trim — and the transform output (`string | null`)
+ * is what `@IsString` rejects, so ops and REST cannot drift apart.
  */
 class SecretParamsDto {
   @IsString()
@@ -234,10 +233,43 @@ class SecretParamsDto {
 
 const isUnpadded = (value: unknown): boolean => typeof value === "string" && value.trim() === value;
 
-/** `secrets.inject` adds the exec envelope the hub gates on. */
-class InjectParamsDto extends SecretParamsDto {
-  @Matches(ENV_VAR_RE)
-  envVar: string;
+/**
+ * The `env: Record<envVar, field>` map of `secrets.inject`: a plain object of
+ * 1..16 entries, every name allowed by the shared `@muzzle/protocol` policy
+ * (syntax + denylist + never a prototype member) and every value a legal field
+ * name. A non-string field is refused here too, so the shape the handler reads
+ * is exactly the shape that was validated.
+ *
+ * Duplicate env names cannot survive JSON decoding (an object keeps one key),
+ * so uniqueness holds by construction; the prototype-name guard is what a
+ * decoded `{"__proto__": …}` actually needs, and `isAllowedInjectEnvVar` owns
+ * it.
+ */
+const isValidInjectEnvMap = (value: unknown): boolean => {
+  if (!isRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length < 1 || entries.length > MAX_INJECT_ENV_FIELDS) return false;
+  for (const [envVar, field] of entries) {
+    if (!isAllowedInjectEnvVar(envVar)) return false;
+    if (typeof field !== "string" || !FIELD_RE.test(field) || field in Object.prototype) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/**
+ * `secrets.inject` params: one secret key, the `env` map of environment
+ * variables to reveal into, and the exec envelope the hub gates on. There is no
+ * single-variable form — the map is the only inject shape.
+ */
+class InjectParamsDto {
+  @IsString()
+  @Transform(parseSecretKey)
+  key: string;
+
+  @Custom(isValidInjectEnvMap)
+  env: Record<string, string>;
 
   // A command is executed as-is, so padding is a client bug, not a path to trim.
   @Custom(isUnpadded)
@@ -249,7 +281,7 @@ class InjectParamsDto extends SecretParamsDto {
   @IsOptional()
   args?: string[];
 
-  static override readonly validator = compileDto(InjectParamsDto);
+  static readonly validator = compileDto(InjectParamsDto);
 }
 
 async function opSecretsList(
@@ -283,23 +315,40 @@ async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
   return sendOpOk(ctx.conn, ctx.opId, { value: revealed.value }, revealed.sourceId);
 }
 
-async function opSecretsInject(db: Database, ctx: OpContext): Promise<OpOutcome> {
+async function opSecretsInject(
+  db: Database,
+  ctx: OpContext,
+  config: ServerConfig,
+): Promise<OpOutcome> {
   const params = InjectParamsDto.validator.validate(ctx.params);
   if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   // `args` is validated but not forwarded: the hub gates on the command, the
   // exclave builds the argv.
-  const { key, command, field } = params.value;
-  const revealed = await revealFromVault(
+  const { key, env, command } = params.value;
+  // One atomic op: every mapped field is authorized and read from the same
+  // snapshot; a single failure returns the error and zero values. Two env names
+  // may map to one field, so the request is deduplicated.
+  const fields = [...new Set(Object.values(env))];
+  const revealed = await revealFieldsFromVault(
     db,
     ctx.registry,
     key,
     "inject",
     command,
-    field,
+    fields,
     ctx.flight,
   );
   if ("error" in revealed) return sendRevealFailure(ctx.conn, ctx.opId, revealed);
-  return sendOpOk(ctx.conn, ctx.opId, { value: revealed.value }, revealed.sourceId);
+
+  const result = { values: revealed.values, sensitiveFields: revealed.sensitiveFields };
+  // The answer must fit the ops frame budget like any other result: refuse
+  // (without any value) rather than emit a frame the wire would reject.
+  const budget = Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES);
+  // Headroom for the RESULT envelope (opId + durationMs + punctuation).
+  if (Buffer.byteLength(JSON.stringify(result), "utf8") + 64 > budget) {
+    return sendOpErr(ctx.conn, ctx.opId, "bad_request", { reason: "too_large", maxBytes: budget });
+  }
+  return sendOpOk(ctx.conn, ctx.opId, result, revealed.sourceId);
 }
 
 type OpsHandler = (db: Database, ctx: OpContext, config: ServerConfig) => Promise<OpOutcome>;

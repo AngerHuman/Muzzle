@@ -4,6 +4,7 @@ import {
   FIELD_EMPTY,
   FIELD_PRESENT,
   MAX_LIST_ENTRIES,
+  SECRET_FIELD_NAMES_BY_TYPE,
   SENSITIVE_FIELD_NAMES_BY_TYPE,
 } from "@muzzle/protocol";
 import { HttpError } from "../../core/errors";
@@ -549,17 +550,48 @@ export function authorizePolicy(
   return authorizePolicyField(policy, field, presence);
 }
 
+/** The reveal payload: one value per requested field, plus the sensitivity metadata. */
+export interface SecretFieldsReveal {
+  values: Record<string, string>;
+  sensitiveFields: string[];
+}
+
+export type SecretFieldsRevealResult =
+  | SecretFieldsReveal
+  | Exclude<SecretRevealResult, { value: string }>;
+
 /**
- * Local secret reveal: authorizes policy first, then reads `secret_values`.
+ * The sensitivity verdict for a reveal, computed from the type vocabulary only —
+ * never from caller input. A requested field the type does not own (a `custom`
+ * item's provider-declared fields) fails closed: it is treated as sensitive.
  */
-export function revealSecret(
+export function sensitiveFieldsForType(type: SecretType, fields: readonly string[]): string[] {
+  const vocabulary = SECRET_FIELD_NAMES_BY_TYPE[type];
+  const sensitive = SENSITIVE_FIELD_NAMES_BY_TYPE[type];
+  const out: string[] = [];
+  for (const field of fields) {
+    if (!vocabulary.includes(field) || sensitive.includes(field)) out.push(field);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * The local reveal core: one row read, one policy-access gate, then every
+ * requested field authorized and read from the same parsed snapshot. An entry
+ * of `fields` that is `undefined` means "the type's default field", the form
+ * `secrets.get` without an explicit `field` uses.
+ *
+ * Any failure — a missing, denied or empty field — returns the error with no
+ * values at all, so a caller never acts on a partial reveal.
+ */
+export function revealSecretFields(
   db: Database,
   key: string,
   mode: "plain" | "inject",
-  command?: string,
-  field?: string,
+  command: string | undefined,
+  fields: readonly (string | undefined)[],
   existingRow?: SecretRow,
-): SecretRevealResult {
+): SecretFieldsRevealResult {
   // Callers that already fetched the row (e.g. the vault read model) pass it
   // in, so the hot reveal path does not run the same SELECT twice.
   const row = existingRow ?? getSecretRowByKey(db, key);
@@ -574,11 +606,47 @@ export function revealSecret(
   const { data, corrupt } = parseStoredData(row);
   if (corrupt) return { error: "data_corrupt" };
 
-  const auth = authorizePolicy(row, mode, command, field);
-  if ("error" in auth) return auth;
+  const access = authorizePolicyAccess(row, mode, command);
+  if ("error" in access) return access;
 
-  const value = (data as Record<string, unknown>)[auth.target];
-  if (typeof value !== "string") return { error: "field_not_found", field: auth.target };
+  const payload = data as Record<string, unknown>;
+  const values: Record<string, string> = {};
+  const targets: string[] = [];
+  for (const field of fields) {
+    const resolved = authorizePolicyField(row, field, undefined);
+    if ("error" in resolved) return resolved;
+    const value = payload[resolved.target];
+    // Empty is as unrevealable as absent: an empty env var would look set.
+    if (typeof value !== "string" || value === "") {
+      return { error: "field_not_found", field: resolved.target };
+    }
+    values[resolved.target] = value;
+    targets.push(resolved.target);
+  }
+
+  const type = asSecretType(row.type, "text");
+  return { values, sensitiveFields: sensitiveFieldsForType(type, targets) };
+}
+
+/**
+ * Single-field reveal: the shared core with one field, in the `{ value }` shape
+ * `secrets.get` and the REST view use.
+ */
+export function revealSecret(
+  db: Database,
+  key: string,
+  mode: "plain" | "inject",
+  command?: string,
+  field?: string,
+  existingRow?: SecretRow,
+): SecretRevealResult {
+  const result = revealSecretFields(db, key, mode, command, [field], existingRow);
+  if ("error" in result) return result;
+
+  const value = Object.values(result.values)[0];
+  // Unreachable — the core rejects a missing, denied or empty field — but
+  // indexing needs the guard under `noUncheckedIndexedAccess`.
+  if (value === undefined) return { error: "field_not_found", field: field ?? "" };
   return { value };
 }
 

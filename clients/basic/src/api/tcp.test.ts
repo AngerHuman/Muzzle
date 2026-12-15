@@ -528,6 +528,110 @@ describe("TcpApi sudo.state gate push", () => {
   });
 });
 
+describe("TcpApi secrets.inject (env map)", () => {
+  const ENV = { SITE_USER: "username", SITE_PASS: "password" } as const;
+
+  test("sends one secrets.inject op with the env map and parses the answer", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInject("site_login", { ...ENV }, "sh", ["-c", "true"]);
+    const op = session.lastOp();
+    expect(op.method).toBe("secrets.inject");
+    expect(op.params).toEqual({
+      key: "site_login",
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+      args: ["-c", "true"],
+    });
+    // No legacy envVar/field keys ride along.
+    expect(op.params).not.toHaveProperty("envVar");
+    expect(op.params).not.toHaveProperty("field");
+
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { values: { username: "alice", password: "pw" }, sensitiveFields: ["password"] },
+      }),
+    );
+    expect(await pending).toEqual({
+      values: { username: "alice", password: "pw" },
+      sensitiveFields: ["password"],
+    });
+  });
+
+  test("a requested field missing from values is a malformed result", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInject("site_login", { ...ENV }, "sh");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        // password missing.
+        result: { values: { username: "alice" }, sensitiveFields: ["password"] },
+      }),
+    );
+    await expect(pending).rejects.toThrow("malformed result");
+  });
+
+  test("a non-record values payload, an extra value or a non-string value is malformed", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const cases: Record<string, unknown>[] = [
+      { values: "nope", sensitiveFields: [] },
+      { values: { username: "a", password: "b", extra: "c" }, sensitiveFields: [] },
+      { values: { username: "a", password: 42 }, sensitiveFields: [] },
+    ];
+    for (const result of cases) {
+      const pending = api.getForInject("site_login", { ...ENV }, "sh");
+      const op = session.lastOp();
+      session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+      await expect(pending).rejects.toThrow("malformed result");
+    }
+  });
+
+  test("an omitted or invalid sensitiveFields list is a malformed result, never a fallback", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const cases: Record<string, unknown>[] = [
+      { values: { username: "alice", password: "pw" } },
+      { values: { username: "alice", password: "pw" }, sensitiveFields: "password" },
+      { values: { username: "alice", password: "pw" }, sensitiveFields: ["ok", 5] },
+    ];
+    for (const result of cases) {
+      const pending = api.getForInject("site_login", { ...ENV }, "sh");
+      const op = session.lastOp();
+      session.emitAnswer(OpResult.build({ opId: op.opId, durationMs: 1, result }));
+      await expect(pending).rejects.toThrow("malformed result");
+    }
+  });
+
+  test("an empty sensitiveFields list is honoured: nothing is redacted", async () => {
+    const session = new FakeExclaveSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.getForInject("site_login", { ...ENV }, "sh");
+    const op = session.lastOp();
+    session.emitAnswer(
+      OpResult.build({
+        opId: op.opId,
+        durationMs: 1,
+        result: { values: { username: "alice", password: "pw" }, sensitiveFields: [] },
+      }),
+    );
+    expect(await pending).toEqual({
+      values: { username: "alice", password: "pw" },
+      sensitiveFields: [],
+    });
+  });
+});
+
 describe("TcpApi waitForReady", () => {
   test("resolves true immediately when the session is ready", async () => {
     const session = new FakeExclaveSession();

@@ -401,7 +401,7 @@ describe("Ops v1 imported-failure wire mappings", () => {
     const { connection } = await connectExclave(ctx);
     trackConnection(connection);
     sendOp(connection, 1, "secrets.get", { key, field });
-    sendOp(connection, 2, "secrets.inject", { key, envVar: "SECRET", command: "curl", field });
+    sendOp(connection, 2, "secrets.inject", { key, env: { SECRET: field }, command: "curl" });
     const first = await opResponse<ErrFrame>(connection, 1);
     const second = await opResponse<ErrFrame>(connection, 2);
     return [first, second];
