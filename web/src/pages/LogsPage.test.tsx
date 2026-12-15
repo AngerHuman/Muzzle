@@ -39,7 +39,7 @@ const LOGS: OpLogEntry[] = [
     id: 30,
     opId: 42,
     method: "secrets.inject",
-    params: '{"key":"worker_pass","command":"worker-daemon","envVar":"WORKER_PASS"}',
+    params: '{"key":"worker_pass","command":"worker-daemon","env":{"WORKER_PASS":"value"}}',
     status: "err",
     errorCode: "mode_forbidden",
   }),

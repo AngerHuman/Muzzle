@@ -15,6 +15,7 @@ import {
   Api,
   ApiTransportError,
   assertValidField,
+  type InjectResult,
   type SecretListPaging,
   type SecretSummary,
   type SecretSummaryList,
@@ -129,17 +130,14 @@ export class TcpApi extends Api {
 
   async getForInject(
     key: string,
-    envVar: string,
+    env: Record<string, string>,
     command: string,
     args?: string[],
-    field?: string,
-  ): Promise<string> {
-    if (field !== undefined) assertValidField(field);
-    const params: Record<string, unknown> = { key, envVar, command };
+  ): Promise<InjectResult> {
+    const params: Record<string, unknown> = { key, env, command };
     if (args !== undefined) params.args = args;
-    if (field !== undefined) params.field = field;
     const result = await this.request("secrets.inject", params);
-    return readValue(result, "secrets.inject");
+    return readInjectResult(result, env);
   }
 
   // --- sudo gate ----------------------------------------------------------------
@@ -361,6 +359,37 @@ function readValue(result: Record<string, unknown>, method: string): string {
     throw new Error(`muzzle: ${method} returned a malformed result`);
   }
   return value;
+}
+
+/**
+ * Validates the `secrets.inject` answer against what was asked: every requested
+ * field must come back as a string, nothing else may ride along, and the Hub's
+ * `sensitiveFields` list must be present — a Hub that omits the metadata is a
+ * malformed answer, never a silent "redact nothing" (or "redact everything").
+ */
+function readInjectResult(
+  result: Record<string, unknown>,
+  env: Record<string, string>,
+): InjectResult {
+  const malformed = new Error("muzzle: secrets.inject returned a malformed result");
+  const values = result.values;
+  if (!isRecord(values)) throw malformed;
+  // Null prototype: a field name like `__proto__` must never shape this object.
+  const picked: Record<string, string> = Object.create(null);
+  for (const field of new Set(Object.values(env))) {
+    const value = values[field];
+    if (typeof value !== "string") throw malformed;
+    picked[field] = value;
+  }
+  // No unexpected extra values ride along.
+  for (const key of Object.keys(values)) {
+    if (!Object.hasOwn(picked, key)) throw malformed;
+  }
+  const sensitiveFields = result.sensitiveFields;
+  if (!Array.isArray(sensitiveFields) || !sensitiveFields.every((f) => typeof f === "string")) {
+    throw malformed;
+  }
+  return { values: picked, sensitiveFields: [...new Set<string>(sensitiveFields)] };
 }
 
 /**

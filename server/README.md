@@ -359,10 +359,19 @@ closes with `4410 superseded` and the new one is admitted.
 
 **Ops.** Six methods: `secrets.list {limit?, offset?}`,
 `secrets.get {key, field?}`,
-`secrets.inject {key, envVar, command, args?, field?}`, `sudo.request`,
-`sudo.status`, `sudo.report`. Sudo returns the signed one-shot grant in
-`OpResult` (never in `Event`). Per-exclave rate limiting (`MUZZLE_OPS_LIMIT` /
-`MUZZLE_OPS_WINDOW_MS`) runs before param validation. Error codes: `unknown_op`,
+`secrets.inject {key, env, command, args?}`, `sudo.request`, `sudo.status`,
+`sudo.report`. `secrets.inject` is env-map only: `env` is a plain object of
+1..16 entries mapping environment variable names to fields of ONE secret
+(`{USER: "username", PASS: "password"}`; `text`/`note` use `{TOKEN: "value"}`),
+each name must pass `isAllowedInjectEnvVar` in `@muzzle/protocol` (syntax plus
+the loader/shell/runtime/TLS/proxy denylist, prototype names included) and each
+value a `FIELD_RE` field name. It answers `{values, sensitiveFields}` — one
+value per field and the Hub-computed sensitive subset; the single-field
+`envVar`/`field` form and the `{value}` answer are gone (`bad_request`). Any
+missing, denied or empty field fails the whole op with zero values. Sudo returns
+the signed one-shot grant in `OpResult` (never in `Event`). Per-exclave rate
+limiting (`MUZZLE_OPS_LIMIT` / `MUZZLE_OPS_WINDOW_MS`) runs before param
+validation. Error codes: `unknown_op`,
 `bad_request`, `not_found`, `mode_forbidden`, `bin_not_allowed`,
 `secret_pending`, `busy`, `rate_limited`, `server_error`, `sudo_unavailable`,
 `sudo_disabled`, `sudo_expired`, `upstream_unavailable`, `upstream_auth`,

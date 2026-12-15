@@ -100,7 +100,7 @@ describe("ops admission hardening", () => {
     updateSecretRow(dbPath(ctx), key, "allowed_bins", "not-json");
 
     const connection = await connectExclave();
-    sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "sh" });
+    sendOp(connection, 1, "secrets.inject", { key, env: { TOKEN: "value" }, command: "sh" });
 
     const frame = await opResponse<ErrFrame>(connection, 1);
     expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
@@ -120,11 +120,11 @@ describe("ops admission hardening", () => {
     updateSecretRow(dbPath(ctx), key, "allowed_bins", "[ ]");
 
     const connection = await connectExclave();
-    sendOp(connection, 1, "secrets.inject", { key, envVar: "TOKEN", command: "curl" });
+    sendOp(connection, 1, "secrets.inject", { key, env: { TOKEN: "value" }, command: "curl" });
 
     const frame = await opResponse<OkFrame>(connection, 1);
     expect(frame.type).toBe(MESSAGE_TYPE.RESULT);
-    expect(frame.result.value).toBe("spaced-empty-value");
+    expect(frame.result.values).toEqual({ value: "spaced-empty-value" });
   });
 
   test("a path command is rejected when an allow-list exists", async () => {
@@ -137,7 +137,7 @@ describe("ops admission hardening", () => {
 
     sendOp(connection, 1, "secrets.inject", {
       key,
-      envVar: "TOKEN",
+      env: { TOKEN: "value" },
       command: "/tmp/evil/sh",
     });
 
@@ -158,7 +158,7 @@ describe("ops admission hardening", () => {
 
     sendOp(connection, 1, "secrets.inject", {
       key,
-      envVar: "TOKEN",
+      env: { TOKEN: "value" },
       command: "sh",
       args: Array.from({ length: 129 }, () => "arg"),
     });
@@ -167,7 +167,7 @@ describe("ops admission hardening", () => {
 
     sendOp(connection, 2, "secrets.inject", {
       key,
-      envVar: "TOKEN",
+      env: { TOKEN: "value" },
       command: "a".repeat(1025),
     });
     const longCommand = await opResponse<ErrFrame>(connection, 2);

@@ -1,13 +1,12 @@
-import { assertValidField } from "../api";
 import { Tool } from ".";
 
 interface InjectInput {
   key: string;
-  envVar: string;
+  /** env var name -> secret field, e.g. `{ USER: "username", PASS: "password" }`. */
+  env: Record<string, string>;
   command: string;
   args?: string[];
   cwd?: string;
-  field?: string;
 }
 
 /** Per-stream cap on child output returned to the agent. */
@@ -20,20 +19,29 @@ interface CappedOutput {
 }
 
 /**
- * Runs a local command with a secret injected into its environment and redacts
- * the secret from output.
+ * Runs a local command with several fields of one secret injected into its
+ * environment and redacts the sensitive ones from output.
  *
- * The server has already gated `inject=1` and `allowed_bins`; this tool only
- * spawns. The child environment is a whitelist (PATH, HOME, envVar) — the
- * gateway's own environment is never spread in — so gateway credentials
- * cannot be exfiltrated by a command like `sh -c 'echo $TOKEN'`.
+ * `env` maps each environment variable to a secret field (a login's `username`
+ * and `password`, a card's `number`, a text secret's `value`); the Hub reveals
+ * them in one atomic op, so a missing, denied or empty field means no child is
+ * spawned at all.
+ *
+ * The server has already gated `inject=1`, `allowed_bins`, the env names and
+ * the map size; this tool only spawns. The child environment is a whitelist
+ * (PATH, HOME, the mapped vars) — the gateway's own environment is never spread
+ * in — so gateway credentials cannot be exfiltrated by a command like
+ * `sh -c 'echo $TOKEN'`. Redaction covers only the Hub-reported sensitive
+ * fields (password, totp, card number, code): a username or a card brand the
+ * agent is meant to use stays readable.
  */
 export class InjectSecretTool extends Tool {
   name = "inject_secret";
   description =
-    "Execute a command with a secret injected into an environment variable; redacts the secret from stdout/stderr. " +
+    "Execute a command with secret fields injected into environment variables; redacts the sensitive fields from stdout/stderr. " +
+    '`env` maps env var names to fields of ONE secret, e.g. {USER: "username", PASS: "password"} (text/note: {TOKEN: "value"}), up to 16 entries, revealed atomically. ' +
     "Args are passed to the process directly — no shell, so $VAR does not expand; " +
-    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (any envVar name works)';
+    'use the binary\'s own env expansion instead, e.g. curl --variable %MY_TOKEN --expand-header "X-Api-Key: {{MY_TOKEN}}" (env names must be identifiers; loader, shell, interpreter and proxy names such as LD_*, PATH or NODE_OPTIONS are refused)';
   inputSchema = {
     type: "object",
     properties: {
@@ -41,9 +49,12 @@ export class InjectSecretTool extends Tool {
         type: "string",
         description: "Key of the secret to inject",
       },
-      envVar: {
-        type: "string",
-        description: "Environment variable name to set for the child process",
+      env: {
+        type: "object",
+        additionalProperties: { type: "string" },
+        description:
+          'Map of environment variable name to secret field, e.g. {USER: "username", PASS: "password"}. ' +
+          "All entries are revealed from the same secret in one atomic call; at most 16 entries.",
       },
       command: {
         type: "string",
@@ -58,29 +69,41 @@ export class InjectSecretTool extends Tool {
         type: "string",
         description: "Optional working directory",
       },
-      field: {
-        type: "string",
-        description:
-          'Field of a typed secret to inject (e.g. "username" of a login). Required for ' +
-          "login/card secrets; omit for text/note. The revealed field value is redacted from output.",
-      },
     },
-    required: ["key", "envVar", "command"],
+    required: ["key", "env", "command"],
   };
 
   async execute(input: unknown) {
-    const { key, envVar, command, args = [], cwd, field } = input as Partial<InjectInput>;
+    const { key, env, command, args = [], cwd } = input as Partial<InjectInput>;
     if (!key) throw new Error("key is required");
-    if (!envVar) throw new Error("envVar is required");
     if (!command) throw new Error("command is required");
-    if (field !== undefined) assertValidField(field);
+    // Presence only: the Hub owns the env-name policy, the field names and the
+    // map limit, and nothing is spawned until it answers.
+    if (typeof env !== "object" || env === null || Array.isArray(env)) {
+      throw new Error("env is required: an object mapping env var names to secret fields");
+    }
 
-    const secret = await this.api.getForInject(key, envVar, command, args, field);
+    const result = await this.api.getForInject(key, env, command, args);
 
     const childEnv: Record<string, string> = {};
     if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
     if (process.env.HOME !== undefined) childEnv.HOME = process.env.HOME;
-    childEnv[envVar] = secret;
+    for (const [name, field] of Object.entries(env)) {
+      const value = result.values[field];
+      // The Api layer already validated presence; this is a belt-and-braces
+      // guard so a custom Api cannot hand `Bun.spawn` an undefined env value.
+      if (typeof value !== "string") {
+        throw new Error("muzzle: secrets.inject returned a malformed result");
+      }
+      childEnv[name] = value;
+    }
+
+    // Redact the Hub-marked sensitive fields only; everything else the agent
+    // asked for is there to be read.
+    const sensitive = new Set(result.sensitiveFields);
+    const secretValues = Object.entries(result.values)
+      .filter(([field]) => sensitive.has(field))
+      .map(([, value]) => value);
 
     const proc = Bun.spawn([command, ...args], {
       cwd,
@@ -91,7 +114,9 @@ export class InjectSecretTool extends Tool {
 
     // Read a little past the cap so a secret straddling the 1 MiB boundary is
     // still fully present when redaction runs (redact-then-truncate).
-    const readLimit = MAX_OUTPUT_BYTES + Buffer.byteLength(secret, "utf8");
+    const readLimit =
+      MAX_OUTPUT_BYTES +
+      secretValues.reduce((sum, value) => sum + Buffer.byteLength(value, "utf8"), 0);
     const [stdout, stderr, exitCode] = await Promise.all([
       readCapped(proc.stdout, readLimit),
       readCapped(proc.stderr, readLimit),
@@ -100,13 +125,13 @@ export class InjectSecretTool extends Tool {
 
     return {
       exitCode,
-      stdout: this.finalizeOutput(stdout, secret),
-      stderr: this.finalizeOutput(stderr, secret),
+      stdout: this.finalizeOutput(stdout, secretValues),
+      stderr: this.finalizeOutput(stderr, secretValues),
     };
   }
 
-  private finalizeOutput(output: CappedOutput, secret: string): string {
-    const redacted = this.redactSecret(output.text, secret);
+  private finalizeOutput(output: CappedOutput, secrets: readonly string[]): string {
+    const redacted = this.redactSecrets(output.text, secrets);
     // Redaction can shorten the text (the secret becomes "[REDACTED]"), so the
     // cap is checked on the redacted text, never on the raw bytes: a secret
     // straddling the boundary is redacted first, then the result is truncated.

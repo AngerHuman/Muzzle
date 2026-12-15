@@ -138,6 +138,78 @@ export const KEY_RE = new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_KEY_LENGTH}}$`);
 export const FIELD_MAX_LENGTH = 64;
 export const FIELD_RE = new RegExp(`^[A-Za-z0-9_.-]{1,${FIELD_MAX_LENGTH}}$`);
 
+// --- injected environment variable policy ---------------------------------------
+
+/**
+ * The syntax a `secrets.inject` environment variable name must satisfy: a
+ * shell-safe identifier. Syntax alone is not enough — see the denylist below.
+ */
+export const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+
+/**
+ * Prefixes a child's dynamic loader reads before `main` runs: a secret written
+ * into one of these is turned into loaded code rather than passed to the
+ * command. Matched on the exact prefix, so `MY_LD_VAR` stays legal.
+ */
+export const DENIED_INJECT_ENV_PREFIXES: readonly string[] = ["LD_", "DYLD_"];
+
+/**
+ * Names a child's runtime, shell or TLS stack gives a meaning of its own
+ * (loader options, interpreter paths, shell startup, the certificate store,
+ * proxy routing), plus the names that would mutate a record prototype
+ * (`__proto__`, `constructor`, `prototype` — `__proto__` passes `ENV_VAR_RE`).
+ * Injecting a secret into one of these changes how the child behaves instead
+ * of handing it a value, so they are refused outright.
+ */
+export const DENIED_INJECT_ENV_NAMES: ReadonlySet<string> = new Set([
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "PERL5OPT",
+  "PERL5LIB",
+  "RUBYOPT",
+  "RUBYLIB",
+  "BASH_ENV",
+  "ENV",
+  "IFS",
+  "PATH",
+  "HOME",
+  "SHELL",
+  "PWD",
+  "OLDPWD",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "CURL_CA_BUNDLE",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/** The denylist half of the policy: a prefix or name the child's runtime owns. */
+export function isDeniedInjectEnvVar(name: string): boolean {
+  return (
+    DENIED_INJECT_ENV_NAMES.has(name) ||
+    DENIED_INJECT_ENV_PREFIXES.some((prefix) => name.startsWith(prefix))
+  );
+}
+
+/** The whole policy: well-formed and not reserved. */
+export function isAllowedInjectEnvVar(name: string): boolean {
+  return ENV_VAR_RE.test(name) && !isDeniedInjectEnvVar(name);
+}
+
+/**
+ * Max entries of the `env: Record<envVar, field>` map on `secrets.inject` /
+ * `inject_secret`: one secret key, up to 16 env names mapped to its fields in
+ * a single atomic op.
+ */
+export const MAX_INJECT_ENV_FIELDS = 16;
+
 // --- source names and limits -------------------------------------------------------
 
 export const SOURCE_NAME_MIN_LENGTH = 1;

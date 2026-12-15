@@ -50,6 +50,16 @@ export function assertValidField(field: string): void {
   }
 }
 
+/**
+ * The `secrets.inject` answer: one value per requested secret field of ONE
+ * secret, plus the Hub-computed list of which of them are sensitive (only those
+ * are redacted from the child's output).
+ */
+export interface InjectResult {
+  values: Record<string, string>;
+  sensitiveFields: string[];
+}
+
 export interface SecretListPaging {
   /** Page size, 1..512 (server default 512). */
   limit?: number;
@@ -78,13 +88,18 @@ export abstract class Api {
 
   abstract list(paging?: SecretListPaging): Promise<SecretSummaryList>;
 
+  /**
+   * The one inject call: `env` maps each environment variable name to the
+   * secret field it carries (e.g. `{ USER: "username", PASS: "password" }`;
+   * `text`/`note` secrets use `{ TOKEN: "value" }`). One atomic Hub op reveals
+   * every mapped field of one secret, or nothing at all.
+   */
   abstract getForInject(
     key: string,
-    envVar: string,
+    env: Record<string, string>,
     command: string,
     args?: string[],
-    field?: string,
-  ): Promise<string>;
+  ): Promise<InjectResult>;
 
   // --- sudo gate (Phase 3) ---------------------------------------------------
 

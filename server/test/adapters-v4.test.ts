@@ -28,7 +28,12 @@ import {
   updateSource,
 } from "../src/features/sources";
 import { validateSourceCreate } from "../src/features/sources/validation";
-import { listVault, provenanceForSecrets, revealFromVault } from "../src/features/vault";
+import {
+  listVault,
+  provenanceForSecrets,
+  revealFieldsFromVault,
+  revealFromVault,
+} from "../src/features/vault";
 
 function createTestDb(): { db: Database; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "muzzle-v4-"));
@@ -1001,6 +1006,174 @@ describe("import reconciliation", () => {
       expect(keys).toContain("ext_vw_prod_db");
     } finally {
       cleanup();
+    }
+  });
+});
+
+describe("multi-field reveal (revealFieldsFromVault)", () => {
+  async function setupBoundLogin(options: {
+    onReveal?: (ref: string) => Promise<ProviderReveal>;
+  }): Promise<{
+    db: Database;
+    cleanup: () => void;
+    registry: ReturnType<typeof createProviderRegistry>;
+    flight: ReturnType<typeof createSingleFlight>;
+    revealCalls: () => number;
+    key: string;
+  }> {
+    const { db, cleanup } = createTestDb();
+    const source = createSource(db, {
+      name: "vw",
+      kind: "vaultwarden",
+      baseUrl: "https://vault.example.com",
+      config: { email: "test@example.com", masterPassword: "test-password" },
+      credentialRef: null,
+      refreshMode: "cache",
+      refreshTtlMs: null,
+      maxConcurrent: 4,
+      defaultModes: { ...SOURCE_DEFAULT_MODES },
+      enabled: true,
+    });
+
+    let revealCalls = 0;
+    const provider = makeFakeProvider({
+      async onReveal(ref) {
+        revealCalls += 1;
+        if (options.onReveal) return options.onReveal(ref);
+        return {
+          fields: { username: "octocat", password: "ext-multi-pw", totp: "ext-multi-totp" },
+          freshness: "cache",
+        };
+      },
+    });
+    const registry = createProviderRegistry(() => ({ provider, maxConcurrent: 4 }));
+    const flight = createSingleFlight();
+
+    await syncSourcePresence(db, createSourceDirectory(db), source.id, registry);
+    const importedRow = getSecretRowByKey(db, "ext_vw_github_prod");
+    if (!importedRow) throw new Error("item-1 was not imported");
+    updateSecretPolicy(db, importedRow, { allowedBins: ["curl"], modes: { inject: true } });
+
+    return {
+      db,
+      cleanup,
+      registry,
+      flight,
+      revealCalls: () => revealCalls,
+      key: "ext_vw_github_prod",
+    };
+  }
+
+  test("one external reveal call serves every requested field of one bound secret", async () => {
+    const ctx = await setupBoundLogin({});
+    try {
+      const result = await revealFieldsFromVault(
+        ctx.db,
+        ctx.registry,
+        ctx.key,
+        "inject",
+        "curl",
+        ["username", "password"],
+        ctx.flight,
+      );
+      expect(ctx.revealCalls()).toBe(1);
+      expect(result).toEqual({
+        values: { username: "octocat", password: "ext-multi-pw" },
+        // login sensitivity: password; username stays non-sensitive.
+        sensitiveFields: ["password"],
+        sourceId: expect.any(String),
+      });
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  test("one missing field fails the whole external reveal with zero values", async () => {
+    const ctx = await setupBoundLogin({});
+    try {
+      // `uris` is never a revealable string field: 0 provider calls.
+      const urisRes = await revealFieldsFromVault(
+        ctx.db,
+        ctx.registry,
+        ctx.key,
+        "inject",
+        "curl",
+        ["username", "uris"],
+        ctx.flight,
+      );
+      expect(urisRes).toEqual({ error: "field_not_found", field: "uris" });
+      expect(ctx.revealCalls()).toBe(0);
+
+      // A field absent from the binding's presence map (a foreign name the
+      // provider never declared).
+      const absentRes = await revealFieldsFromVault(
+        ctx.db,
+        ctx.registry,
+        ctx.key,
+        "inject",
+        "curl",
+        ["username", "cvv"],
+        ctx.flight,
+      );
+      expect(absentRes).toEqual({ error: "field_not_found", field: "cvv" });
+      expect(ctx.revealCalls()).toBe(0);
+
+      // The provider answers but one value is empty: still zero values out.
+      const emptyCtx = await setupBoundLogin({
+        async onReveal() {
+          return { fields: { username: "octocat", password: "" }, freshness: "cache" };
+        },
+      });
+      try {
+        const emptyRes = await revealFieldsFromVault(
+          emptyCtx.db,
+          emptyCtx.registry,
+          emptyCtx.key,
+          "inject",
+          "curl",
+          ["username", "password"],
+          emptyCtx.flight,
+        );
+        expect(emptyRes).toEqual({ error: "field_not_found", field: "password" });
+        expect(emptyCtx.revealCalls()).toBe(1);
+        expect(JSON.stringify(emptyRes)).not.toContain("octocat");
+      } finally {
+        emptyCtx.cleanup();
+      }
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  test("the binary gate runs before any provider call in the multi-field path", async () => {
+    const ctx = await setupBoundLogin({});
+    try {
+      const gated = await revealFieldsFromVault(
+        ctx.db,
+        ctx.registry,
+        ctx.key,
+        "inject",
+        "cat", // not in allowedBins ["curl"]
+        ["username", "password"],
+        ctx.flight,
+      );
+      expect(gated).toEqual({ error: "bin_not_allowed", command: "cat" });
+      expect(ctx.revealCalls()).toBe(0);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  test("the single-field wrapper delegates to the same core", async () => {
+    const ctx = await setupBoundLogin({});
+    try {
+      // The wrapper walks the same path: mode + binary gate, one provider call.
+      expect(
+        await revealFromVault(ctx.db, ctx.registry, ctx.key, "inject", "curl", "password"),
+      ).toEqual({ value: "ext-multi-pw", sourceId: expect.any(String) });
+      expect(ctx.revealCalls()).toBe(1);
+    } finally {
+      ctx.cleanup();
     }
   });
 });

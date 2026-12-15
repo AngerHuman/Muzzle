@@ -12,11 +12,18 @@ export abstract class Tool {
   constructor(protected readonly api: Api) {}
 
   /**
-   * Replaces all occurrences of a non-empty secret value in text with [REDACTED].
+   * Replaces all occurrences of each non-empty secret value in text with
+   * [REDACTED]. Values are deduplicated, empties dropped and longest-first so
+   * a value that contains another is redacted whole.
    */
-  protected redactSecret(text: string, secret: string): string {
-    if (!secret) return text;
-    return text.replaceAll(secret, "[REDACTED]");
+  protected redactSecrets(text: string, secrets: readonly string[]): string {
+    const unique = [...new Set(secrets)].filter((secret) => secret !== "");
+    unique.sort((a, b) => Buffer.byteLength(b, "utf8") - Buffer.byteLength(a, "utf8"));
+    let out = text;
+    for (const secret of unique) {
+      out = out.replaceAll(secret, "[REDACTED]");
+    }
+    return out;
   }
 
   toJSON() {
