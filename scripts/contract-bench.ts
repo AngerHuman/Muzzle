@@ -1215,19 +1215,20 @@ async function main(): Promise<Metrics> {
 
     const allowed = await opRequest(ws, 1, "secrets.inject", {
       key,
-      envVar: "TOKEN",
+      env: { TOKEN: "value" },
       command: "sh",
       args: ["-c", "true"],
     });
     assert(allowed.type === MESSAGE_TYPE.RESULT, `inject -> ${JSON.stringify(allowed)}`);
     assert(
-      (allowed.result as { value?: string }).value === "gated-inject-value",
+      (allowed.result as { values?: Record<string, string> }).values?.value ===
+        "gated-inject-value",
       "inject returned a wrong value",
     );
 
     const blocked = await opRequest(ws, 2, "secrets.inject", {
       key,
-      envVar: "TOKEN",
+      env: { TOKEN: "value" },
       command: "curl",
     });
     assert(blocked.type === MESSAGE_TYPE.ERROR, "blocked inject did not answer an error");

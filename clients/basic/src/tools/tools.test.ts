@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { SudoRequestResult, SudoStatusResult } from "@muzzle/protocol/sudo";
-import { Api, type SecretSummaryList } from "../api";
+import { Api, type InjectResult, type SecretSummaryList } from "../api";
 import { InjectSecretTool } from "./inject";
 import { ListSecretsTool } from "./list";
 import { GetPlainSecretTool } from "./plain";
@@ -10,7 +10,7 @@ class MockApi extends Api {
     my_token: { value: "top-secret-xyz" },
     site_login: { username: "alice@example.com", password: "login-pw-value" },
   };
-  lastInjectField: string | undefined;
+  lastInjectEnv: Record<string, string> | undefined;
 
   constructor() {
     super({
@@ -61,13 +61,25 @@ class MockApi extends Api {
 
   async getForInject(
     key: string,
-    _envVar: string,
+    env: Record<string, string>,
     _command: string,
     _args?: string[],
-    field?: string,
-  ): Promise<string> {
-    this.lastInjectField = field;
-    return this.get(key, field);
+  ): Promise<InjectResult> {
+    this.lastInjectEnv = env;
+    const fields = this.secrets[key];
+    if (fields === undefined) throw new Error(`muzzle: not_found: Secret not found.`);
+    const values: Record<string, string> = {};
+    for (const field of Object.values(env)) {
+      const value = fields[field];
+      if (value === undefined) {
+        throw new Error(`muzzle: bad_request: field "${field}" not present.`);
+      }
+      values[field] = value;
+    }
+    // Mirror the Hub: a login's password is sensitive, a text value is, a
+    // username is not.
+    const sensitive = key === "site_login" ? ["password"] : ["value"];
+    return { values, sensitiveFields: sensitive.filter((field) => field in values) };
   }
 
   // The secrets-only tools never call the sudo gate; the stubs exist so
@@ -157,27 +169,100 @@ describe("client tools", () => {
     );
   });
 
-  test("inject_secret passes field through and redacts the field value", async () => {
+  test("inject_secret sends the env map and leaves a non-sensitive field readable", async () => {
     const tool = new InjectSecretTool(api);
     const result = await tool.execute({
       key: "site_login",
-      field: "username",
-      envVar: "SITE_USER",
+      env: { SITE_USER: "username" },
       command: "sh",
       args: ["-c", "echo user:$SITE_USER"],
     });
 
-    expect(api.lastInjectField).toBe("username");
+    expect(api.lastInjectEnv).toEqual({ SITE_USER: "username" });
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.trim()).toBe("user:[REDACTED]");
-    expect(result.stdout).not.toContain("alice@example.com");
+    // A username is not sensitive: the agent asked for it to use it.
+    expect(result.stdout.trim()).toBe("user:alice@example.com");
+  });
+
+  test("inject_secret injects a login's username and password and redacts only the password", async () => {
+    const tool = new InjectSecretTool(api);
+    const result = await tool.execute({
+      key: "site_login",
+      env: { SITE_USER: "username", SITE_PASS: "password" },
+      command: "sh",
+      args: ["-c", 'printf "%s|%s\\n" "$SITE_USER" "$SITE_PASS"; printf "%s\\n" "$SITE_PASS" >&2'],
+    });
+
+    expect(api.lastInjectEnv).toEqual({ SITE_USER: "username", SITE_PASS: "password" });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("alice@example.com|[REDACTED]");
+    expect(result.stderr.trim()).toBe("[REDACTED]");
+    expect(result.stdout).not.toContain("login-pw-value");
+    expect(result.stderr).not.toContain("login-pw-value");
+  });
+
+  test("inject_secret refuses a missing or non-object env before any call", async () => {
+    const tool = new InjectSecretTool(api);
+
+    await expect(tool.execute({ key: "my_token", command: "sh" })).rejects.toThrow(
+      "env is required",
+    );
+    await expect(tool.execute({ key: "my_token", env: ["value"], command: "sh" })).rejects.toThrow(
+      "env is required",
+    );
+    await expect(tool.execute({ key: "my_token", env: {}, command: "" })).rejects.toThrow(
+      "command is required",
+    );
+  });
+
+  test("inject_secret redacts the longest sensitive value first", async () => {
+    // A value that contains another must be redacted whole: replacing "pw"
+    // first would turn "pw-123" into "[REDACTED]-123".
+    class ValuesApi extends MockApi {
+      override async getForInject(): Promise<InjectResult> {
+        return {
+          values: { password: "pw-123", totp: "pw" },
+          sensitiveFields: ["password", "totp"],
+        };
+      }
+    }
+    const tool = new InjectSecretTool(new ValuesApi());
+    const result = await tool.execute({
+      key: "site_login",
+      env: { PASS: "password", TOTP: "totp" },
+      command: "sh",
+      args: ["-c", 'printf "%s|%s" "$PASS" "$TOTP"'],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("[REDACTED]|[REDACTED]");
+  });
+
+  test("inject_secret ignores an empty sensitive value instead of shredding the output", async () => {
+    // `replaceAll("")` would splice [REDACTED] between every character, so an
+    // empty value must be dropped from the redaction set.
+    class EmptyApi extends MockApi {
+      override async getForInject(): Promise<InjectResult> {
+        return { values: { password: "" }, sensitiveFields: ["password"] };
+      }
+    }
+    const tool = new InjectSecretTool(new EmptyApi());
+    const result = await tool.execute({
+      key: "site_login",
+      env: { PASS: "password" },
+      command: "sh",
+      args: ["-c", "printf hello"],
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("hello");
   });
 
   test("inject_secret injects env var and redacts secret from stdout and stderr", async () => {
     const tool = new InjectSecretTool(api);
     const result = await tool.execute({
       key: "my_token",
-      envVar: "INJECTED_VAL",
+      env: { INJECTED_VAL: "value" },
       command: "sh",
       args: ["-c", "echo out:$INJECTED_VAL; echo err:$INJECTED_VAL >&2"],
     });
@@ -197,7 +282,7 @@ describe("client tools", () => {
       const tool = new InjectSecretTool(api);
       const result = await tool.execute({
         key: "my_token",
-        envVar: "INJECTED_VAL",
+        env: { INJECTED_VAL: "value" },
         command: "sh",
         args: ["-c", "env"],
       });
@@ -221,7 +306,7 @@ describe("client tools", () => {
     const tool = new InjectSecretTool(api);
     const result = await tool.execute({
       key: "my_token",
-      envVar: "INJECTED_VAL",
+      env: { INJECTED_VAL: "value" },
       command: "sh",
       args: ["-c", "head -c 1200000 /dev/zero | tr '\\0' 'a'"],
     });
@@ -238,7 +323,7 @@ describe("client tools", () => {
     // captured window or the raw value would survive in the truncated output.
     const result = await tool.execute({
       key: "my_token",
-      envVar: "INJECTED_VAL",
+      env: { INJECTED_VAL: "value" },
       command: "sh",
       args: [
         "-c",

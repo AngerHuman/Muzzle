@@ -404,7 +404,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_ok",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "sh",
         "args": ["-c"]
       }
@@ -413,7 +413,10 @@
       "type": "ok",
       "opId": 1,
       "result": {
-        "value": "inject-ok-value"
+        "values": {
+          "value": "inject-ok-value"
+        },
+        "sensitiveFields": ["value"]
       }
     }
   },
@@ -440,16 +443,18 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_login",
-        "envVar": "SITE_USER",
-        "command": "sh",
-        "field": "username"
+        "env": { "SITE_USER": "username" },
+        "command": "sh"
       }
     },
     "expect": {
       "type": "ok",
       "opId": 1,
       "result": {
-        "value": "inject-user@example.com"
+        "values": {
+          "username": "inject-user@example.com"
+        },
+        "sensitiveFields": []
       }
     }
   },
@@ -475,9 +480,8 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_login2",
-        "envVar": "SITE_TOTP",
-        "command": "sh",
-        "field": "totp"
+        "env": { "SITE_TOTP": "totp" },
+        "command": "sh"
       }
     },
     "expect": {
@@ -510,7 +514,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_any",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "/opt/tools/anything"
       }
     },
@@ -518,7 +522,10 @@
       "type": "ok",
       "opId": 1,
       "result": {
-        "value": "inject-any-value"
+        "values": {
+          "value": "inject-any-value"
+        },
+        "sensitiveFields": ["value"]
       }
     }
   },
@@ -541,7 +548,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_gated",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "curl"
       }
     },
@@ -576,7 +583,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_path",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "/tmp/evil/sh"
       }
     },
@@ -618,7 +625,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_corrupt",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "sh"
       }
     },
@@ -651,7 +658,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_denied",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "sh"
       }
     },
@@ -674,7 +681,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_absent_inject",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "sh"
       }
     },
@@ -703,7 +710,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_env",
-        "envVar": "1BAD",
+        "env": { "1BAD": "value" },
         "command": "sh"
       }
     },
@@ -711,6 +718,73 @@
       "type": "err",
       "opId": 1,
       "code": "bad_request"
+    }
+  },
+  {
+    "id": "inject.legacy_env_var",
+    "secrets": [
+      {
+        "key": "m_inject_legacy",
+        "value": "inject-legacy-value",
+        "modes": {
+          "plain": false,
+          "inject": true,
+          "rest": false
+        },
+        "allowedBins": ["sh"]
+      }
+    ],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_inject_legacy",
+        "envVar": "E2E_VAR",
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request",
+      "noValue": true
+    }
+  },
+  {
+    "id": "inject.missing_env",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_absent_inject",
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request",
+      "noValue": true
+    }
+  },
+  {
+    "id": "inject.denied_env_name",
+    "secrets": [],
+    "send": {
+      "opId": 1,
+      "method": "secrets.inject",
+      "params": {
+        "key": "m_absent_inject",
+        "env": { "LD_PRELOAD": "value" },
+        "command": "sh"
+      }
+    },
+    "expect": {
+      "type": "err",
+      "opId": 1,
+      "code": "bad_request",
+      "noValue": true
     }
   },
   {
@@ -732,7 +806,7 @@
       "method": "secrets.inject",
       "params": {
         "key": "m_inject_args",
-        "envVar": "E2E_VAR",
+        "env": { "E2E_VAR": "value" },
         "command": "sh",
         "args": [
           "a",

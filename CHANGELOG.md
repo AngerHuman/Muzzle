@@ -1,5 +1,33 @@
 # CHANGELOG
 
+## Unreleased — env-map injection: `secrets.inject` takes `Record<envVar, field>`
+
+**Breaking, on both sides of the wire together.** `secrets.inject` (and the
+`inject_secret` MCP tool) replaces the single-variable `envVar` (+ optional
+`field`) form and its `{value}` answer with one atomic, multi-field call:
+
+- **Params** are `{key, env, command, args?}`. `env` is a plain object of 1..16
+  entries mapping environment variable names to fields of ONE secret, e.g.
+  `{USER: "username", PASS: "password"}`; `text`/`note` secrets map
+  `{TOKEN: "value"}`. Every env name must be a shell-safe identifier that is not
+  on the inject denylist (`LD_*`/`DYLD_*`, runtime/interpreter paths, shell
+  startup, the TLS trust store, proxy routing, and the prototype names
+  `__proto__`/`constructor`/`prototype`), and every value a field name.
+- **Result** is `{values, sensitiveFields}`: one value per requested field plus
+  the Hub-computed sensitive subset, so only passwords, TOTPs, card numbers and
+  codes are redacted from the child's output while a username or card brand
+  stays readable.
+- **Atomic:** a missing, denied or empty field fails the whole op with zero
+  values, and nothing is spawned. There is no legacy form: an old `{envVar}`
+  call (or a missing `env`) is `bad_request` before any vault read.
+- The MCP tool takes `{key, env, command, args?, cwd?}` with `env` required; it
+  checks presence only and lets the Hub own the name policy.
+- Empty field values now answer `field_not_found` on the reveal path, including
+  the single-field `secrets.get` wrapper (which previously returned `""`).
+- Roll out the Hub and the exclaves **together**: an old exclave against a new
+  Hub gets `bad_request`, and a new exclave against an old Hub gets
+  `bad_request`.
+
 ## Unreleased — Sudo Gate v2: allow-all mediated root channel (`feat/sudo-gate-allow-all`)
 
 The Sudo Gate is now **allow-all**. The Hub is the single switch and source of
