@@ -522,6 +522,18 @@ describe("onAttest", () => {
     expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe("0.1.5");
   });
 
+  test("a padded version is persisted trimmed", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    await rig.ports.authPort.onAttest("ex_1", {
+      ...makeAttest([FP_A]),
+      binaryVersion: "  0.1.5  ",
+    });
+
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe("0.1.5");
+  });
+
   test("a newer or older version is stored, never a reason to refuse", async () => {
     const rig = makeRig();
     seedExclave(rig.db, "ex_1", FP_A);

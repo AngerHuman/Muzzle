@@ -1,7 +1,7 @@
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
-import { embeddedVersion, UNKNOWN_VERSION } from "./version";
+import { embeddedVersion, normalizeVersion, UNKNOWN_VERSION } from "./version";
 
 /**
  * Exclave binary configuration. In production every value is embedded at
@@ -136,17 +136,18 @@ export function getConfig(input: ConfigInput = {}): Config {
   ).trim();
 
   // A binary built without `MUZZLE_EMBED_VERSION` (a local build, a test)
-  // reports `unknown` rather than an empty string on the wire. Both reads are
-  // literal member expressions on purpose: `bun build --compile
-  // --env=MUZZLE_EMBED_*` only inlines those (see `version.ts`).
+  // reports `unknown` rather than an empty string on the wire. An explicit
+  // input is normalized the same way — a trimmed product SemVer or nothing, so
+  // a bogus value cannot reach the wire. Both env reads are literal member
+  // expressions on purpose: `bun build --compile --env=MUZZLE_EMBED_*` only
+  // inlines those (see `version.ts`).
   const version =
-    (
-      input.version ??
-      embeddedVersion({
-        MUZZLE_EMBED_VERSION: process.env.MUZZLE_EMBED_VERSION,
-        MUZZLE_VERSION: process.env.MUZZLE_VERSION,
-      })
-    ).trim() || UNKNOWN_VERSION;
+    (input.version === undefined
+      ? embeddedVersion({
+          MUZZLE_EMBED_VERSION: process.env.MUZZLE_EMBED_VERSION,
+          MUZZLE_VERSION: process.env.MUZZLE_VERSION,
+        })
+      : normalizeVersion(input.version)) || UNKNOWN_VERSION;
 
   return {
     baseUrl,
