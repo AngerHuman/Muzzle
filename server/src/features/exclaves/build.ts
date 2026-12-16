@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 import type { ServerConfig } from "../../core/config";
 import { HttpError } from "../../core/errors";
+import { PRODUCT_VERSION } from "../../core/version";
 import type { BuildTarget } from "./types";
 
 /** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
@@ -155,6 +156,8 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
         id: input.exclaveId,
         name: input.name,
         target: input.target,
+        // Additive: the product version this Hub would have embedded.
+        version: PRODUCT_VERSION,
         createdAt: input.createdAt,
       },
       runtime: {
@@ -184,6 +187,10 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
     MUZZLE_EMBED_CLIENT_CERT: input.clientCert,
     MUZZLE_EMBED_CLIENT_KEY: input.clientKey,
     MUZZLE_EMBED_SERVER_CERT: input.serverCertPem,
+    // The product version of the Hub that builds the artifact: a compiled
+    // binary cannot read `version.txt`, so its version is whatever was
+    // embedded here (build.sh passes every `MUZZLE_EMBED_*` through `--env`).
+    MUZZLE_EMBED_VERSION: PRODUCT_VERSION,
     // The exclave's own id, so `--sudo-gate` knows which `<exclave>` entry of
     // host.json's allowedExclaves (and which /opt/muzzle/agents/<id>/ path)
     // belongs to the running binary.

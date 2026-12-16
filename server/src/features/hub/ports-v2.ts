@@ -22,6 +22,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import { pinsHashOfFingerprints } from "@muzzle/protocol/x509";
 import type { EventAck, Hello, Tunnel } from "@muzzle/tunnel";
 import type {
@@ -32,11 +33,13 @@ import type {
   HubServerOptions,
   PeerIdentity,
 } from "@muzzle/tunnel/hub";
+import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim } from "@muzzle/validator";
 import { ErrorMessage, OP_FRAME_MAX_BYTES, OpResult, Ready, Welcome } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
 import type { OpOutcome } from "../../core/ops";
+import { compileDto } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
@@ -44,6 +47,7 @@ import {
   recordConflict,
   SHA256_HEX_RE,
   touchExclaveSeen,
+  updateExclaveBinaryVersion,
   updateExclavePosture,
 } from "../exclaves";
 import { insertOpLog } from "../logs";
@@ -71,6 +75,28 @@ export interface HubPortsV2Deps {
 
 /** Cap on the persisted `Attest.posture` JSON (the wire `Attest` frame caps at 16 KiB). */
 const MAX_POSTURE_BYTES = 8 * 1024;
+
+/**
+ * The `Attest.binaryVersion` this Hub is willing to persist: a trimmed product
+ * SemVer, exactly the shape `version.txt` holds. The messages read as the tail
+ * of the warning below, because an invalid value is reported and dropped — a
+ * blank one is dropped silently. Nothing here ever fails the handshake.
+ */
+class AttestBinaryVersionDto {
+  @Matches(PRODUCT_VERSION_RE, {
+    message: (args) => `is not a product SemVer (${JSON.stringify(args.value)})`,
+  })
+  @MaxLength(MAX_PRODUCT_VERSION_LENGTH, {
+    message: (args) =>
+      `is ${String(args.value).length} characters (cap ${MAX_PRODUCT_VERSION_LENGTH})`,
+  })
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  binaryVersion?: string;
+
+  static readonly validator = compileDto(AttestBinaryVersionDto);
+}
 
 /** True for non-null, non-array objects: the posture frame is a plain JSON object. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -314,7 +340,6 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       return {
         ok: true as const,
         welcome: Welcome.build({
-          version: descriptor.protocolVersion,
           sessionId,
           serverNonce: crypto.randomUUID(),
           heartbeatMs: config.heartbeatIntervalMs,
@@ -363,6 +388,23 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
               `(cap ${MAX_POSTURE_BYTES}); dropped without breaking the handshake`,
           );
         }
+      }
+
+      // The product version the binary was built with (`Attest.binaryVersion`).
+      // Stored as software telemetry, never as a gate: a missing, malformed or
+      // oversized value is reported and ignored (the previous one stays), and a
+      // version older than this Hub only earns a soft badge in the console.
+      // Mismatches must never break the handshake or the connection.
+      const attestedVersion = AttestBinaryVersionDto.validator.validate({
+        binaryVersion: attest.binaryVersion,
+      });
+      if (!attestedVersion.ok) {
+        console.warn(
+          `[muzzle-server] attest binaryVersion for exclave ${exclaveId} ` +
+            `${attestedVersion.issues[0]?.message ?? "is invalid"}; ignored`,
+        );
+      } else if (attestedVersion.value.binaryVersion !== undefined) {
+        updateExclaveBinaryVersion(db, exclaveId, attestedVersion.value.binaryVersion);
       }
 
       return {

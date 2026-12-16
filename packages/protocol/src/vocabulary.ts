@@ -138,6 +138,22 @@ export const KEY_RE = new RegExp(`^[A-Za-z0-9_.-]{1,${MAX_KEY_LENGTH}}$`);
 export const FIELD_MAX_LENGTH = 64;
 export const FIELD_RE = new RegExp(`^[A-Za-z0-9_.-]{1,${FIELD_MAX_LENGTH}}$`);
 
+// --- the product version --------------------------------------------------------
+
+/**
+ * The one product SemVer shape: `MAJOR.MINOR.PATCH` with an optional
+ * pre-release and build metadata, no `v` prefix and no leading zeros. The
+ * repository-root `version.txt` holds exactly one such line, `/api/health`
+ * serves it, an exclave binary embeds it and attests it, and the Hub compares
+ * the attested copy against its own for the outdated badge. One pattern for
+ * every one of those readers, so the producer and the consumers cannot drift.
+ */
+export const PRODUCT_VERSION_RE =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** Longest product version any surface accepts; a SemVer never needs more. */
+export const MAX_PRODUCT_VERSION_LENGTH = 64;
+
 // --- injected environment variable policy ---------------------------------------
 
 /**

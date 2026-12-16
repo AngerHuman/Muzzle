@@ -49,7 +49,9 @@ function stubApi({
       if (!session) return json({ error: "unauthenticated" }, 401);
       return json({ authenticated: true, user: session, expiresAt: "2027-01-01T00:00:00.000Z" });
     }
-    if (url.pathname === "/api/health") return json({ ok: true, mock });
+    if (url.pathname === "/api/health") {
+      return json({ ok: true, mock, version: "0.2.0", commit: "abc1234" });
+    }
     if (url.pathname === "/api/auth/logout" && method === "POST") {
       return logoutFails
         ? json({ error: "The session store is unavailable." }, 500)
@@ -105,6 +107,42 @@ describe("App shell", () => {
     expect(loginForm()).toBe(true);
     expect(document.title).toBe("Sign in · Muzzle");
     expect(text()).toContain("Sign in with a pairing code");
+  });
+
+  test("the shell shows the version /api/health reports, not a bundle constant", async () => {
+    stubApi();
+    installStubWebSocket();
+    await mount();
+
+    const footer = document.querySelector(".sidebar__version");
+    expect(footer?.textContent).toContain("Muzzle v0.2.0");
+  });
+
+  test("the pre-auth page gets the version too: health is a public probe", async () => {
+    const calls = stubApi({ session: null });
+    installStubWebSocket();
+    await mount();
+
+    expect(calls.some((call) => call.path === "/api/health")).toBe(true);
+    const footer = document.querySelector(".login__story-foot");
+    expect(footer?.textContent).toContain("Muzzle · v0.2.0");
+  });
+
+  test("a failed health probe shows the brand without inventing a version", async () => {
+    stubApi();
+    installStubWebSocket();
+    const stubbed = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/health")) {
+        return json({ error: "unavailable" }, 503);
+      }
+      return stubbed(input, init);
+    }) as typeof fetch;
+    await mount();
+
+    const footer = document.querySelector(".sidebar__version");
+    expect(footer?.textContent).toContain("Muzzle");
+    expect(footer?.textContent).not.toContain("v0.");
   });
 
   test("the URL picks the page, the title and the active nav item", async () => {

@@ -29,6 +29,8 @@ export function exclave(overrides: Partial<ExclaveRecord> = {}): ExclaveRecord {
     lastSeenAt: "2026-11-27T09:00:00.000Z",
     conflictCount: 0,
     lastConflictAt: null,
+    binaryVersion: "0.1.5",
+    binaryVersionOutdated: false,
     ...overrides,
   };
 }

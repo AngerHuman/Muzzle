@@ -14,15 +14,20 @@ interface Probe {
   closed: () => number;
 }
 
-function mount(): Probe {
+function mount(
+  options: { mockApi?: boolean; version?: string | null; commit?: string | null } = {},
+): Probe {
   const navigated: string[] = [];
   let closed = 0;
+  const { mockApi = false, version = "0.2.0", commit = "abc1234" } = options;
 
   render(
     <Sidebar
       path="/exclaves"
       user={USER}
-      mockApi={false}
+      mockApi={mockApi}
+      version={version}
+      commit={commit}
       menuOpen={false}
       onNavigate={(path) => navigated.push(path)}
       onLogout={() => {}}
@@ -74,6 +79,23 @@ describe("Sidebar navigation", () => {
 
       cleanup();
     }
+  });
+
+  test("the footer shows the version health reported, not a constant", () => {
+    mount({ version: "0.2.0", commit: "abc1234" });
+
+    const footer = document.querySelector(".sidebar__version");
+    expect(footer?.textContent).toContain("Muzzle v0.2.0");
+    expect(footer?.querySelector("span")?.getAttribute("title")).toBe("commit abc1234");
+  });
+
+  test("with no health answer the footer keeps the brand and no version", () => {
+    mount({ version: null, commit: null });
+
+    const footer = document.querySelector(".sidebar__version");
+    expect(footer?.textContent).toContain("Muzzle");
+    expect(footer?.textContent).not.toContain("v0.");
+    expect(footer?.querySelector("span")?.getAttribute("title")).toBeNull();
   });
 
   test("the brand link obeys the same rule", () => {

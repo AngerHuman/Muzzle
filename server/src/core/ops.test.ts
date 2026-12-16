@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_OP_ID } from "@muzzle/wire";
 import { loadConfig } from "./config";
-import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from "./ops";
+import type {
+  ExclaveOpsDescriptor,
+  ExclaveOpsHandler,
+  ExclaveOpsLimits,
+  OpOutcome,
+  OpsPeer,
+} from "./ops";
 import { buildOpsLimits, composeExclaveOps, parseOpId } from "./ops";
 
 /**
@@ -45,7 +51,7 @@ interface FakeHandler extends ExclaveOpsHandler {
 
 function fakeHandler(
   capabilities: string[],
-  overrides: { protocolVersion?: number } = {},
+  overrides: { limits?: ExclaveOpsLimits } = {},
 ): FakeHandler {
   const calls: Array<Record<string, unknown>> = [];
   const oversizes: number[] = [];
@@ -53,11 +59,7 @@ function fakeHandler(
     calls,
     oversizes,
     describe(): ExclaveOpsDescriptor {
-      return {
-        protocolVersion: overrides.protocolVersion ?? 1,
-        capabilities,
-        limits: DEFAULT_LIMITS,
-      };
+      return { capabilities, limits: overrides.limits ?? DEFAULT_LIMITS };
     },
     async handle(conn, payload): Promise<OpOutcome> {
       calls.push(payload);
@@ -90,24 +92,20 @@ describe("composeExclaveOps describe", () => {
     expect(composed.describe().capabilities).toEqual(["a.one", "b.two"]);
   });
 
-  test("takes protocolVersion and limits from the first handler", () => {
+  test("takes limits from the first handler", () => {
+    const first: ExclaveOpsLimits = { ...DEFAULT_LIMITS, maxConcurrentOps: 3 };
     const composed = composeExclaveOps(
-      [
-        fakeHandler(["a.one"], { protocolVersion: 3 }),
-        fakeHandler(["b.two"], { protocolVersion: 9 }),
-      ],
+      [fakeHandler(["a.one"], { limits: first }), fakeHandler(["b.two"])],
       testConfig(),
     );
     const descriptor = composed.describe();
-    expect(descriptor.protocolVersion).toBe(3);
-    expect(descriptor.limits).toEqual(DEFAULT_LIMITS);
+    expect(descriptor.limits).toEqual(first);
   });
 
   test("an empty composition advertises nothing and falls back to the config limits", () => {
     const config = testConfig();
     const composed = composeExclaveOps([], config);
     expect(composed.describe()).toEqual({
-      protocolVersion: 1,
       capabilities: [],
       limits: {
         maxOpFrameBytes: Math.min(config.opsFrameBytes, 131_072),
@@ -173,7 +171,7 @@ describe("composeExclaveOps dispatch", () => {
 
   test("a sub-handler defect becomes server_error", async () => {
     const broken: ExclaveOpsHandler = {
-      describe: () => ({ protocolVersion: 1, capabilities: ["x.boom"], limits: DEFAULT_LIMITS }),
+      describe: () => ({ capabilities: ["x.boom"], limits: DEFAULT_LIMITS }),
       handle: async () => {
         throw new Error("defect");
       },

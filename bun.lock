@@ -16,12 +16,12 @@
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
         "@muzzle/tunnel": "workspace:*",
+        "@muzzle/validator": "workspace:*",
         "@muzzle/wire": "workspace:*",
       },
     },
     "clients/execd": {
       "name": "@muzzle/execd",
-      "version": "0.0.0",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
       },
@@ -34,22 +34,18 @@
     },
     "packages/protocol": {
       "name": "@muzzle/protocol",
-      "version": "0.0.0",
     },
     "packages/tunnel": {
       "name": "@muzzle/tunnel",
-      "version": "0.0.0",
       "dependencies": {
         "@muzzle/wire": "workspace:*",
       },
     },
     "packages/validator": {
       "name": "@muzzle/validator",
-      "version": "0.0.0",
     },
     "packages/wire": {
       "name": "@muzzle/wire",
-      "version": "0.0.0",
       "dependencies": {
         "@muzzle/validator": "workspace:*",
       },
@@ -72,7 +68,6 @@
     },
     "web": {
       "name": "@muzzle/web",
-      "version": "0.1.0",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
         "react": "^19",

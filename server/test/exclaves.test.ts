@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { PRODUCT_VERSION } from "../src/core/version";
 import type { ExclaveRecord } from "../src/features/exclaves";
 import type { Stats } from "../src/features/stats";
 import { makeTestServer, useTestServer } from "./helpers";
@@ -49,7 +50,7 @@ describe("exclaves API", () => {
 
     const artifact = (await response.json()) as {
       mock: boolean;
-      exclave: { id: string };
+      exclave: { id: string; version: string };
       runtime: {
         protocol: string;
         exclaveTcpPort: number;
@@ -60,6 +61,9 @@ describe("exclaves API", () => {
     };
     expect(artifact.mock).toBe(true);
     expect(artifact.exclave.id).toBe(built.exclave.id);
+    // The manifest names the version a real build would embed, so a mock build
+    // never disagrees with the artifact it stands in for.
+    expect(artifact.exclave.version).toBe(PRODUCT_VERSION);
     expect(artifact.runtime.protocol).toBe("muzzle-tcp-v1");
     expect(artifact.runtime.exclaveTcpPort).toBe(ctx.tcpPort);
     expect(artifact.runtime.clientCert).toBe(built.credentials.clientCert);

@@ -126,8 +126,6 @@ export interface ExclaveSession {
   /** `sessionId` from the last `welcome`; null before the first one. */
   sessionId(): string | null;
   isReady(): boolean;
-  /** Ops protocol version from `welcome`; null before the first one. */
-  protocolVersion(): number | null;
   /** Methods advertised by `welcome.capabilities`; empty before the first one. */
   capabilities(): string[];
   /** Limits from the last `welcome`, or the server defaults before one arrives. */

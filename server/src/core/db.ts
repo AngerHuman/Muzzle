@@ -156,6 +156,10 @@ CREATE TABLE IF NOT EXISTS exclaves (
   last_pins_hash TEXT,
   last_posture_json TEXT,
   last_posture_at TEXT,
+  -- The Attest binaryVersion last attested (a product SemVer). Software
+  -- telemetry only: nothing gates on it, the console shows a soft "outdated"
+  -- badge when the binary is older than the Hub. NULL = never attested one.
+  binary_version TEXT,
   -- Sudo gate: off by default (fail-closed); \`always\` policy, deny-all bins.
   -- \`approve\`/\`lease\` are admitted by the CHECK but unopened until the TODO.
   sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1)),
@@ -551,6 +555,19 @@ function migrateExclavesSudoColumns(db: Database): void {
   }
 }
 
+/**
+ * Adds `exclaves.binary_version` (the last `Attest.binaryVersion` this build
+ * accepted) to databases created before the column existed. Fresh databases
+ * get it from SCHEMA. NULL — the state of every pre-existing row — means "no
+ * valid version attested yet", which the console renders as `unknown`.
+ */
+function migrateExclavesBinaryVersionColumn(db: Database): void {
+  if (!tableNames(db).has("exclaves")) return;
+  if (!columnNames(db, "exclaves").has("binary_version")) {
+    db.exec("ALTER TABLE exclaves ADD COLUMN binary_version TEXT;");
+  }
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -564,6 +581,7 @@ export function openDatabase(path: string): Database {
   migrateExclavesRotationColumns(db);
   migrateExclavesPostureColumns(db);
   migrateExclavesSudoColumns(db);
+  migrateExclavesBinaryVersionColumn(db);
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);

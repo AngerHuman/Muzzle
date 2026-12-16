@@ -25,6 +25,17 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: .bun-version
+      # One product version: a `v*` tag must be `version.txt`. The Docker
+      # workflow enforces the same rule before it publishes an image.
+      - name: Version guard (tag == version.txt)
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        run: |
+          set -euo pipefail
+          file_version="$(tr -d '[:space:]' < version.txt)"
+          if [ "${GITHUB_REF_NAME#v}" != "${file_version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match version.txt (${file_version})"
+            exit 1
+          fi
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run typecheck

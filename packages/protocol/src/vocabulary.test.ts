@@ -6,6 +6,8 @@ import {
   isAllowedInjectEnvVar,
   isDeniedInjectEnvVar,
   MAX_INJECT_ENV_FIELDS,
+  MAX_PRODUCT_VERSION_LENGTH,
+  PRODUCT_VERSION_RE,
 } from "./vocabulary";
 
 /**
@@ -74,5 +76,29 @@ describe("inject env var denylist", () => {
 describe("inject env map limit", () => {
   test("MAX_INJECT_ENV_FIELDS is 16", () => {
     expect(MAX_INJECT_ENV_FIELDS).toBe(16);
+  });
+});
+
+/**
+ * The one product SemVer shape: `version.txt`, `/api/health`, the embedded
+ * exclave version and `Attest.binaryVersion` all validate against this pattern,
+ * so producer and consumers cannot drift apart.
+ */
+
+describe("product version shape", () => {
+  test("accepts the SemVer this product emits", () => {
+    for (const version of ["0.1.5", "0.2.0", "10.0.0", "0.2.0-rc.1", "0.2.0-rc.1+build.7"]) {
+      expect(PRODUCT_VERSION_RE.test(version)).toBe(true);
+    }
+  });
+
+  test("rejects a v prefix, a partial version, leading zeros and tag-ish names", () => {
+    for (const version of ["", "v0.2.0", "0.2", "0.2.0.1", "01.2.3", "latest", "0.2.0\n0.2.1"]) {
+      expect(PRODUCT_VERSION_RE.test(version)).toBe(false);
+    }
+  });
+
+  test("caps a product version at 64 characters", () => {
+    expect(MAX_PRODUCT_VERSION_LENGTH).toBe(64);
   });
 });

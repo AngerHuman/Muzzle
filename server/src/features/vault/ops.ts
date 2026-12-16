@@ -29,7 +29,6 @@ import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
-  EXCLAVE_PROTOCOL_VERSION,
   parseOpId,
   sendOpsError,
   sendOpsOk,
@@ -367,7 +366,6 @@ const OPS_METHODS: Partial<Record<OpsMethodName, OpsHandler>> = {
 
 function describeOps(config: ServerConfig): ExclaveOpsDescriptor {
   return {
-    protocolVersion: EXCLAVE_PROTOCOL_VERSION,
     // Advertise exactly what this handler dispatches: the sudo methods ride
     // `OPS_METHOD_NAMES` (the cross-feature catalog) but enter the wire
     // capabilities with composeExclaveOps, once their handler is composed in.

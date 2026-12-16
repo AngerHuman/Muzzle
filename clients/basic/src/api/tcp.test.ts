@@ -35,6 +35,7 @@ const CONFIG: Config = {
   serverCerts: ["test-server-cert"],
   exclaveId: "ex_test",
   execdSocketPath: "/run/muzzle/exec.sock",
+  version: "0.2.0",
 };
 
 const SUDO_PARAMS: SudoRequestParams = {
@@ -82,9 +83,6 @@ class FakeExclaveSession implements ExclaveSession {
   }
   isReady(): boolean {
     return this.currentState === "ready";
-  }
-  protocolVersion(): number | null {
-    return 1;
   }
   capabilities(): string[] {
     return this.advertisedCapabilities;

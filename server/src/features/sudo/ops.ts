@@ -3,7 +3,6 @@ import type { ExclaveOpsDescriptor, ExclaveOpsHandler, OpOutcome, OpsPeer } from
 import {
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
-  EXCLAVE_PROTOCOL_VERSION,
   parseOpId,
   sendOpsError,
   sendOpsOk,
@@ -28,9 +27,9 @@ import {
  * - **No `retryable` flag.** The hub's error matrix (`ports-v2.ts`) stamps it
  *   on every `ErrorMessage`; the frame here carries code + message + details.
  *
- * The wire contract (protocol version, op-id admission, advertised limits,
- * frame shape) is shared from `core/ops`, so this feature cannot drift from
- * the vault handler's without the shared helpers changing.
+ * The wire contract (op-id admission, advertised limits, frame shape) is
+ * shared from `core/ops`, so this feature cannot drift from the vault
+ * handler's without the shared helpers changing.
  */
 
 /** Exactly the methods this handler dispatches; `composeExclaveOps` unions them into `welcome`. */
@@ -72,7 +71,6 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
   return {
     describe(): ExclaveOpsDescriptor {
       return {
-        protocolVersion: EXCLAVE_PROTOCOL_VERSION,
         capabilities: [...SUDO_OP_METHODS],
         limits: buildOpsLimits(config),
       };

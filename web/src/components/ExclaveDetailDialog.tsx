@@ -207,6 +207,17 @@ export function ExclaveDetailDialog({
         <MetaItem label="Server">
           <span className="mono-muted">{exclave.baseUrl.replace(/^https?:\/\//, "")}</span>
         </MetaItem>
+        <MetaItem label="Version">
+          {exclave.binaryVersion ?? "unknown"}
+          {exclave.binaryVersionOutdated ? (
+            <span
+              className="version-badge"
+              title="Built by an older Hub than the one running now. The exclave keeps working; rebuild its artifact to update it."
+            >
+              outdated
+            </span>
+          ) : null}
+        </MetaItem>
         <MetaItem label="Token">
           <span className="token-badge">
             <Icon name="lock" size={12} />

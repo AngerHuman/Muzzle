@@ -16,6 +16,7 @@ import {
   type WireMessage,
 } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
+import { PRODUCT_VERSION } from "../src/core/version";
 import { SESSION_COOKIE } from "../src/features/auth";
 import type { ExclaveRecord } from "../src/features/exclaves";
 import { type MuzzleServer, startMuzzleServer } from "../src/index";
@@ -319,6 +320,8 @@ interface ConnectOpts {
    * untouched.
    */
   posture?: object;
+  /** Override the `Attest.binaryVersion` (defaults to the compiled-in product version). */
+  binaryVersion?: string;
 }
 
 /**
@@ -340,7 +343,7 @@ export async function openExclave(
   const welcome = await connection.waitFor<Welcome>((message) =>
     isMessage(message, MESSAGE_TYPE.WELCOME),
   );
-  connection.send(makeAttest(opts.pins ?? [], opts.posture ?? {}));
+  connection.send(makeAttest(opts.pins ?? [], opts.posture ?? {}, opts.binaryVersion));
   const ready = await connection.waitFor<Ready>((message) =>
     isMessage(message, MESSAGE_TYPE.READY),
   );
@@ -351,8 +354,6 @@ export async function openExclave(
 export function makeHello(): WireMessage {
   return {
     type: MESSAGE_TYPE.HELLO,
-    min: 1,
-    max: 1,
     tenant: "test",
     agentId: "exclave-test-agent",
     instanceId: crypto.randomUUID(),
@@ -368,12 +369,18 @@ export function makeHello(): WireMessage {
  * The ATTEST the test client sends; the pins feed the rotation gate and the
  * posture the sudo gate (an empty posture leaves the persisted one untouched).
  */
-export function makeAttest(pins: readonly string[] = [], posture: object = {}): WireMessage {
+export function makeAttest(
+  pins: readonly string[] = [],
+  posture: object = {},
+  binaryVersion: string = PRODUCT_VERSION,
+): WireMessage {
   return {
     type: MESSAGE_TYPE.ATTEST,
     pins: [...pins],
     posture: posture as Record<string, unknown>,
-    binaryVersion: "test",
+    // The product version this build would embed: a hardcoded string here
+    // would rot at the next release and read as an invalid SemVer.
+    binaryVersion,
   };
 }
 
@@ -571,7 +578,7 @@ async function driveHandshakeUntilClosed(
   ]);
   if (!welcomed) return;
   try {
-    connection.send(makeAttest(opts.pins ?? [], opts.posture ?? {}));
+    connection.send(makeAttest(opts.pins ?? [], opts.posture ?? {}, opts.binaryVersion));
   } catch {
     // The socket may already be gone.
   }

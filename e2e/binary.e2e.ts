@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { FIELD_MARKERS } from "@muzzle/protocol";
 import { McpProcess } from "./helpers/mcp";
 import { type BuiltExclave, E2eServer } from "./helpers/server";
@@ -14,6 +15,13 @@ import { type BuiltExclave, E2eServer } from "./helpers/server";
 
 const TEST_TIMEOUT = 15_000;
 const SETUP_TIMEOUT = 60_000;
+
+/**
+ * The version the Hub embeds into every artifact it builds (`version.txt` is the
+ * product's single source of truth). Read from the file, never hardcoded, so a
+ * release bump cannot leave this suite asserting the previous version.
+ */
+const PRODUCT_VERSION = readFileSync(new URL("../version.txt", import.meta.url), "utf8").trim();
 
 const values = {
   plain: `plain-${crypto.randomUUID()}`,
@@ -90,6 +98,25 @@ afterAll(async () => {
 }, SETUP_TIMEOUT);
 
 describe("compiled binary against a separate server process", () => {
+  test(
+    "0. --version prints the embedded product version and exits 0 before any handshake",
+    async () => {
+      // A bare environment: the version must come from the build, not from a
+      // readable config, a live session or an mTLS certificate.
+      const result = Bun.spawnSync([primaryExclave.binaryPath, "--version"], {
+        env: { PATH: process.env.PATH ?? "" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString().trim()).toBe(PRODUCT_VERSION);
+      // The version is the whole answer: nothing else on stdout, no log noise.
+      expect(result.stderr.toString()).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "1. baked token + handshake expose exactly the expected tools, no rest_request",
     async () => {
@@ -399,7 +426,7 @@ describe("compiled binary against a separate server process", () => {
       const discovered = await client.discover();
       expect(discovered.capabilities).toEqual({ tools: {} });
       expect(discovered._meta).toEqual({
-        "io.modelcontextprotocol/serverInfo": { name: "muzzle", version: "1.0.0" },
+        "io.modelcontextprotocol/serverInfo": { name: "muzzle", version: PRODUCT_VERSION },
       });
 
       const tools = await client.toolsList(true);

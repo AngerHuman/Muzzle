@@ -41,6 +41,11 @@ export interface ExclaveRow {
   last_posture_json: string | null;
   /** ISO timestamp of the posture write; null when never attested. */
   last_posture_at: string | null;
+  /**
+   * Product version the binary last attested in `Attest.binaryVersion`; null
+   * when it never reported a valid one. Telemetry only — no handshake reads it.
+   */
+  binary_version: string | null;
   /** Sudo gate toggle; 0 = off (fail-closed default), 1 = operator-enabled. */
   sudo_enabled: number;
   /** Sudo decision policy; only `always` is open in v1, the CHECK admits all three. */

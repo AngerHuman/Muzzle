@@ -1,4 +1,5 @@
 import type { Tool } from "./tools";
+import { BUILD_VERSION } from "./version";
 
 /** JSON-RPC 2.0 request id: number or string. */
 export type JsonRpcId = number | string;
@@ -75,8 +76,14 @@ interface QueuedToolCall {
  *   answers `-32002 Server not initialized` until `notifications/initialized`,
  *   and results carry no `resultType`.
  */
-export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => void }): McpHandler {
+export function createMcpHandler(deps: {
+  tools: Tool[];
+  log: (msg: string) => void;
+  /** Product version for `serverInfo`; the build-embedded one by default. */
+  version?: string;
+}): McpHandler {
   const state: HandlerState = { era: "unknown", legacyInitialized: false };
+  const version = deps.version ?? BUILD_VERSION;
 
   // In-flight `tools/call` requests by id, so `notifications/cancelled` and
   // `abortAll` can reach the running tool's AbortSignal. An entry lives until
@@ -183,7 +190,7 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
               supportedVersions: [PROTOCOL_VERSION_MODERN],
               capabilities: { tools: {} },
               _meta: {
-                [MODERN_SERVER_INFO_META]: { name: "muzzle", version: "1.0.0" },
+                [MODERN_SERVER_INFO_META]: { name: "muzzle", version },
               },
             },
             true,
@@ -197,7 +204,7 @@ export function createMcpHandler(deps: { tools: Tool[]; log: (msg: string) => vo
           result: {
             protocolVersion: PROTOCOL_VERSION_LEGACY,
             capabilities: { tools: {} },
-            serverInfo: { name: "muzzle", version: "1.0.0" },
+            serverInfo: { name: "muzzle", version },
           },
         };
 

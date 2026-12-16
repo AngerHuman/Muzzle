@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { FIELD_MARKERS } from "@muzzle/protocol";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import { openDatabase } from "../src/core/db";
+import { PRODUCT_VERSION } from "../src/core/version";
 import type { ExclaveRecord } from "../src/features/exclaves";
 import { CLOSE_CODES } from "../src/features/hub/close";
 import type { CloseReason } from "../src/features/hub/types";
@@ -373,13 +374,41 @@ describe("exclave ops", () => {
     return key;
   }
 
-  test("welcome advertises protocolVersion, limits and capabilities", async () => {
+  test("the attested binary version reaches the record; an older one is flagged, never refused", async () => {
+    const current = await ctx.buildMockExclave();
+    const live = await openExclave(ctx, current.credentials);
+    const fresh = (await (
+      await ctx.api(`/api/exclaves/${current.exclave.id}`)
+    ).json()) as ExclaveRecord;
+
+    // The version the build embedded is what the record reports, unchanged.
+    expect(fresh.binaryVersion).toBe(PRODUCT_VERSION);
+    expect(fresh.binaryVersionOutdated).toBe(false);
+    live.connection.close();
+
+    // An artifact built by an older Hub: the handshake still succeeds (READY
+    // arrived) and only the soft badge changes.
+    const legacy = await ctx.buildMockExclave();
+    const older = await openExclave(ctx, legacy.credentials, { binaryVersion: "0.0.1" });
+    expect(older.ready.type).toBe(MESSAGE_TYPE.READY);
+    const flagged = (await (
+      await ctx.api(`/api/exclaves/${legacy.exclave.id}`)
+    ).json()) as ExclaveRecord;
+
+    expect(flagged.binaryVersion).toBe("0.0.1");
+    expect(flagged.binaryVersionOutdated).toBe(true);
+    older.connection.close();
+  });
+
+  test("welcome advertises limits and capabilities", async () => {
     const built = await ctx.buildMockExclave();
     const opened = await openExclave(ctx, built.credentials);
     const connection = opened.connection;
     const welcome = opened.welcome;
 
-    expect(welcome.version).toBe(1);
+    // The WELCOME answers limits and capabilities only — no protocol version,
+    // on any transport.
+    expect(Object.hasOwn(welcome, "version")).toBe(false);
     expect(welcome.limits).toEqual({
       maxBody: ctx.instance.config.opsFrameBytes,
       maxInflight: ctx.instance.config.opsMaxConcurrent,

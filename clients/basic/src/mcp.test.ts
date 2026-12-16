@@ -8,6 +8,7 @@ import {
   type McpResponse,
 } from "./mcp";
 import { Tool } from "./tools";
+import { BUILD_VERSION } from "./version";
 
 class StubTool extends Tool {
   readonly name: string;
@@ -27,11 +28,12 @@ class StubTool extends Tool {
   }
 }
 
-function makeHandler() {
+function makeHandler(options: { version?: string } = {}) {
   const logs: string[] = [];
   const handler = createMcpHandler({
     tools: [new StubTool("whoami", { pid: 42 })],
     log: (msg) => logs.push(msg),
+    ...options,
   });
   return { handler, logs };
 }
@@ -59,7 +61,7 @@ describe("server/discover (modern, 2026-07-28)", () => {
       supportedVersions: ["2026-07-28"],
       capabilities: { tools: {} },
       _meta: {
-        "io.modelcontextprotocol/serverInfo": { name: "muzzle", version: "1.0.0" },
+        "io.modelcontextprotocol/serverInfo": { name: "muzzle", version: BUILD_VERSION },
       },
     });
   });
@@ -102,6 +104,31 @@ describe("server/discover (modern, 2026-07-28)", () => {
   });
 });
 
+describe("serverInfo version", () => {
+  test("both handshakes advertise the build-embedded product version", async () => {
+    const { handler } = makeHandler();
+    const discovered = await handler.handle({ id: 1, method: "server/discover", params: {} });
+    const initialized = await handler.handle({ id: 2, method: "initialize", params: {} });
+
+    const modern = resultOf(discovered)._meta as Record<string, { version: string }>;
+    const legacy = resultOf(initialized).serverInfo as { version: string };
+    expect(modern["io.modelcontextprotocol/serverInfo"]?.version).toBe(BUILD_VERSION);
+    expect(legacy.version).toBe(BUILD_VERSION);
+    // Never the empty string a build without MUZZLE_EMBED_VERSION could carry.
+    expect(BUILD_VERSION).not.toBe("");
+  });
+
+  test("an explicit version wins (the Hub passes the version it was built as)", async () => {
+    const { handler } = makeHandler({ version: "0.3.0" });
+    const discovered = await handler.handle({ id: 1, method: "server/discover", params: {} });
+    const initialized = await handler.handle({ id: 2, method: "initialize", params: {} });
+
+    const modern = resultOf(discovered)._meta as Record<string, { version: string }>;
+    expect(modern["io.modelcontextprotocol/serverInfo"]?.version).toBe("0.3.0");
+    expect((resultOf(initialized).serverInfo as { version: string }).version).toBe("0.3.0");
+  });
+});
+
 describe("initialize (legacy, 2024-11-05)", () => {
   test("answers with the legacy handshake and no resultType", async () => {
     const { handler } = makeHandler();
@@ -110,7 +137,7 @@ describe("initialize (legacy, 2024-11-05)", () => {
     expect(resultOf(response)).toEqual({
       protocolVersion: "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "muzzle", version: "1.0.0" },
+      serverInfo: { name: "muzzle", version: BUILD_VERSION },
     });
   });
 
