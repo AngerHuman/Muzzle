@@ -47,10 +47,25 @@ function submitDisabled(): boolean {
   return (button as HTMLButtonElement).disabled;
 }
 
+describe("LoginPage version", () => {
+  test("the footer shows the version health reported", () => {
+    const { container } = render(<LoginPage version="0.2.0" onAuthenticated={() => {}} />);
+    const footer = container.querySelector(".login__story-foot");
+    expect(footer?.textContent).toContain("Muzzle · v0.2.0");
+  });
+
+  test("with no health answer the footer keeps the brand alone", () => {
+    const { container } = render(<LoginPage version={null} onAuthenticated={() => {}} />);
+    const footer = container.querySelector(".login__story-foot");
+    expect(footer?.textContent).toContain("Muzzle");
+    expect(footer?.textContent).not.toContain("v0.");
+  });
+});
+
 describe("LoginPage", () => {
   test("only digits are kept, grouped as 123 456", async () => {
     stubRedeem(() => json({ ok: true, user: USER, expiresAt: "2027-01-01T00:00:00.000Z" }));
-    render(<LoginPage onAuthenticated={() => {}} />);
+    render(<LoginPage version="0.2.0" onAuthenticated={() => {}} />);
 
     type(CODE_INPUT, "12ab34");
     expect(codeField().value).toBe("123 4");
@@ -66,7 +81,9 @@ describe("LoginPage", () => {
       json({ ok: true, user: USER, expiresAt: "2027-01-01T00:00:00.000Z" }),
     );
     const seen: SessionUser[] = [];
-    const { container } = render(<LoginPage onAuthenticated={(user) => seen.push(user)} />);
+    const { container } = render(
+      <LoginPage version="0.2.0" onAuthenticated={(user) => seen.push(user)} />,
+    );
 
     type(CODE_INPUT, "123456");
     await submitFormAsync(container);
@@ -79,7 +96,7 @@ describe("LoginPage", () => {
 
   test("a wrong code is a typo: the digits stay and the field can be fixed", async () => {
     stubRedeem(() => json({ error: "Invalid or expired code." }, 401));
-    const { container } = render(<LoginPage onAuthenticated={() => {}} />);
+    const { container } = render(<LoginPage version="0.2.0" onAuthenticated={() => {}} />);
 
     type(CODE_INPUT, "123456");
     await submitFormAsync(container);
@@ -90,7 +107,7 @@ describe("LoginPage", () => {
 
   test("a throttled attempt says to wait and clears the field", async () => {
     stubRedeem(() => json({ error: "Too many attempts." }, 429));
-    const { container } = render(<LoginPage onAuthenticated={() => {}} />);
+    const { container } = render(<LoginPage version="0.2.0" onAuthenticated={() => {}} />);
 
     type(CODE_INPUT, "123456");
     await submitFormAsync(container);
@@ -101,7 +118,7 @@ describe("LoginPage", () => {
 
   test("an unreachable server reads as a sign-in failure, not a wrong code", async () => {
     stubRedeem(() => Promise.reject(new TypeError("Failed to fetch")));
-    const { container } = render(<LoginPage onAuthenticated={() => {}} />);
+    const { container } = render(<LoginPage version="0.2.0" onAuthenticated={() => {}} />);
 
     type(CODE_INPUT, "123456");
     await submitFormAsync(container);
@@ -112,7 +129,7 @@ describe("LoginPage", () => {
 
   test("an unfinished code never reaches the server", async () => {
     const stub = stubRedeem(() => json({ error: "unexpected" }, 500));
-    const { container } = render(<LoginPage onAuthenticated={() => {}} />);
+    const { container } = render(<LoginPage version="0.2.0" onAuthenticated={() => {}} />);
 
     type(CODE_INPUT, "12345");
     await submitFormAsync(container);

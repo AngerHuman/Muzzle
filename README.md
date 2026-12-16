@@ -5,6 +5,7 @@ with no `.env` next to it; the server enforces per-secret modes (`plain`, `injec
 `rest`) and one active mTLS session per exclave.
 
 - Live wire protocol (v2): [`docs/design/muzzle-tunnel.md`](docs/design/muzzle-tunnel.md) (`@muzzle/wire` codec + `@muzzle/tunnel` kernel)
+- Versioning and releases: [`docs/versioning.md`](docs/versioning.md) (`version.txt` is the single product version)
 - Documentation index: [`docs/README.md`](docs/README.md)
 - Server internals (architecture, REST, SQLite, build): [`server/README.md`](server/README.md)
 - Web console: [`web/README.md`](web/README.md)
@@ -61,6 +62,7 @@ deliberately no Vite proxy. See [`web/README.md`](web/README.md).
 | `packages/validator/` | `@muzzle/validator` — decorator DTO validation, compiled once per class                                     |
 | `scripts/`            | external contract bench, the coverage-manifest gate and the execd smoke scripts                             |
 | `e2e/`                | compiled binary ↔ separate server process, plus the sudo root suite (not part of `bun test`)                |
+| `version.txt`         | the one product version (Hub, console, exclaves) — see [versioning](docs/versioning.md)                     |
 
 Bun workspaces (10): `server`, `clients/basic`, `clients/execd`, `scripts`,
 `e2e`, `web`, `packages/protocol`, `packages/tunnel`, `packages/wire`,

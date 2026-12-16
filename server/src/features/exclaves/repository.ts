@@ -5,7 +5,7 @@ const EXCLAVE_SELECT = `
   SELECT id, name, token_hash, token_prefix, cert_fingerprint, base_url, target,
          artifact_path, artifact_size, downloads, conflict_count, last_conflict_at,
          created_at, revoked_at, last_seen_at, last_pins_hash,
-         last_posture_json, last_posture_at,
+         last_posture_json, last_posture_at, binary_version,
          sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at
   FROM exclaves
 `;
@@ -139,6 +139,15 @@ export function updateExclavePosture(
     now,
     id,
   );
+}
+
+/**
+ * Persists the product version the exclave attested (`Attest.binaryVersion`).
+ * A no-op for an unknown id, like `updateExclavePosture`. Nothing reads it for
+ * admission: it is the input to the console's soft "outdated" badge only.
+ */
+export function updateExclaveBinaryVersion(db: Database, id: string, version: string): void {
+  db.query("UPDATE exclaves SET binary_version = ? WHERE id = ?").run(version, id);
 }
 
 /** Counts a rejected duplicate connection: the detectable "copied binary" event. */

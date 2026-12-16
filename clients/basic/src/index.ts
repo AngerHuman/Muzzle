@@ -13,11 +13,21 @@ import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
 import { SudoExecTool } from "./tools/sudo";
 import { safeParse } from "./utils";
+import { BUILD_VERSION, isVersionInvocation } from "./version";
 
 // Tool results are private: they may contain a plain secret, so nothing from a
 // response is echoed to stderr. stdout stays the JSON-RPC channel.
 function log(msg: string) {
   console.error(`[muzzle-mcp] ${msg}`);
+}
+
+// `--version` prints the product version this binary was built with and exits,
+// before the state exists: no config read, no mTLS session, no stdin. It is the
+// only way to ask a compiled binary what it is — the repository-root
+// `version.txt` is not next to it.
+if (isVersionInvocation(process.argv.slice(2))) {
+  console.log(BUILD_VERSION);
+  process.exit(0);
 }
 
 // `--sudo-gate` is the installer, not the agent: it runs before the state (and
@@ -53,6 +63,8 @@ function getState() {
       serverCerts: config.serverCerts,
       log,
       identity: {
+        // The version this binary was built with (ATTEST `binaryVersion`).
+        binaryVersion: config.version,
         // Lazy posture: re-probed on every handshake, so a SIGHUP (grant-key
         // rotation, policy change) or a reconnect attests with fresh
         // `pinnedGrantKids`/`policyHash`. The spread satisfies the
@@ -78,8 +90,8 @@ function getState() {
 
 // Bootstrap: the WS session connects (and retries) in the background while
 // stdio stays free to answer initialize/tools immediately.
-const { session, tools } = getState();
-const handler = createMcpHandler({ tools, log });
+const { config, session, tools } = getState();
+const handler = createMcpHandler({ tools, log, version: config.version });
 
 // Concurrent tools/call tasks, awaited (with a grace period) on stdin EOF.
 const pendingCalls = new Set<Promise<void>>();

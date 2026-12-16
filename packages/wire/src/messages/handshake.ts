@@ -29,19 +29,15 @@ class ResumeRequestDto {
   token: string;
 }
 
+/**
+ * HELLO carries no protocol range: there is one product version and one wire
+ * revision (the frame header byte, see `version.ts`), so a peer never proposes
+ * a min/max and the Hub never negotiates. `capabilities` stays — it is the
+ * advertised ops method list, not a feature negotiation.
+ */
 @WireMessage({ maxBody: 8 * 1024 })
 export class Hello extends WireMessageBase {
   readonly type = MESSAGE_TYPE.HELLO;
-
-  @Max(0xffff)
-  @Min(1)
-  @IsInt()
-  min: number;
-
-  @Max(0xffff)
-  @Min(1)
-  @IsInt()
-  max: number;
 
   @IsString()
   tenant: string;
@@ -107,14 +103,16 @@ class WelcomeLimitsDto {
 
 export interface WelcomeLimits extends WelcomeLimitsDto {}
 
+/**
+ * WELCOME: the admission answer. It deliberately carries no `version` — `0.2.0`
+ * removed the old HELLO `min`/`max` + WELCOME `version` pair outright, a
+ * breaking wire change: every exclave is rebuilt and redeployed with the Hub,
+ * so there is nothing to negotiate. The frame header byte in `version.ts` is
+ * the only wire revision left.
+ */
 @WireMessage({ maxBody: 8 * 1024 })
 export class Welcome extends WireMessageBase {
   readonly type = MESSAGE_TYPE.WELCOME;
-
-  @Max(0xffff)
-  @Min(1)
-  @IsInt()
-  version: number;
 
   @IsString()
   sessionId: string;

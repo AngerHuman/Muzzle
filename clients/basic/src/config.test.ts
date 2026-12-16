@@ -18,6 +18,8 @@ const ENV_KEYS = [
   "EXCLAVE_ID",
   "MUZZLE_EMBED_EXCLAVE_ID",
   "MUZZLE_EXECD_SOCKET",
+  "MUZZLE_EMBED_VERSION",
+  "MUZZLE_VERSION",
 ] as const;
 
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -52,6 +54,7 @@ describe("getConfig", () => {
       ...CREDS,
       serverCerts: [CREDS.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      version: "unknown",
     });
   });
 
@@ -70,6 +73,7 @@ describe("getConfig", () => {
       ...CREDS,
       serverCerts: [CREDS.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      version: "unknown",
     });
   });
 
@@ -87,6 +91,7 @@ describe("getConfig", () => {
       ...CREDS,
       serverCerts: [CREDS.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      version: "unknown",
     });
   });
 
@@ -223,6 +228,40 @@ describe("getConfig execdSocketPath", () => {
     process.env.MUZZLE_EXECD_SOCKET = "   ";
     withBaseEnv();
     expect(getConfig().execdSocketPath).toBe("/run/muzzle/exec.sock");
+  });
+});
+
+describe("getConfig version", () => {
+  function withBaseEnv() {
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.SERVER_CERT = CREDS.serverCert;
+    delete process.env.MUZZLE_EMBED_VERSION;
+    delete process.env.MUZZLE_VERSION;
+  }
+
+  test("reads the build-embedded MUZZLE_EMBED_VERSION", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_VERSION = " 0.2.0 ";
+    expect(getConfig().version).toBe("0.2.0");
+  });
+
+  test("falls back to the plain MUZZLE_VERSION (the image env name) for local builds", () => {
+    withBaseEnv();
+    process.env.MUZZLE_VERSION = "0.2.0";
+    expect(getConfig().version).toBe("0.2.0");
+  });
+
+  test("an explicit input wins over the env", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_VERSION = "0.1.5";
+    expect(getConfig({ version: "0.3.0" }).version).toBe("0.3.0");
+  });
+
+  test("an unset version reads as unknown, never as an empty string", () => {
+    withBaseEnv();
+    expect(getConfig().version).toBe("unknown");
   });
 });
 

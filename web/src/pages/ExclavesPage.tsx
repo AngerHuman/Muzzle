@@ -212,6 +212,17 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
                 ? `Last seen ${formatRelative(exclave.lastSeenAt)}`
                 : "Never connected"}
             </span>
+            <span className="status-sub">
+              {exclave.binaryVersion ? `v${exclave.binaryVersion}` : "version unknown"}
+              {exclave.binaryVersionOutdated ? (
+                <span
+                  className="version-badge"
+                  title="This binary was built by an older Hub. It keeps working; rebuild the artifact to update it."
+                >
+                  outdated
+                </span>
+              ) : null}
+            </span>
             {(exclave.conflictCount ?? 0) > 0 ? (
               <span
                 className="conflict-badge"

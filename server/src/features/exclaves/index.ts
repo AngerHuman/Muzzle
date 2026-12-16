@@ -7,6 +7,7 @@ export {
   listExclaves,
   recordConflict,
   touchExclaveSeen,
+  updateExclaveBinaryVersion,
   updateExclavePosture,
 } from "./service";
 export type { BuildExclaveResponse, ExclavePresence, ExclaveRecord, PresenceSource } from "./types";

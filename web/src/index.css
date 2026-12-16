@@ -3512,6 +3512,22 @@ code {
   color: var(--muted);
 }
 
+/* The exclave's attested product version plus a soft "outdated" hint when the
+   binary is older than the Hub. Deliberately not a warning state: nothing is
+   wrong with the connection, the operator decides when to rebuild. */
+.version-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 0 6px;
+  border: 1px solid rgba(255, 189, 79, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 189, 79, 0.08);
+  color: #ffd08a;
+  font-size: 9.5px;
+  font-weight: 550;
+}
+
 .conflict-badge {
   display: inline-flex;
   align-items: center;

@@ -141,7 +141,6 @@ describe("createSudoOpsHandler describe", () => {
     const handler = createSudoOpsHandler(deps);
     const descriptor = handler.describe();
 
-    expect(descriptor.protocolVersion).toBe(1);
     expect(descriptor.capabilities).toEqual(["sudo.request", "sudo.status", "sudo.report"]);
     expect(descriptor.limits).toEqual({
       maxOpFrameBytes: Math.min(deps.config.opsFrameBytes, 131_072),

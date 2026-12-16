@@ -160,6 +160,7 @@ describe("exclave mTLS TCP channel (muzzle-tcp-v2)", () => {
         serverCert: built.credentials.serverCert,
         serverCerts: [built.credentials.serverCert],
         execdSocketPath: "/run/muzzle/exec.sock",
+        version: "0.2.0",
       },
       session,
     );

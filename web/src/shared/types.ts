@@ -165,6 +165,8 @@ export function isExclaveRecord(value: unknown): value is ExclaveRecord {
     optionalNumber("conflictCount") &&
     optionalStringOrNull("lastSeenAt") &&
     optionalStringOrNull("lastConflictAt") &&
+    optionalStringOrNull("binaryVersion") &&
+    optionalBoolean("binaryVersionOutdated") &&
     optionalStringOrNull("revokedAt")
   );
 }

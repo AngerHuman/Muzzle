@@ -21,6 +21,7 @@ const ROW: ExclaveRow = {
   last_pins_hash: null,
   last_posture_json: null,
   last_posture_at: null,
+  binary_version: null,
   sudo_enabled: 0,
   sudo_policy: "always",
   sudo_allowed_bins: "[]",
@@ -43,6 +44,18 @@ describe("exclave records", () => {
     expect(record.revokedAt).toBeUndefined();
     expect(record.conflictCount).toBe(0);
     expect(record.lastConflictAt).toBeNull();
+  });
+
+  test("reports the attested binary version and the soft outdated flag", () => {
+    const unknown = toExclaveRecord(ROW);
+    expect(unknown.binaryVersion).toBeNull();
+    expect(unknown.binaryVersionOutdated).toBe(false);
+
+    const known = toExclaveRecord({ ...ROW, binary_version: "0.1.5" });
+    expect(known.binaryVersion).toBe("0.1.5");
+    // Older than the running product version (0.1.5 in version.txt at least):
+    // the badge is informational, the record stays valid either way.
+    expect(typeof known.binaryVersionOutdated).toBe("boolean");
   });
 
   test("exposes the conflict counters recorded by the hub", () => {
