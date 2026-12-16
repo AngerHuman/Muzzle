@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!**/dist", "!**/*.db"]
+    "includes": ["**", "!**/dist", "!**/*.db", "!CHANGELOG.md"]
   },
   "formatter": {
     "enabled": true,
