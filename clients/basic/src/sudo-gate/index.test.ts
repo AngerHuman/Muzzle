@@ -87,6 +87,7 @@ const CONFIG: Config = {
   serverCert: "pin",
   serverCerts: ["pin"],
   execdSocketPath: "/run/muzzle/exec.sock",
+  version: "0.2.0",
 };
 
 function sha256(bytes: Uint8Array | string): string {

@@ -495,8 +495,6 @@ function waitForClose(ws: WebSocket, timeoutMs = 5_000): Promise<CloseEvent> {
 /** The full HELLO the bench client sends; the hub's `onHello` ignores the fields. */
 function makeHello(): WireMessage {
   return Hello.build({
-    min: 1,
-    max: 1,
     tenant: "bench",
     agentId: "contract-bench-agent",
     instanceId: crypto.randomUUID(),
@@ -643,11 +641,17 @@ async function rss(): Promise<number | null> {
 async function main(): Promise<Metrics> {
   await startServer({}, true);
 
-  await check("health is public", async () => {
+  await check("health is public and reports the product version", async () => {
     const response = await fetch(`${base}/api/health`);
     assert(response.ok, `status ${response.status}`);
-    const body = (await response.json()) as { ok?: boolean };
+    const body = (await response.json()) as { ok?: boolean; version?: unknown; commit?: unknown };
     assert(body.ok === true, "missing ok:true");
+    // The console reads both from here; `dev` is the working-tree commit.
+    assert(
+      typeof body.version === "string" && /^\d+\.\d+\.\d+/.test(body.version),
+      `version ${String(body.version)}`,
+    );
+    assert(typeof body.commit === "string" && body.commit.length > 0, "missing commit");
   });
 
   await check("unauthenticated exclaves -> 401", async () => {
@@ -1109,7 +1113,10 @@ async function main(): Promise<Metrics> {
     const ws = await exclaveConnect(exclave.exclaveId);
     await waitForOpen(ws);
     const welcome = await v2Handshake(ws);
-    assert(welcome.version === 1, `welcome.version ${String(welcome.version)}`);
+    // No protocol negotiation: the welcome answers limits and capabilities
+    // only (0.2.0 removed HELLO min/max and WELCOME version outright; the frame
+    // header byte carries the one wire revision).
+    assert(!("version" in welcome), `welcome still carries version ${String(welcome.version)}`);
     // envFor() pins MUZZLE_SESSION_HEARTBEAT_MS=1000, so the welcome carries
     // it back as `heartbeatMs`; the v2 limits are the wire-shaped ones (the
     // v1 `sessionStaleMs` has no welcome field — it rides the 4409 close as

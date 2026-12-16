@@ -13,9 +13,6 @@ import type { ServerConfig } from "./config";
 import { recentInWindow } from "./ratelimit";
 import { isRecord } from "./validation";
 
-/** The wire protocol version every ops handler advertises in `describe()`. */
-export const EXCLAVE_PROTOCOL_VERSION = 1;
-
 /** The slice of a live connection an ops handler is allowed to touch. */
 export interface OpsPeer {
   readonly identity: { readonly exclaveId: string };
@@ -42,9 +39,13 @@ export interface ExclaveOpsLimits {
   sessionStaleMs: number;
 }
 
-/** What the ops handler tells the hub to put in `welcome`. */
+/**
+ * What the ops handler tells the hub to put in `welcome`: the advertised
+ * capabilities and limits. There is no protocol version here — one product
+ * version covers every peer, and the wire frame header carries the only wire
+ * revision (see `docs/versioning.md`).
+ */
 export interface ExclaveOpsDescriptor {
-  protocolVersion: number;
   capabilities: readonly string[];
   limits: ExclaveOpsLimits;
 }
@@ -150,8 +151,8 @@ function sendComposeErr(
  * sees a single handler again:
  *
  * - `describe()` advertises the **union** of the handlers' capabilities;
- *   `protocolVersion` and `limits` come from the first handler (the composed
- *   features agree on the wire contract; the first one defines it).
+ *   `limits` come from the first handler (the composed features agree on the
+ *   wire contract; the first one defines it).
  * - `handle()` admits the frame the same way the vault handler does: **one
  *   shared sliding window** (`opsLimit / opsWindowMs` per exclave) runs
  *   **before admission and dispatch** — every frame, even a malformed one,
@@ -199,7 +200,6 @@ export function composeExclaveOps(
       const [first] = handlers;
       const base = first?.describe();
       return {
-        protocolVersion: base?.protocolVersion ?? EXCLAVE_PROTOCOL_VERSION,
         capabilities: [...capabilities],
         limits: base?.limits ?? buildOpsLimits(config),
       };

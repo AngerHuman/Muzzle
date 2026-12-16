@@ -4,6 +4,7 @@ import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import { randomHex, sha256Hex } from "../../core/crypto";
 import { parseExclaveSudoState } from "../../core/sudo-state";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS, generateSelfSignedCert } from "../../core/tls";
+import { isBinaryVersionOutdated } from "../../core/version";
 import {
   getExclaveRow,
   latestHeartbeatFor,
@@ -112,6 +113,10 @@ export function toExclaveRecord(
     lastSeenAt: presence.lastSeenAt ?? fallbackLastSeen,
     conflictCount: row.conflict_count,
     lastConflictAt: row.last_conflict_at,
+    // Software telemetry: the attested binary version and whether it lags this
+    // Hub. Both are display-only — a mismatch never closes a connection.
+    binaryVersion: row.binary_version,
+    binaryVersionOutdated: isBinaryVersionOutdated(row.binary_version),
     ...(sudo !== null && isExclaveSudoState(sudo) ? { sudo } : {}),
   };
 }
@@ -154,5 +159,6 @@ export {
   recordConflict,
   revokeExclave,
   touchExclaveSeen,
+  updateExclaveBinaryVersion,
   updateExclavePosture,
 } from "./repository";

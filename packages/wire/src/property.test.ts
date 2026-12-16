@@ -43,13 +43,10 @@ const arbFiniteNonNegative = fc
   .map((value) => (Object.is(value, -0) ? 0 : value));
 const arbU32 = fc.integer({ min: 0, max: 0xffffffff });
 const arbPositiveU32 = fc.integer({ min: 1, max: 0xffffffff });
-const arbU16 = fc.integer({ min: 1, max: 0xffff });
 
 const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
   HELLO: fc.record({
     type: fc.constant(MESSAGE_TYPE.HELLO),
-    min: arbU16,
-    max: arbU16,
     tenant: arbString,
     agentId: arbString,
     instanceId: arbString,
@@ -61,7 +58,6 @@ const arbByName: Record<string, fc.Arbitrary<WireMessage>> = {
   }),
   WELCOME: fc.record({
     type: fc.constant(MESSAGE_TYPE.WELCOME),
-    version: arbU16,
     sessionId: arbString,
     serverNonce: arbString,
     heartbeatMs: arbPositiveU32,

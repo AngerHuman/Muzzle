@@ -71,6 +71,10 @@ export interface SessionResponse {
 export interface HealthResponse {
   ok: true;
   mock: boolean;
+  /** Product version of the Hub this console talks to (the root `version.txt`). */
+  version: string;
+  /** Commit the Hub runs from; `dev` for a working tree, the image SHA otherwise. */
+  commit: string;
 }
 
 export function fetchHealth(): Promise<HealthResponse> {

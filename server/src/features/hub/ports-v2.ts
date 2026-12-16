@@ -37,6 +37,7 @@ import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
 import type { OpOutcome } from "../../core/ops";
+import { PRODUCT_VERSION_RE } from "../../core/version";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
@@ -44,6 +45,7 @@ import {
   recordConflict,
   SHA256_HEX_RE,
   touchExclaveSeen,
+  updateExclaveBinaryVersion,
   updateExclavePosture,
 } from "../exclaves";
 import { insertOpLog } from "../logs";
@@ -71,6 +73,9 @@ export interface HubPortsV2Deps {
 
 /** Cap on the persisted `Attest.posture` JSON (the wire `Attest` frame caps at 16 KiB). */
 const MAX_POSTURE_BYTES = 8 * 1024;
+
+/** Cap on the persisted `Attest.binaryVersion`; a SemVer never needs more. */
+const MAX_BINARY_VERSION_LENGTH = 64;
 
 /** True for non-null, non-array objects: the posture frame is a plain JSON object. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -314,7 +319,6 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       return {
         ok: true as const,
         welcome: Welcome.build({
-          version: descriptor.protocolVersion,
           sessionId,
           serverNonce: crypto.randomUUID(),
           heartbeatMs: config.heartbeatIntervalMs,
@@ -363,6 +367,26 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
               `(cap ${MAX_POSTURE_BYTES}); dropped without breaking the handshake`,
           );
         }
+      }
+
+      // The product version the binary was built with (`Attest.binaryVersion`).
+      // Stored as software telemetry, never as a gate: a missing, malformed or
+      // oversized value is reported and ignored (the previous one stays), and a
+      // version older than this Hub only earns a soft badge in the console.
+      // Mismatches must never break the handshake or the connection.
+      const binaryVersion = attest.binaryVersion.trim();
+      if (binaryVersion.length > MAX_BINARY_VERSION_LENGTH) {
+        console.warn(
+          `[muzzle-server] attest binaryVersion for exclave ${exclaveId} is ` +
+            `${binaryVersion.length} characters (cap ${MAX_BINARY_VERSION_LENGTH}); ignored`,
+        );
+      } else if (binaryVersion.length > 0 && !PRODUCT_VERSION_RE.test(binaryVersion)) {
+        console.warn(
+          `[muzzle-server] attest binaryVersion for exclave ${exclaveId} is not a SemVer ` +
+            `(${JSON.stringify(binaryVersion)}); ignored`,
+        );
+      } else if (binaryVersion.length > 0) {
+        updateExclaveBinaryVersion(db, exclaveId, binaryVersion);
       }
 
       return {

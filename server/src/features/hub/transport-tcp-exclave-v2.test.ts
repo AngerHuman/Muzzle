@@ -38,7 +38,6 @@ import { ExclaveTcpTransport, type ExclaveTcpTransportDeps } from "./transport-t
  */
 const FAKE_OPS: ExclaveOpsHandler = {
   describe: () => ({
-    protocolVersion: 1,
     capabilities: [],
     limits: {
       maxOpFrameBytes: 131_072,
@@ -283,8 +282,6 @@ function tlsConnect(
 function makeHello(): WireMessage {
   return {
     type: MESSAGE_TYPE.HELLO,
-    min: 1,
-    max: 1,
     tenant: "test-tenant",
     agentId: "agent-1",
     instanceId: "instance-1",

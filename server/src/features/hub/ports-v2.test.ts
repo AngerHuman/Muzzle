@@ -26,6 +26,7 @@ import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import { composeExclaveOps } from "../../core/ops";
+import { PRODUCT_VERSION } from "../../core/version";
 import { Auth } from "../auth";
 import { createVaultOpsHandler } from "../vault";
 import type { AdminChannel, ExclaveOpsHandler } from "./ports";
@@ -152,6 +153,7 @@ interface ExclaveRowLite {
   last_pins_hash: string | null;
   last_posture_json: string | null;
   last_posture_at: string | null;
+  binary_version: string | null;
   conflict_count: number;
 }
 
@@ -161,7 +163,7 @@ function getExclaveRow(db: Database, id: string): ExclaveRowLite | undefined {
     (db
       .query(
         `SELECT last_seen_at, last_pins_hash, last_posture_json, last_posture_at,
-                conflict_count
+                binary_version, conflict_count
          FROM exclaves WHERE id = ?`,
       )
       .get(id) as ExclaveRowLite | null) ?? undefined
@@ -223,8 +225,6 @@ function seedExclave(db: Database, id: string, fingerprint: string, revoked = fa
 function makeHello(): Hello {
   return {
     type: MESSAGE_TYPE.HELLO,
-    min: 1,
-    max: 4,
     tenant: "t",
     agentId: "agent",
     instanceId: "instance",
@@ -237,7 +237,9 @@ function makeHello(): Hello {
 }
 
 function makeAttest(pins: string[]): Attest {
-  return { type: MESSAGE_TYPE.ATTEST, pins, posture: {}, binaryVersion: "1.0.0" };
+  // The version the Hub would embed: a peer built by this Hub attests its own
+  // product version, so a hardcoded one here would age into a false mismatch.
+  return { type: MESSAGE_TYPE.ATTEST, pins, posture: {}, binaryVersion: PRODUCT_VERSION };
 }
 
 /** The `PeerIdentity` the kernel hands the notify port for an accepted socket. */
@@ -333,7 +335,9 @@ describe("onHello", () => {
 
     const welcome = decision.welcome;
     expect(welcome.type).toBe(MESSAGE_TYPE.WELCOME);
-    expect(welcome.version).toBe(rig.ops.describe().protocolVersion);
+    // No protocol version in the frame: HELLO has no `min`/`max` and WELCOME no
+    // `version` (0.2.0 breaking wire change; the fleet is rebuilt with the Hub).
+    expect(Object.hasOwn(welcome, "version")).toBe(false);
     expect(welcome.heartbeatMs).toBe(rig.config.heartbeatIntervalMs);
     expect(welcome.ackEvery).toBe(1);
     expect(welcome.trustEpoch).toBe(0);
@@ -499,6 +503,113 @@ describe("onAttest", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("posture");
   });
+
+  // -------------------------------------------------------------------------
+  // Attest.binaryVersion persistence (software telemetry, never a gate)
+  // -------------------------------------------------------------------------
+
+  test("persists a valid binaryVersion as binary_version", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const decision = await rig.ports.authPort.onAttest("ex_1", {
+      ...makeAttest([FP_A]),
+      binaryVersion: "0.1.5",
+    });
+
+    // A version is telemetry: the handshake always completes with READY.
+    expect(decision.ok).toBe(true);
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe("0.1.5");
+  });
+
+  test("a newer or older version is stored, never a reason to refuse", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    for (const version of ["99.0.0", "0.0.1", "1.0.0-rc.1"]) {
+      const decision = await rig.ports.authPort.onAttest("ex_1", {
+        ...makeAttest([FP_A]),
+        binaryVersion: version,
+      });
+      expect(decision.ok).toBe(true);
+      expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe(version);
+    }
+  });
+
+  test("a malformed binaryVersion warns and leaves the previous value", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    await rig.ports.authPort.onAttest("ex_1", {
+      ...makeAttest([FP_A]),
+      binaryVersion: "0.1.5",
+    });
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => {
+      warnings.push(String(message));
+    };
+    let decision: Awaited<ReturnType<HubAuthPort["onAttest"]>>;
+    try {
+      decision = await rig.ports.authPort.onAttest("ex_1", {
+        ...makeAttest([FP_A]),
+        binaryVersion: "not-a-version",
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    expect(decision.ok).toBe(true);
+    // The previous, valid version survives: a bad frame must not erase telemetry.
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBe("0.1.5");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("binaryVersion");
+  });
+
+  test("an oversized binaryVersion warns and is ignored", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => {
+      warnings.push(String(message));
+    };
+    let decision: Awaited<ReturnType<HubAuthPort["onAttest"]>>;
+    try {
+      decision = await rig.ports.authPort.onAttest("ex_1", {
+        ...makeAttest([FP_A]),
+        binaryVersion: `1.0.0+${"x".repeat(80)}`,
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    expect(decision.ok).toBe(true);
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBeNull();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("characters");
+  });
+
+  test("an empty binaryVersion is simply not recorded", async () => {
+    const rig = makeRig();
+    seedExclave(rig.db, "ex_1", FP_A);
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => {
+      warnings.push(String(message));
+    };
+    try {
+      await rig.ports.authPort.onAttest("ex_1", { ...makeAttest([FP_A]), binaryVersion: "   " });
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    expect(getExclaveRow(rig.db, "ex_1")?.binary_version).toBeNull();
+    expect(warnings).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -636,7 +747,6 @@ describe("opsPort.onOp", () => {
     const seen: Array<Record<string, unknown>> = [];
     const capturing: ExclaveOpsHandler = {
       describe: () => ({
-        protocolVersion: 1,
         capabilities: [],
         limits: {
           maxOpFrameBytes: 131_072,

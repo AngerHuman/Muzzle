@@ -41,9 +41,11 @@ afterEach(() => {
 
 describe("request()", () => {
   test("sends credentials and JSON content-type, parses the body", async () => {
-    const calls = mockFetch(() => Response.json({ ok: true, mock: false }));
+    const calls = mockFetch(() =>
+      Response.json({ ok: true, mock: false, version: "0.2.0", commit: "abc1234" }),
+    );
     const health = await fetchHealth();
-    expect(health).toEqual({ ok: true, mock: false });
+    expect(health).toEqual({ ok: true, mock: false, version: "0.2.0", commit: "abc1234" });
     expect(calls[0]?.url).toBe("/api/health");
     expect(calls[0]?.init?.credentials).toBe("include");
   });

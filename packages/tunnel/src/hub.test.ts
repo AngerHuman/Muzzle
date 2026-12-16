@@ -65,8 +65,6 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 2000
 function makeHello(): Hello {
   return {
     type: MESSAGE_TYPE.HELLO,
-    min: 1,
-    max: 1,
     tenant: "tenant-1",
     agentId: "agent-1",
     instanceId: "instance-1",
@@ -81,7 +79,6 @@ function makeHello(): Hello {
 function makeWelcome(limits?: Partial<Welcome["limits"]>): Welcome {
   const welcome: Welcome = {
     type: MESSAGE_TYPE.WELCOME,
-    version: 1,
     sessionId: "session-1",
     serverNonce: "server-nonce",
     heartbeatMs: 15_000,

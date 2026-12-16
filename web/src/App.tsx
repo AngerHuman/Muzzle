@@ -4,6 +4,7 @@ import {
   logout as apiLogout,
   fetchHealth,
   fetchSession,
+  type HealthResponse,
   UNAUTHORIZED_EVENT,
 } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -37,7 +38,7 @@ export function App() {
   const [auth, setAuth] = useState<AuthState>({ status: "checking" });
   const [route, setRoute] = useState<Route>(readRoute);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [mockApi, setMockApi] = useState(false);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastId = useRef(0);
   /** Auto-dismiss timers by toast id, so a dismissal cancels its own timer. */
@@ -108,24 +109,25 @@ export function App() {
     };
   }, []);
 
-  // The mock badge is a health fact, not a constant: a real server reports
-  // `mock: false` and the pill/card stay hidden.
+  // Health is public, so it is probed before sign-in too. It answers two
+  // questions the bundle cannot: whether builds are faked (`mock`) and which
+  // product version is actually running — the console shows the Hub's version,
+  // never a hardcoded one, so a release needs no console rebuild.
   useEffect(() => {
-    if (auth.status !== "authenticated") return;
-
     let cancelled = false;
     fetchHealth()
-      .then((health) => {
-        if (!cancelled) setMockApi(health.mock);
+      .then((next) => {
+        if (!cancelled) setHealth(next);
       })
       .catch(() => {
-        if (!cancelled) setMockApi(false);
+        // No answer: no version and no mock badge, which is the honest state.
+        if (!cancelled) setHealth(null);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [auth.status]);
+  }, []);
 
   useEffect(() => {
     const onPopState = () => setRoute(readRoute());
@@ -213,10 +215,13 @@ export function App() {
     );
   }
 
+  const mockApi = health?.mock ?? false;
+
   if (auth.status === "anonymous") {
     return (
       <>
         <LoginPage
+          version={health?.version ?? null}
           onAuthenticated={(user) => {
             // Switch the route in the same batch as the auth state: otherwise
             // the first authenticated render still has route === "/login",
@@ -244,6 +249,8 @@ export function App() {
           path={shellRoute}
           user={auth.user}
           mockApi={mockApi}
+          version={health?.version ?? null}
+          commit={health?.commit ?? null}
           menuOpen={menuOpen}
           onNavigate={(path) => navigate(toAppRoute(path))}
           onLogout={() => void handleLogout()}

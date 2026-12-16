@@ -100,7 +100,7 @@ The pages call the real server API (`src/api.ts`):
 
 | Method         | Path                                                    | Description                                                                                                         |
 | -------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| GET            | `/api/health`                                           | Public health probe                                                                                                 |
+| GET            | `/api/health`                                           | Public health probe; the console reads `version`/`commit` from it, never from the bundle                            |
 | GET            | `/api/auth/session`                                     | Current session (`401` when signed out)                                                                             |
 | POST           | `/api/auth/pair/redeem`                                 | Pairing code → `muzzle_session` cookie (login)                                                                      |
 | POST           | `/api/auth/logout`                                      | Revokes the session and clears the cookie                                                                           |

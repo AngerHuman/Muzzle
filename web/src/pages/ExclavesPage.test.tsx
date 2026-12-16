@@ -174,6 +174,54 @@ describe("ExclavesPage", () => {
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
   });
 
+  test("shows the attested binary version and a soft outdated badge", async () => {
+    mockFetch({
+      "/api/exclaves": [
+        exclave({
+          id: "ex_old",
+          name: "old",
+          binaryVersion: "0.0.1",
+          binaryVersionOutdated: true,
+        }),
+        exclave({ id: "ex_new", name: "new" }),
+      ],
+    });
+    installStubWebSocket();
+
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
+    await tick();
+    openAndSnapshot(
+      exclave({
+        id: "ex_old",
+        name: "old",
+        binaryVersion: "0.0.1",
+        binaryVersionOutdated: true,
+      }),
+      exclave({ id: "ex_new", name: "new" }),
+    );
+
+    // One badge, on the older binary only; the current one still shows its version.
+    const badges = container.querySelectorAll(".version-badge");
+    expect(badges).toHaveLength(1);
+    expect(badges[0]?.textContent).toBe("outdated");
+    expect(container.textContent).toContain("v0.0.1");
+    expect(container.textContent).toContain("v0.1.5");
+    // Informational, never a warning state: the row is still connected.
+    expect(pillTexts(container)).toContain("Connected");
+  });
+
+  test("a record without an attested version reads as unknown, with no badge", async () => {
+    mockFetch({ "/api/exclaves": [exclave({ binaryVersion: null })] });
+    installStubWebSocket();
+
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
+    await tick();
+    openAndSnapshot(exclave({ binaryVersion: null }));
+
+    expect(container.textContent).toContain("version unknown");
+    expect(container.querySelector(".version-badge")).toBeNull();
+  });
+
   test("clicking a row opens the detail dialog with session history", async () => {
     mockFetch({ "/api/exclaves": [exclave()], "/api/exclaves/ex_1/sessions": SESSIONS });
     installStubWebSocket();

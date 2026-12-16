@@ -9,6 +9,7 @@ import {
 } from "@muzzle/tunnel/exclave";
 import type { Ready, Welcome } from "@muzzle/wire";
 import { Attest, Hello } from "@muzzle/wire";
+import { BUILD_VERSION } from "../version";
 import {
   caBundle,
   clientCertCn,
@@ -42,12 +43,6 @@ import type {
 /** Default for the `welcomeTimeoutMs` attempt deadline (see `ExclaveSessionOptions`). */
 export const DEFAULT_WELCOME_TIMEOUT_MS = 15_000;
 
-/** The binary version reported in ATTEST; the MCP serverInfo advertises the same. */
-export const BINARY_VERSION = "1.0.0";
-
-/** HELLO min/max: the ops protocol the client speaks (`welcome.version` is 1). */
-const HELLO_MIN_PROTOCOL = 1;
-const HELLO_MAX_PROTOCOL = 1;
 /** HELLO tenant default; the hub ignores it today. */
 const DEFAULT_TENANT = "default";
 /** HELLO agentId fallback when the client certificate carries no CN. */
@@ -67,7 +62,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
 
   let state: ExclaveSessionState = "connecting";
   let sessionId: string | null = null;
-  let protocolVersion: number | null = null;
   let capabilities: string[] = [];
   let limits: ExclaveLimits = { ...DEFAULT_LIMITS };
   let stopRequested = false;
@@ -117,7 +111,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   const bootId = identity.bootId ?? crypto.randomUUID();
   const agentId = identity.agentId ?? clientCertCn(options.clientCert) ?? FALLBACK_AGENT_ID;
   const tenant = identity.tenant ?? DEFAULT_TENANT;
-  const binaryVersion = identity.binaryVersion ?? BINARY_VERSION;
+  // The product version this binary was built with; the MCP `serverInfo`
+  // advertises the same value (see `version.ts`).
+  const binaryVersion = identity.binaryVersion ?? BUILD_VERSION;
   const helloCapabilities = identity.capabilities ?? [];
   const posture = identity.posture ?? {};
   const inventory = identity.inventory;
@@ -182,8 +178,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     reconnect: policy,
     buildHello: () =>
       Hello.build({
-        min: HELLO_MIN_PROTOCOL,
-        max: HELLO_MAX_PROTOCOL,
         tenant,
         agentId,
         instanceId,
@@ -238,7 +232,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
 
       onWelcome(welcome: Welcome): void {
         sessionId = welcome.sessionId;
-        protocolVersion = welcome.version;
         capabilities = [...welcome.capabilities];
         limits = parseLimits(welcome.limits);
         sawServerBytes = true;
@@ -306,7 +299,6 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
     state: () => state,
     sessionId: () => sessionId,
     isReady: () => state === "ready",
-    protocolVersion: () => protocolVersion,
     capabilities: () => [...capabilities],
     limits: () => ({ ...limits }),
 

@@ -209,7 +209,6 @@ export class SessionLifecycle {
         heartbeatIntervalMs: this.config.heartbeatIntervalMs,
         ...(descriptor
           ? {
-              protocolVersion: descriptor.protocolVersion,
               limits: descriptor.limits,
               capabilities: [...descriptor.capabilities],
             }
