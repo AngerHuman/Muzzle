@@ -263,6 +263,18 @@ describe("getConfig version", () => {
     withBaseEnv();
     expect(getConfig().version).toBe("unknown");
   });
+
+  test("a value that is not a product SemVer reads as unknown, not as given", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_VERSION = "v0.2.0";
+    expect(getConfig().version).toBe("unknown");
+  });
+
+  test("an explicit invalid input reads as unknown instead of winning", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_VERSION = "0.1.5";
+    expect(getConfig({ version: "not-a-version" }).version).toBe("unknown");
+  });
 });
 
 describe("inspectServerCertsEnv", () => {

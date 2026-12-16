@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PRODUCT_VERSION_RE as SHARED_PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import {
   buildCommit,
   compareSemver,
@@ -85,11 +86,28 @@ describe("version.txt", () => {
   });
 
   test("rejects anything that is not one SemVer", () => {
-    for (const raw of ["", "0.2", "v0.2.0", "0.2.0.1", "latest", "0.2.0\n0.2.1", "01.2.3"]) {
+    for (const raw of [
+      "",
+      "0.2",
+      "v0.2.0",
+      "0.2.0.1",
+      "latest",
+      "0.2.0\n0.2.1",
+      "01.2.3",
+      // Longer than any product version may be (see MAX_PRODUCT_VERSION_LENGTH).
+      `1.0.0+${"x".repeat(80)}`,
+    ]) {
       expect(() => parseProductVersion(raw)).toThrow("expected a SemVer");
     }
     expect(parseProductVersion("  0.2.0  ")).toBe("0.2.0");
     expect(parseProductVersion("0.2.0-rc.1+build.7")).toBe("0.2.0-rc.1+build.7");
+  });
+
+  test("validates against the shared product-version vocabulary pattern", () => {
+    // One pattern for `version.txt`, `/api/health` and `Attest.binaryVersion`:
+    // the server keeps no private copy that could accept a version the rest of
+    // the product rejects.
+    expect(PRODUCT_VERSION_RE).toBe(SHARED_PRODUCT_VERSION_RE);
   });
 
   test("readProductVersion names the file it could not parse", () => {
@@ -105,6 +123,14 @@ describe("buildCommit", () => {
   test("falls back to dev outside an image", () => {
     expect(buildCommit({})).toBe("dev");
     expect(buildCommit({ MUZZLE_COMMIT: "   " })).toBe("dev");
+  });
+
+  test("a value that is not a commit reference reads as dev, never as given", () => {
+    expect(buildCommit({ MUZZLE_COMMIT: "not a commit" })).toBe("dev");
+    expect(buildCommit({ MUZZLE_COMMIT: "a".repeat(65) })).toBe("dev");
+    // The image's own default and a release tag both pass through untouched.
+    expect(buildCommit({ MUZZLE_COMMIT: "unknown" })).toBe("unknown");
+    expect(buildCommit({ MUZZLE_COMMIT: "v0.2.0" })).toBe("v0.2.0");
   });
 });
 

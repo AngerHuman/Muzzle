@@ -175,6 +175,11 @@ connection and never changes a response.
   from `/api/health`, the exclave from `clients/basic/src/version.ts`, the Hub
   and its tests from `server/src/core/version.ts`.
 - Never add a `version` field to a private workspace `package.json`.
+- Validate a version, never parse it by hand: `PRODUCT_VERSION_RE` and
+  `MAX_PRODUCT_VERSION_LENGTH` live in `@muzzle/protocol/vocabulary`, and every
+  reader (`version.txt`, `/api/health`, the embedded exclave version, an
+  attested `binaryVersion`) goes through a `@muzzle/validator` DTO built from
+  them, so an added rule lands on the producer and the consumers at once.
 - Change the protocol shape (not the version) when a frame changes: the wire is
   evolved in lockstep with the binary the Hub builds, and `PROTOCOL_VERSION`
   only tracks the frame layout.
