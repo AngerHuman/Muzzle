@@ -15,8 +15,6 @@ import { codeOf, entryOf } from "./test-helpers";
 
 const hello: WireMessage = {
   type: MESSAGE_TYPE.HELLO,
-  min: 2,
-  max: 2,
   tenant: "t",
   agentId: "a",
   instanceId: "i",

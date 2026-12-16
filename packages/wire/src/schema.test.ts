@@ -2,11 +2,14 @@ import { describe, expect, test } from "bun:test";
 import {
   type Bye,
   decodeFrame,
+  encodeWireMessage,
+  HEADER_BYTES,
   type Hello,
   isWireCloseCode,
   MESSAGE_TYPE,
   type MessageEntry,
   type OpResult,
+  Welcome,
   WIRE_CLOSE_CODES,
   WIRE_CLOSE_REASON_MAX_BYTES,
   type WireCloseCode,
@@ -178,17 +181,60 @@ describe("numeric field ranges", () => {
   });
 });
 
+describe("WELCOME carries no protocol version", () => {
+  /** The body bytes the Hub puts on the wire for one WELCOME. */
+  function hubWelcomeBody(extra: Record<string, unknown> = {}): string {
+    const fields = {
+      ...extra,
+      sessionId: "s",
+      serverNonce: "sn",
+      heartbeatMs: 1,
+      ackEvery: 1,
+      trustEpoch: 0,
+      resume: false,
+      limits: {
+        maxBody: 1,
+        maxInflight: 1,
+        opsPerWindow: 1,
+        windowMs: 1,
+        sendWindowBytes: 0,
+        eventWindow: 0,
+      },
+      capabilities: [],
+      serverTime: "now",
+    };
+    const frame = encodeWireMessage(Welcome.build(fields));
+    return new TextDecoder().decode(frame.subarray(HEADER_BYTES));
+  }
+
+  test("the frame the Hub builds has no version field at all", () => {
+    const body = hubWelcomeBody();
+    expect(JSON.parse(body)).not.toHaveProperty("version");
+    expect((decodeBody(welcomeEntry, body) as Welcome).sessionId).toBe("s");
+  });
+
+  test("a stray version from a pre-0.2 peer is stripped, not rejected", () => {
+    // Old exclaves are rebuilt with the Hub (0.2.0 is a breaking wire change),
+    // so this is not a compatibility promise — it is the codec's standing
+    // policy for unknown keys, which keeps a rolling deploy from turning one
+    // stale peer into a 1002 on top of the handshake itself.
+    const decoded = decodeBody(welcomeEntry, hubWelcomeBody({ version: 1 })) as Welcome;
+    expect(decoded.sessionId).toBe("s");
+    expect(Object.hasOwn(decoded, "version")).toBe(false);
+  });
+});
+
 describe("bad_schema carries the path and the rule", () => {
   function welcomeBody(limits: string): string {
     return (
-      `{"version":2,"sessionId":"s","serverNonce":"sn","heartbeatMs":1,"ackEvery":1,` +
+      `{"sessionId":"s","serverNonce":"sn","heartbeatMs":1,"ackEvery":1,` +
       `"trustEpoch":0,"resume":false,"limits":${limits},"capabilities":[],"serverTime":"now"}`
     );
   }
 
   function helloBody(capabilities: string): string {
     return (
-      '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n",' +
+      '{"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n",' +
       `"resume":null,"capabilities":${capabilities},"clientTime":"now"}`
     );
   }
@@ -253,7 +299,7 @@ describe("bad_schema carries the path and the rule", () => {
     expect(
       issueOf(
         helloEntry,
-        '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":{"token":1},"capabilities":[],"clientTime":"now"}',
+        '{"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":{"token":1},"capabilities":[],"clientTime":"now"}',
       ),
     ).toMatchObject({ path: "resume.token", code: "isString" });
   });
@@ -288,14 +334,18 @@ describe("bad_schema carries the path and the rule", () => {
   });
 
   test("unknown fields are stripped, not rejected", () => {
+    // `min`/`max` are the removed HELLO protocol range: 0.2.0 dropped the
+    // min/max + WELCOME `version` pair outright as a breaking wire change, and
+    // old exclaves are not kept compatible — they are rebuilt and redeployed
+    // with the Hub. They are unknown fields to this codec now, so a peer that
+    // still sends them has them stripped rather than rejected.
     const hello = decodeBody(
       helloEntry,
       '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":null,"capabilities":[],"clientTime":"now","futureField":{"x":1}}',
     ) as Hello;
     expect(Object.hasOwn(hello, "futureField")).toBe(false);
+    expect(Object.hasOwn(hello, "min")).toBe(false);
     expect(hello).toEqual({
-      min: 2,
-      max: 2,
       tenant: "t",
       agentId: "a",
       instanceId: "i",
@@ -311,7 +361,7 @@ describe("bad_schema carries the path and the rule", () => {
     expect(
       decodeBody(
         helloEntry,
-        '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":{"token":"tok","extra":1},"capabilities":[],"clientTime":"now","type":"op"}',
+        '{"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":{"token":"tok","extra":1},"capabilities":[],"clientTime":"now","type":"op"}',
       ),
     ).toMatchObject({ type: MESSAGE_TYPE.HELLO, resume: { token: "tok" } });
   });

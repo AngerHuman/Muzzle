@@ -17,6 +17,8 @@ export function Sidebar({
   path,
   user,
   mockApi,
+  version,
+  commit,
   menuOpen,
   onNavigate,
   onLogout,
@@ -25,6 +27,10 @@ export function Sidebar({
   path: string;
   user: SessionUser;
   mockApi: boolean;
+  /** Product version reported by `/api/health`; `null` until the probe answers. */
+  version: string | null;
+  /** Commit reported by `/api/health`; shown as the version's tooltip. */
+  commit: string | null;
   menuOpen: boolean;
   onNavigate: (path: string) => void;
   onLogout: () => void;
@@ -121,7 +127,11 @@ export function Sidebar({
           </div>
 
           <div className="sidebar__version">
-            <span>Muzzle v0.1.0</span>
+            {/* The version comes from the Hub, not from the bundle: a bumped
+                product version never needs a console rebuild to show. */}
+            <span title={commit ? `commit ${commit}` : undefined}>
+              {version ? `Muzzle v${version}` : "Muzzle"}
+            </span>
             <span>Zero-exposure gateway</span>
           </div>
         </div>

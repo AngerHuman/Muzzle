@@ -117,7 +117,6 @@ function closeWith(
 function makeWelcome(handshake: number, options: FakeHubOptions): WireMessage {
   return {
     type: MESSAGE_TYPE.WELCOME,
-    version: 1,
     sessionId: `sess-${handshake}`,
     serverNonce: crypto.randomUUID(),
     heartbeatMs: 5_000,
@@ -221,7 +220,6 @@ function startFakeHub(options: FakeHubOptions = {}): FakeHub {
                     { type: MESSAGE_TYPE.WELCOME },
                     Buffer.from(
                       JSON.stringify({
-                        version: 1,
                         sessionId: 42,
                         serverNonce: "n",
                         heartbeatMs: 5_000,
@@ -1016,6 +1014,7 @@ describe("TcpApi over the exclave session", () => {
         serverCerts: [SERVER_CERT.certPem],
         exclaveId: "ex_test",
         execdSocketPath: "/run/muzzle/exec.sock",
+        version: "0.2.0",
       },
       session,
       options,
@@ -1159,12 +1158,12 @@ describe("TcpApi over the exclave session", () => {
     await expect(pending).rejects.toThrow("muzzle: exclave session lost (close 1006)");
   });
 
-  test("a v2 welcome always carries the ops protocol version", async () => {
+  test("a v2 welcome admits the session without a protocol version", async () => {
     const hub = startFakeHub();
     const { api, session } = createApi(hub);
     await waitFor(() => session.isReady());
 
-    expect(session.protocolVersion()).toBe(1);
+    expect(session.capabilities()).toContain("secrets.get");
     expect(await api.get("my_token")).toBe("fake-secret-value");
   });
 

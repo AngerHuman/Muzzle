@@ -1,9 +1,30 @@
 name: Docker
 
+# Two entry points, one image build:
+#
+# - `push` — every commit on `main` and every hand-pushed `v*` tag. A branch
+#   push yields `main` + `sha-*` (no `latest`); a tag push yields the semver
+#   tags AND validates that the tag's version equals `version.txt`.
+# - `workflow_call` — the release workflow (`.github/workflows/release-please.yml`)
+#   calls this after release-please created the GitHub release, which is the
+#   only way to build the release image without a PAT: a tag pushed by
+#   release-please with `GITHUB_TOKEN` does not start another workflow, so the
+#   call is a direct job dependency instead of a cascaded tag event.
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      version:
+        description: Released product version (`X.Y.Z`), from version.txt.
+        required: true
+        type: string
+      ref:
+        description: Git ref to build (the release tag, e.g. `refs/tags/v0.2.0`).
+        required: false
+        type: string
+        default: ""
 
 env:
   # GHCR namespace must be the repo owner (user AngerHuman); GITHUB_TOKEN can
@@ -20,6 +41,50 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      # One version per image, and `version.txt` is the only source of truth:
+      # a tag that disagrees with the file fails here instead of publishing an
+      # image whose `/api/health` would report a different version.
+      - name: Resolve product version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          file_version="$(tr -d '[:space:]' < version.txt)"
+          if [ -z "${file_version}" ]; then
+            echo "::error::version.txt is empty"
+            exit 1
+          fi
+
+          # Only a `v*` tag names a release version; any other tag (a tooling
+          # tag, a branch name that happens to look like a version) is built
+          # like a branch push and publishes no semver tag.
+          version="${INPUT_VERSION}"
+          if [ -z "${version}" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            case "${GITHUB_REF_NAME}" in
+              v*) version="${GITHUB_REF_NAME#v}" ;;
+            esac
+          fi
+
+          # A release build (called from the release workflow, or a pushed
+          # `v*` tag) must agree with version.txt; a `main` build just takes
+          # the file's value and publishes no semver tag.
+          release=false
+          if [ -n "${version}" ]; then
+            if [ "${version}" != "${file_version}" ]; then
+              echo "::error::version ${version} does not match version.txt (${file_version})"
+              exit 1
+            fi
+            release=true
+          else
+            version="${file_version}"
+          fi
+
+          echo "value=${version}" >> "${GITHUB_OUTPUT}"
+          echo "release=${release}" >> "${GITHUB_OUTPUT}"
 
       - uses: docker/setup-qemu-action@v3
 
@@ -32,15 +97,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # `latest` only on a release, so a `main` push can never move the tag
+      # that users are told to pull. `0.2.0` and `0.2` come from the resolved
+      # version, and only for a release.
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          flavor: |
+            latest=${{ steps.version.outputs.release }}
           tags: |
-            type=semver,pattern={{version}}
-            type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.value }},enable=${{ steps.version.outputs.release }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.value }},enable=${{ steps.version.outputs.release }}
+            type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' && steps.version.outputs.release == 'false' }}
+            type=sha,enable=${{ steps.version.outputs.release == 'false' }}
 
       # Multi-stage Dockerfile at the repo root: the web stage builds the
       # console into web/dist, the runtime stage bundles it into the image.
@@ -51,6 +122,14 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            org.opencontainers.image.title=Muzzle
+            org.opencontainers.image.description=Self-hosted secrets gateway for AI agents
+            org.opencontainers.image.version=${{ steps.version.outputs.value }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            MUZZLE_VERSION=${{ steps.version.outputs.value }}
+            MUZZLE_COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

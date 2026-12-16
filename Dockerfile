@@ -28,9 +28,31 @@ RUN bun --cwd web build
 # ---- runtime ----------------------------------------------------------------
 FROM oven/bun:1.4.5
 
+# Product version and commit, injected by the release workflow
+# (`.github/workflows/docker.yml`). The version the server *reports* comes from
+# `version.txt` below — the single source of truth — while these two label the
+# image itself (`org.opencontainers.image.*`) and are the fallback an exclave
+# build inside this container embeds (`MUZZLE_VERSION`, see
+# clients/basic/src/version.ts).
+ARG MUZZLE_VERSION=unknown
+ARG MUZZLE_COMMIT=unknown
+ENV MUZZLE_VERSION=${MUZZLE_VERSION}
+ENV MUZZLE_COMMIT=${MUZZLE_COMMIT}
+
+# OCI provenance, so a plain local `docker build` is labelled too. The release
+# workflow passes the same keys as build labels (with the authoritative
+# version/commit from `version.txt` and the release SHA), which override these
+# defaults.
+LABEL org.opencontainers.image.title="Muzzle"
+LABEL org.opencontainers.image.description="Self-hosted secrets gateway for AI agents"
+LABEL org.opencontainers.image.version="${MUZZLE_VERSION}"
+LABEL org.opencontainers.image.revision="${MUZZLE_COMMIT}"
+
 WORKDIR /app
 
 COPY package.json bun.lock tsconfig.base.json ./
+# The product version the server reads at startup (SSOT: the repo-root file).
+COPY version.txt ./version.txt
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/

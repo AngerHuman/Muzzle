@@ -51,6 +51,16 @@ export interface ExclaveRecord {
   conflictCount: number;
   lastConflictAt: string | null;
   /**
+   * Product version the exclave binary last attested in `Attest.binaryVersion`;
+   * `null` when it never reported a valid one (the console shows `unknown`).
+   */
+  binaryVersion: string | null;
+  /**
+   * True when `binaryVersion` is an older SemVer than the Hub's own version.
+   * Operator-facing information only: nothing about the handshake depends on it.
+   */
+  binaryVersionOutdated: boolean;
+  /**
    * The sudo gate projection of the exclave. Absent when sudo was never
    * configured for it; present on every record once the sudo feature ships.
    */

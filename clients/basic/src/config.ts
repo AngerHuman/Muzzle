@@ -1,6 +1,7 @@
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
+import { embeddedVersion, normalizeVersion, UNKNOWN_VERSION } from "./version";
 
 /**
  * Exclave binary configuration. In production every value is embedded at
@@ -31,6 +32,13 @@ export interface Config {
   serverCerts: string[];
   /** Unix socket of the host root executor; the agent never runs commands itself. */
   execdSocketPath: string;
+  /**
+   * The product version this binary was built with (`MUZZLE_EMBED_VERSION`,
+   * embedded by the Hub that compiled it); `unknown` when the build carried
+   * none. Reported by `--version`, advertised in ATTEST and in the MCP
+   * `serverInfo`.
+   */
+  version: string;
 }
 
 export interface ConfigInput {
@@ -42,6 +50,7 @@ export interface ConfigInput {
   serverCert?: string;
   serverCerts?: string[];
   execdSocketPath?: string;
+  version?: string;
 }
 
 /** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
@@ -126,6 +135,20 @@ export function getConfig(input: ConfigInput = {}): Config {
     ""
   ).trim();
 
+  // A binary built without `MUZZLE_EMBED_VERSION` (a local build, a test)
+  // reports `unknown` rather than an empty string on the wire. An explicit
+  // input is normalized the same way — a trimmed product SemVer or nothing, so
+  // a bogus value cannot reach the wire. Both env reads are literal member
+  // expressions on purpose: `bun build --compile --env=MUZZLE_EMBED_*` only
+  // inlines those (see `version.ts`).
+  const version =
+    (input.version === undefined
+      ? embeddedVersion({
+          MUZZLE_EMBED_VERSION: process.env.MUZZLE_EMBED_VERSION,
+          MUZZLE_VERSION: process.env.MUZZLE_VERSION,
+        })
+      : normalizeVersion(input.version)) || UNKNOWN_VERSION;
+
   return {
     baseUrl,
     exclaveId,
@@ -135,5 +158,6 @@ export function getConfig(input: ConfigInput = {}): Config {
     serverCert,
     serverCerts,
     execdSocketPath,
+    version,
   };
 }

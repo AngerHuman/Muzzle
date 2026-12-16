@@ -20,8 +20,6 @@ import { codeOf } from "./test-helpers";
 const samples: readonly WireMessage[] = [
   {
     type: MESSAGE_TYPE.HELLO,
-    min: 2,
-    max: 2,
     tenant: "t",
     agentId: "a",
     instanceId: "i",
@@ -33,7 +31,6 @@ const samples: readonly WireMessage[] = [
   },
   {
     type: MESSAGE_TYPE.WELCOME,
-    version: 2,
     sessionId: "s",
     serverNonce: "sn",
     heartbeatMs: 15000,

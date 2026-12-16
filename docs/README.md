@@ -11,6 +11,7 @@ runbooks, and workspace guides for Muzzle.
 | [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md) | **The** wire protocol contract: v2 exclave ↔ Hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`) |
 | [`design/sudo-gate.md`](design/sudo-gate.md)         | Sudo Gate v2 design: host root executor, signed one-shot grants, gate states, key rotation                      |
 | [`ops/sudo-execd.md`](ops/sudo-execd.md)             | `muzzle-execd` operator runbook: install, `/etc/muzzle` config, signing-key backup, diagnostics                 |
+| [`versioning.md`](versioning.md)                     | The one product SemVer: `version.txt` SSOT, release-please flow, what is _not_ a version                        |
 | [`cert-rotation.md`](cert-rotation.md)               | Server certificate rotation runbook (multi-pin, rotation gate)                                                  |
 | [`../server/README.md`](../server/README.md)         | Server internals: architecture, config, auth, REST API, WS, SQLite, build                                       |
 | [`../web/README.md`](../web/README.md)               | Web console: pages, API, auth, dev/build                                                                        |

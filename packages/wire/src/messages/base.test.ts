@@ -22,8 +22,6 @@ import { decodeFirst } from "../test-helpers";
 /** A valid HELLO field set (everything but the discriminant `build` owns). */
 function helloFields(): Omit<Hello, "type"> {
   return {
-    min: 2,
-    max: 2,
     tenant: "t",
     agentId: "a",
     instanceId: "i",
@@ -85,7 +83,6 @@ describe("WireMessageBase.build", () => {
     const cases: readonly [WireMessage, new () => WireMessageBase][] = [
       [
         Welcome.build({
-          version: 2,
           sessionId: "s",
           serverNonce: "sn",
           heartbeatMs: 15000,

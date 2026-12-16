@@ -33,6 +33,8 @@ const CODE_DIGITS = 6;
 interface LoginPageProps {
   /** Called with the identity from the redeem response once the cookie is set. */
   onAuthenticated: (user: SessionUser) => void;
+  /** Product version from `/api/health`; `null` until the probe answers. */
+  version: string | null;
 }
 
 /**
@@ -40,7 +42,7 @@ interface LoginPageProps {
  * code printed in the server banner (or by `bun run pair`), typed by hand —
  * so the page teaches the CLI step instead of collecting a secret.
  */
-export function LoginPage({ onAuthenticated }: LoginPageProps) {
+export function LoginPage({ onAuthenticated, version }: LoginPageProps) {
   // Only digits are stored; the input renders them grouped as "123 456".
   const [digits, setDigits] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -137,7 +139,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
         </div>
 
         <footer className="login__story-foot">
-          <span>Muzzle · v0.1.0</span>
+          <span>{version ? `Muzzle · v${version}` : "Muzzle"}</span>
           <span>Nothing leaves your infrastructure.</span>
         </footer>
       </section>

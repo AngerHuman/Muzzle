@@ -1,14 +1,34 @@
 import { describe, expect, test } from "bun:test";
+import { PRODUCT_VERSION } from "../src/core/version";
 import { basicAuth, makeTestServer, useTestServer } from "./helpers";
 
 const ctx = useTestServer({ corsOrigins: ["http://localhost:5173"] });
 
 describe("health and authentication", () => {
-  test("GET /api/health is public", async () => {
+  test("GET /api/health is public and reports the product version", async () => {
     const response = await fetch(`${ctx.baseUrl}/api/health`);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, mock: true });
+    expect(await response.json()).toEqual({
+      ok: true,
+      mock: true,
+      // The console shows this value verbatim: it must be the version.txt the
+      // Hub was started from, never a constant compiled into the server.
+      version: PRODUCT_VERSION,
+      commit: "dev",
+    });
     expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
+  test("GET /api/health reports MUZZLE_COMMIT as the image commit", async () => {
+    const previous = process.env.MUZZLE_COMMIT;
+    process.env.MUZZLE_COMMIT = "  abc1234  ";
+    try {
+      const response = await fetch(`${ctx.baseUrl}/api/health`);
+      expect(await response.json()).toMatchObject({ commit: "abc1234" });
+    } finally {
+      if (previous === undefined) delete process.env.MUZZLE_COMMIT;
+      else process.env.MUZZLE_COMMIT = previous;
+    }
   });
 
   test("wrong password returns 401 with a JSON error", async () => {
