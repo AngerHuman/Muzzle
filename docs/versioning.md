@@ -47,8 +47,10 @@ version and exits 0 before any config read, mTLS handshake or stdin handling, so
 it works on a machine that has no working credentials.
 
 **Consequence:** the exclave version is the Hub version _at build time_. An
-artifact built by `0.1.5` and running against a `0.2.0` Hub is a normal, working
-pair — the Hub shows it as `outdated`, and nothing else changes.
+artifact built by `0.2.0` and running against a `0.2.1` Hub is a normal, working
+pair — the handshake is not blocked, the Hub shows it as `outdated`, and nothing
+else changes. A pair that straddles the 0.2.0 breaking wire change is the
+exception and must be rebuilt (see below).
 
 ## Bumping the version
 

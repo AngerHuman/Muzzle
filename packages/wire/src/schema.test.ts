@@ -334,9 +334,11 @@ describe("bad_schema carries the path and the rule", () => {
   });
 
   test("unknown fields are stripped, not rejected", () => {
-    // `min`/`max` are the removed HELLO protocol range: a peer that still sends
-    // them is accepted and the fields are dropped, so the removal needed no
-    // wire flag day in either direction.
+    // `min`/`max` are the removed HELLO protocol range: 0.2.0 dropped the
+    // min/max + WELCOME `version` pair outright as a breaking wire change, and
+    // old exclaves are not kept compatible — they are rebuilt and redeployed
+    // with the Hub. They are unknown fields to this codec now, so a peer that
+    // still sends them has them stripped rather than rejected.
     const hello = decodeBody(
       helloEntry,
       '{"min":2,"max":2,"tenant":"t","agentId":"a","instanceId":"i","bootId":"b","nonce":"n","resume":null,"capabilities":[],"clientTime":"now","futureField":{"x":1}}',
