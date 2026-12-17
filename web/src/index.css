@@ -3542,6 +3542,54 @@ code {
   font-weight: 550;
 }
 
+/* Self-update badges (docs/design/self-update.md): "update available", "staged,
+   restart required", "failed". Additive next to the version badge the page
+   already shows. */
+.update-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 5px;
+  padding: 1px 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-size: 10px;
+  font-weight: 550;
+}
+
+.update-badge--staged {
+  border-color: rgba(255, 189, 79, 0.35);
+  background: rgba(255, 189, 79, 0.1);
+  color: #ffd08a;
+}
+
+.update-badge--failed {
+  border-color: rgba(255, 107, 107, 0.35);
+  background: rgba(255, 107, 107, 0.1);
+  color: #ffb3b3;
+}
+
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-actions__state {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.update-error {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #ffb3b3;
+  word-break: break-word;
+}
+
 /* A cell's content as the row's real control: looks like the cell it is in. */
 .row-activate {
   display: block;

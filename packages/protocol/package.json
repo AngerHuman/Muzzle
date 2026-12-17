@@ -10,7 +10,8 @@
     "./sudo": "./src/sudo.ts",
     "./execd": "./src/execd.ts",
     "./daemon-unit": "./src/daemon-unit.ts",
-    "./host-state": "./src/host-state.ts"
+    "./host-state": "./src/host-state.ts",
+    "./update": "./src/update.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

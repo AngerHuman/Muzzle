@@ -424,6 +424,8 @@ describe("exclave ops", () => {
       "sudo.request",
       "sudo.status",
       "sudo.report",
+      "update.check",
+      "update.fetch",
     ]);
 
     connection.close();
@@ -435,8 +437,8 @@ describe("exclave ops", () => {
     const { connection, welcome } = await openExclave(ctx, built.credentials);
 
     // `composeExclaveOps` unions the dispatch tables of the composed feature
-    // handlers (vault + sudo): a method cannot be advertised without a handler
-    // entry somewhere in the composition.
+    // handlers (vault + sudo + self-update): a method cannot be advertised
+    // without a handler entry somewhere in the composition.
     expect([...welcome.capabilities].sort()).toEqual([
       "secrets.get",
       "secrets.inject",
@@ -444,6 +446,8 @@ describe("exclave ops", () => {
       "sudo.report",
       "sudo.request",
       "sudo.status",
+      "update.check",
+      "update.fetch",
     ]);
     expect(welcome.capabilities).not.toContain("secrets.rest");
 

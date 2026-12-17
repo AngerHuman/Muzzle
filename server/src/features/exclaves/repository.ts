@@ -6,7 +6,12 @@ const EXCLAVE_SELECT = `
          artifact_path, artifact_size, downloads, conflict_count, last_conflict_at,
          created_at, revoked_at, last_seen_at, last_pins_hash,
          last_posture_json, last_posture_at, binary_version,
-         sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at
+         sudo_enabled, sudo_policy, sudo_allowed_bins, sudo_lease_expires_at,
+         artifact_version, artifact_sha256, artifact_cert_fingerprint,
+         artifact_allow_downgrade, previous_artifact_path, previous_artifact_version,
+         previous_artifact_sha256, previous_artifact_size,
+         previous_artifact_cert_fingerprint,
+         next_cert_fingerprint, previous_cert_fingerprint, previous_cert_expires_at
   FROM exclaves
 `;
 
@@ -25,7 +30,50 @@ export function getExclaveRowByName(db: Database, name: string): ExclaveRow | un
   );
 }
 
-/** mTLS lookup: the exclave TCP transport identifies peers by certificate fingerprint. */
+/**
+ * How a peer certificate resolved to an exclave: the identity currently in use
+ * (`current`), a rebuilt identity waiting for its first handshake (`next`), or
+ * the identity a rollback would restore, still inside its grace window
+ * (`previous`). The caller promotes `next` and needs to know which it was.
+ */
+export type CertFingerprintMatch = "current" | "next" | "previous";
+
+export interface ResolvedExclaveCert {
+  row: ExclaveRow;
+  match: CertFingerprintMatch;
+}
+
+/**
+ * mTLS lookup: the exclave TCP transport identifies peers by certificate
+ * fingerprint. Three fingerprints can match one exclave (`docs/design/
+ * self-update.md`): the current identity, the rebuilt one whose first
+ * handshake promotes it, and the previous one inside its grace window — the
+ * last is what keeps a host that fell back to `.prev` connected.
+ *
+ * `now` is an ISO timestamp, so the grace window is judged in SQL and cannot
+ * drift between the read and the caller's decision.
+ */
+export function resolveExclaveByCertFingerprint(
+  db: Database,
+  certFingerprint: string,
+  now: string = new Date().toISOString(),
+): ResolvedExclaveCert | undefined {
+  const row = db
+    .query(
+      `${EXCLAVE_SELECT}
+       WHERE cert_fingerprint = ?
+          OR next_cert_fingerprint = ?
+          OR (previous_cert_fingerprint = ?
+              AND (previous_cert_expires_at IS NULL OR previous_cert_expires_at > ?))`,
+    )
+    .get(certFingerprint, certFingerprint, certFingerprint, now) as ExclaveRow | null;
+  if (!row) return undefined;
+  if (row.cert_fingerprint === certFingerprint) return { row, match: "current" };
+  if (row.next_cert_fingerprint === certFingerprint) return { row, match: "next" };
+  return { row, match: "previous" };
+}
+
+/** Backwards-compatible single-fingerprint lookup (current identity only). */
 export function getExclaveRowByCertFingerprint(
   db: Database,
   certFingerprint: string,
@@ -169,4 +217,132 @@ export function countExclaves(db: Database): { total: number; active: number; re
        FROM exclaves`,
     )
     .get() as { total: number; active: number; revoked: number };
+}
+
+// --- self-update release state -------------------------------------------------------
+
+/** The release an update installs: the artifact plus the identity it carries. */
+export interface ArtifactRelease {
+  path: string;
+  version: string;
+  sha256: string;
+  sizeBytes: number;
+  /** Fingerprint of the client certificate embedded in this artifact. */
+  certFingerprint: string;
+}
+
+/**
+ * Records a freshly built release as the one `update.check` offers, keeping the
+ * artifact it replaces as the rollback target.
+ *
+ * `cert_fingerprint` is deliberately untouched: the running binaries still
+ * present it, so it must stay accepted until the rebuilt artifact's identity
+ * completes a handshake and is promoted (`promoteNextCertFingerprint`).
+ * `artifact_allow_downgrade` is cleared here — a new build cancels the
+ * operator's rollback exception.
+ */
+export function writeArtifactRelease(db: Database, id: string, release: ArtifactRelease): void {
+  db.query(
+    `UPDATE exclaves
+        SET previous_artifact_path = artifact_path,
+            previous_artifact_version = artifact_version,
+            previous_artifact_sha256 = artifact_sha256,
+            previous_artifact_size = artifact_size,
+            previous_artifact_cert_fingerprint = artifact_cert_fingerprint,
+            artifact_path = ?,
+            artifact_version = ?,
+            artifact_sha256 = ?,
+            artifact_size = ?,
+            artifact_cert_fingerprint = ?,
+            artifact_allow_downgrade = 0,
+            next_cert_fingerprint = ?
+      WHERE id = ?`,
+  ).run(
+    release.path,
+    release.version,
+    release.sha256,
+    release.sizeBytes,
+    release.certFingerprint,
+    release.certFingerprint,
+    id,
+  );
+}
+
+/**
+ * Makes the previous release current again and offers its identity as the next
+ * one. `cert_fingerprint` stays as it is — a host that already installed the
+ * newer binary must not be cut off mid-rollback; the restored identity is
+ * accepted through `next_cert_fingerprint` and promoted by its own handshake.
+ *
+ * `certFingerprint` may be null (a legacy artifact without a recorded identity);
+ * the rollback then restores the version without touching the fingerprint
+ * columns.
+ */
+export function swapArtifactRelease(
+  db: Database,
+  id: string,
+  certFingerprint: string | null,
+): void {
+  db.transaction(() => {
+    db.query(
+      `UPDATE exclaves
+          SET artifact_path = previous_artifact_path,
+              artifact_version = previous_artifact_version,
+              artifact_sha256 = previous_artifact_sha256,
+              artifact_cert_fingerprint = previous_artifact_cert_fingerprint,
+              artifact_size = previous_artifact_size,
+              previous_artifact_path = artifact_path,
+              previous_artifact_version = artifact_version,
+              previous_artifact_sha256 = artifact_sha256,
+              previous_artifact_size = artifact_size,
+              previous_artifact_cert_fingerprint = artifact_cert_fingerprint,
+              artifact_allow_downgrade = 1
+        WHERE id = ?`,
+    ).run(id);
+    if (certFingerprint !== null) {
+      db.query(
+        `UPDATE exclaves
+            SET next_cert_fingerprint = ?
+          WHERE id = ? AND cert_fingerprint <> ?`,
+      ).run(certFingerprint, id, certFingerprint);
+    }
+  })();
+}
+
+/** Stores a lazily computed artifact sha256 (a row built before release metadata). */
+export function setArtifactSha256(db: Database, id: string, sha256: string): void {
+  db.query("UPDATE exclaves SET artifact_sha256 = ? WHERE id = ?").run(sha256, id);
+}
+
+/**
+ * Promotes `next_cert_fingerprint` to the current identity and retires the
+ * current one into a bounded grace window.
+ *
+ * Runs exactly once per rebuilt identity: the caller has already matched the
+ * peer certificate against `next_cert_fingerprint`, and the UPDATE is guarded
+ * by `next_cert_fingerprint = ?` so two racing handshakes cannot promote twice
+ * (the loser is a no-op). `artifact_allow_downgrade` is cleared: the host that
+ * was allowed to install a lower version has now connected with it.
+ */
+export function promoteNextCertFingerprint(
+  db: Database,
+  id: string,
+  nextFingerprint: string,
+  graceMs: number,
+  now: Date = new Date(),
+): boolean {
+  const expiresAt = new Date(now.getTime() + graceMs).toISOString();
+  return (
+    db
+      .query(
+        `UPDATE exclaves
+            SET previous_cert_fingerprint = cert_fingerprint,
+                previous_cert_expires_at = ?,
+                cert_fingerprint = next_cert_fingerprint,
+                next_cert_fingerprint = NULL,
+                artifact_allow_downgrade = 0
+          WHERE id = ? AND next_cert_fingerprint = ?`,
+      )
+      .run(expiresAt, id, nextFingerprint).changes > 0
+  );
 }

@@ -1,24 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkPathChain, INSTALLED_BINARY_MODE, selfInstall } from "./self-install";
+import {
+  assertTrustedSource,
+  checkPathChain,
+  checkRuntimeDir,
+  RUNTIME_DIR_MODE,
+} from "./self-install";
 
 /**
- * The self-install copy: a source under a world-writable directory is refused
- * (an agent could swap it before the root copy), a trusted source produces a
- * clean `0755` target, and a target that is already the running binary must be
- * refused unless its whole path chain is root/admin-owned and free of the
- * group/world write bits.
+ * The installer's path rules (`docs/design/self-update.md`): a source under a
+ * world-writable directory is refused (a root process executing from there can
+ * be swapped underneath itself), and the agent's runtime directory must be
+ * agent-owned with no group/world access — that is the file the agent execs for
+ * months, and root never writes it.
  *
  * The ownership checks are driven through the `stat` seam for the "clean host"
  * cases: a non-root test cannot create a root-owned directory.
@@ -124,118 +120,81 @@ describe("checkPathChain", () => {
   });
 });
 
-describe("selfInstall", () => {
+describe("assertTrustedSource", () => {
   test("refuses a source under a world-writable directory", () => {
     const root = tempRoot();
     const source = join(root, "Downloads", "muzzle-mcp");
     mkdirSync(join(root, "Downloads"));
     writeFileSync(source, "#!/bin/sh\necho v2\n");
     chmodSync(source, 0o755);
-    const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");
 
     // `/tmp` is 1777: an agent could swap the file between the check and the
-    // copy, so the installer refuses instead of warning.
-    expect(() =>
-      selfInstall({ binaryPath: source, targetPath: target, check: checkOptions() }),
-    ).toThrow(/not a trustworthy source/);
+    // exec, so the installer refuses instead of warning.
+    expect(() => assertTrustedSource({ binaryPath: source, check: checkOptions() })).toThrow(
+      /not a trustworthy source/,
+    );
   });
 
-  test("copies a trusted source into the install path and asks for a re-exec", () => {
+  test("accepts a source whose whole chain is root/admin-owned", () => {
     const root = tempRoot();
     const source = join(root, "Downloads", "muzzle-mcp");
     mkdirSync(join(root, "Downloads"));
     writeFileSync(source, "#!/bin/sh\necho v2\n");
     chmodSync(source, 0o755);
-    const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");
 
-    const result = selfInstall({
-      binaryPath: source,
-      targetPath: target,
-      check: checkOptions(),
-      stat: rootOwnedStat(),
-    });
-
-    expect(result.reExec).toBe(true);
-    expect(result.execPath).toBe(target);
-    expect(existsSync(target)).toBe(true);
-    expect(readFileSync(target, "utf8")).toBe("#!/bin/sh\necho v2\n");
-    expect(statSync(target).mode & 0o777).toBe(INSTALLED_BINARY_MODE);
-    expect(result.warnings).toEqual([]);
+    expect(
+      assertTrustedSource({ binaryPath: source, check: checkOptions(), stat: rootOwnedStat() }),
+    ).toBe(source);
   });
 
-  test("a second run from the install path does not copy again", () => {
+  test("never writes anything: the install path is not the caller's business", () => {
     const root = tempRoot();
     const source = join(root, "Downloads", "muzzle-mcp");
     mkdirSync(join(root, "Downloads"));
-    writeFileSync(source, "binary");
+    writeFileSync(source, "#!/bin/sh\necho v2\n");
     chmodSync(source, 0o755);
-    const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");
-    selfInstall({
-      binaryPath: source,
-      targetPath: target,
-      check: checkOptions(),
-      stat: rootOwnedStat(),
-    });
+    const runtime = join(root, "home", "agent", ".local", "share", "muzzle", "ex_a", "muzzle-mcp");
 
-    // The temp tree is owned by the test uid, so the "already installed" path
-    // is exercised with a stat seam that reports the real host's root ownership.
-    const again = selfInstall({
-      binaryPath: target,
-      targetPath: target,
-      check: checkOptions(),
-      stat: rootOwnedStat(),
+    assertTrustedSource({ binaryPath: source, check: checkOptions(), stat: rootOwnedStat() });
+    expect(existsSync(runtime)).toBe(false);
+  });
+});
+
+describe("checkRuntimeDir", () => {
+  const dir = "/home/agent/.local/share/muzzle/ex_a";
+
+  test("a missing directory is not a problem: the updater creates it", () => {
+    const problems = checkRuntimeDir(dir, 1001, () => {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
     });
-    expect(again.reExec).toBe(false);
-    expect(again.execPath).toBe(target);
-    expect(again.warnings).toEqual([]);
+    expect(problems).toEqual([]);
   });
 
-  test("refuses a world-writable target parent before copying", () => {
-    const root = tempRoot();
-    const source = join(root, "Downloads", "muzzle-mcp");
-    mkdirSync(join(root, "Downloads"));
-    writeFileSync(source, "binary");
-    chmodSync(source, 0o755);
-    const parent = join(root, "opt", "muzzle", "agents", "ex_a");
-    mkdirSync(parent, { recursive: true });
-    chmodSync(parent, 0o777);
-    const target = join(parent, "muzzle-mcp");
-    const stat = (path: string) =>
-      path === parent
-        ? { isDirectory: () => true, isFile: () => false, uid: 0, mode: 0o777 }
-        : rootOwnedStat()(path);
-
-    expect(() =>
-      selfInstall({ binaryPath: source, targetPath: target, check: checkOptions(), stat }),
-    ).toThrow(/not a trustworthy install location/);
+  test("accepts an agent-owned 0700 directory", () => {
+    const problems = checkRuntimeDir(dir, 1001, () => ({
+      isDirectory: () => true,
+      isFile: () => false,
+      uid: 1001,
+      mode: 0o40700,
+    }));
+    expect(problems).toEqual([]);
   });
 
-  test("refuses to run from an install path that is not root/admin-owned", () => {
-    const root = tempRoot();
-    const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");
-    mkdirSync(join(root, "opt", "muzzle", "agents", "ex_a"), { recursive: true });
-    writeFileSync(target, "binary");
-    chmodSync(target, 0o755);
-
-    // Real stat: the temp tree is owned by the test uid and `/tmp` is 1777.
-    expect(() =>
-      selfInstall({ binaryPath: target, targetPath: target, check: checkOptions() }),
-    ).toThrow(/not a trustworthy install location/);
+  test("reports another owner, group/world access and a non-directory", () => {
+    const problems = checkRuntimeDir(dir, 1001, () => ({
+      isDirectory: () => false,
+      isFile: () => true,
+      uid: 0,
+      mode: 0o100777,
+    }));
+    expect(problems.map((problem) => problem.reason)).toEqual([
+      "is not a directory",
+      "is owned by uid 0, not the agent uid 1001",
+      "is group/world accessible (mode 0777)",
+    ]);
   });
 
-  test("a clean install path needs no copy and no re-exec", () => {
-    const root = tempRoot();
-    const target = join(root, "opt", "muzzle", "agents", "ex_a", "muzzle-mcp");
-    mkdirSync(join(root, "opt", "muzzle", "agents", "ex_a"), { recursive: true });
-    writeFileSync(target, "binary");
-    chmodSync(target, 0o755);
-
-    const result = selfInstall({
-      binaryPath: target,
-      targetPath: target,
-      check: checkOptions(),
-      stat: rootOwnedStat(),
-    });
-    expect(result).toEqual({ execPath: target, reExec: false, warnings: [] });
+  test("the healthy mode is the one the updater creates", () => {
+    expect(RUNTIME_DIR_MODE).toBe(0o700);
   });
 });

@@ -85,6 +85,12 @@ export interface AgentUser {
   name: string;
   uid: number;
   gid: number;
+  /**
+   * The account's home from `/etc/passwd`. The agent's own MCP binary lives
+   * under `<home>/.local/share/muzzle/<exclaveId>/` (user-owned runtime), so the
+   * installer can name the exact path without guessing.
+   */
+  home: string;
   /** Every group name the account belongs to (primary + supplementary). */
   groups: string[];
   /** Every gid the account holds (primary + supplementary), for `%#<gid>` rules. */
@@ -617,6 +623,7 @@ export function resolveAgentUser(options: ResolveAgentUserOptions): AgentUser {
     name: entry.name,
     uid: entry.uid,
     gid: entry.gid,
+    home: entry.home,
     groups: groupNamesOf(entry, groups),
     gids: groupIdsOf(entry, groups),
     checked: [],

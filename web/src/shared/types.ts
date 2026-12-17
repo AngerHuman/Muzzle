@@ -7,8 +7,10 @@ import type {
   SourceRecord,
 } from "@muzzle/protocol/admin";
 import type { ExclaveSudoState } from "@muzzle/protocol/sudo";
+import { isUpdateStatus } from "@muzzle/protocol/update";
 import {
   type BuildTarget,
+  compareProductVersions,
   DEFAULT_SOURCE_MODES,
   FIELD_EMPTY,
   FIELD_PRESENT,
@@ -72,8 +74,13 @@ export {
   isValidPosture,
   SUDO_REQUEST_STATUSES,
 } from "@muzzle/protocol/sudo";
+// Self-update (`docs/design/self-update.md`): the manifest contract and the
+// status vocabulary the record carries. Pure data — safe in the browser.
+export type { ExclaveReleaseInfo, UpdateManifest, UpdateStatus } from "@muzzle/protocol/update";
+export { isUpdateStatus, UPDATE_STATUSES } from "@muzzle/protocol/update";
 export type { OpLogStatus, OpsMethodName } from "@muzzle/protocol/vocabulary";
 export {
+  compareProductVersions,
   MAX_FIELD_BYTES,
   MAX_NOTE_BYTES,
   MAX_PORT,
@@ -176,8 +183,45 @@ export function isExclaveRecord(value: unknown): value is ExclaveRecord {
     optionalStringOrNull("lastConflictAt") &&
     optionalStringOrNull("binaryVersion") &&
     optionalBoolean("binaryVersionOutdated") &&
-    optionalStringOrNull("revokedAt")
+    optionalStringOrNull("revokedAt") &&
+    optionalStringOrNull("availableVersion") &&
+    optionalStringOrNull("rollbackVersion") &&
+    optionalStringOrNull("stagedVersion") &&
+    optionalStringOrNull("updateError") &&
+    optionalStringOrNull("binarySha256") &&
+    (row.updateStatus === undefined || isUpdateStatus(row.updateStatus))
   );
+}
+
+/**
+ * What the console should say about one exclave's release, derived from the
+ * record alone (no extra request): the Hub's offer, the release the exclave has
+ * staged, and whether the offer is actually newer than what is running.
+ *
+ * `null` means "nothing to say" — no release metadata, no attested version, or
+ * a version this build cannot order. The page then shows the plain version
+ * badge it always did.
+ */
+export type ExclaveUpdateView =
+  | { kind: "staged"; version: string }
+  | { kind: "failed"; error: string | null }
+  | { kind: "available"; version: string }
+  | null;
+
+export function deriveUpdateView(exclave: ExclaveRecord): ExclaveUpdateView {
+  if (exclave.updateStatus === "failed") {
+    return { kind: "failed", error: exclave.updateError ?? null };
+  }
+  if (exclave.updateStatus === "staged" || exclave.stagedVersion !== undefined) {
+    return { kind: "staged", version: exclave.stagedVersion ?? exclave.availableVersion ?? "" };
+  }
+  const available = exclave.availableVersion;
+  if (!available) return null;
+  if (!exclave.binaryVersion) return { kind: "available", version: available };
+  const order = compareProductVersions(available, exclave.binaryVersion);
+  // Equal versions are not an update; an unorderable pair is not a claim the
+  // console may make. Only a strictly newer release earns the badge.
+  return order !== null && order > 0 ? { kind: "available", version: available } : null;
 }
 
 /**

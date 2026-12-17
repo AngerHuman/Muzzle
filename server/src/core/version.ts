@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
+import {
+  compareProductVersions,
+  MAX_PRODUCT_VERSION_LENGTH,
+  PRODUCT_VERSION_RE,
+} from "@muzzle/protocol/vocabulary";
 import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim } from "@muzzle/validator";
 import { compileDto } from "./validation";
 
@@ -83,67 +87,12 @@ export function buildCommit(env: Record<string, string | undefined> = process.en
   return result.ok ? (result.value.commit ?? "dev") : "dev";
 }
 
-interface SemverParts {
-  core: [number, number, number];
-  pre: string[];
-}
-
 /**
- * Parses the SemVer parts this product emits. `null` for anything else, so an
- * exclave that reported a hand-edited version cannot crash the Hub.
+ * Orders two product SemVer strings (shared with the exclave: see
+ * `@muzzle/protocol/vocabulary`). `null` when either side is not a product
+ * SemVer; the caller decides what an unorderable pair means.
  */
-function parseSemver(value: string): SemverParts | null {
-  const result = ProductVersionDto.validator.validate({ version: value });
-  if (!result.ok) return null;
-  const version = result.value.version;
-
-  // Build metadata (`+sha`) never takes part in precedence, and the
-  // pre-release is everything between the first `-` and the `+`.
-  const withoutBuild = version.split("+")[0] ?? "";
-  const dash = withoutBuild.indexOf("-");
-  const core = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
-  const pre = dash === -1 ? [] : withoutBuild.slice(dash + 1).split(".");
-  const [major = "0", minor = "0", patch = "0"] = core.split(".");
-  return { core: [Number(major), Number(minor), Number(patch)], pre };
-}
-
-/**
- * Orders two SemVer strings: negative when `a` precedes `b`, positive when it
- * follows, `0` when equal. Build metadata is ignored, and a pre-release ranks
- * below its release (`0.2.0-rc.1 < 0.2.0`), per SemVer 2.0.0 §11.
- */
-export function compareSemver(a: string, b: string): number | null {
-  const left = parseSemver(a);
-  const right = parseSemver(b);
-  if (!left || !right) return null;
-
-  for (let index = 0; index < 3; index += 1) {
-    const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0);
-    if (diff !== 0) return diff < 0 ? -1 : 1;
-  }
-
-  // A release outranks any pre-release of the same core version.
-  if (left.pre.length === 0 && right.pre.length === 0) return 0;
-  if (left.pre.length === 0) return 1;
-  if (right.pre.length === 0) return -1;
-
-  const length = Math.max(left.pre.length, right.pre.length);
-  for (let index = 0; index < length; index += 1) {
-    const leftPart = left.pre[index];
-    const rightPart = right.pre[index];
-    if (leftPart === undefined) return -1;
-    if (rightPart === undefined) return 1;
-    if (leftPart === rightPart) continue;
-    const leftNumeric = /^\d+$/.test(leftPart);
-    const rightNumeric = /^\d+$/.test(rightPart);
-    // Numeric identifiers always rank below alphanumeric ones.
-    if (leftNumeric && rightNumeric) return Number(leftPart) < Number(rightPart) ? -1 : 1;
-    if (leftNumeric) return -1;
-    if (rightNumeric) return 1;
-    return leftPart < rightPart ? -1 : 1;
-  }
-  return 0;
-}
+export const compareSemver = compareProductVersions;
 
 /**
  * Whether an exclave binary is older than the Hub that is running it. The

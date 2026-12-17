@@ -26,6 +26,18 @@ const ROW: ExclaveRow = {
   sudo_policy: "always",
   sudo_allowed_bins: "[]",
   sudo_lease_expires_at: null,
+  artifact_version: null,
+  artifact_sha256: null,
+  artifact_cert_fingerprint: null,
+  artifact_allow_downgrade: 0,
+  previous_artifact_path: null,
+  previous_artifact_version: null,
+  previous_artifact_sha256: null,
+  previous_artifact_size: 0,
+  previous_artifact_cert_fingerprint: null,
+  next_cert_fingerprint: null,
+  previous_cert_fingerprint: null,
+  previous_cert_expires_at: null,
 };
 
 describe("exclave records", () => {

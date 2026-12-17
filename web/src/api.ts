@@ -2,6 +2,7 @@ import type {
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveRecord,
+  ExclaveReleaseInfo,
   ExclaveSession,
   ExecdDownloadTokenResponse,
   ExecdLatestResponse,
@@ -332,6 +333,45 @@ export async function buildExclave(input: BuildExclaveInput): Promise<BuildExcla
 /** Hard-deletes the exclave: its record, stored artifact and live session. */
 export function deleteExclave(id: string): Promise<void> {
   return request<void>(`/api/exclaves/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+// --- self-update -----------------------------------------------------------------------
+
+/**
+ * Rebuilds one exclave's artifact and offers it as its next release. The exclave
+ * pulls it on its own schedule and swaps itself in during an idle moment, so
+ * this answers with the updated record, not with "updated" — the version badge
+ * moves when the exclave reports back.
+ */
+export function updateExclave(id: string): Promise<ExclaveRecord> {
+  return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/update`, {
+    method: "POST",
+  });
+}
+
+/** Rebuilds every active exclave; one failure does not stop the fleet. */
+export function updateAllExclaves(): Promise<{
+  updated: string[];
+  failed: Array<{ id: string; name: string; error: string }>;
+}> {
+  return request(`/api/exclaves/update-all`, { method: "POST" });
+}
+
+/**
+ * Puts one exclave back on its previous release. `allowDowngrade` is required:
+ * the running host is on a newer version, and only an explicit confirmation may
+ * install something older.
+ */
+export function rollbackExclave(id: string): Promise<ExclaveRecord> {
+  return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/rollback`, {
+    method: "POST",
+    body: JSON.stringify({ allowDowngrade: true }),
+  });
+}
+
+/** The release metadata of one exclave (`GET /api/exclaves/:id/release`). */
+export function fetchExclaveRelease(id: string): Promise<ExclaveReleaseInfo> {
+  return request<ExclaveReleaseInfo>(`/api/exclaves/${encodeURIComponent(id)}/release`);
 }
 
 export async function downloadExclaveArtifact(id: string): Promise<string> {
