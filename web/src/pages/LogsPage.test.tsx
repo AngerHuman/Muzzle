@@ -767,6 +767,8 @@ describe("LogsPage", () => {
       "sudo.request",
       "sudo.status",
       "sudo.report",
+      "update.check",
+      "update.fetch",
     ]);
   });
 

@@ -1,0 +1,381 @@
+# Self-update: replacing an exclave's binary without touching the agent
+
+Status: implemented (this document describes the shipped behavior).
+
+An exclave binary carries its whole identity — exclave id, mTLS certificate and
+key, server pin set, base URL — so "updating an exclave" is not a patch: it is a
+rebuild with a new key pair, pulled by the running binary itself and swapped in
+under its own pid. This document is the contract between the three parts of
+that:
+
+- the **Hub** (`server/src/features/exclaves/update.ts`, `update-ops.ts`,
+  `features/hub/ports-v2.ts`), which builds the release and hands it out over
+  the existing mTLS ops plane;
+- the **exclave** (`clients/basic/src/update/*`), which polls, downloads,
+  verifies, stages and activates — with no help from the agent;
+- the **console** (`web/src/pages/ExclavesPage.tsx`,
+  `components/ExclaveUpdateSection` inside `ExclaveDetailDialog.tsx`,
+  `components/UpdateBadge.tsx`), which shows the three states an operator has to
+  act on.
+
+## 1. Why per-exclave binaries stay
+
+The alternative — one shared binary plus an external `identity.json` — was
+considered and rejected. The identity is what makes a stolen artifact useless:
+the certificate and key live inside the compiled file, the Hub accepts only
+certificates it minted, and `--sudo-gate` knows which exclave it is installing.
+Moving the identity out would turn every exclave into a copy of one binary with
+a config file an operator (or an attacker with the same access) could repoint.
+
+The price is that every update is a rebuild: a new certificate, a new artifact,
+a new fingerprint. This document is mostly about paying that price safely.
+
+## 2. The runtime binary is user-owned
+
+| Path                                                | Mode / owner      | What it is                                     |
+| --------------------------------------------------- | ----------------- | ---------------------------------------------- |
+| `~/.local/share/muzzle/<exclaveId>/muzzle-mcp`      | `0700`, agent uid | the running MCP binary                         |
+| `~/.local/share/muzzle/<exclaveId>/muzzle-mcp.prev` | `0700`, agent uid | the release it replaced (one step of rollback) |
+| `~/.local/share/muzzle/<exclaveId>/activate.json`   | `0600`, agent uid | the crash-loop guard (§6)                      |
+
+It used to be `/opt/muzzle/agents/<exclaveId>/muzzle-mcp`, root-owned.
+That cannot be updated by the process that has to update it: the agent runs as
+an unprivileged user, and a root-owned file is exactly what an unprivileged
+process must not be able to write. The trust model does not weaken, because the
+identity is baked into the artifact: an agent that can replace its own binary
+gains nothing it did not already have (its certificate, its secrets), while
+everything root-owned — `/etc/muzzle`, `host.json`, the unit, the executor —
+stays out of reach.
+
+`sudo ./muzzle-mcp --sudo-gate` is still the admin installer for the **host**
+(execd, `host.json`, grant keys, socket group, unit). It no longer copies itself
+anywhere: it refuses a source an unprivileged user could have written, reports
+the runtime directory the agent should use, and leaves that directory alone.
+See [`../ops/sudo-execd.md`](../ops/sudo-execd.md).
+
+## 3. The Hub's release state
+
+`exclaves` gains two groups of columns (migration:
+`migrateExclavesUpdateColumns` in `server/src/core/db.ts`; every column is
+nullable or defaulted, so a pre-existing row keeps working and is simply never
+offered):
+
+**Release metadata**
+
+| Column                                                                            | Meaning                                                                             |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `artifact_version`                                                                | product SemVer embedded in the offered artifact                                     |
+| `artifact_sha256`                                                                 | digest of the offered artifact (computed on first check for a row that predates it) |
+| `artifact_cert_fingerprint`                                                       | the client identity that artifact carries                                           |
+| `artifact_allow_downgrade`                                                        | 1 only after an operator rollback                                                   |
+| `previous_artifact_path` / `_version` / `_sha256` / `_size` / `_cert_fingerprint` | one step back, for rollback                                                         |
+
+**Dual fingerprint**
+
+| Column                                                   | Meaning                                                                                                                  |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `cert_fingerprint`                                       | current identity, always accepted                                                                                        |
+| `next_cert_fingerprint`                                  | a rebuilt identity: accepted, promoted by its first successful handshake                                                 |
+| `previous_cert_fingerprint` + `previous_cert_expires_at` | the identity the update replaced, accepted until the grace window closes (`MUZZLE_UPDATE_CERT_GRACE_MS`, default 7 days) |
+
+The handshake (`resolvePeer` in `features/hub/ports-v2.ts`) resolves a peer
+certificate against all three. A `next` match promotes it — `next` becomes
+current, the old current becomes `previous` with an expiry, `next` is cleared —
+inside the same request, guarded by `WHERE next_cert_fingerprint = ?` so two
+racing handshakes promote once. Revocation is checked first: a revoked exclave
+is refused `4403` whichever of the three fingerprints it presents, and nothing
+is promoted.
+
+Why the grace window: after an update the fleet runs binary _N+1_ with
+certificate _C+1_. If _N+1_ misbehaves, the host can fall back to
+`muzzle-mcp.prev` — binary _N_ with certificate _C_. Without grace that host
+would be refused `4401` and the rollback would be worthless.
+
+## 4. What `update.check` and `update.fetch` do
+
+Both are ordinary ops on the existing mTLS tunnel
+(`docs/design/muzzle-tunnel.md`), so the authorization model is the one already
+in place: **the certificate names the exclave**. Neither method takes an exclave
+id — there is no id parameter to tamper with, and an exclave can only ever read
+the artifact built for its own certificate.
+
+```text
+update.check {}                                     -> { manifest: {...} | null }
+update.fetch { offset, length <= 48 KiB }           -> { offset, dataBase64, eof, sizeBytes }
+```
+
+The manifest is `{ version, sha256, sizeBytes, allowDowngrade }`. `version` is
+the version embedded in the artifact, not the version of the Hub serving it: an
+artifact built by an older Hub stays honestly labelled, and the exclave's
+post-check compares itself against exactly this value.
+
+`null` covers "no artifact" and "artifact built before release metadata
+existed". The Hub cannot label a binary it did not build, and a guess would
+either strand the host (a self-check mismatch) or let it install something it
+cannot order. `POST /api/exclaves/:id/update` is what upgrades such a row.
+
+The artifact is pulled in 48 KiB chunks because the ops plane is JSON and capped
+at 128 KiB per frame — base64 of 48 KiB plus the envelope stays comfortably
+inside it. Chunked, pull-based transfer is also the backpressure: the exclave
+asks for the next offset only after it has written the previous chunk, so the
+Hub never buffers a whole binary per request and never streams faster than the
+host's disk. A wrong offset (past the end) answers `bad_request` rather than an
+empty `eof` chunk, so a client that lost its place cannot mistake it for the end
+of the file.
+
+### Why not a separate mTLS HTTPS endpoint
+
+A second listener would need its own port, its own TLS configuration and a way
+to read the peer certificate out of a `Bun.serve` request — which Bun 1.4.5 does
+not expose (it does for `Bun.listen` sockets, which is what the exclave tunnel
+already uses). Reusing the tunnel is strictly less surface: same listener, same
+certificate check, same rate limit, same audit trail.
+
+## 5. The exclave side
+
+`clients/basic/src/update/updater.ts` polls `update.check` every 5–15 minutes
+(uniform jitter) and once shortly after start. Each pass:
+
+1. skip unless the session is ready and nothing is staged;
+2. ask for the manifest; `null` means "nothing to do" (idle, not failed);
+3. decide with `isUpdateAcceptable` (§5.1);
+4. download chunk by chunk into `muzzle-mcp.tmp-<pid>` **in the same directory**
+   (a cross-device rename would not be atomic), hashing as it writes;
+5. verify size and digest against the manifest;
+6. `chmod 0700`, then run `<tmp> --self-check` under a 15 s deadline;
+7. verify the self-check's reported version and digest;
+8. move the running binary to `muzzle-mcp.prev`, rename the staged file into
+   place.
+
+Any failure removes the temp file and leaves both the running binary and
+`.prev` untouched: a broken update must never cost a working one. The failure
+lands in the posture as `updateStatus: "failed"` plus a one-line
+`updateError`, and that same version is not retried for 30 minutes.
+
+Two invariants of the staging step are worth naming, because both are silent if
+they break:
+
+- **the runtime directory is 0700 after `mkdir`**, not only by `mkdir`: the mode
+  argument does not re-apply to a directory that already exists, and this one
+  holds a binary with a private key baked in. A directory that cannot be
+  restricted fails the stage (`dir_insecure`) before a byte is written;
+- **the chunks tile the file exactly** (`offset === received`). A gap would leave
+  a hole of zeros that the size check cannot see, and an overlap would hash the
+  same bytes twice; both are refused as `download_failed`.
+
+A download runs _between_ MCP messages: it never blocks `tools/call`, and it
+never touches stdin/stdout.
+
+### 5.1 Refusing what cannot be ordered
+
+`isUpdateAcceptable` (in `@muzzle/protocol/update`) answers:
+
+- `install` — strictly newer;
+- `current` — equal, no update;
+- `downgrade` — older and the Hub did not allow it;
+- `unorderable` — one side is not a product SemVer.
+
+A downgrade is installed only when the manifest carries `allowDowngrade: true`,
+which only an operator rollback sets (§7). An unversioned binary (a local build
+reporting `unknown`) has no baseline to protect and accepts a valid manifest;
+a manifest that is not a version is never installed.
+
+### 5.2 `--self-check`
+
+An internal flag, answered before any config read, certificate or stdin:
+
+```text
+$ ./muzzle-mcp --self-check
+{"ok":true,"version":"0.2.0","sha256":"9f2c…"}
+```
+
+The child hashes its own executable, so a binary swapped between the parent's
+digest check and the exec is caught by the binary itself. The child also runs
+with `MUZZLE_EMBED_*` and credential variables stripped: a compiled binary
+carries its identity inside itself, and a broken artifact must not appear to
+work because the parent's environment filled in the gaps.
+
+## 6. Activation: no action from the user
+
+The sequence lives in `update/activation.ts` (`runActivation`) because the
+ordering is the safety property, and every `await` in it is a window where stdin
+can still deliver a `tools/call`:
+
+1. nothing staged, or `pendingCalls > 0` → do nothing this tick;
+2. drain the fire-and-forget `sudo.report` rows, then **look at the call set
+   again**. The drain awaits, so a call that arrived meanwhile postpones the
+   attempt before anything is torn down;
+3. `session.stop()` — BYE, then FIN. This matters: the TLS socket fd would
+   survive an `execve` (fds without `FD_CLOEXEC` are inherited), so the Hub would
+   keep a half-open tunnel for the same exclave and reject the new process's
+   own admission. `stop()` is terminal for this process, so it is the point of
+   no return and is only taken with an empty call set;
+4. a call that arrived _during_ the stop cannot be answered any more (its tunnel
+   is gone): it is aborted (`handler.abortAll("activation")`) and waited for, up
+   to `ACTIVATION_SETTLE_MS` (6 s, the same grace stdin EOF gets). The exec never
+   replaces a handler that is still running a child process;
+5. `process.execve(path, [path], env)`.
+
+If the stop succeeded and the exec then throws, the image cannot recover: the
+tunnel is closed and nothing can be served. The process leaves the host runnable
+— the previous release is put back on disk, the marker is cleared so a start that
+never happened does not count towards a rollback — and exits `1` for a fresh
+start instead of lingering as a server no client can reach. A failure **before**
+the stop keeps the tunnel and is retried on the next tick.
+
+The pid stays, and so do fds 0/1/2: the agent never sees EOF and its MCP session
+continues in the new image. Two things make that continuation honest:
+
+- **`MUZZLE_MCP_STATE`** carries `{ era, initialized }` across the exec. Without
+  it a legacy client's next `tools/call` would be answered `-32002 Server not
+  initialized`, because `initialize` happened in the old image. A malformed
+  value falls back to a fresh conversation (never a crash), and a modern
+  (`2026-07-28`) conversation keeps its stateless era.
+- **`activate.json`** is the crash-loop guard: written just before the exec, and
+  erased the moment the new image reaches READY. If it is still there on
+  startup, the previous image died early. `HEALTHY_START_MS` (60 s) separates a
+  crash loop from a network problem; after `MAX_ACTIVATION_ATTEMPTS` (3) _fast_
+  deaths the `.prev` binary is restored and exec'd, and the broken one is kept as
+  `muzzle-mcp.failed`.
+
+The exec happens from a timer, not from a message handler, so it lands while the
+read loop is suspended on stdin — the one moment nothing Bun has buffered can be
+lost. This is the documented limitation: a client that pipelines complete
+requests into one chunk while the process is mid-message could lose the tail of
+that chunk. Synchronous MCP clients (one request, then wait for the answer) never
+do.
+
+There is no wrapper and no supervisor. A "graceful exit and let the client
+respawn" fallback was rejected: it only works if the client restarts a server it
+believes healthy, which no client promises.
+
+If `process.execve` is unavailable (a non-Bun runtime), activation refuses
+loudly and reports `activate_failed` instead of exiting and hoping.
+
+## 7. Operator actions (admin REST)
+
+| Endpoint                          | What it does                                                                                                           |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/exclaves/:id/update`   | rebuild this exclave (new certificate), record it as the offered release, keep the old artifact as the rollback target |
+| `POST /api/exclaves/update-all`   | the same for every active exclave, sequentially; one failure is reported, never thrown                                 |
+| `POST /api/exclaves/:id/rollback` | restore the previous release; body `{"allowDowngrade":true}` is **required**                                           |
+| `GET /api/exclaves/:id/release`   | release metadata: offered version/digest, rollback target, the Hub's own version                                       |
+
+Every mutation announces the fresh record over the existing `exclave.updated`
+admin event, so the console repaints without a refresh.
+
+A rollback reinstalls a lower version on a host that already updated, so the
+consent is explicit and doubly recorded: the request must say
+`allowDowngrade: true`, and the flag is stored on the row so the manifest
+carries it until the next successful promotion or rebuild clears it. The
+restored artifact's fingerprint becomes `next_cert_fingerprint`, so the host
+that reinstalls it is promoted normally on connect.
+
+The record exposes the result additively, next to the fields the console already
+had:
+
+```ts
+interface ExclaveRecord {
+  binaryVersion: string | null; // what the exclave attested
+  availableVersion?: string | null; // what this Hub offers
+  rollbackVersion?: string | null; // what a rollback would restore
+  stagedVersion?: string; // verified, waiting for an idle moment
+  updateStatus?: "idle" | "downloading" | "staged" | "failed";
+  updateError?: string;
+  binarySha256?: string; // digest of the running binary
+}
+```
+
+All optional: an exclave that predates self-update reports exactly the record it
+always did, and nothing about `execdVersionAllowed`/executor fields changes here
+(that is the execd-versioning work).
+
+## 8. Migrating an existing fleet (once)
+
+The old host layout has the binary at `/opt/muzzle/agents/<id>/muzzle-mcp`,
+root-owned, launched by the agent's MCP config. The new layout is user-owned, and
+the executable Hermes (or any MCP client) starts must be the new path — the
+updater can replace the file it _runs_, but it cannot repoint a config it does
+not own.
+
+1. **Build** the exclave's release: Console → Exclaves → _Update_ (or
+   `POST /api/exclaves/:id/update`). This mints a new certificate; the current
+   one keeps working until the new binary connects.
+2. **Install** the new artifact as the agent user, into the runtime path:
+
+   ```bash
+   sudo -u hermes install -d -m 0700 ~hermes/.local/share/muzzle/<exclaveId>
+   sudo -u hermes install -m 0700 /tmp/muzzle-<name>-<prefix>.bin \
+        ~hermes/.local/share/muzzle/<exclaveId>/muzzle-mcp
+   ~hermes/.local/share/muzzle/<exclaveId>/muzzle-mcp --self-check
+   ```
+
+   The `--self-check` line is the same gate the updater applies: a version and a
+   digest, or a refusal.
+3. **Repoint** the agent's MCP config at
+   `~hermes/.local/share/muzzle/<exclaveId>/muzzle-mcp` and restart the agent
+   process (on the reference host: `systemctl --user restart hermes-gateway`).
+   The new binary connects with the new certificate, the Hub promotes it, and
+   the old one enters its grace window.
+4. **Remove** the old root-owned copy: `sudo rm -rf /opt/muzzle/agents/<id>`.
+   `host.json`, `/etc/muzzle` and the executor are untouched — the host did not
+   change, only the file the agent runs.
+
+From then on the host updates itself: the artifact is pulled, verified and
+exec'd in place, and the only thing an operator sees is the version badge
+moving.
+
+## 9. Testing
+
+- `clients/basic/src/update/updater.test.ts` — the staging order and every
+  refusal: digest/size mismatch, failed and lying `--self-check`, downgrade,
+  `.prev` retention, temp cleanup, retry backoff, chunk pacing.
+- `clients/basic/src/update/activation.test.ts` — the marker, the crash-loop
+  counter, `.prev` restoration, the exec call and the inherited environment, plus
+  `runActivation`'s orderings: a call during the drain postpones the attempt; a
+  call during the stop is aborted and waited for; a failed exec reports the
+  tunnel as closed so the caller exits.
+- `clients/basic/src/update/install.test.ts` — the staging order, the 0700 on a
+  directory that already existed (`dir_insecure` when it cannot be set) and the
+  chunk-sequence guard against gaps and overlaps.
+- `clients/basic/src/update/self-check.test.ts` — the streamed digest, the one
+  JSON line, and the exit code when a candidate cannot hash itself.
+- `clients/basic/src/mcp.test.ts` — a handler started from the inherited state
+  serves `tools/call` without a second `initialize`.
+- `server/test/update.test.ts` — the manifest, chunked reassembly over the real
+  tunnel, revoked refusal, dual fingerprint (promotion, grace, expiry), the admin
+  routes and the rollback consent.
+- `server/test/db-migration.test.ts` — the self-update columns land on an older
+  database, idempotently.
+- `web/src/pages/ExclavesPage.test.tsx`,
+  `web/src/components/ExclaveDetailDialog.test.tsx` — the three badges, the
+  fleet button, the per-exclave button and the rollback confirmation.
+- `e2e/binary.e2e.ts` — the compiled artifact's own `--self-check` (version and
+  digest of the file just built) and the platform contract activation rests on:
+  `process.execve` keeps the pid, the pipes and the environment.
+
+## 10. Deliberate limitations
+
+- **No push.** The Hub does not send `update.available`; the exclave polls. A
+  push would only save a few minutes and would add an event the exclave has to
+  trust before it has verified anything.
+- **One step of rollback.** `previous_artifact_*` is a single slot; the artifact
+  two releases back is deleted on the next build. Deleting an exclave removes
+  both files — the offered artifact and the rollback target.
+- **Fleet updates are synchronous.** `update-all` answers when every build
+  finished, because each one is a real compile. A fleet large enough for that to
+  time out should update in batches (the per-exclave endpoint) instead.
+- **The build must succeed on the Hub.** An exclave whose target is not
+  buildable here (cross-compilation limits, a missing toolchain) reports the
+  build failure and keeps its release.
+- **A failed exec needs a supervisor.** Once the tunnel is closed the image
+  cannot recover, so it restores `.prev` and exits `1`; `hermes-gateway` is what
+  starts it again. Without one the exclave stays down until an operator starts
+  it — the same trade-off as any crash, chosen over a process no client can
+  reach.
+- **No end-to-end update inside the test suite.** A real one needs two product
+  versions in one run (`version.txt` is single-valued) and the poll interval is
+  the shipped 5–15 minutes, so the suite pins the halves separately: the staging
+  order against a fake transport, and the exec's pid/stdio guarantee against the
+  real runtime. The full loop — Hub offers, exclave stages, exec's itself, Hub
+  promotes `next` — is exercised on a host, which is what §8's migration is.

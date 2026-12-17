@@ -75,6 +75,9 @@ function mount(): void {
       onDownload={() => {}}
       downloading={false}
       onDelete={() => {}}
+      onUpdate={async () => {}}
+      onRollback={async () => {}}
+      updating={false}
     />,
   );
 }
@@ -177,5 +180,121 @@ describe("ExclaveDetailDialog session history", () => {
     await tick();
 
     expect(sessionRows()).toHaveLength(1);
+  });
+});
+
+describe("ExclaveDetailDialog release section", () => {
+  function mountWith(
+    overrides: Partial<ExclaveRecord>,
+    handlers: {
+      onUpdate?: () => Promise<void>;
+      onRollback?: () => Promise<void>;
+      updating?: boolean;
+    } = {},
+  ): void {
+    renderLive(
+      <ExclaveDetailDialog
+        exclave={record(overrides)}
+        live
+        onClose={() => {}}
+        onDownload={() => {}}
+        downloading={false}
+        onDelete={() => {}}
+        onUpdate={handlers.onUpdate ?? (async () => {})}
+        onRollback={handlers.onRollback ?? (async () => {})}
+        updating={handlers.updating ?? false}
+      />,
+    );
+  }
+
+  function button(label: string): HTMLButtonElement | undefined {
+    return Array.from(document.body.querySelectorAll("button")).find((entry) =>
+      entry.textContent?.includes(label),
+    ) as HTMLButtonElement | undefined;
+  }
+
+  test("an available release is stated, and Update asks the page to rebuild", async () => {
+    stubSessions([]);
+    let updates = 0;
+    mountWith(
+      { binaryVersion: "0.2.0", availableVersion: "0.3.0" },
+      {
+        onUpdate: async () => {
+          updates += 1;
+        },
+      },
+    );
+    await tick();
+
+    expect(document.body.textContent).toContain("Release");
+    expect(document.body.textContent).toContain("The Hub has v0.3.0 for this exclave");
+    expect(document.querySelector(".update-badge")?.textContent).toBe("update v0.3.0");
+
+    await act(async () => {
+      button("Update")?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(updates).toBe(1);
+  });
+
+  test("a staged release says it installs itself", async () => {
+    stubSessions([]);
+    mountWith({
+      binaryVersion: "0.2.0",
+      availableVersion: "0.3.0",
+      stagedVersion: "0.3.0",
+      updateStatus: "staged",
+    });
+    await tick();
+
+    expect(document.body.textContent).toContain("verified and installs in place");
+    expect(document.querySelector(".update-badge--staged")?.textContent).toBe("staged v0.3.0");
+  });
+
+  test("a failed update shows the reason", async () => {
+    stubSessions([]);
+    mountWith({
+      binaryVersion: "0.2.0",
+      availableVersion: "0.3.0",
+      updateStatus: "failed",
+      updateError: "sha_mismatch: digest differs",
+    });
+    await tick();
+
+    expect(document.querySelector(".update-error")?.textContent).toContain("sha_mismatch");
+  });
+
+  test("rollback asks once more, then calls through with the previous release", async () => {
+    stubSessions([]);
+    let rollbacks = 0;
+    mountWith(
+      { binaryVersion: "0.3.0", availableVersion: "0.3.0", rollbackVersion: "0.2.0" },
+      {
+        onRollback: async () => {
+          rollbacks += 1;
+        },
+      },
+    );
+    await tick();
+
+    await act(async () => {
+      button("Rollback")?.click();
+    });
+    expect(document.body.textContent).toContain("Confirm rollback to v0.2.0");
+    expect(rollbacks).toBe(0);
+
+    await act(async () => {
+      button("Confirm rollback")?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(rollbacks).toBe(1);
+  });
+
+  test("rollback is disabled when no previous release is kept", async () => {
+    stubSessions([]);
+    mountWith({ binaryVersion: "0.3.0", availableVersion: "0.3.0" });
+    await tick();
+
+    expect(button("Rollback")?.disabled).toBe(true);
   });
 });

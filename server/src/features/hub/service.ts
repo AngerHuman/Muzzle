@@ -79,6 +79,14 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
     this.adminBus.broadcast({ type: "exclave.created", exclave: record });
   }
 
+  /**
+   * An existing row changed without a build (self-update release recorded, a
+   * rebuild staged, a rollback): every admin channel gets the fresh record.
+   */
+  exclaveUpdated(record: ExclaveRecord): void {
+    this.adminBus.broadcast({ type: "exclave.updated", exclave: record });
+  }
+
   /** Hard delete completed: the row is gone; nothing trustworthy remains. */
   exclaveDeleted(exclaveId: string): void {
     this.adminBus.broadcast({ type: "exclave.deleted", exclaveId });

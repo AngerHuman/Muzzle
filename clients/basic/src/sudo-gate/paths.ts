@@ -27,8 +27,6 @@ export interface SudoGatePaths {
   execdBinary: string;
   /** `/var/lib/muzzle-execd/host.json` — the single host state file. */
   hostState: string;
-  /** `/opt/muzzle/agents` — one directory per exclave binary. */
-  agentsDir: string;
   /** `/etc/systemd/system/muzzle-execd.service`. */
   unit: string;
   /** `/run/systemd/system` — presence means "a real systemd manages this host". */
@@ -47,7 +45,6 @@ export const SUDO_GATE_PATHS: SudoGatePaths = {
   grantKeys: "/etc/muzzle/grant-keys.json",
   execdBinary: "/usr/local/sbin/muzzle-execd",
   hostState: "/var/lib/muzzle-execd/host.json",
-  agentsDir: "/opt/muzzle/agents",
   unit: "/etc/systemd/system/muzzle-execd.service",
   systemdDir: "/run/systemd/system",
   socket: "/run/muzzle/exec.sock",
@@ -70,7 +67,17 @@ export const RUNUSER_CANDIDATES = [
   "/usr/bin/runuser",
 ] as const;
 
-/** The exclave-installed copy of this binary. */
-export function installedBinaryPath(paths: SudoGatePaths, exclaveId: string): string {
-  return `${paths.agentsDir}/${exclaveId}/muzzle-mcp`;
+/**
+ * The user-owned runtime directory of one exclave (`docs/design/self-update.md`):
+ * `<agent home>/.local/share/muzzle/<exclaveId>`, mode `0700`, owned by the
+ * agent uid. The agent's MCP binary lives here and the agent itself replaces it
+ * on update — root never writes this path.
+ */
+export function runtimeDirPath(agentHome: string, exclaveId: string): string {
+  return `${agentHome}/.local/share/muzzle/${exclaveId}`;
+}
+
+/** The binary inside {@link runtimeDirPath}: what the agent's MCP config points at. */
+export function runtimeBinaryPath(agentHome: string, exclaveId: string): string {
+  return `${runtimeDirPath(agentHome, exclaveId)}/muzzle-mcp`;
 }

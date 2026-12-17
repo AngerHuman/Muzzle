@@ -1038,3 +1038,130 @@ describe("ExclavesPage detail dialog sessions over REST", () => {
     expect(rows[1]?.textContent).toContain("10.0.0.2");
   });
 });
+
+describe("ExclavesPage self-update", () => {
+  test("an available release, a staged one and a failure each earn their own badge", async () => {
+    const available = exclave({
+      id: "ex_up",
+      name: "up",
+      binaryVersion: "0.2.0",
+      availableVersion: "0.3.0",
+    });
+    const staged = exclave({
+      id: "ex_staged",
+      name: "staged",
+      binaryVersion: "0.2.0",
+      availableVersion: "0.3.0",
+      stagedVersion: "0.3.0",
+      updateStatus: "staged",
+    });
+    const failed = exclave({
+      id: "ex_failed",
+      name: "failed",
+      binaryVersion: "0.2.0",
+      availableVersion: "0.3.0",
+      updateStatus: "failed",
+      updateError: "sha_mismatch: digest differs",
+    });
+    const current = exclave({
+      id: "ex_current",
+      name: "current",
+      binaryVersion: "0.2.0",
+      availableVersion: "0.2.0",
+    });
+    mockFetch({ "/api/exclaves": [available, staged, failed, current] });
+    installStubWebSocket();
+
+    const { container } = renderLive(<ExclavesPage notify={() => {}} mockApi={false} />);
+    await tick();
+    openAndSnapshot(available, staged, failed, current);
+
+    const badges = Array.from(container.querySelectorAll(".update-badge")).map(
+      (badge) => badge.textContent ?? "",
+    );
+    expect(badges).toEqual(["update v0.3.0", "staged v0.3.0", "update failed"]);
+    // The failure explains itself in the tooltip, not in a wall of row text.
+    const failedBadge = container.querySelector(".update-badge--failed");
+    expect(failedBadge?.getAttribute("title")).toContain("sha_mismatch");
+    // A release equal to the running one is not an update.
+    expect(
+      container.querySelectorAll(".exclave-row")[3]?.querySelector(".update-badge"),
+    ).toBeNull();
+  });
+
+  test("the fleet button rebuilds every exclave and reports the outcome", async () => {
+    const notifications: Array<{ title: string; body?: string; tone?: string }> = [];
+    const calls: string[] = [];
+    mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/update-all": { updated: ["ex_1"], failed: [] },
+    });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(`${init?.method ?? "GET"} ${url}`);
+      return realFetch(input, init);
+    }) as typeof fetch;
+    installStubWebSocket();
+
+    const { container } = renderLive(
+      <ExclavesPage
+        notify={(title, body, tone) => notifications.push({ title, body, tone })}
+        mockApi={false}
+      />,
+    );
+    await tick();
+    openAndSnapshot(exclave());
+
+    const fleetButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Update fleet"),
+    );
+    expect(fleetButton).not.toBeUndefined();
+
+    await act(async () => {
+      fleetButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(calls).toContain("POST /api/exclaves/update-all");
+    expect(notifications[0]?.title).toBe("Fleet updated");
+    expect(notifications[0]?.body).toContain("1 exclave");
+  });
+
+  test("the row update button rebuilds only that exclave", async () => {
+    const notifications: Array<{ title: string }> = [];
+    const calls: string[] = [];
+    mockFetch({
+      "/api/exclaves": [exclave()],
+      "/api/exclaves/ex_1/update": exclave({ availableVersion: "0.3.0" }),
+    });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push(`${init?.method ?? "GET"} ${String(input)}`);
+      return realFetch(input, init);
+    }) as typeof fetch;
+    installStubWebSocket();
+
+    const { container } = renderLive(
+      <ExclavesPage notify={(title) => notifications.push({ title })} mockApi={false} />,
+    );
+    await tick();
+    openAndSnapshot(exclave());
+
+    const updateButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Update laptop"]',
+    );
+    expect(updateButton).not.toBeNull();
+
+    await act(async () => {
+      updateButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(calls).toContain("POST /api/exclaves/ex_1/update");
+    expect(notifications[0]?.title).toBe("Update built");
+    // The record the server answered replaces the row, so the badge appears
+    // without waiting for the exclave to report back.
+    expect(container.querySelector(".update-badge")?.textContent).toBe("update v0.3.0");
+  });
+});

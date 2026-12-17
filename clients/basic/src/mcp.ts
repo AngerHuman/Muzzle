@@ -1,3 +1,4 @@
+import { compile, IsBoolean, IsIn, IsOptional } from "@muzzle/validator";
 import type { Tool } from "./tools";
 import { BUILD_VERSION } from "./version";
 
@@ -48,11 +49,68 @@ export interface McpHandler {
    * can be reused.
    */
   abortAll(reason?: string): void;
+  /**
+   * The era and initialize flag of this conversation. A self-update execs a new
+   * binary into the same pid and the same stdin/stdout, so the new image has to
+   * learn that the client already finished `initialize` — otherwise the next
+   * legacy `tools/call` would be answered `-32002 Server not initialized`.
+   */
+  state(): McpHandlerState;
 }
 
-interface HandlerState {
+/** The slice of handler state that survives an exec (see {@link encodeMcpState}). */
+export interface McpHandlerState {
   era: "unknown" | "legacy" | "modern";
   legacyInitialized: boolean;
+}
+
+/** Env var carrying {@link McpHandlerState} across an activation. */
+export const MCP_STATE_ENV = "MUZZLE_MCP_STATE";
+
+/**
+ * One JSON object: `{ era, initialized }`. Validated on the way back in, because
+ * the variable is inherited from whatever image exec'd this one — a malformed
+ * value must fall back to a fresh conversation, never crash the server.
+ */
+class McpStateDto {
+  @IsOptional()
+  @IsIn(["unknown", "legacy", "modern"])
+  era?: "unknown" | "legacy" | "modern";
+
+  @IsOptional()
+  @IsBoolean()
+  initialized?: boolean;
+
+  static readonly validator = compile(McpStateDto, { abortEarly: true });
+}
+
+export function encodeMcpState(state: McpHandlerState): string {
+  return JSON.stringify({
+    era: state.era,
+    initialized: state.legacyInitialized,
+  });
+}
+
+/** The inherited state, or `undefined` when the variable is absent or unusable. */
+export function decodeMcpState(raw: string | undefined): Partial<McpHandlerState> | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const value = parsed as Record<string, unknown>;
+  const result = McpStateDto.validator.validate({
+    era: value.era,
+    initialized: value.initialized,
+  });
+  if (!result.ok) return undefined;
+  const state: Partial<McpHandlerState> = {};
+  if (result.value.era !== undefined) state.era = result.value.era;
+  if (result.value.initialized !== undefined) state.legacyInitialized = result.value.initialized;
+  return state;
 }
 
 /** A `tools/call` waiting for a free slot; resolved exactly once. */
@@ -81,8 +139,16 @@ export function createMcpHandler(deps: {
   log: (msg: string) => void;
   /** Product version for `serverInfo`; the build-embedded one by default. */
   version?: string;
+  /**
+   * Conversation state inherited from the image this process was exec'd from
+   * (a self-update). Absent on a normal start: an unknown era, not initialized.
+   */
+  initialState?: Partial<McpHandlerState>;
 }): McpHandler {
-  const state: HandlerState = { era: "unknown", legacyInitialized: false };
+  const state: McpHandlerState = {
+    era: deps.initialState?.era ?? "unknown",
+    legacyInitialized: deps.initialState?.legacyInitialized ?? false,
+  };
   const version = deps.version ?? BUILD_VERSION;
 
   // In-flight `tools/call` requests by id, so `notifications/cancelled` and
@@ -312,5 +378,5 @@ export function createMcpHandler(deps: {
     }
   }
 
-  return { handle, abortAll };
+  return { handle, abortAll, state: () => ({ ...state }) };
 }

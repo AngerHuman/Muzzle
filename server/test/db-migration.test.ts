@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/core/db";
-import { updateExclavePosture } from "../src/features/exclaves/repository";
+import {
+  getExclaveRowByCertFingerprint,
+  resolveExclaveByCertFingerprint,
+  updateExclavePosture,
+} from "../src/features/exclaves/repository";
 
 const dirs: string[] = [];
 
@@ -486,6 +490,92 @@ describe("default modes and binding bookkeeping migration", () => {
       ).toEqual({ default_inject: 1 });
     } finally {
       again.close();
+    }
+  });
+});
+
+describe("exclave self-update columns migration", () => {
+  /** Every column the self-update release/fingerprint state is stored in. */
+  const UPDATE_COLUMNS = [
+    "artifact_version",
+    "artifact_sha256",
+    "artifact_cert_fingerprint",
+    "artifact_allow_downgrade",
+    "previous_artifact_path",
+    "previous_artifact_version",
+    "previous_artifact_sha256",
+    "previous_artifact_size",
+    "previous_artifact_cert_fingerprint",
+    "next_cert_fingerprint",
+    "previous_cert_fingerprint",
+    "previous_cert_expires_at",
+  ];
+
+  /** Rewrites the current schema back to the pre-self-update state. */
+  function dropUpdateColumns(path: string): void {
+    const raw = new Database(path);
+    for (const column of UPDATE_COLUMNS) {
+      raw.exec(`ALTER TABLE exclaves DROP COLUMN ${column};`);
+    }
+    raw.close();
+  }
+
+  test("adds every self-update column to an older database, idempotently", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    dropUpdateColumns(path);
+
+    const db = openDatabase(path);
+    try {
+      const cols = columns(db, "exclaves");
+      for (const column of UPDATE_COLUMNS) expect(cols).toContain(column);
+      // A pre-existing row keeps its identity and reads as "no release
+      // metadata": it is simply never offered by update.check.
+      expect(
+        db
+          .query(
+            `SELECT cert_fingerprint, artifact_version, artifact_sha256,
+                    artifact_allow_downgrade, next_cert_fingerprint
+               FROM exclaves WHERE id = 'cl_abc'`,
+          )
+          .get(),
+      ).toEqual({
+        cert_fingerprint: null,
+        artifact_version: null,
+        artifact_sha256: null,
+        artifact_allow_downgrade: 0,
+        next_cert_fingerprint: null,
+      });
+    } finally {
+      db.close();
+    }
+
+    // Second start: each column exists exactly once.
+    const again = openDatabase(path);
+    try {
+      const cols = columns(again, "exclaves");
+      for (const column of UPDATE_COLUMNS) {
+        expect(cols.filter((name) => name === column)).toEqual([column]);
+      }
+    } finally {
+      again.close();
+    }
+  });
+
+  test("the single-fingerprint lookup keeps working on a migrated row", () => {
+    const path = tempDbPath();
+    createCurrentDatabase(path);
+    dropUpdateColumns(path);
+
+    const db = openDatabase(path);
+    try {
+      db.exec("UPDATE exclaves SET cert_fingerprint = 'fp-current' WHERE id = 'cl_abc';");
+      expect(getExclaveRowByCertFingerprint(db, "fp-current")?.id).toBe("cl_abc");
+      // Nothing is accepted besides the current identity until an update
+      // records a next one.
+      expect(resolveExclaveByCertFingerprint(db, "fp-other")).toBeUndefined();
+    } finally {
+      db.close();
     }
   });
 });

@@ -11,6 +11,7 @@ import {
   type SudoRequestListItem,
   type SudoRequestStatus,
 } from "./sudo";
+import type { UpdateStatus } from "./update";
 import {
   type BuildTarget,
   type OpLogStatus,
@@ -60,6 +61,25 @@ export interface ExclaveRecord {
    * Operator-facing information only: nothing about the handshake depends on it.
    */
   binaryVersionOutdated: boolean;
+  /**
+   * Product version of the artifact this Hub currently hands this exclave
+   * (`update.check`); `null` when the stored artifact predates release metadata
+   * or there is none. The console derives "update available" by ordering it
+   * against `binaryVersion`.
+   */
+  availableVersion?: string | null;
+  /** The version this Hub could roll the exclave back to; null when there is no previous artifact. */
+  rollbackVersion?: string | null;
+  /**
+   * Self-update state the exclave last attested in its posture. Every field is
+   * optional and absent until a self-updating binary connects: an older binary
+   * keeps reporting exactly the record it always did.
+   */
+  stagedVersion?: string;
+  updateStatus?: UpdateStatus;
+  updateError?: string;
+  /** sha256 of the binary the exclave is running (`Attest.posture.binarySha256`). */
+  binarySha256?: string;
   /**
    * The sudo gate projection of the exclave. Absent when sudo was never
    * configured for it; present on every record once the sudo feature ships.

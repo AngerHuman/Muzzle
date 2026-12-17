@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { Api } from "./api";
 import { TcpApi } from "./api/tcp";
 import { type Config, getConfig } from "./config";
@@ -5,13 +6,35 @@ import { collectPosture } from "./exclave/posture";
 import { createExclaveSession, type ExclaveSession } from "./exclave/session";
 import { createExecdClient } from "./execd/client";
 import { readLines } from "./framing";
-import { createMcpHandler, type JsonRpcRequest } from "./mcp";
+import {
+  createMcpHandler,
+  decodeMcpState,
+  encodeMcpState,
+  type JsonRpcRequest,
+  MCP_STATE_ENV,
+  type McpHandler,
+} from "./mcp";
 import { isSudoGateInvocation, runSudoGate } from "./sudo-gate";
 import { Tool } from "./tools";
 import { InjectSecretTool } from "./tools/inject";
 import { ListSecretsTool } from "./tools/list";
 import { GetPlainSecretTool } from "./tools/plain";
 import { SudoExecTool } from "./tools/sudo";
+import {
+  activate,
+  activationEnv,
+  bumpMarker,
+  bunExecve,
+  clearMarker,
+  nodeActivationFs,
+  planRecovery,
+  readMarker,
+  restorePrevious,
+  runActivation,
+} from "./update/activation";
+import { runtimePaths } from "./update/paths";
+import { isSelfCheckInvocation, runSelfCheckInvocation } from "./update/self-check";
+import { createSelfUpdater, type SelfUpdater } from "./update/updater";
 import { safeParse } from "./utils";
 import { BUILD_VERSION, isVersionInvocation } from "./version";
 
@@ -30,6 +53,13 @@ if (isVersionInvocation(process.argv.slice(2))) {
   process.exit(0);
 }
 
+// `--self-check` is the updater's question to a binary it downloaded but has not
+// run: one JSON line with the version and the binary's own sha256, and nothing
+// else (no config, no certificate, no stdin). See `update/self-check.ts`.
+if (isSelfCheckInvocation(process.argv.slice(2))) {
+  process.exit(await runSelfCheckInvocation());
+}
+
 // `--sudo-gate` is the installer, not the agent: it runs before the state (and
 // therefore before any config read, mTLS session or stdin handling) and exits
 // with its own code. Keeping it first also means the one-command flow never
@@ -43,9 +73,60 @@ interface State {
   config: Config;
   session: ExclaveSession;
   tools: Tool[];
+  /** Present only when the binary carries an exclave id (a self-updating build). */
+  updater?: SelfUpdater;
+  /** Runtime layout of the user-owned binary, same condition. */
+  runtime?: ReturnType<typeof runtimePaths>;
 }
 
 let state: State | undefined;
+
+/**
+ * Crash-loop guard, run before anything connects (`update/activation.ts`):
+ *
+ * - a marker from the image that exec'd this one means this version has not
+ *   proven itself yet — count the start;
+ * - after {@link MAX_ACTIVATION_ATTEMPTS} fast deaths, the release that was
+ *   replaced is put back and exec'd, so a broken build cannot outlive one bad
+ *   update.
+ *
+ * Every branch fails open: a marker that cannot be read is not a reason to
+ * refuse to start.
+ */
+function recoverFromActivation(runtime: ReturnType<typeof runtimePaths>): void {
+  const marker = readMarker(nodeActivationFs, runtime.marker);
+  const plan = planRecovery(marker, existsSync(runtime.previous));
+  if (marker === null || plan === "none") return;
+
+  if (plan === "watch") {
+    bumpMarker(nodeActivationFs, runtime.marker, marker);
+    return;
+  }
+
+  log(
+    `update — v${marker.version} started ${marker.attempts} times without reaching the Hub; ` +
+      "restoring the previous release",
+  );
+  clearMarker(nodeActivationFs, runtime.marker);
+  if (!restorePrevious(runtime, nodeActivationFs)) {
+    log("update — no previous release on disk; staying on the installed one");
+    return;
+  }
+  try {
+    bunExecve(
+      runtime.binary,
+      [runtime.binary],
+      activationEnv(process.env, { markerPath: runtime.marker }),
+    );
+  } catch (error) {
+    // The restored binary could not be exec'd: keep running this image rather
+    // than leaving the agent with no server at all.
+    log(
+      `update — could not start the restored release: ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
+}
 
 function getState() {
   if (!state) {
@@ -54,6 +135,11 @@ function getState() {
     // call, no timers), so it needs no home in `State`: it lives as long as
     // the tools that hold it.
     const execd = createExecdClient({ socketPath: config.execdSocketPath });
+    // A binary built without an exclave id cannot name its own runtime
+    // directory (and cannot be updated at all): the updater simply stays off.
+    const runtime = config.exclaveId === "" ? undefined : runtimePaths(config.exclaveId);
+    if (runtime) recoverFromActivation(runtime);
+
     const session = createExclaveSession({
       baseUrl: config.baseUrl,
       tcpPort: config.tcpPort,
@@ -67,9 +153,9 @@ function getState() {
         binaryVersion: config.version,
         // Lazy posture: re-probed on every handshake, so a SIGHUP (grant-key
         // rotation, policy change) or a reconnect attests with fresh
-        // `pinnedGrantKids`/`policyHash`. The spread satisfies the
-        // `Record<string, unknown>` identity type without touching the channel
-        // contract.
+        // `pinnedGrantKids`/`policyHash` and the current update state. The
+        // spread satisfies the `Record<string, unknown>` identity type without
+        // touching the channel contract.
         posture: async () => ({
           ...(await collectPosture(
             execd,
@@ -77,6 +163,7 @@ function getState() {
             process.arch,
             undefined,
             config.execdVersionAllowed,
+            () => state?.updater?.posture() ?? {},
           )),
         }),
       },
@@ -90,7 +177,17 @@ function getState() {
     // Linux-only v1: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.
     if (process.platform === "linux") tools.push(new SudoExecTool(api, execd));
-    state = { api, config, session, tools };
+    const updater =
+      runtime === undefined
+        ? undefined
+        : createSelfUpdater({
+            version: config.version,
+            paths: runtime,
+            transport: api,
+            isReady: () => session.isReady(),
+            log,
+          });
+    state = { api, config, session, tools, updater, ...(runtime ? { runtime } : {}) };
   }
 
   return state;
@@ -98,11 +195,132 @@ function getState() {
 
 // Bootstrap: the WS session connects (and retries) in the background while
 // stdio stays free to answer initialize/tools immediately.
-const { config, session, tools } = getState();
-const handler = createMcpHandler({ tools, log, version: config.version });
+const { config, session, tools, updater, runtime } = getState();
+const handler: McpHandler = createMcpHandler({
+  tools,
+  log,
+  version: config.version,
+  // A self-update exec'd this image into the pid and the pipes the client is
+  // still talking to: the conversation it already opened must keep working
+  // without a second `initialize`.
+  initialState: decodeMcpState(process.env[MCP_STATE_ENV]),
+});
+
+// The new image proved itself the moment it reaches the Hub: drop the
+// crash-loop marker (a marker that survives means the release is in trouble).
+let activationMarkerCleared = false;
+updater?.start();
+if (runtime !== undefined) {
+  session.onStateChange((change) => {
+    if (change.state !== "ready" || activationMarkerCleared) return;
+    activationMarkerCleared = true;
+    clearMarker(nodeActivationFs, runtime.marker);
+  });
+}
 
 // Concurrent tools/call tasks, awaited (with a grace period) on stdin EOF.
 const pendingCalls = new Set<Promise<void>>();
+
+/**
+ * Activation. The sequence lives in `update/activation.ts` (`runActivation`)
+ * because the ordering is the safety property, and it is the part tests can
+ * pin down: the idle check is repeated after every await, and a `tools/call`
+ * that arrives while the tunnel is closing is cancelled and waited for instead
+ * of being replaced by the exec.
+ *
+ * `session.stop()` is terminal — the façade never reopens the tunnel — so a
+ * failure after it cannot be recovered from inside this image. The process then
+ * leaves the host runnable (previous release back on disk, no marker claiming a
+ * start that never happened) and exits for a fresh start; staying alive would
+ * be a server nothing can talk to.
+ */
+let activating = false;
+
+async function tryActivate(): Promise<void> {
+  if (activating) return;
+  // No runtime dir means no updater, and the crash-loop marker has nowhere to
+  // live; there is nothing to activate either way.
+  if (runtime === undefined) return;
+
+  activating = true;
+  const result = await runActivation({
+    staged: () => updater?.staged(),
+    pendingCalls: () => pendingCalls.size,
+    drainReports: () =>
+      tools
+        .filter((tool): tool is SudoExecTool => tool instanceof SudoExecTool)
+        .map((tool) => tool.drainPendingReports()),
+    stopSession: () => session.stop(),
+    abortPending: (reason) => handler.abortAll(reason),
+    // Polls rather than awaits one snapshot: a call that arrives after the
+    // abort is still a call the exec must not replace, and it fails fast on the
+    // closed tunnel. The deadline bounds a child that ignores the abort.
+    settlePending: async (timeoutMs) => {
+      const until = Date.now() + timeoutMs;
+      while (pendingCalls.size > 0 && Date.now() < until) {
+        await Promise.race([Promise.allSettled([...pendingCalls]), Bun.sleep(100)]);
+      }
+    },
+    exec: (next) => {
+      const env = activationEnv(process.env, {
+        mcpState: encodeMcpState(handler.state()),
+        markerPath: runtime.marker,
+      });
+      activate({
+        binary: next.path,
+        argv: [next.path],
+        env,
+        markerPath: runtime.marker,
+        version: next.version,
+        fs: nodeActivationFs,
+        execve: bunExecve,
+      });
+    },
+  });
+
+  if (result.kind === "idle") {
+    activating = false;
+    return;
+  }
+  if (result.kind === "failed" && !result.stopped) {
+    // The tunnel is still up: this image can keep serving, and the updater's
+    // own backoff decides when to try the staged release again.
+    log(`update — activation failed: ${result.error.message}`);
+    updater?.activationFailed(result.error.message);
+    activating = false;
+    return;
+  }
+
+  if (result.kind === "failed") {
+    log(`update — activation failed: ${result.error.message}`);
+    updater?.activationFailed(result.error.message);
+  } else {
+    // `activate()` came back, so the exec did not replace the image. The tunnel
+    // is closed already: the same dead end as a failed exec.
+    log("update — the exec returned without replacing the image");
+  }
+
+  // The tunnel is gone for good. Do not linger as a process no client can
+  // reach: put the release this one replaced back on disk, leave no marker
+  // behind (a start that never happened must not count towards a rollback) and
+  // exit so the gateway starts a fresh image.
+  clearMarker(nodeActivationFs, runtime.marker);
+  updater?.stop();
+  if (restorePrevious(runtime, nodeActivationFs)) {
+    log("update — restored the previous release on disk; exiting for a restart");
+  } else {
+    log("update — no previous release on disk; exiting for a restart");
+  }
+  process.exit(1);
+}
+
+// A timer, not a check after every message: the exec has to happen while the
+// read loop is suspended on stdin, because anything Bun has already buffered
+// from the client would not survive the image swap.
+const activationTimer = setInterval(() => {
+  void tryActivate();
+}, 500);
+activationTimer.unref?.();
 
 for await (const line of readLines(Bun.stdin.stream(), {
   onOversized: (bytes) => log(`Incoming message exceeded ${bytes} bytes, discarding`),
@@ -140,6 +358,8 @@ for await (const line of readLines(Bun.stdin.stream(), {
 // them a grace period to wind down, then stop the session so its timers and
 // sockets do not keep the process alive, and wait for the closing BYE to
 // leave the kernel before exiting.
+clearInterval(activationTimer);
+updater?.stop();
 handler.abortAll("stdin_closed");
 // The grace matches the executor's own SIGTERM→SIGKILL window plus the
 // abort backstop, so a cancelled sudo_exec can still be reaped (and its

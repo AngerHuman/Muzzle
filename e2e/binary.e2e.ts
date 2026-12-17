@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { FIELD_MARKERS } from "@muzzle/protocol";
 import { McpProcess } from "./helpers/mcp";
@@ -113,6 +114,74 @@ describe("compiled binary against a separate server process", () => {
       expect(result.stdout.toString().trim()).toBe(PRODUCT_VERSION);
       // The version is the whole answer: nothing else on stdout, no log noise.
       expect(result.stderr.toString()).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "0b. --self-check answers one JSON line: its version and its own sha256, exit 0",
+    async () => {
+      // The updater asks this of a binary it downloaded but has not run: the
+      // digest is part of the answer so a swapped file is caught by the binary
+      // itself, not only by the parent (docs/design/self-update.md §5).
+      const result = Bun.spawnSync([primaryExclave.binaryPath, "--self-check"], {
+        env: { PATH: process.env.PATH ?? "" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr.toString()).toBe("");
+      const lines = result.stdout.toString().trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0] ?? "")).toEqual({
+        ok: true,
+        version: PRODUCT_VERSION,
+        sha256: createHash("sha256").update(readFileSync(primaryExclave.binaryPath)).digest("hex"),
+      });
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "0c. process.execve keeps the pid, the pipes and the environment (activation's assumption)",
+    async () => {
+      // Activation replaces the running image in place: same pid, same stdin
+      // and stdout, a fresh environment. If Bun ever stops honouring that, the
+      // agent would see EOF mid-session instead of a continuing MCP server, so
+      // the platform contract is pinned here rather than assumed.
+      const after = [
+        'let data = "";',
+        "for await (const chunk of Bun.stdin.stream()) data += new TextDecoder().decode(chunk);",
+        "console.log(JSON.stringify({ pid: process.pid, phase: process.env.MUZZLE_EXEC_PHASE, stdin: data.trim() }));",
+      ].join("\n");
+      const before = [
+        'process.stdout.write(JSON.stringify({ pid: process.pid, phase: "before" }) + "\\n");',
+        `process.execve(process.execPath, [process.execPath, "-e", ${JSON.stringify(after)}], { ...process.env, MUZZLE_EXEC_PHASE: "after" });`,
+      ].join("\n");
+
+      const proc = Bun.spawn([process.execPath, "-e", before], {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.write("ping\n");
+      await proc.stdin.end();
+      const stdout = await new Response(proc.stdout).text();
+      const exitCode = await proc.exited;
+
+      expect(exitCode).toBe(0);
+      const reported = stdout
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { pid: number; phase: string; stdin?: string });
+      expect(reported).toHaveLength(2);
+      // Same pid: the image was replaced, not a child forked.
+      expect(reported[1]?.pid).toBe(reported[0]?.pid);
+      expect(reported[0]?.phase).toBe("before");
+      expect(reported[1]?.phase).toBe("after");
+      // The pipe carried across the exec: this is what the agent's stdio is.
+      expect(reported[1]?.stdin).toBe("ping");
     },
     TEST_TIMEOUT,
   );
