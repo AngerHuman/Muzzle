@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { planFor } from "./compiler";
 import {
   type CompiledValidator,
   compile,
@@ -20,7 +21,7 @@ import {
 } from "./index";
 
 function failures(validator: CompiledValidator<unknown>, input: unknown): ValidationIssue[] {
-  const result = validator.validate(input);
+  const result = validator(input);
   expect(result.ok).toBe(false);
   if (result.ok) throw new Error("expected validation to fail");
   return result.issues;
@@ -42,12 +43,24 @@ class RefreshDto {
 }
 
 describe("compile", () => {
-  test("validate returns the parsed value", () => {
+  test("calling the compiled validator returns the parsed value", () => {
     const v = compile(RefreshDto);
-    const ok = v.validate({ mode: "op", ttlMs: 60_000 });
+    const ok = v({ mode: "op", ttlMs: 60_000 });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.value).toEqual({ mode: "op", ttlMs: 60_000 });
-    expect(v.validate({ mode: "cache" }).ok).toBe(true);
+    expect(v({ mode: "cache" }).ok).toBe(true);
+  });
+
+  test("the compiled validator is a function; the plan is cached per class", () => {
+    const v = compile(RefreshDto, { abortEarly: true });
+    expect(typeof v).toBe("function");
+    expect(v({ mode: "op" }).ok).toBe(true);
+    expect(planFor(RefreshDto)).toBe(planFor(RefreshDto));
+
+    // Same cached plan, per-call options: the root message changes, the class is not re-walked.
+    const other = compile(RefreshDto, { abortEarly: true, rootMessage: "root bad" });
+    expect(firstIssue(other, null)).toEqual({ path: "", code: "type", message: "root bad" });
+    expect(firstIssue(v, null).message).toBe("Expected an object.");
   });
 
   test("one plan per class; options (abortEarly, unknownKeyMessage) apply per call", () => {
@@ -71,7 +84,7 @@ describe("compile", () => {
   test("non-object input produces a single root issue", () => {
     const v = compile(RefreshDto, { rootMessage: "root bad" });
     for (const input of [null, 42, "x", [1], undefined]) {
-      const result = v.validate(input);
+      const result = v(input);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.issues).toEqual([{ path: "", code: "type", message: "root bad" }]);
@@ -99,7 +112,7 @@ describe("compile", () => {
       @IsString()
       a: string;
     }
-    const stripped = compile(Dto).validate({ a: "x", extra: 1 });
+    const stripped = compile(Dto)({ a: "x", extra: 1 });
     expect(stripped.ok).toBe(true);
     if (stripped.ok) expect(stripped.value).toEqual({ a: "x" });
 
@@ -136,7 +149,7 @@ describe("compile", () => {
       uris: [{ uri: "ok" }, { uri: 42 }],
     });
     expect(bad.map((issue) => issue.path)).toEqual(["refresh.ttlMs", "uris[1].uri"]);
-    const ok = v.validate({ refresh: { mode: "op" }, uris: [{ uri: "ok" }] });
+    const ok = v({ refresh: { mode: "op" }, uris: [{ uri: "ok" }] });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.value.uris[0]?.match).toBe("default");
   });
@@ -154,18 +167,18 @@ describe("compile", () => {
       @IsBoolean()
       c: boolean;
     }
-    const child = compile(Child).validate({ a: "x", b: 1 });
+    const child = compile(Child)({ a: "x", b: 1 });
     expect(child.ok).toBe(true);
     expect(firstIssue(compile(Child), { a: "x" }).path).toBe("b");
 
-    const base = compile(Base).validate({ a: "x" });
+    const base = compile(Base)({ a: "x" });
     expect(base.ok).toBe(true);
     // the base class must not have picked up the subclass fields
-    const baseBad = compile(Base).validate({ a: "x", b: 1, c: true });
+    const baseBad = compile(Base)({ a: "x", b: 1, c: true });
     expect(baseBad.ok).toBe(true);
     if (baseBad.ok) expect(Object.keys(baseBad.value)).toEqual(["a"]);
 
-    const sibling = compile(Sibling).validate({ a: "x", c: false });
+    const sibling = compile(Sibling)({ a: "x", c: false });
     expect(sibling.ok).toBe(true);
   });
 
@@ -202,7 +215,7 @@ describe("compile", () => {
     expect(bad).toHaveLength(1);
     expect(bad[0]?.path).toBe("a");
     expect(transforms).toBe(1);
-    const good = compile(Child).validate({ a: "x", b: 2 });
+    const good = compile(Child)({ a: "x", b: 2 });
     expect(good.ok).toBe(true);
     expect(transforms).toBe(2);
     // A three-level chain must not accumulate the ancestors' rules either.
@@ -214,7 +227,7 @@ describe("compile", () => {
       @Default(0)
       n: number;
     }
-    const result = compile(Dto).validate({ n: null });
+    const result = compile(Dto)({ n: null });
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.value.n).toBeNull();
   });
@@ -236,7 +249,7 @@ describe("compile", () => {
       @Default(() => [])
       tags: string[];
     }
-    const result = compile(Dto).validate({ modes: {} });
+    const result = compile(Dto)({ modes: {} });
     expect(result.ok).toBe(true);
     if (result.ok)
       expect(result.value).toEqual({ modes: { plain: false, inject: true }, tags: [] });

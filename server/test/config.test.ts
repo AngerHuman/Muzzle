@@ -326,6 +326,111 @@ describe("configuration", () => {
     expect(warning).toContain('"ed25519"');
   });
 
+  test('integer env borders: whitespace, "0", negatives, floats, giant and junk strings fall back', () => {
+    const fallback = loadConfig(
+      {},
+      {
+        API_PORT: "   ",
+        MUZZLE_OPS_LIMIT: "0",
+        MUZZLE_OPS_WINDOW_MS: "-7",
+        MUZZLE_OPS_FRAME_BYTES: "2.5",
+        MUZZLE_OPS_MAX_CONCURRENT: "9".repeat(30),
+        MUZZLE_ROTATION_WINDOW_MS: "nope",
+      },
+    );
+    expect(fallback.port).toBe(8081);
+    expect(fallback.opsLimit).toBe(20);
+    expect(fallback.opsWindowMs).toBe(10_000);
+    expect(fallback.opsFrameBytes).toBe(131_072);
+    expect(fallback.opsMaxConcurrent).toBe(4);
+    expect(fallback.rotationWindowMs).toBe(86_400_000);
+
+    // Number() quirks the DTO coercion keeps: surrounding whitespace and
+    // exponent notation still parse, exactly like the old handwritten parser.
+    const quirky = loadConfig(
+      {},
+      { API_PORT: " 9090 ", MUZZLE_OPS_LIMIT: "1e1", MUZZLE_SESSION_TIMEOUT_MS: "0x10" },
+    );
+    expect(quirky.port).toBe(9090);
+    expect(quirky.opsLimit).toBe(10);
+    expect(quirky.sessionTimeoutMs).toBe(16);
+
+    // A non-string (untyped caller) is invalid, not coerced.
+    const wrongType = loadConfig({}, { API_PORT: 42 as unknown as string });
+    expect(wrongType.port).toBe(8081);
+  });
+
+  test("non-negative port env allows 0 (ephemeral) but not negatives, blanks or floats", () => {
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "0" }).exclaveTcpPort).toBe(0);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: " 9443 " }).exclaveTcpPort).toBe(9443);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "-1" }).exclaveTcpPort).toBe(8443);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "1.5" }).exclaveTcpPort).toBe(8443);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "  " }).exclaveTcpPort).toBe(8443);
+    expect(loadConfig({}, { MUZZLE_EXCLAVE_TCP_PORT: "" }).exclaveTcpPort).toBe(8443);
+  });
+
+  test("clamped sudo knobs: blank takes the default, junk takes the default, bounds clamp", () => {
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: " " }).sudoGrantTtlSec).toBe(60);
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "" }).sudoGrantTtlSec).toBe(60);
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "abc" }).sudoGrantTtlSec).toBe(60);
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "7.5" }).sudoGrantTtlSec).toBe(60);
+    expect(loadConfig({}, { MUZZLE_SUDO_DEFAULT_TIMEOUT_MS: "1e2" }).sudoDefaultTimeoutMs).toBe(
+      1_000,
+    );
+    // A giant numeric string is beyond MAX_SAFE_INTEGER: rejected, not clamped.
+    expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "9".repeat(30) }).sudoGrantTtlSec).toBe(60);
+  });
+
+  test("algorithm env borders: blank and whitespace fall back silently, case/whitespace variants parse", () => {
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const blank = loadConfig(
+        {},
+        { MUZZLE_TLS_CERT_ALG: "   ", MUZZLE_EXCLAVE_CERT_ALG: "", MUZZLE_SUDO_SIGNING_ALG: "\t" },
+      );
+      expect(blank.tlsCertAlg).toBe("ml-dsa-65");
+      expect(blank.exclaveCertAlg).toBe("ml-dsa-65");
+      expect(blank.sudoSigningAlg).toBe("ed25519");
+      expect(warnings).toEqual([]);
+
+      const cased = loadConfig(
+        {},
+        { MUZZLE_TLS_CERT_ALG: " ED25519 ", MUZZLE_SUDO_SIGNING_ALG: "Ml-Dsa-65" },
+      );
+      expect(cased.tlsCertAlg).toBe("ed25519");
+      expect(cased.sudoSigningAlg).toBe("ml-dsa-65");
+
+      loadConfig({}, { MUZZLE_TLS_CERT_ALG: "rsa" });
+    } finally {
+      console.warn = originalWarn;
+    }
+    // Exactly one warning for the invalid value, echoing the raw text and the fallback.
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toBe(
+      '[config] MUZZLE_TLS_CERT_ALG: unknown certificate algorithm "rsa"; ' +
+        'falling back to "ml-dsa-65". Valid values: ed25519, ml-dsa-65.',
+    );
+  });
+
+  test("trimmed string envs: whitespace-only keeps the empty-string semantics of ?.trim()", () => {
+    const config = loadConfig(
+      {},
+      {
+        MUZZLE_WEB_USERNAME: "  ",
+        MUZZLE_DB_PATH: " ./data/x.db ",
+        MUZZLE_TLS_CERT_PATH: "  ",
+        MUZZLE_TLS_KEY_PATH: "/keys/server.key",
+      },
+    );
+    expect(config.username).toBe("operator"); // "" is falsy → default
+    expect(config.dbPath).toBe("./data/x.db");
+    // tlsCertPath keeps the old `?.trim()` result: "" for a whitespace-only value.
+    expect(config.tlsCertPath).toBe("");
+    expect(config.tlsKeyPath).toBe("/keys/server.key");
+  });
+
   test("sudo TTL and default timeout clamp into their contract bounds", () => {
     // Grant TTL: default 60, clamped to 5..60; junk falls back to the default.
     expect(loadConfig({}, { MUZZLE_SUDO_GRANT_TTL_SEC: "30" }).sudoGrantTtlSec).toBe(30);

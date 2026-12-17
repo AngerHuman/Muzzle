@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import {
+  SHA256_HEX_RE,
   SUDO_POLICIES,
   SUDO_REQUEST_LIMITS,
   SUDO_REQUEST_STATUSES,
@@ -11,25 +12,31 @@ import {
 } from "@muzzle/protocol";
 import {
   type ArrayOfOptions,
-  type CompiledValidator,
+  CoerceNumber,
   Custom,
   Default,
   IsArrayOf,
+  IsBlankAsAbsent,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsNullable,
   IsOptional,
   IsString,
+  isAbsolutePath,
   Matches,
+  Max,
   MaxLength,
   Min,
   MinLength,
   Transform,
+  Trim,
   type ValidationIssue,
+  Validator,
+  type ValidatorClass,
 } from "@muzzle/validator";
-import { compileDto } from "../../core/validation";
 import { SudoError, type SudoRequestsCursor } from "./types";
 
 /**
@@ -67,7 +74,6 @@ const {
 export const DEFAULT_REQUESTS_LIMIT = 200;
 export const MAX_REQUESTS_LIMIT = 200;
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const HOST_ID_RE = /^[A-Za-z0-9_.-]+$/;
 /** Unicode control category: NUL/C0, DEL and C1 never ride an argv path. */
 const CONTROL_CHAR_RE = /\p{Cc}/u;
@@ -103,20 +109,9 @@ function isBareName(value: unknown): boolean {
   return typeof value === "string" && !value.includes("/");
 }
 
-/** An absolute path without a `..` segment — the shape `cwd` and `execPath` share. */
-function isAbsolutePath(value: unknown): value is string {
-  return typeof value === "string" && value.startsWith("/") && !value.split("/").includes("..");
-}
-
 /** `execPath` adds the control-char ban on top of the absolute-path shape. */
 function isExecPath(value: unknown): boolean {
   return isAbsolutePath(value) && !CONTROL_CHAR_RE.test(value);
-}
-
-/** `args` entries are NUL-free; the array shape itself is `IsArrayOf`'s job. */
-function noNulArgs(value: unknown): boolean {
-  if (!Array.isArray(value)) return true;
-  return value.every((entry) => typeof entry !== "string" || !entry.includes("\0"));
 }
 
 /** `timeoutMs` is clamped into range, never rejected (wire contract). */
@@ -133,6 +128,8 @@ const ARGS_SCOPE: ArrayOfOptions = {
   itemMessage: ARGS_MESSAGE,
   itemMaxLength: MAX_ARG_LENGTH,
   itemMaxLengthMessage: ARGS_MESSAGE,
+  itemNoNul: true,
+  itemNoNulMessage: ARGS_MESSAGE,
 };
 
 // --- error lifting ----------------------------------------------------------------
@@ -151,8 +148,8 @@ function badRequest(issues: ValidationIssue[]): never {
   });
 }
 
-function parseSudoDto<T>(validator: CompiledValidator<T>, raw: unknown): T {
-  const result = validator.validate(raw);
+function parseSudoDto<T>(Dto: ValidatorClass<T>, raw: unknown): T {
+  const result = Dto.validate<T>(raw);
   if (!result.ok) badRequest(result.issues);
   return result.value;
 }
@@ -160,7 +157,7 @@ function parseSudoDto<T>(validator: CompiledValidator<T>, raw: unknown): T {
 // --- DTOs ------------------------------------------------------------------------
 
 /** The `sudo.request` op params; `requestId` doubles as the idempotency key. */
-class SudoRequestParamsDto {
+class SudoRequestParamsDto extends Validator {
   @Custom(isBareName, COMMAND_MESSAGE)
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MESSAGE)
   @IsNotEmpty(COMMAND_MESSAGE)
@@ -186,7 +183,6 @@ class SudoRequestParamsDto {
   @IsInt(CALLER_UID_MESSAGE)
   callerUid: number;
 
-  @Custom(noNulArgs, ARGS_MESSAGE)
   @IsArrayOf("string", ARGS_SCOPE)
   @IsOptional()
   args?: string[];
@@ -212,22 +208,18 @@ class SudoRequestParamsDto {
   @IsString(REQUEST_ID_MESSAGE)
   @IsOptional()
   requestId?: string;
-
-  static readonly validator = compileDto(SudoRequestParamsDto);
 }
 
 /** The `sudo.status` op params: one request id, scoped to the calling exclave. */
-class SudoStatusParamsDto {
+class SudoStatusParamsDto extends Validator {
   @MaxLength(MAX_REQUEST_ID_LENGTH, REQUEST_ID_MESSAGE)
   @IsNotEmpty(REQUEST_ID_MESSAGE)
   @IsString(REQUEST_ID_MESSAGE)
   requestId: string;
-
-  static readonly validator = compileDto(SudoStatusParamsDto);
 }
 
 /** The `sudo.report` op params: the audit half of the request lifecycle. */
-class SudoReportParamsDto {
+class SudoReportParamsDto extends Validator {
   @MaxLength(MAX_REQUEST_ID_LENGTH, REQUEST_ID_MESSAGE)
   @IsNotEmpty(REQUEST_ID_MESSAGE)
   @IsString(REQUEST_ID_MESSAGE)
@@ -266,12 +258,10 @@ class SudoReportParamsDto {
   @IsString(OUTPUT_SHA_MESSAGE)
   @IsNullable()
   outputSha256: string | null;
-
-  static readonly validator = compileDto(SudoReportParamsDto);
 }
 
 /** The `PATCH /api/exclaves/:id/sudo` body: every field optional, `policy` gated to v1. */
-class SudoPolicyPatchDto {
+class SudoPolicyPatchDto extends Validator {
   @IsBoolean(ENABLED_MESSAGE)
   @IsOptional()
   enabled?: boolean;
@@ -279,19 +269,15 @@ class SudoPolicyPatchDto {
   @IsEnum(SUDO_POLICIES, POLICY_MESSAGE)
   @IsOptional()
   policy?: SudoPolicy;
-
-  static readonly validator = compileDto(SudoPolicyPatchDto);
 }
 
 /** The `POST .../sudo/revoke` body: `killInFlight` optional, default true. */
-class SudoRevokeBodyDto {
+class SudoRevokeBodyDto extends Validator {
   // @Default(true) runs before the check (decorator order is bottom-up): an
   // absent killInFlight means true, an explicit non-boolean still fails.
   @IsBoolean(KILL_MESSAGE)
   @Default(true)
   killInFlight: boolean;
-
-  static readonly validator = compileDto(SudoRevokeBodyDto);
 }
 
 // --- public API ---------------------------------------------------------------------
@@ -303,7 +289,7 @@ class SudoRevokeBodyDto {
  * `prepare` resolves the pair, the grant signs it as-is).
  */
 export function validateSudoRequestParams(params: unknown): SudoRequestParams {
-  const value = parseSudoDto(SudoRequestParamsDto.validator, params);
+  const value = parseSudoDto(SudoRequestParamsDto, params);
   if (basename(value.execPath) !== value.command) {
     throw new SudoError(
       "bad_request",
@@ -316,12 +302,12 @@ export function validateSudoRequestParams(params: unknown): SudoRequestParams {
 
 /** Validates `sudo.status` params. */
 export function validateSudoStatusParams(params: unknown): SudoStatusParams {
-  return parseSudoDto(SudoStatusParamsDto.validator, params);
+  return parseSudoDto(SudoStatusParamsDto, params);
 }
 
 /** Validates `sudo.report` params. */
 export function validateSudoReportParams(params: unknown): SudoReportParams {
-  return parseSudoDto(SudoReportParamsDto.validator, params);
+  return parseSudoDto(SudoReportParamsDto, params);
 }
 
 /** The v1-gated `PATCH /api/exclaves/:id/sudo` body. */
@@ -336,7 +322,7 @@ export interface ValidatedPolicyPatch {
  * a named error instead of failing `IsEnum` (the TODO flow opens them).
  */
 export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
-  const patch = parseSudoDto(SudoPolicyPatchDto.validator, body);
+  const patch = parseSudoDto(SudoPolicyPatchDto, body);
   if (patch.policy !== undefined && patch.policy !== "always") {
     throw new SudoError("bad_request", "Only policy 'always' is enabled in v1.", {
       reason: "policy_not_supported",
@@ -347,7 +333,7 @@ export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
 
 /** Validates the revoke body: `killInFlight` optional, default true. */
 export function validateRevokeBody(body: unknown): { killInFlight: boolean } {
-  return parseSudoDto(SudoRevokeBodyDto.validator, body);
+  return parseSudoDto(SudoRevokeBodyDto, body);
 }
 
 const BEFORE_CURSOR_MESSAGE =
@@ -372,7 +358,14 @@ export function parseBeforeCursor(raw: string): SudoRequestsCursor {
   return cursor;
 }
 
-/** The cursor the raw string hides, or `undefined` for anything malformed. */
+/**
+ * The cursor the raw string hides, or `undefined` for anything malformed.
+ *
+ * Documented exception to the AGENTS.md validator rule: this is a byte-exact
+ * base64url + canonical-ISO round-trip parser, not a field-shape check — the
+ * `new Date(createdAt).toISOString() === createdAt` re-encode test has no
+ * decorator equivalent, so it stays handwritten with a reason.
+ */
 function decodeCursor(raw: string): SudoRequestsCursor | undefined {
   let parsed: unknown;
   try {
@@ -403,63 +396,74 @@ export interface SudoRequestsQuery {
   requestId?: string;
 }
 
+const LIMIT_FILTER_MESSAGE = `limit must be a whole number between 1 and ${MAX_REQUESTS_LIMIT}.`;
+
+/**
+ * The `GET /api/sudo/requests` query as one DTO (AGENTS.md). Field order is the
+ * historical check order (requestId, status, limit); blank params read as
+ * absent. `limit` is coerced after `@IsBlankAsAbsent`, so a blank value takes
+ * the caller's default instead of becoming `0`; `status`/`requestId` messages
+ * echo the raw param. `before` stays a documented exception (`decodeCursor`):
+ * a byte-exact cursor round-trip has no decorator equivalent.
+ */
+class SudoRequestsQueryDto extends Validator {
+  // IsBlankAsAbsent sits at the very bottom so an absent/blank param is omitted
+  // before any check runs (the caller maps null to undefined).
+  // Same bound as the params DTO's `requestId`; the id is only a lookup key
+  // here, but it must not be unbounded.
+  @MaxLength(MAX_REQUEST_ID_LENGTH, REQUEST_ID_MESSAGE)
+  @IsNotEmpty(REQUEST_ID_MESSAGE)
+  @IsString(REQUEST_ID_MESSAGE)
+  @IsBlankAsAbsent()
+  requestId?: string;
+
+  @IsIn(SUDO_REQUEST_STATUSES, {
+    message: (args) => `Unknown status filter "${String(args.value)}".`,
+  })
+  @IsString({ message: (args) => `Unknown status filter "${String(args.value)}".` })
+  @IsBlankAsAbsent()
+  status?: SudoRequestStatus;
+
+  @Max(MAX_REQUESTS_LIMIT, LIMIT_FILTER_MESSAGE)
+  @Min(1, LIMIT_FILTER_MESSAGE)
+  @IsInt(LIMIT_FILTER_MESSAGE)
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString(LIMIT_FILTER_MESSAGE)
+  @IsOptional()
+  limit?: number;
+
+  @IsString()
+  @IsBlankAsAbsent()
+  exclaveId?: string;
+}
+
 /**
  * Parses the audit-history query. Empty params are the client's honest "no
- * filter"; an unknown status, an out-of-range limit or a `before` that is not
- * a canonical cursor is a `bad_request`, not a silent default — a paging bug
+ * filter"; an unknown status, an out-of-range limit or a `before` that is not a
+ * canonical cursor is a `bad_request`, not a silent default — a paging bug
  * must surface, not hide behind a cap.
  */
 export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
-  const exclaveId = query.get("exclaveId");
-  const statusParam = query.get("status");
+  const get = (name: string) => query.get(name) ?? undefined;
+  const result = SudoRequestsQueryDto.validate({
+    requestId: get("requestId"),
+    status: get("status"),
+    limit: get("limit"),
+    exclaveId: get("exclaveId"),
+  });
+  if (!result.ok) badRequest(result.issues);
+  const parsed = result.value;
+
   const beforeParam = query.get("before");
-  const limitParam = query.get("limit");
-  const requestIdParam = query.get("requestId");
-
-  let requestId: string | undefined;
-  if (requestIdParam !== null && requestIdParam !== "") {
-    // Same bound as the params DTO's `requestId`; the id is only a lookup
-    // key here, but it must not be unbounded.
-    if (requestIdParam.length > MAX_REQUEST_ID_LENGTH) {
-      throw new SudoError(
-        "bad_request",
-        `requestId must be a non-empty string of at most ${MAX_REQUEST_ID_LENGTH} chars.`,
-        { reason: "requestId" },
-      );
-    }
-    requestId = requestIdParam;
-  }
-
-  let status: SudoRequestStatus | undefined;
-  if (statusParam !== null && statusParam !== "") {
-    if (!(SUDO_REQUEST_STATUSES as readonly string[]).includes(statusParam)) {
-      throw new SudoError("bad_request", `Unknown status filter "${statusParam}".`, {
-        reason: "status",
-      });
-    }
-    status = statusParam as SudoRequestStatus;
-  }
-
-  let limit = DEFAULT_REQUESTS_LIMIT;
-  if (limitParam !== null && limitParam.trim() !== "") {
-    const parsed = Number(limitParam);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_REQUESTS_LIMIT) {
-      throw new SudoError(
-        "bad_request",
-        `limit must be a whole number between 1 and ${MAX_REQUESTS_LIMIT}.`,
-        { reason: "limit" },
-      );
-    }
-    limit = parsed;
-  }
-
   return {
-    ...(exclaveId !== null && exclaveId !== "" ? { exclaveId } : {}),
-    ...(status !== undefined ? { status } : {}),
+    ...(parsed.exclaveId !== undefined ? { exclaveId: parsed.exclaveId } : {}),
+    ...(parsed.status !== undefined ? { status: parsed.status } : {}),
     ...(beforeParam !== null && beforeParam !== ""
       ? { before: parseBeforeCursor(beforeParam) }
       : {}),
-    ...(requestId !== undefined ? { requestId } : {}),
-    limit,
+    ...(parsed.requestId !== undefined ? { requestId: parsed.requestId } : {}),
+    limit: parsed.limit ?? DEFAULT_REQUESTS_LIMIT,
   };
 }

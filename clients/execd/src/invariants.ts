@@ -23,6 +23,7 @@
  */
 
 import { basename } from "node:path";
+import { isAbsolutePath } from "@muzzle/validator";
 
 const MAX_PATH_LENGTH = 1024;
 
@@ -111,11 +112,9 @@ export function assertNotInterpreter(execPath: string): void {
   }
 }
 
-/** An absolute path without a `..` segment — the shape `execPath`/`cwd` need. */
+/** An absolute path without a `..` segment, within the executor's path cap. */
 export function isAbsolutePathWithoutDotDot(value: string): boolean {
-  return (
-    value.startsWith("/") && value.length <= MAX_PATH_LENGTH && !value.split("/").includes("..")
-  );
+  return value.length <= MAX_PATH_LENGTH && isAbsolutePath(value);
 }
 
 /** True when `key` would let the caller steer the loader or the lookup path. */

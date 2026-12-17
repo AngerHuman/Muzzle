@@ -2,8 +2,20 @@ import { fileURLToPath } from "node:url";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
-import { IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/validator";
-import { compileDto } from "./validation";
+import {
+  CoerceNumber,
+  IsBlankAsAbsent,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  Matches,
+  Min,
+  Transform,
+  Trim,
+  Validator,
+  type ValidatorClass,
+} from "@muzzle/validator";
 
 type PasswordSource = "env" | "demo" | "generated";
 
@@ -115,32 +127,28 @@ const DEFAULT_EXECD_GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_REPO_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
 
-class GithubRepoDto {
+class GithubRepoDto extends Validator {
   @Matches(GITHUB_REPO_RE, "expected owner/repo")
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   repo?: string;
-
-  static readonly validator = compileDto(GithubRepoDto);
 }
 
 /** `https://host[:port][/api/v3]` API base (GHE carries a path); no trailing slash. */
 const GITHUB_API_BASE_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~/-]+)?$/;
 
-class GithubApiBaseDto {
+class GithubApiBaseDto extends Validator {
   @Matches(GITHUB_API_BASE_RE, "expected an https:// host[:port] API base")
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   base?: string;
-
-  static readonly validator = compileDto(GithubApiBaseDto);
 }
 
 /** Validated `owner/repo` for one candidate env value, or `""` when absent/invalid. */
 function githubRepoEnv(envName: string, raw: string | undefined, fallback: string): string {
-  const result = GithubRepoDto.validator.validate({ repo: raw });
+  const result = GithubRepoDto.validate({ repo: raw });
   if (result.ok) return result.value.repo ?? fallback;
   if (raw !== undefined && raw.trim() !== "") {
     console.warn(
@@ -153,7 +161,7 @@ function githubRepoEnv(envName: string, raw: string | undefined, fallback: strin
 
 /** Validated API base for one candidate env value, or the fallback when absent/invalid. */
 function githubApiBaseEnv(envName: string, raw: string | undefined, fallback: string): string {
-  const result = GithubApiBaseDto.validator.validate({ base: raw });
+  const result = GithubApiBaseDto.validate({ base: raw });
   if (result.ok) return result.value.base ?? fallback;
   if (raw !== undefined && raw.trim() !== "") {
     console.warn(
@@ -164,23 +172,138 @@ function githubApiBaseEnv(envName: string, raw: string | undefined, fallback: st
   return fallback;
 }
 
+// --- env parsing DTOs (AGENTS.md: structured env input goes through
+// @muzzle/validator, never handwritten Number()/regex checks) -------------------
+//
+// Decorator order is TC39 bottom-up: base/transform decorators sit BELOW the
+// constraints, so IsString → Trim → IsBlankAsAbsent → CoerceNumber → IsInt →
+// Min/Max. IsBlankAsAbsent runs before CoerceNumber, so a blank value is absent
+// (caller fallback) and never coerces to 0.
+
+/** Positive-integer env value; blank/junk reads as absent → caller fallback. */
+class PositiveIntEnvDto extends Validator {
+  @Min(1)
+  @IsInt()
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: number;
+}
+
+/** Like PositiveIntEnvDto but allows 0 (ephemeral port, used by tests). */
+class NonNegativeIntEnvDto extends Validator {
+  @Min(0)
+  @IsInt()
+  @CoerceNumber()
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: number;
+}
+
+function envInt(
+  Dto: ValidatorClass<{ value?: number }>,
+  raw: string | undefined,
+  fallback: number,
+): number {
+  const result = Dto.validate<{ value?: number }>({ value: raw });
+  return result.ok && result.value.value !== undefined ? result.value.value : fallback;
+}
+
 function positiveInt(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const value = Number(raw);
-  return Number.isInteger(value) && value > 0 ? value : fallback;
+  return envInt(PositiveIntEnvDto, raw, fallback);
 }
 
 /** Like positiveInt but allows 0 (ephemeral port, used by tests). */
 function nonNegativeInt(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const value = Number(raw);
-  return Number.isInteger(value) && value >= 0 ? value : fallback;
+  return envInt(NonNegativeIntEnvDto, raw, fallback);
 }
 
-function boolEnv(raw: string | undefined): boolean {
-  if (!raw) return false;
-  const lower = raw.toLowerCase();
-  return raw === "1" || lower === "true" || lower === "yes";
+/**
+ * One compiled DTO per clamp window: an integer env value is clamped into
+ * `min..max` (never rejected — a sudo knob cannot drift past a contract bound),
+ * while junk reads as absent and takes the fallback.
+ */
+function clampedIntDto(min: number, max: number): ValidatorClass<{ value?: number }> {
+  return class ClampedIntEnvDto extends Validator {
+    @Transform((value: never) =>
+      typeof value === "number" ? Math.min(Math.max(value, min), max) : value,
+    )
+    @IsInt()
+    @CoerceNumber()
+    @IsBlankAsAbsent()
+    @Trim()
+    @IsString()
+    value?: number;
+  };
+}
+
+const GRANT_TTL_ENV = clampedIntDto(
+  SUDO_REQUEST_LIMITS.minGrantTtlSec,
+  SUDO_REQUEST_LIMITS.maxGrantTtlSec,
+);
+const DEFAULT_TIMEOUT_ENV = clampedIntDto(
+  SUDO_REQUEST_LIMITS.minTimeoutMs,
+  SUDO_REQUEST_LIMITS.maxTimeoutMs,
+);
+
+/**
+ * Reads an integer env var with a fallback for missing or unparseable values,
+ * then clamps the result into the validator's `min..max` window.
+ */
+function clampedInt(
+  raw: string | undefined,
+  fallback: number,
+  Dto: ValidatorClass<{ value?: number }>,
+): number {
+  return envInt(Dto, raw, fallback);
+}
+
+/**
+ * Algorithm env DTO: absent/blank reads as absent, otherwise trim, lowercase,
+ * then membership in the allowed list.
+ */
+function algEnvDto(algorithms: readonly string[]): ValidatorClass<{ value?: string }> {
+  return class AlgEnvDto extends Validator {
+    @IsIn(algorithms)
+    @Transform((value: never) =>
+      typeof value === "string" ? (value as string).toLowerCase() : value,
+    )
+    @IsBlankAsAbsent()
+    @Trim()
+    @IsString()
+    @IsOptional()
+    value?: string;
+  };
+}
+
+const CERT_ALG_ENV = algEnvDto(CERT_ALGORITHMS);
+const SUDO_ALG_ENV = algEnvDto(SUDO_GRANT_ALGS);
+
+/**
+ * Validated algorithm for one candidate env value, or the fallback. An unknown
+ * non-blank value warns loudly (naming variable, raw value and fallback) — the
+ * warning text is part of the operator contract.
+ */
+function algEnv(
+  envName: string,
+  raw: string | undefined,
+  algorithms: readonly string[],
+  fallback: string,
+  Dto: ValidatorClass<{ value?: string }>,
+  label: string,
+): string {
+  const result = Dto.validate<{ value?: string }>({ value: raw });
+  // Absent/blank is a silent fallback (the DTO omits it); only a present but
+  // unknown value reaches the checks and warns, naming variable, raw value and
+  // fallback.
+  if (result.ok) return result.value.value ?? fallback;
+  console.warn(
+    `[config] ${envName}: unknown ${label} ${JSON.stringify(raw)}; ` +
+      `falling back to "${fallback}". Valid values: ${algorithms.join(", ")}.`,
+  );
+  return fallback;
 }
 
 /**
@@ -192,42 +315,53 @@ function certAlgEnv(
   raw: string | undefined,
   fallback: SelfSignedCertAlgorithm,
 ): SelfSignedCertAlgorithm {
-  const value = raw?.trim().toLowerCase();
-  if (value === undefined || value === "") return fallback;
-  if ((CERT_ALGORITHMS as readonly string[]).includes(value)) {
-    return value as SelfSignedCertAlgorithm;
-  }
-  console.warn(
-    `[config] ${envName}: unknown certificate algorithm ${JSON.stringify(raw)}; ` +
-      `falling back to "${fallback}". Valid values: ${CERT_ALGORITHMS.join(", ")}.`,
-  );
-  return fallback;
+  return algEnv(
+    envName,
+    raw,
+    CERT_ALGORITHMS,
+    fallback,
+    CERT_ALG_ENV,
+    "certificate algorithm",
+  ) as SelfSignedCertAlgorithm;
 }
 
 /** Reads the sudo grant-signature algorithm env var; junk falls back to ed25519 with a warning. */
 function sudoAlgEnv(raw: string | undefined): SudoGrantAlg {
-  const value = raw?.trim().toLowerCase();
-  if (value === undefined || value === "") return "ed25519";
-  if ((SUDO_GRANT_ALGS as readonly string[]).includes(value)) {
-    return value as SudoGrantAlg;
-  }
-  console.warn(
-    `[config] MUZZLE_SUDO_SIGNING_ALG: unknown grant algorithm ${JSON.stringify(raw)}; ` +
-      `falling back to "ed25519". Valid values: ${SUDO_GRANT_ALGS.join(", ")}.`,
-  );
-  return "ed25519";
+  return algEnv(
+    "MUZZLE_SUDO_SIGNING_ALG",
+    raw,
+    SUDO_GRANT_ALGS,
+    "ed25519",
+    SUDO_ALG_ENV,
+    "grant algorithm",
+  ) as SudoGrantAlg;
 }
 
 /**
- * Reads an integer env var with a fallback for missing or unparseable values,
- * then clamps the result into `min..max` — a sudo knob can never drift past a
- * contract bound (e.g. a grant TTL longer than the one-shot window allows).
+ * `raw?.trim()` through a DTO: undefined stays undefined, anything else is the
+ * trimmed string (a whitespace-only value trims to `""`, exactly like the
+ * handwritten `?.trim()` it replaces).
  */
-function clampedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value)) return fallback;
-  return Math.min(Math.max(value, min), max);
+class TrimmedStringEnvDto extends Validator {
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
+function trimmedEnv(raw: string | undefined): string | undefined {
+  const result = TrimmedStringEnvDto.validate({ value: raw });
+  return result.ok ? result.value.value : undefined;
+}
+
+// --- documented domain exceptions (AGENTS.md): not DTO shapes ----------------
+// boolEnv is a truthy-set parser, renamedEnv is a deprecation fallback chain,
+// resolvePassword is credential resolution with side conditions, and the CORS
+// list is a CSV split — none of them is a field-shape validation.
+
+function boolEnv(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  return raw === "1" || lower === "true" || lower === "yes";
 }
 
 /**
@@ -300,12 +434,14 @@ export function loadConfig(
 
   return {
     port: overrides.port ?? positiveInt(env.API_PORT, 8081),
-    username: overrides.username ?? (env.MUZZLE_WEB_USERNAME?.trim() || "operator"),
+    username: overrides.username ?? (trimmedEnv(env.MUZZLE_WEB_USERNAME) || "operator"),
     password,
     passwordSource,
-    dbPath: overrides.dbPath ?? (env.MUZZLE_DB_PATH?.trim() || "./data/muzzle.db"),
-    artifactDir: overrides.artifactDir ?? (env.MUZZLE_ARTIFACT_DIR?.trim() || "./data/artifacts"),
-    buildScript: overrides.buildScript ?? (env.MUZZLE_BUILD_SCRIPT?.trim() || DEFAULT_BUILD_SCRIPT),
+    dbPath: overrides.dbPath ?? (trimmedEnv(env.MUZZLE_DB_PATH) || "./data/muzzle.db"),
+    artifactDir:
+      overrides.artifactDir ?? (trimmedEnv(env.MUZZLE_ARTIFACT_DIR) || "./data/artifacts"),
+    buildScript:
+      overrides.buildScript ?? (trimmedEnv(env.MUZZLE_BUILD_SCRIPT) || DEFAULT_BUILD_SCRIPT),
     execdGithubRepo:
       overrides.execdGithubRepo ??
       githubRepoEnv(
@@ -321,7 +457,7 @@ export function loadConfig(
         DEFAULT_EXECD_GITHUB_API_BASE,
       ),
     buildMock: overrides.buildMock ?? boolEnv(env.MUZZLE_BUILD_MOCK),
-    staticDir: overrides.staticDir ?? (env.MUZZLE_STATIC_DIR?.trim() || "web/dist"),
+    staticDir: overrides.staticDir ?? (trimmedEnv(env.MUZZLE_STATIC_DIR) || "web/dist"),
     corsOrigins:
       overrides.corsOrigins ??
       corsRaw
@@ -343,7 +479,8 @@ export function loadConfig(
       ),
     exclaveTcpHost:
       overrides.exclaveTcpHost ??
-      (renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")?.trim() || "0.0.0.0"),
+      (trimmedEnv(renamedEnv(env, "MUZZLE_EXCLAVE_TCP_HOST", "MUZZLE_ENCLAVE_TCP_HOST")) ||
+        "0.0.0.0"),
     exclaveMaxConnections:
       overrides.exclaveMaxConnections ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_CONNECTIONS, 256),
     exclaveMaxPerIp: overrides.exclaveMaxPerIp ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_PER_IP, 128),
@@ -351,8 +488,8 @@ export function loadConfig(
       overrides.rotationWindowMs ?? positiveInt(env.MUZZLE_ROTATION_WINDOW_MS, 86_400_000),
     updateCertGraceMs:
       overrides.updateCertGraceMs ?? positiveInt(env.MUZZLE_UPDATE_CERT_GRACE_MS, 7 * 86_400_000),
-    tlsCertPath: overrides.tlsCertPath ?? env.MUZZLE_TLS_CERT_PATH?.trim(),
-    tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
+    tlsCertPath: overrides.tlsCertPath ?? trimmedEnv(env.MUZZLE_TLS_CERT_PATH),
+    tlsKeyPath: overrides.tlsKeyPath ?? trimmedEnv(env.MUZZLE_TLS_KEY_PATH),
     tlsCertAlg:
       overrides.tlsCertAlg ??
       certAlgEnv("MUZZLE_TLS_CERT_ALG", env.MUZZLE_TLS_CERT_ALG, "ml-dsa-65"),
@@ -369,31 +506,21 @@ export function loadConfig(
     // `|| undefined`: a whitespace-only env value trims to `""`, which must
     // read as "not set" (the Boolean() pairing checks treat `""` as set).
     sudoSigningKeyPath:
-      overrides.sudoSigningKeyPath ?? (env.MUZZLE_SUDO_SIGNING_KEY_PATH?.trim() || undefined),
+      overrides.sudoSigningKeyPath ?? (trimmedEnv(env.MUZZLE_SUDO_SIGNING_KEY_PATH) || undefined),
     sudoSigningPubPath:
-      overrides.sudoSigningPubPath ?? (env.MUZZLE_SUDO_SIGNING_PUB_PATH?.trim() || undefined),
+      overrides.sudoSigningPubPath ?? (trimmedEnv(env.MUZZLE_SUDO_SIGNING_PUB_PATH) || undefined),
     sudoSigningKeyNextPath:
       overrides.sudoSigningKeyNextPath ??
-      (env.MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH?.trim() || undefined),
+      (trimmedEnv(env.MUZZLE_SUDO_SIGNING_KEY_NEXT_PATH) || undefined),
     sudoSigningPubNextPath:
       overrides.sudoSigningPubNextPath ??
-      (env.MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH?.trim() || undefined),
+      (trimmedEnv(env.MUZZLE_SUDO_SIGNING_PUB_NEXT_PATH) || undefined),
     sudoSigningAlg: overrides.sudoSigningAlg ?? sudoAlgEnv(env.MUZZLE_SUDO_SIGNING_ALG),
     sudoGrantTtlSec:
       overrides.sudoGrantTtlSec ??
-      clampedInt(
-        env.MUZZLE_SUDO_GRANT_TTL_SEC,
-        SUDO_REQUEST_LIMITS.maxGrantTtlSec,
-        SUDO_REQUEST_LIMITS.minGrantTtlSec,
-        SUDO_REQUEST_LIMITS.maxGrantTtlSec,
-      ),
+      clampedInt(env.MUZZLE_SUDO_GRANT_TTL_SEC, SUDO_REQUEST_LIMITS.maxGrantTtlSec, GRANT_TTL_ENV),
     sudoDefaultTimeoutMs:
       overrides.sudoDefaultTimeoutMs ??
-      clampedInt(
-        env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS,
-        60_000,
-        SUDO_REQUEST_LIMITS.minTimeoutMs,
-        SUDO_REQUEST_LIMITS.maxTimeoutMs,
-      ),
+      clampedInt(env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS, 60_000, DEFAULT_TIMEOUT_ENV),
   };
 }

@@ -38,8 +38,8 @@ import {
   IsOptional,
   MaxLength,
   OmitWhen,
+  Validator,
 } from "@muzzle/validator";
-import { compileDto } from "../../core/validation";
 import { OPS_METHOD_CHARS } from "../logs";
 
 export type { AdminReqId };
@@ -84,20 +84,18 @@ function isReqId(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-class ReqIdFrameDto {
+class ReqIdFrameDto extends Validator {
   @Custom(isReqId, REQ_ID_MESSAGE)
   @OmitWhen((value) => value === null)
   @IsOptional()
   reqId?: AdminReqId;
-
-  static readonly validator = compileDto(ReqIdFrameDto);
 }
 
 /**
  * `null` and `""` are the client's honest "all", not a filter, so the keys are
  * simply absent from the parsed filter. A non-blank value must still match.
  */
-class WatchFilterDto {
+class WatchFilterDto extends Validator {
   // IsBlankAsAbsent drops ""/null before the steps; a non-blank value then
   // only needs the type and the length cap, both enforced by MaxLength.
   @MaxLength(EXCLAVE_ID_MAX_CHARS, EXCLAVE_ID_MESSAGE)
@@ -113,15 +111,13 @@ class WatchFilterDto {
   @IsEnum(OP_STATUSES, STATUS_MESSAGE)
   @IsBlankAsAbsent()
   status?: OpLogStatus;
-
-  static readonly validator = compileDto(WatchFilterDto);
 }
 
 type ReadReqId = { ok: true; value?: AdminReqId } | { ok: false; message: string };
 
 /** The `reqId` half of a frame: a malformed id must never be echoed back. */
 function readReqId(payload: Record<string, unknown>): ReadReqId {
-  const result = ReqIdFrameDto.validator.validate(payload);
+  const result = ReqIdFrameDto.validate(payload);
   if (!result.ok) return { ok: false, message: result.issues[0]?.message ?? REQ_ID_MESSAGE };
   return { ok: true, value: result.value.reqId };
 }
@@ -146,7 +142,7 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
     const reqId = readReqId(payload);
     if (!reqId.ok) return badRequest("logs.watch", reqId.message);
 
-    const filter = WatchFilterDto.validator.validate(payload);
+    const filter = WatchFilterDto.validate(payload);
     if (!filter.ok) {
       return badRequest("logs.watch", filter.issues[0]?.message ?? EXCLAVE_ID_MESSAGE, reqId.value);
     }

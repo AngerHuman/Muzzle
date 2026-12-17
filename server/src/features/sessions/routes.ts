@@ -1,8 +1,27 @@
 import type { Database } from "bun:sqlite";
+import { CoerceNumber, IsInt, IsOptional, OmitWhen, Transform, Validator } from "@muzzle/validator";
 import { json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import { listSessions } from "./service";
+
+/**
+ * The `GET /api/sessions` query as one small DTO (AGENTS.md). A non-integer
+ * `limit` is dropped (`@OmitWhen`), never an error: the caller's page default
+ * (100) is the soft fallback. `active` maps "true"/"false" to booleans and
+ * anything else to absent.
+ */
+class SessionsQueryDto extends Validator {
+  @IsInt()
+  @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
+  @CoerceNumber()
+  @IsOptional()
+  limit?: number;
+
+  @Transform((value: never) => (value === "true" ? true : value === "false" ? false : undefined))
+  @IsOptional()
+  active?: boolean;
+}
 
 export interface SessionRouteDeps {
   db: Database;
@@ -23,13 +42,16 @@ function sessionsFromQuery(db: Database, url: URL) {
   // instead of silently returning the unfiltered list.
   const exclaveId =
     url.searchParams.get("exclaveId") ?? url.searchParams.get("enclaveId") ?? undefined;
-  const activeRaw = url.searchParams.get("active");
-  const limitRaw = Number(url.searchParams.get("limit") ?? "100");
-  const limit = Number.isInteger(limitRaw) ? limitRaw : 100;
+  const params = url.searchParams;
+  const result = SessionsQueryDto.validate({
+    limit: params.get("limit") ?? undefined,
+    active: params.get("active") ?? undefined,
+  });
+  const query = result.ok ? result.value : {};
 
   return listSessions(db, {
     exclaveId: exclaveId || undefined,
-    active: activeRaw === "true" ? true : activeRaw === "false" ? false : undefined,
-    limit,
+    active: query.active,
+    limit: query.limit ?? 100,
   });
 }

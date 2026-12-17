@@ -107,7 +107,13 @@ export class SudoGateUserError extends Error {
   }
 }
 
-/** Parses `/etc/passwd`; malformed rows are skipped, not fatal. */
+/**
+ * Parses `/etc/passwd`; malformed rows are skipped, not fatal.
+ *
+ * Documented exception to the AGENTS.md validator rule: this is OS/external
+ * file format parsing (`/etc/passwd`, sudoers), not a structured DTO input —
+ * no decorator set describes the colon-separated system format.
+ */
 export function parsePasswd(text: string): PasswdEntry[] {
   const entries: PasswdEntry[] = [];
   for (const line of text.split("\n")) {

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { EXECD_VERSION_RE } from "@muzzle/protocol/execd";
-import { compile, IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/validator";
+import { IsBlankAsAbsent, IsString, Matches, Trim, Validator } from "@muzzle/validator";
 
 /**
  * The execd's OWN SemVer — independent of the Muzzle product version and of any
@@ -21,19 +21,17 @@ import { compile, IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/valid
 export const UNKNOWN_EXECD_VERSION = "unknown";
 
 /** One candidate execd version, validated like any other version in Muzzle. */
-class ExecdVersionDto {
+class ExecdVersionDto extends Validator {
   @Matches(EXECD_VERSION_RE, "expected an execd SemVer like 2.1.0")
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   value?: string;
-
-  static readonly validator = compile(ExecdVersionDto, { abortEarly: true });
 }
 
 /** Trimmed execd SemVer for one candidate, or `""` when it is absent or not one. */
 export function normalizeExecdVersion(value: string | undefined): string {
-  const result = ExecdVersionDto.validator.validate({ value });
+  const result = ExecdVersionDto.validate({ value });
   return result.ok ? (result.value.value ?? "") : "";
 }
 

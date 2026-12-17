@@ -14,8 +14,9 @@ import {
   Max,
   Min,
   Trim,
+  Validator,
 } from "@muzzle/validator";
-import { compileDto, invalid, parseDto } from "../../core/validation";
+import { invalid, parseDto } from "../../core/validation";
 import { BUILD_TARGETS, type BuildTarget } from "./types";
 
 export interface ValidatedBuildInput {
@@ -27,7 +28,7 @@ export interface ValidatedBuildInput {
 const NAME_MESSAGE = `Name must be ${EXCLAVE_NAME_MIN_LENGTH}–${EXCLAVE_NAME_MAX_LENGTH} characters and use only letters, numbers, dashes or underscores.`;
 const PORT_MESSAGE = `Port must be a whole number between 1 and ${MAX_PORT}.`;
 
-class BuildInputDto {
+class BuildInputDto extends Validator {
   @Matches(EXCLAVE_NAME_RE, NAME_MESSAGE)
   @Trim()
   name: string;
@@ -45,12 +46,10 @@ class BuildInputDto {
 
   @IsEnum(BUILD_TARGETS, "Choose a supported build target.")
   target: BuildTarget;
-
-  static readonly validator = compileDto(BuildInputDto);
 }
 
 export function validateBuildInput(body: Record<string, unknown>): ValidatedBuildInput {
-  const dto = parseDto(BuildInputDto.validator, body);
+  const dto = parseDto(BuildInputDto, body);
   return {
     name: dto.name,
     baseUrl: normalizeBaseUrl(dto.baseUrl, dto.port),

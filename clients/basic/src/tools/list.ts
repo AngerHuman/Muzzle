@@ -1,4 +1,21 @@
+import { IsOptional, OmitWhen, Validator } from "@muzzle/validator";
 import { Tool } from ".";
+
+/**
+ * The `list_secrets` paging params (AGENTS.md). Invalid values are dropped
+ * (`@OmitWhen`), never an error: the caller sends no paging field and the
+ * server applies its own default, so a malformed page request cannot fail the
+ * listing.
+ */
+class ListPagingDto extends Validator {
+  @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
+  @IsOptional()
+  limit?: number;
+
+  @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
+  @IsOptional()
+  offset?: number;
+}
 
 /**
  * Lists available secrets from the Muzzle server: key, type, enabled modes,
@@ -24,16 +41,11 @@ export class ListSecretsTool extends Tool {
   };
 
   async execute(input?: unknown) {
-    const paging = (input ?? {}) as { limit?: number; offset?: number };
+    const result = ListPagingDto.validate(input ?? {});
+    const paging = result.ok ? result.value : {};
     return await this.api.list({
-      limit:
-        typeof paging.limit === "number" && Number.isInteger(paging.limit)
-          ? paging.limit
-          : undefined,
-      offset:
-        typeof paging.offset === "number" && Number.isInteger(paging.offset)
-          ? paging.offset
-          : undefined,
+      limit: paging.limit,
+      offset: paging.offset,
     });
   }
 }

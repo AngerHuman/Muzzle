@@ -1705,6 +1705,43 @@ describe("admin WebSocket log tail", () => {
   });
 });
 
+describe("sessions query parsing", () => {
+  test("a non-integer limit is a soft fallback to the page default, never a 400; active only maps true/false", async () => {
+    const built = await ctx.buildMockExclave();
+    const { connection, welcome } = await openExclave(ctx, built.credentials);
+
+    const all = (await (await ctx.api("/api/sessions")).json()) as SessionRecord[];
+    expect(all.length).toBeGreaterThan(0);
+
+    // Non-integer limits fall back to 100 (the endpoint stays total, never a 400).
+    for (const limit of ["abc", "1.5", "0x10zz"]) {
+      const response = await ctx.api(`/api/sessions?limit=${encodeURIComponent(limit)}`);
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as SessionRecord[]).length).toBe(all.length);
+    }
+    // Integer limits (even 0 or negative) pass through; the service clamps to 1.
+    for (const limit of ["-3", ""]) {
+      const response = await ctx.api(`/api/sessions?limit=${encodeURIComponent(limit)}`);
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as SessionRecord[]).length).toBe(1);
+    }
+    // A valid limit caps the page; "" coerces to 0 and the service clamps to 1.
+    const capped = (await (await ctx.api("/api/sessions?limit=1")).json()) as SessionRecord[];
+    expect(capped).toHaveLength(1);
+    // active=maybe is "no filter", not an error.
+    const unfiltered = (await (
+      await ctx.api(`/api/sessions?active=maybe`)
+    ).json()) as SessionRecord[];
+    expect(unfiltered.length).toBe(all.length);
+    const active = (await (
+      await ctx.api(`/api/sessions?exclaveId=${built.exclave.id}&active=true`)
+    ).json()) as SessionRecord[];
+    expect(active.some((session) => session.id === welcome.sessionId)).toBe(true);
+
+    connection.close();
+  });
+});
+
 describe("restart and persistence", () => {
   test("open sessions are reconciled to server_restart on startup", async () => {
     const dir = mkdtempSync(join(tmpdir(), "muzzle-bun-restart-"));

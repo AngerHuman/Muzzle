@@ -10,6 +10,21 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
+import { SHA256_HEX_RE } from "@muzzle/protocol/update";
+import {
+  Custom,
+  IsArrayOf,
+  IsIn,
+  IsInt,
+  IsString,
+  isAbsolutePath,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+  MinLength,
+  Validator,
+} from "@muzzle/validator";
 import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
 
 /**
@@ -35,7 +50,6 @@ import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
 
 /** Strict base64url alphabet; `Buffer.from(..., "base64url")` silently drops anything else. */
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 /**
  * The jti is interpolated into the systemd scope unit name
@@ -72,74 +86,104 @@ function refuse(
     : { ok: false, code, message, details };
 }
 
-function isAbsolutePath(value: string): boolean {
-  return value.startsWith("/") && !value.split("/").includes("..");
+/**
+ * The decoded grant claim as one DTO (AGENTS.md: grant payloads are validated
+ * through `@muzzle/validator`, never handwritten checks). Lengths come from the
+ * shared `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same
+ * shapes. There is no `profile` field to check: v2 dropped it from the contract.
+ */
+class SudoGrantPayloadDto extends Validator {
+  @IsIn([1])
+  v: 1;
+
+  @MaxLength(64)
+  @MinLength(1)
+  @IsString()
+  kid: string;
+
+  @IsIn(SUDO_GRANT_ALGS)
+  @IsString()
+  alg: SudoGrantAlg;
+
+  @Matches(JTI_RE)
+  @IsString()
+  jti: string;
+
+  @MaxLength(SUDO_REQUEST_LIMITS.maxRequestIdLength)
+  @MinLength(1)
+  @IsString()
+  requestId: string;
+
+  @MaxLength(128)
+  @MinLength(1)
+  @IsString()
+  exclaveId: string;
+
+  @MaxLength(SUDO_REQUEST_LIMITS.maxHostIdLength)
+  @MinLength(1)
+  @IsString()
+  hostId: string;
+
+  @Min(1)
+  @IsInt()
+  callerUid: number;
+
+  @Custom(isAbsolutePath)
+  @MaxLength(SUDO_REQUEST_LIMITS.maxExecPathLength)
+  @MinLength(1)
+  @IsString()
+  execPath: string;
+
+  @Matches(SHA256_HEX_RE)
+  @IsString()
+  binarySha256: string;
+
+  @IsArrayOf("string", {
+    maxSize: SUDO_REQUEST_LIMITS.maxArgs,
+    itemMaxLength: SUDO_REQUEST_LIMITS.maxArgLength,
+    itemNoNul: true,
+  })
+  argv: string[];
+
+  @Custom(isAbsolutePath)
+  @MaxLength(SUDO_REQUEST_LIMITS.maxCwdLength)
+  @MinLength(1)
+  @IsString()
+  cwd: string;
+
+  @Min(0)
+  @IsInt()
+  runAsUid: number;
+
+  @Min(0)
+  @IsInt()
+  runAsGid: number;
+
+  @Max(SUDO_REQUEST_LIMITS.maxTimeoutMs)
+  @Min(SUDO_REQUEST_LIMITS.minTimeoutMs)
+  @IsInt()
+  timeoutMs: number;
+
+  @Max(SUDO_REQUEST_LIMITS.maxOutputBytes)
+  @Min(1024)
+  @IsInt()
+  maxOutputBytes: number;
+
+  @Min(0)
+  @IsInt()
+  iat: number;
+
+  @Min(0)
+  @IsInt()
+  exp: number;
 }
 
 /**
  * Structural validation of the decoded claim. Lengths come from the shared
  * `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same shapes.
- * There is no `profile` field to check: v2 dropped it from the contract.
  */
 function isGrantPayload(value: unknown): value is SudoGrantPayload {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const p = value as Record<string, unknown>;
-  const stringIn = (key: string, max: number, min = 1): boolean =>
-    typeof p[key] === "string" &&
-    (p[key] as string).length >= min &&
-    (p[key] as string).length <= max;
-
-  if (p.v !== 1) return false;
-  if (!stringIn("kid", 64) || !(SUDO_GRANT_ALGS as readonly string[]).includes(p.alg as string)) {
-    return false;
-  }
-  if (typeof p.jti !== "string" || !JTI_RE.test(p.jti)) return false;
-  if (!stringIn("requestId", SUDO_REQUEST_LIMITS.maxRequestIdLength)) {
-    return false;
-  }
-  if (!stringIn("exclaveId", 128) || !stringIn("hostId", SUDO_REQUEST_LIMITS.maxHostIdLength)) {
-    return false;
-  }
-  if (typeof p.callerUid !== "number" || !Number.isSafeInteger(p.callerUid) || p.callerUid < 1) {
-    return false;
-  }
-  if (!stringIn("execPath", SUDO_REQUEST_LIMITS.maxExecPathLength)) return false;
-  if (!isAbsolutePath(p.execPath as string)) return false;
-  if (typeof p.binarySha256 !== "string" || !SHA256_HEX_RE.test(p.binarySha256)) return false;
-  if (!Array.isArray(p.argv) || p.argv.length > SUDO_REQUEST_LIMITS.maxArgs) return false;
-  for (const arg of p.argv) {
-    if (typeof arg !== "string" || arg.length > SUDO_REQUEST_LIMITS.maxArgLength) return false;
-    if (arg.includes("\0")) return false;
-  }
-  if (!stringIn("cwd", SUDO_REQUEST_LIMITS.maxCwdLength)) return false;
-  if (!isAbsolutePath(p.cwd as string)) return false;
-  for (const key of ["runAsUid", "runAsGid"] as const) {
-    if (typeof p[key] !== "number" || !Number.isSafeInteger(p[key]) || (p[key] as number) < 0) {
-      return false;
-    }
-  }
-  if (
-    typeof p.timeoutMs !== "number" ||
-    !Number.isSafeInteger(p.timeoutMs) ||
-    p.timeoutMs < SUDO_REQUEST_LIMITS.minTimeoutMs ||
-    p.timeoutMs > SUDO_REQUEST_LIMITS.maxTimeoutMs
-  ) {
-    return false;
-  }
-  if (
-    typeof p.maxOutputBytes !== "number" ||
-    !Number.isSafeInteger(p.maxOutputBytes) ||
-    p.maxOutputBytes < 1024 ||
-    p.maxOutputBytes > SUDO_REQUEST_LIMITS.maxOutputBytes
-  ) {
-    return false;
-  }
-  for (const key of ["iat", "exp"] as const) {
-    if (typeof p[key] !== "number" || !Number.isSafeInteger(p[key]) || (p[key] as number) < 0) {
-      return false;
-    }
-  }
-  return true;
+  return SudoGrantPayloadDto.validate(value).ok;
 }
 
 /**

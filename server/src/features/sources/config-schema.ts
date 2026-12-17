@@ -120,6 +120,10 @@ function readField(field: ConfigField, raw: Record<string, unknown>): string | n
  * absent optional fields are omitted, strings are trimmed where the type says
  * so. Unknown keys are dropped — the schema is an allow-list, so a provider
  * cannot smuggle an undeclared field into storage.
+ *
+ * Documented exception to the AGENTS.md validator rule: the field set is data
+ * (each provider declares its own schema), so no static DTO class can describe
+ * it — this interpreter is the declarative table itself.
  */
 export function validateConfig(
   schema: ConfigSchema,

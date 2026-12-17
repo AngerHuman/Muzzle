@@ -1,4 +1,4 @@
-import { compile, IsBoolean, IsIn, IsOptional } from "@muzzle/validator";
+import { IsBoolean, IsIn, IsOptional, Validator } from "@muzzle/validator";
 import type { Tool } from "./tools";
 import { BUILD_VERSION } from "./version";
 
@@ -72,7 +72,7 @@ export const MCP_STATE_ENV = "MUZZLE_MCP_STATE";
  * the variable is inherited from whatever image exec'd this one — a malformed
  * value must fall back to a fresh conversation, never crash the server.
  */
-class McpStateDto {
+class McpStateDto extends Validator {
   @IsOptional()
   @IsIn(["unknown", "legacy", "modern"])
   era?: "unknown" | "legacy" | "modern";
@@ -80,8 +80,6 @@ class McpStateDto {
   @IsOptional()
   @IsBoolean()
   initialized?: boolean;
-
-  static readonly validator = compile(McpStateDto, { abortEarly: true });
 }
 
 export function encodeMcpState(state: McpHandlerState): string {
@@ -102,7 +100,7 @@ export function decodeMcpState(raw: string | undefined): Partial<McpHandlerState
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
   const value = parsed as Record<string, unknown>;
-  const result = McpStateDto.validator.validate({
+  const result = McpStateDto.validate({
     era: value.era,
     initialized: value.initialized,
   });

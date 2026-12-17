@@ -169,6 +169,13 @@ describe("client tools", () => {
     await expect(tool.execute({ key: "site_login", field: "bad field!" })).rejects.toThrow(
       "field must be 1–64 chars",
     );
+    await expect(tool.execute({ key: "site_login", field: "x".repeat(65) })).rejects.toThrow(
+      "field must be 1–64 chars",
+    );
+    // A non-string field is rejected too (not regex-coerced like the old .test()).
+    await expect(
+      tool.execute({ key: "site_login", field: 42 as unknown as string }),
+    ).rejects.toThrow("muzzle: field must be 1–64 chars");
   });
 
   test("inject_secret sends the env map and leaves a non-sensitive field readable", async () => {
@@ -215,6 +222,72 @@ describe("client tools", () => {
     await expect(tool.execute({ key: "my_token", env: {}, command: "" })).rejects.toThrow(
       "command is required",
     );
+  });
+
+  test("inject_secret input borders: wrong types and malformed args/cwd fail locally with exact messages", async () => {
+    const tool = new InjectSecretTool(api);
+    const bad = [
+      [{ command: "sh", env: { A: "value" } }, "key is required"],
+      [{ key: "", command: "sh", env: { A: "value" } }, "key is required"],
+      [{ key: 42, command: "sh", env: { A: "value" } }, "key is required"],
+      [
+        { key: "my_token", env: "USER", command: "sh" },
+        "env is required: an object mapping env var names to secret fields",
+      ],
+      [
+        { key: "my_token", env: null, command: "sh" },
+        "env is required: an object mapping env var names to secret fields",
+      ],
+      [
+        { key: "my_token", env: { A: "value" }, command: "sh", args: "x" },
+        "args must be an array of strings",
+      ],
+      [
+        { key: "my_token", env: { A: "value" }, command: "sh", args: ["ok", 1] },
+        "args must be an array of strings",
+      ],
+      [{ key: "my_token", env: { A: "value" }, command: "sh", cwd: 42 }, "cwd must be a string"],
+      ["not-an-object", "arguments must be an object"],
+    ] as const;
+    for (const [input, message] of bad) {
+      await expect(tool.execute(input)).rejects.toThrow(message);
+    }
+  });
+
+  test("list_secrets drops non-integer paging values instead of throwing; integers pass through", async () => {
+    class RecordingApi extends MockApi {
+      lastPaging: { limit?: number; offset?: number } | undefined;
+      override async list(paging?: {
+        limit?: number;
+        offset?: number;
+      }): Promise<SecretSummaryList> {
+        this.lastPaging = paging;
+        return super.list(paging);
+      }
+    }
+    const recording = new RecordingApi();
+    const tool = new ListSecretsTool(recording);
+
+    await tool.execute({ limit: 10, offset: 5 });
+    expect(recording.lastPaging).toEqual({ limit: 10, offset: 5 });
+
+    for (const input of [
+      { limit: 1.5 },
+      { limit: "5" },
+      { limit: Number.NaN },
+      { offset: -0.5 },
+      { offset: "0" },
+      42,
+      null,
+      undefined,
+    ]) {
+      await tool.execute(input);
+      expect(recording.lastPaging).toEqual({ limit: undefined, offset: undefined });
+    }
+
+    // 0 and negatives are integers: they pass through (the server owns the bounds).
+    await tool.execute({ limit: 0, offset: -1 });
+    expect(recording.lastPaging).toEqual({ limit: 0, offset: -1 });
   });
 
   test("inject_secret redacts the longest sensitive value first", async () => {

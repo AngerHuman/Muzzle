@@ -309,6 +309,85 @@ describe("getConfig execdVersionAllowed", () => {
   });
 });
 
+describe("getConfig tcpPort / exclaveId / baseUrl borders", () => {
+  function withBaseEnv() {
+    process.env.BASE_URL = "http://env.example";
+    process.env.CLIENT_CERT = CREDS.clientCert;
+    process.env.CLIENT_KEY = CREDS.clientKey;
+    process.env.SERVER_CERT = CREDS.serverCert;
+    delete process.env.MUZZLE_EXCLAVE_TCP_PORT;
+    delete process.env.EXCLAVE_TCP_PORT;
+    delete process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT;
+    delete process.env.EXCLAVE_ID;
+    delete process.env.MUZZLE_EMBED_EXCLAVE_ID;
+  }
+
+  test("tcpPort env borders: junk, 0, negatives, floats and blanks fall back to the default", () => {
+    withBaseEnv();
+    for (const raw of ["abc", "0", "-1", "1.5", "  ", "", "9".repeat(30)]) {
+      process.env.EXCLAVE_TCP_PORT = raw;
+      expect(getConfig().tcpPort, `EXCLAVE_TCP_PORT=${JSON.stringify(raw)}`).toBe(8443);
+    }
+    // Number() quirks survive the coercion: padding, hex, exponent.
+    for (const [raw, expected] of [
+      [" 8444 ", 8444],
+      ["0x20f0", 8432],
+      ["1e4", 10_000],
+    ] as const) {
+      process.env.EXCLAVE_TCP_PORT = raw;
+      expect(getConfig().tcpPort).toBe(expected);
+    }
+    // An explicit input wins; invalid explicit ports fall back too.
+    process.env.EXCLAVE_TCP_PORT = "9999";
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 7000 }).tcpPort).toBe(7000);
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 0 }).tcpPort).toBe(8443);
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, tcpPort: 1.5 }).tcpPort).toBe(8443);
+  });
+
+  test("the embedded MUZZLE_EMBED_EXCLAVE_TCP_PORT is read before the plain env name", () => {
+    withBaseEnv();
+    process.env.EXCLAVE_TCP_PORT = "9001";
+    process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT = "9002";
+    expect(getConfig().tcpPort).toBe(9002);
+  });
+
+  test("exclaveId is trimmed; an empty-after-trim value reads as empty", () => {
+    withBaseEnv();
+    process.env.EXCLAVE_ID = "  ex_test  ";
+    expect(getConfig().exclaveId).toBe("ex_test");
+    process.env.MUZZLE_EMBED_EXCLAVE_ID = "   ";
+    expect(getConfig().exclaveId).toBe("");
+    expect(getConfig({ baseUrl: "http://x", ...CREDS, exclaveId: " ex_in " }).exclaveId).toBe(
+      "ex_in",
+    );
+  });
+
+  test("baseUrl: empty or whitespace-only embedded values are rejected, padding is kept", () => {
+    withBaseEnv();
+    process.env.MUZZLE_EMBED_BASE_URL = "";
+    expect(() => getConfig()).toThrow("BASE_URL is required");
+    process.env.MUZZLE_EMBED_BASE_URL = "   ";
+    // Not empty after the old falsy check — a padded URL was (and stays) accepted verbatim.
+    expect(getConfig().baseUrl).toBe("   ");
+    delete process.env.MUZZLE_EMBED_BASE_URL;
+    process.env.BASE_URL = "";
+    expect(() => getConfig()).toThrow("BASE_URL is required");
+  });
+
+  test("mTLS presence: each missing credential names the same incomplete-credentials error", () => {
+    withBaseEnv();
+    delete process.env.SERVER_CERT;
+    delete process.env.MUZZLE_EMBED_SERVER_CERT;
+    expect(() => getConfig()).toThrow(
+      "Incomplete mTLS credentials: CLIENT_CERT, CLIENT_KEY and SERVER_CERT are all required",
+    );
+    // A non-string credential is rejected with the same message (not coerced).
+    expect(() =>
+      getConfig({ ...CREDS, baseUrl: "http://x", clientCert: 42 as unknown as string }),
+    ).toThrow("Incomplete mTLS credentials");
+  });
+});
+
 describe("inspectServerCertsEnv", () => {
   test("an absent value is not a problem", () => {
     expect(inspectServerCertsEnv(undefined)).toEqual({});

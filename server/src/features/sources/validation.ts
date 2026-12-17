@@ -24,8 +24,9 @@ import {
   Min,
   Type,
   ValidateNested,
+  Validator,
 } from "@muzzle/validator";
-import { compileDto, compilePartialDto, invalid, parseDto } from "../../core/validation";
+import { invalid, parseDto, parseDtoPartial } from "../../core/validation";
 import type { SourceKindSpec } from "./driver-spec";
 import { SOURCE_SPECS, specFor } from "./specs";
 import {
@@ -74,7 +75,7 @@ class RefreshDto {
   ttlMs?: number | null;
 }
 
-class SourceCreateBaseDto {
+class SourceCreateBaseDto extends Validator {
   // Matches already rejects non-strings with the same message; a leading
   // IsString would only duplicate the check.
   @Matches(SOURCE_NAME_RE, NAME_MESSAGE)
@@ -99,10 +100,6 @@ class SourceCreateBaseDto {
   @Type(() => DefaultModesDto)
   @Default(() => ({ ...DEFAULT_SOURCE_MODES }))
   defaultModes: DefaultModesDto;
-
-  // TODO: consider one validator/factory with a partial flag instead of two compiled statics.
-  static readonly validator = compileDto(SourceCreateBaseDto);
-  static readonly patchValidator = compilePartialDto(SourceCreateBaseDto);
 }
 
 function parseBaseUrl(value: unknown): string | null {
@@ -166,7 +163,7 @@ function parseConfigFor(spec: SourceKindSpec, kind: string, value: unknown) {
 }
 
 export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
-  const dto = parseDto(SourceCreateBaseDto.validator, body);
+  const dto = parseDto(SourceCreateBaseDto, body);
   const kind = parseKind(body.kind);
   const spec = SOURCE_SPECS[kind];
 
@@ -205,7 +202,7 @@ export function validateSourcePatch(
     );
   }
 
-  const dto = parseDto(SourceCreateBaseDto.patchValidator, body);
+  const dto = parseDtoPartial(SourceCreateBaseDto, body);
   const patch: ValidatedSourcePatch = {};
   if (dto.name !== undefined) patch.name = dto.name;
 

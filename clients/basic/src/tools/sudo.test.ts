@@ -611,7 +611,20 @@ describe("SudoExecTool", () => {
       [{ ...VALID_INPUT, timeoutMs: 500 }, "timeoutMs must be between 1000 and 600000"],
       [{ ...VALID_INPUT, timeoutMs: 600_001 }, "timeoutMs must be between 1000 and 600000"],
       [{ ...VALID_INPUT, timeoutMs: 1500.5 }, "timeoutMs must be an integer"],
+      [{ ...VALID_INPUT, timeoutMs: "5000" }, "timeoutMs must be an integer"],
+      [{ ...VALID_INPUT, command: "   " }, "command is required"],
+      [{ ...VALID_INPUT, command: 42 }, "command is required"],
+      [{ ...VALID_INPUT, reason: "\t\n " }, "reason is required"],
+      [{ ...VALID_INPUT, args: ["ok", 7] }, "args[1] must be a string"],
+      [
+        { ...VALID_INPUT, args: ["ok", "x".repeat(1025)] },
+        "args[1] must be at most 1024 characters",
+      ],
+      [{ ...VALID_INPUT, args: ["ok", "nu\0l"] }, "args[1] must not contain NUL"],
+      [{ ...VALID_INPUT, cwd: null }, "cwd must be a string"],
       ["not-an-object", "arguments must be an object"],
+      [["id"], "arguments must be an object"],
+      [null, "arguments must be an object"],
     ] as const;
 
     for (const [input, message] of bad) {

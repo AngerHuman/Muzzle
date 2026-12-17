@@ -1,3 +1,12 @@
+import {
+  type CompileOptions,
+  IsArrayOf,
+  IsNotEmpty,
+  IsObject,
+  IsOptional,
+  IsString,
+  Validator,
+} from "@muzzle/validator";
 import { Tool } from ".";
 
 interface InjectInput {
@@ -7,6 +16,44 @@ interface InjectInput {
   command: string;
   args?: string[];
   cwd?: string;
+}
+
+const KEY_REQUIRED_MESSAGE = "key is required";
+const COMMAND_REQUIRED_MESSAGE = "command is required";
+const ENV_MESSAGE = "env is required: an object mapping env var names to secret fields";
+const ARGS_MESSAGE = "args must be an array of strings";
+const CWD_MESSAGE = "cwd must be a string";
+
+/**
+ * The `inject_secret` tool input (AGENTS.md: tool input validation goes through
+ * @muzzle/validator). Field order is the historical check order (key, command,
+ * env); presence only — the Hub owns the env-name policy, the field names and
+ * the map limit, and nothing is spawned until it answers.
+ */
+class InjectInputDto extends Validator implements InjectInput {
+  @IsNotEmpty(KEY_REQUIRED_MESSAGE)
+  @IsString(KEY_REQUIRED_MESSAGE)
+  key: string;
+
+  @IsNotEmpty(COMMAND_REQUIRED_MESSAGE)
+  @IsString(COMMAND_REQUIRED_MESSAGE)
+  command: string;
+
+  @IsObject(ENV_MESSAGE)
+  env: Record<string, string>;
+
+  @IsArrayOf("string", ARGS_MESSAGE)
+  @IsOptional()
+  args?: string[];
+
+  @IsString(CWD_MESSAGE)
+  @IsOptional()
+  cwd?: string;
+
+  static override readonly validateOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: "arguments must be an object",
+  };
 }
 
 /** Per-stream cap on child output returned to the agent. */
@@ -74,14 +121,11 @@ export class InjectSecretTool extends Tool {
   };
 
   async execute(input: unknown) {
-    const { key, env, command, args = [], cwd } = input as Partial<InjectInput>;
-    if (!key) throw new Error("key is required");
-    if (!command) throw new Error("command is required");
+    const validated = InjectInputDto.validate(input);
+    if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
+    const { key, env, command, args = [], cwd } = validated.value;
     // Presence only: the Hub owns the env-name policy, the field names and the
     // map limit, and nothing is spawned until it answers.
-    if (typeof env !== "object" || env === null || Array.isArray(env)) {
-      throw new Error("env is required: an object mapping env var names to secret fields");
-    }
 
     const result = await this.api.getForInject(key, env, command, args);
 

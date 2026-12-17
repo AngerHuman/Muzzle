@@ -21,11 +21,35 @@ import {
 } from "./service";
 import type { SecretRow, SecretType } from "./types";
 import {
+  parseSecretKey,
   validateSecretCreate,
   validateSecretData,
   validateSecretDataPatch,
   validateSecretPatch,
 } from "./validation";
+
+describe("parseSecretKey borders", () => {
+  test("trims then applies KEY_RE; wrong types and bad shapes return null", () => {
+    expect(parseSecretKey("  api.key-1_x  ")).toBe("api.key-1_x");
+    expect(parseSecretKey("plain")).toBe("plain");
+    for (const bad of [
+      "",
+      "   ",
+      "has space",
+      "sla/sh",
+      "x".repeat(129),
+      42,
+      null,
+      undefined,
+      {},
+      ["k"],
+    ]) {
+      expect(parseSecretKey(bad)).toBeNull();
+    }
+    // 128 chars is the cap and still valid.
+    expect(parseSecretKey("x".repeat(128))).toBe("x".repeat(128));
+  });
+});
 
 describe("secret masking", () => {
   test("keeps known prefixes and masks the rest", () => {

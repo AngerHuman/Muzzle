@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../../core/db";
+import { HttpError } from "../../core/errors";
 import {
   capParams,
   insertOpLog,
@@ -336,6 +337,65 @@ describe("GET /api/logs query", () => {
     const db = makeDb();
     seed(db, 1);
     expect(listOpLogsFromQuery(db, new URL("http://x/api/logs?before="))).toHaveLength(1);
+    db.close();
+  });
+
+  test('error messages echo the RAW param: "00" must not become 0', () => {
+    const db = makeDb();
+    seed(db, 1);
+
+    const bogusStatus = (() => {
+      try {
+        listOpLogsFromQuery(db, new URL("http://x/api/logs?status=bogus"));
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(bogusStatus).toBeInstanceOf(HttpError);
+    expect((bogusStatus as HttpError).status).toBe(400);
+    expect((bogusStatus as HttpError).message).toBe(
+      'Unknown status "bogus"; expected "ok" or "err".',
+    );
+
+    for (const raw of ["00", "0", "abc", "1.5", "-3", " 1", "1e3", "1".repeat(16)]) {
+      expect(() => listOpLogsFromQuery(db, new URL(`http://x/api/logs?before=${raw}`))).toThrow(
+        `Invalid before "${raw}"; expected a positive integer cursor (an ops_log id).`,
+      );
+    }
+    for (const raw of ["00", "0", "0x3", "1.5", "-1", "1".repeat(8)]) {
+      expect(() => listOpLogsFromQuery(db, new URL(`http://x/api/logs?limit=${raw}`))).toThrow(
+        `Invalid limit "${raw}"; expected a positive integer.`,
+      );
+    }
+    db.close();
+  });
+
+  test("valid cursors: leading zeros that still parse to >= 1 are accepted and coerced", () => {
+    const db = makeDb();
+    seed(db, 3);
+    // "000000000000001" is 15 digits and Number(...) === 1: a valid cursor.
+    const rows = listOpLogsFromQuery(db, new URL("http://x/api/logs?before=000000000000001"));
+    expect(rows).toHaveLength(0); // exclusive: only rows with id < 1
+    expect(listOpLogsFromQuery(db, new URL("http://x/api/logs?before=0000002"))).toHaveLength(1);
+    db.close();
+  });
+
+  test("limit borders: 1 works, 7 digits work, oversized clamps to 1000, blank defaults to 200", () => {
+    const db = makeDb();
+    seed(db, 5);
+    expect(listOpLogsFromQuery(db, new URL("http://x/api/logs?limit=1"))).toHaveLength(1);
+    expect(listOpLogsFromQuery(db, new URL("http://x/api/logs?limit=9999999"))).toHaveLength(5); // clamped to 1000
+    expect(listOpLogsFromQuery(db, new URL("http://x/api/logs?limit="))).toHaveLength(5); // default 200
+    expect(listOpLogsFromQuery(db, new URL("http://x/api/logs"))).toHaveLength(5);
+    // status=ok filters; status with padding is rejected (no trimming on purpose).
+    expect(
+      listOpLogsFromQuery(db, new URL("http://x/api/logs?status=ok&limit=10")).every(
+        (row) => row.status === "ok",
+      ),
+    ).toBe(true);
+    expect(() => listOpLogsFromQuery(db, new URL("http://x/api/logs?status=%20ok"))).toThrow(
+      'Unknown status " ok"; expected "ok" or "err".',
+    );
     db.close();
   });
 });

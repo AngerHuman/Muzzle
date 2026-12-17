@@ -309,6 +309,64 @@ describe("verifyGrant", () => {
     expect(union.ok).toBe(true);
   });
 
+  test("rejects payload shapes that drift from the contract, one field at a time", () => {
+    const keys = makeKeys();
+    const rejects: [string, Partial<SudoGrantPayload>][] = [
+      ["v=2", { v: 2 as never }],
+      ["kid too long", { kid: "k".repeat(65) }],
+      ["kid empty", { kid: "" }],
+      ["unknown alg", { alg: "rsa-2048" as never }],
+      ["jti empty", { jti: "" }],
+      ["jti too long", { jti: "x".repeat(129) }],
+      ["requestId too long", { requestId: "r".repeat(129) }],
+      ["exclaveId empty", { exclaveId: "" }],
+      ["hostId too long", { hostId: "h".repeat(129) }],
+      ["callerUid 0", { callerUid: 0 }],
+      ["callerUid float", { callerUid: 1000.5 }],
+      ["relative execPath", { execPath: "usr/bin/git" }],
+      ["execPath with ..", { execPath: "/usr/../bin/git" }],
+      ["execPath too long", { execPath: `/${"a".repeat(1024)}` }],
+      ["bad sha", { binarySha256: "AB".repeat(32) }],
+      ["argv not an array", { argv: "status" as never }],
+      ["argv too big", { argv: Array.from({ length: 129 }, () => "a") }],
+      ["argv item too long", { argv: ["a".repeat(1025)] }],
+      ["argv item NUL", { argv: ["a\0b"] }],
+      ["relative cwd", { cwd: "repo" }],
+      ["runAsUid negative", { runAsUid: -1 }],
+      ["timeoutMs below min", { timeoutMs: 999 }],
+      ["timeoutMs above max", { timeoutMs: 600_001 }],
+      ["maxOutputBytes below floor", { maxOutputBytes: 512 }],
+      ["maxOutputBytes above cap", { maxOutputBytes: 2_097_152 }],
+      ["iat negative", { iat: -1 }],
+    ];
+    for (const [label, overrides] of rejects) {
+      const outcome = verifyGrant(
+        input(keys, sign(payload({ kid: keys.kid, ...overrides }), keys.privateKey)),
+      );
+      expect(outcome.ok, label).toBe(false);
+      if (!outcome.ok) expect(outcome.code).toBe("grant_invalid_signature");
+    }
+  });
+
+  test("accepts boundary-valid shapes and ignores unknown extra keys", () => {
+    const keys = makeKeys();
+    const claim = payload({
+      kid: keys.kid,
+      callerUid: 1,
+      runAsUid: 0,
+      runAsGid: 0,
+      timeoutMs: 1_000,
+      maxOutputBytes: 1024,
+      argv: [],
+      cwd: "/",
+      iat: NOW_SEC - 1,
+      exp: NOW_SEC + 59, // TTL 60 = the host ceiling
+    }) as SudoGrantPayload & { extraUnknownKey: string };
+    claim.extraUnknownKey = "ignored";
+    const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey), { callerUid: 1 }));
+    expect(outcome.ok).toBe(true);
+  });
+
   test("the claim's argv and identity are accepted as signed (no local policy)", () => {
     const keys = makeKeys();
     // The Hub decides what may run; the executor only binds the claim to this

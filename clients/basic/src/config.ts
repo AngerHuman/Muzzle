@@ -5,7 +5,18 @@ import {
 } from "@muzzle/protocol/execd";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
-import { compile, IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/validator";
+import {
+  CoerceNumber,
+  IsBlankAsAbsent,
+  IsInt,
+  IsNotEmpty,
+  IsString,
+  Matches,
+  Min,
+  Trim,
+  Validator,
+  type ValidatorClass,
+} from "@muzzle/validator";
 import { embeddedVersion, normalizeVersion, UNKNOWN_VERSION } from "./version";
 
 /**
@@ -75,19 +86,17 @@ export interface ConfigInput {
  * default `*` with a loud warning, because a hand-edited build variable must
  * not keep the binary from starting.
  */
-class ExecdVersionAllowedDto {
+class ExecdVersionAllowedDto extends Validator {
   @Matches(EXECD_VERSION_RANGE_RE, 'expected "*", "^X.Y.Z" or an exact SemVer')
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   value?: string;
-
-  static readonly validator = compile(ExecdVersionAllowedDto, { abortEarly: true });
 }
 
 /** Validated range for one candidate, or the `*` default when absent/invalid. */
 export function normalizeExecdVersionAllowed(raw: string | undefined): string {
-  const result = ExecdVersionAllowedDto.validator.validate({ value: raw });
+  const result = ExecdVersionAllowedDto.validate({ value: raw });
   if (!result.ok) {
     if (raw !== undefined && raw.trim() !== "") {
       console.warn(
@@ -98,6 +107,69 @@ export function normalizeExecdVersionAllowed(raw: string | undefined): string {
     return DEFAULT_EXECD_VERSION_ALLOWED;
   }
   return result.value.value ?? DEFAULT_EXECD_VERSION_ALLOWED;
+}
+
+// --- config DTOs (AGENTS.md: env/build-var parsing goes through
+// @muzzle/validator, never handwritten typeof/trim/Number.is* checks) ----------
+//
+// The `process.env.MUZZLE_EMBED_*` reads in `getConfig` stay LITERAL member
+// expressions on purpose: `bun build --compile --env="MUZZLE_EMBED_*"` only
+// inlines those. The assembled candidate is what goes through the DTO.
+
+const BASE_URL_MESSAGE = "BASE_URL is required";
+const MTLS_MESSAGE =
+  "Incomplete mTLS credentials: CLIENT_CERT, CLIENT_KEY and SERVER_CERT are all required";
+
+/** `BASE_URL`: present and non-empty (no trim — a padded URL is kept verbatim). */
+class BaseUrlDto extends Validator {
+  @IsNotEmpty(BASE_URL_MESSAGE)
+  @IsString(BASE_URL_MESSAGE)
+  baseUrl: string;
+}
+
+/** Exclave TCP port: `Number()` coercion quirks and all, then integer >= 1. */
+class TcpPortDto extends Validator {
+  @Min(1)
+  @IsInt()
+  @CoerceNumber()
+  value: number;
+}
+
+/** The three mTLS credentials must all be present, non-empty strings. */
+class MtlsCredentialsDto extends Validator {
+  @IsNotEmpty(MTLS_MESSAGE)
+  @IsString(MTLS_MESSAGE)
+  clientCert: string;
+
+  @IsNotEmpty(MTLS_MESSAGE)
+  @IsString(MTLS_MESSAGE)
+  clientKey: string;
+
+  @IsNotEmpty(MTLS_MESSAGE)
+  @IsString(MTLS_MESSAGE)
+  serverCert: string;
+}
+
+/** Trimmed optional string: blank reads as absent, so the caller applies the default. */
+class TrimmedStringDto extends Validator {
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: string;
+}
+
+/** Validated trimmed string for one candidate, or `undefined` when absent/blank. */
+function trimmedOrUndefined(
+  Dto: ValidatorClass<{ value?: string }>,
+  raw: string | undefined,
+): string | undefined {
+  const result = Dto.validate<{ value?: string }>({ value: raw });
+  return result.ok ? result.value.value : undefined;
+}
+
+/** Throws the DTO's first issue as a plain Error (the messages are the contract). */
+function throwFirstIssue(result: { ok: boolean; issues: { message: string }[] }): never {
+  throw new Error(result.issues[0]?.message ?? "Invalid input.");
 }
 
 /** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
@@ -118,18 +190,22 @@ export function inspectServerCertsEnv(raw: string | undefined): ServerCertsEnvRe
 }
 
 export function getConfig(input: ConfigInput = {}): Config {
-  const baseUrl = input.baseUrl ?? process.env.MUZZLE_EMBED_BASE_URL ?? process.env.BASE_URL;
-  if (!baseUrl) throw new Error("BASE_URL is required");
+  // Literal `process.env.MUZZLE_EMBED_*` member reads: build.sh inlines them
+  // via `--env="MUZZLE_EMBED_*"`, so they must stay as written (see version.ts).
+  const baseUrlResult = BaseUrlDto.validate({
+    baseUrl: input.baseUrl ?? process.env.MUZZLE_EMBED_BASE_URL ?? process.env.BASE_URL,
+  });
+  if (!baseUrlResult.ok) throwFirstIssue(baseUrlResult);
+  const baseUrl = baseUrlResult.value.baseUrl;
 
-  const tcpPortRaw =
-    input.tcpPort ??
-    Number(
+  const tcpPortResult = TcpPortDto.validate({
+    value:
+      input.tcpPort ??
       process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ??
-        process.env.EXCLAVE_TCP_PORT ??
-        String(DEFAULT_EXCLAVE_TCP_PORT),
-    );
-  const tcpPort =
-    Number.isInteger(tcpPortRaw) && tcpPortRaw > 0 ? tcpPortRaw : DEFAULT_EXCLAVE_TCP_PORT;
+      process.env.EXCLAVE_TCP_PORT ??
+      String(DEFAULT_EXCLAVE_TCP_PORT),
+  });
+  const tcpPort = tcpPortResult.ok ? tcpPortResult.value.value : DEFAULT_EXCLAVE_TCP_PORT;
 
   const clientCert =
     input.clientCert ?? process.env.MUZZLE_EMBED_CLIENT_CERT ?? process.env.CLIENT_CERT;
@@ -152,26 +228,26 @@ export function getConfig(input: ConfigInput = {}): Config {
     process.env.SERVER_CERT ??
     serverCertsInput?.[0];
 
-  if (!clientCert || !clientKey || !serverCert) {
-    throw new Error(
-      "Incomplete mTLS credentials: CLIENT_CERT, CLIENT_KEY and SERVER_CERT are all required",
-    );
-  }
+  const mtlsResult = MtlsCredentialsDto.validate({ clientCert, clientKey, serverCert });
+  if (!mtlsResult.ok) throwFirstIssue(mtlsResult);
+  // The validated values are narrowed to non-empty strings from here on.
+  const creds = mtlsResult.value;
 
   // With both set, the single pin stays authoritative as `serverCert` and is always trusted too.
   const serverCerts =
     serverCertsInput === undefined
-      ? [serverCert]
-      : serverCertsInput.includes(serverCert)
+      ? [creds.serverCert]
+      : serverCertsInput.includes(creds.serverCert)
         ? serverCertsInput
-        : [serverCert, ...serverCertsInput];
+        : [creds.serverCert, ...serverCertsInput];
 
   // An explicit input wins; the env value is trimmed and an empty-after-trim
   // env reads as unset, so a stray `MUZZLE_EXECD_SOCKET=""` cannot point the
   // client at an empty path.
-  const execdSocketFromEnv = process.env.MUZZLE_EXECD_SOCKET?.trim();
   const execdSocketPath =
-    input.execdSocketPath ?? (execdSocketFromEnv ? execdSocketFromEnv : DEFAULT_EXECD_SOCKET_PATH);
+    input.execdSocketPath ??
+    trimmedOrUndefined(TrimmedStringDto, process.env.MUZZLE_EXECD_SOCKET) ??
+    DEFAULT_EXECD_SOCKET_PATH;
 
   // Same literal-member-expression rule as the other embedded values: build.sh
   // inlines `MUZZLE_EMBED_*` via `--env="MUZZLE_EMBED_*"`, so the reads must
@@ -184,12 +260,11 @@ export function getConfig(input: ConfigInput = {}): Config {
 
   // Trimmed like the socket path: an empty-after-trim build variable reads as
   // "not embedded" instead of pointing at `/opt/muzzle/agents//`.
-  const exclaveId = (
-    input.exclaveId ??
-    process.env.MUZZLE_EMBED_EXCLAVE_ID ??
-    process.env.EXCLAVE_ID ??
-    ""
-  ).trim();
+  const exclaveId =
+    trimmedOrUndefined(
+      TrimmedStringDto,
+      input.exclaveId ?? process.env.MUZZLE_EMBED_EXCLAVE_ID ?? process.env.EXCLAVE_ID ?? "",
+    ) ?? "";
 
   // A binary built without `MUZZLE_EMBED_VERSION` (a local build, a test)
   // reports `unknown` rather than an empty string on the wire. An explicit
@@ -209,9 +284,9 @@ export function getConfig(input: ConfigInput = {}): Config {
     baseUrl,
     exclaveId,
     tcpPort,
-    clientCert,
-    clientKey,
-    serverCert,
+    clientCert: creds.clientCert,
+    clientKey: creds.clientKey,
+    serverCert: creds.serverCert,
     serverCerts,
     execdSocketPath,
     execdVersionAllowed,

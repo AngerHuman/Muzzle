@@ -15,7 +15,6 @@ import {
 } from "@muzzle/protocol/update";
 import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import {
-  compile,
   IsBoolean,
   IsInt,
   IsNullable,
@@ -26,9 +25,10 @@ import {
   Min,
   Type,
   ValidateNested,
+  Validator,
 } from "@muzzle/validator";
 
-class ManifestDto {
+class ManifestDto extends Validator {
   @Matches(PRODUCT_VERSION_RE, { message: "is not a product SemVer" })
   @MaxLength(MAX_PRODUCT_VERSION_LENGTH)
   @IsString()
@@ -45,21 +45,17 @@ class ManifestDto {
 
   @IsBoolean()
   allowDowngrade: boolean;
-
-  static readonly validator = compile(ManifestDto, { abortEarly: true });
 }
 
 /** `update.check` answer: a manifest, or an explicit `null` (nothing offered). */
-class CheckAnswerDto {
+class CheckAnswerDto extends Validator {
   @ValidateNested({ message: "must be an object or null" })
   @Type(() => ManifestDto)
   @IsNullable()
   manifest: ManifestDto | null;
-
-  static readonly validator = compile(CheckAnswerDto, { abortEarly: true });
 }
 
-class ChunkDto {
+class ChunkDto extends Validator {
   @Max(MAX_UPDATE_ARTIFACT_BYTES)
   @Min(0)
   @IsInt()
@@ -75,13 +71,11 @@ class ChunkDto {
   @Min(1)
   @IsInt()
   sizeBytes: number;
-
-  static readonly validator = compile(ChunkDto, { abortEarly: true });
 }
 
 /** The manifest in `answer`, or `null` when the Hub offers nothing. */
 export function parseUpdateManifest(answer: Record<string, unknown>): UpdateManifest | null {
-  const envelope = CheckAnswerDto.validator.validate({ manifest: answer.manifest ?? null });
+  const envelope = CheckAnswerDto.validate({ manifest: answer.manifest ?? null });
   if (!envelope.ok) {
     throw new Error(
       `muzzle: update.check returned a malformed manifest (${envelope.issues[0]?.message ?? "invalid"})`,
@@ -107,7 +101,7 @@ export function parseUpdateChunk(
   answer: Record<string, unknown>,
   expected: { offset: number; length: number },
 ): UpdateChunk {
-  const parsed = ChunkDto.validator.validate(answer);
+  const parsed = ChunkDto.validate(answer);
   if (!parsed.ok) {
     throw new Error(
       `muzzle: update.fetch returned a malformed chunk (${parsed.issues[0]?.message ?? "invalid"})`,

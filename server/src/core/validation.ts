@@ -1,10 +1,4 @@
-import {
-  type CompiledValidator,
-  type CompileOptions,
-  compile,
-  compilePartial,
-  isRecord,
-} from "@muzzle/validator";
+import { isRecord, type ValidatorClass } from "@muzzle/validator";
 import { HttpError } from "./errors";
 
 /** Shared validation primitives. Feature-specific rules live in the feature. */
@@ -13,35 +7,22 @@ export function invalid(message: string): never {
 }
 
 /**
- * Adapter between a compiled `@muzzle/validator` DTO and the REST contract:
+ * Adapter between a `@muzzle/validator` DTO class and the REST contract:
  * the first issue's message becomes the 422 body, exactly as the hand-written
- * validators used to produce it.
+ * validators used to produce it. Takes the DTO class (not an unbound
+ * `.validate` method reference — the static uses `this`).
  */
-export function parseDto<T>(validator: CompiledValidator<T>, raw: unknown): T {
-  const result = validator.validate(raw);
+export function parseDto<T>(Dto: ValidatorClass<T>, raw: unknown): T {
+  const result = Dto.validate<T>(raw);
   if (!result.ok) invalid(result.issues[0]?.message ?? "Invalid input.");
   return result.value;
 }
 
-/**
- * The server's compiled-validator policy: a REST 422 carries one message, so
- * feature DTOs stop at the first issue. Keeping the option here means the
- * DTOs do not repeat `{ abortEarly: true }`, while the library default stays
- * "collect all".
- */
-export function compileDto<T>(
-  Dto: new () => T,
-  options: CompileOptions = {},
-): CompiledValidator<T> {
-  return compile(Dto, { abortEarly: true, ...options });
-}
-
 /** PATCH variant: absent fields are skipped, nested DTOs inherit partial. */
-export function compilePartialDto<T>(
-  Dto: new () => T,
-  options: CompileOptions = {},
-): CompiledValidator<Partial<T>> {
-  return compilePartial(Dto, { abortEarly: true, ...options });
+export function parseDtoPartial<T>(Dto: ValidatorClass<T>, raw: unknown): Partial<T> {
+  const result = Dto.validatePartial<T>(raw);
+  if (!result.ok) invalid(result.issues[0]?.message ?? "Invalid input.");
+  return result.value;
 }
 
 /** Plain-object check shared by the server's hand-written validators. */

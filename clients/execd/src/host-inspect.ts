@@ -65,7 +65,13 @@ function readOptional(read: ReadText, path: string): string {
   }
 }
 
-/** Parses `/etc/passwd`; malformed rows are skipped, not fatal. */
+/**
+ * Parses `/etc/passwd`; malformed rows are skipped, not fatal.
+ *
+ * Documented exception to the AGENTS.md validator rule: this is OS/external
+ * file format parsing (`/etc/passwd`, `/etc/group`, sudoers), not a structured
+ * DTO input — see also `clients/basic/src/sudo-gate/user.ts`.
+ */
 export function parsePasswd(text: string): HostAccount[] {
   const entries: HostAccount[] = [];
   for (const line of text.split("\n")) {

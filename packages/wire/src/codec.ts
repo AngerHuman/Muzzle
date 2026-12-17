@@ -45,7 +45,7 @@ function encodeMessage(entry: MessageEntry, message: WireMessage): Uint8Array {
  * the reader is the single point that enforces both.
  */
 function decodeMessage(entry: MessageEntry, frame: WireFrame): WireMessage {
-  const result = entry.validate.validate(decodeJsonBody(frame.body));
+  const result = entry.validate(decodeJsonBody(frame.body));
   if (!result.ok) {
     const issue = result.issues[0];
     throw new WireError(

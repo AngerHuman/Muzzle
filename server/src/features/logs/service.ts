@@ -1,9 +1,75 @@
 import type { Database } from "bun:sqlite";
+import { OP_STATUSES } from "@muzzle/protocol";
+import {
+  CoerceNumber,
+  Custom,
+  IsBlankAsAbsent,
+  IsIn,
+  IsString,
+  Transform,
+  Validator,
+} from "@muzzle/validator";
 import { HttpError } from "../../core/errors";
 import { listOpLogs, type OpLogRecord, type OpLogStatus } from "./repository";
 
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 1000;
+
+const STATUS_MESSAGE = (value: unknown) =>
+  `Unknown status "${String(value)}"; expected "ok" or "err".`;
+const BEFORE_MESSAGE = (value: unknown) =>
+  `Invalid before "${String(value)}"; expected a positive integer cursor (an ops_log id).`;
+const LIMIT_MESSAGE = (value: unknown) =>
+  `Invalid limit "${String(value)}"; expected a positive integer.`;
+
+/**
+ * `^\d{1,N}$` and >= 1, checked on the RAW string so the 400 echoes it
+ * verbatim. The digit-capped regex is compiled once per cap.
+ */
+function positiveDigits(maxDigits: number): (value: unknown) => boolean {
+  const re = new RegExp(`^\\d{1,${maxDigits}}$`);
+  return (value) => typeof value === "string" && re.test(value) && Number(value) >= 1;
+}
+
+const isPositiveCursor = positiveDigits(15);
+const isPositiveLimit = positiveDigits(7);
+
+/**
+ * The `GET /api/logs` query as one DTO (AGENTS.md: query parsing goes through
+ * @muzzle/validator). Field order is the historical error order (status, then
+ * before, then limit); blank params read as absent. `before`/`limit` checks run
+ * before `@CoerceNumber`, so their messages echo the raw string (`"00"`, not
+ * `0`); `limit` is clamped to `MAX_LIMIT` after the integer check.
+ */
+class OpLogsQueryDto extends Validator {
+  // IsBlankAsAbsent sits at the very bottom so an absent/blank param is omitted
+  // before any check runs (null was mapped to undefined by the caller).
+  @IsIn(OP_STATUSES, { message: (args) => STATUS_MESSAGE(args.value) })
+  @IsString({ message: (args) => STATUS_MESSAGE(args.value) })
+  @IsBlankAsAbsent()
+  status?: OpLogStatus;
+
+  @CoerceNumber()
+  @Custom(isPositiveCursor, { message: (args) => BEFORE_MESSAGE(args.value) })
+  @IsString({ message: (args) => BEFORE_MESSAGE(args.value) })
+  @IsBlankAsAbsent()
+  before?: number;
+
+  @Transform((value: never) => (typeof value === "number" ? Math.min(value, MAX_LIMIT) : value))
+  @CoerceNumber()
+  @Custom(isPositiveLimit, { message: (args) => LIMIT_MESSAGE(args.value) })
+  @IsString({ message: (args) => LIMIT_MESSAGE(args.value) })
+  @IsBlankAsAbsent()
+  limit?: number;
+
+  @IsString()
+  @IsBlankAsAbsent()
+  exclaveId?: string;
+
+  @IsString()
+  @IsBlankAsAbsent()
+  method?: string;
+}
 
 /**
  * Parses the `GET /api/logs` query string and returns the matching entries.
@@ -18,45 +84,24 @@ const MAX_LIMIT = 1000;
  * protocol field.
  */
 export function listOpLogsFromQuery(db: Database, url: URL): OpLogRecord[] {
-  return listOpLogs(db, {
-    exclaveId: url.searchParams.get("exclaveId") || undefined,
-    method: url.searchParams.get("method") || undefined,
-    status: parseStatus(url.searchParams.get("status")),
-    before: parseBefore(url.searchParams.get("before")),
-    limit: parseLimit(url.searchParams.get("limit")),
+  const params = url.searchParams;
+  // `null` (absent param) maps to `undefined` so `@IsBlankAsAbsent` owns it.
+  const result = OpLogsQueryDto.validate({
+    status: params.get("status") ?? undefined,
+    before: params.get("before") ?? undefined,
+    limit: params.get("limit") ?? undefined,
+    exclaveId: params.get("exclaveId") ?? undefined,
+    method: params.get("method") ?? undefined,
   });
-}
-
-function parseStatus(raw: string | null): OpLogStatus | undefined {
-  if (raw === null || raw === "") return undefined;
-  if (raw === "ok" || raw === "err") return raw;
-  throw new HttpError(400, `Unknown status "${raw}"; expected "ok" or "err".`);
-}
-
-function parseBefore(raw: string | null): number | undefined {
-  if (raw === null || raw === "") return undefined;
-  if (!/^\d{1,15}$/.test(raw)) {
-    throw new HttpError(
-      400,
-      `Invalid before "${raw}"; expected a positive integer cursor (an ops_log id).`,
-    );
+  if (!result.ok) {
+    throw new HttpError(400, result.issues[0]?.message ?? "Invalid query.");
   }
-  const parsed = Number(raw);
-  if (parsed < 1) {
-    throw new HttpError(
-      400,
-      `Invalid before "${raw}"; expected a positive integer cursor (an ops_log id).`,
-    );
-  }
-  return parsed;
-}
-
-function parseLimit(raw: string | null): number {
-  if (raw === null || raw === "") return DEFAULT_LIMIT;
-  if (!/^\d{1,7}$/.test(raw)) {
-    throw new HttpError(400, `Invalid limit "${raw}"; expected a positive integer.`);
-  }
-  const parsed = Number(raw);
-  if (parsed < 1) throw new HttpError(400, `Invalid limit "${raw}"; expected a positive integer.`);
-  return Math.min(parsed, MAX_LIMIT);
+  const query = result.value;
+  return listOpLogs(db, {
+    exclaveId: query.exclaveId,
+    method: query.method,
+    status: query.status,
+    before: query.before,
+    limit: query.limit ?? DEFAULT_LIMIT,
+  });
 }
