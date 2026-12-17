@@ -249,14 +249,23 @@ class SecretCreateEnvelopeDto {
   static readonly patchValidator = compilePartialDto(SecretCreateEnvelopeDto);
 }
 
+/** The secret key shape: trimmed, then `KEY_RE`. Null means "invalid". */
+class SecretKeyDto {
+  @Matches(KEY_RE)
+  @Trim()
+  @IsString()
+  key: string;
+
+  static readonly validator = compileDto(SecretKeyDto);
+}
+
 /**
  * Trimmed key used by both the REST validator and the ops envelope; null means
  * "invalid", so callers can fail closed without throwing.
  */
 export function parseSecretKey(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const key = value.trim();
-  return KEY_RE.test(key) ? key : null;
+  const result = SecretKeyDto.validator.validate({ key: value });
+  return result.ok ? result.value.key : null;
 }
 
 export function validateSecretValue(value: unknown): string {
@@ -306,6 +315,10 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
  * valid value — or `null`, the explicit "delete this field" marker (the merge
  * drops it and whole-payload validation guards the required fields) — but
  * required fields may be absent: they are inherited from the stored payload.
+ *
+ * Documented exception to the AGENTS.md validator rule: the property name is
+ * known only as a loop variable (a dynamic-key record), so no static DTO can
+ * declare these fields — the per-type DTOs above validate the merged result.
  */
 export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
   if (!isRecord(raw)) invalid(DATA_OBJECT_MESSAGE);

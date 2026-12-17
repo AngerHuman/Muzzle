@@ -36,6 +36,16 @@ import {
   type SudoRequestParams,
   type SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
+import {
+  Custom,
+  compile,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from "@muzzle/validator";
 import { type Api, ApiTransportError } from "../api";
 import type { ExecdClient } from "../execd/client";
 import { Tool } from ".";
@@ -49,6 +59,88 @@ interface SudoExecInput {
   cwd?: string;
   reason: string;
   timeoutMs?: number;
+}
+
+// --- input DTO (AGENTS.md: tool input validation goes through @muzzle/validator) --
+
+const {
+  maxCommandLength: MAX_COMMAND_LENGTH,
+  maxArgs: MAX_ARGS,
+  maxArgLength: MAX_ARG_LENGTH,
+  maxCwdLength: MAX_CWD_LENGTH,
+  maxReasonLength: MAX_REASON_LENGTH,
+  minTimeoutMs: MIN_TIMEOUT_MS,
+  maxTimeoutMs: MAX_TIMEOUT_MS,
+} = SUDO_REQUEST_LIMITS;
+
+const COMMAND_REQUIRED_MESSAGE = "command is required";
+const COMMAND_MAX_MESSAGE = `command must be at most ${MAX_COMMAND_LENGTH} characters`;
+const REASON_REQUIRED_MESSAGE = "reason is required";
+const REASON_MAX_MESSAGE = `reason must be at most ${MAX_REASON_LENGTH} characters`;
+const CWD_STRING_MESSAGE = "cwd must be a string";
+const CWD_MAX_MESSAGE = `cwd must be at most ${MAX_CWD_LENGTH} characters`;
+const TIMEOUT_INT_MESSAGE = "timeoutMs must be an integer";
+const TIMEOUT_RANGE_MESSAGE = `timeoutMs must be between ${MIN_TIMEOUT_MS} and ${MAX_TIMEOUT_MS}`;
+
+/** Non-blank after trim (the stored value keeps its padding — only presence is checked). */
+function isNonBlank(value: unknown): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * `args` rules with their exact per-item messages: not-an-array, size cap, and
+ * per-index type/length/NUL. A returned string is the failure message.
+ */
+function checkArgs(value: unknown): true | string {
+  if (!Array.isArray(value)) return "args must be an array of strings";
+  if (value.length > MAX_ARGS) return `args must be at most ${MAX_ARGS} entries`;
+  for (let index = 0; index < value.length; index += 1) {
+    const arg = value[index];
+    if (typeof arg !== "string") return `args[${index}] must be a string`;
+    if (arg.length > MAX_ARG_LENGTH) {
+      return `args[${index}] must be at most ${MAX_ARG_LENGTH} characters`;
+    }
+    if (arg.includes("\0")) return `args[${index}] must not contain NUL`;
+  }
+  return true;
+}
+
+/**
+ * The `sudo_exec` tool input. Field order is the historical check order
+ * (command, reason, args, cwd, timeoutMs); the messages are the contract the
+ * tests assert. `@Custom(isNonBlank)` runs before `@MaxLength` so a
+ * whitespace-only oversized value answers "required", not "too long".
+ */
+class SudoExecInputDto implements SudoExecInput {
+  @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MAX_MESSAGE)
+  @Custom(isNonBlank, COMMAND_REQUIRED_MESSAGE)
+  @IsString(COMMAND_REQUIRED_MESSAGE)
+  command: string;
+
+  @MaxLength(MAX_REASON_LENGTH, REASON_MAX_MESSAGE)
+  @Custom(isNonBlank, REASON_REQUIRED_MESSAGE)
+  @IsString(REASON_REQUIRED_MESSAGE)
+  reason: string;
+
+  @Custom(checkArgs)
+  @IsOptional()
+  args?: string[];
+
+  @MaxLength(MAX_CWD_LENGTH, CWD_MAX_MESSAGE)
+  @IsString(CWD_STRING_MESSAGE)
+  @IsOptional()
+  cwd?: string;
+
+  @Max(MAX_TIMEOUT_MS, TIMEOUT_RANGE_MESSAGE)
+  @Min(MIN_TIMEOUT_MS, TIMEOUT_RANGE_MESSAGE)
+  @IsInt(TIMEOUT_INT_MESSAGE)
+  @IsOptional()
+  timeoutMs?: number;
+
+  static readonly validator = compile(SudoExecInputDto, {
+    abortEarly: true,
+    rootMessage: "arguments must be an object",
+  });
 }
 
 function messageOnly(error: unknown): string {
@@ -82,16 +174,6 @@ function grantJti(grant: SudoGrantEnvelope): string {
   return jti;
 }
 
-function requireNonEmpty(value: unknown, field: string, maxChars: number): string {
-  if (typeof value !== "string" || value.trim() === "") {
-    throw badRequest(`${field} is required`);
-  }
-  if (value.length > maxChars) {
-    throw badRequest(`${field} must be at most ${maxChars} characters`);
-  }
-  return value;
-}
-
 /**
  * Local validation only pre-checks the shared wire limits
  * (`SUDO_REQUEST_LIMITS`) so a bad call fails before any round-trip. The
@@ -99,62 +181,9 @@ function requireNonEmpty(value: unknown, field: string, maxChars: number): strin
  * can approve anything, and there is no profile to steer.
  */
 function validateInput(input: unknown): SudoExecInput {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) {
-    throw badRequest("arguments must be an object");
-  }
-  const raw = input as Partial<SudoExecInput>;
-
-  const command = requireNonEmpty(raw.command, "command", SUDO_REQUEST_LIMITS.maxCommandLength);
-  const reason = requireNonEmpty(raw.reason, "reason", SUDO_REQUEST_LIMITS.maxReasonLength);
-
-  let args: string[] | undefined;
-  if (raw.args !== undefined) {
-    if (!Array.isArray(raw.args)) throw badRequest("args must be an array of strings");
-    if (raw.args.length > SUDO_REQUEST_LIMITS.maxArgs) {
-      throw badRequest(`args must be at most ${SUDO_REQUEST_LIMITS.maxArgs} entries`);
-    }
-    args = raw.args.map((arg, index) => {
-      if (typeof arg !== "string") throw badRequest(`args[${index}] must be a string`);
-      if (arg.length > SUDO_REQUEST_LIMITS.maxArgLength) {
-        throw badRequest(
-          `args[${index}] must be at most ${SUDO_REQUEST_LIMITS.maxArgLength} characters`,
-        );
-      }
-      if (arg.includes("\0")) throw badRequest(`args[${index}] must not contain NUL`);
-      return arg;
-    });
-  }
-
-  let cwd: string | undefined;
-  if (raw.cwd !== undefined) {
-    if (typeof raw.cwd !== "string") throw badRequest("cwd must be a string");
-    if (raw.cwd.length > SUDO_REQUEST_LIMITS.maxCwdLength) {
-      throw badRequest(`cwd must be at most ${SUDO_REQUEST_LIMITS.maxCwdLength} characters`);
-    }
-    cwd = raw.cwd;
-  }
-
-  let timeoutMs: number | undefined;
-  if (raw.timeoutMs !== undefined) {
-    if (!Number.isInteger(raw.timeoutMs)) throw badRequest("timeoutMs must be an integer");
-    if (
-      raw.timeoutMs < SUDO_REQUEST_LIMITS.minTimeoutMs ||
-      raw.timeoutMs > SUDO_REQUEST_LIMITS.maxTimeoutMs
-    ) {
-      throw badRequest(
-        `timeoutMs must be between ${SUDO_REQUEST_LIMITS.minTimeoutMs} and ${SUDO_REQUEST_LIMITS.maxTimeoutMs}`,
-      );
-    }
-    timeoutMs = raw.timeoutMs;
-  }
-
-  return {
-    command,
-    ...(args !== undefined ? { args } : {}),
-    ...(cwd !== undefined ? { cwd } : {}),
-    reason,
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-  };
+  const result = SudoExecInputDto.validator.validate(input);
+  if (!result.ok) throw badRequest(result.issues[0]?.message ?? "Invalid input.");
+  return result.value;
 }
 
 export class SudoExecTool extends Tool {

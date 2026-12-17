@@ -69,6 +69,10 @@ export function peerCredSupported(): boolean {
  * Reads the credentials of the process on the other end of `fd`. Returns
  * `null` for a bad fd, a non-socket, or a platform without `SO_PEERCRED` —
  * callers must fail closed on `null`.
+ *
+ * Documented exception to the AGENTS.md validator rule: the peer credential is
+ * a kernel-provided binary struct read via `getsockopt(SO_PEERCRED)` FFI, not a
+ * structured input a DTO could validate — the FFI read itself is the source.
  */
 export function readPeerCred(fd: number): PeerCred | null {
   const call = resolveGetsockopt();

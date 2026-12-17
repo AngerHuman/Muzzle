@@ -162,6 +162,10 @@ export function formatPairingCode(code: string): string {
  * Anything longer than 32 chars or containing characters other than digits,
  * spaces and dashes is rejected before any scanning, so a huge body cannot be
  * regex-worked into a code.
+ *
+ * Documented exception to the AGENTS.md validator rule: this is domain
+ * normalization (strip spaces/dashes to digits, then a 32-char pre-guard before
+ * any scanning), not a field-shape check a DTO could express.
  */
 export function normalizePairingCode(raw: string): string | undefined {
   if (raw.length > 32) return undefined;

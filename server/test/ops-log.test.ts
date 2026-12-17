@@ -114,9 +114,30 @@ describe("ops log", () => {
 
     const hex = await ctx.api("/api/logs?limit=0x3");
     expect(hex.status).toBe(400);
+    expect(((await hex.json()) as { error: string }).error).toBe(
+      'Invalid limit "0x3"; expected a positive integer.',
+    );
 
     const zero = await ctx.api("/api/logs?limit=0");
     expect(zero.status).toBe(400);
+
+    // The 400 body echoes the RAW param: "00" stays "00", it is not coerced to 0.
+    const leadingZeros = await ctx.api("/api/logs?limit=00");
+    expect(leadingZeros.status).toBe(400);
+    expect(((await leadingZeros.json()) as { error: string }).error).toBe(
+      'Invalid limit "00"; expected a positive integer.',
+    );
+
+    const bogusStatus = await ctx.api("/api/logs?status=bogus");
+    expect(((await bogusStatus.json()) as { error: string }).error).toBe(
+      'Unknown status "bogus"; expected "ok" or "err".',
+    );
+
+    const badBefore = await ctx.api("/api/logs?before=00");
+    expect(badBefore.status).toBe(400);
+    expect(((await badBefore.json()) as { error: string }).error).toBe(
+      'Invalid before "00"; expected a positive integer cursor (an ops_log id).',
+    );
 
     // Oversized limits clamp to the window instead of failing.
     const clamped = await ctx.api("/api/logs?limit=99999");

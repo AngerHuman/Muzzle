@@ -398,10 +398,38 @@ describe("parseRequestsQuery", () => {
     expect(parseRequestsQuery(new URLSearchParams("requestId=sr_1")).requestId).toBe("sr_1");
     expect(parseRequestsQuery(new URLSearchParams("")).requestId).toBeUndefined();
     expect(parseRequestsQuery(new URLSearchParams("requestId=")).requestId).toBeUndefined();
-    expectSudoError(
+    const err = expectSudoError(
       () => parseRequestsQuery(new URLSearchParams(`requestId=${"x".repeat(129)}`)),
       "requestId",
     );
+    expect(err.message).toBe("requestId must be a non-empty string of at most 128 chars.");
+  });
+
+  test("limit borders: Number() quirks survive coercion, blanks default, bounds reject with the exact message", () => {
+    // Blank (missing, empty, whitespace-only) is the default, never 0.
+    expect(parseRequestsQuery(new URLSearchParams("limit=")).limit).toBe(200);
+    expect(parseRequestsQuery(new URLSearchParams("limit=%20%20")).limit).toBe(200);
+    // Number() quirks: padding, hex, exponent.
+    expect(parseRequestsQuery(new URLSearchParams("limit=%2030%20")).limit).toBe(30);
+    expect(parseRequestsQuery(new URLSearchParams("limit=0x10")).limit).toBe(16);
+    expect(parseRequestsQuery(new URLSearchParams("limit=1e2")).limit).toBe(100);
+    for (const raw of ["0", "201", "10.5", "abc", "-1", "9".repeat(30), "1".repeat(10)]) {
+      const err = expectSudoError(
+        () => parseRequestsQuery(new URLSearchParams(`limit=${raw}`)),
+        "limit",
+      );
+      expect(err.message).toBe("limit must be a whole number between 1 and 200.");
+    }
+  });
+
+  test("status filter: exact message echoes the raw param; exclaveId is kept untrimmed", () => {
+    const err = expectSudoError(
+      () => parseRequestsQuery(new URLSearchParams("status=zombie")),
+      "status",
+    );
+    expect(err.message).toBe('Unknown status filter "zombie".');
+    expect(parseRequestsQuery(new URLSearchParams("exclaveId=%20ex%20")).exclaveId).toBe(" ex ");
+    expect(parseRequestsQuery(new URLSearchParams("exclaveId=")).exclaveId).toBeUndefined();
   });
 });
 
