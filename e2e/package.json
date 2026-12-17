@@ -1,5 +1,6 @@
 {
   "name": "@muzzle/e2e",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {

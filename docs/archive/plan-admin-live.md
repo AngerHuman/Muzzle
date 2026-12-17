@@ -443,18 +443,6 @@ No change expected: `runtime: hub` already passes the hub, which now satisfies
 the widened `ExclaveRuntime`; `registerLogRoutes` is untouched. Typecheck is the
 verification.
 
-### 5.8 `docs/archive/protocol-v1.md`
-
-Append to the **Admin** section (do not touch the frozen header, paths, auth or
-close-code table):
-
-- the two new event frames in the event list;
-- a subsection "Admin requests (additive)" with the five request frames, the
-  response frames, the validation table and the rate window;
-- one paragraph on ordering: per-socket FIFO, snapshot read+send atomic with
-  respect to broadcasts, lost events healed by the next snapshot, no
-  epoch/seq.
-
 ## 6. Web changes
 
 ### 6.1 `web/src/shared/admin-events.ts`

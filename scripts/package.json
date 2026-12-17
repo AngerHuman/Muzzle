@@ -1,5 +1,6 @@
 {
   "name": "@muzzle/scripts",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "dependencies": {

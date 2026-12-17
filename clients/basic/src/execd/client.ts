@@ -1,6 +1,6 @@
 /**
- * Thin UDS client for `muzzle-execd` (Phase 2 contract:
- * `docs/design/sudo-phase-2.md` §3; the normative frames, caps and error
+ * Thin UDS client for `muzzle-execd` (Phase 2 contract, see
+ * `docs/design/sudo-gate.md`; the normative frames, caps and error
  * vocabulary live in `@muzzle/protocol/execd` — no local copies).
  *
  * Transport is NDJSON over the Unix domain socket, **one short-lived

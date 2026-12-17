@@ -1,5 +1,6 @@
 {
   "name": "@muzzle/server",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "start": "bun src/index.ts",

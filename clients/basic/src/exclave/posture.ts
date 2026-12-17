@@ -1,6 +1,6 @@
 /**
  * Builds the `Attest.posture` payload from the local executor's `probe`
- * (Phase 3, `docs/design/sudo-phase-3.md` §1.3). Linux-only: only `linux`
+ * (Phase 3, see `docs/design/sudo-gate.md`). Linux-only: only `linux`
  * ever touches the UDS; every other platform answers `executor.available =
  * false` without opening a socket, so the sudo gate fails closed while
  * secrets keep working.

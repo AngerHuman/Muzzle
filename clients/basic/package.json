@@ -1,5 +1,6 @@
 {
   "name": "@muzzle/exclave",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit"

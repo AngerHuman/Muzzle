@@ -335,7 +335,7 @@ export const MAX_SCOPE_LENGTH = 255;
 /** The 2^31-1 integer window both op ids and paging offsets live in. */
 export const MAX_INT31 = 2 ** 31 - 1;
 export const MAX_OP_ID = MAX_INT31;
-/** The `secrets.list` entry cap: the frozen protocol-v1.md contract is 1..512. */
+/** The `secrets.list` entry cap: the frozen v1 contract is 1..512. */
 export const MAX_LIST_ENTRIES = 512;
 export const MAX_COMMAND_LENGTH = 1024;
 export const MAX_ARGS = 128;

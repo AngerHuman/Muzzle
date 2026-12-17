@@ -1,5 +1,6 @@
 {
   "name": "@muzzle/validator",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "exports": {

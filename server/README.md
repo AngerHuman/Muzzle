@@ -20,9 +20,6 @@ builds, and deployment.
 > **Sources of truth:** the exclave wire contract is
 > [`docs/design/muzzle-tunnel.md`](../docs/design/muzzle-tunnel.md) and
 > `packages/wire/src/*`; server behavior is `server/src/**`.
-> `docs/archive/protocol-v1.md` is **historical** — it describes the removed v1
-> wire (`uint32BE | uint8 type`, `welcome 0x01`, `op 0x02`, `pins 0x07`) and is
-> no longer a contract.
 
 ---
 
@@ -514,5 +511,5 @@ bun run verify          # check → typecheck → coverage → bench → e2e
   escape; the build script is trusted (credentials are stripped, no sandbox);
   artifacts download whole without Range support; `API_PORT=0` from env is
   invalid (`8081`), ephemeral ports are programmatic only (tests).
-- **Historical:** `docs/archive/protocol-v1.md` describes the removed v1 wire;
-  the live contract is `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
+- **Historical:** the v1 wire was removed; the live contract is
+  `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.

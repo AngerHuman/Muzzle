@@ -20,22 +20,15 @@ runbooks, and workspace guides for Muzzle.
 Design docs live in `docs/design/` next to `muzzle-tunnel.md`. Operational
 runbooks live in `docs/ops/`, while [`cert-rotation.md`](cert-rotation.md) sits
 at the top level (`docs/cert-rotation.md`), not inside `docs/ops/`. The
-`sudo-phase-*.md` plans and
 [`design/spike-fexecve-result.md`](design/spike-fexecve-result.md) in
-`docs/design/` are the historical implementation record of the sudo feature and
-the `fexecve`/`systemd-run` spike — read them for history; the live behavior is
-in [`design/sudo-gate.md`](design/sudo-gate.md) and the code.
+`docs/design/` is the historical record of the `fexecve`/`systemd-run` spike —
+read it for history; the live behavior is in
+[`design/sudo-gate.md`](design/sudo-gate.md) and the code.
 
 ## Historical / archive
 
 [`archive/`](archive/) holds superseded plans and historical documents — read them
-for history only, never as current behavior. This includes
-[`archive/protocol-v1.md`](archive/protocol-v1.md) (the removed v1 wire — the live
-contract is [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md)).
-
-`docs/audit/` contained the one-off audit reports (2026-12) that motivated the
-docs cleanup; they were removed after the cleanup landed — the history lives in
-git.
+for history only, never as current behavior.
 
 ## Rules
 

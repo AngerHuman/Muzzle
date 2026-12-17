@@ -1,5 +1,6 @@
 {
   "name": "@muzzle/protocol",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "exports": {

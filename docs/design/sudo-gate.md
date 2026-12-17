@@ -14,12 +14,9 @@ and that the binary on disk matches the signed hash. Deciding _what_ to run
 belongs on the Hub, where the future risk engine attaches (§7).
 
 **Related decisions:** the multiplexer (`feat/mcp-multiplexer`) is paused. Sudo
-Gate does **not** rely on sharing a session across MCP instances. The phase
-plans `docs/design/sudo-phase-{0..5}.md` and
-[`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md) are
-historical records: they describe removed v1 artifacts (`sudo-policy.json`,
-profiles, `--print-unit`/`--check-config`) and are not current sources of
-truth.
+Gate does **not** rely on sharing a session across MCP instances.
+[`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md) is a
+historical record of the spike; the live behavior is described here.
 
 ---
 
@@ -423,7 +420,7 @@ between those two lines.**
 Three independent audits (removed from the repo; history lives in git) found
 ~85 discrepancies. For sudo docs, these rules remain mandatory:
 
-1. **Never cite `docs/archive/protocol-v1.md`** (removed v1 wire); the
+1. **Never cite the removed v1 wire docs**; the
    normative source is `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
 2. **Lead with status.** For v2: `Ready.sudoEnabled` is computed from
    `sudo_enabled` + elevating posture; `Attest.posture` is stored in `onAttest`
@@ -440,8 +437,7 @@ Three independent audits (removed from the repo; history lives in git) found
    server-side deadline.
 7. **`pool: true`/`cwd`** are external OpenCode client settings; Muzzle enforces
    one admitted mTLS session per exclave (duplicates → `4409`).
-8. **Never describe profiles/policy as current.** `docs/design/sudo-phase-*.md`
-   are historical plans; current docs are this file and
+8. **Never describe profiles/policy as current.** Current docs are this file and
    [`docs/ops/sudo-execd.md`](../ops/sudo-execd.md).
 
 ### Locked decisions and TODO

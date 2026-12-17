@@ -1,6 +1,6 @@
 /**
- * `sudo_exec` — the only MCP tool of the Sudo Gate (Phase 3,
- * `docs/design/sudo-phase-3.md` §1.5). An adapted port of the pre-tunnel tool
+ * `sudo_exec` — the only MCP tool of the Sudo Gate (Phase 3, see
+ * `docs/design/sudo-gate.md`). An adapted port of the pre-tunnel tool
  * with the spawn moved out: `clients/basic` stays an unprivileged process and
  * every privileged run goes through `muzzle-execd` over the UDS.
  *

@@ -10,11 +10,6 @@ with no `.env` next to it; the server enforces per-secret modes (`plain`, `injec
 - Server internals (architecture, REST, SQLite, build): [`server/README.md`](server/README.md)
 - Web console: [`web/README.md`](web/README.md)
 
-[`docs/archive/protocol-v1.md`](docs/archive/protocol-v1.md) is **historical**: it
-describes the removed v1 wire and is not the current contract. The live contract is
-the v2 design doc above; the v1 doc is kept for history only (see
-[`docs/README.md`](docs/README.md)).
-
 ## Quick start
 
 Requires **Bun 1.4.5** (pinned in [`.bun-version`](.bun-version)); no runtime
@@ -174,4 +169,4 @@ process, and therefore one exclave session.
 
 ## License
 
-No license file is present in this repository yet.
+MIT — see [`LICENSE`](LICENSE).
