@@ -1,0 +1,65 @@
+{
+  "tools": [
+    {
+      "name": "get_plain_secret",
+      "description": "Get secret as a plain text",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "key": { "type": "string", "description": "Key of the secret to get" } },
+        "required": ["key"]
+      }
+    },
+    {
+      "name": "list_secrets",
+      "description": "List available secret keys",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "inject_secret",
+      "description": "Execute a command with a secret injected into an environment variable; redacts the secret from stdout/stderr",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string", "description": "Key of the secret to inject" },
+          "envVar": {
+            "type": "string",
+            "description": "Environment variable name to set for the child process"
+          },
+          "command": { "type": "string", "description": "Executable or command name to run" },
+          "args": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Arguments to pass to the command"
+          },
+          "cwd": { "type": "string", "description": "Optional working directory" }
+        },
+        "required": ["key", "envVar", "command"]
+      }
+    },
+    {
+      "name": "rest_request",
+      "description": "Perform an HTTP request, replacing {{SECRET}} placeholders in url, headers, or body with the secret value",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Key of the secret to substitute for {{SECRET}}"
+          },
+          "url": { "type": "string", "description": "Target URL (may contain {{SECRET}})" },
+          "method": { "type": "string", "description": "HTTP method (default: GET)" },
+          "headers": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "HTTP headers (values may contain {{SECRET}})"
+          },
+          "body": {
+            "type": "string",
+            "description": "Optional request body (may contain {{SECRET}})"
+          }
+        },
+        "required": ["key", "url"]
+      }
+    }
+  ]
+}

@@ -35,11 +35,11 @@ The Bun adapters (`@muzzle/tunnel/bun`) are Step 5a (plain TCP) and Step 5b (TLS
 
 ## Boundaries & ownership
 
-| Entity           | Where                      | Creates                | Owns                                                                                  | How many                             | Responsible for                    |
-| ---------------- | -------------------------- | ---------------------- | ------------------------------------------------------------------------------------- | ------------------------------------ | ---------------------------------- |
-| `Tunnel`         | `@muzzle/tunnel` (kernel)  | `createTunnel`         | framing, atomic write, keepalive, close policy; **identical on both sides**           | one-shot: exactly one connection     | bytes of one socket                |
-| `ExclaveSession` | `@muzzle/tunnel/exclave`   | `createExclaveSession` | dial, TLS pin, `connectGen`, reconnect/backoff, auto-renew, **phase + handshake**    | 1 per exclave process                | logical "exclave ↔ hub" session    |
-| `HubServer`      | `@muzzle/tunnel/hub`       | `createHubServer`      | `listen`, auth/admit, `Map<ExclaveId, Tunnel>`, slot arbitration, **phase + dispatch** | 1 per hub                            | all incoming exclave tunnels       |
+| Entity           | Where                     | Creates                | Owns                                                                                   | How many                         | Responsible for                 |
+| ---------------- | ------------------------- | ---------------------- | -------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------- |
+| `Tunnel`         | `@muzzle/tunnel` (kernel) | `createTunnel`         | framing, atomic write, keepalive, close policy; **identical on both sides**            | one-shot: exactly one connection | bytes of one socket             |
+| `ExclaveSession` | `@muzzle/tunnel/exclave`  | `createExclaveSession` | dial, TLS pin, `connectGen`, reconnect/backoff, auto-renew, **phase + handshake**      | 1 per exclave process            | logical "exclave ↔ hub" session |
+| `HubServer`      | `@muzzle/tunnel/hub`      | `createHubServer`      | `listen`, auth/admit, `Map<ExclaveId, Tunnel>`, slot arbitration, **phase + dispatch** | 1 per hub                        | all incoming exclave tunnels    |
 
 Multiplicity (unchanged — symmetry does not change it):
 
@@ -54,20 +54,20 @@ One-line boundaries:
 
 ## What is in the kernel, what is in the hosts
 
-| Responsibility                                                          | Where                                                              |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| framing, message encode/decode                                          | kernel (over `@muzzle/wire`)                                       |
-| atomic write: partial write, backlog, BYE over backlog                  | kernel                                                             |
-| keepalive: ping/pong (`ack`/`window` — reserved), `deadWindowMs`        | kernel — **not exposed outward**                                   |
-| timeouts `closeTimeoutMs` / `deadWindowMs`                              | kernel                                                             |
-| timeout `handshakeTimeoutMs`                                            | **host** (the kernel does not know the phase)                      |
-| transport state `idle/open/closing/closed`                              | kernel                                                             |
-| protocol phase `handshaking/ready/draining`                             | **host**                                                           |
-| order `hello → welcome → attest → ready`                                | **host** (`ExclaveSession` initiates, `HubServer` responds)        |
-| message validation by phase                                             | **host**, inline over `ProtocolPhase` (normative matrix below)     |
-| dispatch messages to operations/events/ports                            | **host**                                                           |
-| dial / TLS pin / connectGen / reconnect / auto-renew                    | exclave host                                                       |
-| listen / fingerprint→exclaveId / auth / slot arbitration / notifications| hub host                                                           |
+| Responsibility                                                           | Where                                                          |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| framing, message encode/decode                                           | kernel (over `@muzzle/wire`)                                   |
+| atomic write: partial write, backlog, BYE over backlog                   | kernel                                                         |
+| keepalive: ping/pong (`ack`/`window` — reserved), `deadWindowMs`         | kernel — **not exposed outward**                               |
+| timeouts `closeTimeoutMs` / `deadWindowMs`                               | kernel                                                         |
+| timeout `handshakeTimeoutMs`                                             | **host** (the kernel does not know the phase)                  |
+| transport state `idle/open/closing/closed`                               | kernel                                                         |
+| protocol phase `handshaking/ready/draining`                              | **host**                                                       |
+| order `hello → welcome → attest → ready`                                 | **host** (`ExclaveSession` initiates, `HubServer` responds)    |
+| message validation by phase                                              | **host**, inline over `ProtocolPhase` (normative matrix below) |
+| dispatch messages to operations/events/ports                             | **host**                                                       |
+| dial / TLS pin / connectGen / reconnect / auto-renew                     | exclave host                                                   |
+| listen / fingerprint→exclaveId / auth / slot arbitration / notifications | hub host                                                       |
 
 The kernel guarantees exactly three things: **framing**, **atomic write**, and **keepalive/close**. Everything about the meaning of a message lives in the hosts.
 
@@ -79,13 +79,13 @@ The full registry and body schemas live in `@muzzle/wire` (Step 1); the normativ
 
 The fixed header is 10 bytes, big-endian, in **every** frame:
 
-| offset | size | field   | value                                                 |
-| ------ | ---- | ------- | ----------------------------------------------------- |
-| 0      | 4    | magic   | `4D 5A 32 00` ("MZ2\0")                               |
-| 4      | 1    | version | `0x02`                                                |
-| 5      | 1    | type    | registry below                                        |
-| 6      | 4    | bodyLen | ≤ 512 KiB globally and ≤ per-type `maxBody` registry  |
-| 10     | N    | body    | UTF-8 JSON                                            |
+| offset | size | field   | value                                                |
+| ------ | ---- | ------- | ---------------------------------------------------- |
+| 0      | 4    | magic   | `4D 5A 32 00` ("MZ2\0")                              |
+| 4      | 1    | version | `0x02`                                               |
+| 5      | 1    | type    | registry below                                       |
+| 6      | 4    | bodyLen | ≤ 512 KiB globally and ≤ per-type `maxBody` registry |
+| 10     | N    | body    | UTF-8 JSON                                           |
 
 - **`bodyLen` is checked before reading and allocating the body** — first against the global cap, then against per-type `maxBody`. Exceeding it gives `too_large` → 1009, not `1002`: "too large" is semantically different from "corrupt".
 - **No `seq` and no `flags`.** TCP+TLS already provide ordering, integrity, and no duplicates; the magic in every frame catches desynchronization. `seq` was the foundation for ACK/WINDOW/resume, and `flags` carried `ackRequested`/`compression`/`heartbeat`; all those features were cut, so the fields would be dead. The tracker, `bad_seq`, and wrap tests were removed with them.
@@ -94,18 +94,18 @@ The fixed header is 10 bytes, big-endian, in **every** frame:
 
 One 8-bit type space, two planes:
 
-| range       | messages                                                    | processed by     |
-| ----------- | ----------------------------------------------------------- | ---------------- |
-| `0x01–0x04` | `hello`, `welcome`, `attest`, `ready`                       | host             |
-| `0x10–0x12` | `op`, `result`, `error`                                     | host             |
-| `0x20–0x21` | `event`, `eventAck`                                         | host             |
-| `0x30–0x31` | `ping`, `pong`                                              | **kernel**       |
-| `0x32–0x33` | `ack`, `window` — **reserved**, not implemented in v2       | —                |
-| `0x40–0x41` | `drain`, `drainAck`                                         | host             |
-| `0x50–0x53` | `enroll`, `enrollResult`, `renew`, `certNext`               | host             |
-| `0x54`      | `rotate` — **reserved**, not implemented in v2              | —                |
-| `0x7F`      | `bye`                                                       | **kernel**       |
-| `0x80–0xFF` | optional/experimental: an unknown type is skipped by length | —                |
+| range       | messages                                                    | processed by |
+| ----------- | ----------------------------------------------------------- | ------------ |
+| `0x01–0x04` | `hello`, `welcome`, `attest`, `ready`                       | host         |
+| `0x10–0x12` | `op`, `result`, `error`                                     | host         |
+| `0x20–0x21` | `event`, `eventAck`                                         | host         |
+| `0x30–0x31` | `ping`, `pong`                                              | **kernel**   |
+| `0x32–0x33` | `ack`, `window` — **reserved**, not implemented in v2       | —            |
+| `0x40–0x41` | `drain`, `drainAck`                                         | host         |
+| `0x50–0x53` | `enroll`, `enrollResult`, `renew`, `certNext`               | host         |
+| `0x54`      | `rotate` — **reserved**, not implemented in v2              | —            |
+| `0x7F`      | `bye`                                                       | **kernel**   |
+| `0x80–0xFF` | optional/experimental: an unknown type is skipped by length | —            |
 
 `0x00–0x7F` is critical: an unknown type → `unknown_type` → 1002.
 
@@ -186,12 +186,12 @@ Notes:
 
 ## Four entrypoints (B-lite)
 
-| Entrypoint               | File             | Exports                                                                                                                             |
-| ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `@muzzle/tunnel`         | `src/index.ts`   | kernel types and runtime (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)                            |
-| `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy`                               |
-| `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`                                         |
-| `@muzzle/tunnel/bun`     | `src/bun.ts`     | `createBunDialer`, `createBunListener`, `BunListener` — the only place that knows `Bun.connect`/`Bun.listen`; TLS/mTLS and pinning  |
+| Entrypoint               | File             | Exports                                                                                                                            |
+| ------------------------ | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `@muzzle/tunnel`         | `src/index.ts`   | kernel types and runtime (`createTunnel`, `Tunnel`, `WireMessage`, `TunnelHandle`, `TunnelCloseCode`, …)                           |
+| `@muzzle/tunnel/exclave` | `src/exclave.ts` | `createExclaveSession`, `ExclaveSession`, `ExclaveSessionOptions`, `ExclaveDialer`, `ReconnectPolicy`                              |
+| `@muzzle/tunnel/hub`     | `src/hub.ts`     | `createHubServer`, `HubServer`, `HubListener`, `HubAuthPort`, `HubOpsPort`, `HubNotifyPort`                                        |
+| `@muzzle/tunnel/bun`     | `src/bun.ts`     | `createBunDialer`, `createBunListener`, `BunListener` — the only place that knows `Bun.connect`/`Bun.listen`; TLS/mTLS and pinning |
 
 Root does not import Node/Bun and does not pull in any host: client and server builds depend only on the entrypoint they need.
 
@@ -203,13 +203,13 @@ The kernel was implemented in Step 3: `index.ts` re-exports both types and runti
 
 ### Ports
 
-| Port            | Declared in | Implemented by               | Hides                                                              |
-| --------------- | ----------- | ---------------------------- | ------------------------------------------------------------------ |
-| `ExclaveDialer` | `./exclave` | `./bun` (Step 5a/5b), tests  | TCP connect, TLS, hub certificate pinning                          |
-| `HubListener`   | `./hub`     | `./bun` (Step 5a/5b)         | accept, socket ownership, mTLS handshake                           |
-| `HubAuthPort`   | `./hub`     | host auth/hub modules        | fingerprint → `exclaveId`, `hello`/`attest` decisions, enroll/renew |
-| `HubOpsPort`    | `./hub`     | hub/ops                      | handling `op`, event acks, drain ack                               |
-| `HubNotifyPort` | `./hub`     | host hub                     | hub notifications: `admitted` / `evicted` / `closed` (NOT admin WS) |
+| Port            | Declared in | Implemented by              | Hides                                                               |
+| --------------- | ----------- | --------------------------- | ------------------------------------------------------------------- |
+| `ExclaveDialer` | `./exclave` | `./bun` (Step 5a/5b), tests | TCP connect, TLS, hub certificate pinning                           |
+| `HubListener`   | `./hub`     | `./bun` (Step 5a/5b)        | accept, socket ownership, mTLS handshake                            |
+| `HubAuthPort`   | `./hub`     | host auth/hub modules       | fingerprint → `exclaveId`, `hello`/`attest` decisions, enroll/renew |
+| `HubOpsPort`    | `./hub`     | hub/ops                     | handling `op`, event acks, drain ack                                |
+| `HubNotifyPort` | `./hub`     | host hub                    | hub notifications: `admitted` / `evicted` / `closed` (NOT admin WS) |
 
 Each port is the single point where the host touches the outside world: Bun can be replaced with an in-memory test transport without changing either the kernel or host logic.
 
@@ -234,17 +234,17 @@ API-shape decisions — only what is not visible from the types:
 
 ## Symmetry: what actually differs
 
-| Area                                                                 | Lives in                                                       |
-| -------------------------------------------------------------------- | -------------------------------------------------------------- |
-| codec / framing / atomic write / keepalive / close policy            | shared (kernel), **identical on both sides**                   |
-| `send` / `listen` / `state` / `close`                                | shared (kernel), **identical on both sides**                   |
-| protocol phase and inline message validation                         | hosts                                                          |
-| handshake order (who initiates, who responds)                        | hosts                                                          |
-| dispatch messages to operations/events/ports                         | hosts                                                          |
-| dial / TLS pin / connectGen / reconnect / auto-renew                 | exclave host (`@muzzle/tunnel/exclave`)                        |
-| listen / fingerprint→exclaveId / auth / slot arbitration / notify    | hub host (`@muzzle/tunnel/hub`)                                |
-| TCP/TLS accept, mTLS handshake, domain Telegram adapters             | ports (`@muzzle/tunnel/bun` — Step 5a/5b)                      |
-| admin WS frontend                                                    | host (`server/features/hub/transport-ws-admin.ts`), outside the package |
+| Area                                                              | Lives in                                                                |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| codec / framing / atomic write / keepalive / close policy         | shared (kernel), **identical on both sides**                            |
+| `send` / `listen` / `state` / `close`                             | shared (kernel), **identical on both sides**                            |
+| protocol phase and inline message validation                      | hosts                                                                   |
+| handshake order (who initiates, who responds)                     | hosts                                                                   |
+| dispatch messages to operations/events/ports                      | hosts                                                                   |
+| dial / TLS pin / connectGen / reconnect / auto-renew              | exclave host (`@muzzle/tunnel/exclave`)                                 |
+| listen / fingerprint→exclaveId / auth / slot arbitration / notify | hub host (`@muzzle/tunnel/hub`)                                         |
+| TCP/TLS accept, mTLS handshake, domain Telegram adapters          | ports (`@muzzle/tunnel/bun` — Step 5a/5b)                               |
+| admin WS frontend                                                 | host (`server/features/hub/transport-ws-admin.ts`), outside the package |
 
 ## Lifecycle (kernel, one connection)
 

@@ -116,7 +116,7 @@ One name per entity, across code, API, UI and docs:
 | **exclave artifact** | the compiled binary `muzzle-<name>-<tokenPrefix>` built for one exclave (`clients/basic`)                                                                                   |
 | **execd**            | `muzzle-execd` (`clients/execd`) — the host-wide root executor daemon for the sudo gate                                                                                     |
 | **session**          | one live mTLS connection of an exclave (max one active; conflict → close `4409`)                                                                                            |
-| **agent**            | the LLM agent (Claude Code, …) that runs the artifact and calls its MCP tools                                                                                       |
+| **agent**            | the LLM agent (Claude Code, …) that runs the artifact and calls its MCP tools                                                                                               |
 | **secrets store**    | the `secrets` table (UI: "Vault inventory"); "vault" never means an external password manager here                                                                          |
 | **frame**            | the v2 wire unit: 10-byte header (`MZ2\0`, version, type, body length) + body (not "binary file")                                                                           |
 

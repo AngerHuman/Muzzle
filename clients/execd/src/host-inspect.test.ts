@@ -177,9 +177,7 @@ describe("inspectAllowedUids", () => {
 describe("findSudoersGrant", () => {
   test("matches the bare name, a %group and ALL", () => {
     const account = { name: "agent", uid: 1001, gid: 1001, groups: ["agent", "muzzle-sudo"] };
-    expect(findSudoersGrant("agent ALL=(ALL) ALL", account, new Set(), "s")).toContain(
-      "agent ALL",
-    );
+    expect(findSudoersGrant("agent ALL=(ALL) ALL", account, new Set(), "s")).toContain("agent ALL");
     expect(findSudoersGrant("ALL ALL=(ALL) ALL", account, new Set(), "s")).toContain("ALL");
     expect(findSudoersGrant("%%weird ALL=(ALL) ALL", account, new Set(), "s")).toBeNull();
     expect(findSudoersGrant("%:muzzle-sudo ALL=(ALL) ALL", account, new Set(), "s")).toContain(

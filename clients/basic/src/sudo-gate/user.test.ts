@@ -442,9 +442,7 @@ describe("sudoers negation", () => {
     const refused = "already has a sudoers rule";
     expect(refusal(fixture({ sudoers: "!agent, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
     expect(refusal(fixture({ sudoers: "ALL, !agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
-    expect(refusal(fixture({ sudoers: "!agent, agent ALL=(ALL) ALL\n" }), 1001)).toContain(
-      refused,
-    );
+    expect(refusal(fixture({ sudoers: "!agent, agent ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
     expect(refusal(fixture({ sudoers: "agent, !agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
   });
 
@@ -527,9 +525,7 @@ describe("sudoers negation", () => {
     expect(refusal(fixture({ sudoers: "!! agent ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
     expect(refusal(fixture({ sudoers: "!! ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
     expect(refusal(fixture({ sudoers: "! #1001, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
-    expect(refusal(fixture({ sudoers: "! %agent, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(
-      refused,
-    );
+    expect(refusal(fixture({ sudoers: "! %agent, ALL ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
     // Bangs apart from each other still XOR: `! ! agent` allows agent.
     expect(refusal(fixture({ sudoers: "! ! agent, !agent ALL=(ALL) ALL\n" }), 1001)).toBeNull();
     expect(refusal(fixture({ sudoers: "! ! agent ALL=(ALL) ALL\n" }), 1001)).toContain(refused);
