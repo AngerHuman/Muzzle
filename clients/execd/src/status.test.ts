@@ -13,6 +13,7 @@ import {
   runStatus,
   selfCommand,
 } from "./status";
+import { EXECD_VERSION } from "./version";
 
 /**
  * `muzzle-execd status` is the one command an operator runs when the gate
@@ -148,7 +149,7 @@ describe("collectStatus", () => {
     expect(report.service.active).toBe("active");
 
     const lines = renderStatus(report);
-    expect(lines[0]).toContain("muzzle-execd 2.0.0");
+    expect(lines[0]).toContain(`muzzle-execd ${EXECD_VERSION}`);
     expect(lines.some((line) => line.includes("(immutable)"))).toBe(true);
     expect(lines.some((line) => line.includes("probe uid 1001 (hermes): ok"))).toBe(true);
     expect(lines.at(-1)).toContain("verdict           ok");

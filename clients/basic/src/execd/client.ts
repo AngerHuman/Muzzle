@@ -17,18 +17,20 @@
  * - `ExecdError` — an error frame from the server (carrying its `code`,
  *   `retryable` and `details`), or a frame the client cannot make sense of
  *   (`malformed_response`, rendered with `code: "internal_error"`,
- *   `retryable: false`). A major protocol skew is its own `ExecdError` with
- *   `code: "protocol_mismatch"`, so an old daemon reads as "upgrade the
- *   host", never as a bare malformed frame.
+ *   `retryable: false`).
  * - Plain `Error`s for the two abort outcomes (`cancelled: aborted before
  *   start` / `cancelled: no response after abort`): an abort is a
  *   caller-side cancellation, not an executor verdict, so it deliberately
  *   carries no `ExecdErrorCode` and is not retryable.
+ *
+ * There is deliberately NO version negotiation here: `probe.version` is the
+ * executor's own SemVer, reported upward for posture/UI, and an older or newer
+ * execd is the operator's call (upgrade the host), never a client-side
+ * `protocol_mismatch` — the wire contract evolves in lockstep with the binary.
  */
 
 import { connect } from "node:net";
 import {
-  EXECD_PROTOCOL_VERSION,
   type ExecdErrorCode,
   type ExecdExecResult,
   type ExecdOp,
@@ -141,39 +143,9 @@ function malformed(detail: string): ExecdError {
   return new ExecdError("internal_error", `muzzle: execd: malformed_response: ${detail}`, false);
 }
 
-/** `major`/`minor` of a `MAJOR.MINOR[.PATCH]` version; `null` when unparseable. */
-function parseExecdVersion(version: string): { major: number; minor: number } | null {
-  const match = /^(\d+)\.(\d+)/.exec(version);
-  if (match === null) return null;
-  return { major: Number(match[1]), minor: Number(match[2]) };
-}
-
-/**
- * F17: the daemon's wire contract is compatible when the major matches AND
- * the daemon's minor is at least the one this client was built against. A
- * major skew is a different contract entirely (v2 dropped the executor
- * policy, the `profile` fields and the whole v1 grant shape); a minor-behind
- * daemon answers frames this client's guards do not know — the old silent
- * drift into "malformed result". An unparseable version is never compatible.
- */
-function isCompatibleExecdVersion(daemonVersion: string): boolean {
-  const daemon = parseExecdVersion(daemonVersion);
-  const required = parseExecdVersion(EXECD_PROTOCOL_VERSION);
-  return (
-    daemon !== null &&
-    required !== null &&
-    daemon.major === required.major &&
-    daemon.minor >= required.minor
-  );
-}
-
-/** Shape-valid probe result; a version skew additionally reads as unavailable. */
+/** Shape-valid probe result; the reported version is posture data, not a gate. */
 function asProbeResult(value: unknown): ExecdProbeResult | null {
-  if (!isExecdProbeResult(value)) return null;
-  // A version skew would otherwise surface later as malformed_response:
-  // treat an incompatible executor as unavailable so posture says so up front.
-  if (!isCompatibleExecdVersion(value.version)) return null;
-  return value;
+  return isExecdProbeResult(value) ? value : null;
 }
 
 // --- the client ----------------------------------------------------------------------------
@@ -181,14 +153,6 @@ function asProbeResult(value: unknown): ExecdProbeResult | null {
 class UdsExecdClient implements ExecdClient {
   /** Frame ids grow per client instance, starting at 1 (the server echoes them). */
   private nextId = 1;
-
-  /**
-   * The version the last `probe` saw (F17). The posture handshake probes
-   * before any tool call, so a skewed daemon is usually known by then;
-   * `prepare`/`exec`/`cancel` then fail with `execd_protocol_mismatch` naming
-   * both versions instead of drifting into a bare `malformed_response`.
-   */
-  private daemonVersion: string | null = null;
 
   constructor(private readonly options: ExecdClientOptions) {}
 
@@ -198,29 +162,6 @@ class UdsExecdClient implements ExecdClient {
 
   private get abortGraceMs(): number {
     return this.options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
-  }
-
-  /**
-   * F17: a daemon whose version the last probe marked incompatible fails
-   * every op up front — with both versions named — instead of answering
-   * frames this client cannot parse. An unprobed client has no verdict yet
-   * and lets the result guards decide.
-   *
-   * The verdict is a `protocol_mismatch` `ExecdError` (the executor's own code
-   * for "these two halves do not speak the same contract"), so callers can
-   * match the class and the code instead of parsing a message — and the
-   * terminal `retryable: false` tells `SudoExecTool` not to wait for recovery.
-   */
-  private requireCompatibleDaemon(): void {
-    if (this.daemonVersion === null) return;
-    if (isCompatibleExecdVersion(this.daemonVersion)) return;
-    throw new ExecdError(
-      "protocol_mismatch",
-      `muzzle: execd: protocol_mismatch: daemon speaks ${this.daemonVersion}, ` +
-        `client requires ${EXECD_PROTOCOL_VERSION}; upgrade muzzle-execd on this host`,
-      false,
-      { daemonVersion: this.daemonVersion, clientVersion: EXECD_PROTOCOL_VERSION },
-    );
   }
 
   /**
@@ -386,18 +327,11 @@ class UdsExecdClient implements ExecdClient {
     // socket, timeout, error frame, malformed frame) reads as "no executor"
     // and never throws.
     if (outcome.kind !== "result") return null;
-    // Remember what the daemon speaks even when the shape or the version
-    // rejects it (F17): the next prepare/exec/cancel must name the mismatch
-    // instead of drifting into "malformed_response".
-    if (isRecord(outcome.result) && typeof outcome.result.version === "string") {
-      this.daemonVersion = outcome.result.version;
-    }
     return asProbeResult(outcome.result);
   }
 
   async prepare(input: ExecdPrepareParams, signal?: AbortSignal): Promise<ExecdPrepareResult> {
     if (signal?.aborted) throw new Error("muzzle: execd: cancelled: aborted before start");
-    this.requireCompatibleDaemon();
 
     // Send exactly the defined fields; the server rejects unknown shapes. v2
     // has no `profile`: the executor observes, the Hub decides.
@@ -420,8 +354,6 @@ class UdsExecdClient implements ExecdClient {
     signal?: AbortSignal,
   ): Promise<ExecdExecResult> {
     if (signal?.aborted) throw new Error("muzzle: execd: cancelled: aborted before start");
-    this.requireCompatibleDaemon();
-
     const deadlineMs = timeoutMs + EXEC_TIMEOUT_MARGIN_MS;
     const jti = readGrantJti(grant);
     const onAbort =
@@ -442,7 +374,6 @@ class UdsExecdClient implements ExecdClient {
   }
 
   async cancel(jti: string, reason?: string): Promise<boolean> {
-    this.requireCompatibleDaemon();
     const params: Record<string, unknown> = { jti };
     if (reason) params.reason = reason;
 

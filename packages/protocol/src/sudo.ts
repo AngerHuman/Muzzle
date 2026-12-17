@@ -89,13 +89,22 @@ export interface ExclaveExecutorPosture {
   callerUid: number | null;
 }
 
-/** The `Attest.posture` payload: the exclave host's OS/arch plus its executor. */
+/**
+ * The `Attest.posture` payload: the exclave host's OS/arch plus its executor.
+ *
+ * `execdVersionAllowed` is the range of `muzzle-execd` versions this exclave
+ * accepts (see `@muzzle/protocol/execd`: `*`, `^X.Y.Z` or an exact SemVer).
+ * Additive and optional: postures from older binaries carry no field and read
+ * as `"*"` (everything allowed). The Hub blocks the sudo gate when the
+ * executor's own version falls outside it.
+ */
 export interface ExclavePosture {
   os: PostureOs;
   arch: string;
   /** The uid the agent process runs as (`null` when it cannot be determined). */
   agentUid: number | null;
   executor: ExclaveExecutorPosture;
+  execdVersionAllowed?: string;
 }
 
 // --- grants -------------------------------------------------------------------------
@@ -307,6 +316,10 @@ export function isValidPosture(value: unknown): value is ExclavePosture {
   const posture = value as Record<string, unknown>;
   if (!isOneOf(POSTURE_OSES, posture.os) || !isString(posture.arch)) return false;
   if (!isNullableSafeInteger(posture.agentUid)) return false;
+  // Additive optional field: absent (older binary) reads as "*" downstream.
+  if (posture.execdVersionAllowed !== undefined && !isString(posture.execdVersionAllowed)) {
+    return false;
+  }
   const executor = posture.executor;
   if (executor === null || typeof executor !== "object") return false;
   const exec = executor as Record<string, unknown>;

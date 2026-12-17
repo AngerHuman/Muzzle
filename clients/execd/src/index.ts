@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { EXECD_PROTOCOL_VERSION } from "@muzzle/protocol/execd";
 import { DEFAULT_HOST_STATE_PATH, type HostState } from "@muzzle/protocol/host-state";
 import { createAuditSink } from "./audit";
 import {
@@ -17,6 +16,7 @@ import { Executor } from "./runner";
 import { type ExecdServer, peerCredSupported, startExecdServer } from "./server";
 import { runStatus } from "./status";
 import { runUninstall } from "./uninstall";
+import { EXECD_VERSION } from "./version";
 
 /**
  * `muzzle-execd` CLI and process lifecycle. The binary is host-level and
@@ -88,7 +88,7 @@ Options:
   --socket <path>    override the default UDS path (${EXECD_DEFAULTS.socketPath})
   --socket-group <g> override the socket group (${EXECD_DEFAULTS.socketGroup})
   --jti <path>       override the replay store (${EXECD_DEFAULTS.jtiDbPath})
-  --version          print the execd protocol version, then exit
+  --version          print the execd version (clients/execd/version.txt), then exit
   --help             this text
 
 Signals (run):
@@ -436,9 +436,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   if (options.mode === "version") {
-    // The wire contract version and the binary version are the same number:
-    // a host runs one execd build, and clients gate on this string.
-    process.stdout.write(`${EXECD_PROTOCOL_VERSION}\n`);
+    // The execd's own SemVer, embedded at build time from
+    // clients/execd/version.txt — one line, no protocol version.
+    process.stdout.write(`${EXECD_VERSION}\n`);
     return 0;
   }
 

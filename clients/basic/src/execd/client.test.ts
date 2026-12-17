@@ -435,57 +435,33 @@ describe("createExecdClient", () => {
     await execd.close();
   });
 
-  test("an executor with a different protocol major reads as unavailable", async () => {
-    // A v1 daemon is the real-world case: it answers a different contract, so
-    // the posture reports "no executor" instead of half-trusting it.
-    const execd = await startFakeExecd((request, socket) => {
-      socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "1.0.0" }));
-    });
-    const client = createExecdClient({ socketPath: execd.socketPath });
-    expect(await client.probe()).toBeNull();
-    await execd.close();
-  });
-
-  test("a probe-visible version skew fails the next op with execd_protocol_mismatch (F17)", async () => {
+  test("an older execd version (2.0.0 < 2.1.0) is reported, never gated on", async () => {
+    // There is no protocol-version negotiation: probe.version is the execd's
+    // own SemVer and any value rides through to posture/UI unchanged.
     const execd = await startFakeExecd((request, socket) => {
       if (request.op === "probe") {
-        socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "3.1.0" }));
+        socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "2.0.0" }));
       } else {
         socket.write(okFrame(request.id, PREPARE_RESULT));
       }
     });
     const client = createExecdClient({ socketPath: execd.socketPath });
-
-    // Posture: a different major reads as unavailable…
-    expect(await client.probe()).toBeNull();
-
-    // …but the op path now names the mismatch with both versions instead of
-    // drifting into a bare malformed_response: a terminal `protocol_mismatch`
-    // `ExecdError`, which the sudo tool reports as "upgrade the host".
-    let rejected: unknown;
-    try {
-      await client.prepare({ command: "true" });
-    } catch (error) {
-      rejected = error;
-    }
-    expect(rejected).toBeInstanceOf(ExecdError);
-    const mismatch = rejected as ExecdError;
-    expect(mismatch.code).toBe("protocol_mismatch");
-    expect(mismatch.retryable).toBe(false);
-    expect(mismatch.details).toEqual({ daemonVersion: "3.1.0", clientVersion: "2.0.0" });
-    expect(mismatch.message).toContain("daemon speaks 3.1.0");
-    expect(mismatch.message).toContain("client requires 2.0.0");
-    // The mismatch is caught before any op frame rides the wire.
-    expect(execd.requests.every((request) => request.op === "probe")).toBe(true);
+    const probe = await client.probe();
+    expect(probe).toMatchObject({ available: true, version: "2.0.0" });
+    // The next op is NOT failed with a protocol mismatch: the old executor is
+    // the operator's upgrade decision, not a client-side verdict.
+    await expect(client.prepare({ command: "true" })).resolves.toMatchObject({
+      command: "systemctl",
+    });
     await execd.close();
   });
 
-  test("an unparseable probe version reads as unavailable, not compatible (F17)", async () => {
+  test("a probe version that is not a SemVer still passes through as posture data", async () => {
     const execd = await startFakeExecd((request, socket) => {
       socket.write(okFrame(request.id, { ...PROBE_RESULT, version: "nightly" }));
     });
     const client = createExecdClient({ socketPath: execd.socketPath });
-    expect(await client.probe()).toBeNull();
+    expect(await client.probe()).toMatchObject({ version: "nightly" });
     await execd.close();
   });
 

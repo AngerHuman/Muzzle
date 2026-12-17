@@ -9,6 +9,7 @@ import type {
   ExclaveRecord,
   ExclaveSudoState,
   ExecdDownloadTokenResponse,
+  ExecdLatestResponse,
 } from "../shared/types";
 import { type SudoGateSectionDeps, SudoGateSectionView } from "./SudoGateSection";
 
@@ -47,6 +48,9 @@ function mergedSudo(patch: { enabled?: boolean }): ExclaveSudoState {
   };
 }
 
+/** The latest-release fake; defaults to the installed version (no badge). */
+let latestRelease: ExecdLatestResponse = { version: "2.0.0", tag: "execd-v2.0.0" };
+
 function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
   deps: SudoGateSectionDeps;
   patches: PatchCall[];
@@ -82,11 +86,14 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
       const payload: ExecdDownloadTokenResponse = {
         token,
         target,
-        version: "2.0.0",
+        version: latestRelease.version,
         sha256: "a".repeat(64),
         url: `/api/execd/download?token=${token}`,
       };
       return payload;
+    },
+    async fetchLatest() {
+      return latestRelease;
     },
   };
   return {
@@ -130,6 +137,7 @@ function switchButton(scope: ParentNode): HTMLButtonElement | null {
 }
 
 afterEach(() => {
+  latestRelease = { version: "2.0.0", tag: "execd-v2.0.0" };
   while (mountedRoots.length > 0) {
     const { root, container } = mountedRoots.pop() as { root: Root; container: HTMLElement };
     act(() => root.unmount());
@@ -208,10 +216,36 @@ describe("posture states", () => {
       switchDisabled: true,
       setup: "hidden",
     },
+    {
+      name: "outdated execd (2.0.0 outside ^2.1.0) blocks enabling and shows the update command",
+      record: exclave({
+        sudo: sudoState({
+          enabled: false,
+          posture: posture({ execdVersionAllowed: "^2.1.0" }),
+        }),
+      }),
+      tone: "warn",
+      label: "Linux · execd outdated (2.0.0 not in ^2.1.0)",
+      switchDisabled: true,
+      setup: "open",
+      contains: "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>",
+    },
+    {
+      name: "soft update available (2.1.0 > installed 2.0.0, allowed *)",
+      record: exclave({ sudo: sudoState() }),
+      tone: "warn",
+      label: "Linux · update available (execd 2.1.0)",
+      switchDisabled: false,
+      setup: "closed",
+      contains: "execd 2.1.0 is available",
+    },
   ];
 
   for (const testCase of cases) {
     test(testCase.name, async () => {
+      if (testCase.name.startsWith("soft update available")) {
+        latestRelease = { version: "2.1.0", tag: "execd-v2.1.0" };
+      }
       const { deps } = makeDeps();
       const { container } = renderSection(testCase.record, deps);
       await settle();
@@ -250,6 +284,52 @@ describe("posture states", () => {
     await settle();
     const metas = [...container.querySelectorAll(".sudo-meta")].map((node) => node.textContent);
     expect(metas).toContain("host=host_test_0001 · agentUid=1000 · kids=1");
+    // The execd's own version, the allowed range and the latest release.
+    expect(metas).toContain("execd=2.0.0 · allowed=* · latest=2.0.0");
+  });
+
+  test("an outdated execd shows version, allowed range and the manual update command", async () => {
+    const { deps } = makeDeps();
+    const { container } = renderSection(
+      exclave({
+        sudo: sudoState({
+          enabled: false,
+          posture: posture({ execdVersionAllowed: "^2.1.0" }),
+        }),
+      }),
+      deps,
+    );
+    await settle();
+    expect(container.querySelector(".status-pill")?.textContent).toContain(
+      "Linux · execd outdated (2.0.0 not in ^2.1.0)",
+    );
+    expect(container.textContent).toContain("execd=2.0.0 · allowed=^2.1.0");
+    expect(container.textContent).toContain(
+      "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>",
+    );
+    expect(container.textContent).toContain("--execd-file");
+    // The offline fallback is the pinned --execd-file, not --token.
+    expect(container.textContent).toContain("--execd-sha256 <sha256> instead of --token");
+    // Enabling is blocked while outdated; the setup block is open.
+    expect(switchButton(container)?.disabled).toBe(true);
+    expect(container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+  });
+
+  test("a soft update-available badge does not block the switch", async () => {
+    latestRelease = { version: "2.1.0", tag: "execd-v2.1.0" };
+    const { deps } = makeDeps();
+    const { container } = renderSection(
+      exclave({ sudo: sudoState({ enabled: false, posture: posture() }) }),
+      deps,
+    );
+    await settle();
+    expect(container.querySelector(".status-pill")?.textContent).toContain(
+      "Linux · update available (execd 2.1.0)",
+    );
+    expect(container.textContent).toContain("execd=2.0.0 · allowed=* · latest=2.1.0");
+    expect(switchButton(container)?.disabled).toBe(false);
   });
 });
 

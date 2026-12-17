@@ -1,18 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import {
+  compareSemVer,
   DEFAULT_EXECD_SOCKET_PATH,
+  DEFAULT_EXECD_VERSION_ALLOWED,
   EXECD_ERROR_CODES,
   EXECD_MAX_GRANT_ENVELOPE_BYTES,
-  EXECD_PROTOCOL_VERSION,
+  EXECD_VERSION_RANGE_RE,
+  EXECD_VERSION_RE,
   ExecdProtocolError,
   encodeExecdError,
   encodeExecdOk,
+  execdVersionSatisfies,
   isExecdErrorPayload,
   isExecdExecResult,
   isExecdPrepareResult,
   isExecdProbeResult,
   isRetryableExecdError,
   parseExecdRequest,
+  parseExecdVersionRange,
+  parseSemVer,
 } from "./execd";
 
 describe("parseExecdRequest", () => {
@@ -117,9 +123,82 @@ describe("error vocabulary", () => {
   });
 
   test("caps are the documented ones", () => {
-    expect(EXECD_PROTOCOL_VERSION).toBe("2.0.0");
     expect(EXECD_MAX_GRANT_ENVELOPE_BYTES).toBe(16 * 1024);
     expect(DEFAULT_EXECD_SOCKET_PATH).toBe("/run/muzzle/exec.sock");
+  });
+});
+
+describe("execd SemVer and version ranges", () => {
+  test("parseSemVer accepts bare and v-prefixed SemVer, rejects the rest", () => {
+    expect(parseSemVer("2.1.0")).toEqual({ major: 2, minor: 1, patch: 0, prerelease: [] });
+    expect(parseSemVer("v2.0.0")).toEqual({ major: 2, minor: 0, patch: 0, prerelease: [] });
+    expect(parseSemVer("2.1.0-rc.1")).toEqual({
+      major: 2,
+      minor: 1,
+      patch: 0,
+      prerelease: ["rc", "1"],
+    });
+    expect(parseSemVer("2.1.0+build.5")?.prerelease).toEqual([]);
+    expect(parseSemVer("2.1")).toBeNull();
+    expect(parseSemVer("nightly")).toBeNull();
+    expect(parseSemVer("02.1.0")).toBeNull();
+  });
+
+  test("compareSemVer orders by SemVer precedence and rejects non-SemVer", () => {
+    expect(compareSemVer("2.0.0", "2.1.0")).toBeLessThan(0);
+    expect(compareSemVer("2.1.0", "2.0.0")).toBeGreaterThan(0);
+    expect(compareSemVer("2.1.0", "v2.1.0")).toBe(0);
+    expect(compareSemVer("2.1.0-rc.1", "2.1.0")).toBeLessThan(0);
+    expect(compareSemVer("2.1.0", "2.1.0-rc.1")).toBeGreaterThan(0);
+    expect(compareSemVer("2.1.0+build.1", "2.1.0")).toBe(0);
+    expect(compareSemVer("nightly", "2.1.0")).toBeNull();
+  });
+
+  test("the range syntax is '*', '^X.Y.Z' or an exact SemVer", () => {
+    expect(EXECD_VERSION_RE.test("2.1.0")).toBe(true);
+    expect(EXECD_VERSION_RANGE_RE.test("*")).toBe(true);
+    expect(EXECD_VERSION_RANGE_RE.test("^2.1.0")).toBe(true);
+    expect(EXECD_VERSION_RANGE_RE.test("^v2.1.0")).toBe(true);
+    expect(EXECD_VERSION_RANGE_RE.test("2.1.0")).toBe(true);
+    expect(EXECD_VERSION_RANGE_RE.test("v2.1.0")).toBe(true);
+    expect(EXECD_VERSION_RANGE_RE.test("~2.1.0")).toBe(false);
+    expect(EXECD_VERSION_RANGE_RE.test("2.1")).toBe(false);
+    expect(EXECD_VERSION_RANGE_RE.test("")).toBe(false);
+    expect(DEFAULT_EXECD_VERSION_ALLOWED).toBe("*");
+  });
+
+  test("parseExecdVersionRange classifies any / caret / exact", () => {
+    expect(parseExecdVersionRange("*")).toEqual({ kind: "any" });
+    expect(parseExecdVersionRange("^2.1.0")).toEqual({
+      kind: "caret",
+      min: { major: 2, minor: 1, patch: 0, prerelease: [] },
+    });
+    expect(parseExecdVersionRange("^v2.1.0")).toEqual({
+      kind: "caret",
+      min: { major: 2, minor: 1, patch: 0, prerelease: [] },
+    });
+    expect(parseExecdVersionRange("2.0.0")).toEqual({
+      kind: "exact",
+      version: { major: 2, minor: 0, patch: 0, prerelease: [] },
+    });
+    expect(parseExecdVersionRange("garbage")).toBeNull();
+  });
+
+  test("execdVersionSatisfies: '*' blocks nothing, caret keeps the major, exact is exact", () => {
+    // The installed 2.0.0 is naturally older than the 2.1.0 release.
+    expect(compareSemVer("2.0.0", "2.1.0")).toBeLessThan(0);
+    expect(execdVersionSatisfies("2.0.0", "*")).toBe(true);
+    expect(execdVersionSatisfies("nightly", "*")).toBe(true);
+    expect(execdVersionSatisfies("2.0.0", "^2.1.0")).toBe(false);
+    expect(execdVersionSatisfies("2.1.0", "^2.1.0")).toBe(true);
+    expect(execdVersionSatisfies("2.1.0", "^v2.1.0")).toBe(true);
+    expect(execdVersionSatisfies("2.9.9", "^2.1.0")).toBe(true);
+    expect(execdVersionSatisfies("3.0.0", "^2.1.0")).toBe(false);
+    expect(execdVersionSatisfies("2.1.0-rc.1", "^2.1.0")).toBe(false);
+    expect(execdVersionSatisfies("2.1.0", "2.1.0")).toBe(true);
+    expect(execdVersionSatisfies("2.0.0", "2.1.0")).toBe(false);
+    expect(execdVersionSatisfies("nightly", "^2.1.0")).toBe(false);
+    expect(execdVersionSatisfies("2.1.0", "garbage")).toBe(false);
   });
 });
 

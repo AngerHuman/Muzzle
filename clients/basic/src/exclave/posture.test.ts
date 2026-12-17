@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ExecdProbeResult } from "@muzzle/protocol/execd";
+import { DEFAULT_EXECD_VERSION_ALLOWED, type ExecdProbeResult } from "@muzzle/protocol/execd";
 import { type ExclavePosture, isValidPosture } from "@muzzle/protocol/sudo";
 import type { ExecdClient } from "../execd/client";
 import { collectPosture } from "./posture";
@@ -51,6 +51,7 @@ function unavailable(overrides: Partial<ExclavePosture> = {}): ExclavePosture {
     os: "linux",
     arch: "x64",
     agentUid: AGENT_UID,
+    execdVersionAllowed: DEFAULT_EXECD_VERSION_ALLOWED,
     executor: {
       available: false,
       version: null,
@@ -107,6 +108,7 @@ describe("collectPosture", () => {
       os: "linux",
       arch: "x64",
       agentUid: AGENT_UID,
+      execdVersionAllowed: DEFAULT_EXECD_VERSION_ALLOWED,
       executor: {
         available: true,
         version: "2.0.0",
@@ -131,6 +133,18 @@ describe("collectPosture", () => {
 
     expect(posture).toEqual(unavailable());
     expect(isValidPosture(posture)).toBe(true);
+  });
+
+  test("the configured execdVersionAllowed rides the posture", async () => {
+    const execd = fakeExecd(async () => PROBE_RESULT);
+    const posture = await collectPosture(execd, "linux", "x64", AGENT_UID, "^2.1.0");
+
+    expect(posture.execdVersionAllowed).toBe("^2.1.0");
+    expect(isValidPosture(posture)).toBe(true);
+    // An older posture without the field stays valid and reads as "*".
+    const legacy = { ...posture };
+    delete legacy.execdVersionAllowed;
+    expect(isValidPosture(legacy)).toBe(true);
   });
 
   test("platform and arch default to the running process", async () => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createSelfSignedEd25519Cert } from "@muzzle/protocol/x509";
-import { getConfig, inspectServerCertsEnv } from "./config";
+import { getConfig, inspectServerCertsEnv, normalizeExecdVersionAllowed } from "./config";
 
 const ENV_KEYS = [
   "BASE_URL",
@@ -18,6 +18,8 @@ const ENV_KEYS = [
   "EXCLAVE_ID",
   "MUZZLE_EMBED_EXCLAVE_ID",
   "MUZZLE_EXECD_SOCKET",
+  "MUZZLE_EXECD_VERSION_ALLOWED",
+  "MUZZLE_EMBED_EXECD_VERSION_ALLOWED",
   "MUZZLE_EMBED_VERSION",
   "MUZZLE_VERSION",
 ] as const;
@@ -54,6 +56,7 @@ describe("getConfig", () => {
       ...CREDS,
       serverCerts: [CREDS.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      execdVersionAllowed: "*",
       version: "unknown",
     });
   });
@@ -73,6 +76,7 @@ describe("getConfig", () => {
       ...CREDS,
       serverCerts: [CREDS.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      execdVersionAllowed: "*",
       version: "unknown",
     });
   });
@@ -91,6 +95,7 @@ describe("getConfig", () => {
       ...CREDS,
       serverCerts: [CREDS.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      execdVersionAllowed: "*",
       version: "unknown",
     });
   });
@@ -274,6 +279,33 @@ describe("getConfig version", () => {
     withBaseEnv();
     process.env.MUZZLE_EMBED_VERSION = "0.1.5";
     expect(getConfig({ version: "not-a-version" }).version).toBe("unknown");
+  });
+});
+
+describe("getConfig execdVersionAllowed", () => {
+  test('defaults to "*" when nothing is set', () => {
+    delete process.env.MUZZLE_EXECD_VERSION_ALLOWED;
+    delete process.env.MUZZLE_EMBED_EXECD_VERSION_ALLOWED;
+    expect(getConfig({ baseUrl: "http://x", ...CREDS }).execdVersionAllowed).toBe("*");
+  });
+
+  test("reads the embedded value, then the plain env name; explicit input wins", () => {
+    process.env.MUZZLE_EXECD_VERSION_ALLOWED = "^2.1.0";
+    expect(getConfig({ baseUrl: "http://x", ...CREDS }).execdVersionAllowed).toBe("^2.1.0");
+    process.env.MUZZLE_EMBED_EXECD_VERSION_ALLOWED = "2.1.0";
+    expect(getConfig({ baseUrl: "http://x", ...CREDS }).execdVersionAllowed).toBe("2.1.0");
+    expect(
+      getConfig({ baseUrl: "http://x", ...CREDS, execdVersionAllowed: "*" }).execdVersionAllowed,
+    ).toBe("*");
+  });
+
+  test('an invalid value falls back to "*" instead of reaching the wire', () => {
+    expect(normalizeExecdVersionAllowed("~2.1.0")).toBe("*");
+    expect(normalizeExecdVersionAllowed("2.1")).toBe("*");
+    expect(normalizeExecdVersionAllowed("^2.1.0")).toBe("^2.1.0");
+    expect(normalizeExecdVersionAllowed("v2.1.0")).toBe("v2.1.0");
+    expect(normalizeExecdVersionAllowed("  ")).toBe("*");
+    expect(normalizeExecdVersionAllowed(undefined)).toBe("*");
   });
 });
 

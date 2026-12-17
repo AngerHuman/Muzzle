@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExclavePosture } from "@muzzle/protocol";
@@ -10,8 +11,7 @@ import { errorResponse } from "../../core/http/response";
 import { Router } from "../../core/http/router";
 import type { ExclaveEventPort } from "../../core/ops";
 import { Auth } from "../auth";
-import { BuildQueue } from "../exclaves";
-import { ExecdDistribution } from "./execd-dist";
+import { ExecdDistribution, type ExecdDistributionDeps, type ReleaseFetchFn } from "./execd-dist";
 import { registerSudoRoutes } from "./routes";
 import { ensureSudoSigningKeys } from "./signing";
 import type { SudoServiceDeps } from "./types";
@@ -69,17 +69,47 @@ async function makeHarness(): Promise<Harness> {
   };
 
   const router = new Router();
-  // A stub execd build script: "builds" a fixed binary so the download-token
-  // tests never compile anything.
+  // A fake public GitHub: one `execd-v2.1.0` release (plus a newer app `v*`
+  // release that must NOT be picked) serving a fixed binary + sha256sums.txt.
   const buildDir = mkdtempSync(join(tmpdir(), "muzzle-execd-routes-test-"));
-  const stubScript = join(buildDir, "build-stub.sh");
-  writeFileSync(stubScript, '#!/bin/sh\nprintf "fake-execd-binary" > "$OUTFILE"\n');
+  const binaryBytes = new TextEncoder().encode("fake-execd-binary");
+  const binarySha = createHash("sha256").update(binaryBytes).digest("hex");
+  const sums = new TextEncoder().encode(
+    `${binarySha}  muzzle-execd-2.1.0-linux-x64\n${binarySha}  muzzle-execd-2.1.0-linux-arm64\n`,
+  );
+  const asset = (name: string, url: string) => ({ name, browser_download_url: url });
+  const releaseFetch: ReleaseFetchFn = async (url) => {
+    if (url.includes("/releases?")) {
+      return {
+        status: 200,
+        json: async () => [
+          { tag_name: "v0.3.0", assets: [] },
+          {
+            tag_name: "execd-v2.1.0",
+            assets: [
+              asset("muzzle-execd-2.1.0-linux-x64", "https://example.test/bin-x64"),
+              asset("muzzle-execd-2.1.0-linux-arm64", "https://example.test/bin-arm64"),
+              asset("sha256sums.txt", "https://example.test/sums"),
+            ],
+          },
+        ],
+        bytes: async () => new Uint8Array(),
+      };
+    }
+    if (url.endsWith("/sums")) {
+      return { status: 200, json: async () => ({}), bytes: async () => sums };
+    }
+    if (url.includes("/bin-")) {
+      return { status: 200, json: async () => ({}), bytes: async () => binaryBytes };
+    }
+    return { status: 404, json: async () => ({}), bytes: async () => new Uint8Array() };
+  };
   const execdConfig = {
     ...config,
     artifactDir: join(buildDir, "artifacts"),
-    execdBuildScript: stubScript,
   };
-  const execdDist = new ExecdDistribution({ config: execdConfig, buildQueue: new BuildQueue(1) });
+  const distDeps: ExecdDistributionDeps = { config: execdConfig, fetchFn: releaseFetch };
+  const execdDist = new ExecdDistribution(distDeps);
   registerSudoRoutes(router, { db, auth, config: execdConfig, sudo, execdDist });
   return { router, db, config: execdConfig, token, pushes };
 }
@@ -141,6 +171,7 @@ describe("sudo routes: admin guard", () => {
       "/api/sudo/requests",
       "/api/sudo/signing-keys",
       "/api/sudo/rotation-status?kid=abc",
+      "/api/execd/latest",
     ];
     for (const path of reads) {
       const response = await call(harness, "GET", path, { token: null });
@@ -340,11 +371,20 @@ describe("execd distribution routes", () => {
       url: string;
     };
     expect(body.target).toBe("bun-linux-x64");
-    expect(body.version).toBe("2.0.0");
+    // The version is the execd's own SemVer from the execd-v* tag, not a
+    // protocol constant.
+    expect(body.version).toBe("2.1.0");
     expect(body.token).toMatch(/^exd_[0-9a-f]{64}$/u);
-    // sha256 of the stub build output ("fake-execd-binary").
-    expect(body.sha256).toBe("f4ae69917cdb2e0b0a11bad427096ffe92b92d50714a5c0208f2be7e6f44c08b");
+    // sha256 of the fake binary, pinned by the release's sha256sums.txt.
+    expect(body.sha256).toBe(createHash("sha256").update("fake-execd-binary").digest("hex"));
     expect(body.url).toBe(`/api/execd/download?token=${body.token}`);
+  });
+
+  test("GET /api/execd/latest answers the newest execd-v* release, not the app v* one", async () => {
+    const harness = await makeHarness();
+    const response = await call(harness, "GET", "/api/execd/latest");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
   });
 
   test("a non-linux or unknown target is 400", async () => {

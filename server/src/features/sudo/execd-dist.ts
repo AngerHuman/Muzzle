@@ -1,52 +1,48 @@
 import { createHash } from "node:crypto";
-import {
-  createReadStream,
-  type Dirent,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { EXECD_PROTOCOL_VERSION } from "@muzzle/protocol/execd";
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExecdLatestResponse } from "@muzzle/protocol/admin";
+import { parseSemVer } from "@muzzle/protocol/execd";
 import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
 import { randomHex } from "../../core/crypto";
 import { HttpError } from "../../core/errors";
-import type { BuildQueue } from "../exclaves";
 
 /**
- * Execd distribution: the Hub builds the host-level `muzzle-execd` binary
- * per target and hands it out over a token-authenticated HTTP endpoint, so
- * `sudo ./muzzle-mcp --sudo-gate --token …` on a host can fetch a pinned
- * binary without admin cookies and without base64-ing ~90 MiB through a
- * JSON-RPC frame.
+ * Execd distribution: the Hub does NOT build `muzzle-execd` anymore. It resolves
+ * the latest public `execd-v*` release of the configured GitHub repository
+ * (Releases are public even though the repo is private), downloads the
+ * `muzzle-execd-<version>-<platform>` asset for the requested Linux target,
+ * verifies it against the release's `sha256sums.txt`, caches it under
+ * `<artifactDir>/execd` and hands it out over the token-authenticated HTTP
+ * endpoint, so `sudo ./muzzle-mcp --sudo-gate --token …` on a host can fetch a
+ * pinned binary without admin cookies and without base64-ing ~90 MiB through
+ * a JSON-RPC frame.
  *
  * Delivery contract (separate from the exclave TCP ops channel):
  *
- *   POST /api/execd/download-token  (admin session)  { target }
- *     -> { token, target, version, sha256, url }
- *   GET  /api/execd/download?token=…                  (token only)
+ *   GET  /api/execd/latest                        (admin session)  -> { version, tag }
+ *   POST /api/execd/download-token                (admin session)  { target }
+ *     -> { token, target, version, sha256, url }   — `version` is the execd's own SemVer
+ *   GET  /api/execd/download?token=…                (token only)
  *     -> application/octet-stream, header x-execd-sha256
  *
  * Tokens are single-use and expire after `EXECD_DOWNLOAD_TOKEN_TTL_MS`; the
  * download consumes the token, so a leaked URL is dead on first use.
  *
- * Artifacts are built through the shared `BuildQueue` with
- * `clients/execd/build.sh` (`BUILD_TARGET`/`OUTFILE` env) and cached by
- * target+sha256 under `<artifactDir>/execd` — a rebuild that produces the
- * same bytes lands on the same file name, so the cache key IS the content
- * address.
+ * Cached artifacts are content-addressed by the release version + target
+ * (`muzzle-execd-<version>-<target>-<sha256>`), so a Hub restart serves the same
+ * bytes without re-downloading; the release list itself is cached for
+ * `EXECD_RELEASE_LIST_TTL_MS` and refreshed stale-while-revalidate on error.
  */
 
 /** Download tokens live 10 minutes: long enough to copy, short enough to leak safely. */
 export const EXECD_DOWNLOAD_TOKEN_TTL_MS = 10 * 60 * 1000;
 
-/** muzzle-execd is a Linux host daemon; only Linux targets are built. */
+/** How long the resolved latest `execd-v*` release is cached before re-listing. */
+export const EXECD_RELEASE_LIST_TTL_MS = 5 * 60 * 1000;
+
+/** muzzle-execd is a Linux host daemon; only Linux targets are distributed. */
 export const EXECD_BUILD_TARGETS: readonly BuildTarget[] = BUILD_TARGETS.filter((target) =>
   target.startsWith("bun-linux-"),
 );
@@ -60,7 +56,7 @@ export interface ExecdDownloadTokenResponse {
   url: string;
 }
 
-/** A built (or cache-hit) execd artifact. */
+/** A downloaded (or cache-hit) execd artifact. */
 export interface ExecdArtifact {
   target: BuildTarget;
   version: string;
@@ -68,6 +64,9 @@ export interface ExecdArtifact {
   path: string;
   sizeBytes: number;
 }
+
+/** The latest public `execd-v*` release, as `GET /api/execd/latest` serves it. */
+export type ExecdReleaseInfo = ExecdLatestResponse;
 
 interface PendingDownload {
   token: string;
@@ -77,27 +76,80 @@ interface PendingDownload {
   expiresAtMs: number;
 }
 
-export interface ExecdDistributionDeps {
-  config: ServerConfig;
-  buildQueue: BuildQueue;
-  /** Clock, injected for tests. */
-  now?: () => number;
+/** One HTTP answer, reduced to what the release fetcher needs (test seam). */
+export interface ReleaseFetchResponse {
+  status: number;
+  json(): Promise<unknown>;
+  bytes(): Promise<Uint8Array>;
 }
 
-/** sha256 of a file, streamed (the binary is tens of MiB). */
-function sha256File(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(path);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-    stream.on("error", reject);
+/** The HTTP seam; production uses `fetch` against the public GitHub API/assets. */
+export type ReleaseFetchFn = (
+  url: string,
+  headers: Record<string, string>,
+) => Promise<ReleaseFetchResponse>;
+
+const defaultFetch: ReleaseFetchFn = async (url, headers) => {
+  const response = await fetch(url, {
+    method: "GET",
+    redirect: "follow",
+    signal: AbortSignal.timeout(60_000),
+    headers,
   });
+  return {
+    status: response.status,
+    json: async () => (await response.json()) as unknown,
+    bytes: async () => new Uint8Array(await response.arrayBuffer()),
+  };
+};
+
+export interface ExecdDistributionDeps {
+  config: ServerConfig;
+  /** Clock, injected for tests. */
+  now?: () => number;
+  /** HTTP seam, injected for tests (offline). */
+  fetchFn?: ReleaseFetchFn;
+  /** Release-list cache TTL override (tests shrink it). */
+  releaseListTtlMs?: number;
+}
+
+/** sha256 of the downloaded bytes (verified against the release's sha256sums.txt). */
+function sha256Bytes(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** `bun-linux-x64` -> `linux-x64`; anything else is not an execd target. */
+function platformOf(target: BuildTarget): string | null {
+  if (target === "bun-linux-x64") return "linux-x64";
+  if (target === "bun-linux-arm64") return "linux-arm64";
+  return null;
+}
+
+/** `execd-v2.1.0` -> `2.1.0` (a valid SemVer), or `null` for non-execd tags. */
+function versionFromTag(tag: string): string | null {
+  const match = /^execd-v(.+)$/.exec(tag);
+  if (match === null) return null;
+  return parseSemVer(match[1] ?? "") === null ? null : (match[1] ?? "");
+}
+
+interface ReleaseAssetJson {
+  name?: unknown;
+  browser_download_url?: unknown;
+}
+
+interface ReleaseJson {
+  tag_name?: unknown;
+  published_at?: unknown;
+  /** Prereleases never become the "latest" the Hub distributes. */
+  prerelease?: unknown;
+  assets?: unknown;
 }
 
 export class ExecdDistribution {
   private readonly tokens = new Map<string, PendingDownload>();
   private readonly inflight = new Map<BuildTarget, Promise<ExecdArtifact>>();
+  private releaseCache: { release: ReleaseJson; version: string; fetchedAtMs: number } | null =
+    null;
 
   constructor(private readonly deps: ExecdDistributionDeps) {}
 
@@ -105,116 +157,154 @@ export class ExecdDistribution {
     return this.deps.now?.() ?? Date.now();
   }
 
+  private get fetchFn(): ReleaseFetchFn {
+    return this.deps.fetchFn ?? defaultFetch;
+  }
+
+  private get releaseListTtlMs(): number {
+    return this.deps.releaseListTtlMs ?? EXECD_RELEASE_LIST_TTL_MS;
+  }
+
+  private apiHeaders(): Record<string, string> {
+    return {
+      accept: "application/vnd.github+json",
+      "user-agent": "muzzle-hub",
+      "x-github-api-version": "2022-11-28",
+    };
+  }
+
   private artifactDir(): string {
     return join(this.deps.config.artifactDir, "execd");
   }
 
-  private artifactName(target: BuildTarget, sha256: string): string {
-    return `muzzle-execd-${target}-${sha256}`;
-  }
-
-  private pointerPath(target: BuildTarget): string {
-    return join(this.artifactDir(), `muzzle-execd-${target}.sha256`);
+  private artifactName(version: string, target: BuildTarget, sha256: string): string {
+    return `muzzle-execd-${version}-${target}-${sha256}`;
   }
 
   /**
-   * The build fingerprint lives next to the content-addressed binary. A
-   * pointer is only trusted when this file matches the current sources: a
-   * Hub upgrade with an execd fix must not serve the previous binary forever
-   * just because the sha pointer still names an existing file.
+   * Resolves the latest public `execd-v*` release (with its assets) from the
+   * configured repo. The release list is cached for `EXECD_RELEASE_LIST_TTL_MS`;
+   * a fetch failure falls back to the cached value (stale-while-revalidate)
+   * and only fails when nothing was ever resolved.
    */
-  private fingerprintPath(target: BuildTarget): string {
-    return join(this.artifactDir(), `muzzle-execd-${target}.build`);
-  }
-
-  private fingerprint: string | null = null;
-
-  private hashFile(hash: ReturnType<typeof createHash>, path: string, label: string = path): void {
-    hash.update(`${label}\0`);
-    try {
-      hash.update(readFileSync(path));
-    } catch {
-      hash.update("<missing>");
+  private async latestReleaseJson(): Promise<{ release: ReleaseJson; version: string }> {
+    const cached = this.releaseCache;
+    if (cached !== null && this.now() - cached.fetchedAtMs < this.releaseListTtlMs) {
+      return cached;
     }
-  }
-
-  private hashTree(hash: ReturnType<typeof createHash>, dir: string, root: string): void {
-    let entries: Dirent[];
+    const url = `${this.deps.config.execdGithubApiBase}/repos/${this.deps.config.execdGithubRepo}/releases?per_page=30`;
+    let releases: unknown;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      hash.update(`<missing-dir:${dir}>`);
-      return;
-    }
-    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        this.hashTree(hash, path, root);
-      } else if (entry.isFile()) {
-        this.hashFile(hash, path, path.slice(root.length + 1));
+      const response = await this.fetchFn(url, this.apiHeaders());
+      if (response.status !== 200) {
+        throw new HttpError(
+          502,
+          `GitHub releases list for ${this.deps.config.execdGithubRepo} answered HTTP ${response.status}.`,
+        );
       }
+      releases = await response.json();
+    } catch (error) {
+      if (cached !== null) return cached;
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(
+        502,
+        `cannot list GitHub releases for ${this.deps.config.execdGithubRepo}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
+    if (!Array.isArray(releases)) {
+      if (cached !== null) return cached;
+      throw new HttpError(502, "GitHub releases list did not decode to an array.");
+    }
+    // Releases come newest-first; the first stable (non-prerelease) `execd-v*`
+    // tag wins — a newer `execd-v*-rc` prerelease is never distributed as latest.
+    for (const entry of releases) {
+      const release = entry as ReleaseJson;
+      if (release.prerelease === true) continue;
+      if (typeof release.tag_name !== "string") continue;
+      const version = versionFromTag(release.tag_name);
+      if (version === null) continue;
+      const resolved = { release, version };
+      this.releaseCache = { ...resolved, fetchedAtMs: this.now() };
+      return resolved;
+    }
+    if (cached !== null) return cached;
+    throw new HttpError(
+      404,
+      `no execd-v* release found in ${this.deps.config.execdGithubRepo}; publish one first (see docs/versioning.md).`,
+    );
+  }
+
+  /** The latest public `execd-v*` release, as `GET /api/execd/latest` serves it. */
+  async latestRelease(): Promise<ExecdReleaseInfo> {
+    const { release, version } = await this.latestReleaseJson();
+    return { version, tag: release.tag_name as string };
+  }
+
+  /** The asset name of the binary for a target inside a release. */
+  private assetName(version: string, target: BuildTarget): string {
+    const platform = platformOf(target);
+    if (platform === null) {
+      throw new HttpError(400, `target ${target} has no execd asset (Linux only).`);
+    }
+    return `muzzle-execd-${version}-${platform}`;
   }
 
   /**
-   * A deterministic fingerprint of everything that can change the compiled
-   * execd: the build script, its source, the protocol sources it imports,
-   * the lockfile and the Bun runtime. The container is immutable, so one
-   * computation per process is enough; a source edit in dev requires a
-   * server restart anyway.
+   * Finds the two assets this target needs (the binary and `sha256sums.txt`)
+   * in the release's asset list.
    */
-  private buildFingerprint(): string {
-    if (this.fingerprint !== null) return this.fingerprint;
-    const script = resolve(this.deps.config.execdBuildScript);
-    // clients/execd/build.sh -> the repo root is two directories above the
-    // script's own directory.
-    const repoRoot = resolve(dirname(script), "../..");
-    const hash = createHash("sha256");
-    hash.update(`bun:${process.versions.bun ?? ""}\n`);
-    hash.update(`protocol:${EXECD_PROTOCOL_VERSION}\n`);
-    this.hashFile(hash, script);
-    this.hashFile(hash, join(repoRoot, "clients/execd/package.json"));
-    this.hashFile(hash, join(repoRoot, "bun.lock"));
-    // A custom MUZZLE_EXECD_BUILD_SCRIPT outside the default layout still gets
-    // a fingerprint of its own directory, so a source change cannot degrade to
-    // `<missing>` and silently re-trust a stale pointer.
-    const execdSrc = join(repoRoot, "clients/execd/src");
-    if (existsSync(execdSrc)) {
-      this.hashTree(hash, execdSrc, repoRoot);
-    } else {
-      this.hashTree(hash, dirname(script), dirname(script));
+  private findAssets(
+    release: ReleaseJson,
+    version: string,
+    target: BuildTarget,
+  ): {
+    binaryUrl: string;
+    sumsUrl: string;
+  } {
+    if (!Array.isArray(release.assets)) {
+      throw new HttpError(502, `release ${release.tag_name ?? "?"} carries no asset list.`);
     }
-    this.hashTree(hash, join(repoRoot, "packages/protocol/src"), repoRoot);
-    this.fingerprint = hash.digest("hex");
-    return this.fingerprint;
+    const binaryName = this.assetName(version, target);
+    let binaryUrl: string | null = null;
+    let sumsUrl: string | null = null;
+    for (const raw of release.assets) {
+      const asset = raw as ReleaseAssetJson;
+      if (typeof asset.name !== "string" || typeof asset.browser_download_url !== "string")
+        continue;
+      if (asset.name === binaryName) binaryUrl = asset.browser_download_url;
+      if (asset.name === "sha256sums.txt") sumsUrl = asset.browser_download_url;
+    }
+    if (binaryUrl === null || sumsUrl === null) {
+      throw new HttpError(
+        502,
+        `release ${release.tag_name ?? version} has no ${binaryName} + sha256sums.txt assets.`,
+      );
+    }
+    return { binaryUrl, sumsUrl };
   }
 
-  /**
-   * The cached artifact for a target when the pointer names a file that
-   * still exists; `null` when a build is required.
-   */
-  private cachedArtifact(target: BuildTarget): ExecdArtifact | null {
-    const pointer = this.pointerPath(target);
-    if (!existsSync(pointer)) return null;
-    let sha256: string;
-    try {
-      sha256 = readFileSync(pointer, "utf8").trim();
-    } catch {
-      return null;
+  /** The sha256 the release's `sha256sums.txt` pins for `assetName`. */
+  private expectedSha256(sumsText: string, assetName: string): string {
+    for (const line of sumsText.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed === "") continue;
+      const match = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(trimmed);
+      if (match !== null && match[2] === assetName) return match[1] ?? "";
     }
-    if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
-    const path = join(this.artifactDir(), this.artifactName(target, sha256));
+    throw new HttpError(502, `sha256sums.txt has no entry for ${assetName}.`);
+  }
+
+  /** The cached artifact for a release+target when the file is still on disk. */
+  private cachedArtifact(
+    version: string,
+    target: BuildTarget,
+    sha256: string,
+  ): ExecdArtifact | null {
+    const path = join(this.artifactDir(), this.artifactName(version, target, sha256));
     if (!existsSync(path)) return null;
-    try {
-      if (readFileSync(this.fingerprintPath(target), "utf8").trim() !== this.buildFingerprint()) {
-        return null;
-      }
-    } catch {
-      return null;
-    }
     return {
       target,
-      version: EXECD_PROTOCOL_VERSION,
+      version,
       sha256,
       path,
       sizeBytes: statSync(path).size,
@@ -222,74 +312,76 @@ export class ExecdDistribution {
   }
 
   /**
-   * One build per target at a time: concurrent mints share the in-flight
-   * promise instead of racing two ~90 MiB compiles.
+   * One download per target at a time: concurrent mints share the in-flight
+   * promise instead of racing two ~90 MiB downloads.
    */
-  private build(target: BuildTarget): Promise<ExecdArtifact> {
+  private fetchArtifact(target: BuildTarget): Promise<ExecdArtifact> {
     const running = this.inflight.get(target);
     if (running !== undefined) return running;
-    const task = this.runBuild(target).finally(() => {
+    const task = this.runFetch(target).finally(() => {
       this.inflight.delete(target);
     });
     this.inflight.set(target, task);
     return task;
   }
 
-  private async runBuild(target: BuildTarget): Promise<ExecdArtifact> {
-    // Re-check the cache inside the queue slot: another target's build may
-    // have refreshed this pointer while we waited.
-    const cached = this.cachedArtifact(target);
+  private async runFetch(target: BuildTarget): Promise<ExecdArtifact> {
+    if (!EXECD_BUILD_TARGETS.includes(target)) {
+      throw new HttpError(
+        400,
+        `target must be one of: ${EXECD_BUILD_TARGETS.join(", ")} (muzzle-execd is Linux-only).`,
+      );
+    }
+    const { release: releaseJson, version } = await this.latestReleaseJson();
+    const { binaryUrl, sumsUrl } = this.findAssets(releaseJson, version, target);
+    const binaryName = this.assetName(version, target);
+
+    // 1. sha256sums.txt first: the expected digest comes from the release, not
+    //    from the (untrusted until verified) binary download.
+    const sumsResponse = await this.fetchFn(sumsUrl, this.apiHeaders());
+    if (sumsResponse.status !== 200) {
+      throw new HttpError(
+        502,
+        `sha256sums.txt of ${releaseJson.tag_name ?? version} answered HTTP ${sumsResponse.status}.`,
+      );
+    }
+    const expected = this.expectedSha256(
+      new TextDecoder().decode(await sumsResponse.bytes()),
+      binaryName,
+    );
+
+    // 2. Cache hit: the content address already has a file.
+    const cached = this.cachedArtifact(version, target, expected);
     if (cached !== null) return cached;
 
+    // 3. Download to a temp file, verify, then rename into place.
     const dir = this.artifactDir();
     mkdirSync(dir, { recursive: true });
-    const tmpPath = join(dir, `.tmp-${target}-${randomHex(8)}`);
+    const tmpPath = join(dir, `.tmp-${version}-${target}-${randomHex(8)}`);
     try {
-      await this.deps.buildQueue.run(async () => {
-        const env: Record<string, string | undefined> = {
-          ...process.env,
-          BUN_BIN: process.execPath,
-          BUILD_TARGET: target,
-          OUTFILE: tmpPath,
-        };
-        delete env.MUZZLE_WEB_PASSWORD;
-        delete env.MUZZLE_SERVER_PASSWORD;
-        delete env.MUZZLE_TLS_KEY_PATH;
-        const proc = Bun.spawn(["sh", this.deps.config.execdBuildScript], {
-          env,
-          stdout: "ignore",
-          stderr: "pipe",
-        });
-        const [stderr, exitCode] = await Promise.all([
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        if (exitCode !== 0) {
-          throw new HttpError(
-            502,
-            `muzzle-execd build failed for ${target} (exit ${exitCode}): ${stderr.trim().slice(-2000)}`,
-          );
-        }
-        if (!existsSync(tmpPath)) {
-          throw new HttpError(502, `muzzle-execd build produced no artifact for ${target}.`);
-        }
-      });
-
-      const sha256 = await sha256File(tmpPath);
-      const finalPath = join(dir, this.artifactName(target, sha256));
+      const binaryResponse = await this.fetchFn(binaryUrl, this.apiHeaders());
+      if (binaryResponse.status !== 200) {
+        throw new HttpError(502, `${binaryName} answered HTTP ${binaryResponse.status}.`);
+      }
+      const bytes = await binaryResponse.bytes();
+      const actual = sha256Bytes(bytes);
+      if (actual !== expected) {
+        throw new HttpError(
+          502,
+          `${binaryName} failed its sha256 check against sha256sums.txt (expected ${expected}, got ${actual}).`,
+        );
+      }
+      writeFileSync(tmpPath, bytes);
+      const finalPath = join(dir, this.artifactName(version, target, actual));
       if (existsSync(finalPath)) {
-        // Same bytes as an earlier build: the content address already has a
-        // file, so the temp copy is dropped and the cache entry reused.
         unlinkSync(tmpPath);
       } else {
         renameSync(tmpPath, finalPath);
       }
-      writeFileSync(this.pointerPath(target), `${sha256}\n`, "utf8");
-      writeFileSync(this.fingerprintPath(target), `${this.buildFingerprint()}\n`, "utf8");
       return {
         target,
-        version: EXECD_PROTOCOL_VERSION,
-        sha256,
+        version,
+        sha256: actual,
         path: finalPath,
         sizeBytes: statSync(finalPath).size,
       };
@@ -303,16 +395,15 @@ export class ExecdDistribution {
     }
   }
 
-  /** The built artifact for a target, from cache when the bytes are unchanged. */
+  /** The artifact for a target: local cache first, then the public release. */
   artifactFor(target: BuildTarget): Promise<ExecdArtifact> {
-    const cached = this.cachedArtifact(target);
-    if (cached !== null) return Promise.resolve(cached);
-    return this.build(target);
+    return this.fetchArtifact(target);
   }
 
   /**
    * Mints a single-use download token for a target's current artifact.
    * Admin-only at the route; the token itself is the download credential.
+   * `version` is the execd's own SemVer from the `execd-v*` release tag.
    */
   async mintDownloadToken(target: string): Promise<ExecdDownloadTokenResponse> {
     if (!EXECD_BUILD_TARGETS.includes(target as BuildTarget)) {
@@ -341,11 +432,6 @@ export class ExecdDistribution {
   }
 
   /**
-   * Consumes one download token: single-use and expiring, so the answer is
-   * `null` for unknown, expired and already-used tokens alike (the caller
-   * cannot distinguish "burned" from "never existed").
-   */
-  /**
    * True when the token is live and its artifact is still on disk. Does not
    * consume it: the host reads the public grant keys with the same Console
    * token before the single-use binary download.
@@ -360,6 +446,11 @@ export class ExecdDistribution {
     return existsSync(pending.path);
   }
 
+  /**
+   * Consumes one download token: single-use and expiring, so the answer is
+   * `null` for unknown, expired and already-used tokens alike (the caller
+   * cannot distinguish "burned" from "never existed").
+   */
   consumeDownloadToken(token: string): PendingDownload | null {
     const pending = this.tokens.get(token);
     if (pending === undefined) return null;
