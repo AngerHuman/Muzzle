@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
-import { CoerceNumber, IsInt, IsOptional, OmitWhen, Transform } from "@muzzle/validator";
+import { CoerceNumber, IsInt, IsOptional, OmitWhen, Transform, Validator } from "@muzzle/validator";
 import { json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
-import { compileDto } from "../../core/validation";
 import { type Auth, requireAdmin } from "../auth";
 import { listSessions } from "./service";
 
@@ -12,7 +11,7 @@ import { listSessions } from "./service";
  * (100) is the soft fallback. `active` maps "true"/"false" to booleans and
  * anything else to absent.
  */
-class SessionsQueryDto {
+class SessionsQueryDto extends Validator {
   @IsInt()
   @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
   @CoerceNumber()
@@ -22,8 +21,6 @@ class SessionsQueryDto {
   @Transform((value: never) => (value === "true" ? true : value === "false" ? false : undefined))
   @IsOptional()
   active?: boolean;
-
-  static readonly validate = compileDto(SessionsQueryDto);
 }
 
 export interface SessionRouteDeps {

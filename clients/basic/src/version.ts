@@ -1,5 +1,5 @@
 import { PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
-import { compile, IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/validator";
+import { IsBlankAsAbsent, IsString, Matches, Trim, Validator } from "@muzzle/validator";
 
 /**
  * The product version this exclave binary carries.
@@ -23,14 +23,12 @@ export const UNKNOWN_VERSION = "unknown";
  * the version. An invalid value is dropped the same way — a hand-edited build
  * variable must not keep the binary from starting.
  */
-class EnvVersionDto {
+class EnvVersionDto extends Validator {
   @Matches(PRODUCT_VERSION_RE)
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   value?: string;
-
-  static readonly validate = compile(EnvVersionDto, { abortEarly: true });
 }
 
 /** Trimmed product SemVer for one candidate, or `""` when it is absent or not one. */

@@ -37,14 +37,15 @@ import {
   type SudoRevokeEventPayload,
 } from "@muzzle/protocol/sudo";
 import {
+  type CompileOptions,
   Custom,
-  compile,
   IsInt,
   IsOptional,
   IsString,
   Max,
   MaxLength,
   Min,
+  Validator,
 } from "@muzzle/validator";
 import { type Api, ApiTransportError } from "../api";
 import type { ExecdClient } from "../execd/client";
@@ -111,7 +112,7 @@ function checkArgs(value: unknown): true | string {
  * tests assert. `@Custom(isNonBlank)` runs before `@MaxLength` so a
  * whitespace-only oversized value answers "required", not "too long".
  */
-class SudoExecInputDto implements SudoExecInput {
+class SudoExecInputDto extends Validator implements SudoExecInput {
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MAX_MESSAGE)
   @Custom(isNonBlank, COMMAND_REQUIRED_MESSAGE)
   @IsString(COMMAND_REQUIRED_MESSAGE)
@@ -137,10 +138,10 @@ class SudoExecInputDto implements SudoExecInput {
   @IsOptional()
   timeoutMs?: number;
 
-  static readonly validate = compile(SudoExecInputDto, {
+  static override readonly compileOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: "arguments must be an object",
-  });
+  };
 }
 
 function messageOnly(error: unknown): string {

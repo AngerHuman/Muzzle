@@ -23,7 +23,7 @@ import {
   type UpdateChunk,
   type UpdateManifest,
 } from "@muzzle/protocol/update";
-import { IsInt, Max, Min } from "@muzzle/validator";
+import { IsInt, Max, Min, Validator } from "@muzzle/validator";
 import type { ServerConfig } from "../../core/config";
 import {
   buildOpsLimits,
@@ -36,10 +36,10 @@ import {
   sendOpsError,
   sendOpsOk,
 } from "../../core/ops";
-import { compileDto, isRecord } from "../../core/validation";
+import { isRecord } from "../../core/validation";
 import { artifactFileFor, manifestFor } from "./update";
 
-class FetchParamsDto {
+class FetchParamsDto extends Validator {
   @Max(MAX_UPDATE_ARTIFACT_BYTES)
   @Min(0)
   @IsInt()
@@ -49,8 +49,6 @@ class FetchParamsDto {
   @Min(1)
   @IsInt()
   length: number;
-
-  static readonly validate = compileDto(FetchParamsDto);
 }
 
 /** The errors this handler can raise; the shared texts cover the generic three. */

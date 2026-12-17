@@ -7,8 +7,6 @@ import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
-  type CompiledValidator,
-  compile,
   IsBlankAsAbsent,
   IsInt,
   IsNotEmpty,
@@ -16,6 +14,8 @@ import {
   Matches,
   Min,
   Trim,
+  Validator,
+  type ValidatorClass,
 } from "@muzzle/validator";
 import { embeddedVersion, normalizeVersion, UNKNOWN_VERSION } from "./version";
 
@@ -86,14 +86,12 @@ export interface ConfigInput {
  * default `*` with a loud warning, because a hand-edited build variable must
  * not keep the binary from starting.
  */
-class ExecdVersionAllowedDto {
+class ExecdVersionAllowedDto extends Validator {
   @Matches(EXECD_VERSION_RANGE_RE, 'expected "*", "^X.Y.Z" or an exact SemVer')
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   value?: string;
-
-  static readonly validate = compile(ExecdVersionAllowedDto, { abortEarly: true });
 }
 
 /** Validated range for one candidate, or the `*` default when absent/invalid. */
@@ -123,26 +121,22 @@ const MTLS_MESSAGE =
   "Incomplete mTLS credentials: CLIENT_CERT, CLIENT_KEY and SERVER_CERT are all required";
 
 /** `BASE_URL`: present and non-empty (no trim — a padded URL is kept verbatim). */
-class BaseUrlDto {
+class BaseUrlDto extends Validator {
   @IsNotEmpty(BASE_URL_MESSAGE)
   @IsString(BASE_URL_MESSAGE)
   baseUrl: string;
-
-  static readonly validate = compile(BaseUrlDto, { abortEarly: true });
 }
 
 /** Exclave TCP port: `Number()` coercion quirks and all, then integer >= 1. */
-class TcpPortDto {
+class TcpPortDto extends Validator {
   @Min(1)
   @IsInt()
   @CoerceNumber()
   value: number;
-
-  static readonly validate = compile(TcpPortDto, { abortEarly: true });
 }
 
 /** The three mTLS credentials must all be present, non-empty strings. */
-class MtlsCredentialsDto {
+class MtlsCredentialsDto extends Validator {
   @IsNotEmpty(MTLS_MESSAGE)
   @IsString(MTLS_MESSAGE)
   clientCert: string;
@@ -154,26 +148,22 @@ class MtlsCredentialsDto {
   @IsNotEmpty(MTLS_MESSAGE)
   @IsString(MTLS_MESSAGE)
   serverCert: string;
-
-  static readonly validate = compile(MtlsCredentialsDto, { abortEarly: true });
 }
 
 /** Trimmed optional string: blank reads as absent, so the caller applies the default. */
-class TrimmedStringDto {
+class TrimmedStringDto extends Validator {
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   value?: string;
-
-  static readonly validate = compile(TrimmedStringDto, { abortEarly: true });
 }
 
 /** Validated trimmed string for one candidate, or `undefined` when absent/blank. */
 function trimmedOrUndefined(
-  validate: CompiledValidator<{ value?: string }>,
+  Dto: ValidatorClass<{ value?: string }>,
   raw: string | undefined,
 ): string | undefined {
-  const result = validate({ value: raw });
+  const result = Dto.validate<{ value?: string }>({ value: raw });
   return result.ok ? result.value.value : undefined;
 }
 
@@ -256,7 +246,7 @@ export function getConfig(input: ConfigInput = {}): Config {
   // client at an empty path.
   const execdSocketPath =
     input.execdSocketPath ??
-    trimmedOrUndefined(TrimmedStringDto.validate, process.env.MUZZLE_EXECD_SOCKET) ??
+    trimmedOrUndefined(TrimmedStringDto, process.env.MUZZLE_EXECD_SOCKET) ??
     DEFAULT_EXECD_SOCKET_PATH;
 
   // Same literal-member-expression rule as the other embedded values: build.sh
@@ -272,7 +262,7 @@ export function getConfig(input: ConfigInput = {}): Config {
   // "not embedded" instead of pointing at `/opt/muzzle/agents//`.
   const exclaveId =
     trimmedOrUndefined(
-      TrimmedStringDto.validate,
+      TrimmedStringDto,
       input.exclaveId ?? process.env.MUZZLE_EMBED_EXCLAVE_ID ?? process.env.EXCLAVE_ID ?? "",
     ) ?? "";
 

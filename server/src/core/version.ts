@@ -5,8 +5,7 @@ import {
   MAX_PRODUCT_VERSION_LENGTH,
   PRODUCT_VERSION_RE,
 } from "@muzzle/protocol/vocabulary";
-import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim } from "@muzzle/validator";
-import { compileDto } from "./validation";
+import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim, Validator } from "@muzzle/validator";
 
 /**
  * The Muzzle product version: one SemVer for the Hub, the web console and every
@@ -26,14 +25,12 @@ export { PRODUCT_VERSION_RE };
 const SEMVER_MESSAGE = "expected a SemVer like 0.2.0";
 
 /** One trimmed `version.txt` line: the only version this product admits. */
-class ProductVersionDto {
+class ProductVersionDto extends Validator {
   @Matches(PRODUCT_VERSION_RE, SEMVER_MESSAGE)
   @MaxLength(MAX_PRODUCT_VERSION_LENGTH, SEMVER_MESSAGE)
   @Trim()
   @IsString(SEMVER_MESSAGE)
   version: string;
-
-  static readonly validate = compileDto(ProductVersionDto);
 }
 
 /**
@@ -45,15 +42,13 @@ const COMMIT_RE = /^[0-9A-Za-z._-]+$/;
 const COMMIT_MAX_LENGTH = 64;
 
 /** Blank reads as absent, so `MUZZLE_COMMIT="  "` falls back instead of reporting spaces. */
-class BuildCommitDto {
+class BuildCommitDto extends Validator {
   @Matches(COMMIT_RE)
   @MaxLength(COMMIT_MAX_LENGTH)
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   commit?: string;
-
-  static readonly validate = compileDto(BuildCommitDto);
 }
 
 /** Absolute path of the repository-root `version.txt`, resolved from this module. */

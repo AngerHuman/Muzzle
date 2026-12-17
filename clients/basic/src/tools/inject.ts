@@ -1,4 +1,12 @@
-import { compile, IsArrayOf, IsNotEmpty, IsObject, IsOptional, IsString } from "@muzzle/validator";
+import {
+  type CompileOptions,
+  IsArrayOf,
+  IsNotEmpty,
+  IsObject,
+  IsOptional,
+  IsString,
+  Validator,
+} from "@muzzle/validator";
 import { Tool } from ".";
 
 interface InjectInput {
@@ -22,7 +30,7 @@ const CWD_MESSAGE = "cwd must be a string";
  * env); presence only — the Hub owns the env-name policy, the field names and
  * the map limit, and nothing is spawned until it answers.
  */
-class InjectInputDto implements InjectInput {
+class InjectInputDto extends Validator implements InjectInput {
   @IsNotEmpty(KEY_REQUIRED_MESSAGE)
   @IsString(KEY_REQUIRED_MESSAGE)
   key: string;
@@ -42,10 +50,10 @@ class InjectInputDto implements InjectInput {
   @IsOptional()
   cwd?: string;
 
-  static readonly validate = compile(InjectInputDto, {
+  static override readonly compileOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: "arguments must be an object",
-  });
+  };
 }
 
 /** Per-stream cap on child output returned to the agent. */

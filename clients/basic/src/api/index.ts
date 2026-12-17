@@ -7,7 +7,7 @@ import type {
 } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
 import { FIELD_MAX_LENGTH, FIELD_RE, type SecretModes } from "@muzzle/protocol/vocabulary";
-import { compile, IsString, Matches } from "@muzzle/validator";
+import { IsString, Matches, Validator } from "@muzzle/validator";
 import type { Config } from "../config";
 
 export interface SecretUri {
@@ -47,12 +47,10 @@ export { FIELD_MAX_LENGTH, FIELD_RE };
 const FIELD_MESSAGE = `muzzle: field must be 1–${FIELD_MAX_LENGTH} chars of letters, numbers, dots, dashes or underscores`;
 
 /** The secret field name shape (AGENTS.md: backed by a @muzzle/validator DTO). */
-class FieldNameDto {
+class FieldNameDto extends Validator {
   @Matches(FIELD_RE, FIELD_MESSAGE)
   @IsString(FIELD_MESSAGE)
   field: string;
-
-  static readonly validate = compile(FieldNameDto, { abortEarly: true });
 }
 
 export function assertValidField(field: string): void {

@@ -20,6 +20,7 @@ const KEY_MESSAGE = `Key must be 1–${MAX_KEY_LENGTH} characters and use only l
 
 import {
   type ArrayOfOptions,
+  type CompileOptions,
   Custom,
   Default,
   IsArrayOf,
@@ -35,8 +36,9 @@ import {
   Trim,
   Type,
   ValidateNested,
+  Validator,
 } from "@muzzle/validator";
-import { compileDto, compilePartialDto, invalid, isRecord, parseDto } from "../../core/validation";
+import { invalid, isRecord, parseDto, parseDtoPartial } from "../../core/validation";
 import type { SecretModes } from "./types";
 import {
   SECRET_TYPES,
@@ -124,11 +126,9 @@ class SecretUriDto {
   match: UriMatch;
 }
 
-class UrisFieldDto {
+class UrisFieldDto extends Validator {
   @IsArrayOf(() => SecretUriDto, urisArray)
   uris: SecretUriDto[];
-
-  static readonly validate = compileDto(UrisFieldDto);
 }
 
 /**
@@ -150,15 +150,18 @@ class SecretModesDto {
   rest: boolean;
 }
 
-class TextSecretDataDto {
+class TextSecretDataDto extends Validator {
   @Custom(secretField)
   @IsDefined(REQUIRED_FIELD_MESSAGE)
   value: string;
 
-  static readonly validate = compileDto(TextSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+  static override readonly compileOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: DATA_OBJECT_MESSAGE,
+  };
 }
 
-class LoginSecretDataDto {
+class LoginSecretDataDto extends Validator {
   @Custom(secretField)
   @IsDefined(REQUIRED_FIELD_MESSAGE)
   password: string;
@@ -175,10 +178,13 @@ class LoginSecretDataDto {
   @IsOptional()
   uris?: SecretUriDto[];
 
-  static readonly validate = compileDto(LoginSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+  static override readonly compileOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: DATA_OBJECT_MESSAGE,
+  };
 }
 
-class CardSecretDataDto {
+class CardSecretDataDto extends Validator {
   @Custom(secretField)
   @IsDefined(REQUIRED_FIELD_MESSAGE)
   number: string;
@@ -203,19 +209,20 @@ class CardSecretDataDto {
   @IsOptional()
   code?: string;
 
-  static readonly validate = compileDto(CardSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+  static override readonly compileOptions: CompileOptions = {
+    abortEarly: true,
+    rootMessage: DATA_OBJECT_MESSAGE,
+  };
 }
 
-class SecretValueDto {
+class SecretValueDto extends Validator {
   @MaxBytes(MAX_FIELD_BYTES, `Secret value must be at most ${MAX_FIELD_BYTES / 1024} KiB.`)
   @IsNotEmpty(SECRET_VALUE_REQUIRED)
   @IsString(SECRET_VALUE_REQUIRED)
   value: string;
-
-  static readonly validate = compileDto(SecretValueDto);
 }
 
-class SecretCreateEnvelopeDto {
+class SecretCreateEnvelopeDto extends Validator {
   @Matches(KEY_RE, KEY_MESSAGE)
   @Trim()
   key: string;
@@ -243,20 +250,14 @@ class SecretCreateEnvelopeDto {
   @IsNullable()
   @IsOptional()
   note?: string | null;
-
-  // TODO: consider one validator/factory with a partial flag instead of two compiled statics.
-  static readonly validate = compileDto(SecretCreateEnvelopeDto);
-  static readonly validatePartial = compilePartialDto(SecretCreateEnvelopeDto);
 }
 
 /** The secret key shape: trimmed, then `KEY_RE`. Null means "invalid". */
-class SecretKeyDto {
+class SecretKeyDto extends Validator {
   @Matches(KEY_RE)
   @Trim()
   @IsString()
   key: string;
-
-  static readonly validate = compileDto(SecretKeyDto);
 }
 
 /**
@@ -269,12 +270,12 @@ export function parseSecretKey(value: unknown): string | null {
 }
 
 export function validateSecretValue(value: unknown): string {
-  return parseDto(SecretValueDto.validate, { value }).value;
+  return parseDto(SecretValueDto, { value }).value;
 }
 
 function readUris(value: unknown): { uri: string; match: UriMatch }[] {
   if (value === undefined) return [];
-  return parseDto(UrisFieldDto.validate, { uris: value }).uris;
+  return parseDto(UrisFieldDto, { uris: value }).uris;
 }
 
 /** Validates a `data` payload against its secret type; throws 422 on any violation. */
@@ -283,15 +284,15 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
   switch (type) {
     case "text":
     case "note":
-      data = { type, ...parseDto(TextSecretDataDto.validate, raw) };
+      data = { type, ...parseDto(TextSecretDataDto, raw) };
       break;
     case "login": {
-      const { uris, ...rest } = parseDto(LoginSecretDataDto.validate, raw);
+      const { uris, ...rest } = parseDto(LoginSecretDataDto, raw);
       data = { type, ...rest, ...(uris !== undefined && uris.length > 0 ? { uris } : {}) };
       break;
     }
     case "card":
-      data = { type, ...parseDto(CardSecretDataDto.validate, raw) };
+      data = { type, ...parseDto(CardSecretDataDto, raw) };
       break;
     case "custom":
       // A custom secret is a pointer at a provider item whose type is not in
@@ -340,7 +341,7 @@ export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
 }
 
 export function validateSecretCreate(body: Record<string, unknown>): ValidatedSecretCreate {
-  const dto = parseDto(SecretCreateEnvelopeDto.validate, body);
+  const dto = parseDto(SecretCreateEnvelopeDto, body);
   if (dto.key.startsWith("ext_")) {
     invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
   }
@@ -384,7 +385,7 @@ export function validateSecretPatch(
   if ("value" in body && "data" in body) {
     invalid(VALUE_OR_DATA_MESSAGE);
   }
-  const dto = parseDto(SecretCreateEnvelopeDto.validatePartial, body);
+  const dto = parseDtoPartial(SecretCreateEnvelopeDto, body);
   const patch: ValidatedSecretPatch = {};
 
   if (dto.key !== undefined) {

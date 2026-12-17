@@ -22,6 +22,7 @@ import {
   MaxLength,
   Min,
   Transform,
+  Validator,
 } from "@muzzle/validator";
 import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
@@ -35,7 +36,7 @@ import {
 } from "../../core/ops";
 import type { ProviderError, ProviderRegistry } from "../../core/providers/port";
 import type { SingleFlight } from "../../core/providers/singleflight";
-import { compileDto, isRecord } from "../../core/validation";
+import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { listVault, revealFieldsFromVault, revealFromVault, type VaultFailure } from "./read-model";
 
@@ -197,7 +198,7 @@ function sendRevealFailure(conn: OpsPeer, opId: number, failure: VaultFailure): 
 }
 
 /** `secrets.list` params: absent means default, anything else must be in range. */
-class ListParamsDto {
+class ListParamsDto extends Validator {
   @Max(MAX_LIST_ENTRIES)
   @Min(1)
   @IsInt()
@@ -209,8 +210,6 @@ class ListParamsDto {
   @IsInt()
   @IsOptional()
   offset?: number;
-
-  static readonly validate = compileDto(ListParamsDto);
 }
 
 /**
@@ -218,7 +217,7 @@ class ListParamsDto {
  * REST uses, including its trim — and the transform output (`string | null`)
  * is what `@IsString` rejects, so ops and REST cannot drift apart.
  */
-class SecretParamsDto {
+class SecretParamsDto extends Validator {
   @IsString()
   @Transform(parseSecretKey)
   key: string;
@@ -226,8 +225,6 @@ class SecretParamsDto {
   @Matches(FIELD_RE)
   @IsOptional()
   field?: string;
-
-  static readonly validate = compileDto(SecretParamsDto);
 }
 
 const isUnpadded = (value: unknown): boolean => typeof value === "string" && value.trim() === value;
@@ -262,7 +259,7 @@ const isValidInjectEnvMap = (value: unknown): boolean => {
  * variables to reveal into, and the exec envelope the hub gates on. There is no
  * single-variable form — the map is the only inject shape.
  */
-class InjectParamsDto {
+class InjectParamsDto extends Validator {
   @IsString()
   @Transform(parseSecretKey)
   key: string;
@@ -279,8 +276,6 @@ class InjectParamsDto {
   @IsArrayOf("string", { maxSize: MAX_ARGS })
   @IsOptional()
   args?: string[];
-
-  static readonly validate = compileDto(InjectParamsDto);
 }
 
 async function opSecretsList(

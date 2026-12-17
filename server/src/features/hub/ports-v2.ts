@@ -33,13 +33,12 @@ import type {
   HubServerOptions,
   PeerIdentity,
 } from "@muzzle/tunnel/hub";
-import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim } from "@muzzle/validator";
+import { IsBlankAsAbsent, IsString, Matches, MaxLength, Trim, Validator } from "@muzzle/validator";
 import { ErrorMessage, OP_FRAME_MAX_BYTES, OpResult, Ready, Welcome } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
 import type { OpOutcome } from "../../core/ops";
-import { compileDto } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
@@ -83,7 +82,7 @@ const MAX_POSTURE_BYTES = 8 * 1024;
  * of the warning below, because an invalid value is reported and dropped — a
  * blank one is dropped silently. Nothing here ever fails the handshake.
  */
-class AttestBinaryVersionDto {
+class AttestBinaryVersionDto extends Validator {
   @Matches(PRODUCT_VERSION_RE, {
     message: (args) => `is not a product SemVer (${JSON.stringify(args.value)})`,
   })
@@ -95,8 +94,6 @@ class AttestBinaryVersionDto {
   @Trim()
   @IsString()
   binaryVersion?: string;
-
-  static readonly validate = compileDto(AttestBinaryVersionDto);
 }
 
 /** True for non-null, non-array objects: the posture frame is a plain JSON object. */

@@ -38,8 +38,8 @@ import {
   IsOptional,
   MaxLength,
   OmitWhen,
+  Validator,
 } from "@muzzle/validator";
-import { compileDto } from "../../core/validation";
 import { OPS_METHOD_CHARS } from "../logs";
 
 export type { AdminReqId };
@@ -84,20 +84,18 @@ function isReqId(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-class ReqIdFrameDto {
+class ReqIdFrameDto extends Validator {
   @Custom(isReqId, REQ_ID_MESSAGE)
   @OmitWhen((value) => value === null)
   @IsOptional()
   reqId?: AdminReqId;
-
-  static readonly validate = compileDto(ReqIdFrameDto);
 }
 
 /**
  * `null` and `""` are the client's honest "all", not a filter, so the keys are
  * simply absent from the parsed filter. A non-blank value must still match.
  */
-class WatchFilterDto {
+class WatchFilterDto extends Validator {
   // IsBlankAsAbsent drops ""/null before the steps; a non-blank value then
   // only needs the type and the length cap, both enforced by MaxLength.
   @MaxLength(EXCLAVE_ID_MAX_CHARS, EXCLAVE_ID_MESSAGE)
@@ -113,8 +111,6 @@ class WatchFilterDto {
   @IsEnum(OP_STATUSES, STATUS_MESSAGE)
   @IsBlankAsAbsent()
   status?: OpLogStatus;
-
-  static readonly validate = compileDto(WatchFilterDto);
 }
 
 type ReadReqId = { ok: true; value?: AdminReqId } | { ok: false; message: string };

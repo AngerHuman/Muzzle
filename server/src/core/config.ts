@@ -4,7 +4,6 @@ import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
-  type CompiledValidator,
   IsBlankAsAbsent,
   IsIn,
   IsInt,
@@ -14,8 +13,9 @@ import {
   Min,
   Transform,
   Trim,
+  Validator,
+  type ValidatorClass,
 } from "@muzzle/validator";
-import { compileDto } from "./validation";
 
 type PasswordSource = "env" | "demo" | "generated";
 
@@ -127,27 +127,23 @@ const DEFAULT_EXECD_GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_REPO_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
 
-class GithubRepoDto {
+class GithubRepoDto extends Validator {
   @Matches(GITHUB_REPO_RE, "expected owner/repo")
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   repo?: string;
-
-  static readonly validate = compileDto(GithubRepoDto);
 }
 
 /** `https://host[:port][/api/v3]` API base (GHE carries a path); no trailing slash. */
 const GITHUB_API_BASE_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~/-]+)?$/;
 
-class GithubApiBaseDto {
+class GithubApiBaseDto extends Validator {
   @Matches(GITHUB_API_BASE_RE, "expected an https:// host[:port] API base")
   @IsBlankAsAbsent()
   @Trim()
   @IsString()
   base?: string;
-
-  static readonly validate = compileDto(GithubApiBaseDto);
 }
 
 /** Validated `owner/repo` for one candidate env value, or `""` when absent/invalid. */
@@ -185,7 +181,7 @@ function githubApiBaseEnv(envName: string, raw: string | undefined, fallback: st
 // (caller fallback) and never coerces to 0.
 
 /** Positive-integer env value; blank/junk reads as absent → caller fallback. */
-class PositiveIntEnvDto {
+class PositiveIntEnvDto extends Validator {
   @Min(1)
   @IsInt()
   @CoerceNumber()
@@ -193,12 +189,10 @@ class PositiveIntEnvDto {
   @Trim()
   @IsString()
   value?: number;
-
-  static readonly validate = compileDto(PositiveIntEnvDto);
 }
 
 /** Like PositiveIntEnvDto but allows 0 (ephemeral port, used by tests). */
-class NonNegativeIntEnvDto {
+class NonNegativeIntEnvDto extends Validator {
   @Min(0)
   @IsInt()
   @CoerceNumber()
@@ -206,26 +200,24 @@ class NonNegativeIntEnvDto {
   @Trim()
   @IsString()
   value?: number;
-
-  static readonly validate = compileDto(NonNegativeIntEnvDto);
 }
 
 function envInt(
-  validate: CompiledValidator<{ value?: number }>,
+  Dto: ValidatorClass<{ value?: number }>,
   raw: string | undefined,
   fallback: number,
 ): number {
-  const result = validate({ value: raw });
+  const result = Dto.validate<{ value?: number }>({ value: raw });
   return result.ok && result.value.value !== undefined ? result.value.value : fallback;
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {
-  return envInt(PositiveIntEnvDto.validate, raw, fallback);
+  return envInt(PositiveIntEnvDto, raw, fallback);
 }
 
 /** Like positiveInt but allows 0 (ephemeral port, used by tests). */
 function nonNegativeInt(raw: string | undefined, fallback: number): number {
-  return envInt(NonNegativeIntEnvDto.validate, raw, fallback);
+  return envInt(NonNegativeIntEnvDto, raw, fallback);
 }
 
 /**
@@ -233,8 +225,8 @@ function nonNegativeInt(raw: string | undefined, fallback: number): number {
  * `min..max` (never rejected — a sudo knob cannot drift past a contract bound),
  * while junk reads as absent and takes the fallback.
  */
-function clampedIntDto(min: number, max: number): CompiledValidator<{ value?: number }> {
-  class ClampedIntEnvDto {
+function clampedIntDto(min: number, max: number): ValidatorClass<{ value?: number }> {
+  return class ClampedIntEnvDto extends Validator {
     @Transform((value: never) =>
       typeof value === "number" ? Math.min(Math.max(value, min), max) : value,
     )
@@ -244,8 +236,7 @@ function clampedIntDto(min: number, max: number): CompiledValidator<{ value?: nu
     @Trim()
     @IsString()
     value?: number;
-  }
-  return compileDto(ClampedIntEnvDto);
+  };
 }
 
 const GRANT_TTL_ENV = clampedIntDto(
@@ -264,17 +255,17 @@ const DEFAULT_TIMEOUT_ENV = clampedIntDto(
 function clampedInt(
   raw: string | undefined,
   fallback: number,
-  validate: CompiledValidator<{ value?: number }>,
+  Dto: ValidatorClass<{ value?: number }>,
 ): number {
-  return envInt(validate, raw, fallback);
+  return envInt(Dto, raw, fallback);
 }
 
 /**
  * Algorithm env DTO: absent/blank reads as absent, otherwise trim, lowercase,
  * then membership in the allowed list.
  */
-function algEnvDto(algorithms: readonly string[]): CompiledValidator<{ value?: string }> {
-  class AlgEnvDto {
+function algEnvDto(algorithms: readonly string[]): ValidatorClass<{ value?: string }> {
+  return class AlgEnvDto extends Validator {
     @IsIn(algorithms)
     @Transform((value: never) =>
       typeof value === "string" ? (value as string).toLowerCase() : value,
@@ -284,8 +275,7 @@ function algEnvDto(algorithms: readonly string[]): CompiledValidator<{ value?: s
     @IsString()
     @IsOptional()
     value?: string;
-  }
-  return compileDto(AlgEnvDto);
+  };
 }
 
 const CERT_ALG_ENV = algEnvDto(CERT_ALGORITHMS);
@@ -301,10 +291,10 @@ function algEnv(
   raw: string | undefined,
   algorithms: readonly string[],
   fallback: string,
-  validate: CompiledValidator<{ value?: string }>,
+  Dto: ValidatorClass<{ value?: string }>,
   label: string,
 ): string {
-  const result = validate({ value: raw });
+  const result = Dto.validate<{ value?: string }>({ value: raw });
   // Absent/blank is a silent fallback (the DTO omits it); only a present but
   // unknown value reaches the checks and warns, naming variable, raw value and
   // fallback.
@@ -352,12 +342,10 @@ function sudoAlgEnv(raw: string | undefined): SudoGrantAlg {
  * trimmed string (a whitespace-only value trims to `""`, exactly like the
  * handwritten `?.trim()` it replaces).
  */
-class TrimmedStringEnvDto {
+class TrimmedStringEnvDto extends Validator {
   @Trim()
   @IsString()
   value?: string;
-
-  static readonly validate = compileDto(TrimmedStringEnvDto);
 }
 
 function trimmedEnv(raw: string | undefined): string | undefined {

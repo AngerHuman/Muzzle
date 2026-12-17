@@ -1,9 +1,8 @@
-import { type CompiledValidator, IsNotEmpty, IsString } from "@muzzle/validator";
+import { IsNotEmpty, IsString, Validator, type ValidatorClass } from "@muzzle/validator";
 import { readJsonObject } from "../../core/http/body";
 import { crossOrigin } from "../../core/http/origin";
 import { errorJson, json } from "../../core/http/response";
 import type { Router } from "../../core/http/router";
-import { compileDto } from "../../core/validation";
 import { normalizePairingCode, type PairingCodes } from "./pairing";
 import { type Auth, requireAdmin } from "./service";
 import type { AdminIdentity, LoginResponse, PairingResponse, SessionResponse } from "./types";
@@ -16,20 +15,16 @@ export interface AuthRouteDeps {
 }
 
 /** Both public credential bodies: one non-empty string field, else a 400. */
-class PairingCodeBodyDto {
+class PairingCodeBodyDto extends Validator {
   @IsNotEmpty("Pairing code is required.")
   @IsString("Pairing code is required.")
   code: string;
-
-  static readonly validate = compileDto(PairingCodeBodyDto);
 }
 
-class PasswordBodyDto {
+class PasswordBodyDto extends Validator {
   @IsNotEmpty("Password is required.")
   @IsString("Password is required.")
   password: string;
-
-  static readonly validate = compileDto(PasswordBodyDto);
 }
 
 /** Longer passwords are not hashed at all — the 401 is immediate. */
@@ -40,10 +35,10 @@ const MAX_PASSWORD_CHARS = 512;
  * 422 the REST resources answer: the caller has not selected a resource yet.
  */
 function readCredentialBody<T>(
-  validate: CompiledValidator<T>,
+  Dto: ValidatorClass<T>,
   body: Record<string, unknown>,
 ): T | Response {
-  const result = validate(body);
+  const result = Dto.validate<T>(body);
   if (result.ok) return result.value;
   return errorJson(result.issues[0]?.message ?? "Invalid request body.", 400);
 }
@@ -146,7 +141,7 @@ async function redeemPairingCode(
   }
 
   const body = await readJsonObject(req);
-  const parsed = readCredentialBody(PairingCodeBodyDto.validate, body);
+  const parsed = readCredentialBody(PairingCodeBodyDto, body);
   if (parsed instanceof Response) return parsed;
 
   const code = normalizePairingCode(parsed.code);
@@ -179,7 +174,7 @@ async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   }
 
   const body = await readJsonObject(req);
-  const parsed = readCredentialBody(PasswordBodyDto.validate, body);
+  const parsed = readCredentialBody(PasswordBodyDto, body);
   if (parsed instanceof Response) return parsed;
 
   const candidate = parsed.password;

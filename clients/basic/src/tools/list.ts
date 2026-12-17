@@ -1,4 +1,4 @@
-import { compile, IsOptional, OmitWhen } from "@muzzle/validator";
+import { IsOptional, OmitWhen, Validator } from "@muzzle/validator";
 import { Tool } from ".";
 
 /**
@@ -7,7 +7,7 @@ import { Tool } from ".";
  * server applies its own default, so a malformed page request cannot fail the
  * listing.
  */
-class ListPagingDto {
+class ListPagingDto extends Validator {
   @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
   @IsOptional()
   limit?: number;
@@ -15,8 +15,6 @@ class ListPagingDto {
   @OmitWhen((value) => typeof value !== "number" || !Number.isInteger(value))
   @IsOptional()
   offset?: number;
-
-  static readonly validate = compile(ListPagingDto);
 }
 
 /**

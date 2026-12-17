@@ -12,7 +12,6 @@ import {
 } from "@muzzle/protocol/sudo";
 import {
   Custom,
-  compile,
   IsArrayOf,
   IsIn,
   IsInt,
@@ -22,6 +21,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  Validator,
 } from "@muzzle/validator";
 import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
 
@@ -102,7 +102,7 @@ function noNulArgv(value: unknown): boolean {
  * shared `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same
  * shapes. There is no `profile` field to check: v2 dropped it from the contract.
  */
-class SudoGrantPayloadDto {
+class SudoGrantPayloadDto extends Validator {
   @IsIn([1])
   v: 1;
 
@@ -186,8 +186,6 @@ class SudoGrantPayloadDto {
   @Min(0)
   @IsInt()
   exp: number;
-
-  static readonly validate = compile(SudoGrantPayloadDto, { abortEarly: true });
 }
 
 /**

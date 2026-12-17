@@ -9,3 +9,4 @@ export type {
   ValidationOptions,
   ValidationResult,
 } from "./types";
+export { Validator, type ValidatorClass } from "./validator";

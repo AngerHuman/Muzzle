@@ -7,9 +7,9 @@ import {
   IsIn,
   IsString,
   Transform,
+  Validator,
 } from "@muzzle/validator";
 import { HttpError } from "../../core/errors";
-import { compileDto } from "../../core/validation";
 import { listOpLogs, type OpLogRecord, type OpLogStatus } from "./repository";
 
 const DEFAULT_LIMIT = 200;
@@ -39,7 +39,7 @@ function isPositiveLimit(value: unknown): boolean {
  * before `@CoerceNumber`, so their messages echo the raw string (`"00"`, not
  * `0`); `limit` is clamped to `MAX_LIMIT` after the integer check.
  */
-class OpLogsQueryDto {
+class OpLogsQueryDto extends Validator {
   // IsBlankAsAbsent sits at the very bottom so an absent/blank param is omitted
   // before any check runs (null was mapped to undefined by the caller).
   @IsIn(OP_STATUSES, { message: (args) => STATUS_MESSAGE(args.value) })
@@ -67,8 +67,6 @@ class OpLogsQueryDto {
   @IsString()
   @IsBlankAsAbsent()
   method?: string;
-
-  static readonly validate = compileDto(OpLogsQueryDto);
 }
 
 /**

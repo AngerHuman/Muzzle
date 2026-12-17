@@ -4,13 +4,12 @@
 
 Any place that validates or parses **structured input** — REST bodies and query
 strings, op params, MCP tool inputs, environment/configuration values, version
-strings, grant payloads, DTO-shaped wire messages — MUST declare a DTO class and
-run it through `compile` / `compileDto` (server) from `packages/validator/src/index.ts`
-(`@muzzle/validator`), using the decorators (`@IsString`, `@Matches`, `@IsIn`,
-`@Min`/`@Max`, `@IsInt`, `@CoerceNumber`, `@Trim`, `@IsBlankAsAbsent`,
-`@IsOptional`, `@Default`, `@Transform`, `@IsArrayOf`, `@ValidateNested`,
-`@Custom`, …) — **not** handwritten `typeof` / `.trim()` / `.test()` /
-`.length` / `Number.is*` checks.
+strings, grant payloads, DTO-shaped wire messages — MUST declare a DTO class
+`extends Validator` from `packages/validator/src/index.ts` (`@muzzle/validator`),
+using the decorators (`@IsString`, `@Matches`, `@IsIn`, `@Min`/`@Max`, `@IsInt`,
+`@CoerceNumber`, `@Trim`, `@IsBlankAsAbsent`, `@IsOptional`, `@Default`,
+`@Transform`, `@IsArrayOf`, `@ValidateNested`, `@Custom`, …) — **not** handwritten
+`typeof` / `.trim()` / `.test()` / `.length` / `Number.is*` checks.
 
 ```ts
 // BAD — handwritten checks, easy to drift from the wire contract:
@@ -18,8 +17,8 @@ if (typeof raw.limit !== "string" || !/^\d+$/.test(raw.limit)) throw …;
 const limit = Number(raw.limit);
 if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw …;
 
-// GOOD — one declarative DTO, compiled once:
-class RequestsQueryDto {
+// GOOD — one declarative DTO extending Validator:
+class RequestsQueryDto extends Validator {
   @Max(MAX_REQUESTS_LIMIT, LIMIT_MESSAGE)
   @Min(1, LIMIT_MESSAGE)
   @IsInt(LIMIT_MESSAGE)
@@ -28,8 +27,6 @@ class RequestsQueryDto {
   @Trim()
   @IsString(LIMIT_MESSAGE)
   limit?: number;
-
-  static readonly validate = compileDto(RequestsQueryDto);
 }
 
 const parsed = RequestsQueryDto.validate(raw);
@@ -38,17 +35,21 @@ if (!parsed.ok) throw …;
 
 Rules of thumb:
 
-- `compile`, `compilePartial` and the server's `compileDto` / `compilePartialDto`
-  return a **callable** `(input: unknown) => ValidationResult<T>`. Expose it as a
-  static field named `validate` (`static readonly validate = compileDto(Dto)`)
-  and call it directly: `Dto.validate(raw)`. PATCH DTOs expose a second static,
-  `static readonly validatePartial = compilePartialDto(Dto)`, read as
-  `Dto.validatePartial(raw)`. Never wrap a compiled validator in an object: a DTO
-  has no `.validator` field, the static function is the whole API.
-- Compile the DTO once and reuse it; `compile` caches the plan per class, while
-  options (`abortEarly`, `unknownKeys`, `rootMessage`) are applied per call.
-- Helpers that take a compiled validator take the callable itself, typed
-  `CompiledValidator<T>` (`parseDto`, `envInt`, `readCredentialBody`, …).
+- DTO classes `extends Validator` and inherit fully-typed static
+  `Dto.validate(input)` / `Dto.validatePartial(input)` — no
+  `static readonly validate = compileDto(Dto)` boilerplate. The plan is cached
+  per concrete subclass constructor; the default `compileOptions` is
+  `{ abortEarly: true }`.
+- **Never pass an unbound `Dto.validate` method reference to a helper** — the
+  static uses `this`. Pass the DTO class (`ValidatorClass<T>`) instead and call
+  `Dto.validate<T>(input)` inside the helper (`parseDto(Dto, raw)`,
+  `parseDtoPartial(Dto, raw)`, `parseSudoDto(Dto, raw)`, `readCredentialBody(Dto, body)`,
+  `envInt(Dto, raw, fallback)`, …).
+- Subclasses that need non-default options override the static field:
+  `static override readonly compileOptions: CompileOptions = { abortEarly: true, rootMessage: … }`.
+  Include `abortEarly: true` explicitly in any override.
+- The callable `compile` / `compilePartial` / `CompiledValidator<T>` API remains
+  available for non-DTO, wire and test uses.
 - Lift the first issue into the feature's error type (server: `parseDto` /
   `invalid` → 422, sudo: `SudoError("bad_request", message, { reason: field })`).
 - Custom predicates belong in `@Custom` / `@ValidateBy` (a predicate returning a

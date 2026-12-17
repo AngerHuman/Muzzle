@@ -8,11 +8,10 @@ import {
 } from "@muzzle/protocol/update";
 import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
-import { IsIn, IsOptional, IsString, Matches, MaxLength, Trim } from "@muzzle/validator";
+import { IsIn, IsOptional, IsString, Matches, MaxLength, Trim, Validator } from "@muzzle/validator";
 import { randomHex, sha256Hex } from "../../core/crypto";
 import { parseExclaveSudoState } from "../../core/sudo-state";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS, generateSelfSignedCert } from "../../core/tls";
-import { compileDto } from "../../core/validation";
 import { isBinaryVersionOutdated } from "../../core/version";
 import {
   getExclaveRow,
@@ -109,7 +108,7 @@ const MAX_UPDATE_ERROR_LENGTH = 512;
  * reaching the console as a malformed record. Every field is optional, which is
  * exactly what a pre-self-update binary attests.
  */
-class UpdatePostureDto {
+class UpdatePostureDto extends Validator {
   @Matches(PRODUCT_VERSION_RE)
   @MaxLength(MAX_PRODUCT_VERSION_LENGTH)
   @Trim()
@@ -132,8 +131,6 @@ class UpdatePostureDto {
   @IsString()
   @IsOptional()
   binarySha256?: string;
-
-  static readonly validate = compileDto(UpdatePostureDto);
 }
 
 function updateStateOf(row: ExclaveRow): ExclaveUpdateState {
