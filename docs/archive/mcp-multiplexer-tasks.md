@@ -1,6 +1,6 @@
 # MCP multiplexer — execution breakdown
 
-Source design: `docs/design/mcp-multiplexer.md` (Antigravity).
+Source design: `docs/archive/mcp-multiplexer.md`.
 Branch: `feat/mcp-multiplexer`, base `main@6ba1e13`.
 
 ## Review corrections to the design
