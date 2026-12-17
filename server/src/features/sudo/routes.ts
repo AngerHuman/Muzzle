@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type {
+  ExecdLatestResponse,
   SudoRequestsResponse,
   SudoRevokeResponse,
   SudoSigningKeysResponse,
@@ -49,7 +50,7 @@ export interface SudoRouteDeps {
   config: ServerConfig;
   /** The domain service bag: signer, event port, admin events, expiry, config, db. */
   sudo: SudoServiceDeps;
-  /** Execd binary distribution (build + token-authenticated download). */
+  /** Execd binary distribution (public-release download + token-authenticated serving). */
   execdDist: ExecdDistribution;
   /** Projects live presence into the refreshed records; the composition root injects the hub. */
   presence?: PresenceSource;
@@ -156,6 +157,17 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
   // Execd distribution. The token mint is admin-only; the download itself is
   // authenticated by the single-use token alone, because the fetching host
   // runs `curl` with no admin cookie — the token IS the credential.
+  // `GET /api/execd/latest` is the additive read for the console's
+  // "update available" badge: the newest public `execd-v*` release.
+  router.add("/api/execd/latest", {
+    GET: async (req, ctx) =>
+      withSudoErrors(async () => {
+        await requireAdmin(req, deps.auth, ctx.ip);
+        const latest: ExecdLatestResponse = await deps.execdDist.latestRelease();
+        return json(latest);
+      }),
+  });
+
   router.add("/api/execd/download-token", {
     POST: (req, ctx) =>
       withSudoErrors(async () => {

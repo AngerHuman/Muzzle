@@ -12,15 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
+import { compareSemVer, parseSemVer } from "@muzzle/protocol/execd";
 import type { Config } from "../config";
 import {
-  compareVersions,
   type ExecFn,
   type ExecResult,
   type FetchFn,
   isSudoGateInvocation,
   parseSudoGateArgs,
-  parseVersion,
   runSudoGate,
   SUDO_GATE_USAGE,
 } from "./index";
@@ -87,6 +86,7 @@ const CONFIG: Config = {
   serverCert: "pin",
   serverCerts: ["pin"],
   execdSocketPath: "/run/muzzle/exec.sock",
+  execdVersionAllowed: "*",
   version: "0.2.0",
 };
 
@@ -257,6 +257,8 @@ describe("parseSudoGateArgs", () => {
       "--token=abc",
       "--execd-file",
       "/tmp/execd",
+      "--execd-sha256",
+      "A".repeat(64),
       "--grant-keys-file=/tmp/keys.json",
       "--force-downgrade",
     ]);
@@ -266,6 +268,7 @@ describe("parseSudoGateArgs", () => {
       token: "abc",
       tokenFile: null,
       execdFile: "/tmp/execd",
+      execdSha256: "a".repeat(64),
       grantKeysFile: "/tmp/keys.json",
       forceDowngrade: true,
       help: false,
@@ -278,6 +281,10 @@ describe("parseSudoGateArgs", () => {
     expect(() => parseSudoGateArgs(["--token", "a", "--token-file", "/tmp/t"])).toThrow(/not both/);
     expect(() => parseSudoGateArgs(["--frobnicate"])).toThrow(/unknown argument/);
     expect(() => parseSudoGateArgs(["--allow-uid"])).toThrow(/requires a value/);
+    expect(() => parseSudoGateArgs(["--execd-sha256", "zz"])).toThrow(/64-char hex/);
+    expect(() => parseSudoGateArgs(["--execd-sha256", "a".repeat(64)])).toThrow(
+      /only makes sense with --execd-file/,
+    );
   });
 
   test("usage documents every flag and the never-creates rule", () => {
@@ -287,6 +294,7 @@ describe("parseSudoGateArgs", () => {
       "--token",
       "--token-file",
       "--execd-file",
+      "--execd-sha256",
       "--grant-keys-file",
       "--force-downgrade",
     ]) {
@@ -296,19 +304,21 @@ describe("parseSudoGateArgs", () => {
   });
 });
 
-describe("version handling", () => {
-  test("parseVersion accepts a bare, a patch-less and a v-prefixed version", () => {
-    expect(parseVersion("2.0.0")).toEqual([2, 0, 0]);
-    expect(parseVersion("2.1")).toEqual([2, 1, 0]);
-    expect(parseVersion("v1.4.5\n")).toEqual([1, 4, 5]);
-    expect(parseVersion("nightly")).toBeNull();
+describe("version handling (shared @muzzle/protocol/execd SemVer)", () => {
+  test("parseSemVer accepts a bare and a v-prefixed SemVer, rejects the rest", () => {
+    expect(parseSemVer("2.0.0")).toEqual({ major: 2, minor: 0, patch: 0, prerelease: [] });
+    expect(parseSemVer("v1.4.5\n")).toEqual({ major: 1, minor: 4, patch: 5, prerelease: [] });
+    expect(parseSemVer("2.1")).toBeNull();
+    expect(parseSemVer("nightly")).toBeNull();
   });
 
-  test("compareVersions orders by major, then minor, then patch", () => {
-    expect(compareVersions([2, 0, 0], [1, 9, 9])).toBeGreaterThan(0);
-    expect(compareVersions([2, 0, 0], [2, 0, 0])).toBe(0);
-    expect(compareVersions([2, 0, 0], [2, 1, 0])).toBeLessThan(0);
-    expect(compareVersions([2, 0, 1], [2, 0, 2])).toBeLessThan(0);
+  test("compareSemVer orders by major, then minor, then patch", () => {
+    expect(compareSemVer("2.0.0", "1.9.9")).toBeGreaterThan(0);
+    expect(compareSemVer("2.0.0", "2.0.0")).toBe(0);
+    expect(compareSemVer("2.0.0", "2.1.0")).toBeLessThan(0);
+    expect(compareSemVer("2.0.1", "2.0.2")).toBeLessThan(0);
+    // The installed 2.0.0 is naturally older than the 2.1.0 release.
+    expect(compareSemVer("2.0.0", "2.1.0")).toBeLessThan(0);
   });
 });
 
@@ -776,7 +786,7 @@ describe("re-running without a token", () => {
     expect(existsSync(paths.unit)).toBe(true);
   });
 
-  test("an older installed muzzle-execd is refused, naming its version and the two sources", async () => {
+  test('an older installed muzzle-execd (2.0.0 < 2.1.0) is reused under the default "*" range', async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
     const { fetch: fetchFn, urls } = fakeFetch();
@@ -788,7 +798,37 @@ describe("re-running without a token", () => {
       binaryPath: target,
       stat: rootOwnedStat(),
       exec: fakeHostExec({
-        version: "1.9.0",
+        version: "2.0.0",
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fetchFn,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    const summary = lines.join("\n");
+    expect(summary).toContain(
+      `muzzle-execd ${paths.execdBinary} — unchanged 2.0.0 (installed; no token needed)`,
+    );
+    // No protocol constant is consulted: any valid SemVer within the range is kept.
+    expect(urls).toEqual([]);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+  });
+
+  test("an installed version outside execdVersionAllowed is refused, naming the range and the two sources", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        version: "2.0.0",
         probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
       }),
       fetch: fetchFn,
@@ -798,13 +838,36 @@ describe("re-running without a token", () => {
 
     expect(code).toBe(1);
     const summary = lines.join("\n");
-    expect(summary).toContain(`the muzzle-execd installed at ${paths.execdBinary} is 1.9.0`);
+    expect(summary).toContain(`the muzzle-execd installed at ${paths.execdBinary} is 2.0.0`);
+    expect(summary).toContain("execdVersionAllowed range ^2.1.0");
     expect(summary).toContain("--token");
     expect(summary).toContain("--execd-file");
-    // An old binary is never silently kept and never downloaded around.
     expect(urls).toEqual([]);
     expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
     expect(existsSync(paths.hostState)).toBe(false);
+  });
+
+  test("an installed 2.1.0 satisfies ^2.1.0 and is reused without a token", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        version: "2.1.0",
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(0);
+    expect(lines.join("\n")).toContain("unchanged 2.1.0 (installed; no token needed)");
   });
 
   test("an unreadable (pre-2.0) installed muzzle-execd is refused the same way", async () => {
@@ -862,7 +925,69 @@ describe("re-running without a token", () => {
     expect(code).toBe(0);
     expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-from-file\n");
     // The artifact went through the staging + version comparison path.
-    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0 (protocol 2.0.0)");
+    expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0");
+  });
+
+  test("--execd-file with a matching --execd-sha256 installs; a mismatch refuses", async () => {
+    const { paths, target } = installedFixture();
+    const source = join(paths.configDir, "muzzle-execd.download");
+    mkdirSync(dirname(source), { recursive: true });
+    const bytes = "execd-from-file-pinned\n";
+    writeFileSync(source, bytes);
+    const goodSha = sha256(bytes);
+    const lines: string[] = [];
+
+    const ok = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--execd-file", source, "--execd-sha256", goodSha],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: fakeHostExec({
+          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+        }),
+        fetch: fakeFetch().fetch,
+        exists: () => true,
+        log: (line) => lines.push(line),
+      },
+    );
+    expect(ok).toBe(0);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(bytes);
+
+    // A wrong pin refuses before anything is installed.
+    const { paths: paths2, target: target2 } = installedFixture();
+    const source2 = join(paths2.configDir, "muzzle-execd.download");
+    writeFileSync(source2, "tampered\n");
+    const lines2: string[] = [];
+    const bad = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        source2,
+        "--execd-sha256",
+        "0".repeat(64),
+      ],
+      {
+        paths: paths2,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target2,
+        stat: rootOwnedStat(),
+        exec: fakeHostExec({
+          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+        }),
+        fetch: fakeFetch().fetch,
+        exists: () => true,
+        log: (line) => lines2.push(line),
+      },
+    );
+    expect(bad).toBe(1);
+    expect(lines2.join("\n")).toContain("failed its sha256 check");
+    expect(readFileSync(paths2.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
   });
 
   test("no installed binary and no token is refused with both sources named", async () => {

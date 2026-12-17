@@ -498,9 +498,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
   });
 
-  // Execd distribution shares the exclave build queue: a ~90 MiB execd
-  // compile must not run next to two exclave builds unthrottled.
-  const execdDist = new ExecdDistribution({ config, buildQueue });
+  // Execd distribution downloads the public `execd-v*` release from GitHub
+  // instead of building locally; no build queue is involved anymore.
+  const execdDist = new ExecdDistribution({ config });
   registerSudoRoutes(router, { db, auth, config, sudo: sudoDeps, execdDist, presence: hub });
 
   const stopFlag = { stopped: false };

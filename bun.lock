@@ -24,6 +24,7 @@
       "name": "@muzzle/execd",
       "dependencies": {
         "@muzzle/protocol": "workspace:*",
+        "@muzzle/validator": "workspace:*",
       },
     },
     "e2e": {

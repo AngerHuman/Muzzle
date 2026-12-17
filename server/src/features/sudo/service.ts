@@ -1,5 +1,6 @@
 import { SQLiteError } from "bun:sqlite";
 import type { SudoRotationExclave, SudoRotationStatus } from "@muzzle/protocol/admin";
+import { DEFAULT_EXECD_VERSION_ALLOWED, execdVersionSatisfies } from "@muzzle/protocol/execd";
 import {
   canPostureElevate,
   type ExclavePosture,
@@ -137,6 +138,24 @@ export function evaluateSudoGate(state: SudoGateState): void {
     throw new SudoError("sudo_unavailable", "executor unavailable", {
       reason: "executor_unavailable",
     });
+  }
+  // The exclave reports the execd version range it accepts; an installed
+  // executor outside that range is blocked here (the console shows it as
+  // "outdated" with the manual update command). Absent field (older binary)
+  // reads as "*" and blocks nothing.
+  if (posture.executor.version !== null) {
+    const allowed = posture.execdVersionAllowed ?? DEFAULT_EXECD_VERSION_ALLOWED;
+    if (!execdVersionSatisfies(posture.executor.version, allowed)) {
+      throw new SudoError(
+        "sudo_unavailable",
+        `executor version ${posture.executor.version} is outside execdVersionAllowed ${allowed}`,
+        {
+          reason: "executor_version_not_allowed",
+          version: posture.executor.version,
+          execdVersionAllowed: allowed,
+        },
+      );
+    }
   }
   if (!state.enabled) {
     throw new SudoError("sudo_disabled", "sudo disabled", { reason: "disabled" });

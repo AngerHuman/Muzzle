@@ -20,12 +20,13 @@
  */
 
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { EXECD_PROTOCOL_VERSION, isExecdProbeResult } from "@muzzle/protocol/execd";
+import { isExecdProbeResult } from "@muzzle/protocol/execd";
 import type { HostState } from "@muzzle/protocol/host-state";
 import { type GrantKeySet, loadGrantKeys, loadHostState } from "./config";
 import { inspectAllowedUids, parseGroup, parsePasswd } from "./host-inspect";
 import { EXECD_PATHS, type ExecdPaths, RUNUSER_CANDIDATES, SUDO_CANDIDATES } from "./paths";
 import type { ProbeOutcome } from "./probe";
+import { EXECD_VERSION } from "./version";
 
 /** One command result; never throws (the caller decides what a failure means). */
 export interface ExecResult {
@@ -69,7 +70,8 @@ export interface StatusDeps {
 
 /** What `status` learned, kept structured so tests assert data, not text. */
 export interface StatusReport {
-  protocolVersion: string;
+  /** The execd's own SemVer (embedded at build time), as `--version` prints it. */
+  version: string;
   host: { path: string; state: HostState | null; problem: string | null };
   keys: { path: string; kids: string[] | null; problem: string | null };
   socket: {
@@ -352,7 +354,7 @@ export async function collectStatus(
   }
 
   return {
-    protocolVersion: EXECD_PROTOCOL_VERSION,
+    version: EXECD_VERSION,
     host: { path: paths.hostPath, state: host, problem: hostProblem },
     keys: {
       path: paths.keysPath,
@@ -375,7 +377,7 @@ export async function collectStatus(
 /** Renders the report the operator reads; one line per fact, no colour, no wrapping. */
 export function renderStatus(report: StatusReport): string[] {
   const lines: string[] = [];
-  lines.push(`muzzle-execd ${report.protocolVersion} — host status`);
+  lines.push(`muzzle-execd ${report.version} — host status`);
 
   lines.push(`host.json         ${report.host.path}`);
   if (report.host.state === null) {

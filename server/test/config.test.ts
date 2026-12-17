@@ -2,6 +2,43 @@ import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/core/config";
 
 describe("configuration", () => {
+  test("execd distribution env: defaults, valid overrides, invalid falls back with a warning", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.execdGithubRepo).toBe("AngerHuman/Muzzle");
+    expect(defaults.execdGithubApiBase).toBe("https://api.github.com");
+
+    const valid = loadConfig(
+      {},
+      {
+        MUZZLE_EXECD_GITHUB_REPO: " Example-Org/Muzzle-2 ",
+        MUZZLE_EXECD_GITHUB_API_BASE: "https://ghe.example.com/api/v3",
+      },
+    );
+    expect(valid.execdGithubRepo).toBe("Example-Org/Muzzle-2");
+    expect(valid.execdGithubApiBase).toBe("https://ghe.example.com/api/v3");
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => warnings.push(String(message));
+    try {
+      const invalid = loadConfig(
+        {},
+        { MUZZLE_EXECD_GITHUB_REPO: "not a repo", MUZZLE_EXECD_GITHUB_API_BASE: "ftp://x" },
+      );
+      expect(invalid.execdGithubRepo).toBe("AngerHuman/Muzzle");
+      expect(invalid.execdGithubApiBase).toBe("https://api.github.com");
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings.some((line) => line.includes("MUZZLE_EXECD_GITHUB_REPO"))).toBe(true);
+    expect(warnings.some((line) => line.includes("MUZZLE_EXECD_GITHUB_API_BASE"))).toBe(true);
+
+    // Overrides still win over env.
+    expect(
+      loadConfig({ execdGithubRepo: "a/b" }, { MUZZLE_EXECD_GITHUB_REPO: "c/d" }).execdGithubRepo,
+    ).toBe("a/b");
+  });
+
   test("cert algorithms default to ML-DSA-65 and ed25519 stays a valid explicit value", () => {
     const defaults = loadConfig({}, {});
     expect(defaults.tlsCertAlg).toBe("ml-dsa-65");

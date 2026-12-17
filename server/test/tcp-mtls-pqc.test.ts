@@ -100,6 +100,7 @@ async function expectSessionServesOps(
       serverCert: credentials.serverCert,
       serverCerts: [credentials.serverCert],
       execdSocketPath: "/run/muzzle/exec.sock",
+      execdVersionAllowed: "*",
       version: "0.2.0",
     },
     session,

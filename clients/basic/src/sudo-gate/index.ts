@@ -16,10 +16,11 @@
  *      exist, be non-root, and be root-equivalent nowhere. Never created;
  *   4. install `muzzle-execd` — downloaded with the console's `--token`
  *      (`GET /api/execd/download?token=…`, sha256 from `x-execd-sha256`) or
- *      copied from `--execd-file`; a downgrade needs `--force-downgrade`. With
- *      neither flag, an already-installed binary that reports this protocol
- *      version is reused, so a re-run that only updates host.json/unit needs no
- *      token;
+ *      copied from `--execd-file` (optionally pinned with `--execd-sha256`);
+ *      a downgrade needs `--force-downgrade`. With neither flag, an
+ *      already-installed binary that reports a valid SemVer inside this
+ *      exclave's `execdVersionAllowed` range is reused, so a re-run that only
+ *      updates host.json/unit needs no token;
  *   5. union this exclave and uid into `/var/lib/muzzle-execd/host.json`
  *      (immutable `hostId`, exclusive lock);
  *   6. write `/etc/muzzle/grant-keys.json` only when absent (`--grant-keys-file`,
@@ -55,9 +56,12 @@ import {
 import { dirname, join } from "node:path";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import {
-  EXECD_PROTOCOL_VERSION,
+  compareSemVer,
+  DEFAULT_EXECD_VERSION_ALLOWED,
   type ExecdProbeResult,
+  execdVersionSatisfies,
   isExecdProbeResult,
+  parseSemVer,
 } from "@muzzle/protocol/execd";
 import { type HostState, hostIdFromUuid } from "@muzzle/protocol/host-state";
 import { type Config, getConfig } from "../config";
@@ -82,13 +86,16 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --token <token>         Console download token (fetches muzzle-execd)
   --token-file <path>     read the token from a file (keeps it out of the shell history)
   --execd-file <path>     offline fallback: install this muzzle-execd binary
+  --execd-sha256 <hex>    with --execd-file: require this sha256 of the file
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
   --force-downgrade       allow installing an older muzzle-execd than the installed one
   --help                  this text
 
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
-Without --token or --execd-file it keeps an installed muzzle-execd that already reports
-the current version, so a host.json/unit update needs no token.
+Without --token or --execd-file it keeps an installed muzzle-execd whose reported version
+is a valid SemVer within this exclave's execdVersionAllowed range, so a host.json/unit
+update needs no token. muzzle-execd has its own version (clients/execd/version.txt);
+there is no protocol-version comparison here.
 It never creates the agent user, never edits an existing grant-keys.json, and refuses
 an account that is already root-equivalent (sudo/wheel/admin group or a sudoers rule).
 `;
@@ -149,6 +156,8 @@ export interface SudoGateOptions {
   token: string | null;
   tokenFile: string | null;
   execdFile: string | null;
+  /** Optional sha256 pin for `--execd-file` (the token path carries x-execd-sha256). */
+  execdSha256: string | null;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
   help: boolean;
@@ -171,6 +180,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     token: null,
     tokenFile: null,
     execdFile: null,
+    execdSha256: null,
     grantKeysFile: null,
     forceDowngrade: false,
     help: false,
@@ -235,6 +245,16 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         i = at;
         break;
       }
+      case "--execd-sha256": {
+        const [value, at] = takeValue(flag, inline, i);
+        const hex = value.trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(hex)) {
+          throw new Error("--execd-sha256 must be a 64-char hex sha256");
+        }
+        options.execdSha256 = hex;
+        i = at;
+        break;
+      }
       case "--grant-keys-file": {
         const [value, at] = takeValue(flag, inline, i);
         options.grantKeysFile = value;
@@ -249,27 +269,17 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
   if (options.token !== null && options.tokenFile !== null) {
     throw new Error("pass --token or --token-file, not both");
   }
+  if (options.execdSha256 !== null && options.execdFile === null) {
+    throw new Error("--execd-sha256 only makes sense with --execd-file");
+  }
   return options;
 }
 
 // --- small pure helpers ---------------------------------------------------------------
-
-/** `MAJOR.MINOR.PATCH` (a missing patch reads as 0), or `null` when unparseable. */
-export function parseVersion(text: string): [number, number, number] | null {
-  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(text.trim());
-  if (match === null) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
-}
-
-/** Negative when `a < b`, 0 when equal, positive when `a > b`. */
-export function compareVersions(a: [number, number, number], b: [number, number, number]): number {
-  for (let i = 0; i < 3; i += 1) {
-    const left = a[i] ?? 0;
-    const right = b[i] ?? 0;
-    if (left !== right) return left - right;
-  }
-  return 0;
-}
+//
+// Version parsing/comparison is NOT hand-rolled here: `parseSemVer` /
+// `compareSemVer` come from `@muzzle/protocol/execd` (the execd's own SemVer),
+// so the installer, the posture and the Hub compare versions identically.
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -356,12 +366,26 @@ async function resolveExecdArtifact(options: {
   paths: SudoGatePaths;
   token: string | null;
   execdFile: string | null;
+  /** Optional sha256 pin for the `--execd-file` bytes (hex, lowercase). */
+  execdSha256: string | null;
   fetch: FetchFn;
   config: Config;
 }): Promise<ExecdArtifact> {
   if (options.execdFile !== null) {
     const bytes = new Uint8Array(readFileSync(options.execdFile));
     if (bytes.length === 0) throw new Error(`${options.execdFile} is empty`);
+    // The offline path pins by an explicit `--execd-sha256` (the token path
+    // carries `x-execd-sha256` instead): without either there is nothing to
+    // compare the bytes against, and installing a truncated binary as root is
+    // exactly the failure the check exists for.
+    if (options.execdSha256 !== null) {
+      const actual = sha256Hex(bytes);
+      if (actual !== options.execdSha256) {
+        throw new Error(
+          `${options.execdFile} failed its sha256 check (expected ${options.execdSha256}, got ${actual})`,
+        );
+      }
+    }
     return { bytes, source: "file" };
   }
   if (options.token === null) {
@@ -403,8 +427,8 @@ interface ExecdInstall {
 
 /**
  * Installs the artifact and reports the version transition. A downgrade is
- * refused unless `--force-downgrade`: an older executor would answer
- * `protocol_mismatch` to every v2 agent on the host.
+ * refused unless `--force-downgrade`: versions are compared by the execd's own
+ * SemVer, and an older executor is a deliberate operator decision, not a default.
  */
 function installExecd(options: {
   paths: SudoGatePaths;
@@ -438,14 +462,11 @@ function installExecd(options: {
     const version = reported.stdout.trim();
 
     if (previous !== null) {
-      const from = parseVersion(previous);
-      const to = parseVersion(version);
-      if (
-        from !== null &&
-        to !== null &&
-        compareVersions(to, from) < 0 &&
-        !options.forceDowngrade
-      ) {
+      const order =
+        parseSemVer(previous) !== null && parseSemVer(version) !== null
+          ? compareSemVer(version, previous)
+          : null;
+      if (order !== null && order < 0 && !options.forceDowngrade) {
         throw new Error(
           `refusing to downgrade muzzle-execd ${previous} -> ${version} ` +
             "(pass --force-downgrade if that is really what you want)",
@@ -464,8 +485,7 @@ function installExecd(options: {
     const action = !installed ? "installed" : previous === version ? "unchanged" : "upgraded";
     options.log(
       `muzzle-execd ${options.paths.execdBinary} — ${action}` +
-        (installed ? ` ${previous ?? "pre-2.0"} -> ${version}` : ` ${version}`) +
-        ` (protocol ${EXECD_PROTOCOL_VERSION})`,
+        (installed ? ` ${previous ?? "no version"} -> ${version}` : ` ${version}`),
     );
     return { version, action };
   } catch (error) {
@@ -481,29 +501,30 @@ function installExecd(options: {
 
 /**
  * The no-source path: a re-run that only has to update `host.json`, the unit or
- * the group keeps the installed executor when it already speaks this
- * installer's protocol version. Demanding a fresh single-use Console token for
- * that would be pointless — nothing about the binary changed.
+ * the group keeps the installed executor when it reports a valid SemVer that
+ * satisfies this exclave's `execdVersionAllowed` range. Demanding a fresh
+ * single-use Console token for that would be pointless — nothing about the
+ * binary changed. There is no protocol-version constant to match anymore: the
+ * installed execd's own version is compared against the configured range only.
  *
- * "Current" is the protocol version, not the newest one: an installed 2.0.0 is
- * the binary this agent talks to. Anything else — older, a pre-2.0 build
- * without `--version`, or no binary at all — is refused instead of being
- * quietly kept, because that host would answer `protocol_mismatch` to every
- * grant and the operator would see a green install over a dead gate.
+ * Anything else — no binary at all, a pre-2.0 build without `--version`, an
+ * unparseable version, or a version outside the allowed range — is refused
+ * instead of quietly kept, and the refusal names the installed version (or its
+ * absence) plus the two update sources.
  */
 function reuseInstalledExecd(options: {
   paths: SudoGatePaths;
   exec: ExecFn;
   log: (line: string) => void;
+  execdVersionAllowed: string;
 }): ExecdInstall {
   const installed = options.paths.execdBinary;
   const previous = installedExecdVersion(options.exec, installed);
-  const current = parseVersion(EXECD_PROTOCOL_VERSION);
-  const found = previous === null ? null : parseVersion(previous);
+  const allowed = options.execdVersionAllowed || DEFAULT_EXECD_VERSION_ALLOWED;
   if (
     previous !== null &&
-    (previous === EXECD_PROTOCOL_VERSION ||
-      (found !== null && current !== null && compareVersions(found, current) === 0))
+    parseSemVer(previous) !== null &&
+    execdVersionSatisfies(previous, allowed)
   ) {
     options.log(`muzzle-execd ${installed} — unchanged ${previous} (installed; no token needed)`);
     return { version: previous, action: "unchanged" };
@@ -513,11 +534,13 @@ function reuseInstalledExecd(options: {
     ? `no muzzle-execd is installed at ${installed}`
     : previous === null
       ? `the muzzle-execd installed at ${installed} reports no version (a pre-2.0 build)`
-      : `the muzzle-execd installed at ${installed} is ${previous}, but this installer needs ` +
-        EXECD_PROTOCOL_VERSION;
+      : !execdVersionSatisfies(previous, allowed)
+        ? `the muzzle-execd installed at ${installed} is ${previous}, outside this exclave's ` +
+          `execdVersionAllowed range ${allowed}`
+        : `the muzzle-execd installed at ${installed} reports ${previous}, which is not a SemVer`;
   throw new Error(
-    `${state}. Re-run with --token (from the Console) or --execd-file <path> to install ` +
-      `${EXECD_PROTOCOL_VERSION}.`,
+    `${state}. Re-run with --token (from the Console) or --execd-file <path> to install a ` +
+      "current muzzle-execd.",
   );
 }
 
@@ -993,17 +1016,23 @@ export async function runSudoGate(
 
     // 4. The executor binary (consumes the single-use token). Only an explicit
     //    source installs bytes: with neither `--token` nor `--execd-file` this
-    //    keeps an installed binary that already speaks this protocol version,
+    //    keeps an installed binary whose own SemVer satisfies execdVersionAllowed,
     //    so a re-run that only updates host.json/unit needs no token at all.
     const install =
       options.execdFile === null && token === null
-        ? reuseInstalledExecd({ paths, exec, log })
+        ? reuseInstalledExecd({
+            paths,
+            exec,
+            log,
+            execdVersionAllowed: cfg.execdVersionAllowed,
+          })
         : installExecd({
             paths,
             artifact: await resolveExecdArtifact({
               paths,
               token,
               execdFile: options.execdFile,
+              execdSha256: options.execdSha256,
               fetch: fetchFn,
               config: cfg,
             }),

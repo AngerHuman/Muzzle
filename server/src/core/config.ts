@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 import { SUDO_GRANT_ALGS, SUDO_REQUEST_LIMITS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
+import { IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/validator";
+import { compileDto } from "./validation";
 
 type PasswordSource = "env" | "demo" | "generated";
 
@@ -15,8 +17,14 @@ export interface ServerConfig {
   dbPath: string;
   artifactDir: string;
   buildScript: string;
-  /** Build script for the host-level `muzzle-execd` binary (execd distribution). */
-  execdBuildScript: string;
+  /**
+   * GitHub `owner/repo` whose PUBLIC Releases carry the `execd-v*` tags and the
+   * `muzzle-execd-<version>-linux-*` assets (execd distribution downloads them;
+   * the Hub never builds execd locally anymore).
+   */
+  execdGithubRepo: string;
+  /** GitHub REST API base (override for GitHub Enterprise / tests). */
+  execdGithubApiBase: string;
   buildMock: boolean;
   staticDir: string;
   corsOrigins: string[];
@@ -89,10 +97,66 @@ const DEFAULT_BUILD_SCRIPT = fileURLToPath(
   new URL("../../../clients/basic/build.sh", import.meta.url),
 );
 
-/** The host-level `muzzle-execd` build script used by execd distribution. */
-const DEFAULT_EXECD_BUILD_SCRIPT = fileURLToPath(
-  new URL("../../../clients/execd/build.sh", import.meta.url),
-);
+/** Default GitHub repository whose public Releases publish `execd-v*` tags. */
+const DEFAULT_EXECD_GITHUB_REPO = "AngerHuman/Muzzle";
+const DEFAULT_EXECD_GITHUB_API_BASE = "https://api.github.com";
+
+/**
+ * `owner/repo` of the GitHub repository whose public Releases carry the
+ * `execd-v*` tags (execd distribution). Blank reads as absent; anything else
+ * that is not `owner/repo` falls back to the default with a loud warning.
+ */
+const GITHUB_REPO_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/;
+
+class GithubRepoDto {
+  @Matches(GITHUB_REPO_RE, "expected owner/repo")
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  repo?: string;
+
+  static readonly validator = compileDto(GithubRepoDto);
+}
+
+/** `https://host[:port][/api/v3]` API base (GHE carries a path); no trailing slash. */
+const GITHUB_API_BASE_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~/-]+)?$/;
+
+class GithubApiBaseDto {
+  @Matches(GITHUB_API_BASE_RE, "expected an https:// host[:port] API base")
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  base?: string;
+
+  static readonly validator = compileDto(GithubApiBaseDto);
+}
+
+/** Validated `owner/repo` for one candidate env value, or `""` when absent/invalid. */
+function githubRepoEnv(envName: string, raw: string | undefined, fallback: string): string {
+  const result = GithubRepoDto.validator.validate({ repo: raw });
+  if (result.ok) return result.value.repo ?? fallback;
+  if (raw !== undefined && raw.trim() !== "") {
+    console.warn(
+      `[config] ${envName}: ${JSON.stringify(raw)} is not an owner/repo; ` +
+        `falling back to "${fallback}".`,
+    );
+  }
+  return fallback;
+}
+
+/** Validated API base for one candidate env value, or the fallback when absent/invalid. */
+function githubApiBaseEnv(envName: string, raw: string | undefined, fallback: string): string {
+  const result = GithubApiBaseDto.validator.validate({ base: raw });
+  if (result.ok) return result.value.base ?? fallback;
+  if (raw !== undefined && raw.trim() !== "") {
+    console.warn(
+      `[config] ${envName}: ${JSON.stringify(raw)} is not an API base URL; ` +
+        `falling back to "${fallback}".`,
+    );
+  }
+  return fallback;
+}
 
 function positiveInt(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -236,9 +300,20 @@ export function loadConfig(
     dbPath: overrides.dbPath ?? (env.MUZZLE_DB_PATH?.trim() || "./data/muzzle.db"),
     artifactDir: overrides.artifactDir ?? (env.MUZZLE_ARTIFACT_DIR?.trim() || "./data/artifacts"),
     buildScript: overrides.buildScript ?? (env.MUZZLE_BUILD_SCRIPT?.trim() || DEFAULT_BUILD_SCRIPT),
-    execdBuildScript:
-      overrides.execdBuildScript ??
-      (env.MUZZLE_EXECD_BUILD_SCRIPT?.trim() || DEFAULT_EXECD_BUILD_SCRIPT),
+    execdGithubRepo:
+      overrides.execdGithubRepo ??
+      githubRepoEnv(
+        "MUZZLE_EXECD_GITHUB_REPO",
+        env.MUZZLE_EXECD_GITHUB_REPO,
+        DEFAULT_EXECD_GITHUB_REPO,
+      ),
+    execdGithubApiBase:
+      overrides.execdGithubApiBase ??
+      githubApiBaseEnv(
+        "MUZZLE_EXECD_GITHUB_API_BASE",
+        env.MUZZLE_EXECD_GITHUB_API_BASE,
+        DEFAULT_EXECD_GITHUB_API_BASE,
+      ),
     buildMock: overrides.buildMock ?? boolEnv(env.MUZZLE_BUILD_MOCK),
     staticDir: overrides.staticDir ?? (env.MUZZLE_STATIC_DIR?.trim() || "web/dist"),
     corsOrigins:

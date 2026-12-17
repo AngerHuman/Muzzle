@@ -1,0 +1,105 @@
+name: execd Release
+
+# Publishes the generic `muzzle-execd` binaries to the PUBLIC GitHub Releases of
+# this (private) repository. Triggered ONLY by `execd-v*` tags — the app's
+# `v*` tags never reach this workflow, and `docker.yml`'s `tags: ["v*"]` glob
+# does not match `execd-v*` either (it requires the literal `v` prefix), so the
+# two release channels stay independent.
+#
+# How a release is created (see docs/versioning.md): bump
+# `clients/execd/version.txt`, merge, then
+#
+#   git tag execd-vX.Y.Z <merge-commit> && git push origin execd-vX.Y.Z
+#
+# The tag must equal `clients/execd/version.txt` (checked below). The
+# workflow builds linux-x64 and linux-arm64 through `clients/execd/build.sh`
+# (which embeds the version into the binary), writes `sha256sums.txt`, and
+# uploads `muzzle-execd-<ver>-linux-x64`, `muzzle-execd-<ver>-linux-arm64` and
+# `sha256sums.txt` to the release — creating the release if release-please (or
+# nobody) has not created it yet. Exclave binaries are NOT published here.
+on:
+  push:
+    tags: ["execd-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - run: bun install --frozen-lockfile
+
+      # One execd version: the tag must equal clients/execd/version.txt, so a
+      # published asset can never report a different version than its tag.
+      - name: Resolve execd version
+        id: version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#execd-v}"
+          file_version="$(tr -d '[:space:]' < clients/execd/version.txt)"
+          if [ "${version}" != "${file_version}" ]; then
+            echo "::error::tag ${tag} does not match clients/execd/version.txt (${file_version})"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build linux-x64 and linux-arm64
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ver="${{ steps.version.outputs.version }}"
+          BUILD_TARGET=bun-linux-x64 OUTFILE="${PWD}/dist/muzzle-execd-${ver}-linux-x64" ./clients/execd/build.sh
+          BUILD_TARGET=bun-linux-arm64 OUTFILE="${PWD}/dist/muzzle-execd-${ver}-linux-arm64" ./clients/execd/build.sh
+
+      # The embedded version is the tag's version: `--version` prints exactly one
+      # line. NB: `out="$(…)"` strips the trailing newline, so the line count must
+      # come from a pipe, not from `printf '%s' "${out}" | wc -l` (that yields 0).
+      - name: Verify the embedded version
+        run: |
+          set -euo pipefail
+          ver="${{ steps.version.outputs.version }}"
+          bin="./dist/muzzle-execd-${ver}-linux-x64"
+          out="$("${bin}" --version)"
+          lines="$("${bin}" --version | wc -l)"
+          if [ "${out}" != "${ver}" ] || [ "${lines}" != "1" ]; then
+            echo "::error::muzzle-execd --version printed '${out}' (${lines} line(s)), expected one line '${ver}'"
+            exit 1
+          fi
+
+      - name: Write sha256sums.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum muzzle-execd-* > sha256sums.txt
+
+      - name: Publish the release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/muzzle-execd-"${VER}"-linux-x64 dist/muzzle-execd-"${VER}"-linux-arm64 dist/sha256sums.txt --clobber
+          else
+            # --latest=false: an execd-v* release must never take the "Latest"
+            # marker away from the newest product v* release.
+            gh release create "${TAG}" \
+              dist/muzzle-execd-"${VER}"-linux-x64 \
+              dist/muzzle-execd-"${VER}"-linux-arm64 \
+              dist/sha256sums.txt \
+              --title "${TAG}" \
+              --latest=false \
+              --notes "Generic muzzle-execd ${VER} binaries (linux-x64, linux-arm64) + sha256sums.txt. Downloaded by the Muzzle Hub for host sudo-gate installs."
+          fi

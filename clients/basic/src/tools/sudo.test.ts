@@ -29,6 +29,7 @@ function makeConfig() {
     serverCerts: ["mock-server-cert"],
     exclaveId: "ex_test",
     execdSocketPath: "/run/muzzle/exec.sock",
+    execdVersionAllowed: "*",
     version: "0.2.0",
   };
 }

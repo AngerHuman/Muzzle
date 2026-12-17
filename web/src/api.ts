@@ -4,6 +4,7 @@ import type {
   ExclaveRecord,
   ExclaveSession,
   ExecdDownloadTokenResponse,
+  ExecdLatestResponse,
   OpLogEntry,
   OpLogStatus,
   SecretDraft,
@@ -390,6 +391,15 @@ export function mintExecdDownloadToken(target: string): Promise<ExecdDownloadTok
     method: "POST",
     body: JSON.stringify({ target }),
   });
+}
+
+/**
+ * The latest public `execd-v*` release (admin session): the Hub resolves it
+ * from the repository's public GitHub Releases. The console compares it with
+ * the attested executor version for the soft "update available" badge.
+ */
+export function fetchExecdLatest(): Promise<ExecdLatestResponse> {
+  return request<ExecdLatestResponse>("/api/execd/latest");
 }
 
 /**
