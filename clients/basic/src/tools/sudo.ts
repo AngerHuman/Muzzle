@@ -138,7 +138,7 @@ class SudoExecInputDto extends Validator implements SudoExecInput {
   @IsOptional()
   timeoutMs?: number;
 
-  static override readonly compileOptions: CompileOptions = {
+  static override readonly validateOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: "arguments must be an object",
   };

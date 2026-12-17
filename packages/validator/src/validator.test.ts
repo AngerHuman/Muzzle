@@ -70,7 +70,7 @@ describe("Validator (static-inheritance base class)", () => {
     expect(planFor(A)).toBe(planFor(A));
   });
 
-  test("default compileOptions is abortEarly: true", () => {
+  test("default validateOptions is abortEarly: true", () => {
     class Multi extends Validator {
       @IsString()
       a: string;
@@ -85,9 +85,9 @@ describe("Validator (static-inheritance base class)", () => {
     if (!result.ok) expect(result.issues).toHaveLength(1);
   });
 
-  test("static compileOptions override changes rootMessage and abortEarly", () => {
+  test("static validateOptions override changes rootMessage and abortEarly", () => {
     class Custom extends Validator {
-      static override readonly compileOptions: CompileOptions = {
+      static override readonly validateOptions: CompileOptions = {
         abortEarly: true,
         rootMessage: "custom root message",
       };
@@ -119,7 +119,7 @@ describe("Validator (static-inheritance base class)", () => {
       b: string;
     }
 
-    expect(Plain.compileOptions).toEqual({ abortEarly: true });
+    expect(Plain.validateOptions).toEqual({ abortEarly: true });
     const result = Plain.validate({ a: 1, b: 2 });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.issues).toHaveLength(1);

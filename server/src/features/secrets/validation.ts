@@ -155,7 +155,7 @@ class TextSecretDataDto extends Validator {
   @IsDefined(REQUIRED_FIELD_MESSAGE)
   value: string;
 
-  static override readonly compileOptions: CompileOptions = {
+  static override readonly validateOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: DATA_OBJECT_MESSAGE,
   };
@@ -178,7 +178,7 @@ class LoginSecretDataDto extends Validator {
   @IsOptional()
   uris?: SecretUriDto[];
 
-  static override readonly compileOptions: CompileOptions = {
+  static override readonly validateOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: DATA_OBJECT_MESSAGE,
   };
@@ -209,7 +209,7 @@ class CardSecretDataDto extends Validator {
   @IsOptional()
   code?: string;
 
-  static override readonly compileOptions: CompileOptions = {
+  static override readonly validateOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: DATA_OBJECT_MESSAGE,
   };

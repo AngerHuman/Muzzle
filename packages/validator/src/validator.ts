@@ -7,14 +7,14 @@ import type { CompileOptions, ValidationResult } from "./types";
  * statics — no `static readonly validate = compileDto(Foo)` boilerplate.
  *
  * The plan is cached per concrete subclass constructor (same cache `compile`
- * uses). The default `compileOptions` is `{ abortEarly: true }`, matching
+ * uses). The default `validateOptions` is `{ abortEarly: true }`, matching
  * every DTO that was previously compiled with `compileDto`/`compile` and
  * `abortEarly: true`. Subclasses that need different options override the
  * static field:
  *
  * ```ts
  * class FooDto extends Validator {
- *   static override readonly compileOptions: CompileOptions = {
+ *   static override readonly validateOptions: CompileOptions = {
  *     abortEarly: true,
  *     rootMessage: "custom root message",
  *   };
@@ -27,19 +27,19 @@ import type { CompileOptions, ValidationResult } from "./types";
  */
 // biome-ignore lint/complexity/noStaticOnlyClass: static-inheritance base class is the intended design
 export abstract class Validator {
-  static readonly compileOptions: CompileOptions = { abortEarly: true };
+  static readonly validateOptions: CompileOptions = { abortEarly: true };
 
   static validate<T>(this: (new () => T) & typeof Validator, input: unknown): ValidationResult<T> {
-    // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass plan caching and compileOptions
-    return runPlan(planFor(this), input, this.compileOptions);
+    // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass plan caching and validateOptions
+    return runPlan(planFor(this), input, this.validateOptions);
   }
 
   static validatePartial<T>(
     this: (new () => T) & typeof Validator,
     input: unknown,
   ): ValidationResult<Partial<T>> {
-    // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass plan caching and compileOptions
-    return runPlan(planFor(this), input, { ...this.compileOptions, partial: true });
+    // biome-ignore lint/complexity/noThisInStatic: `this` is the concrete DTO subclass — required for per-subclass plan caching and validateOptions
+    return runPlan(planFor(this), input, { ...this.validateOptions, partial: true });
   }
 }
 

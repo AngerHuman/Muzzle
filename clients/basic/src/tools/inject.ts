@@ -50,7 +50,7 @@ class InjectInputDto extends Validator implements InjectInput {
   @IsOptional()
   cwd?: string;
 
-  static override readonly compileOptions: CompileOptions = {
+  static override readonly validateOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: "arguments must be an object",
   };

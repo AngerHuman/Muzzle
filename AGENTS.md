@@ -38,7 +38,7 @@ Rules of thumb:
 - DTO classes `extends Validator` and inherit fully-typed static
   `Dto.validate(input)` / `Dto.validatePartial(input)` — no
   `static readonly validate = compileDto(Dto)` boilerplate. The plan is cached
-  per concrete subclass constructor; the default `compileOptions` is
+  per concrete subclass constructor; the default `validateOptions` is
   `{ abortEarly: true }`.
 - **Never pass an unbound `Dto.validate` method reference to a helper** — the
   static uses `this`. Pass the DTO class (`ValidatorClass<T>`) instead and call
@@ -46,7 +46,7 @@ Rules of thumb:
   `parseDtoPartial(Dto, raw)`, `parseSudoDto(Dto, raw)`, `readCredentialBody(Dto, body)`,
   `envInt(Dto, raw, fallback)`, …).
 - Subclasses that need non-default options override the static field:
-  `static override readonly compileOptions: CompileOptions = { abortEarly: true, rootMessage: … }`.
+  `static override readonly validateOptions: CompileOptions = { abortEarly: true, rootMessage: … }`.
   Include `abortEarly: true` explicitly in any override.
 - The callable `compile` / `compilePartial` / `CompiledValidator<T>` API remains
   available for non-DTO, wire and test uses.
