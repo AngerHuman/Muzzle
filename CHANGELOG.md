@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.3.0](https://github.com/AngerHuman/Muzzle/compare/v0.2.0...v0.3.0) (2026-12-17)
+
+
+### Features
+
+* **execd:** give muzzle-execd its own SemVer and public releases ([689a50f](https://github.com/AngerHuman/Muzzle/commit/689a50f194bb2a4d6a01b0e401b6cbe203180d64))
+* **execd:** own SemVer and public GitHub Releases ([1e7d326](https://github.com/AngerHuman/Muzzle/commit/1e7d3263289154b5368e34d4ce43d3bf4d432f10))
+* **update:** add fleet self-update for per-exclave muzzle-mcp ([85daf4a](https://github.com/AngerHuman/Muzzle/commit/85daf4a196ed468bf9dcc4e626588e56a0a1ea82))
+* **update:** fleet self-update for per-exclave muzzle-mcp ([b6566d3](https://github.com/AngerHuman/Muzzle/commit/b6566d3e66116963ad2ec6f4ba3bf56dfc0b75fe))
+
 ## [0.2.0](https://github.com/AngerHuman/Muzzle/compare/v0.1.5...v0.2.0) (2026-12-16)
 
 
