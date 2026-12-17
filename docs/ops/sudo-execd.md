@@ -44,10 +44,8 @@ sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
 The installer refuses — loudly, before writing anything — when: it is not run
 as root; there is no `/run/systemd/system`; the binary was built without an
 embedded exclave id; the source directory is writable by anyone other than root
-or the invoking admin (such as `/tmp`); `/opt/muzzle/agents/<exclaveId>` or any
-existing parent directory up to `/` is group/world-writable or foreign-owned; an
-already-installed `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` fails ownership or
-mode checks; the uid/account does not exist or is uid `0`; the account is in
+or the invoking admin (such as `/tmp`); the uid/account does not exist or is uid
+`0`; the account is in
 `sudo`/`wheel`/`admin`/`root` or has any `sudoers` rule (including one it
 reaches through a group such as `%sudo`); there is no `muzzle-execd` source —
 neither `--token` nor `--execd-file`, and the installed binary is absent, reports
@@ -142,21 +140,72 @@ missing socket still prints the `warning` line just above the probe result.
 
 ### What lands where
 
-| Path                                        | Mode / owner            | Purpose                                                                                                   |
-| ------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------- |
-| `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` | `0755 root:root`        | this binary, re-exec'd from there (an unprivileged user must not be able to swap the file the agent runs) |
-| `/usr/local/sbin/muzzle-execd`              | `0755 root:root`        | the host executor                                                                                         |
-| `/etc/muzzle/grant-keys.json`               | `0644 root:root`        | pinned grant-signing public keys                                                                          |
-| `/var/lib/muzzle-execd/host.json`           | `0644 root:root`        | `hostId` + `allowedUids` + `allowedExclaves`                                                              |
-| `/var/lib/muzzle-execd/jti.db`              | `0600 root:root`        | the replay ledger (survives restarts on purpose)                                                          |
-| `/etc/systemd/system/muzzle-execd.service`  | `0644 root:root`        | the unit                                                                                                  |
-| `/run/muzzle/exec.sock`                     | `0660 root:muzzle-sudo` | the UDS (`/run/muzzle` is `0750 root:muzzle-sudo`)                                                        |
+| Path                                       | Mode / owner            | Purpose                                            |
+| ------------------------------------------ | ----------------------- | -------------------------------------------------- |
+| `/usr/local/sbin/muzzle-execd`             | `0755 root:root`        | the host executor                                  |
+| `/etc/muzzle/grant-keys.json`              | `0644 root:root`        | pinned grant-signing public keys                   |
+| `/var/lib/muzzle-execd/host.json`          | `0644 root:root`        | `hostId` + `allowedUids` + `allowedExclaves`       |
+| `/var/lib/muzzle-execd/jti.db`             | `0600 root:root`        | the replay ledger (survives restarts on purpose)   |
+| `/etc/systemd/system/muzzle-execd.service` | `0644 root:root`        | the unit                                           |
+| `/run/muzzle/exec.sock`                    | `0660 root:muzzle-sudo` | the UDS (`/run/muzzle` is `0750 root:muzzle-sudo`) |
 
 The installer also ensures the `muzzle-sudo` group exists and adds the agent
 account to it. Everything above is written atomically (temp file → `fsync` →
 `rename`) and root-owned; the daemon re-checks ownership on `host.json` and
 `grant-keys.json` at startup and refuses a file that is a symlink, not a
 regular file, not root-owned, or group/world writable.
+
+### The agent's MCP binary is _not_ installed by this command
+
+`--sudo-gate` no longer copies itself anywhere. The binary the agent runs is
+user-owned and self-updating
+([`../design/self-update.md`](../design/self-update.md)):
+
+```text
+~<agent>/.local/share/muzzle/<exclaveId>/muzzle-mcp        0700 <agent>
+~<agent>/.local/share/muzzle/<exclaveId>/muzzle-mcp.prev   0700 <agent>   # one-step rollback
+```
+
+Root must not write that path: the whole point is that the agent's own process
+replaces the file at the next update, and a root-owned copy would be a stale
+second binary nobody can update. The installer reports the exact path in its
+posture summary (`runtime …`) and warns — without touching anything — when that
+directory exists with another owner or with group/world access:
+
+```text
+  runtime           /home/hermes/.local/share/muzzle/ex_b9b8d009/muzzle-mcp (agent-owned, mode 0700)
+  warning           /home/hermes/.local/share/muzzle/ex_b9b8d009 is owned by uid 0, not the agent uid 1001; fix it before the agent runs
+```
+
+Fix it as the agent, not as root:
+
+```bash
+sudo chown -R hermes:hermes /home/hermes/.local/share/muzzle/ex_b9b8d009
+sudo -u hermes chmod 0700 /home/hermes/.local/share/muzzle/ex_b9b8d009
+```
+
+### Migrating a host that still runs the root-owned copy
+
+Hosts installed before self-update run `/opt/muzzle/agents/<exclaveId>/muzzle-mcp`.
+Moving one over is a one-off, per host, and takes four steps — the full rationale
+is in [`../design/self-update.md`](../design/self-update.md) §8:
+
+```bash
+# 1. Build the release in the Console (Exclaves → Update), download the artifact.
+# 2. Install it as the agent, in the user-owned runtime path.
+sudo -u hermes install -d -m 0700 /home/hermes/.local/share/muzzle/<exclaveId>
+sudo -u hermes install -m 0700 ./muzzle-<name>-<prefix>      /home/hermes/.local/share/muzzle/<exclaveId>/muzzle-mcp
+sudo -u hermes /home/hermes/.local/share/muzzle/<exclaveId>/muzzle-mcp --self-check
+
+# 3. Point the agent's MCP config at the new path, then restart the agent.
+#    systemctl --user restart hermes-gateway     # reference host
+
+# 4. Remove the stale root-owned copy. host.json, /etc/muzzle and the
+#    executor are untouched: the host did not change, only the file it runs.
+sudo rm -rf /opt/muzzle/agents/<exclaveId>
+```
+
+After step 3 the host updates itself; later releases need no manual step at all.
 
 ## `host.json`
 
@@ -330,11 +379,11 @@ now, then `systemctl disable --now muzzle-execd`, removes the unit, runs
 be cleanable); a failed `daemon-reload` is an error (exit `1`).
 
 Because one daemon serves the whole host, a `host.json` that lists **more than
-one exclave** is refused unless `--force`: the refusal prints each exclave with
-its `/opt/muzzle/agents/<exclave>/muzzle-mcp` and the admitted uids, so nobody
-discovers the blast radius afterwards. It never deletes an agent account, a home
-directory or anything under `/opt/muzzle/agents` — the gate is a convenience on
-top of the account, and deleting a login is not this command's business.
+one exclave** is refused unless `--force`: the refusal prints each exclave id
+and the admitted uids, so nobody discovers the blast radius afterwards. It never
+deletes an agent account or a home directory — and it does not touch
+`~/.local/share/muzzle/*` either: those binaries belong to the agents, not to
+this command.
 
 ## Socket, group and `SO_PEERCRED`
 

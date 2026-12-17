@@ -6,6 +6,7 @@
  * the same shapes from `@muzzle/protocol/sudo`.
  */
 
+import type { ExclaveUpdateState } from "./update";
 import { MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
 
 // --- enums -------------------------------------------------------------------
@@ -97,8 +98,12 @@ export interface ExclaveExecutorPosture {
  * Additive and optional: postures from older binaries carry no field and read
  * as `"*"` (everything allowed). The Hub blocks the sudo gate when the
  * executor's own version falls outside it.
+ *
+ * The self-update facts ride along as optional fields (`ExclaveUpdateState`):
+ * they are pure telemetry, never an admission input, and a binary that predates
+ * self-update simply attests none of them.
  */
-export interface ExclavePosture {
+export interface ExclavePosture extends ExclaveUpdateState {
   os: PostureOs;
   arch: string;
   /** The uid the agent process runs as (`null` when it cannot be determined). */

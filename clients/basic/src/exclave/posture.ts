@@ -22,6 +22,7 @@ import {
   isValidPosture,
   type PostureOs,
 } from "@muzzle/protocol/sudo";
+import type { ExclaveUpdateState } from "@muzzle/protocol/update";
 import type { ExecdClient } from "../execd/client";
 
 /** The fail-closed executor shape: sudo-less, but still a valid posture. */
@@ -58,18 +59,39 @@ export async function collectPosture(
   arch: string = process.arch,
   agentUid: number | null = currentAgentUid(),
   execdVersionAllowed: string = DEFAULT_EXECD_VERSION_ALLOWED,
+  /**
+   * The self-updater's state (`stagedVersion`/`updateStatus`/`updateError`/
+   * `binarySha256`). Optional and synchronous: an exclave without an updater
+   * attests exactly the posture it always did.
+   */
+  update?: () => ExclaveUpdateState,
 ): Promise<ExclavePosture> {
   const os = toPostureOs(platform);
+  const updateState: ExclaveUpdateState = update?.() ?? {};
 
   if (platform !== "linux") {
-    return { os, arch, agentUid, execdVersionAllowed, executor: unavailableExecutor() };
+    return {
+      os,
+      arch,
+      agentUid,
+      execdVersionAllowed,
+      executor: unavailableExecutor(),
+      ...updateState,
+    };
   }
 
   // `probe()` never throws — its contract maps every failure mode to null —
   // so there is no defensive branch here.
   const probe = await execd.probe();
   if (probe === null) {
-    return { os, arch, agentUid, execdVersionAllowed, executor: unavailableExecutor() };
+    return {
+      os,
+      arch,
+      agentUid,
+      execdVersionAllowed,
+      executor: unavailableExecutor(),
+      ...updateState,
+    };
   }
 
   // Map only the `ExclaveExecutorPosture` fields: the probe is the executor's
@@ -88,7 +110,15 @@ export async function collectPosture(
       pinnedGrantKids: [...probe.pinnedGrantKids],
       callerUid: probe.callerUid,
     },
+    ...updateState,
   };
   if (isValidPosture(posture)) return posture;
-  return { os, arch, agentUid, execdVersionAllowed, executor: unavailableExecutor() };
+  return {
+    os,
+    arch,
+    agentUid,
+    execdVersionAllowed,
+    executor: unavailableExecutor(),
+    ...updateState,
+  };
 }

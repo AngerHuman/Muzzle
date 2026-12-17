@@ -1,9 +1,18 @@
 import type { Database } from "bun:sqlite";
 import { type ExclaveSudoState, isExclaveSudoState } from "@muzzle/protocol/sudo";
+import {
+  type ExclaveUpdateState,
+  SHA256_HEX_RE,
+  UPDATE_STATUSES,
+  type UpdateStatus,
+} from "@muzzle/protocol/update";
+import { MAX_PRODUCT_VERSION_LENGTH, PRODUCT_VERSION_RE } from "@muzzle/protocol/vocabulary";
 import type { SelfSignedCertAlgorithm } from "@muzzle/protocol/x509";
+import { IsIn, IsOptional, IsString, Matches, MaxLength, Trim } from "@muzzle/validator";
 import { randomHex, sha256Hex } from "../../core/crypto";
 import { parseExclaveSudoState } from "../../core/sudo-state";
 import { DEFAULT_CERT_ALG, DEFAULT_CERT_DAYS, generateSelfSignedCert } from "../../core/tls";
+import { compileDto } from "../../core/validation";
 import { isBinaryVersionOutdated } from "../../core/version";
 import {
   getExclaveRow,
@@ -89,6 +98,70 @@ function hasSudoState(row: ExclaveRow): boolean {
   );
 }
 
+/** Longest failure reason the console renders (the wire posture caps at 8 KiB anyway). */
+const MAX_UPDATE_ERROR_LENGTH = 512;
+
+/**
+ * The self-update block of `Attest.posture`, read back out of the stored JSON.
+ *
+ * It is validated, not trusted: the posture is whatever the exclave sent, so a
+ * hand-edited or truncated value must degrade to "no update state" instead of
+ * reaching the console as a malformed record. Every field is optional, which is
+ * exactly what a pre-self-update binary attests.
+ */
+class UpdatePostureDto {
+  @Matches(PRODUCT_VERSION_RE)
+  @MaxLength(MAX_PRODUCT_VERSION_LENGTH)
+  @Trim()
+  @IsString()
+  @IsOptional()
+  stagedVersion?: string;
+
+  @IsIn(UPDATE_STATUSES)
+  @IsOptional()
+  updateStatus?: UpdateStatus;
+
+  @MaxLength(MAX_UPDATE_ERROR_LENGTH)
+  @Trim()
+  @IsString()
+  @IsOptional()
+  updateError?: string;
+
+  @Matches(SHA256_HEX_RE)
+  @Trim()
+  @IsString()
+  @IsOptional()
+  binarySha256?: string;
+
+  static readonly validator = compileDto(UpdatePostureDto);
+}
+
+function updateStateOf(row: ExclaveRow): ExclaveUpdateState {
+  if (row.last_posture_json === null) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.last_posture_json);
+  } catch {
+    // Corrupt JSON is a posture fact, not a crash: no update state.
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const source = parsed as Record<string, unknown>;
+  const picked = UpdatePostureDto.validator.validate({
+    stagedVersion: source.stagedVersion,
+    updateStatus: source.updateStatus,
+    updateError: source.updateError,
+    binarySha256: source.binarySha256,
+  });
+  if (!picked.ok) return {};
+  const state: ExclaveUpdateState = {};
+  if (picked.value.stagedVersion !== undefined) state.stagedVersion = picked.value.stagedVersion;
+  if (picked.value.updateStatus !== undefined) state.updateStatus = picked.value.updateStatus;
+  if (picked.value.updateError !== undefined) state.updateError = picked.value.updateError;
+  if (picked.value.binarySha256 !== undefined) state.binarySha256 = picked.value.binarySha256;
+  return state;
+}
+
 export function toExclaveRecord(
   row: ExclaveRow,
   presence: ExclavePresence = EMPTY_PRESENCE,
@@ -96,6 +169,7 @@ export function toExclaveRecord(
 ): ExclaveRecord {
   const status: ExclaveStatus = row.revoked_at ? "revoked" : "active";
   const sudo = hasSudoState(row) ? sudoProjection(row) : null;
+  const update = updateStateOf(row);
 
   return {
     id: row.id,
@@ -117,6 +191,14 @@ export function toExclaveRecord(
     // Hub. Both are display-only — a mismatch never closes a connection.
     binaryVersion: row.binary_version,
     binaryVersionOutdated: isBinaryVersionOutdated(row.binary_version),
+    // Self-update: what this Hub would hand out (the release) and what the
+    // exclave reported about its own staging. Both are additive and stay
+    // absent for a row/binary that predates them.
+    ...(row.artifact_version !== null ? { availableVersion: row.artifact_version } : {}),
+    ...(row.previous_artifact_version !== null
+      ? { rollbackVersion: row.previous_artifact_version }
+      : {}),
+    ...update,
     ...(sudo !== null && isExclaveSudoState(sudo) ? { sudo } : {}),
   };
 }
@@ -148,6 +230,7 @@ export function getExclaveRecord(
 }
 
 export {
+  type ArtifactRelease,
   countExclaves,
   deleteExclaveRow,
   getExclaveRow,
@@ -156,9 +239,14 @@ export {
   incrementDownloads,
   insertExclave,
   listExclaveRows,
+  promoteNextCertFingerprint,
   recordConflict,
+  resolveExclaveByCertFingerprint,
   revokeExclave,
+  setArtifactSha256,
+  swapArtifactRelease,
   touchExclaveSeen,
   updateExclaveBinaryVersion,
   updateExclavePosture,
+  writeArtifactRelease,
 } from "./repository";

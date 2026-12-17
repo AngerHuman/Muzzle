@@ -54,6 +54,31 @@ export interface ExclaveRow {
   sudo_allowed_bins: string;
   /** ISO expiry of a `lease`-policy grant window; null for the other policies. */
   sudo_lease_expires_at: string | null;
+  /**
+   * Self-update release metadata (`docs/design/self-update.md`). `artifact_version`
+   * is the product version embedded in the offered artifact; NULL means the row
+   * predates release metadata (or has no artifact), which keeps it out of
+   * `update.check` — the Hub cannot label a binary it did not build.
+   */
+  artifact_version: string | null;
+  /** sha256 of the offered artifact file (lowercase hex); computed on first check when NULL. */
+  artifact_sha256: string | null;
+  /** The client-certificate fingerprint the offered artifact carries. */
+  artifact_cert_fingerprint: string | null;
+  /** 1 = an operator rolled this exclave back, so a lower version may install once. */
+  artifact_allow_downgrade: number;
+  /** The artifact offered before the last update (the rollback target). */
+  previous_artifact_path: string | null;
+  previous_artifact_version: string | null;
+  previous_artifact_sha256: string | null;
+  previous_artifact_size: number;
+  previous_artifact_cert_fingerprint: string | null;
+  /** A rebuilt identity, accepted until its first successful handshake promotes it. */
+  next_cert_fingerprint: string | null;
+  /** The identity that was current before the last promotion; accepted during grace. */
+  previous_cert_fingerprint: string | null;
+  /** ISO end of the grace window for `previous_cert_fingerprint`; NULL = no window. */
+  previous_cert_expires_at: string | null;
 }
 
 export interface PresenceSource {

@@ -49,6 +49,11 @@ export const OPS_METHOD_NAMES = [
   "sudo.request",
   "sudo.status",
   "sudo.report",
+  // Self-update: the per-exclave artifact the Hub built for this very exclave
+  // (`docs/design/self-update.md`). Both ride the existing mTLS ops plane, so
+  // the client certificate — not a token in the payload — names the exclave.
+  "update.check",
+  "update.fetch",
 ] as const;
 export type OpsMethodName = (typeof OPS_METHOD_NAMES)[number];
 
@@ -153,6 +158,72 @@ export const PRODUCT_VERSION_RE =
 
 /** Longest product version any surface accepts; a SemVer never needs more. */
 export const MAX_PRODUCT_VERSION_LENGTH = 64;
+
+interface SemverParts {
+  core: [number, number, number];
+  pre: string[];
+}
+
+/**
+ * Parses the SemVer parts this product emits. `null` for anything else, so a
+ * hand-edited version (an exclave's own report, a manifest) never crashes a
+ * comparator: an unparseable version simply makes the ordering unknown.
+ */
+function parseProductVersion(value: string): SemverParts | null {
+  if (!PRODUCT_VERSION_RE.test(value)) return null;
+
+  // Build metadata (`+sha`) never takes part in precedence, and the
+  // pre-release is everything between the first `-` and the `+`.
+  const withoutBuild = value.split("+")[0] ?? "";
+  const dash = withoutBuild.indexOf("-");
+  const core = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
+  const pre = dash === -1 ? [] : withoutBuild.slice(dash + 1).split(".");
+  const [major = "0", minor = "0", patch = "0"] = core.split(".");
+  return { core: [Number(major), Number(minor), Number(patch)], pre };
+}
+
+/**
+ * Orders two product SemVer strings: negative when `a` precedes `b`, positive
+ * when it follows, `0` when equal, and `null` when either is not a product
+ * SemVer. Build metadata is ignored, and a pre-release ranks below its release
+ * (`0.2.0-rc.1 < 0.2.0`), per SemVer 2.0.0 §11.
+ *
+ * Shared so the Hub's soft "outdated" badge and an exclave's refuse-downgrade
+ * check read the same ordering; `null` is the answer both act on differently:
+ * the Hub shows nothing, the exclave refuses to install what it cannot order.
+ */
+export function compareProductVersions(a: string, b: string): number | null {
+  const left = parseProductVersion(a);
+  const right = parseProductVersion(b);
+  if (!left || !right) return null;
+
+  for (let index = 0; index < 3; index += 1) {
+    const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+
+  // A release outranks any pre-release of the same core version.
+  if (left.pre.length === 0 && right.pre.length === 0) return 0;
+  if (left.pre.length === 0) return 1;
+  if (right.pre.length === 0) return -1;
+
+  const length = Math.max(left.pre.length, right.pre.length);
+  for (let index = 0; index < length; index += 1) {
+    const leftPart = left.pre[index];
+    const rightPart = right.pre[index];
+    if (leftPart === undefined) return -1;
+    if (rightPart === undefined) return 1;
+    if (leftPart === rightPart) continue;
+    const leftNumeric = /^\d+$/.test(leftPart);
+    const rightNumeric = /^\d+$/.test(rightPart);
+    // Numeric identifiers always rank below alphanumeric ones.
+    if (leftNumeric && rightNumeric) return Number(leftPart) < Number(rightPart) ? -1 : 1;
+    if (leftNumeric) return -1;
+    if (rightNumeric) return 1;
+    return leftPart < rightPart ? -1 : 1;
+  }
+  return 0;
+}
 
 // --- injected environment variable policy ---------------------------------------
 

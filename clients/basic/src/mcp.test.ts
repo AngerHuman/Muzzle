@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import type { Api } from "./api";
 import {
   createMcpHandler,
+  decodeMcpState,
+  encodeMcpState,
   type JsonRpcRequest,
   MAX_CONCURRENT_TOOL_CALLS,
   MAX_QUEUED_TOOL_CALLS,
@@ -28,7 +30,12 @@ class StubTool extends Tool {
   }
 }
 
-function makeHandler(options: { version?: string } = {}) {
+function makeHandler(
+  options: {
+    version?: string;
+    initialState?: Parameters<typeof createMcpHandler>[0]["initialState"];
+  } = {},
+) {
   const logs: string[] = [];
   const handler = createMcpHandler({
     tools: [new StubTool("whoami", { pid: 42 })],
@@ -649,5 +656,74 @@ describe("concurrent tools/call and cancellation", () => {
     expect(tool.calls).toHaveLength(MAX_CONCURRENT_TOOL_CALLS + 1);
     tool.resolveLatest({ fresh: true });
     expect((await next)?.id).toBe(501);
+  });
+});
+
+/**
+ * A self-update execs the new binary into the same pid and the same pipes
+ * (`docs/design/self-update.md`). The client's `initialize` happened in the old
+ * image, so unless the handler state crosses the exec, the very next legacy
+ * `tools/call` would be answered `-32002 Server not initialized`.
+ */
+describe("conversation state across an activation", () => {
+  test("a legacy client is initialized after initialize + notifications/initialized", async () => {
+    const { handler } = makeHandler();
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    expect(handler.state()).toEqual({ era: "legacy", legacyInitialized: true });
+
+    const carried = decodeMcpState(encodeMcpState(handler.state()));
+    expect(carried).toEqual({ era: "legacy", legacyInitialized: true });
+  });
+
+  test("a handler started from the inherited state serves tools/call without initialize", async () => {
+    const inherited = decodeMcpState(encodeMcpState({ era: "legacy", legacyInitialized: true }));
+    const { handler } = makeHandler({ initialState: inherited });
+
+    const response = await handler.handle({
+      id: 7,
+      method: "tools/call",
+      params: { name: "whoami", arguments: {} },
+    });
+
+    // The old image answered `initialize` once; the new one must not ask again.
+    expect(resultOf(response)).toEqual({
+      content: [{ type: "text", text: JSON.stringify({ pid: 42 }, null, 2) }],
+    });
+  });
+
+  test("without the inherited state the same call is refused, as before", async () => {
+    const { handler } = makeHandler();
+    const response = await handler.handle({
+      id: 7,
+      method: "tools/call",
+      params: { name: "whoami", arguments: {} },
+    });
+    expect(errorOf(response)).toEqual({ code: -32002, message: "Server not initialized" });
+  });
+
+  test("a modern conversation keeps its era across the exec", async () => {
+    const inherited = decodeMcpState(encodeMcpState({ era: "modern", legacyInitialized: false }));
+    const { handler } = makeHandler({ initialState: inherited });
+    const response = await handler.handle({
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "whoami",
+        arguments: {},
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      },
+    });
+    expect(resultOf(response)).toMatchObject({ resultType: "complete" });
+  });
+
+  test("a malformed inherited state is ignored, not fatal", () => {
+    expect(decodeMcpState(undefined)).toBeUndefined();
+    expect(decodeMcpState("")).toBeUndefined();
+    expect(decodeMcpState("{")).toBeUndefined();
+    expect(decodeMcpState("[]")).toBeUndefined();
+    expect(decodeMcpState('{"era":"ancient","initialized":true}')).toBeUndefined();
+    expect(decodeMcpState('{"era":"legacy","initialized":"yes"}')).toBeUndefined();
   });
 });

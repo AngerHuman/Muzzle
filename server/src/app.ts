@@ -20,7 +20,11 @@ import {
   PairingCodes,
   registerAuthRoutes,
 } from "./features/auth";
-import { BuildQueue, registerExclaveRoutes } from "./features/exclaves";
+import {
+  BuildQueue,
+  createExclaveUpdateOpsHandler,
+  registerExclaveRoutes,
+} from "./features/exclaves";
 import {
   bindingCountsBySource,
   registerExternalRoutes,
@@ -352,7 +356,10 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // `sudo.*` spends from the same budget as `secrets.*`.
   const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight);
   const sudoOps = createSudoOpsHandler(sudoDeps);
-  const ops = composeExclaveOps([vaultOps, sudoOps], config);
+  // Self-update rides the same ops plane: the mTLS certificate already names
+  // the exclave, so `update.fetch` needs no id and cannot reach another one.
+  const updateOps = createExclaveUpdateOpsHandler(db, config);
+  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps], config);
   hub = new Hub(db, config, ops);
   exclaveTransport = new ExclaveTcpTransport({
     auth,

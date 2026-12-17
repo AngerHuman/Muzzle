@@ -5,6 +5,9 @@ import {
   deleteExclave,
   downloadExclaveArtifact,
   listExclaves,
+  rollbackExclave,
+  updateAllExclaves,
+  updateExclave,
 } from "../api";
 import { BuildExclaveDialog } from "../components/BuildExclaveDialog";
 import { Button, IconButton } from "../components/Button";
@@ -16,6 +19,7 @@ import { ExclaveDetailDialog } from "../components/ExclaveDetailDialog";
 import { Panel, PanelError, PanelHead } from "../components/Panel";
 import type { Notify } from "../components/Toast";
 import { EmptyState, PageHeader, PhasePill, StatCard } from "../components/Ui";
+import { UpdateBadge } from "../components/UpdateBadge";
 import { formatBytes, formatRelative, tokenSuffix } from "../format";
 import { useConfirmDelete } from "../hooks/useConfirmDelete";
 import { Icon } from "../icons";
@@ -40,6 +44,11 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [resyncing, setResyncing] = useState(false);
+  // Self-update: one id at a time for a per-exclave rebuild, plus the fleet
+  // action. Both rebuild artifacts server-side (a build per exclave), so the
+  // button stays busy until the request answers.
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [fleetUpdating, setFleetUpdating] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -108,6 +117,64 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
       notify("Download failed", apiErrorMessage(downloadError, "Try again in a moment."), "error");
     } finally {
       setDownloadingId(null);
+    }
+  }
+
+  /**
+   * Rebuilds one exclave's artifact and offers it as its next release. The
+   * exclave pulls it on its own schedule, so the answer only moves the record —
+   * the version badge follows when the exclave reports back.
+   */
+  async function updateRow(exclave: ExclaveRecord) {
+    if (updatingId !== null || fleetUpdating) return;
+    setUpdatingId(exclave.id);
+    try {
+      live.upsert(await updateExclave(exclave.id));
+      notify("Update built", `${exclave.name} fetches it within a few minutes.`, "success");
+    } catch (updateError) {
+      notify("Update failed", apiErrorMessage(updateError, "Try again in a moment."), "error");
+    } finally {
+      setUpdatingId(null);
+    }
+  }
+
+  /** Puts one exclave back on its previous release (the dialog confirms first). */
+  async function rollbackRow(exclave: ExclaveRecord) {
+    if (updatingId !== null || fleetUpdating) return;
+    setUpdatingId(exclave.id);
+    try {
+      live.upsert(await rollbackExclave(exclave.id));
+      notify("Rollback staged", `${exclave.name} will reinstall the previous release.`, "success");
+    } catch (rollbackError) {
+      notify("Rollback failed", apiErrorMessage(rollbackError, "Try again in a moment."), "error");
+    } finally {
+      setUpdatingId(null);
+    }
+  }
+
+  async function updateFleet() {
+    if (fleetUpdating || updatingId !== null) return;
+    setFleetUpdating(true);
+    try {
+      const report = await updateAllExclaves();
+      const failed = report.failed.length;
+      notify(
+        failed === 0 ? "Fleet updated" : "Fleet updated with errors",
+        failed === 0
+          ? `${report.updated.length} exclave${report.updated.length === 1 ? "" : "s"} will fetch the new release.`
+          : `${report.updated.length} built, ${failed} failed: ${report.failed
+              .map((entry) => entry.name)
+              .join(", ")}`,
+        failed === 0 ? "success" : "error",
+      );
+    } catch (updateError) {
+      notify(
+        "Fleet update failed",
+        apiErrorMessage(updateError, "Try again in a moment."),
+        "error",
+      );
+    } finally {
+      setFleetUpdating(false);
     }
   }
 
@@ -223,6 +290,7 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
                 </span>
               ) : null}
             </span>
+            <UpdateBadge exclave={exclave} />
             {(exclave.conflictCount ?? 0) > 0 ? (
               <span
                 className="conflict-badge"
@@ -249,6 +317,19 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
               {exclave.downloads}
             </span>
           ) : null}
+          <IconButton
+            className="icon-button--bordered"
+            icon="refresh"
+            label={`Update ${exclave.name}`}
+            loading={updatingId === exclave.id}
+            onClick={() => void updateRow(exclave)}
+            disabled={exclave.status === "revoked" || updatingId !== null || fleetUpdating}
+            title={
+              exclave.status === "revoked"
+                ? "Revoked exclaves cannot be updated"
+                : "Build a new release for this exclave"
+            }
+          />
           <IconButton
             className="icon-button--bordered"
             icon="download"
@@ -282,9 +363,20 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
         title="Exclaves"
         description="Self-contained MCP exclaves with an embedded token. Build one for each agent, then download the artifact."
         actions={
-          <Button icon="plus" onClick={() => setBuildOpen(true)}>
-            Build exclave
-          </Button>
+          <span className="update-actions">
+            <Button
+              variant="quiet"
+              icon="refresh"
+              loading={fleetUpdating}
+              onClick={() => void updateFleet()}
+              disabled={fleetUpdating || updatingId !== null || (exclaves?.length ?? 0) === 0}
+            >
+              Update fleet
+            </Button>
+            <Button icon="plus" onClick={() => setBuildOpen(true)}>
+              Build exclave
+            </Button>
+          </span>
         }
       />
 
@@ -370,6 +462,9 @@ export function ExclavesPage({ notify, mockApi }: { notify: Notify; mockApi: boo
         onDownload={(exclave) => void downloadRow(exclave)}
         downloading={downloadingId !== null}
         onDelete={deletion.request}
+        onUpdate={updateRow}
+        onRollback={rollbackRow}
+        updating={updatingId !== null}
       />
 
       <ConfirmDialog

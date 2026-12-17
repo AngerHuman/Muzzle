@@ -5,6 +5,7 @@ import type {
   SudoRevokeEventPayload,
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
+import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
 import { FIELD_MAX_LENGTH, FIELD_RE, type SecretModes } from "@muzzle/protocol/vocabulary";
 import type { Config } from "../config";
 
@@ -81,6 +82,20 @@ export class ApiTransportError extends Error {
     super(message);
     this.name = "ApiTransportError";
   }
+}
+
+/**
+ * The self-update half of the exclave→Hub API (`docs/design/self-update.md`).
+ *
+ * Deliberately not part of `Api`: the updater needs two ops calls, not the MCP
+ * tool surface, and keeping them apart means a test double for the tools never
+ * has to answer them. `TcpApi` implements both.
+ */
+export interface UpdateTransport {
+  /** `update.check`: the manifest for THIS exclave, or `null` when none is offered. */
+  checkUpdate(): Promise<UpdateManifest | null>;
+  /** `update.fetch`: one chunk of this exclave's artifact, by byte offset. */
+  fetchUpdateChunk(offset: number, length: number): Promise<UpdateChunk>;
 }
 
 export abstract class Api {

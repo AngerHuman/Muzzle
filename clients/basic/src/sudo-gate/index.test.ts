@@ -69,12 +69,29 @@ function hostFixture(): { root: string; paths: SudoGatePaths } {
       grantKeys: join(etc, "grant-keys.json"),
       execdBinary: join(root, "usr", "local", "sbin", "muzzle-execd"),
       hostState: join(root, "var", "lib", "muzzle-execd", "host.json"),
-      agentsDir: join(root, "opt", "muzzle", "agents"),
       unit: join(root, "etc", "systemd", "system", "muzzle-execd.service"),
       systemdDir: join(root, "run", "systemd", "system"),
       socket: join(root, "run", "muzzle", "exec.sock"),
     },
   };
+}
+
+/**
+ * `<root>/home/hermes/.local/share/muzzle/<id>/muzzle-mcp` — the agent's
+ * user-owned runtime binary (`docs/design/self-update.md`). Derived from
+ * `paths.configDir` (`<root>/etc`) so a test only needs the paths it already has.
+ */
+function homeBinary(paths: SudoGatePaths): string {
+  return join(
+    dirname(paths.configDir),
+    "home",
+    "hermes",
+    ".local",
+    "share",
+    "muzzle",
+    CONFIG.exclaveId,
+    "muzzle-mcp",
+  );
 }
 
 const CONFIG: Config = {
@@ -192,7 +209,7 @@ const INSTALLED_BYTES = "installed-execd\n";
  */
 function installedFixture(): { root: string; paths: SudoGatePaths; target: string } {
   const { root, paths } = hostFixture();
-  const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+  const target = homeBinary(paths);
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, "binary-v2");
   mkdirSync(dirname(paths.execdBinary), { recursive: true });
@@ -363,13 +380,15 @@ describe("runSudoGate", () => {
     expect(lines.join("\n")).toContain("MUZZLE_EMBED_EXCLAVE_ID");
   });
 
-  test("self-installs, then re-execs from the install path with the same arguments", async () => {
+  test("never copies itself into the agent's runtime directory", async () => {
+    // The runtime binary is user-owned and replaced by the agent's own updater
+    // (docs/design/self-update.md): root must not write it, or the installer
+    // would pin a stale copy the updater can never touch again.
     const { paths, root } = hostFixture();
     const source = join(root, "Downloads", "muzzle-mcp");
     mkdirSync(dirname(source), { recursive: true });
     writeFileSync(source, "binary-v2");
     const lines: string[] = [];
-    let reExecArgs: string[] | null = null;
 
     const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"], {
       paths,
@@ -378,21 +397,72 @@ describe("runSudoGate", () => {
       binaryPath: source,
       stat: rootOwnedStat(),
       log: (line) => lines.push(line),
-      reExec: (argv) => {
-        reExecArgs = argv;
-        return 7;
-      },
+      exec: fakeExec({}),
     });
 
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
-    expect(code).toBe(7);
-    const invoked = reExecArgs as string[] | null;
-    expect(invoked?.[0]).toBe(target);
-    expect(invoked?.slice(1)).toEqual(["--sudo-gate", "--allow-uid", "1001", "--execd-file", "/x"]);
-    expect(readFileSync(target, "utf8")).toBe("binary-v2");
-    expect(statSync(target).mode & 0o777).toBe(0o755);
-    // Nothing else ran: the installer re-execs before touching the host.
-    expect(existsSync(paths.hostState)).toBe(false);
+    // The install itself fails only because the fake download is not a real
+    // executor; what matters here is that no runtime copy appeared.
+    expect(code).toBe(1);
+    expect(existsSync(homeBinary(paths))).toBe(false);
+    expect(lines.join("\n")).toContain(`source — ${source}`);
+  });
+
+  test("refuses to install from a world-writable source", async () => {
+    const { paths, root } = hostFixture();
+    const source = join(root, "tmp", "muzzle-mcp");
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, "binary-v2");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: source,
+      // Every component is world-writable: the classic /tmp download.
+      stat: (path) => ({
+        isDirectory: () => !path.endsWith("muzzle-mcp"),
+        isFile: () => path.endsWith("muzzle-mcp"),
+        uid: 0,
+        mode: path.endsWith("muzzle-mcp") ? 0o100666 : 0o40777,
+      }),
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("is not a trustworthy source");
+    expect(lines.join("\n")).toContain("group/world writable");
+  });
+
+  test("warns about a runtime directory the agent does not own", async () => {
+    // An already-installed host: execd and grant keys are in place, so the run
+    // reaches the posture report without a token.
+    const { paths, root } = installedFixture();
+    const source = join(root, "Downloads", "muzzle-mcp");
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, "binary-v2");
+    // The agent's home comes from /etc/passwd (`/home/hermes`), so this is the
+    // directory the installer inspects — and it never writes it.
+    const runtimeDir = `/home/hermes/.local/share/muzzle/${CONFIG.exclaveId}`;
+    const lines: string[] = [];
+
+    await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: source,
+      // The source chain is trusted; the runtime dir is 0777 and root-owned.
+      stat: (path) =>
+        path === runtimeDir
+          ? { isDirectory: () => true, isFile: () => false, uid: 0, mode: 0o40777 }
+          : rootOwnedStat()(path),
+      exec: fakeExec({}),
+      log: (line) => lines.push(line),
+    });
+
+    expect(lines.join("\n")).toContain(`  runtime           ${runtimeDir}/muzzle-mcp`);
+    expect(lines.join("\n")).toContain("is owned by uid 0, not the agent uid 1001");
+    expect(lines.join("\n")).toContain("is group/world accessible (mode 0777)");
   });
 
   test("the full flow: download, verify, install, union, keys, group, unit, service", async () => {
@@ -405,7 +475,7 @@ describe("runSudoGate", () => {
     // The service is not running yet on a first install: `enable --now`.
     const exec = fakeExec({ active: false });
     const { fetch: fetchFn, urls } = fakeFetch();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
 
@@ -471,7 +541,7 @@ describe("runSudoGate", () => {
 
   test("a downgrade is refused unless --force-downgrade", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
@@ -506,7 +576,7 @@ describe("runSudoGate", () => {
 
   test("a miscalculated sha256 aborts before anything is installed", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     const lines: string[] = [];
@@ -530,7 +600,7 @@ describe("runSudoGate", () => {
 
   test("an existing grant-keys.json is kept and never re-fetched", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.grantKeys), { recursive: true });
@@ -559,7 +629,7 @@ describe("runSudoGate", () => {
 
   test("re-running for a second exclave only appends to host.json", async () => {
     const { paths } = hostFixture();
-    const first = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const first = homeBinary(paths);
     mkdirSync(dirname(first), { recursive: true });
     writeFileSync(first, "binary-v2");
     const base = {
@@ -582,7 +652,7 @@ describe("runSudoGate", () => {
 
     // A second exclave on the same host: new id, new uid, same hostId.
     const second = { ...CONFIG, exclaveId: "ex_second" };
-    const secondTarget = join(paths.agentsDir, "ex_second", "muzzle-mcp");
+    const secondTarget = join(dirname(first), "..", "ex_second", "muzzle-mcp");
     mkdirSync(dirname(secondTarget), { recursive: true });
     writeFileSync(secondTarget, "binary-v2");
     expect(
@@ -601,7 +671,7 @@ describe("runSudoGate", () => {
 
   test("a running service is reloaded, a version change restarts it", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
@@ -636,7 +706,7 @@ describe("runSudoGate", () => {
 
   test("an upgrade restarts instead of reloading", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
@@ -667,7 +737,7 @@ describe("runSudoGate", () => {
 
   test("a v1 binary without --version is replaced and the service restarts", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
@@ -699,7 +769,7 @@ describe("runSudoGate", () => {
 
   test("a changed unit restarts even when the binary version is unchanged", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
@@ -726,7 +796,7 @@ describe("runSudoGate", () => {
 
   test("refuses an agent account that is already root-equivalent", async () => {
     const { paths } = hostFixture();
-    const target = join(paths.agentsDir, CONFIG.exclaveId, "muzzle-mcp");
+    const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     writeFileSync(paths.sudoers, "hermes ALL=(ALL) NOPASSWD: ALL\n");
