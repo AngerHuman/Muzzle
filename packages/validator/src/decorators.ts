@@ -239,6 +239,11 @@ export function IsNumber(
   );
 }
 
+/** An absolute path without a `..` segment — the shape `cwd`/`execPath` share. */
+export function isAbsolutePath(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("/") && !value.split("/").includes("..");
+}
+
 function enumValues(entity: object): unknown[] {
   if (Array.isArray(entity)) return entity;
   return Object.keys(entity)
@@ -487,14 +492,17 @@ export function ValidateNested(opts?: ValidateNestedOptions | string): MuzzleFie
 
 export interface ArrayOfOptions extends ValidationOptions {
   maxSize?: number;
-  maxSizeMessage?: string;
+  maxSizeMessage?: MessageText;
   nonObjectMessage?: string;
   itemTrim?: boolean;
   itemNonEmpty?: boolean;
   itemMinLength?: number;
   itemMaxLength?: number;
-  itemMessage?: string;
-  itemMaxLengthMessage?: string;
+  itemMessage?: MessageText;
+  itemMaxLengthMessage?: MessageText;
+  /** Reject string items containing a NUL byte (after the type/length checks). */
+  itemNoNul?: boolean;
+  itemNoNulMessage?: MessageText;
 }
 
 export type ArrayItemType = "string" | "number" | "boolean" | (() => Constructor);
@@ -511,10 +519,9 @@ export function IsArrayOf(
   opts?: ArrayOfOptions | string,
 ): MuzzleFieldDecorator {
   const options = typeof opts === "string" ? { message: opts } : (opts ?? {});
-  const message =
-    typeof options.message === "string" ? options.message : "$property must be an array";
+  const message: MessageText = options.message ?? "$property must be an array";
   const meta = metaFrom(opts);
-  const itemMessage = options.itemMessage ?? message;
+  const itemMessage: MessageText = options.itemMessage ?? message;
   const runnerFor = childRunnerCache(
     () => (item as () => Constructor)(),
     (state) => ({ unknownKeys: "strip", abortEarly: state.options.abortEarly }),
@@ -523,14 +530,21 @@ export function IsArrayOf(
     if (state.stop) return value;
     if (meta && !ruleEnabled(meta, state.object, value)) return value;
     if (!Array.isArray(value)) {
-      state.errors({ path: state.path, code: "arrayOf", message });
+      state.errors({
+        path: state.path,
+        code: "arrayOf",
+        message: textOf(message, makeArgs(state, value, state.path, [])),
+      });
       return value;
     }
     if (options.maxSize !== undefined && value.length > options.maxSize) {
       state.errors({
         path: state.path,
         code: "maxSize",
-        message: options.maxSizeMessage ?? message,
+        message: textOf(
+          options.maxSizeMessage ?? message,
+          makeArgs(state, value, state.path, [options.maxSize]),
+        ),
       });
       return value;
     }
@@ -554,16 +568,34 @@ export function IsArrayOf(
       }
       let itemValue = current;
       if (options.itemTrim === true && typeof itemValue === "string") itemValue = itemValue.trim();
+      // One issue per item, in precedence order: type -> nonEmpty -> minLength
+      // -> maxLength -> NUL. Item messages render with `property` set to the
+      // item path, so `$property` becomes e.g. `args[1]`.
       if (!PRIMITIVE_CHECK[item](itemValue)) {
-        state.errors({ path: itemPath, code: "type", message: itemMessage });
+        state.errors({
+          path: itemPath,
+          code: "type",
+          message: textOf(itemMessage, makeArgs(state, current, itemPath, [])),
+        });
       } else if (options.itemNonEmpty === true && itemValue === "") {
-        state.errors({ path: itemPath, code: "nonEmpty", message: itemMessage });
+        state.errors({
+          path: itemPath,
+          code: "nonEmpty",
+          message: textOf(itemMessage, makeArgs(state, itemValue, itemPath, [])),
+        });
       } else if (
         typeof itemValue === "string" &&
         options.itemMinLength !== undefined &&
         itemValue.length < options.itemMinLength
       ) {
-        state.errors({ path: itemPath, code: "minLength", message: itemMessage });
+        state.errors({
+          path: itemPath,
+          code: "minLength",
+          message: textOf(
+            itemMessage,
+            makeArgs(state, itemValue, itemPath, [options.itemMinLength]),
+          ),
+        });
       } else if (
         typeof itemValue === "string" &&
         options.itemMaxLength !== undefined &&
@@ -572,7 +604,23 @@ export function IsArrayOf(
         state.errors({
           path: itemPath,
           code: "maxLength",
-          message: options.itemMaxLengthMessage ?? itemMessage,
+          message: textOf(
+            options.itemMaxLengthMessage ?? itemMessage,
+            makeArgs(state, itemValue, itemPath, [options.itemMaxLength]),
+          ),
+        });
+      } else if (
+        options.itemNoNul === true &&
+        typeof itemValue === "string" &&
+        itemValue.includes("\0")
+      ) {
+        state.errors({
+          path: itemPath,
+          code: "noNul",
+          message: textOf(
+            options.itemNoNulMessage ?? "$property must not contain NUL",
+            makeArgs(state, itemValue, itemPath, []),
+          ),
         });
       } else {
         out.push(itemValue);

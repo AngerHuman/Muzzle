@@ -54,6 +54,15 @@ Rules of thumb:
   `invalid` → 422, sudo: `SudoError("bad_request", message, { reason: field })`).
 - Custom predicates belong in `@Custom` / `@ValidateBy` (a predicate returning a
   `string` is that failure's exact message), not in `if` chains around the DTO.
+- `@IsArrayOf` item messages (`itemMessage`, `itemMaxLengthMessage`,
+  `itemNoNulMessage`, `maxSizeMessage`) accept a `MessageText` (string or
+  builder) and render `$property` as the item path (`args[1]`), so one template
+  yields per-index messages. `itemNoNul: true` rejects string items containing
+  `\0` after the type/length checks (default message
+  `$property must not contain NUL`).
+- `isAbsolutePath` (absolute, `..`-free path) is exported from
+  `@muzzle/validator` — import it instead of redefining it locally; compose it
+  for stricter shapes (e.g. a control-char ban on top).
 - **Decorator order is TC39 bottom-up**: the decorator closest to the field runs
   first. Put base/transform decorators (`@IsString`, `@Trim`, `@IsBlankAsAbsent`,
   `@IsOptional`, `@Default`, `@CoerceNumber`) **below** the constraint decorators

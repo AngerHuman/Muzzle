@@ -19,6 +19,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  isAbsolutePath,
   Matches,
   Max,
   MaxBytes,
@@ -237,6 +238,77 @@ describe("collections", () => {
     const issues = failures(Dto, { items: [{ uri: "ok" }, { uri: "" }, "nope"] });
     expect(issues.map((issue) => issue.path)).toEqual(["items[1].uri", "items[2]"]);
     expect(issues[1]?.message).toBe("entry must be an object");
+  });
+
+  test("IsArrayOf renders $property per item index", () => {
+    class Dto {
+      @IsArrayOf("string", {
+        message: "$property must be an array of strings",
+        maxSize: 2,
+        maxSizeMessage: "$property must be at most $constraint1 entries",
+        itemMessage: "$property must be a string",
+        itemMaxLength: 3,
+        itemMaxLengthMessage: "$property must be at most $constraint1 characters",
+      })
+      args: string[];
+    }
+    expect(failures(Dto, { args: "no" })[0]?.message).toBe("args must be an array of strings");
+    expect(failures(Dto, { args: ["a", "b", "c"] })[0]?.message).toBe(
+      "args must be at most 2 entries",
+    );
+    expect(failures(Dto, { args: ["ok", 7] })[0]?.message).toBe("args[1] must be a string");
+    expect(failures(Dto, { args: ["ok", "toolong"] })[0]?.message).toBe(
+      "args[1] must be at most 3 characters",
+    );
+  });
+
+  test("IsArrayOf accepts function-form messages", () => {
+    class Dto {
+      @IsArrayOf("string", {
+        message: (args) => `${args.property} is not an array`,
+        maxSize: 2,
+        maxSizeMessage: (args) => `${args.property} holds ${String(args.value)} entries`,
+        itemMessage: (args) => `${args.property} is not a string`,
+        itemMaxLength: 2,
+        itemMaxLengthMessage: (args) => `${args.property} is too long`,
+      })
+      args: string[];
+    }
+    expect(failures(Dto, { args: 5 })[0]?.message).toBe("args is not an array");
+    expect(failures(Dto, { args: ["a", "b", "c"] })[0]?.message).toBe("args holds a,b,c entries");
+    expect(failures(Dto, { args: ["ok", 7] })[0]?.message).toBe("args[1] is not a string");
+    expect(failures(Dto, { args: ["ok", "toolong"] })[0]?.message).toBe("args[1] is too long");
+  });
+
+  test("IsArrayOf itemNoNul rejects NUL items after the length checks", () => {
+    class Dto {
+      @IsArrayOf("string", { itemMaxLength: 3, itemNoNul: true })
+      args: string[];
+    }
+    class Custom {
+      @IsArrayOf("string", { itemNoNul: true, itemNoNulMessage: "$property has a NUL" })
+      args: string[];
+    }
+    ok(Dto, { args: ["ok", ""] });
+    // Default message renders the item path.
+    expect(failures(Dto, { args: ["a\0b"] })[0]?.message).toBe("args[0] must not contain NUL");
+    expect(failures(Dto, { args: ["a\0b"] })[0]?.code).toBe("noNul");
+    expect(failures(Custom, { args: ["ok", "nu\0l"] })[0]?.message).toBe("args[1] has a NUL");
+    // Precedence: an over-long NUL item answers maxLength, not noNul.
+    expect(failures(Dto, { args: ["toolong\0"] })[0]?.code).toBe("maxLength");
+    // Precedence: a non-string item answers type, not noNul.
+    expect(failures(Dto, { args: [7] })[0]?.code).toBe("type");
+  });
+
+  test("isAbsolutePath accepts absolute `..`-free paths only", () => {
+    expect(isAbsolutePath("/usr/bin/uname")).toBe(true);
+    expect(isAbsolutePath("/")).toBe(true);
+    expect(isAbsolutePath("usr/bin/uname")).toBe(false);
+    expect(isAbsolutePath("/usr/../bin/uname")).toBe(false);
+    expect(isAbsolutePath("..")).toBe(false);
+    expect(isAbsolutePath(42)).toBe(false);
+    expect(isAbsolutePath(null)).toBe(false);
+    expect(isAbsolutePath(undefined)).toBe(false);
   });
 
   test("ValidateNested + Type validate a child DTO with dotted paths", () => {
