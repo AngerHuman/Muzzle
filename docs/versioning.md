@@ -149,12 +149,68 @@ What does _not_ change: `PROTOCOL_VERSION = 2` in
 `packages/wire/src/version.ts` stays as the frame-layout byte of the header. It
 is a wire constant, not a product version, and it does not move with the rollout.
 
-`muzzle-execd` (`clients/execd/`) will get its **own** version and its own
-release/upgrade story. It is a host-level root executor installed outside the
-product image, upgraded on a different cadence, and its version travels as
-`EXECD_PROTOCOL_VERSION` — a fact about the executor protocol, not about the
-Muzzle product. That work is tracked separately; nothing in this document or in
-the product version applies to it.
+`muzzle-execd` (`clients/execd/`) has its **own** SemVer, fully independent of
+the product version: `clients/execd/version.txt` holds exactly one `X.Y.Z` line
+(currently `2.1.0`). It is a host-level root executor installed outside the
+product image, upgraded on a different cadence. There is **no**
+`EXECD_PROTOCOL_VERSION` and no protocol-version negotiation anywhere: the UDS
+wire contract evolves in lockstep with the binary, `probe.version` and
+`muzzle-execd --version` carry the execd's own SemVer, and version skew is the
+operator's call (upgrade the host), not a client-side gate.
+
+| Consumer                                    | How it gets the execd version                                                                                   |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `clients/execd/build.sh`                    | reads `clients/execd/version.txt`, exports `MUZZLE_EXECD_VERSION`, `--env=` inlines it into the compiled binary |
+| `muzzle-execd --version`                    | prints the embedded SemVer — exactly one line                                                                   |
+| `probe` result / posture `executor.version` | the same embedded SemVer                                                                                        |
+| Hub (`server/`)                             | resolves the latest public `execd-v*` release; `download-token.version` is that release's version               |
+| Console                                     | `GET /api/execd/latest`; soft "update available" badge against the attested version                             |
+
+## execd releases: `execd-v*` tags and public GitHub Releases
+
+The **Releases are public**, so the Hub and
+even offline operators can fetch `muzzle-execd` binaries without a token on the
+repo itself. The channels are independent by construction:
+
+- The app releases are `vX.Y.Z` tags (release-please, `version.txt` at the
+  root). `docker.yml` triggers on `tags: ["v*"]` — the glob requires the
+  literal `v` prefix, so an `execd-v2.1.0` tag never starts a Docker build.
+- execd releases are `execd-vX.Y.Z` tags. `.github/workflows/execd-release.yml`
+  triggers on `tags: ["execd-v*"]` only, builds linux-x64 and linux-arm64
+  through `clients/execd/build.sh`, verifies `--version` prints the tag's
+  version as one line, writes `sha256sums.txt`, and uploads
+  `muzzle-execd-<ver>-linux-x64`, `muzzle-execd-<ver>-linux-arm64` and
+  `sha256sums.txt` to the GitHub Release (creating the release if needed).
+  Exclave binaries are never published here.
+
+Creating an execd release (the root release-please flow is untouched and keeps
+owning `v*`):
+
+```bash
+# 1. bump clients/execd/version.txt in a normal merge to main
+# 2. tag the merge commit and push the tag
+git tag execd-v2.1.0 <merge-commit>
+git push origin execd-v2.1.0
+```
+
+The workflow fails if the tag does not equal `clients/execd/version.txt`. The
+Hub (`server/src/features/sudo/execd-dist.ts`) lists the repo's releases, picks
+the newest `execd-v*` tag, downloads the asset for the host's Linux target,
+verifies its sha256 against the release's `sha256sums.txt` and caches it under
+`<artifactDir>/execd` — the Hub never compiles execd locally anymore.
+
+## Allowed execd versions: `execdVersionAllowed`
+
+Each exclave binary carries an `execdVersionAllowed` range (embedded at build
+time via `MUZZLE_EMBED_EXECD_VERSION_ALLOWED`; default `*`) and reports it in
+its posture. The syntax is `*`, `^MAJOR.MINOR.PATCH` (same major, at least
+that version) or an exact `MAJOR.MINOR.PATCH`, validated through
+`@muzzle/validator` (`EXECD_VERSION_RANGE_RE` in `@muzzle/protocol/execd`) —
+never by hand. A posture without the field (older binary) reads as `*`. When
+the installed executor's version falls outside the range, the Hub blocks the
+sudo gate (`executor_version_not_allowed`) and the console shows `outdated`
+with the manual update command; a version inside the range but older than
+the latest public release shows only the soft `update available` badge.
 
 ## The soft "outdated" badge
 

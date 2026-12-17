@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_HOST_STATE_PATH, type HostState } from "@muzzle/protocol/host-state";
 import type { GrantKeySet } from "./config";
-import { parseArgs, reloadState, USAGE } from "./index";
+import { main, parseArgs, reloadState, USAGE } from "./index";
+import { EXECD_VERSION, normalizeExecdVersion } from "./version";
 
 describe("parseArgs", () => {
   test("defaults to the systemd paths and run mode", () => {
@@ -90,6 +91,31 @@ describe("parseArgs", () => {
     expect(parseArgs(["-v"]).mode).toBe("version");
     expect(parseArgs(["--help"]).mode).toBe("help");
     expect(parseArgs(["-h"]).mode).toBe("help");
+  });
+
+  test("--version prints exactly the embedded execd SemVer as one line", async () => {
+    // version.txt holds 2.1.0; running from source reads it, a compiled binary
+    // gets it inlined by build.sh — either way one line, no protocol version.
+    expect(EXECD_VERSION).toBe("2.1.0");
+    const writes: string[] = [];
+    const original = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      expect(await main(["--version"])).toBe(0);
+    } finally {
+      process.stdout.write = original;
+    }
+    expect(writes).toEqual(["2.1.0\n"]);
+  });
+
+  test("normalizeExecdVersion validates through the shared SemVer shape", () => {
+    expect(normalizeExecdVersion("2.1.0")).toBe("2.1.0");
+    expect(normalizeExecdVersion(" v2.1.0-rc.1\n")).toBe("v2.1.0-rc.1");
+    expect(normalizeExecdVersion("2.1")).toBe("");
+    expect(normalizeExecdVersion(undefined)).toBe("");
   });
 
   test("rejects unknown flags and missing values", () => {

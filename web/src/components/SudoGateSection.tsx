@@ -2,6 +2,7 @@ import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } 
 import {
   ApiError,
   apiErrorStatus,
+  fetchExecdLatest,
   listExclaves,
   mintExecdDownloadToken,
   revokeExclaveSudo,
@@ -13,12 +14,17 @@ import { Icon } from "../icons";
 import { useAdminLive } from "../shared/admin-live";
 import {
   canPostureElevate,
+  compareSemVer,
+  DEFAULT_EXECD_VERSION_ALLOWED,
   type ExclavePosture,
   type ExclaveRecord,
   type ExclaveSudoState,
   type ExecdDownloadTokenResponse,
+  type ExecdLatestResponse,
+  execdVersionSatisfies,
   isExclaveSudoState,
   LEGACY_SUDO,
+  parseSemVer,
   type SudoRevokeResponse,
 } from "../shared/types";
 import { Button, IconButton } from "./Button";
@@ -61,6 +67,8 @@ export interface SudoGateSectionDeps {
   revokeExclaveSudo(id: string, killInFlight?: boolean): Promise<SudoRevokeResponse>;
   /** Mint a single-use execd download token for a build target (admin). */
   mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse>;
+  /** The latest public `execd-v*` release (admin); `null`-able failure. */
+  fetchLatest(): Promise<ExecdLatestResponse>;
 }
 
 // --- pure helpers ---------------------------------------------------------------------
@@ -71,15 +79,61 @@ interface PostureBadge {
   label: string;
 }
 
-function postureBadge(sudo: ExclaveSudoState, revoked: boolean): PostureBadge {
+/**
+ * The execd verdict behind the badge, once the executor is available and
+ * elevatable: its own SemVer is checked against the posture's
+ * `execdVersionAllowed` (absent = `"*"`) and, softly, against the latest
+ * public `execd-v*` release. `outdated` blocks the sudo gate (the Hub
+ * refuses with `executor_version_not_allowed`); `update-available` is a soft
+ * badge only.
+ */
+type ExecdStatus = "missing" | "not-ready" | "outdated" | "update-available" | "ok";
+
+function execdStatus(posture: ExclavePosture, latest: string | null): ExecdStatus {
+  if (!posture.executor.available) return "missing";
+  if (!canPostureElevate(posture)) return "not-ready";
+  const version = posture.executor.version;
+  const allowed = posture.execdVersionAllowed ?? DEFAULT_EXECD_VERSION_ALLOWED;
+  if (version !== null && !execdVersionSatisfies(version, allowed)) return "outdated";
+  if (version !== null && latest !== null && parseSemVer(latest) !== null) {
+    const order = compareSemVer(latest, version);
+    if (order !== null && order > 0) return "update-available";
+  }
+  return "ok";
+}
+
+function postureBadge(
+  sudo: ExclaveSudoState,
+  revoked: boolean,
+  execd: ExecdStatus,
+  latest: string | null,
+): PostureBadge {
   if (revoked) return { tone: "revoked", label: "Revoked" };
   const posture = sudo.posture;
   if (!posture) return { tone: "offline", label: "No posture reported (legacy binary)" };
   if (posture.os === "darwin") return { tone: "offline", label: "macOS · unsupported in v2" };
   if (posture.os === "win32") return { tone: "offline", label: "Windows · unsupported in v2" };
-  if (!posture.executor.available) return { tone: "warn", label: "Linux · no executor detected" };
-  if (!canPostureElevate(posture)) return { tone: "warn", label: "Linux · executor not ready" };
-  return { tone: "active", label: "Linux · muzzle-execd" };
+  const version = posture.executor.version;
+  switch (execd) {
+    case "missing":
+      return { tone: "warn", label: "Linux · no executor detected" };
+    case "not-ready":
+      return { tone: "warn", label: "Linux · executor not ready" };
+    case "outdated": {
+      const allowed = posture.execdVersionAllowed ?? DEFAULT_EXECD_VERSION_ALLOWED;
+      return {
+        tone: "warn",
+        label: `Linux · execd outdated (${version ?? "unknown"} not in ${allowed})`,
+      };
+    }
+    case "update-available":
+      return { tone: "warn", label: `Linux · update available (execd ${latest})` };
+    case "ok":
+      return {
+        tone: "active",
+        label: `Linux · muzzle-execd${version !== null ? ` ${version}` : ""}`,
+      };
+  }
 }
 
 /** What `canPostureElevate` still misses — the "executor not ready" reason list. */
@@ -138,11 +192,11 @@ async function copyToClipboard(text: string): Promise<boolean> {
 // --- host setup command -----------------------------------------------------------------
 
 interface HostSetupProps {
-  /** Build target of this exclave: the execd binary is built per target. */
+  /** Build target of this exclave: the execd binary is downloaded per target. */
   target: string;
   posture: ExclavePosture | null;
-  /** True when the posture already passes the elevation gate. */
-  elevatable: boolean;
+  /** Open by default when the operator is here because something is missing. */
+  defaultOpen: boolean;
   mintToken: (target: string) => Promise<ExecdDownloadTokenResponse>;
 }
 
@@ -154,8 +208,8 @@ interface HostSetupProps {
  * is re-minted when the block renders, when it is copied, and when the
  * previous one hits its 10-minute TTL.
  */
-function HostSetupBlock({ target, posture, elevatable, mintToken }: HostSetupProps): ReactElement {
-  const [open, setOpen] = useState(!elevatable);
+function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupProps): ReactElement {
+  const [open, setOpen] = useState(defaultOpen);
   const [token, setToken] = useState<string | null>(null);
   const [mintedAt, setMintedAt] = useState<number | null>(null);
   const [mintError, setMintError] = useState<string | null>(null);
@@ -247,7 +301,8 @@ function HostSetupBlock({ target, posture, elevatable, mintToken }: HostSetupPro
           <span className="field__hint">
             Installs muzzle-execd and registers this exclave in host.json. The --token is a
             single-use download token minted by the Hub (valid 10 minutes); copying re-mints a fresh
-            one. --token-file is accepted for hygiene; --execd-file is the offline fallback.
+            one. --token-file is accepted for hygiene. Offline, use --execd-file &lt;path&gt;
+            --execd-sha256 &lt;sha256&gt; instead of --token.
           </span>
           {mintError !== null ? (
             <div className="form-error" role="alert">
@@ -285,6 +340,24 @@ export function SudoGateSectionView({
   const revoked = exclave.status === "revoked";
   const posture = sudo.posture;
   const elevatable = posture !== null && canPostureElevate(posture);
+
+  // --- latest public execd release (soft "update available" badge) -----------------
+  const [latest, setLatest] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    deps
+      .fetchLatest()
+      .then((response) => {
+        if (alive) setLatest(response.version);
+      })
+      .catch(() => {
+        // No latest known: the soft badge simply does not render; the allowed
+        // range check below is unaffected.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [deps]);
   /**
    * The id of the exclave that answered 404 under the dialog: its controls
    * stop. Keyed by id (not a bare flag) so a different exclave under the same
@@ -378,8 +451,12 @@ export function SudoGateSectionView({
 
   // Fail-closed blocks *enabling* on a degraded host, never disabling: an
   // already-enabled exclave must be switchable off even if the executor
-  // disappeared in the meantime.
-  const switchDisabled = revoked || (!sudo.enabled && !elevatable) || toggle.pending || gone;
+  // disappeared in the meantime. An `outdated` execd (outside execdVersionAllowed)
+  // blocks enabling — the Hub refuses those grants; a soft "update available"
+  // does not.
+  const execd = posture === null ? "missing" : execdStatus(posture, latest);
+  const switchDisabled =
+    revoked || (!sudo.enabled && (!elevatable || execd === "outdated")) || toggle.pending || gone;
   const toggleBusy = useRef(false);
 
   /**
@@ -422,7 +499,7 @@ export function SudoGateSectionView({
 
   // --- derived render data ------------------------------------------------------------------
 
-  const badge = postureBadge(sudo, revoked);
+  const badge = postureBadge(sudo, revoked, execd, latest);
   const missing =
     posture !== null && posture.os === "linux" && posture.executor.available && !elevatable
       ? missingElevationReasons(posture)
@@ -435,6 +512,31 @@ export function SudoGateSectionView({
           `agentUid=${posture.agentUid ?? "unknown"}`,
           `kids=${posture.executor.pinnedGrantKids.length}`,
         ].join(" · ");
+  const allowed = posture?.execdVersionAllowed ?? DEFAULT_EXECD_VERSION_ALLOWED;
+  const execdMetaLine =
+    posture === null || posture.os !== "linux"
+      ? null
+      : [
+          `execd=${posture.executor.version ?? "unknown"}`,
+          `allowed=${allowed}`,
+          ...(latest !== null ? [`latest=${latest}`] : []),
+        ].join(" · ");
+  /**
+   * The manual update command for the two version states: `outdated` (the Hub
+   * blocks the gate) and the soft `update-available`. The token is minted by
+   * the host setup block below; this line shows the command shape including the
+   * offline `--execd-file` fallback.
+   */
+  const updateCommand = setupCommand(posture?.agentUid ?? null, null);
+  const execdNotice =
+    posture !== null && posture.os === "linux" && execd === "outdated"
+      ? `execd ${posture.executor.version ?? "unknown"} is outside the allowed range ${allowed}. ` +
+        `Update: ${updateCommand} — the Hub blocks sudo until then. ` +
+        "Offline: use --execd-file <path> --execd-sha256 <sha256> instead of --token."
+      : execd === "update-available"
+        ? `execd ${latest} is available. Update: ${updateCommand}. ` +
+          "Offline: use --execd-file <path> --execd-sha256 <sha256> instead of --token."
+        : null;
   const switchCaption = revoked
     ? REVOKED_CAPTION
     : posture !== null && (posture.os === "darwin" || posture.os === "win32")
@@ -473,7 +575,13 @@ export function SudoGateSectionView({
       </div>
 
       {metaLine !== null ? <div className="sudo-meta">{metaLine}</div> : null}
+      {execdMetaLine !== null ? <div className="sudo-meta">{execdMetaLine}</div> : null}
       {missing.length > 0 ? <div className="sudo-meta">Missing: {missing.join(" · ")}</div> : null}
+      {execdNotice !== null ? (
+        <div className="sudo-meta" role="status">
+          {execdNotice}
+        </div>
+      ) : null}
 
       <div className="sudo-row">
         <button
@@ -519,7 +627,7 @@ export function SudoGateSectionView({
           key={exclave.id}
           target={exclave.target}
           posture={posture}
-          elevatable={elevatable}
+          defaultOpen={!elevatable || execd === "outdated"}
           mintToken={deps.mintExecdDownloadToken}
         />
       ) : null}
@@ -573,6 +681,7 @@ export function SudoGateSection({ exclave }: { exclave: ExclaveRecord }): ReactE
       updateExclaveSudo,
       revokeExclaveSudo,
       mintExecdDownloadToken,
+      fetchLatest: fetchExecdLatest,
     }),
     [live.patchSudo, live.isLive, live.resync, exclave.id],
   );

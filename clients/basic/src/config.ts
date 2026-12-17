@@ -1,6 +1,11 @@
-import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
+import {
+  DEFAULT_EXECD_SOCKET_PATH,
+  DEFAULT_EXECD_VERSION_ALLOWED,
+  EXECD_VERSION_RANGE_RE,
+} from "@muzzle/protocol/execd";
 import { DEFAULT_EXCLAVE_TCP_PORT } from "@muzzle/protocol/vocabulary";
 import { parseServerCertPins } from "@muzzle/protocol/x509";
+import { compile, IsBlankAsAbsent, IsString, Matches, Trim } from "@muzzle/validator";
 import { embeddedVersion, normalizeVersion, UNKNOWN_VERSION } from "./version";
 
 /**
@@ -33,6 +38,15 @@ export interface Config {
   /** Unix socket of the host root executor; the agent never runs commands itself. */
   execdSocketPath: string;
   /**
+   * The range of `muzzle-execd` versions this exclave accepts (`*` by default;
+   * `^MAJOR.MINOR.PATCH` or an exact SemVer — see `@muzzle/protocol/execd`).
+   * Reported in the posture as `execdVersionAllowed`; the Hub blocks the sudo
+   * gate when the host's executor version falls outside it. Embedded at build
+   * time (`MUZZLE_EMBED_EXECD_VERSION_ALLOWED`); the plain env name is the
+   * local-dev/test fallback.
+   */
+  execdVersionAllowed: string;
+  /**
    * The product version this binary was built with (`MUZZLE_EMBED_VERSION`,
    * embedded by the Hub that compiled it); `unknown` when the build carried
    * none. Reported by `--version`, advertised in ATTEST and in the MCP
@@ -50,7 +64,40 @@ export interface ConfigInput {
   serverCert?: string;
   serverCerts?: string[];
   execdSocketPath?: string;
+  execdVersionAllowed?: string;
   version?: string;
+}
+
+/**
+ * One candidate `execdVersionAllowed`, validated through `@muzzle/validator`
+ * against the shared range syntax (`*`, `^X.Y.Z`, exact SemVer) — never a
+ * hand-rolled check. Blank reads as absent; an invalid value is dropped to the
+ * default `*` with a loud warning, because a hand-edited build variable must
+ * not keep the binary from starting.
+ */
+class ExecdVersionAllowedDto {
+  @Matches(EXECD_VERSION_RANGE_RE, 'expected "*", "^X.Y.Z" or an exact SemVer')
+  @IsBlankAsAbsent()
+  @Trim()
+  @IsString()
+  value?: string;
+
+  static readonly validator = compile(ExecdVersionAllowedDto, { abortEarly: true });
+}
+
+/** Validated range for one candidate, or the `*` default when absent/invalid. */
+export function normalizeExecdVersionAllowed(raw: string | undefined): string {
+  const result = ExecdVersionAllowedDto.validator.validate({ value: raw });
+  if (!result.ok) {
+    if (raw !== undefined && raw.trim() !== "") {
+      console.warn(
+        `[muzzle-exclave] execdVersionAllowed ${JSON.stringify(raw)} is not "*", "^X.Y.Z" ` +
+          `or an exact SemVer; falling back to "${DEFAULT_EXECD_VERSION_ALLOWED}".`,
+      );
+    }
+    return DEFAULT_EXECD_VERSION_ALLOWED;
+  }
+  return result.value.value ?? DEFAULT_EXECD_VERSION_ALLOWED;
 }
 
 /** Result of reading the multi-pin env var: a usable list, or why it is unusable. */
@@ -126,6 +173,15 @@ export function getConfig(input: ConfigInput = {}): Config {
   const execdSocketPath =
     input.execdSocketPath ?? (execdSocketFromEnv ? execdSocketFromEnv : DEFAULT_EXECD_SOCKET_PATH);
 
+  // Same literal-member-expression rule as the other embedded values: build.sh
+  // inlines `MUZZLE_EMBED_*` via `--env="MUZZLE_EMBED_*"`, so the reads must
+  // stay literal `process.env.…` expressions.
+  const execdVersionAllowed =
+    input.execdVersionAllowed ??
+    normalizeExecdVersionAllowed(
+      process.env.MUZZLE_EMBED_EXECD_VERSION_ALLOWED ?? process.env.MUZZLE_EXECD_VERSION_ALLOWED,
+    );
+
   // Trimmed like the socket path: an empty-after-trim build variable reads as
   // "not embedded" instead of pointing at `/opt/muzzle/agents//`.
   const exclaveId = (
@@ -158,6 +214,7 @@ export function getConfig(input: ConfigInput = {}): Config {
     serverCert,
     serverCerts,
     execdSocketPath,
+    execdVersionAllowed,
     version,
   };
 }

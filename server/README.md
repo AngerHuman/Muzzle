@@ -127,7 +127,8 @@ An empty string is treated as unset.
 | `MUZZLE_ARTIFACT_DIR`                                          | `./data/artifacts`                                      | output directory for compiled artifacts                               |
 | `MUZZLE_STATIC_DIR`                                            | `web/dist`                                              | SPA static directory; API still runs if absent                        |
 | `MUZZLE_BUILD_SCRIPT`                                          | `<repo>/clients/basic/build.sh`                         | exclave artifact build script                                         |
-| `MUZZLE_EXECD_BUILD_SCRIPT`                                    | `<repo>/clients/execd/build.sh`                         | `muzzle-execd` build script                                           |
+| `MUZZLE_EXECD_GITHUB_REPO`                                     | `AngerHuman/Muzzle`                                     | repo whose public `execd-v*` Releases the Hub downloads execd from    |
+| `MUZZLE_EXECD_GITHUB_API_BASE`                                 | `https://api.github.com`                                | GitHub REST API base (Enterprise override)                            |
 | `MUZZLE_BUILD_MOCK`                                            | off                                                     | `1`/`true`/`yes` — write a JSON manifest instead of a compiled binary |
 | `MUZZLE_SEED_DEMO`                                             | off                                                     | seed demo data at startup when the DB is empty                        |
 | `VAULT_SEED_FILE_PATH`                                         | —                                                       | flat JSON secrets seed; imported only when 0 secrets exist            |

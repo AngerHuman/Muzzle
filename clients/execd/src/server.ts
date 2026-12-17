@@ -2,7 +2,6 @@ import { chmodSync, chownSync, lstatSync, readFileSync, statSync, unlinkSync } f
 import { connect, createServer, type Server, type Socket } from "node:net";
 import {
   EXECD_IDLE_TIMEOUT_MS,
-  EXECD_PROTOCOL_VERSION,
   type ExecdExecResult,
   type ExecdPrepareResult,
   type ExecdProbeResult,
@@ -19,6 +18,7 @@ import type { AuditSink } from "./audit";
 import { type ExecdRuntimeConfig, type GrantKeySet } from "./config";
 import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
 import { RunnerError } from "./runner";
+import { EXECD_VERSION } from "./version";
 
 /** Per-connection in-flight cap: a pipelining client cannot exhaust root's heap. */
 const MAX_PENDING_PER_CONN = 16;
@@ -409,7 +409,9 @@ class Connection {
     const keys = this.serverOptions.keys();
     return {
       available: true,
-      version: EXECD_PROTOCOL_VERSION,
+      // The execd's own SemVer (embedded from clients/execd/version.txt), not a
+      // wire protocol version — there is no protocol negotiation.
+      version: EXECD_VERSION,
       os: process.platform,
       arch: process.arch,
       hostId: host.hostId,

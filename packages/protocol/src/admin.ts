@@ -445,6 +445,19 @@ export interface SudoRotationStatus {
 }
 
 /**
+ * The `GET /api/execd/latest` answer: the newest public `execd-v*` release of
+ * `muzzle-execd`, which the Hub resolves from the repository's public GitHub
+ * Releases. The console compares it with the attested executor version for the
+ * soft "update available" badge; it never blocks anything by itself.
+ */
+export interface ExecdLatestResponse {
+  /** The release version without the `execd-v` prefix (`2.1.0`). */
+  version: string;
+  /** The release tag (`execd-v2.1.0`). */
+  tag: string;
+}
+
+/**
  * Runtime guard for the requests envelope crossing the wire. Deliberately
  * shallow: individual rows are filtered through `isSudoRequestListItem` at
  * the consumer level, so a malformed row costs one row, not the whole page.

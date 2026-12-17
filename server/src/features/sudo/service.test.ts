@@ -327,6 +327,50 @@ describe("evaluateSudoGate", () => {
     expect(root.details).toEqual({ reason: "executor_unavailable" });
   });
 
+  test('an executor version outside execdVersionAllowed is blocked (absent field reads as "*")', () => {
+    // 2.0.0 satisfies the default "*" (absent field) — the legacy case.
+    expect(() => evaluateSudoGate(gateState())).not.toThrow();
+
+    const blocked = thrownError(() =>
+      evaluateSudoGate(
+        gateState({
+          posture: { ...LINUX_POSTURE, execdVersionAllowed: "^2.1.0" },
+        }),
+      ),
+    );
+    expect(blocked.code).toBe("sudo_unavailable");
+    expect(blocked.details).toEqual({
+      reason: "executor_version_not_allowed",
+      version: "2.0.0",
+      execdVersionAllowed: "^2.1.0",
+    });
+
+    // 2.1.0 satisfies ^2.1.0; a major jump does not.
+    expect(() =>
+      evaluateSudoGate(
+        gateState({
+          posture: {
+            ...LINUX_POSTURE,
+            execdVersionAllowed: "^2.1.0",
+            executor: { ...LINUX_POSTURE.executor, version: "2.1.0" },
+          },
+        }),
+      ),
+    ).not.toThrow();
+    const major = thrownError(() =>
+      evaluateSudoGate(
+        gateState({
+          posture: {
+            ...LINUX_POSTURE,
+            execdVersionAllowed: "^2.1.0",
+            executor: { ...LINUX_POSTURE.executor, version: "3.0.0" },
+          },
+        }),
+      ),
+    );
+    expect(major.details?.reason).toBe("executor_version_not_allowed");
+  });
+
   test("a disabled gate is sudo_disabled", () => {
     const error = thrownError(() => evaluateSudoGate(gateState({ enabled: false })));
     expect(error.code).toBe("sudo_disabled");

@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerConfig } from "../../core/config";
-import { BuildQueue } from "../exclaves";
-import { ExecdDistribution } from "./execd-dist";
+import { HttpError } from "../../core/errors";
+import { ExecdDistribution, type ExecdDistributionDeps, type ReleaseFetchFn } from "./execd-dist";
 
 const dirs: string[] = [];
 
@@ -12,55 +13,241 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "muzzle-execd-dist-"));
-  dirs.push(root);
-  const script = join(root, "clients/execd/build.sh");
-  mkdirSync(join(root, "clients/execd/src"), { recursive: true });
-  mkdirSync(join(root, "packages/protocol/src"), { recursive: true });
-  // The fake build increments a counter and writes a fixed byte string, so a
-  // rebuild is observable even though the content address stays the same.
-  writeFileSync(
-    script,
-    '#!/bin/sh\necho x >> "$(dirname "$0")/counter"\nprintf binary > "$OUTFILE"\n',
-  );
-  writeFileSync(join(root, "clients/execd/src/index.ts"), "export const a = 1;\n");
-  writeFileSync(join(root, "clients/execd/package.json"), "{}\n");
-  writeFileSync(join(root, "packages/protocol/src/index.ts"), "export const b = 2;\n");
-  writeFileSync(join(root, "bun.lock"), "lock\n");
-  const config = {
-    artifactDir: join(root, "artifacts"),
-    execdBuildScript: script,
-  } as unknown as ServerConfig;
-  const buildQueue = new BuildQueue(1);
-  return {
-    root,
-    config,
-    buildQueue,
-    dist: new ExecdDistribution({ config, buildQueue }),
-    counter: join(root, "clients/execd/counter"),
-  };
+const BINARY = new TextEncoder().encode("#!/bin/sh\necho execd\n");
+const BINARY_SHA = createHash("sha256").update(BINARY).digest("hex");
+
+interface FakeGithub {
+  fetch: ReleaseFetchFn;
+  urls: string[];
+  releases: unknown[];
+  binaryBytes: Uint8Array;
+  sumsText: Uint8Array;
 }
 
-describe("ExecdDistribution cache", () => {
-  test("a source change invalidates the cached binary", async () => {
-    const { root, config, buildQueue, dist, counter } = fixture();
+/**
+ * A fake public GitHub: a release list (newest first) with one app `v*` tag
+ * that must be skipped and the `execd-v2.1.0` release carrying the two linux
+ * assets plus `sha256sums.txt`.
+ */
+function fakeGithub(options: { binaryBytes?: Uint8Array; sumsText?: Uint8Array } = {}): FakeGithub {
+  const binaryBytes = options.binaryBytes ?? BINARY;
+  const sumsText =
+    options.sumsText ??
+    new TextEncoder().encode(
+      `${createHash("sha256").update(binaryBytes).digest("hex")}  muzzle-execd-2.1.0-linux-x64\n` +
+        `${createHash("sha256").update(binaryBytes).digest("hex")}  muzzle-execd-2.1.0-linux-arm64\n`,
+    );
+  const releases = [
+    { tag_name: "v0.3.0", assets: [] },
+    {
+      tag_name: "execd-v2.1.0",
+      published_at: "2026-02-01T00:00:00Z",
+      assets: [
+        { name: "muzzle-execd-2.1.0-linux-x64", browser_download_url: "https://dl.test/execd-x64" },
+        {
+          name: "muzzle-execd-2.1.0-linux-arm64",
+          browser_download_url: "https://dl.test/execd-arm64",
+        },
+        { name: "sha256sums.txt", browser_download_url: "https://dl.test/sums" },
+      ],
+    },
+    { tag_name: "execd-v2.0.0", assets: [] },
+  ];
+  const urls: string[] = [];
+  const fetch: ReleaseFetchFn = async (url) => {
+    urls.push(url);
+    if (url.includes("/releases?")) {
+      return { status: 200, json: async () => releases, bytes: async () => new Uint8Array() };
+    }
+    if (url.endsWith("/sums")) {
+      return { status: 200, json: async () => ({}), bytes: async () => sumsText };
+    }
+    if (url.includes("/execd-")) {
+      return { status: 200, json: async () => ({}), bytes: async () => binaryBytes };
+    }
+    return { status: 404, json: async () => ({}), bytes: async () => new Uint8Array() };
+  };
+  return { fetch, urls, releases, binaryBytes, sumsText };
+}
 
-    const first = await dist.artifactFor("bun-linux-x64");
-    expect(readFileSync(counter, "utf8")).toBe("x\n");
+function fixture(github: FakeGithub, overrides: Partial<ExecdDistributionDeps> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "muzzle-execd-dist-"));
+  dirs.push(root);
+  const config = {
+    artifactDir: join(root, "artifacts"),
+    execdGithubRepo: "AngerHuman/Muzzle",
+    execdGithubApiBase: "https://api.test",
+  } as unknown as ServerConfig;
+  const dist = new ExecdDistribution({
+    config,
+    fetchFn: github.fetch,
+    ...overrides,
+  });
+  return { root, config, dist };
+}
 
-    // Same fingerprint: the pointer is trusted and the build is not repeated.
-    const cached = await dist.artifactFor("bun-linux-x64");
-    expect(cached.sha256).toBe(first.sha256);
-    expect(readFileSync(counter, "utf8")).toBe("x\n");
+describe("ExecdDistribution: latest execd-v* release", () => {
+  test("the newest execd-v* release wins; app v* tags are skipped", async () => {
+    const github = fakeGithub();
+    const { dist } = fixture(github);
+    expect(await dist.latestRelease()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
+  });
 
-    // A Hub upgrade (a new process) must rebuild when the sources changed,
-    // even though the old pointer still names an existing file — the exact
-    // stale-cache bug the review found.
-    writeFileSync(join(root, "clients/execd/src/index.ts"), "export const a = 2;\n");
-    const restarted = new ExecdDistribution({ config, buildQueue });
-    const rebuilt = await restarted.artifactFor("bun-linux-x64");
-    expect(readFileSync(counter, "utf8")).toBe("x\nx\n");
-    expect(rebuilt.sha256).toBe(first.sha256);
+  test("a newer execd-v* prerelease is skipped in favour of the last stable one", async () => {
+    const github = fakeGithub();
+    github.releases.unshift({
+      tag_name: "execd-v2.2.0-rc.1",
+      prerelease: true,
+      assets: [],
+    });
+    const { dist } = fixture(github);
+    expect(await dist.latestRelease()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
+  });
+
+  test("the release list is cached for the TTL and stale-while-revalidate on error", async () => {
+    const github = fakeGithub();
+    let fail = false;
+    const flaky: ReleaseFetchFn = async (url, headers) => {
+      if (fail) throw new Error("network down");
+      return github.fetch(url, headers);
+    };
+    let now = 1_000_000;
+    const root = mkdtempSync(join(tmpdir(), "muzzle-execd-dist-"));
+    dirs.push(root);
+    const config = {
+      artifactDir: join(root, "artifacts"),
+      execdGithubRepo: "AngerHuman/Muzzle",
+      execdGithubApiBase: "https://api.test",
+    } as unknown as ServerConfig;
+    const dist = new ExecdDistribution({ config, fetchFn: flaky, now: () => now });
+
+    await dist.latestRelease();
+    await dist.latestRelease();
+    expect(github.urls.filter((url) => url.includes("/releases?"))).toHaveLength(1);
+
+    // Past the TTL the list is re-fetched; a fetch failure then serves the cache.
+    now += 10 * 60 * 1000;
+    fail = true;
+    expect(await dist.latestRelease()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
+
+    // A cold instance with a failing fetch and no cache answers 502.
+    const cold = new ExecdDistribution({ config, fetchFn: flaky, now: () => now });
+    await expect(cold.latestRelease()).rejects.toBeInstanceOf(HttpError);
+  });
+
+  test("no execd-v* release at all is a 404", async () => {
+    const github = fakeGithub();
+    github.releases.splice(0, github.releases.length, { tag_name: "v0.3.0", assets: [] });
+    const { dist } = fixture(github);
+    let caught: unknown;
+    try {
+      await dist.latestRelease();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(HttpError);
+    expect((caught as HttpError).status).toBe(404);
+  });
+});
+
+describe("ExecdDistribution: download, sha256 verify, cache", () => {
+  test("downloads the asset, verifies it against sha256sums.txt and caches by content address", async () => {
+    const github = fakeGithub();
+    const { dist, root } = fixture(github);
+
+    const artifact = await dist.artifactFor("bun-linux-x64");
+    expect(artifact.version).toBe("2.1.0");
+    expect(artifact.sha256).toBe(BINARY_SHA);
+    expect(existsSync(artifact.path)).toBe(true);
+    expect(artifact.path).toContain(join(root, "artifacts", "execd"));
+
+    const binaryCalls = github.urls.filter((url) => url.includes("/execd-")).length;
+    const again = await dist.artifactFor("bun-linux-x64");
+    expect(again.sha256).toBe(artifact.sha256);
+    // Cache hit: no second binary download.
+    expect(github.urls.filter((url) => url.includes("/execd-")).length).toBe(binaryCalls);
+  });
+
+  test("a sha256 mismatch with sha256sums.txt refuses the download and leaves no file", async () => {
+    const github = fakeGithub({
+      sumsText: new TextEncoder().encode(`${"0".repeat(64)}  muzzle-execd-2.1.0-linux-x64\n`),
+    });
+    const { dist, root } = fixture(github);
+    let caught: unknown;
+    try {
+      await dist.artifactFor("bun-linux-x64");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(HttpError);
+    expect((caught as HttpError).status).toBe(502);
+    expect((caught as HttpError).message).toContain("sha256");
+    expect(
+      readdirSync(join(root, "artifacts", "execd")).filter((name) => !name.startsWith(".tmp-")),
+    ).toHaveLength(0);
+  });
+
+  test("a non-linux target is rejected without any fetch", async () => {
+    const github = fakeGithub();
+    const { dist } = fixture(github);
+    let caught: unknown;
+    try {
+      await dist.artifactFor("bun-darwin-arm64" as never);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(HttpError);
+    expect((caught as HttpError).status).toBe(400);
+    expect(github.urls).toEqual([]);
+  });
+
+  test("concurrent mints for one target share a single download", async () => {
+    const github = fakeGithub();
+    const { dist } = fixture(github);
+    const [a, b] = await Promise.all([
+      dist.artifactFor("bun-linux-arm64"),
+      dist.artifactFor("bun-linux-arm64"),
+    ]);
+    expect(a.sha256).toBe(b.sha256);
+    expect(github.urls.filter((url) => url.includes("/execd-"))).toHaveLength(1);
+  });
+});
+
+describe("ExecdDistribution: download tokens", () => {
+  test("mint carries the execd release version; consume is single-use; expiry is honored", async () => {
+    const github = fakeGithub();
+    let now = 5_000_000;
+    const { dist } = fixture(github, { now: () => now });
+
+    const minted = await dist.mintDownloadToken("bun-linux-x64");
+    expect(minted.version).toBe("2.1.0");
+    expect(minted.sha256).toBe(BINARY_SHA);
+    expect(minted.url).toBe(`/api/execd/download?token=${minted.token}`);
+    expect(dist.validateDownloadToken(minted.token)).toBe(true);
+
+    const consumed = dist.consumeDownloadToken(minted.token);
+    expect(consumed?.sha256).toBe(BINARY_SHA);
+    // Single-use: the second consume is dead, and validation no longer sees it.
+    expect(dist.consumeDownloadToken(minted.token)).toBeNull();
+    expect(dist.validateDownloadToken(minted.token)).toBe(false);
+
+    // A fresh token expires after the TTL.
+    const second = await dist.mintDownloadToken("bun-linux-x64");
+    now += 10 * 60 * 1000 + 1;
+    expect(dist.consumeDownloadToken(second.token)).toBeNull();
+  });
+
+  test("an unknown target is a 400 before any fetch", async () => {
+    const github = fakeGithub();
+    const { dist } = fixture(github);
+    let caught: unknown;
+    try {
+      await dist.mintDownloadToken("sparc-solaris");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(HttpError);
+    expect((caught as HttpError).status).toBe(400);
+    expect(github.urls).toEqual([]);
   });
 });

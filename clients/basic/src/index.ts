@@ -70,7 +70,15 @@ function getState() {
         // `pinnedGrantKids`/`policyHash`. The spread satisfies the
         // `Record<string, unknown>` identity type without touching the channel
         // contract.
-        posture: async () => ({ ...(await collectPosture(execd)) }),
+        posture: async () => ({
+          ...(await collectPosture(
+            execd,
+            process.platform,
+            process.arch,
+            undefined,
+            config.execdVersionAllowed,
+          )),
+        }),
       },
     });
     const api = new TcpApi(config, session);

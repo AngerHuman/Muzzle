@@ -15,6 +15,7 @@
  * still goes out, sudo-less.
  */
 
+import { DEFAULT_EXECD_VERSION_ALLOWED } from "@muzzle/protocol/execd";
 import {
   type ExclaveExecutorPosture,
   type ExclavePosture,
@@ -56,27 +57,30 @@ export async function collectPosture(
   platform: string = process.platform,
   arch: string = process.arch,
   agentUid: number | null = currentAgentUid(),
+  execdVersionAllowed: string = DEFAULT_EXECD_VERSION_ALLOWED,
 ): Promise<ExclavePosture> {
   const os = toPostureOs(platform);
 
   if (platform !== "linux") {
-    return { os, arch, agentUid, executor: unavailableExecutor() };
+    return { os, arch, agentUid, execdVersionAllowed, executor: unavailableExecutor() };
   }
 
   // `probe()` never throws — its contract maps every failure mode to null —
   // so there is no defensive branch here.
   const probe = await execd.probe();
   if (probe === null) {
-    return { os, arch, agentUid, executor: unavailableExecutor() };
+    return { os, arch, agentUid, execdVersionAllowed, executor: unavailableExecutor() };
   }
 
   // Map only the `ExclaveExecutorPosture` fields: the probe is the executor's
   // self-report, and v2 has no policy to attest (no `policyHash`, no
-  // `profiles`).
+  // `profiles`). `execdVersionAllowed` comes from this binary's config, not
+  // from the probe: it is the range the Hub gates the sudo gate on.
   const posture: ExclavePosture = {
     os,
     arch,
     agentUid,
+    execdVersionAllowed,
     executor: {
       available: probe.available,
       version: probe.version,
@@ -86,5 +90,5 @@ export async function collectPosture(
     },
   };
   if (isValidPosture(posture)) return posture;
-  return { os, arch, agentUid, executor: unavailableExecutor() };
+  return { os, arch, agentUid, execdVersionAllowed, executor: unavailableExecutor() };
 }
