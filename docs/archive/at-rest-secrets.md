@@ -46,7 +46,7 @@ Modified: `server/src/app.ts`, `server/src/core/config.ts`,
 ## Porting notes
 
 The patch is 18 files, +1392/−142. It applies cleanly to current `main` for
-14 files. Four files have conflicts because `main` reworked the secrets feature
+13 files. Five files have conflicts because `main` reworked the secrets feature
 after the branch point:
 
 1. `server/src/core/config.ts` — add `atRest` / `atRestKeyPath` to the current
@@ -55,7 +55,9 @@ after the branch point:
    schema migration chain.
 3. `server/src/features/secrets/repository.ts` — route value reads/writes
    through `secret-store` and the metadata columns.
-4. `server/src/features/secrets/service.ts` — adapt the current reveal/validation
+4. `server/src/features/secrets/service.test.ts` — update expectations for the
+   current secrets service test setup.
+5. `server/src/features/secrets/service.ts` — adapt the current reveal/validation
    flow.
 
 Tests travel with the patch; `server/test/at-rest.test.ts` depends only on

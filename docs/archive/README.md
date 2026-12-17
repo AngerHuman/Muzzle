@@ -5,8 +5,8 @@ Nothing in this directory describes current behavior. The live docs are indexed 
 
 This archive preserves design records, research notes, patches, and prototypes
 from removed or superseded work. Materials imported from development branches
-were translated to English and had personal/homelab references removed before
-publication.
+were translated to English; personal identifiers, homelab hostnames/IPs, and
+local paths were removed before publication.
 
 ## Plans and design records
 
@@ -30,6 +30,18 @@ publication.
 | [`at-rest-secrets.md`](at-rest-secrets.md) | Design and porting notes for the at-rest encryption patch |
 | [`patches/mcp-secret-mode.patch`](patches/mcp-secret-mode.patch) | Unmerged patch: `mcp` secret mode with pinned MCP targets |
 | [`mcp-secret-mode-design.md`](mcp-secret-mode-design.md) | Design note for the `mcp` secret mode and `secrets.reveal` |
+
+## Framework comparison (historical server implementations)
+
+These are the five server READMEs from the 2026-11 architecture comparison:
+
+| Path | Variant |
+| ---- | ------- |
+| [`framework-comparison/bun-canary.md`](framework-comparison/bun-canary.md) | Pure-Bun baseline |
+| [`framework-comparison/bun-layered.md`](framework-comparison/bun-layered.md) | Layered / ports-and-adapters Bun variant |
+| [`framework-comparison/bun-plugin.md`](framework-comparison/bun-plugin.md) | Kernel + module-registry plugin Bun variant |
+| [`framework-comparison/hono.md`](framework-comparison/hono.md) | Hono implementation |
+| [`framework-comparison/nest.md`](framework-comparison/nest.md) | NestJS implementation |
 
 ## Experiments
 

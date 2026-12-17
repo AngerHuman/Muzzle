@@ -144,3 +144,11 @@ What this mode does **not** solve (honestly, so it is not read as containment):
   already-running target lives until the end of the call (bounded by the deadline).
 - Encryption at rest, TTL/one-time reveal, and per-call canary tokens remain open
   tasks; they are not "done along the way" with this mode.
+
+## Patch scope
+
+The archive patch `patches/mcp-secret-mode.patch` mirrors the original commit's
+code, tests, and UI changes (36 of 39 files). It intentionally omits
+`CHANGELOG.md`, `docs/protocol-v1.md`, and `server/README.md`: on the source
+branch those were Russian-language prose files. The protocol invariants from
+the `mcp` mode section are translated in full in this design note.

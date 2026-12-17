@@ -8,7 +8,7 @@ no protocol negotiation.
 ## The single source of truth: `version.txt`
 
 ```
-version.txt      ->  0.1.5
+version.txt      ->  0.3.0
 ```
 
 `version.txt` at the repository root holds one `X.Y.Z` line and nothing else.
@@ -75,16 +75,13 @@ Never edit `version.txt` by hand except to bootstrap. The release flow is
    release-please with `GITHUB_TOKEN` does not start another workflow, and the
    release pipeline is not allowed to depend on a PAT.
 
-Existing tags (`v0.1.0` … `v0.1.5`) are historical and are never moved or
-deleted.
+Existing release tags (`v0.1.0` … `v0.3.0`, plus `execd-v2.1.0`) are historical
+and are never moved or deleted.
 
-`CHANGELOG.md` currently opens with a **hand-written `0.2.0` section**: it
-consolidates the notes that accumulated while the project had no releases
-(everything that used to sit under `## Unreleased`). When the first
-release-please PR lands it inserts its generated section above that one — merge
-the two then (the hand-written section is history, the generated one is the
-release). Every later entry is release-please's, and nobody edits the changelog
-by hand.
+`CHANGELOG.md` is maintained by release-please. Its current section is the
+latest release (`0.3.0`), generated from conventional commits; earlier
+hand-written notes remain history below the generated sections. Nobody edits
+the changelog by hand.
 
 ### Invariants the CI enforces
 

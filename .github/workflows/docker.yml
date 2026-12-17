@@ -27,9 +27,8 @@ on:
         default: ""
 
 env:
-  # GHCR namespace must be the repo owner (user AngerHuman); GITHUB_TOKEN can
-  # only push packages under it. ghcr.io/example/... does not exist and the
-  # push fails with "denied: not_found: owner not found".
+  # GHCR namespace must match the repository owner; GITHUB_TOKEN can only push
+  # packages under that namespace.
   IMAGE: ghcr.io/angerhuman/muzzle
 
 permissions:

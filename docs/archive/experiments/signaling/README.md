@@ -15,7 +15,7 @@ client: verify sig -> ECDH -> HKDF -> decrypt -> check candidate -> zeroize
 ## Running
 
 ```bash
-cd experiments/signaling
+cd docs/archive/experiments/signaling
 bun run test.ts
 ```
 

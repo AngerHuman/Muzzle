@@ -1,6 +1,6 @@
 # Muzzle — Zero-Exposure Secrets Gateway for AI Agents (MCP)
 
-> **Project core:** Self-hosted proxy gateway and access policy matrix (IAM) on top of existing password managers (Bitwarden / Vaultwarden) for autonomous AI agents (Agent Agent, Claude Code, Cursor, OpenClaw, etc.).
+> **Project core:** Self-hosted proxy gateway and access policy matrix (IAM) on top of existing password managers (Bitwarden / Vaultwarden) for autonomous AI agents (an AI coding agent such as Claude Code or Cursor, etc.).
 
 ---
 
@@ -20,7 +20,7 @@ Modern autonomous AI agents operate under an insecure secret trust model:
   1. `plain` — returns the secret value into the agent's context (disabled by default, enabled only explicitly).
   2. `inject` — executes a shell command with the secret injected into the child process `env` and mandatory redaction (`[REDACTED]`) of the secret from `stdout`/`stderr` before returning the response to the LLM.
   3. `rest` — executes the HTTP request **on the backend** (the secret never leaves the server at all) with strict binding to a domain allowlist (Domain Pinning).
-- **Stateful sessions and Kill-Switch:** Persistent WebSocket connection between the MCP binary and the backend. On an attempt to violate policy (for example, sending an Media key to a third-party domain), auto-cutoff triggers: the connection is dropped and the agent is moved to `REVOKED` status.
+- **Stateful sessions and Kill-Switch:** Persistent WebSocket connection between the MCP binary and the backend. On an attempt to violate policy (for example, sending a media key to a third-party domain), auto-cutoff triggers: the connection is dropped and the agent is moved to `REVOKED` status.
 - **Wrapper over existing vaults:** The backend does not force migrating passwords — it acts as a policy and audit layer on top of `secrets.json` (in MVP) and Bitwarden / Vaultwarden (in release).
 
 ---
@@ -282,7 +282,7 @@ Policies and binding to domains and binaries. The `modes`, `allowed_domains`, an
   ```
 
 - ✅ Single-message limit — 16 MiB with resynchronization on `\n`.
-- ⬜ Wire `dist/muzzle-agent` into Agent Agent and run a live scenario
+- ⬜ Wire `dist/muzzle-agent` into an AI agent and run a live scenario
   (Tracker → DownloadClient → Media).
 - ⬜ Lock down `POST /build`: currently it has no authentication, and `tokens` live in
   memory, so a server restart revokes all issued binaries.
