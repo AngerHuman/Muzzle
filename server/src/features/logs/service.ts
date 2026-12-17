@@ -22,15 +22,17 @@ const BEFORE_MESSAGE = (value: unknown) =>
 const LIMIT_MESSAGE = (value: unknown) =>
   `Invalid limit "${String(value)}"; expected a positive integer.`;
 
-/** `^\d{1,15}$` and >= 1, checked on the RAW string so the 400 echoes it verbatim. */
-function isPositiveCursor(value: unknown): boolean {
-  return typeof value === "string" && /^\d{1,15}$/.test(value) && Number(value) >= 1;
+/**
+ * `^\d{1,N}$` and >= 1, checked on the RAW string so the 400 echoes it
+ * verbatim. The digit-capped regex is compiled once per cap.
+ */
+function positiveDigits(maxDigits: number): (value: unknown) => boolean {
+  const re = new RegExp(`^\\d{1,${maxDigits}}$`);
+  return (value) => typeof value === "string" && re.test(value) && Number(value) >= 1;
 }
 
-/** `^\d{1,7}$` and >= 1, checked on the RAW string so the 400 echoes it verbatim. */
-function isPositiveLimit(value: unknown): boolean {
-  return typeof value === "string" && /^\d{1,7}$/.test(value) && Number(value) >= 1;
-}
+const isPositiveCursor = positiveDigits(15);
+const isPositiveLimit = positiveDigits(7);
 
 /**
  * The `GET /api/logs` query as one DTO (AGENTS.md: query parsing goes through

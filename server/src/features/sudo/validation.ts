@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import {
+  SHA256_HEX_RE,
   SUDO_POLICIES,
   SUDO_REQUEST_LIMITS,
   SUDO_REQUEST_STATUSES,
@@ -24,6 +25,7 @@ import {
   IsNullable,
   IsOptional,
   IsString,
+  isAbsolutePath,
   Matches,
   Max,
   MaxLength,
@@ -72,7 +74,6 @@ const {
 export const DEFAULT_REQUESTS_LIMIT = 200;
 export const MAX_REQUESTS_LIMIT = 200;
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const HOST_ID_RE = /^[A-Za-z0-9_.-]+$/;
 /** Unicode control category: NUL/C0, DEL and C1 never ride an argv path. */
 const CONTROL_CHAR_RE = /\p{Cc}/u;
@@ -108,20 +109,9 @@ function isBareName(value: unknown): boolean {
   return typeof value === "string" && !value.includes("/");
 }
 
-/** An absolute path without a `..` segment — the shape `cwd` and `execPath` share. */
-function isAbsolutePath(value: unknown): value is string {
-  return typeof value === "string" && value.startsWith("/") && !value.split("/").includes("..");
-}
-
 /** `execPath` adds the control-char ban on top of the absolute-path shape. */
 function isExecPath(value: unknown): boolean {
   return isAbsolutePath(value) && !CONTROL_CHAR_RE.test(value);
-}
-
-/** `args` entries are NUL-free; the array shape itself is `IsArrayOf`'s job. */
-function noNulArgs(value: unknown): boolean {
-  if (!Array.isArray(value)) return true;
-  return value.every((entry) => typeof entry !== "string" || !entry.includes("\0"));
 }
 
 /** `timeoutMs` is clamped into range, never rejected (wire contract). */
@@ -138,6 +128,8 @@ const ARGS_SCOPE: ArrayOfOptions = {
   itemMessage: ARGS_MESSAGE,
   itemMaxLength: MAX_ARG_LENGTH,
   itemMaxLengthMessage: ARGS_MESSAGE,
+  itemNoNul: true,
+  itemNoNulMessage: ARGS_MESSAGE,
 };
 
 // --- error lifting ----------------------------------------------------------------
@@ -191,7 +183,6 @@ class SudoRequestParamsDto extends Validator {
   @IsInt(CALLER_UID_MESSAGE)
   callerUid: number;
 
-  @Custom(noNulArgs, ARGS_MESSAGE)
   @IsArrayOf("string", ARGS_SCOPE)
   @IsOptional()
   args?: string[];

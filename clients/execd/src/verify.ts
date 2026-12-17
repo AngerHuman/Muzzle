@@ -10,12 +10,14 @@ import {
   type SudoGrantEnvelope,
   type SudoGrantPayload,
 } from "@muzzle/protocol/sudo";
+import { SHA256_HEX_RE } from "@muzzle/protocol/update";
 import {
   Custom,
   IsArrayOf,
   IsIn,
   IsInt,
   IsString,
+  isAbsolutePath,
   Matches,
   Max,
   MaxLength,
@@ -48,7 +50,6 @@ import type { ExecdRuntimeConfig, GrantKeySet } from "./config";
 
 /** Strict base64url alphabet; `Buffer.from(..., "base64url")` silently drops anything else. */
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 /**
  * The jti is interpolated into the systemd scope unit name
@@ -83,17 +84,6 @@ function refuse(
   return details === undefined
     ? { ok: false, code, message }
     : { ok: false, code, message, details };
-}
-
-/** An absolute path without a `..` segment — the shape `cwd` and `execPath` share. */
-function isAbsolutePath(value: unknown): boolean {
-  return typeof value === "string" && value.startsWith("/") && !value.split("/").includes("..");
-}
-
-/** `argv` entries are NUL-free; the array shape itself is `IsArrayOf`'s job. */
-function noNulArgv(value: unknown): boolean {
-  if (!Array.isArray(value)) return true;
-  return value.every((entry) => typeof entry !== "string" || !entry.includes("\0"));
 }
 
 /**
@@ -148,10 +138,10 @@ class SudoGrantPayloadDto extends Validator {
   @IsString()
   binarySha256: string;
 
-  @Custom(noNulArgv)
   @IsArrayOf("string", {
     maxSize: SUDO_REQUEST_LIMITS.maxArgs,
     itemMaxLength: SUDO_REQUEST_LIMITS.maxArgLength,
+    itemNoNul: true,
   })
   argv: string[];
 

@@ -38,10 +38,11 @@ import {
 } from "@muzzle/protocol/sudo";
 import {
   type CompileOptions,
-  Custom,
+  IsArrayOf,
   IsInt,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -83,47 +84,35 @@ const CWD_MAX_MESSAGE = `cwd must be at most ${MAX_CWD_LENGTH} characters`;
 const TIMEOUT_INT_MESSAGE = "timeoutMs must be an integer";
 const TIMEOUT_RANGE_MESSAGE = `timeoutMs must be between ${MIN_TIMEOUT_MS} and ${MAX_TIMEOUT_MS}`;
 
-/** Non-blank after trim (the stored value keeps its padding — only presence is checked). */
-function isNonBlank(value: unknown): boolean {
-  return typeof value === "string" && value.trim() !== "";
-}
-
-/**
- * `args` rules with their exact per-item messages: not-an-array, size cap, and
- * per-index type/length/NUL. A returned string is the failure message.
- */
-function checkArgs(value: unknown): true | string {
-  if (!Array.isArray(value)) return "args must be an array of strings";
-  if (value.length > MAX_ARGS) return `args must be at most ${MAX_ARGS} entries`;
-  for (let index = 0; index < value.length; index += 1) {
-    const arg = value[index];
-    if (typeof arg !== "string") return `args[${index}] must be a string`;
-    if (arg.length > MAX_ARG_LENGTH) {
-      return `args[${index}] must be at most ${MAX_ARG_LENGTH} characters`;
-    }
-    if (arg.includes("\0")) return `args[${index}] must not contain NUL`;
-  }
-  return true;
-}
-
 /**
  * The `sudo_exec` tool input. Field order is the historical check order
  * (command, reason, args, cwd, timeoutMs); the messages are the contract the
- * tests assert. `@Custom(isNonBlank)` runs before `@MaxLength` so a
- * whitespace-only oversized value answers "required", not "too long".
+ * tests assert. `@Matches(/\S/)` runs before `@MaxLength` so a whitespace-only
+ * oversized value answers "required", not "too long". The `args` item messages
+ * render `$property` as the item path (`args[1]`), keeping the exact per-index
+ * texts the tests assert.
  */
 class SudoExecInputDto extends Validator implements SudoExecInput {
   @MaxLength(MAX_COMMAND_LENGTH, COMMAND_MAX_MESSAGE)
-  @Custom(isNonBlank, COMMAND_REQUIRED_MESSAGE)
+  @Matches(/\S/, COMMAND_REQUIRED_MESSAGE)
   @IsString(COMMAND_REQUIRED_MESSAGE)
   command: string;
 
   @MaxLength(MAX_REASON_LENGTH, REASON_MAX_MESSAGE)
-  @Custom(isNonBlank, REASON_REQUIRED_MESSAGE)
+  @Matches(/\S/, REASON_REQUIRED_MESSAGE)
   @IsString(REASON_REQUIRED_MESSAGE)
   reason: string;
 
-  @Custom(checkArgs)
+  @IsArrayOf("string", {
+    message: "$property must be an array of strings",
+    maxSize: MAX_ARGS,
+    maxSizeMessage: "$property must be at most $constraint1 entries",
+    itemMessage: "$property must be a string",
+    itemMaxLength: MAX_ARG_LENGTH,
+    itemMaxLengthMessage: "$property must be at most $constraint1 characters",
+    itemNoNul: true,
+    itemNoNulMessage: "$property must not contain NUL",
+  })
   @IsOptional()
   args?: string[];
 
