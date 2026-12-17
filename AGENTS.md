@@ -83,6 +83,11 @@ schema-driven validation where the field set is data, byte-exact cursor
 round-trips, and web-UI inline UX validation. If you add an exception, add the
 comment; if you remove one, delete the comment.
 
+## Language
+
+- Write all comments, documentation, test descriptions, and user-facing text in English only.
+- Never introduce Cyrillic, CJK, or any other non-Latin script characters anywhere in the repository — including comments, docs, tests, and commit messages. Keep new text in English/Latin script.
+
 ## Other conventions
 
 - Patch-level changes only land as `fix:`/`refactor:`/`chore:` commits.
