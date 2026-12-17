@@ -81,7 +81,7 @@ class McpStateDto {
   @IsBoolean()
   initialized?: boolean;
 
-  static readonly validator = compile(McpStateDto, { abortEarly: true });
+  static readonly validate = compile(McpStateDto, { abortEarly: true });
 }
 
 export function encodeMcpState(state: McpHandlerState): string {
@@ -102,7 +102,7 @@ export function decodeMcpState(raw: string | undefined): Partial<McpHandlerState
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
   const value = parsed as Record<string, unknown>;
-  const result = McpStateDto.validator.validate({
+  const result = McpStateDto.validate({
     era: value.era,
     initialized: value.initialized,
   });

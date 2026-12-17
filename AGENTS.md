@@ -29,14 +29,26 @@ class RequestsQueryDto {
   @IsString(LIMIT_MESSAGE)
   limit?: number;
 
-  static readonly validator = compileDto(RequestsQueryDto);
+  static readonly validate = compileDto(RequestsQueryDto);
 }
+
+const parsed = RequestsQueryDto.validate(raw);
+if (!parsed.ok) throw …;
 ```
 
 Rules of thumb:
 
-- Compile the DTO once (`static readonly validator = compileDto(Dto)`) and reuse
-  it; `compile` caches the plan per class.
+- `compile`, `compilePartial` and the server's `compileDto` / `compilePartialDto`
+  return a **callable** `(input: unknown) => ValidationResult<T>`. Expose it as a
+  static field named `validate` (`static readonly validate = compileDto(Dto)`)
+  and call it directly: `Dto.validate(raw)`. PATCH DTOs expose a second static,
+  `static readonly validatePartial = compilePartialDto(Dto)`, read as
+  `Dto.validatePartial(raw)`. Never wrap a compiled validator in an object: a DTO
+  has no `.validator` field, the static function is the whole API.
+- Compile the DTO once and reuse it; `compile` caches the plan per class, while
+  options (`abortEarly`, `unknownKeys`, `rootMessage`) are applied per call.
+- Helpers that take a compiled validator take the callable itself, typed
+  `CompiledValidator<T>` (`parseDto`, `envInt`, `readCredentialBody`, …).
 - Lift the first issue into the feature's error type (server: `parseDto` /
   `invalid` → 422, sudo: `SudoError("bad_request", message, { reason: field })`).
 - Custom predicates belong in `@Custom` / `@ValidateBy` (a predicate returning a

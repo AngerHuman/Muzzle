@@ -17,8 +17,8 @@ export function invalid(message: string): never {
  * the first issue's message becomes the 422 body, exactly as the hand-written
  * validators used to produce it.
  */
-export function parseDto<T>(validator: CompiledValidator<T>, raw: unknown): T {
-  const result = validator.validate(raw);
+export function parseDto<T>(validate: CompiledValidator<T>, raw: unknown): T {
+  const result = validate(raw);
   if (!result.ok) invalid(result.issues[0]?.message ?? "Invalid input.");
   return result.value;
 }
@@ -28,6 +28,10 @@ export function parseDto<T>(validator: CompiledValidator<T>, raw: unknown): T {
  * feature DTOs stop at the first issue. Keeping the option here means the
  * DTOs do not repeat `{ abortEarly: true }`, while the library default stays
  * "collect all".
+ *
+ * The helpers return the callable validator itself, so a DTO exposes it as
+ * `static readonly validate = compileDto(Dto)` and call sites read
+ * `Dto.validate(raw)`.
  */
 export function compileDto<T>(
   Dto: new () => T,

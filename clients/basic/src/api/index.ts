@@ -52,11 +52,11 @@ class FieldNameDto {
   @IsString(FIELD_MESSAGE)
   field: string;
 
-  static readonly validator = compile(FieldNameDto, { abortEarly: true });
+  static readonly validate = compile(FieldNameDto, { abortEarly: true });
 }
 
 export function assertValidField(field: string): void {
-  const result = FieldNameDto.validator.validate({ field });
+  const result = FieldNameDto.validate({ field });
   if (!result.ok) throw new Error(result.issues[0]?.message ?? FIELD_MESSAGE);
 }
 

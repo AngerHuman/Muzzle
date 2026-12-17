@@ -28,12 +28,12 @@ class ExecdVersionDto {
   @IsString()
   value?: string;
 
-  static readonly validator = compile(ExecdVersionDto, { abortEarly: true });
+  static readonly validate = compile(ExecdVersionDto, { abortEarly: true });
 }
 
 /** Trimmed execd SemVer for one candidate, or `""` when it is absent or not one. */
 export function normalizeExecdVersion(value: string | undefined): string {
-  const result = ExecdVersionDto.validator.validate({ value });
+  const result = ExecdVersionDto.validate({ value });
   return result.ok ? (result.value.value ?? "") : "";
 }
 

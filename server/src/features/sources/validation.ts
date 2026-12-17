@@ -101,8 +101,8 @@ class SourceCreateBaseDto {
   defaultModes: DefaultModesDto;
 
   // TODO: consider one validator/factory with a partial flag instead of two compiled statics.
-  static readonly validator = compileDto(SourceCreateBaseDto);
-  static readonly patchValidator = compilePartialDto(SourceCreateBaseDto);
+  static readonly validate = compileDto(SourceCreateBaseDto);
+  static readonly validatePartial = compilePartialDto(SourceCreateBaseDto);
 }
 
 function parseBaseUrl(value: unknown): string | null {
@@ -166,7 +166,7 @@ function parseConfigFor(spec: SourceKindSpec, kind: string, value: unknown) {
 }
 
 export function validateSourceCreate(body: Record<string, unknown>): ValidatedSourceCreate {
-  const dto = parseDto(SourceCreateBaseDto.validator, body);
+  const dto = parseDto(SourceCreateBaseDto.validate, body);
   const kind = parseKind(body.kind);
   const spec = SOURCE_SPECS[kind];
 
@@ -205,7 +205,7 @@ export function validateSourcePatch(
     );
   }
 
-  const dto = parseDto(SourceCreateBaseDto.patchValidator, body);
+  const dto = parseDto(SourceCreateBaseDto.validatePartial, body);
   const patch: ValidatedSourcePatch = {};
   if (dto.name !== undefined) patch.name = dto.name;
 

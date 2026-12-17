@@ -128,7 +128,7 @@ class UrisFieldDto {
   @IsArrayOf(() => SecretUriDto, urisArray)
   uris: SecretUriDto[];
 
-  static readonly validator = compileDto(UrisFieldDto);
+  static readonly validate = compileDto(UrisFieldDto);
 }
 
 /**
@@ -155,7 +155,7 @@ class TextSecretDataDto {
   @IsDefined(REQUIRED_FIELD_MESSAGE)
   value: string;
 
-  static readonly validator = compileDto(TextSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+  static readonly validate = compileDto(TextSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
 }
 
 class LoginSecretDataDto {
@@ -175,7 +175,7 @@ class LoginSecretDataDto {
   @IsOptional()
   uris?: SecretUriDto[];
 
-  static readonly validator = compileDto(LoginSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+  static readonly validate = compileDto(LoginSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
 }
 
 class CardSecretDataDto {
@@ -203,7 +203,7 @@ class CardSecretDataDto {
   @IsOptional()
   code?: string;
 
-  static readonly validator = compileDto(CardSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
+  static readonly validate = compileDto(CardSecretDataDto, { rootMessage: DATA_OBJECT_MESSAGE });
 }
 
 class SecretValueDto {
@@ -212,7 +212,7 @@ class SecretValueDto {
   @IsString(SECRET_VALUE_REQUIRED)
   value: string;
 
-  static readonly validator = compileDto(SecretValueDto);
+  static readonly validate = compileDto(SecretValueDto);
 }
 
 class SecretCreateEnvelopeDto {
@@ -245,8 +245,8 @@ class SecretCreateEnvelopeDto {
   note?: string | null;
 
   // TODO: consider one validator/factory with a partial flag instead of two compiled statics.
-  static readonly validator = compileDto(SecretCreateEnvelopeDto);
-  static readonly patchValidator = compilePartialDto(SecretCreateEnvelopeDto);
+  static readonly validate = compileDto(SecretCreateEnvelopeDto);
+  static readonly validatePartial = compilePartialDto(SecretCreateEnvelopeDto);
 }
 
 /** The secret key shape: trimmed, then `KEY_RE`. Null means "invalid". */
@@ -256,7 +256,7 @@ class SecretKeyDto {
   @IsString()
   key: string;
 
-  static readonly validator = compileDto(SecretKeyDto);
+  static readonly validate = compileDto(SecretKeyDto);
 }
 
 /**
@@ -264,17 +264,17 @@ class SecretKeyDto {
  * "invalid", so callers can fail closed without throwing.
  */
 export function parseSecretKey(value: unknown): string | null {
-  const result = SecretKeyDto.validator.validate({ key: value });
+  const result = SecretKeyDto.validate({ key: value });
   return result.ok ? result.value.key : null;
 }
 
 export function validateSecretValue(value: unknown): string {
-  return parseDto(SecretValueDto.validator, { value }).value;
+  return parseDto(SecretValueDto.validate, { value }).value;
 }
 
 function readUris(value: unknown): { uri: string; match: UriMatch }[] {
   if (value === undefined) return [];
-  return parseDto(UrisFieldDto.validator, { uris: value }).uris;
+  return parseDto(UrisFieldDto.validate, { uris: value }).uris;
 }
 
 /** Validates a `data` payload against its secret type; throws 422 on any violation. */
@@ -283,15 +283,15 @@ export function validateSecretData(type: SecretType, raw: unknown): SecretData {
   switch (type) {
     case "text":
     case "note":
-      data = { type, ...parseDto(TextSecretDataDto.validator, raw) };
+      data = { type, ...parseDto(TextSecretDataDto.validate, raw) };
       break;
     case "login": {
-      const { uris, ...rest } = parseDto(LoginSecretDataDto.validator, raw);
+      const { uris, ...rest } = parseDto(LoginSecretDataDto.validate, raw);
       data = { type, ...rest, ...(uris !== undefined && uris.length > 0 ? { uris } : {}) };
       break;
     }
     case "card":
-      data = { type, ...parseDto(CardSecretDataDto.validator, raw) };
+      data = { type, ...parseDto(CardSecretDataDto.validate, raw) };
       break;
     case "custom":
       // A custom secret is a pointer at a provider item whose type is not in
@@ -340,7 +340,7 @@ export function validateSecretDataPatch(raw: unknown): Record<string, unknown> {
 }
 
 export function validateSecretCreate(body: Record<string, unknown>): ValidatedSecretCreate {
-  const dto = parseDto(SecretCreateEnvelopeDto.validator, body);
+  const dto = parseDto(SecretCreateEnvelopeDto.validate, body);
   if (dto.key.startsWith("ext_")) {
     invalid('Keys starting with "ext_" are reserved for externally bound secrets.');
   }
@@ -384,7 +384,7 @@ export function validateSecretPatch(
   if ("value" in body && "data" in body) {
     invalid(VALUE_OR_DATA_MESSAGE);
   }
-  const dto = parseDto(SecretCreateEnvelopeDto.patchValidator, body);
+  const dto = parseDto(SecretCreateEnvelopeDto.validatePartial, body);
   const patch: ValidatedSecretPatch = {};
 
   if (dto.key !== undefined) {

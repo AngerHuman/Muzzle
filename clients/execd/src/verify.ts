@@ -187,7 +187,7 @@ class SudoGrantPayloadDto {
   @IsInt()
   exp: number;
 
-  static readonly validator = compile(SudoGrantPayloadDto, { abortEarly: true });
+  static readonly validate = compile(SudoGrantPayloadDto, { abortEarly: true });
 }
 
 /**
@@ -195,7 +195,7 @@ class SudoGrantPayloadDto {
  * `SUDO_REQUEST_LIMITS`, so the executor and the Hub reject the same shapes.
  */
 function isGrantPayload(value: unknown): value is SudoGrantPayload {
-  return SudoGrantPayloadDto.validator.validate(value).ok;
+  return SudoGrantPayloadDto.validate(value).ok;
 }
 
 /**

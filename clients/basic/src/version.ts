@@ -30,12 +30,12 @@ class EnvVersionDto {
   @IsString()
   value?: string;
 
-  static readonly validator = compile(EnvVersionDto, { abortEarly: true });
+  static readonly validate = compile(EnvVersionDto, { abortEarly: true });
 }
 
 /** Trimmed product SemVer for one candidate, or `""` when it is absent or not one. */
 export function normalizeVersion(value: string | undefined): string {
-  const result = EnvVersionDto.validator.validate({ value });
+  const result = EnvVersionDto.validate({ value });
   return result.ok ? (result.value.value ?? "") : "";
 }
 

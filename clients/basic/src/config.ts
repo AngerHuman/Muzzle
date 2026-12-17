@@ -93,12 +93,12 @@ class ExecdVersionAllowedDto {
   @IsString()
   value?: string;
 
-  static readonly validator = compile(ExecdVersionAllowedDto, { abortEarly: true });
+  static readonly validate = compile(ExecdVersionAllowedDto, { abortEarly: true });
 }
 
 /** Validated range for one candidate, or the `*` default when absent/invalid. */
 export function normalizeExecdVersionAllowed(raw: string | undefined): string {
-  const result = ExecdVersionAllowedDto.validator.validate({ value: raw });
+  const result = ExecdVersionAllowedDto.validate({ value: raw });
   if (!result.ok) {
     if (raw !== undefined && raw.trim() !== "") {
       console.warn(
@@ -128,7 +128,7 @@ class BaseUrlDto {
   @IsString(BASE_URL_MESSAGE)
   baseUrl: string;
 
-  static readonly validator = compile(BaseUrlDto, { abortEarly: true });
+  static readonly validate = compile(BaseUrlDto, { abortEarly: true });
 }
 
 /** Exclave TCP port: `Number()` coercion quirks and all, then integer >= 1. */
@@ -138,7 +138,7 @@ class TcpPortDto {
   @CoerceNumber()
   value: number;
 
-  static readonly validator = compile(TcpPortDto, { abortEarly: true });
+  static readonly validate = compile(TcpPortDto, { abortEarly: true });
 }
 
 /** The three mTLS credentials must all be present, non-empty strings. */
@@ -155,7 +155,7 @@ class MtlsCredentialsDto {
   @IsString(MTLS_MESSAGE)
   serverCert: string;
 
-  static readonly validator = compile(MtlsCredentialsDto, { abortEarly: true });
+  static readonly validate = compile(MtlsCredentialsDto, { abortEarly: true });
 }
 
 /** Trimmed optional string: blank reads as absent, so the caller applies the default. */
@@ -165,15 +165,15 @@ class TrimmedStringDto {
   @IsString()
   value?: string;
 
-  static readonly validator = compile(TrimmedStringDto, { abortEarly: true });
+  static readonly validate = compile(TrimmedStringDto, { abortEarly: true });
 }
 
 /** Validated trimmed string for one candidate, or `undefined` when absent/blank. */
 function trimmedOrUndefined(
-  validator: CompiledValidator<{ value?: string }>,
+  validate: CompiledValidator<{ value?: string }>,
   raw: string | undefined,
 ): string | undefined {
-  const result = validator.validate({ value: raw });
+  const result = validate({ value: raw });
   return result.ok ? result.value.value : undefined;
 }
 
@@ -202,13 +202,13 @@ export function inspectServerCertsEnv(raw: string | undefined): ServerCertsEnvRe
 export function getConfig(input: ConfigInput = {}): Config {
   // Literal `process.env.MUZZLE_EMBED_*` member reads: build.sh inlines them
   // via `--env="MUZZLE_EMBED_*"`, so they must stay as written (see version.ts).
-  const baseUrlResult = BaseUrlDto.validator.validate({
+  const baseUrlResult = BaseUrlDto.validate({
     baseUrl: input.baseUrl ?? process.env.MUZZLE_EMBED_BASE_URL ?? process.env.BASE_URL,
   });
   if (!baseUrlResult.ok) throwFirstIssue(baseUrlResult);
   const baseUrl = baseUrlResult.value.baseUrl;
 
-  const tcpPortResult = TcpPortDto.validator.validate({
+  const tcpPortResult = TcpPortDto.validate({
     value:
       input.tcpPort ??
       process.env.MUZZLE_EMBED_EXCLAVE_TCP_PORT ??
@@ -238,7 +238,7 @@ export function getConfig(input: ConfigInput = {}): Config {
     process.env.SERVER_CERT ??
     serverCertsInput?.[0];
 
-  const mtlsResult = MtlsCredentialsDto.validator.validate({ clientCert, clientKey, serverCert });
+  const mtlsResult = MtlsCredentialsDto.validate({ clientCert, clientKey, serverCert });
   if (!mtlsResult.ok) throwFirstIssue(mtlsResult);
   // The validated values are narrowed to non-empty strings from here on.
   const creds = mtlsResult.value;
@@ -256,7 +256,7 @@ export function getConfig(input: ConfigInput = {}): Config {
   // client at an empty path.
   const execdSocketPath =
     input.execdSocketPath ??
-    trimmedOrUndefined(TrimmedStringDto.validator, process.env.MUZZLE_EXECD_SOCKET) ??
+    trimmedOrUndefined(TrimmedStringDto.validate, process.env.MUZZLE_EXECD_SOCKET) ??
     DEFAULT_EXECD_SOCKET_PATH;
 
   // Same literal-member-expression rule as the other embedded values: build.sh
@@ -272,7 +272,7 @@ export function getConfig(input: ConfigInput = {}): Config {
   // "not embedded" instead of pointing at `/opt/muzzle/agents//`.
   const exclaveId =
     trimmedOrUndefined(
-      TrimmedStringDto.validator,
+      TrimmedStringDto.validate,
       input.exclaveId ?? process.env.MUZZLE_EMBED_EXCLAVE_ID ?? process.env.EXCLAVE_ID ?? "",
     ) ?? "";
 

@@ -96,7 +96,7 @@ class AttestBinaryVersionDto {
   @IsString()
   binaryVersion?: string;
 
-  static readonly validator = compileDto(AttestBinaryVersionDto);
+  static readonly validate = compileDto(AttestBinaryVersionDto);
 }
 
 /** True for non-null, non-array objects: the posture frame is a plain JSON object. */
@@ -409,7 +409,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       // oversized value is reported and ignored (the previous one stays), and a
       // version older than this Hub only earns a soft badge in the console.
       // Mismatches must never break the handshake or the connection.
-      const attestedVersion = AttestBinaryVersionDto.validator.validate({
+      const attestedVersion = AttestBinaryVersionDto.validate({
         binaryVersion: attest.binaryVersion,
       });
       if (!attestedVersion.ok) {

@@ -156,8 +156,8 @@ function badRequest(issues: ValidationIssue[]): never {
   });
 }
 
-function parseSudoDto<T>(validator: CompiledValidator<T>, raw: unknown): T {
-  const result = validator.validate(raw);
+function parseSudoDto<T>(validate: CompiledValidator<T>, raw: unknown): T {
+  const result = validate(raw);
   if (!result.ok) badRequest(result.issues);
   return result.value;
 }
@@ -218,7 +218,7 @@ class SudoRequestParamsDto {
   @IsOptional()
   requestId?: string;
 
-  static readonly validator = compileDto(SudoRequestParamsDto);
+  static readonly validate = compileDto(SudoRequestParamsDto);
 }
 
 /** The `sudo.status` op params: one request id, scoped to the calling exclave. */
@@ -228,7 +228,7 @@ class SudoStatusParamsDto {
   @IsString(REQUEST_ID_MESSAGE)
   requestId: string;
 
-  static readonly validator = compileDto(SudoStatusParamsDto);
+  static readonly validate = compileDto(SudoStatusParamsDto);
 }
 
 /** The `sudo.report` op params: the audit half of the request lifecycle. */
@@ -272,7 +272,7 @@ class SudoReportParamsDto {
   @IsNullable()
   outputSha256: string | null;
 
-  static readonly validator = compileDto(SudoReportParamsDto);
+  static readonly validate = compileDto(SudoReportParamsDto);
 }
 
 /** The `PATCH /api/exclaves/:id/sudo` body: every field optional, `policy` gated to v1. */
@@ -285,7 +285,7 @@ class SudoPolicyPatchDto {
   @IsOptional()
   policy?: SudoPolicy;
 
-  static readonly validator = compileDto(SudoPolicyPatchDto);
+  static readonly validate = compileDto(SudoPolicyPatchDto);
 }
 
 /** The `POST .../sudo/revoke` body: `killInFlight` optional, default true. */
@@ -296,7 +296,7 @@ class SudoRevokeBodyDto {
   @Default(true)
   killInFlight: boolean;
 
-  static readonly validator = compileDto(SudoRevokeBodyDto);
+  static readonly validate = compileDto(SudoRevokeBodyDto);
 }
 
 // --- public API ---------------------------------------------------------------------
@@ -308,7 +308,7 @@ class SudoRevokeBodyDto {
  * `prepare` resolves the pair, the grant signs it as-is).
  */
 export function validateSudoRequestParams(params: unknown): SudoRequestParams {
-  const value = parseSudoDto(SudoRequestParamsDto.validator, params);
+  const value = parseSudoDto(SudoRequestParamsDto.validate, params);
   if (basename(value.execPath) !== value.command) {
     throw new SudoError(
       "bad_request",
@@ -321,12 +321,12 @@ export function validateSudoRequestParams(params: unknown): SudoRequestParams {
 
 /** Validates `sudo.status` params. */
 export function validateSudoStatusParams(params: unknown): SudoStatusParams {
-  return parseSudoDto(SudoStatusParamsDto.validator, params);
+  return parseSudoDto(SudoStatusParamsDto.validate, params);
 }
 
 /** Validates `sudo.report` params. */
 export function validateSudoReportParams(params: unknown): SudoReportParams {
-  return parseSudoDto(SudoReportParamsDto.validator, params);
+  return parseSudoDto(SudoReportParamsDto.validate, params);
 }
 
 /** The v1-gated `PATCH /api/exclaves/:id/sudo` body. */
@@ -341,7 +341,7 @@ export interface ValidatedPolicyPatch {
  * a named error instead of failing `IsEnum` (the TODO flow opens them).
  */
 export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
-  const patch = parseSudoDto(SudoPolicyPatchDto.validator, body);
+  const patch = parseSudoDto(SudoPolicyPatchDto.validate, body);
   if (patch.policy !== undefined && patch.policy !== "always") {
     throw new SudoError("bad_request", "Only policy 'always' is enabled in v1.", {
       reason: "policy_not_supported",
@@ -352,7 +352,7 @@ export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
 
 /** Validates the revoke body: `killInFlight` optional, default true. */
 export function validateRevokeBody(body: unknown): { killInFlight: boolean } {
-  return parseSudoDto(SudoRevokeBodyDto.validator, body);
+  return parseSudoDto(SudoRevokeBodyDto.validate, body);
 }
 
 const BEFORE_CURSOR_MESSAGE =
@@ -457,7 +457,7 @@ class SudoRequestsQueryDto {
   @IsBlankAsAbsent()
   exclaveId?: string;
 
-  static readonly validator = compileDto(SudoRequestsQueryDto);
+  static readonly validate = compileDto(SudoRequestsQueryDto);
 }
 
 /**
@@ -468,7 +468,7 @@ class SudoRequestsQueryDto {
  */
 export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
   const get = (name: string) => query.get(name) ?? undefined;
-  const result = SudoRequestsQueryDto.validator.validate({
+  const result = SudoRequestsQueryDto.validate({
     requestId: get("requestId"),
     status: get("status"),
     limit: get("limit"),

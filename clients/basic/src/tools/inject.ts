@@ -42,7 +42,7 @@ class InjectInputDto implements InjectInput {
   @IsOptional()
   cwd?: string;
 
-  static readonly validator = compile(InjectInputDto, {
+  static readonly validate = compile(InjectInputDto, {
     abortEarly: true,
     rootMessage: "arguments must be an object",
   });
@@ -113,7 +113,7 @@ export class InjectSecretTool extends Tool {
   };
 
   async execute(input: unknown) {
-    const validated = InjectInputDto.validator.validate(input);
+    const validated = InjectInputDto.validate(input);
     if (!validated.ok) throw new Error(validated.issues[0]?.message ?? "Invalid input.");
     const { key, env, command, args = [], cwd } = validated.value;
     // Presence only: the Hub owns the env-name policy, the field names and the

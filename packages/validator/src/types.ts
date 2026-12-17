@@ -55,6 +55,5 @@ export interface CompileOptions {
   unknownKeyMessage?: string | ((key: string) => string);
 }
 
-export interface CompiledValidator<T> {
-  validate(input: unknown): ValidationResult<T>;
-}
+/** A compiled DTO: call it with raw input to get the parsed value or the issues. */
+export type CompiledValidator<T> = (input: unknown) => ValidationResult<T>;

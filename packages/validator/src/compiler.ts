@@ -379,9 +379,5 @@ export function compile<T>(
   options: CompileOptions = {},
 ): CompiledValidator<T> {
   const plan = planFor(DtoClass);
-  return {
-    validate(input) {
-      return runPlan<T>(plan, input, options);
-    },
-  };
+  return (input) => runPlan<T>(plan, input, options);
 }

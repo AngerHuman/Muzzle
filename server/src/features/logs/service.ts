@@ -68,7 +68,7 @@ class OpLogsQueryDto {
   @IsBlankAsAbsent()
   method?: string;
 
-  static readonly validator = compileDto(OpLogsQueryDto);
+  static readonly validate = compileDto(OpLogsQueryDto);
 }
 
 /**
@@ -86,7 +86,7 @@ class OpLogsQueryDto {
 export function listOpLogsFromQuery(db: Database, url: URL): OpLogRecord[] {
   const params = url.searchParams;
   // `null` (absent param) maps to `undefined` so `@IsBlankAsAbsent` owns it.
-  const result = OpLogsQueryDto.validator.validate({
+  const result = OpLogsQueryDto.validate({
     status: params.get("status") ?? undefined,
     before: params.get("before") ?? undefined,
     limit: params.get("limit") ?? undefined,

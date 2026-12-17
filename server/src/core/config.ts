@@ -134,7 +134,7 @@ class GithubRepoDto {
   @IsString()
   repo?: string;
 
-  static readonly validator = compileDto(GithubRepoDto);
+  static readonly validate = compileDto(GithubRepoDto);
 }
 
 /** `https://host[:port][/api/v3]` API base (GHE carries a path); no trailing slash. */
@@ -147,12 +147,12 @@ class GithubApiBaseDto {
   @IsString()
   base?: string;
 
-  static readonly validator = compileDto(GithubApiBaseDto);
+  static readonly validate = compileDto(GithubApiBaseDto);
 }
 
 /** Validated `owner/repo` for one candidate env value, or `""` when absent/invalid. */
 function githubRepoEnv(envName: string, raw: string | undefined, fallback: string): string {
-  const result = GithubRepoDto.validator.validate({ repo: raw });
+  const result = GithubRepoDto.validate({ repo: raw });
   if (result.ok) return result.value.repo ?? fallback;
   if (raw !== undefined && raw.trim() !== "") {
     console.warn(
@@ -165,7 +165,7 @@ function githubRepoEnv(envName: string, raw: string | undefined, fallback: strin
 
 /** Validated API base for one candidate env value, or the fallback when absent/invalid. */
 function githubApiBaseEnv(envName: string, raw: string | undefined, fallback: string): string {
-  const result = GithubApiBaseDto.validator.validate({ base: raw });
+  const result = GithubApiBaseDto.validate({ base: raw });
   if (result.ok) return result.value.base ?? fallback;
   if (raw !== undefined && raw.trim() !== "") {
     console.warn(
@@ -194,7 +194,7 @@ class PositiveIntEnvDto {
   @IsString()
   value?: number;
 
-  static readonly validator = compileDto(PositiveIntEnvDto);
+  static readonly validate = compileDto(PositiveIntEnvDto);
 }
 
 /** Like PositiveIntEnvDto but allows 0 (ephemeral port, used by tests). */
@@ -207,25 +207,25 @@ class NonNegativeIntEnvDto {
   @IsString()
   value?: number;
 
-  static readonly validator = compileDto(NonNegativeIntEnvDto);
+  static readonly validate = compileDto(NonNegativeIntEnvDto);
 }
 
 function envInt(
-  validator: CompiledValidator<{ value?: number }>,
+  validate: CompiledValidator<{ value?: number }>,
   raw: string | undefined,
   fallback: number,
 ): number {
-  const result = validator.validate({ value: raw });
+  const result = validate({ value: raw });
   return result.ok && result.value.value !== undefined ? result.value.value : fallback;
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {
-  return envInt(PositiveIntEnvDto.validator, raw, fallback);
+  return envInt(PositiveIntEnvDto.validate, raw, fallback);
 }
 
 /** Like positiveInt but allows 0 (ephemeral port, used by tests). */
 function nonNegativeInt(raw: string | undefined, fallback: number): number {
-  return envInt(NonNegativeIntEnvDto.validator, raw, fallback);
+  return envInt(NonNegativeIntEnvDto.validate, raw, fallback);
 }
 
 /**
@@ -264,9 +264,9 @@ const DEFAULT_TIMEOUT_ENV = clampedIntDto(
 function clampedInt(
   raw: string | undefined,
   fallback: number,
-  validator: CompiledValidator<{ value?: number }>,
+  validate: CompiledValidator<{ value?: number }>,
 ): number {
-  return envInt(validator, raw, fallback);
+  return envInt(validate, raw, fallback);
 }
 
 /**
@@ -301,10 +301,10 @@ function algEnv(
   raw: string | undefined,
   algorithms: readonly string[],
   fallback: string,
-  validator: CompiledValidator<{ value?: string }>,
+  validate: CompiledValidator<{ value?: string }>,
   label: string,
 ): string {
-  const result = validator.validate({ value: raw });
+  const result = validate({ value: raw });
   // Absent/blank is a silent fallback (the DTO omits it); only a present but
   // unknown value reaches the checks and warns, naming variable, raw value and
   // fallback.
@@ -357,11 +357,11 @@ class TrimmedStringEnvDto {
   @IsString()
   value?: string;
 
-  static readonly validator = compileDto(TrimmedStringEnvDto);
+  static readonly validate = compileDto(TrimmedStringEnvDto);
 }
 
 function trimmedEnv(raw: string | undefined): string | undefined {
-  const result = TrimmedStringEnvDto.validator.validate({ value: raw });
+  const result = TrimmedStringEnvDto.validate({ value: raw });
   return result.ok ? result.value.value : undefined;
 }
 

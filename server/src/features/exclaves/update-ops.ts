@@ -50,7 +50,7 @@ class FetchParamsDto {
   @IsInt()
   length: number;
 
-  static readonly validator = compileDto(FetchParamsDto);
+  static readonly validate = compileDto(FetchParamsDto);
 }
 
 /** The errors this handler can raise; the shared texts cover the generic three. */
@@ -124,7 +124,7 @@ export function createExclaveUpdateOpsHandler(
 
         if (method !== "update.fetch") return sendOpErr(conn, opId, "unknown_op");
 
-        const parsed = FetchParamsDto.validator.validate(params);
+        const parsed = FetchParamsDto.validate(params);
         if (!parsed.ok) return sendOpErr(conn, opId, "bad_request");
 
         const artifact = artifactFileFor(db, exclaveId);

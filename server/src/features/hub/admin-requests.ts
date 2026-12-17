@@ -90,7 +90,7 @@ class ReqIdFrameDto {
   @IsOptional()
   reqId?: AdminReqId;
 
-  static readonly validator = compileDto(ReqIdFrameDto);
+  static readonly validate = compileDto(ReqIdFrameDto);
 }
 
 /**
@@ -114,14 +114,14 @@ class WatchFilterDto {
   @IsBlankAsAbsent()
   status?: OpLogStatus;
 
-  static readonly validator = compileDto(WatchFilterDto);
+  static readonly validate = compileDto(WatchFilterDto);
 }
 
 type ReadReqId = { ok: true; value?: AdminReqId } | { ok: false; message: string };
 
 /** The `reqId` half of a frame: a malformed id must never be echoed back. */
 function readReqId(payload: Record<string, unknown>): ReadReqId {
-  const result = ReqIdFrameDto.validator.validate(payload);
+  const result = ReqIdFrameDto.validate(payload);
   if (!result.ok) return { ok: false, message: result.issues[0]?.message ?? REQ_ID_MESSAGE };
   return { ok: true, value: result.value.reqId };
 }
@@ -146,7 +146,7 @@ export function parseAdminRequest(payload: Record<string, unknown>): ParsedAdmin
     const reqId = readReqId(payload);
     if (!reqId.ok) return badRequest("logs.watch", reqId.message);
 
-    const filter = WatchFilterDto.validator.validate(payload);
+    const filter = WatchFilterDto.validate(payload);
     if (!filter.ok) {
       return badRequest("logs.watch", filter.issues[0]?.message ?? EXCLAVE_ID_MESSAGE, reqId.value);
     }

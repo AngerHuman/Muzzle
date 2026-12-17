@@ -32,7 +32,7 @@ import {
   ValidateNested,
 } from "./index";
 
-const validateDto = <T>(Dto: new () => T, input: unknown) => compile(Dto).validate(input);
+const validateDto = <T>(Dto: new () => T, input: unknown) => compile(Dto)(input);
 
 const ok = (Dto: new () => unknown, input: unknown): void =>
   expect(validateDto(Dto, input).ok).toBe(true);
@@ -303,16 +303,16 @@ describe("collections", () => {
       @Type(() => Child)
       strictChild: Child;
     }
-    const empty = compile(Dto, { partial: true }).validate({});
+    const empty = compile(Dto, { partial: true })({});
     expect(empty.ok).toBe(true);
     if (empty.ok) expect("count" in empty.value).toBe(false);
 
     // the nested DTO inherits partial: a missing `b` is fine
-    expect(compile(Dto, { partial: true }).validate({ child: { a: "x" } }).ok).toBe(true);
+    expect(compile(Dto, { partial: true })({ child: { a: "x" } }).ok).toBe(true);
     // strict nested DTOs are fully validated even in a partial parent
-    expect(compile(Dto, { partial: true }).validate({ strictChild: { a: "x" } }).ok).toBe(false);
+    expect(compile(Dto, { partial: true })({ strictChild: { a: "x" } }).ok).toBe(false);
     // full mode still requires the parent and the nested fields
-    expect(compile(Dto).validate({ child: { a: "x" } }).ok).toBe(false);
+    expect(compile(Dto)({ child: { a: "x" } }).ok).toBe(false);
   });
 
   test("stacked decorators compose without a wrapper", () => {

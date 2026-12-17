@@ -16,7 +16,7 @@ class ListPagingDto {
   @IsOptional()
   offset?: number;
 
-  static readonly validator = compile(ListPagingDto);
+  static readonly validate = compile(ListPagingDto);
 }
 
 /**
@@ -43,7 +43,7 @@ export class ListSecretsTool extends Tool {
   };
 
   async execute(input?: unknown) {
-    const result = ListPagingDto.validator.validate(input ?? {});
+    const result = ListPagingDto.validate(input ?? {});
     const paging = result.ok ? result.value : {};
     return await this.api.list({
       limit: paging.limit,

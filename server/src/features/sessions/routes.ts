@@ -23,7 +23,7 @@ class SessionsQueryDto {
   @IsOptional()
   active?: boolean;
 
-  static readonly validator = compileDto(SessionsQueryDto);
+  static readonly validate = compileDto(SessionsQueryDto);
 }
 
 export interface SessionRouteDeps {
@@ -46,7 +46,7 @@ function sessionsFromQuery(db: Database, url: URL) {
   const exclaveId =
     url.searchParams.get("exclaveId") ?? url.searchParams.get("enclaveId") ?? undefined;
   const params = url.searchParams;
-  const result = SessionsQueryDto.validator.validate({
+  const result = SessionsQueryDto.validate({
     limit: params.get("limit") ?? undefined,
     active: params.get("active") ?? undefined,
   });

@@ -21,7 +21,7 @@ class PairingCodeBodyDto {
   @IsString("Pairing code is required.")
   code: string;
 
-  static readonly validator = compileDto(PairingCodeBodyDto);
+  static readonly validate = compileDto(PairingCodeBodyDto);
 }
 
 class PasswordBodyDto {
@@ -29,7 +29,7 @@ class PasswordBodyDto {
   @IsString("Password is required.")
   password: string;
 
-  static readonly validator = compileDto(PasswordBodyDto);
+  static readonly validate = compileDto(PasswordBodyDto);
 }
 
 /** Longer passwords are not hashed at all — the 401 is immediate. */
@@ -40,10 +40,10 @@ const MAX_PASSWORD_CHARS = 512;
  * 422 the REST resources answer: the caller has not selected a resource yet.
  */
 function readCredentialBody<T>(
-  validator: CompiledValidator<T>,
+  validate: CompiledValidator<T>,
   body: Record<string, unknown>,
 ): T | Response {
-  const result = validator.validate(body);
+  const result = validate(body);
   if (result.ok) return result.value;
   return errorJson(result.issues[0]?.message ?? "Invalid request body.", 400);
 }
@@ -146,7 +146,7 @@ async function redeemPairingCode(
   }
 
   const body = await readJsonObject(req);
-  const parsed = readCredentialBody(PairingCodeBodyDto.validator, body);
+  const parsed = readCredentialBody(PairingCodeBodyDto.validate, body);
   if (parsed instanceof Response) return parsed;
 
   const code = normalizePairingCode(parsed.code);
@@ -179,7 +179,7 @@ async function login(req: Request, ip: string, auth: Auth): Promise<Response> {
   }
 
   const body = await readJsonObject(req);
-  const parsed = readCredentialBody(PasswordBodyDto.validator, body);
+  const parsed = readCredentialBody(PasswordBodyDto.validate, body);
   if (parsed instanceof Response) return parsed;
 
   const candidate = parsed.password;

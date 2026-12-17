@@ -33,7 +33,7 @@ class ProductVersionDto {
   @IsString(SEMVER_MESSAGE)
   version: string;
 
-  static readonly validator = compileDto(ProductVersionDto);
+  static readonly validate = compileDto(ProductVersionDto);
 }
 
 /**
@@ -53,7 +53,7 @@ class BuildCommitDto {
   @IsString()
   commit?: string;
 
-  static readonly validator = compileDto(BuildCommitDto);
+  static readonly validate = compileDto(BuildCommitDto);
 }
 
 /** Absolute path of the repository-root `version.txt`, resolved from this module. */
@@ -61,7 +61,7 @@ export const PRODUCT_VERSION_FILE = fileURLToPath(new URL("../../../version.txt"
 
 /** Validates one `version.txt` line; `source` only names the file in the error. */
 export function parseProductVersion(raw: string, source = "version.txt"): string {
-  const result = ProductVersionDto.validator.validate({ version: raw });
+  const result = ProductVersionDto.validate({ version: raw });
   if (!result.ok) {
     throw new Error(
       `${source}: ${result.issues[0]?.message ?? SEMVER_MESSAGE}, got ${JSON.stringify(raw)}`,
@@ -83,7 +83,7 @@ export const PRODUCT_VERSION = readProductVersion();
  * build arg). `dev` when the server runs from a working tree.
  */
 export function buildCommit(env: Record<string, string | undefined> = process.env): string {
-  const result = BuildCommitDto.validator.validate({ commit: env.MUZZLE_COMMIT });
+  const result = BuildCommitDto.validate({ commit: env.MUZZLE_COMMIT });
   return result.ok ? (result.value.commit ?? "dev") : "dev";
 }
 

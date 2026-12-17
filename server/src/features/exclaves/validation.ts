@@ -46,11 +46,11 @@ class BuildInputDto {
   @IsEnum(BUILD_TARGETS, "Choose a supported build target.")
   target: BuildTarget;
 
-  static readonly validator = compileDto(BuildInputDto);
+  static readonly validate = compileDto(BuildInputDto);
 }
 
 export function validateBuildInput(body: Record<string, unknown>): ValidatedBuildInput {
-  const dto = parseDto(BuildInputDto.validator, body);
+  const dto = parseDto(BuildInputDto.validate, body);
   return {
     name: dto.name,
     baseUrl: normalizeBaseUrl(dto.baseUrl, dto.port),

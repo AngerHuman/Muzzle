@@ -133,7 +133,7 @@ class UpdatePostureDto {
   @IsOptional()
   binarySha256?: string;
 
-  static readonly validator = compileDto(UpdatePostureDto);
+  static readonly validate = compileDto(UpdatePostureDto);
 }
 
 function updateStateOf(row: ExclaveRow): ExclaveUpdateState {
@@ -147,7 +147,7 @@ function updateStateOf(row: ExclaveRow): ExclaveUpdateState {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
   const source = parsed as Record<string, unknown>;
-  const picked = UpdatePostureDto.validator.validate({
+  const picked = UpdatePostureDto.validate({
     stagedVersion: source.stagedVersion,
     updateStatus: source.updateStatus,
     updateError: source.updateError,

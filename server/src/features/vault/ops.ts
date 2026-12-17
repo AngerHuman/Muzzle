@@ -210,7 +210,7 @@ class ListParamsDto {
   @IsOptional()
   offset?: number;
 
-  static readonly validator = compileDto(ListParamsDto);
+  static readonly validate = compileDto(ListParamsDto);
 }
 
 /**
@@ -227,7 +227,7 @@ class SecretParamsDto {
   @IsOptional()
   field?: string;
 
-  static readonly validator = compileDto(SecretParamsDto);
+  static readonly validate = compileDto(SecretParamsDto);
 }
 
 const isUnpadded = (value: unknown): boolean => typeof value === "string" && value.trim() === value;
@@ -280,7 +280,7 @@ class InjectParamsDto {
   @IsOptional()
   args?: string[];
 
-  static readonly validator = compileDto(InjectParamsDto);
+  static readonly validate = compileDto(InjectParamsDto);
 }
 
 async function opSecretsList(
@@ -288,7 +288,7 @@ async function opSecretsList(
   ctx: OpContext,
   config: ServerConfig,
 ): Promise<OpOutcome> {
-  const params = ListParamsDto.validator.validate(ctx.params);
+  const params = ListParamsDto.validate(ctx.params);
   if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   return sendOpOk(
     ctx.conn,
@@ -298,7 +298,7 @@ async function opSecretsList(
 }
 
 async function opSecretsGet(db: Database, ctx: OpContext): Promise<OpOutcome> {
-  const params = SecretParamsDto.validator.validate(ctx.params);
+  const params = SecretParamsDto.validate(ctx.params);
   if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   const { key, field } = params.value;
   const revealed = await revealFromVault(
@@ -319,7 +319,7 @@ async function opSecretsInject(
   ctx: OpContext,
   config: ServerConfig,
 ): Promise<OpOutcome> {
-  const params = InjectParamsDto.validator.validate(ctx.params);
+  const params = InjectParamsDto.validate(ctx.params);
   if (!params.ok) return sendOpErr(ctx.conn, ctx.opId, "bad_request");
   // `args` is validated but not forwarded: the hub gates on the command, the
   // exclave builds the argv.

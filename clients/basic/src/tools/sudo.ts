@@ -137,7 +137,7 @@ class SudoExecInputDto implements SudoExecInput {
   @IsOptional()
   timeoutMs?: number;
 
-  static readonly validator = compile(SudoExecInputDto, {
+  static readonly validate = compile(SudoExecInputDto, {
     abortEarly: true,
     rootMessage: "arguments must be an object",
   });
@@ -181,7 +181,7 @@ function grantJti(grant: SudoGrantEnvelope): string {
  * can approve anything, and there is no profile to steer.
  */
 function validateInput(input: unknown): SudoExecInput {
-  const result = SudoExecInputDto.validator.validate(input);
+  const result = SudoExecInputDto.validate(input);
   if (!result.ok) throw badRequest(result.issues[0]?.message ?? "Invalid input.");
   return result.value;
 }
