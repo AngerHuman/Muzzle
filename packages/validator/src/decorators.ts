@@ -493,7 +493,7 @@ export function ValidateNested(opts?: ValidateNestedOptions | string): MuzzleFie
 export interface ArrayOfOptions extends ValidationOptions {
   maxSize?: number;
   maxSizeMessage?: MessageText;
-  nonObjectMessage?: string;
+  nonObjectMessage?: MessageText;
   itemTrim?: boolean;
   itemNonEmpty?: boolean;
   itemMinLength?: number;
