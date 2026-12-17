@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.3.1](https://github.com/AngerHuman/Muzzle/compare/v0.3.0...v0.3.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **validator:** allow function-form nonObjectMessage in IsArrayOf ([5b626dd](https://github.com/AngerHuman/Muzzle/commit/5b626dd837b91a57ce6768b00913c3f1d0941e48))
+* **validator:** allow function-form nonObjectMessage in IsArrayOf ([2c9c023](https://github.com/AngerHuman/Muzzle/commit/2c9c023ffaf2b85de24859462904d8e2e1433d42))
+
 ## [0.3.0](https://github.com/AngerHuman/Muzzle/compare/v0.2.0...v0.3.0) (2026-12-17)
 
 
