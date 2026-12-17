@@ -12,8 +12,133 @@ import { SUDO_REQUEST_LIMITS } from "@muzzle/protocol/sudo";
  * frame shape, the byte caps and the error vocabulary cannot drift.
  */
 
-/** Advertised by `probe`; bump on any incompatible frame change. */
-export const EXECD_PROTOCOL_VERSION = "2.0.0";
+// --- execd's own SemVer and allowed-range -----------------------------------------
+//
+// `muzzle-execd` carries its OWN SemVer (clients/execd/version.txt, embedded
+// at build time, printed by `--version` and advertised by `probe.version`).
+// There is no protocol-version negotiation anymore: the wire contract evolves
+// in lockstep with the binary, and version skew is handled by the operator
+// (upgrade the host), not by a capability handshake.
+
+/** The default `execdVersionAllowed` posture value: every version is allowed. */
+export const DEFAULT_EXECD_VERSION_ALLOWED = "*";
+
+/**
+ * One execd SemVer, with an optional leading `v` (operator convenience in
+ * ranges; `--version` prints the bare form). Capture groups split core,
+ * pre-release and build metadata.
+ */
+export const EXECD_VERSION_RE =
+  /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * The allowed-range syntax: `*`, `^MAJOR.MINOR.PATCH` or an exact SemVer —
+ * the optional `v` may come before or after the `^` (`v2.1.0`, `^2.1.0`, `^v2.1.0`).
+ */
+export const EXECD_VERSION_RANGE_RE =
+  /^(?:\*|\^?v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+
+/** Parsed SemVer parts; build metadata never takes part in precedence. */
+export interface SemVerParts {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+/** Parses one execd version (`2.1.0`, `v2.1.0-rc.1`); `null` for anything else. */
+export function parseSemVer(text: string): SemVerParts | null {
+  const match = EXECD_VERSION_RE.exec(text.trim());
+  if (match === null) return null;
+  return {
+    major: Number(match[1]?.split(".")[0]),
+    minor: Number(match[1]?.split(".")[1]),
+    patch: Number(match[1]?.split(".")[2]),
+    prerelease: match[2] === undefined ? [] : match[2].split("."),
+  };
+}
+
+/**
+ * Orders two SemVer strings (optional `v` prefix allowed): negative when `a`
+ * precedes `b`, positive when it follows, `0` when equal; `null` when either
+ * side is not a SemVer. Pre-release ranks below its release (`2.1.0-rc.1 <
+ * 2.1.0`), build metadata is ignored (SemVer 2.0.0 §10–11).
+ */
+export function compareSemVer(a: string, b: string): number | null {
+  const left = parseSemVer(a);
+  const right = parseSemVer(b);
+  if (left === null || right === null) return null;
+  if (left.major !== right.major) return left.major < right.major ? -1 : 1;
+  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1;
+  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1;
+  if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0;
+  if (left.prerelease.length === 0) return 1;
+  if (right.prerelease.length === 0) return -1;
+  const length = Math.max(left.prerelease.length, right.prerelease.length);
+  for (let index = 0; index < length; index += 1) {
+    const leftPart = left.prerelease[index];
+    const rightPart = right.prerelease[index];
+    if (leftPart === undefined) return -1;
+    if (rightPart === undefined) return 1;
+    if (leftPart === rightPart) continue;
+    const leftNumeric = /^\d+$/.test(leftPart);
+    const rightNumeric = /^\d+$/.test(rightPart);
+    if (leftNumeric && rightNumeric) return Number(leftPart) < Number(rightPart) ? -1 : 1;
+    if (leftNumeric) return -1;
+    if (rightNumeric) return 1;
+    return leftPart < rightPart ? -1 : 1;
+  }
+  return 0;
+}
+
+/** One parsed `execdVersionAllowed` range. */
+export type ExecdVersionRange =
+  | { kind: "any" }
+  | { kind: "caret"; min: SemVerParts }
+  | { kind: "exact"; version: SemVerParts };
+
+/**
+ * Parses an allowed range: `*` (anything), `^X.Y.Z` (same major, at least the
+ * given version) or an exact `X.Y.Z`. `null` when the string is none of those.
+ */
+export function parseExecdVersionRange(range: string): ExecdVersionRange | null {
+  const trimmed = range.trim();
+  if (!EXECD_VERSION_RANGE_RE.test(trimmed)) return null;
+  if (trimmed === "*") return { kind: "any" };
+  const caret = trimmed.includes("^");
+  const version = parseSemVer(trimmed.replace("^", ""));
+  if (version === null) return null;
+  return caret ? { kind: "caret", min: version } : { kind: "exact", version };
+}
+
+/**
+ * Whether an installed execd `version` satisfies the allowed `range`.
+ * `*` blocks nothing — not even an unparseable version. Any other range
+ * requires a parseable installed version: `^X.Y.Z` admits the same major at
+ * or above `X.Y.Z`, an exact range admits only that version.
+ */
+/** Renders parsed parts back to a comparable SemVer string. */
+function semVerString(parts: SemVerParts): string {
+  const core = `${parts.major}.${parts.minor}.${parts.patch}`;
+  return parts.prerelease.length > 0 ? `${core}-${parts.prerelease.join(".")}` : core;
+}
+
+export function execdVersionSatisfies(version: string, range: string): boolean {
+  const parsedRange = parseExecdVersionRange(range);
+  if (parsedRange === null) return false;
+  if (parsedRange.kind === "any") return true;
+  const parsed = parseSemVer(version);
+  if (parsed === null) return false;
+  if (parsedRange.kind === "exact") {
+    return compareSemVer(semVerString(parsed), semVerString(parsedRange.version)) === 0;
+  }
+  // `^X.Y.Z`: same major and at least X.Y.Z (a pre-release of a higher core
+  // version still counts, per plain SemVer precedence within the major).
+  return (
+    parsed.major === parsedRange.min.major &&
+    (compareSemVer(semVerString(parsed), semVerString(parsedRange.min)) ?? -1) >= 0
+  );
+}
 
 /**
  * The default Unix domain socket of a host-wide `muzzle-execd` (the systemd

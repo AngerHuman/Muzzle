@@ -29,6 +29,7 @@ export type {
   BuildExclaveInput,
   BuildExclaveResponse,
   ExclaveStatus,
+  ExecdLatestResponse,
   LoginResponse,
   SecretFreshness,
   SecretOrigin,
@@ -42,6 +43,14 @@ export type {
   SudoSigningKeysResponse,
 } from "@muzzle/protocol/admin";
 export { isSudoRequestsResponse } from "@muzzle/protocol/admin";
+// The execd's own SemVer helpers (pure): the console compares the attested
+// executor version with the latest public release and the allowed range.
+export {
+  compareSemVer,
+  DEFAULT_EXECD_VERSION_ALLOWED,
+  execdVersionSatisfies,
+  parseSemVer,
+} from "@muzzle/protocol/execd";
 // The sudo gate contract itself lives in `@muzzle/protocol/sudo` (the same
 // pure-data module the server, the clients and the tests read); the web console
 // re-exports it so pages import one module for every wire shape.

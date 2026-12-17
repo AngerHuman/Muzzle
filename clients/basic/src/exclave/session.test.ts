@@ -1014,6 +1014,7 @@ describe("TcpApi over the exclave session", () => {
         serverCerts: [SERVER_CERT.certPem],
         exclaveId: "ex_test",
         execdSocketPath: "/run/muzzle/exec.sock",
+        execdVersionAllowed: "*",
         version: "0.2.0",
       },
       session,

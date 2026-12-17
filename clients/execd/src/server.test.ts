@@ -14,6 +14,7 @@ import type { AuditEntry } from "./audit";
 import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
 import { RunnerError } from "./runner";
 import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
+import { EXECD_VERSION } from "./version";
 
 /**
  * The UDS server is tested against a stub executor: peer credentials, frame
@@ -210,7 +211,7 @@ describe("execd UDS server", () => {
       ok: true,
       result: {
         available: true,
-        version: "2.0.0",
+        version: EXECD_VERSION,
         hostId: "host_test_0001",
         pinnedGrantKids: [],
         callerUid: uid,
@@ -742,7 +743,7 @@ describe("execd UDS server", () => {
     currentHost = hostState({ allowedUids: [uid + 4242, uid] });
     const admitted = await open(socketPath);
     const probe = await request(admitted, { id: 2, op: "probe", params: {} });
-    expect(probe.frame).toMatchObject({ id: 2, ok: true, result: { version: "2.0.0" } });
+    expect(probe.frame).toMatchObject({ id: 2, ok: true, result: { version: EXECD_VERSION } });
     admitted.destroy();
   });
 

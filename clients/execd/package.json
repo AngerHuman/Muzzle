@@ -6,6 +6,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@muzzle/protocol": "workspace:*"
+    "@muzzle/protocol": "workspace:*",
+    "@muzzle/validator": "workspace:*"
   }
 }
