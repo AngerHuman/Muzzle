@@ -7,10 +7,12 @@ import type {
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
 import { SUDO_REQUEST_STATUSES, SUDO_REVOKE_REASONS } from "@muzzle/protocol/sudo";
+import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
 import type { ErrorMessage } from "@muzzle/wire";
 import { encodeWireMessage, HEADER_BYTES, MAX_OP_ID, MESSAGE_TYPE, Op } from "@muzzle/wire";
 import type { Config } from "../config";
 import type { ExclaveEvent, ExclaveOpAnswer, ExclaveSession } from "../exclave/session";
+import { parseUpdateChunk, parseUpdateManifest } from "../update/validate";
 import {
   Api,
   ApiTransportError,
@@ -19,6 +21,7 @@ import {
   type SecretListPaging,
   type SecretSummary,
   type SecretSummaryList,
+  type UpdateTransport,
 } from ".";
 
 /**
@@ -46,7 +49,10 @@ export interface TcpApiOptions {
   timeoutMs?: number;
 }
 
-export class TcpApi extends Api {
+/** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
+const UPDATE_FETCH_TIMEOUT_MS = 30_000;
+
+export class TcpApi extends Api implements UpdateTransport {
   private nextOpId = 1;
   private readonly pending = new Map<number, PendingOp>();
   /** Waiters registered by `waitForReady`, driven by the single state listener. */
@@ -182,6 +188,24 @@ export class TcpApi extends Api {
     await this.request("sudo.report", { ...params });
   }
 
+  // --- self-update ---------------------------------------------------------------
+
+  async checkUpdate(): Promise<UpdateManifest | null> {
+    const result = await this.request("update.check", {});
+    return parseUpdateManifest(result);
+  }
+
+  async fetchUpdateChunk(offset: number, length: number): Promise<UpdateChunk> {
+    const result = await this.request(
+      "update.fetch",
+      { offset, length },
+      {
+        timeoutMs: UPDATE_FETCH_TIMEOUT_MS,
+      },
+    );
+    return parseUpdateChunk(result, { offset, length });
+  }
+
   async waitForReady(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     const state = this.session.state();
     if (state === "ready") return true;
@@ -218,8 +242,9 @@ export class TcpApi extends Api {
   private request(
     method: string,
     params: Record<string, unknown>,
-    options?: { idempotencyKey?: string },
+    options?: { idempotencyKey?: string; timeoutMs?: number },
   ): Promise<Record<string, unknown>> {
+    const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
     const state = this.session.state();
     if (state !== "ready") {
       return Promise.reject(new ApiTransportError(`muzzle: exclave session down (state=${state})`));
@@ -246,7 +271,7 @@ export class TcpApi extends Api {
       opId,
       method,
       params,
-      deadlineMs: this.timeoutMs,
+      deadlineMs: timeoutMs,
       ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     });
     // Encode once here: the wire bytes prove the op is schema-valid before it
@@ -274,8 +299,8 @@ export class TcpApi extends Api {
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(opId);
-        reject(new ApiTransportError(`muzzle: op ${method} timed out after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
+        reject(new ApiTransportError(`muzzle: op ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       timer.unref?.();
 
       this.pending.set(opId, { resolve, reject, timer });

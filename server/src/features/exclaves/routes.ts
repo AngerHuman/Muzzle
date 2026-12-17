@@ -24,6 +24,13 @@ import {
 } from "./service";
 import type { BuildExclaveResponse, ExclaveRecord, PresenceSource } from "./types";
 import { SHA256_HEX_LENGTH, SHA256_HEX_RE } from "./types";
+import {
+  type ExclaveUpdateDeps,
+  releaseInfo,
+  rollbackExclave,
+  updateAllExclaves,
+  updateExclave,
+} from "./update";
 import { validateBuildInput } from "./validation";
 
 /** The parts of the WS hub the exclaves feature is allowed to use. */
@@ -36,6 +43,8 @@ export interface ExclaveRuntime extends PresenceSource {
   exclaveDeleted(exclaveId: string): void;
   /** Build completed: announce the new row (`exclave.created`). */
   exclaveCreated(record: ExclaveRecord): void;
+  /** An existing row changed (release recorded, rollback): announce `exclave.updated`. */
+  exclaveUpdated(record: ExclaveRecord): void;
 }
 
 export interface ExclaveRouteDeps {
@@ -112,6 +121,49 @@ export function registerExclaveRoutes(router: Router, deps: ExclaveRouteDeps): v
     POST: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       return buildExclave(req, deps);
+    },
+  });
+
+  // Self-update (`docs/design/self-update.md`): rebuild one exclave, rebuild the
+  // fleet, or put one row back on its previous release. Static `/update-all`
+  // wins over `/:id/update` because the router sorts param-less paths first.
+  router.add("/api/exclaves/update-all", {
+    POST: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      return json(await updateAllExclaves(updateDeps(deps)));
+    },
+  });
+
+  router.add("/api/exclaves/:id/update", {
+    POST: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      return json(await updateExclave(updateDeps(deps), decodeParam(ctx.params.id)));
+    },
+  });
+
+  router.add("/api/exclaves/:id/rollback", {
+    POST: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      const id = decodeParam(ctx.params.id);
+      // Downgrade is never implicit: a rollback reinstalls a lower version on
+      // hosts that already updated, so the operator has to say so.
+      const body = await readJsonObject(req);
+      if (body.allowDowngrade !== true) {
+        return errorJson(
+          'A rollback reinstalls an older version; send {"allowDowngrade":true} to confirm.',
+          400,
+        );
+      }
+      return json(await rollbackExclave(updateDeps(deps), id));
+    },
+  });
+
+  router.add("/api/exclaves/:id/release", {
+    GET: async (req, ctx) => {
+      await requireAdmin(req, deps.auth, ctx.ip);
+      const release = releaseInfo(deps.db, decodeParam(ctx.params.id));
+      if (!release) return errorJson("Exclave not found.", 404);
+      return json(release);
     },
   });
 
@@ -289,4 +341,29 @@ async function deleteExclave(id: string, deps: ExclaveRouteDeps): Promise<void> 
   if (!deleteExclaveRow(deps.db, id)) throw new HttpError(404, "Exclave not found.");
   deps.runtime.exclaveDeleted(id);
   if (row.artifact_path) removeIfPresent(row.artifact_path);
+  // The rollback target is a whole artifact of its own: deleting the row must
+  // not leave tens of MiB behind with nothing pointing at them.
+  if (row.previous_artifact_path && row.previous_artifact_path !== row.artifact_path) {
+    removeIfPresent(row.previous_artifact_path);
+  }
+}
+
+/**
+ * The self-update half of these routes, built from the deps this feature
+ * already has. `announce` reuses the hub's existing `exclave.updated` event, so
+ * a release change reaches the console the same way a sudo toggle does.
+ */
+function updateDeps(deps: ExclaveRouteDeps): ExclaveUpdateDeps {
+  return {
+    config: deps.config,
+    db: deps.db,
+    buildQueue: deps.buildQueue,
+    serverCertificate: deps.serverCertificate,
+    exclaveTcpPort: deps.exclaveTcpPort,
+    presence: deps.runtime,
+    announce: (record) => deps.runtime.exclaveUpdated(record),
+    ...(deps.sourceCredentialNames === undefined
+      ? {}
+      : { sourceCredentialNames: deps.sourceCredentialNames }),
+  };
 }

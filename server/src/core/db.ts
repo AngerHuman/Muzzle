@@ -165,7 +165,32 @@ CREATE TABLE IF NOT EXISTS exclaves (
   sudo_enabled INTEGER NOT NULL DEFAULT 0 CHECK (sudo_enabled IN (0,1)),
   sudo_policy TEXT NOT NULL DEFAULT 'always' CHECK (sudo_policy IN ('always','approve','lease')),
   sudo_allowed_bins TEXT NOT NULL DEFAULT '[]',
-  sudo_lease_expires_at TEXT
+  sudo_lease_expires_at TEXT,
+
+  -- Self-update (docs/design/self-update.md). \`artifact_path\`/\`artifact_size\`
+  -- above stay the downloadable artifact; these describe it. A row whose
+  -- \`artifact_version\` is NULL predates release metadata, so it is never
+  -- offered by update.check — the Hub cannot label a binary it did not build.
+  artifact_version TEXT,
+  artifact_sha256 TEXT,
+  -- The client certificate the offered artifact carries (its own identity).
+  artifact_cert_fingerprint TEXT,
+  -- Set by an operator rollback so an exclave accepts a lower version once.
+  artifact_allow_downgrade INTEGER NOT NULL DEFAULT 0 CHECK (artifact_allow_downgrade IN (0,1)),
+  -- One step back: the artifact offered before the last update.
+  previous_artifact_path TEXT,
+  previous_artifact_version TEXT,
+  previous_artifact_sha256 TEXT,
+  previous_artifact_size INTEGER NOT NULL DEFAULT 0,
+  previous_artifact_cert_fingerprint TEXT,
+  -- Dual fingerprint. \`cert_fingerprint\` above is the current identity and is
+  -- always accepted; \`next_cert_fingerprint\` is accepted and promoted to
+  -- current by its first successful handshake; \`previous_cert_fingerprint\`
+  -- stays accepted until \`previous_cert_expires_at\`, so rolling back to the
+  -- .prev binary on a host still connects.
+  next_cert_fingerprint TEXT,
+  previous_cert_fingerprint TEXT,
+  previous_cert_expires_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -568,6 +593,60 @@ function migrateExclavesBinaryVersionColumn(db: Database): void {
   }
 }
 
+/**
+ * Self-update columns (`docs/design/self-update.md`) for databases created
+ * before they existed. Every column is nullable or has a default that reads as
+ * "no release metadata", so a pre-existing row keeps working unchanged: it is
+ * simply never offered by `update.check` until its next build records a
+ * version, and its single `cert_fingerprint` keeps being the only identity.
+ *
+ * One ALTER per column, inside one transaction: an interrupted migration
+ * either lands whole or not at all, and a half-upgraded `exclaves` table would
+ * make every handshake answer 4401.
+ */
+function migrateExclavesUpdateColumns(db: Database): void {
+  if (!tableNames(db).has("exclaves")) return;
+  const cols = columnNames(db, "exclaves");
+  const additions: Array<[string, string]> = [
+    ["artifact_version", "ALTER TABLE exclaves ADD COLUMN artifact_version TEXT;"],
+    ["artifact_sha256", "ALTER TABLE exclaves ADD COLUMN artifact_sha256 TEXT;"],
+    [
+      "artifact_cert_fingerprint",
+      "ALTER TABLE exclaves ADD COLUMN artifact_cert_fingerprint TEXT;",
+    ],
+    [
+      "artifact_allow_downgrade",
+      "ALTER TABLE exclaves ADD COLUMN artifact_allow_downgrade INTEGER NOT NULL DEFAULT 0 " +
+        "CHECK (artifact_allow_downgrade IN (0,1));",
+    ],
+    ["previous_artifact_path", "ALTER TABLE exclaves ADD COLUMN previous_artifact_path TEXT;"],
+    [
+      "previous_artifact_version",
+      "ALTER TABLE exclaves ADD COLUMN previous_artifact_version TEXT;",
+    ],
+    ["previous_artifact_sha256", "ALTER TABLE exclaves ADD COLUMN previous_artifact_sha256 TEXT;"],
+    [
+      "previous_artifact_size",
+      "ALTER TABLE exclaves ADD COLUMN previous_artifact_size INTEGER NOT NULL DEFAULT 0;",
+    ],
+    [
+      "previous_artifact_cert_fingerprint",
+      "ALTER TABLE exclaves ADD COLUMN previous_artifact_cert_fingerprint TEXT;",
+    ],
+    ["next_cert_fingerprint", "ALTER TABLE exclaves ADD COLUMN next_cert_fingerprint TEXT;"],
+    [
+      "previous_cert_fingerprint",
+      "ALTER TABLE exclaves ADD COLUMN previous_cert_fingerprint TEXT;",
+    ],
+    ["previous_cert_expires_at", "ALTER TABLE exclaves ADD COLUMN previous_cert_expires_at TEXT;"],
+  ];
+  const missing = additions.filter(([name]) => !cols.has(name));
+  if (missing.length === 0) return;
+  db.transaction(() => {
+    for (const [, statement] of missing) db.exec(statement);
+  })();
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -582,6 +661,7 @@ export function openDatabase(path: string): Database {
   migrateExclavesPostureColumns(db);
   migrateExclavesSudoColumns(db);
   migrateExclavesBinaryVersionColumn(db);
+  migrateExclavesUpdateColumns(db);
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);

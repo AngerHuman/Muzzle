@@ -6,6 +6,7 @@ import { useAdminLive } from "../shared/admin-live";
 import {
   type AdminEvent,
   deriveExclavePresence,
+  deriveUpdateView,
   type ExclaveRecord,
   type ExclaveSession,
   getTargetLabel,
@@ -15,6 +16,7 @@ import {
 import { Button } from "./Button";
 import { SudoGateSection } from "./SudoGateSection";
 import { DialogShell } from "./Ui";
+import { UpdateBadge } from "./UpdateBadge";
 
 interface Props {
   /** The live record; the page keeps it current from the shared hub state. */
@@ -25,6 +27,11 @@ interface Props {
   onDownload: (exclave: ExclaveRecord) => void;
   downloading: boolean;
   onDelete: (exclave: ExclaveRecord) => void;
+  /** Surface for the self-update actions; the page owns the toast. */
+  onUpdate: (exclave: ExclaveRecord) => Promise<void>;
+  onRollback: (exclave: ExclaveRecord) => Promise<void>;
+  /** True while that exclave's rebuild is running. */
+  updating: boolean;
 }
 
 const PRESENCE_LABELS: Record<string, string> = {
@@ -70,11 +77,18 @@ export function ExclaveDetailDialog({
   onDownload,
   downloading,
   onDelete,
+  onUpdate,
+  onRollback,
+  updating,
 }: Props) {
   const { subscribe } = useAdminLive();
   const exclaveId = exclave?.id ?? null;
   const [sessions, setSessions] = useState<ExclaveSession[] | null>(null);
   const [sessionsError, setSessionsError] = useState<string | null>(null);
+  // Self-update actions: a rollback reinstalls an older version, so it asks
+  // once more before it runs (the REST call always sends `allowDowngrade`).
+  const [rollbackArmed, setRollbackArmed] = useState(false);
+  const [actionPending, setActionPending] = useState<"update" | "rollback" | null>(null);
   // Whether the most recent read happened while the tail was live. A read
   // taken while the socket was down is refreshed as soon as the tail returns.
   const lastReadLive = useRef<boolean | null>(null);
@@ -89,6 +103,7 @@ export function ExclaveDetailDialog({
   useEffect(() => {
     setSessions(null);
     setSessionsError(null);
+    setRollbackArmed(false);
     inFlightUpserts.current.clear();
     // Closing the dialog must clear the "already read for this exclave" mark,
     // or reopening the same exclave would wait for a read it never starts.
@@ -234,6 +249,88 @@ export function ExclaveDetailDialog({
         </MetaItem>
         <MetaItem label="Active sessions">{exclave.activeSessions ?? 0}</MetaItem>
       </div>
+
+      {(() => {
+        const view = deriveUpdateView(exclave);
+        const canRollback = Boolean(exclave.rollbackVersion) && exclave.status !== "revoked";
+        return (
+          <div className="detail-release">
+            <div className="detail-release__head">
+              <span className="detail-sessions__head">Release</span>
+              <UpdateBadge exclave={exclave} />
+            </div>
+            <p className="update-actions__state">
+              {view?.kind === "staged"
+                ? `v${view.version} is verified and installs in place at the next idle moment.`
+                : view?.kind === "available"
+                  ? `The Hub has v${view.version} for this exclave; it fetches it within a few minutes.`
+                  : exclave.availableVersion
+                    ? `Running v${exclave.binaryVersion ?? "unknown"}, the Hub offers v${exclave.availableVersion}.`
+                    : "This Hub has no release metadata for the exclave yet; rebuild it to enable updates."}
+            </p>
+            {view?.kind === "failed" && view.error ? (
+              <p className="update-error" role="status">
+                {view.error}
+              </p>
+            ) : null}
+            <div className="update-actions">
+              <Button
+                variant="ghost"
+                icon="refresh"
+                loading={updating || actionPending === "update"}
+                disabled={exclave.status === "revoked" || actionPending !== null}
+                onClick={async () => {
+                  setActionPending("update");
+                  try {
+                    await onUpdate(exclave);
+                  } finally {
+                    setActionPending(null);
+                  }
+                }}
+              >
+                Update
+              </Button>
+              {rollbackArmed ? (
+                <>
+                  <Button
+                    variant="danger"
+                    icon="clock"
+                    loading={actionPending === "rollback"}
+                    onClick={async () => {
+                      setActionPending("rollback");
+                      try {
+                        await onRollback(exclave);
+                        setRollbackArmed(false);
+                      } finally {
+                        setActionPending(null);
+                      }
+                    }}
+                  >
+                    Confirm rollback to v{exclave.rollbackVersion}
+                  </Button>
+                  <Button variant="ghost" onClick={() => setRollbackArmed(false)}>
+                    Cancel
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="ghost"
+                  icon="clock"
+                  disabled={!canRollback || actionPending !== null}
+                  onClick={() => setRollbackArmed(true)}
+                  title={
+                    canRollback
+                      ? `Reinstall v${exclave.rollbackVersion} on this exclave`
+                      : "No previous release is kept for this exclave"
+                  }
+                >
+                  Rollback
+                </Button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {conflicts > 0 ? (
         <div className="detail-conflict" role="status">

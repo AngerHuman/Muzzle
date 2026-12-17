@@ -1,37 +1,23 @@
 /**
- * Self-install: move this binary to `/opt/muzzle/agents/<exclaveId>/muzzle-mcp`
- * (`0755 root:root`) and re-exec from there.
+ * Path rules for `sudo ./muzzle-mcp --sudo-gate`.
  *
- * Why the copy exists at all: `sudo ./muzzle-mcp --sudo-gate` is run from the
- * admin's download location, and the agent's MCP config must point at a binary
- * that an unprivileged user cannot swap. This module produces that binary once,
- * atomically.
+ * The installer used to copy itself into `/opt/muzzle/agents/<id>/muzzle-mcp`
+ * and re-exec from there. That is gone (`docs/design/self-update.md`): the
+ * running MCP binary is *user-owned* so the agent can replace it on update, and
+ * a root-owned copy would be a second, stale binary the updater can never
+ * touch. What remains here is the rule that made the copy worth having:
  *
- * Both ends are strict:
- *
- * - the **source** must not be writable by anyone but root or the invoking
- *   admin. A world-writable directory such as `/tmp` is refused: an agent could
- *   swap the file between the check and the root copy. Copy the binary to your
- *   home (or another admin-owned directory) and run it from there.
- * - the **target** must be sound. Its file and every parent up to `/` must be
- *   root/admin-owned and free of the group/world write bits; anything else is a
- *   hard failure, because that is the file the agent will exec for months.
+ * - the **source** the operator ran must not be writable by anyone but root or
+ *   the invoking admin. A world-writable directory such as `/tmp` is refused,
+ *   because a root process executing from it can be swapped underneath itself.
+ *   Copy the binary to your home (or another admin-owned directory) first.
+ * - the **runtime directory**, when it already exists, must be owned by the
+ *   agent uid with no group/world bits. It is the file the agent execs for
+ *   months; a `0777 ~/.local/share/muzzle/<id>` would be a hole, so it is
+ *   reported and refused rather than silently accepted.
  */
 
-import {
-  chmodSync,
-  chownSync,
-  closeSync,
-  copyFileSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  statSync,
-} from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseGroup, parsePasswd } from "./user";
 
@@ -200,112 +186,83 @@ export function checkPathChain(
   }
 }
 
-export interface SelfInstallOptions {
+export interface VerifySourceOptions {
   /** Where this process is running from (`process.execPath`). */
   binaryPath: string;
-  /** `/opt/muzzle/agents/<exclaveId>/muzzle-mcp`. */
-  targetPath: string;
   /** Path/ownership inputs for the checks. */
   check: CheckPathOptions;
   /** Seam: `statSync`. */
   stat?: (path: string) => { isDirectory(): boolean; isFile(): boolean; uid: number; mode: number };
-  /** Seam: `copyFileSync`. */
-  copy?: (from: string, to: string) => void;
-}
-
-export interface SelfInstallResult {
-  /** The path to exec from — `binaryPath` when no copy was needed. */
-  execPath: string;
-  /** True when the caller must re-exec `execPath` with the same arguments. */
-  reExec: boolean;
-  /** Always empty; kept so callers can log a uniform result shape. */
-  warnings: string[];
 }
 
 /**
- * Ensures `targetPath` holds this binary and reports whether a re-exec is due.
- * Refuses when the target is already the running binary but its path chain is
- * not root/admin-owned and clean.
+ * Refuses to install from a path an unprivileged user could have written.
+ *
+ * Returns the binary path unchanged (the caller only needs the check to have
+ * passed); throws with every problem found, because this is the one failure an
+ * operator must fix before anything else runs.
  */
-export function selfInstall(options: SelfInstallOptions): SelfInstallResult {
+export function assertTrustedSource(options: VerifySourceOptions): string {
   const stat = options.stat ?? statSync;
-  const copy = options.copy ?? ((from: string, to: string) => copyFileSync(from, to));
-  const problems = checkPathChain(options.targetPath, options.check, stat);
-  const sameBinary =
-    existsSync(options.targetPath) &&
-    safeRealpath(options.targetPath) === safeRealpath(options.binaryPath);
-
-  if (sameBinary) {
-    // Running from the install location: this is the file the agent will use,
-    // so an unclean chain is a hard failure rather than a warning.
-    if (problems.length > 0) {
-      throw new Error(
-        `${options.targetPath} is not a trustworthy install location: ` +
-          problems.map((problem) => `${problem.path} ${problem.reason}`).join("; ") +
-          ". Fix the ownership/mode (0755 root:root, root-owned parents) and re-run.",
-      );
-    }
-    return { execPath: options.binaryPath, reExec: false, warnings: [] };
-  }
-
-  const sourceProblems = checkPathChain(options.binaryPath, options.check, stat).map(
+  const problems = checkPathChain(options.binaryPath, options.check, stat).map(
     (problem) => `${problem.path} ${problem.reason}`,
   );
-  if (sourceProblems.length > 0) {
+  if (problems.length > 0) {
     throw new Error(
-      `${options.binaryPath} is not a trustworthy source: ${sourceProblems.join("; ")}. ` +
+      `${options.binaryPath} is not a trustworthy source: ${problems.join("; ")}. ` +
         "Copy it to a directory the agent user cannot write (for example your home) and re-run.",
     );
   }
-
-  const targetParents = checkParentChain(dirname(options.targetPath), options.check, stat);
-  if (targetParents.length > 0) {
-    throw new Error(
-      `${dirname(options.targetPath)} is not a trustworthy install location: ` +
-        targetParents.map((problem) => `${problem.path} ${problem.reason}`).join("; ") +
-        ". Fix the ownership/mode (0755 root:root, root-owned parents) and re-run.",
-    );
-  }
-
-  mkdirSync(dirname(options.targetPath), { recursive: true, mode: 0o755 });
-  // Copy next to the target and rename: a reader either sees the old binary or
-  // the complete new one, never a half-written file.
-  const temp = `${options.targetPath}.tmp-${process.pid}`;
-  copy(options.binaryPath, temp);
-  chmodSync(temp, 0o755);
-  try {
-    chownSync(temp, 0, 0);
-  } catch {
-    // Non-root tests: the copy still lands, ownership stays as-is.
-  }
-  try {
-    const fd = openSync(temp, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    // Durability of the binary is nice-to-have; the rename is the contract.
-  }
-  renameSync(temp, options.targetPath);
-  try {
-    chmodSync(dirname(options.targetPath), 0o755);
-    chownSync(dirname(options.targetPath), 0, 0);
-  } catch {
-    // Same non-root caveat.
-  }
-  return { execPath: options.targetPath, reExec: true, warnings: [] };
+  return options.binaryPath;
 }
 
-/** `realpathSync` that falls back to the input when the path does not exist. */
-function safeRealpath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-}
+/** The mode a healthy runtime directory carries: agent-only. */
+export const RUNTIME_DIR_MODE = 0o700;
 
-/** Exposed for the summary line: the mode a healthy install path must have. */
-export const INSTALLED_BINARY_MODE = 0o755;
+/**
+ * Checks the runtime directory of one exclave, without creating or changing it.
+ *
+ * The installer never writes this path — the agent owns it — so the check is
+ * advisory in shape but strict in result: a directory that exists with another
+ * owner or with group/world access is a problem the operator has to fix (the
+ * message names the exact `chown`/`chmod`). A missing directory is not a
+ * problem: the updater creates it `0700` on its first activation.
+ */
+export function checkRuntimeDir(
+  dir: string,
+  agentUid: number,
+  stat: (path: string) => {
+    isDirectory(): boolean;
+    isFile(): boolean;
+    uid: number;
+    mode: number;
+  } = statSync,
+): PathProblem[] {
+  let stats: ReturnType<typeof stat>;
+  try {
+    stats = stat(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    return [
+      {
+        path: dir,
+        reason: `cannot be stat'd (${error instanceof Error ? error.message : String(error)})`,
+      },
+    ];
+  }
+  const problems: PathProblem[] = [];
+  if (!stats.isDirectory()) problems.push({ path: dir, reason: "is not a directory" });
+  if (stats.uid !== agentUid) {
+    problems.push({
+      path: dir,
+      reason: `is owned by uid ${stats.uid}, not the agent uid ${agentUid}`,
+    });
+  }
+  if ((stats.mode & 0o077) !== 0) {
+    problems.push({
+      path: dir,
+      reason: `is group/world accessible (mode 0${(stats.mode & 0o777).toString(8)})`,
+    });
+  }
+  return problems;
+}

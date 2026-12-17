@@ -9,9 +9,11 @@
  *
  *   1. refuse unless uid 0 and a real systemd is present (fail fast, the daemon
  *      needs `systemd-run --scope` and a socket-activated unit);
- *   2. self-install to `/opt/muzzle/agents/<exclaveId>/muzzle-mcp` and re-exec
- *      from there (an unprivileged user must not be able to swap the binary the
- *      agent execs);
+ *   2. refuse to run from a source an unprivileged user could have written (a
+ *      world-writable download directory is the classic hole). The binary is NOT
+ *      copied anywhere: the agent's runtime binary is user-owned
+ *      (`~/.local/share/muzzle/<exclaveId>/muzzle-mcp`, see
+ *      `docs/design/self-update.md`) and this installer never writes it;
  *   3. validate the agent account (`--allow-uid` / `--agent-user`): it must
  *      exist, be non-root, and be root-equivalent nowhere. Never created;
  *   4. install `muzzle-execd` — downloaded with the console's `--token`
@@ -50,6 +52,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -68,13 +71,14 @@ import { type Config, getConfig } from "../config";
 import { ensureHostState } from "./host-state";
 import {
   EXECD_SOCKET_GROUP,
-  installedBinaryPath,
   RUNUSER_CANDIDATES,
+  runtimeBinaryPath,
+  runtimeDirPath,
   SUDO_CANDIDATES,
   SUDO_GATE_PATHS,
   type SudoGatePaths,
 } from "./paths";
-import { selfInstall } from "./self-install";
+import { assertTrustedSource, checkRuntimeDir, RUNTIME_DIR_MODE } from "./self-install";
 import { type AgentUser, resolveAgentUser } from "./user";
 
 export const SUDO_GATE_USAGE = `muzzle-mcp --sudo-gate — one-command host setup for the Muzzle sudo gate
@@ -91,6 +95,8 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --force-downgrade       allow installing an older muzzle-execd than the installed one
   --help                  this text
 
+The agent's MCP binary is user-owned (~/.local/share/muzzle/<exclaveId>/muzzle-mcp) and is
+never written by this installer; it installs execd/host.json/grant-keys/unit only.
 Idempotent: re-running only appends this exclave/uid to /var/lib/muzzle-execd/host.json.
 Without --token or --execd-file it keeps an installed muzzle-execd whose reported version
 is a valid SemVer within this exclave's execdVersionAllowed range, so a host.json/unit
@@ -136,8 +142,6 @@ export interface SudoGateDeps {
   /** `host_<uuidv7>` generator for a fresh `host.json`. */
   uuid?: () => string;
   sleep?: (ms: number) => void;
-  /** Re-exec of the installed copy; returns its exit code. */
-  reExec?: (argv: string[]) => number;
   /** The running binary; defaults to `process.execPath`. */
   binaryPath?: string;
   /** `statSync` seam for the install-path ownership checks. */
@@ -851,6 +855,7 @@ function reportPosture(options: {
   service: string;
   exec: ExecFn;
   exists: (path: string) => boolean;
+  stat: (path: string) => { isDirectory(): boolean; isFile(): boolean; uid: number; mode: number };
   log: (line: string) => void;
 }): void {
   const host = options.host;
@@ -866,6 +871,16 @@ function reportPosture(options: {
       `exclaves [${host.allowedExclaves.join(", ")}]`,
   );
   options.log(`  grant keys        ${options.kids.length} key(s): ${options.kids.join(", ")}`);
+  const runtimeDir = runtimeDirPath(options.user.home, options.exclaveId);
+  options.log(
+    `  runtime           ${runtimeBinaryPath(options.user.home, options.exclaveId)} ` +
+      `(agent-owned, mode 0${RUNTIME_DIR_MODE.toString(8)})`,
+  );
+  for (const problem of checkRuntimeDir(runtimeDir, options.user.uid, options.stat)) {
+    options.log(
+      `  warning           ${problem.path} ${problem.reason}; fix it before the agent runs`,
+    );
+  }
 
   if (!options.exists(options.paths.socket)) {
     options.log(
@@ -898,7 +913,8 @@ function reportPosture(options: {
 
   options.log("");
   options.log(
-    `next: point the agent's MCP config at ${installedBinaryPath(options.paths, options.exclaveId)}`,
+    `next: point the agent's MCP config at ` +
+      `${runtimeBinaryPath(options.user.home, options.exclaveId)}`,
   );
   options.log("next: restart the agent process, then toggle «Allow sudo» in the Console");
 }
@@ -959,11 +975,11 @@ export async function runSudoGate(
       );
     }
 
-    // 1. Self-install first: everything below must run from a path an
-    //    unprivileged user cannot swap.
-    const installed = selfInstall({
+    // 1. The source first: everything below runs as root from this path, so a
+    //    location an unprivileged user can write is a hard stop. Nothing is
+    //    copied — the agent's own runtime binary is not this installer's file.
+    const sourcePath = assertTrustedSource({
       binaryPath: deps.binaryPath ?? process.execPath,
-      targetPath: installedBinaryPath(paths, cfg.exclaveId),
       check: {
         passwdPath: paths.passwd,
         groupPath: paths.group,
@@ -971,17 +987,7 @@ export async function runSudoGate(
       },
       ...(deps.stat === undefined ? {} : { stat: deps.stat }),
     });
-    for (const warning of installed.warnings) log(`warning — source path ${warning}`);
-    if (installed.reExec) {
-      log(`self-install — running from ${installed.execPath}`);
-      const reExec =
-        deps.reExec ??
-        ((next: string[]) => {
-          const proc = Bun.spawnSync(next, { stdio: ["inherit", "inherit", "inherit"] });
-          return proc.exitCode ?? 1;
-        });
-      return reExec([installed.execPath, ...argv]);
-    }
+    log(`source — ${sourcePath} (not writable by the agent)`);
 
     // 2. The agent account.
     const user = resolveAgentUser({
@@ -1075,6 +1081,7 @@ export async function runSudoGate(
       service,
       exec,
       exists,
+      stat: deps.stat ?? statSync,
       log,
     });
     return 0;

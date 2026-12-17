@@ -1142,6 +1142,8 @@ async function main(): Promise<Metrics> {
         "sudo.request",
         "sudo.status",
         "sudo.report",
+        "update.check",
+        "update.fetch",
       ]),
       `welcome.capabilities mismatch: ${JSON.stringify(welcome.capabilities)}`,
     );

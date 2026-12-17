@@ -56,6 +56,12 @@ export interface ServerConfig {
   exclaveMaxPerIp: number;
   /** Rotation gate window: an exclave not seen for this long counts as stale. */
   rotationWindowMs: number;
+  /**
+   * How long the identity a rebuild replaced stays accepted after the new one
+   * is promoted (self-update, `docs/design/self-update.md`). This is the window
+   * in which a host that fell back to its `.prev` binary can still connect.
+   */
+  updateCertGraceMs: number;
   /** Optional PEM certificate & private key for TLS (HTTP `https://`/`wss://` and the exclave TCP port). */
   tlsCertPath?: string;
   tlsKeyPath?: string;
@@ -343,6 +349,8 @@ export function loadConfig(
     exclaveMaxPerIp: overrides.exclaveMaxPerIp ?? positiveInt(env.MUZZLE_EXCLAVE_MAX_PER_IP, 128),
     rotationWindowMs:
       overrides.rotationWindowMs ?? positiveInt(env.MUZZLE_ROTATION_WINDOW_MS, 86_400_000),
+    updateCertGraceMs:
+      overrides.updateCertGraceMs ?? positiveInt(env.MUZZLE_UPDATE_CERT_GRACE_MS, 7 * 86_400_000),
     tlsCertPath: overrides.tlsCertPath ?? env.MUZZLE_TLS_CERT_PATH?.trim(),
     tlsKeyPath: overrides.tlsKeyPath ?? env.MUZZLE_TLS_KEY_PATH?.trim(),
     tlsCertAlg:

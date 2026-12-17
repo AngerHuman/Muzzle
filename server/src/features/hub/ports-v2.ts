@@ -43,8 +43,9 @@ import { compileDto } from "../../core/validation";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
-  getExclaveRowByCertFingerprint,
+  promoteNextCertFingerprint,
   recordConflict,
+  resolveExclaveByCertFingerprint,
   SHA256_HEX_RE,
   touchExclaveSeen,
   updateExclaveBinaryVersion,
@@ -308,19 +309,32 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   const authPort: HubAuthPort = {
     async resolvePeer(peer: PeerIdentity) {
       // The fingerprint arrives normalized from the adapter; an empty one is
-      // simply an unknown certificate.
-      const exclave = peer.fingerprint
-        ? getExclaveRowByCertFingerprint(db, peer.fingerprint)
+      // simply an unknown certificate. Three fingerprints can resolve one
+      // exclave (`docs/design/self-update.md`): the current identity, the
+      // rebuilt one waiting for its first handshake, and the previous one
+      // inside its grace window (a host that fell back to `.prev`).
+      const resolved = peer.fingerprint
+        ? resolveExclaveByCertFingerprint(db, peer.fingerprint)
         : undefined;
       const ip = peer.remoteAddress ?? "unknown";
 
-      if (!exclave) {
+      if (!resolved) {
         deps.auth.recordFailure(ip);
         return { ok: false, code: 4401, reason: "invalid_certificate" };
       }
+      const exclave = resolved.row;
       if (exclave.revoked_at) {
         deps.auth.recordFailure(ip);
         return { ok: false, code: 4403, reason: "revoked" };
+      }
+
+      // The rebuilt binary's first successful handshake promotes its identity:
+      // from here on this certificate is `cert_fingerprint`, and the one it
+      // replaced keeps working until the grace window closes — the rollback
+      // path. Guarded by `next_cert_fingerprint`, so two racing handshakes
+      // promote once; the revoked check above has already run.
+      if (resolved.match === "next" && peer.fingerprint) {
+        promoteNextCertFingerprint(db, exclave.id, peer.fingerprint, config.updateCertGraceMs);
       }
 
       // Stamped only after the revoked check: a revoked exclave must not
