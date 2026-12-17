@@ -240,6 +240,22 @@ describe("collections", () => {
     expect(issues[1]?.message).toBe("entry must be an object");
   });
 
+  test("IsArrayOf renders function-form nonObjectMessage for child DTO items", () => {
+    class Item {
+      @IsString()
+      uri: string;
+    }
+    class Dto {
+      @IsArrayOf(() => Item, {
+        nonObjectMessage: (args) => `${args.property} must be an object`,
+      })
+      items: Item[];
+    }
+    const issues = failures(Dto, { items: [{ uri: "ok" }, "nope"] });
+    expect(issues[0]?.path).toBe("items[1]");
+    expect(issues[0]?.message).toBe("items[1] must be an object");
+  });
+
   test("IsArrayOf renders $property per item index", () => {
     class Dto {
       @IsArrayOf("string", {
