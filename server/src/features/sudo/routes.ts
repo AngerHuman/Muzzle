@@ -154,9 +154,11 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     },
   });
 
-  // Execd distribution. The token mint is admin-only; the download itself is
-  // authenticated by the single-use token alone, because the fetching host
-  // runs `curl` with no admin cookie — the token IS the credential.
+  // Execd distribution. The token mint is admin-only; the downloads
+  // themselves are authenticated by the token alone, because the fetching
+  // host runs `curl` with no admin cookie — the token IS the credential.
+  // The executor and the fd-exec shim are served as a pair (each half
+  // single-use per token).
   // `GET /api/execd/latest` is the additive read for the console's
   // "update available" badge: the newest public `execd-v*` release.
   router.add("/api/execd/latest", {
@@ -188,9 +190,9 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       if (token === null || token === "") {
         return errorJson("The token query parameter is required.", 400);
       }
-      // Single-use: consuming the token here is the whole point — a replayed
-      // or leaked URL is dead on first use.
-      const pending = deps.execdDist.consumeDownloadToken(token);
+      // Single-use per artifact: consuming the executor half here is the
+      // whole point — a replayed or leaked URL is dead on first use.
+      const pending = deps.execdDist.consumeDownloadToken(token, "execd");
       if (pending === null) {
         return errorJson("Invalid, expired or already-used download token.", 401);
       }
@@ -201,6 +203,59 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
           "content-length": String(file.size),
           "content-disposition": `attachment; filename="muzzle-execd-${pending.target}"`,
           "x-execd-sha256": pending.sha256,
+          "cache-control": "no-store",
+        },
+      });
+    },
+  });
+
+  // The fd-exec shim half of the pair. The daemon fails closed without it, so
+  // a token install fetches both artifacts; each half is single-use per token.
+  // A live token whose release predates the shim asset gets a DEDICATED answer
+  // (x-execd-shim-status: not-required) instead of a bare 401, so installers
+  // never have to guess whether a refusal means "legacy release" or "bad
+  // token".
+  router.add("/api/execd/download-shim", {
+    GET: (_req, ctx) => {
+      const token = ctx.url.searchParams.get("token");
+      if (token === null || token === "") {
+        return errorJson("The token query parameter is required.", 400);
+      }
+      const live = deps.execdDist.peekDownloadToken(token);
+      if (live === null) {
+        return errorJson("Invalid, expired or already-used download token.", 401);
+      }
+      if (live.shimPath === null || live.shimSha256 === null) {
+        // Legacy release: its executor predates the shim and does not require
+        // one. Say so explicitly — a bare 401 would read as a bad token.
+        return new Response(
+          JSON.stringify({
+            error: "shim_not_required",
+            message:
+              `release execd-v${live.version} predates the fd-exec shim; ` +
+              "its executor does not require one",
+          }),
+          {
+            status: 404,
+            headers: {
+              "content-type": "application/json",
+              "x-execd-shim-status": "not-required",
+              "cache-control": "no-store",
+            },
+          },
+        );
+      }
+      const pending = deps.execdDist.consumeDownloadToken(token, "shim");
+      if (pending === null || pending.shimPath === null || pending.shimSha256 === null) {
+        return errorJson("Invalid, expired or already-used download token.", 401);
+      }
+      const file = Bun.file(pending.shimPath);
+      return new Response(file, {
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(file.size),
+          "content-disposition": `attachment; filename="muzzle-execd-shim-${pending.target}"`,
+          "x-execd-sha256": pending.shimSha256,
           "cache-control": "no-store",
         },
       });

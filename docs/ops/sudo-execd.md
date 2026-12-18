@@ -29,17 +29,19 @@ the agent uid and a short-lived download token.
 sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
 ```
 
-| Flag                    | What it does                                                                     |
-| ----------------------- | -------------------------------------------------------------------------------- |
-| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                            |
-| `--agent-user <name>`   | admit this existing account instead of a uid                                     |
-| `--token <token>`       | Console download token: fetches `muzzle-execd` and (if absent) `grant-keys.json` |
-| `--token-file <path>`   | read the token from a file, keeping it out of `~/.bash_history`                  |
-| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it   |
-| `--execd-sha256 <hex>`  | with `--execd-file`: require this sha256 of the file before installing           |
-| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it          |
-| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present            |
-| `--help`                | print usage text and exit                                                        |
+| Flag                    | What it does                                                                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                                                                                  |
+| `--agent-user <name>`   | admit this existing account instead of a uid                                                                                           |
+| `--token <token>`       | Console download token: fetches `muzzle-execd` (and the fd-exec shim when the executor requires one) and (if absent) `grant-keys.json` |
+| `--token-file <path>`   | read the token from a file, keeping it out of `~/.bash_history`                                                                        |
+| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it                                                         |
+| `--execd-sha256 <hex>`  | with `--execd-file`: require this sha256 of the file before installing                                                                 |
+| `--shim-file <path>`    | offline fallback: install this `muzzle-execd-shim` (required only when the executor's `--requires-shim` probe says so)                 |
+| `--shim-sha256 <hex>`   | with `--shim-file`: require this sha256 of the file before installing                                                                  |
+| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it                                                                |
+| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present                                                                  |
+| `--help`                | print usage text and exit                                                                                                              |
 
 The installer refuses — loudly, before writing anything — when: it is not run
 as root; there is no `/run/systemd/system`; the binary was built without an
@@ -55,17 +57,49 @@ no SemVer, or reports one outside this exclave's `execdVersionAllowed` range;
 overwrites an existing `grant-keys.json` — that file is owned by rotation (see
 `keys set` below) and by the two-step key dance.
 
-The Console's `--token` is a single-use download token minted by the Hub
+The Console's `--token` is a download token minted by the Hub
 (`POST /api/execd/download-token`). The Hub does **not** build `muzzle-execd`
 locally anymore: it resolves the latest public `execd-v*` release of
 `AngerHuman/Muzzle` (GitHub Releases are public; override with `MUZZLE_EXECD_GITHUB_REPO` / `MUZZLE_EXECD_GITHUB_API_BASE`),
-downloads the `muzzle-execd-<version>-linux-<arch>` asset, verifies its sha256
-against the release's `sha256sums.txt`, caches it under `<artifactDir>/execd`,
-and serves it at `GET /api/execd/download?token=…` with the `x-execd-sha256`
-header. `download-token.version` is the execd's own SemVer (the release tag),
-and `GET /api/execd/latest` exposes it to the console for the soft
+downloads the `muzzle-execd-<version>-linux-<arch>` asset **and the
+`muzzle-execd-shim-<version>-linux-<arch>` fd-exec shim** (the daemon fails
+closed at exec time without its shim, so the two are distributed and installed
+as a version-matched pair), verifies both sha256 against the release's
+`sha256sums.txt`, caches them under `<artifactDir>/execd`, and serves them at
+`GET /api/execd/download?token=…` and `GET /api/execd/download-shim?token=…`,
+each with its `x-execd-sha256` header. Each half is single-use per token: the
+executor download consumes the executor half, the shim download the shim half,
+and the token dies once both halves are consumed (or at its 10-minute TTL).
+
+**Legacy releases (predating the shim asset) install executor-only.** The
+installer does not guess from a 401: it probes the staged binary itself with
+`muzzle-execd --requires-shim` (prints `true` on shim-requiring builds; builds
+predating the shim exit 2 on the unknown flag). A legacy executor installs
+alone and never calls `download-shim`; a shim-requiring executor whose release
+carries no shim asset is refused with a precise message (the Hub answers such
+tokens with a dedicated `x-execd-shim-status: not-required` response, not a
+bare 401). The same probe governs no-source re-runs: a legacy installed
+executor is kept with no shim present.
+
+`download-token.version` is the execd's own SemVer (the release tag), and
+`GET /api/execd/latest` exposes it to the console for the soft
 "update available" badge. Creating a release: tag `execd-vX.Y.Z` matching
 `clients/execd/version.txt` — see `docs/versioning.md`.
+
+Offline installs pass `--execd-file <path>` and, when the executor's probe
+requires it, `--shim-file <path>` (both built by `clients/execd/build.sh`,
+optionally pinned with `--execd-sha256` / `--shim-sha256`). Either way,
+everything is staged and verified — the shim must report the executor's exact
+version — BEFORE the first rename, and the service restarts only after both
+are in place.
+
+**Rollout constraint (old client vs new release):** an old `muzzle-mcp`
+sudo-gate downloads only `/api/execd/download` and knows nothing about the
+shim, so installing a _shim-requiring_ executor with it leaves the daemon
+failing closed (`shim_missing`, audited) until the host is re-run with a
+current client or `--shim-file`. Deploy the Hub and the `muzzle-mcp` client
+**before** publishing a shim-requiring `execd-v*` release; the daemon's
+fail-closed error is the safety net, not the rollout plan.
 
 Re-running is idempotent and additive: the same exclave/uid changes nothing, and
 a second exclave appends to `host.json` (keeping `hostId`). Service reload vs.
@@ -139,14 +173,15 @@ missing socket still prints the `warning` line just above the probe result.
 
 ### What lands where
 
-| Path                                       | Mode / owner            | Purpose                                            |
-| ------------------------------------------ | ----------------------- | -------------------------------------------------- |
-| `/usr/local/sbin/muzzle-execd`             | `0755 root:root`        | the host executor                                  |
-| `/etc/muzzle/grant-keys.json`              | `0644 root:root`        | pinned grant-signing public keys                   |
-| `/var/lib/muzzle-execd/host.json`          | `0644 root:root`        | `hostId` + `allowedUids` + `allowedExclaves`       |
-| `/var/lib/muzzle-execd/jti.db`             | `0600 root:root`        | the replay ledger (survives restarts on purpose)   |
-| `/etc/systemd/system/muzzle-execd.service` | `0644 root:root`        | the unit                                           |
-| `/run/muzzle/exec.sock`                    | `0660 root:muzzle-sudo` | the UDS (`/run/muzzle` is `0750 root:muzzle-sudo`) |
+| Path                                       | Mode / owner            | Purpose                                                                                                                                                                                   |
+| ------------------------------------------ | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/usr/local/sbin/muzzle-execd`             | `0755 root:root`        | the host executor                                                                                                                                                                         |
+| `/usr/local/sbin/muzzle-execd-shim`        | `0755 root:root`        | the fd-exec shim — a regular file, never a symlink (the daemon `lstat`s it and refuses links; installed only when the executor's `--requires-shim` probe says so; removed by `uninstall`) |
+| `/etc/muzzle/grant-keys.json`              | `0644 root:root`        | pinned grant-signing public keys                                                                                                                                                          |
+| `/var/lib/muzzle-execd/host.json`          | `0644 root:root`        | `hostId` + `allowedUids` + `allowedExclaves`                                                                                                                                              |
+| `/var/lib/muzzle-execd/jti.db`             | `0600 root:root`        | the replay ledger (survives restarts on purpose)                                                                                                                                          |
+| `/etc/systemd/system/muzzle-execd.service` | `0644 root:root`        | the unit                                                                                                                                                                                  |
+| `/run/muzzle/exec.sock`                    | `0660 root:muzzle-sudo` | the UDS (`/run/muzzle` is `0750 root:muzzle-sudo`)                                                                                                                                        |
 
 The installer also ensures the `muzzle-sudo` group exists and adds the agent
 account to it. Everything above is written atomically (temp file → `fsync` →

@@ -26,6 +26,7 @@
     "build:client": "./clients/basic/build.sh",
     "build:execd": "./clients/execd/build.sh",
     "smoke:execd-root": "sudo ./scripts/smoke-execd-root.sh",
+    "test:execd-root": "sudo -n bun test clients/execd/src/fdexec-root.test.ts",
     "smoke:execd-client": "bun scripts/smoke-execd-client.ts",
     "bench:server": "bun scripts/contract-bench.ts",
     "check": "biome check .",

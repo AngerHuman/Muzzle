@@ -17,9 +17,14 @@ import { EXECD_UNIT_PATH } from "@muzzle/protocol/daemon-unit";
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
 
+/** `/usr/local/sbin/muzzle-execd-shim` — the fd-exec shim every exec runs through. */
+export const DEFAULT_EXECD_SHIM_PATH = "/usr/local/sbin/muzzle-execd-shim";
+
 export interface ExecdPaths {
   /** `/usr/local/sbin/muzzle-execd` — what `uninstall` removes. */
   binary: string;
+  /** `/usr/local/sbin/muzzle-execd-shim` — the fd-exec shim `uninstall` also removes. */
+  shim: string;
   /** `/etc/systemd/system/muzzle-execd.service`. */
   unit: string;
   /** `/etc/muzzle` — the root-owned config directory. */
@@ -49,6 +54,7 @@ export interface ExecdPaths {
 /** What a host installed by `sudo ./muzzle-mcp --sudo-gate` looks like. */
 export const EXECD_PATHS: ExecdPaths = {
   binary: "/usr/local/sbin/muzzle-execd",
+  shim: DEFAULT_EXECD_SHIM_PATH,
   unit: EXECD_UNIT_PATH,
   configDir: "/etc/muzzle",
   grantKeys: "/etc/muzzle/grant-keys.json",

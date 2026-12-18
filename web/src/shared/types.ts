@@ -126,6 +126,15 @@ export interface ExecdDownloadTokenResponse {
   version: string;
   sha256: string;
   url: string;
+  /**
+   * The fd-exec shim half of the pair (absent when the resolved release
+   * predates the shim asset — those executors do not require a shim and
+   * install alone; the installer probes the binary's `--requires-shim` flag
+   * rather than guessing from a 401). The one-line `--sudo-gate --token`
+   * command fetches whichever halves the executor needs; no extra flag.
+   */
+  shimSha256?: string;
+  shimUrl?: string;
 }
 
 /** The presence vocabulary the UI derives from a record's live fields. */

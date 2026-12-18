@@ -4,9 +4,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -68,6 +70,7 @@ function hostFixture(): { root: string; paths: SudoGatePaths } {
       configDir: etc,
       grantKeys: join(etc, "grant-keys.json"),
       execdBinary: join(root, "usr", "local", "sbin", "muzzle-execd"),
+      execdShim: join(root, "usr", "local", "sbin", "muzzle-execd-shim"),
       hostState: join(root, "var", "lib", "muzzle-execd", "host.json"),
       unit: join(root, "etc", "systemd", "system", "muzzle-execd.service"),
       systemdDir: join(root, "run", "systemd", "system"),
@@ -94,6 +97,18 @@ function homeBinary(paths: SudoGatePaths): string {
   );
 }
 
+/**
+ * Writes a shim artifact file into the fixture tree and returns its path, so
+ * an install test can pass `--shim-file <path>` (the shim has no token
+ * download; it always comes from a local file built by clients/execd/build.sh).
+ */
+function shimSource(paths: SudoGatePaths, bytes = "shim-from-file\n"): string {
+  const source = join(paths.configDir, "muzzle-execd-shim.download");
+  mkdirSync(dirname(source), { recursive: true });
+  writeFileSync(source, bytes);
+  return source;
+}
+
 const CONFIG: Config = {
   baseUrl: "https://hub.test:8081",
   exclaveId: "ex_b9b8d009",
@@ -113,7 +128,17 @@ function sha256(bytes: Uint8Array | string): string {
 
 /** A fake `exec` that answers `--version`, systemctl and the group commands. */
 function fakeExec(
-  options: { versions?: Record<string, string>; defaultVersion?: string; active?: boolean } = {},
+  options: {
+    versions?: Record<string, string>;
+    defaultVersion?: string;
+    active?: boolean;
+    /**
+     * Simulate a pre-shim (legacy) executor: `--requires-shim` is an unknown
+     * flag and exits 2, exactly like a binary built before the fd-exec shim.
+     * Default false — fakes answer "true" like a current-build daemon.
+     */
+    legacyExecutor?: boolean;
+  } = {},
 ): ExecFn {
   const calls: string[][] = [];
   const exec: ExecFn = (argv) => {
@@ -122,6 +147,11 @@ function fakeExec(
     if (argv[1] === "--version") {
       const version = options.versions?.[binary] ?? options.defaultVersion ?? "2.0.0";
       return { status: 0, stdout: `${version}\n`, stderr: "" };
+    }
+    if (argv[1] === "--requires-shim") {
+      return options.legacyExecutor === true
+        ? { status: 2, stdout: "", stderr: "unknown argument: --requires-shim" }
+        : { status: 0, stdout: "true\n", stderr: "" };
     }
     if (binary === "systemctl") {
       if (argv[1] === "is-active") {
@@ -147,12 +177,46 @@ function fakeFetch(
     status?: number;
     grantKeysJson?: string;
     keysStatus?: number;
+    /** The shim half of the download pair (default: served, sha-pinned). */
+    shimBytes?: Uint8Array;
+    shimStatus?: number;
+    shimHeaderSha256?: string | null;
+    /**
+     * Answer the shim download with the Hub's dedicated legacy status
+     * (x-execd-shim-status: not-required) instead of bytes — a release that
+     * predates the shim asset.
+     */
+    shimNotRequired?: boolean;
   } = {},
 ): { fetch: FetchFn; urls: string[] } {
   const urls: string[] = [];
   const execdBytes = new TextEncoder().encode("#!/bin/sh\necho execd\n");
+  const shimBytes = options.shimBytes ?? new TextEncoder().encode("fake-shim-binary\n");
   const fetchFn: FetchFn = async (url) => {
     urls.push(url);
+    // The shim URL contains the executor URL as a prefix — check it first.
+    if (url.includes("/api/execd/download-shim")) {
+      if (options.shimNotRequired === true) {
+        return {
+          status: 404,
+          header: (name) => (name.toLowerCase() === "x-execd-shim-status" ? "not-required" : null),
+          bytes: async () =>
+            new TextEncoder().encode(
+              JSON.stringify({ error: "shim_not_required", message: "legacy release" }),
+            ),
+        };
+      }
+      return {
+        status: options.shimStatus ?? 200,
+        header: (name) =>
+          name.toLowerCase() === "x-execd-sha256"
+            ? options.shimHeaderSha256 === undefined
+              ? sha256(shimBytes)
+              : options.shimHeaderSha256
+            : null,
+        bytes: async () => shimBytes,
+      };
+    }
     if (url.includes("/api/execd/download")) {
       const status = options.status ?? 200;
       return {
@@ -202,6 +266,8 @@ function rootOwnedStat(): (path: string) => {
 
 /** The installed binary's bytes, so a test can see whether they were rewritten. */
 const INSTALLED_BYTES = "installed-execd\n";
+/** The installed shim's bytes, for the same reason. */
+const INSTALLED_SHIM_BYTES = "installed-shim\n";
 
 /**
  * A host that has already been installed once: the exclave copy, an executor
@@ -214,6 +280,7 @@ function installedFixture(): { root: string; paths: SudoGatePaths; target: strin
   writeFileSync(target, "binary-v2");
   mkdirSync(dirname(paths.execdBinary), { recursive: true });
   writeFileSync(paths.execdBinary, INSTALLED_BYTES);
+  writeFileSync(paths.execdShim, INSTALLED_SHIM_BYTES);
   mkdirSync(dirname(paths.grantKeys), { recursive: true });
   writeFileSync(
     paths.grantKeys,
@@ -241,12 +308,21 @@ const PROBE_OK = {
  * binary's `--version` and the agent-uid probe. Everything else (systemctl,
  * groupadd, usermod) succeeds silently.
  */
-function fakeHostExec(options: { version?: string; probe: ExecResult }): ExecFn {
+function fakeHostExec(options: {
+  version?: string;
+  probe: ExecResult;
+  legacyExecutor?: boolean;
+}): ExecFn {
   const calls: string[][] = [];
   const exec: ExecFn = (argv) => {
     calls.push(argv);
     if (argv[1] === "--version") {
       return { status: 0, stdout: `${options.version ?? "2.0.0"}\n`, stderr: "" };
+    }
+    if (argv[1] === "--requires-shim") {
+      return options.legacyExecutor === true
+        ? { status: 2, stdout: "", stderr: "unknown argument: --requires-shim" }
+        : { status: 0, stdout: "true\n", stderr: "" };
     }
     if (argv.includes("--probe")) return options.probe;
     return { status: 0, stdout: "", stderr: "" };
@@ -286,6 +362,8 @@ describe("parseSudoGateArgs", () => {
       tokenFile: null,
       execdFile: "/tmp/execd",
       execdSha256: "a".repeat(64),
+      shimFile: null,
+      shimSha256: null,
       grantKeysFile: "/tmp/keys.json",
       forceDowngrade: true,
       help: false,
@@ -302,6 +380,10 @@ describe("parseSudoGateArgs", () => {
     expect(() => parseSudoGateArgs(["--execd-sha256", "a".repeat(64)])).toThrow(
       /only makes sense with --execd-file/,
     );
+    expect(() => parseSudoGateArgs(["--shim-sha256", "a".repeat(64)])).toThrow(
+      /only makes sense with --shim-file/,
+    );
+    expect(() => parseSudoGateArgs(["--shim-sha256", "zz"])).toThrow(/64-char hex/);
   });
 
   test("usage documents every flag and the never-creates rule", () => {
@@ -312,6 +394,8 @@ describe("parseSudoGateArgs", () => {
       "--token-file",
       "--execd-file",
       "--execd-sha256",
+      "--shim-file",
+      "--shim-sha256",
       "--grant-keys-file",
       "--force-downgrade",
     ]) {
@@ -479,16 +563,20 @@ describe("runSudoGate", () => {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok_1"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec,
-      fetch: fetchFn,
-      log: (line) => lines.push(line),
-    });
+    const shim = shimSource(paths);
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok_1", "--shim-file", shim],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec,
+        fetch: fetchFn,
+        log: (line) => lines.push(line),
+      },
+    );
 
     expect(code).toBe(0);
     // Keys first (the token is only validated there), then the single-use
@@ -499,6 +587,11 @@ describe("runSudoGate", () => {
     // The executor binary landed at the install path, mode 0755.
     expect(existsSync(paths.execdBinary)).toBe(true);
     expect(statSync(paths.execdBinary).mode & 0o777).toBe(0o755);
+
+    // The fd-exec shim was installed beside it as the matching half of the pair.
+    expect(readFileSync(paths.execdShim, "utf8")).toBe("shim-from-file\n");
+    expect(statSync(paths.execdShim).mode & 0o777).toBe(0o755);
+    expect(lines.join("\n")).toContain("muzzle-execd-shim");
 
     // host.json: this exclave and uid only.
     const host = JSON.parse(readFileSync(paths.hostState, "utf8"));
@@ -557,16 +650,19 @@ describe("runSudoGate", () => {
       return exec(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: execWithStaged,
-      fetch: fakeFetch().fetch,
-      log: (line) => lines.push(line),
-    });
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: execWithStaged,
+        fetch: fakeFetch().fetch,
+        log: (line) => lines.push(line),
+      },
+    );
 
     expect(code).toBe(1);
     expect(lines.join("\n")).toContain("refusing to downgrade muzzle-execd 2.0.0 -> 1.9.0");
@@ -582,20 +678,24 @@ describe("runSudoGate", () => {
     const lines: string[] = [];
     const { fetch: fetchFn } = fakeFetch({ headerSha256: "0".repeat(64) });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeExec({}),
-      fetch: fetchFn,
-      log: (line) => lines.push(line),
-    });
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: fakeExec({}),
+        fetch: fetchFn,
+        log: (line) => lines.push(line),
+      },
+    );
 
     expect(code).toBe(1);
     expect(lines.join("\n")).toContain("failed its sha256 check");
     expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
   });
 
   test("an existing grant-keys.json is kept and never re-fetched", async () => {
@@ -611,16 +711,19 @@ describe("runSudoGate", () => {
     writeFileSync(paths.grantKeys, existing);
     const { fetch: fetchFn, urls } = fakeFetch();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeExec({}),
-      fetch: fetchFn,
-      log: () => {},
-    });
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: fakeExec({}),
+        fetch: fetchFn,
+        log: () => {},
+      },
+    );
 
     expect(code).toBe(0);
     expect(urls.some((url) => url.includes("signing-keys"))).toBe(false);
@@ -642,11 +745,15 @@ describe("runSudoGate", () => {
       log: () => {},
     };
 
+    const shim = shimSource(paths);
     expect(
-      await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "a"], {
-        ...base,
-        config: CONFIG,
-      }),
+      await runSudoGate(
+        ["--sudo-gate", "--allow-uid", "1001", "--token", "a", "--shim-file", shim],
+        {
+          ...base,
+          config: CONFIG,
+        },
+      ),
     ).toBe(0);
     const afterFirst = JSON.parse(readFileSync(paths.hostState, "utf8"));
 
@@ -656,11 +763,14 @@ describe("runSudoGate", () => {
     mkdirSync(dirname(secondTarget), { recursive: true });
     writeFileSync(secondTarget, "binary-v2");
     expect(
-      await runSudoGate(["--sudo-gate", "--agent-user", "agent", "--token", "b"], {
-        ...base,
-        config: second,
-        binaryPath: secondTarget,
-      }),
+      await runSudoGate(
+        ["--sudo-gate", "--agent-user", "agent", "--token", "b", "--shim-file", shim],
+        {
+          ...base,
+          config: second,
+          binaryPath: secondTarget,
+        },
+      ),
     ).toBe(0);
 
     const afterSecond = JSON.parse(readFileSync(paths.hostState, "utf8"));
@@ -687,16 +797,19 @@ describe("runSudoGate", () => {
 
     // Same version (the artifact also reports 2.0.0): a SIGHUP is enough.
     {
-      const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-        paths,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target,
-        stat: rootOwnedStat(),
-        exec,
-        fetch: fakeFetch().fetch,
-        log: () => {},
-      });
+      const code = await runSudoGate(
+        ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+        {
+          paths,
+          getuid: () => 0,
+          config: CONFIG,
+          binaryPath: target,
+          stat: rootOwnedStat(),
+          exec,
+          fetch: fakeFetch().fetch,
+          log: () => {},
+        },
+      );
       expect(code).toBe(0);
       const argv = callsOf(exec).map((call) => call.join(" "));
       expect(argv).toContain("systemctl reload muzzle-execd");
@@ -720,16 +833,19 @@ describe("runSudoGate", () => {
       return exec(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: execUpgrade,
-      fetch: fakeFetch().fetch,
-      log: () => {},
-    });
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: execUpgrade,
+        fetch: fakeFetch().fetch,
+        log: () => {},
+      },
+    );
     expect(code).toBe(0);
     const argv = callsOf(exec).map((call) => call.join(" "));
     expect(argv).toContain("systemctl restart muzzle-execd");
@@ -751,16 +867,19 @@ describe("runSudoGate", () => {
       return base(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: execV1,
-      fetch: fakeFetch().fetch,
-      log: () => {},
-    });
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: execV1,
+        fetch: fakeFetch().fetch,
+        log: () => {},
+      },
+    );
     expect(code).toBe(0);
     const argv = callsOf(base).map((call) => call.join(" "));
     expect(argv).toContain("systemctl restart muzzle-execd");
@@ -778,16 +897,19 @@ describe("runSudoGate", () => {
     writeFileSync(paths.unit, "[Unit]\nDescription=old v1 unit\n");
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec,
-      fetch: fakeFetch().fetch,
-      log: () => {},
-    });
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimSource(paths)],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec,
+        fetch: fakeFetch().fetch,
+        log: () => {},
+      },
+    );
     expect(code).toBe(0);
     const argv = callsOf(exec).map((call) => call.join(" "));
     expect(argv).toContain("systemctl restart muzzle-execd");
@@ -978,22 +1100,34 @@ describe("re-running without a token", () => {
     writeFileSync(source, "execd-from-file\n");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--execd-file", source], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec: fakeHostExec({
-        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
-      }),
-      fetch: fakeFetch().fetch,
-      exists: () => true,
-      log: (line) => lines.push(line),
-    });
+    const code = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        source,
+        "--shim-file",
+        shimSource(paths),
+      ],
+      {
+        paths,
+        getuid: () => 0,
+        config: CONFIG,
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec: fakeHostExec({
+          probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+        }),
+        fetch: fakeFetch().fetch,
+        exists: () => true,
+        log: (line) => lines.push(line),
+      },
+    );
 
     expect(code).toBe(0);
     expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-from-file\n");
+    expect(readFileSync(paths.execdShim, "utf8")).toBe("shim-from-file\n");
     // The artifact went through the staging + version comparison path.
     expect(lines.join("\n")).toContain("— unchanged 2.0.0 -> 2.0.0");
   });
@@ -1008,7 +1142,17 @@ describe("re-running without a token", () => {
     const lines: string[] = [];
 
     const ok = await runSudoGate(
-      ["--sudo-gate", "--allow-uid", "1001", "--execd-file", source, "--execd-sha256", goodSha],
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        source,
+        "--execd-sha256",
+        goodSha,
+        "--shim-file",
+        shimSource(paths),
+      ],
       {
         paths,
         getuid: () => 0,
@@ -1040,6 +1184,8 @@ describe("re-running without a token", () => {
         source2,
         "--execd-sha256",
         "0".repeat(64),
+        "--shim-file",
+        shimSource(paths2),
       ],
       {
         paths: paths2,
@@ -1090,6 +1236,359 @@ describe("re-running without a token", () => {
     // Nothing was downloaded and no host state was written.
     expect(urls).toEqual([]);
     expect(existsSync(paths.hostState)).toBe(false);
+  });
+});
+
+describe("the fd-exec shim pair", () => {
+  const baseDeps = (paths: SudoGatePaths, target: string, lines: string[]) => ({
+    paths,
+    getuid: () => 0,
+    config: CONFIG,
+    binaryPath: target,
+    stat: rootOwnedStat(),
+    log: (line: string) => lines.push(line),
+  });
+
+  test("installs the executor and the shim as a version-matched pair", async () => {
+    const { paths, target } = installedFixture();
+    const execdSource = join(paths.configDir, "muzzle-execd.download");
+    writeFileSync(execdSource, "execd-bytes\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        execdSource,
+        "--shim-file",
+        shimSource(paths),
+      ],
+      {
+        ...baseDeps(paths, target, lines),
+        exec: fakeExec({}),
+        fetch: fakeFetch().fetch,
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("execd-bytes\n");
+    expect(readFileSync(paths.execdShim, "utf8")).toBe("shim-from-file\n");
+    expect(statSync(paths.execdShim).mode & 0o777).toBe(0o755);
+    expect(lines.join("\n")).toContain(`muzzle-execd-shim ${paths.execdShim} — unchanged 2.0.0`);
+  });
+
+  test("a token install fetches the executor and the shim as a pair", async () => {
+    // The production one-command flow: the console command carries only
+    // --token; the Hub serves both halves of the pair.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+    const { fetch: fetchFn, urls } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({}),
+      fetch: fetchFn,
+    });
+
+    expect(code).toBe(0);
+    expect(urls.some((url) => url.includes("/api/execd/download?token="))).toBe(true);
+    expect(urls.some((url) => url.includes("/api/execd/download-shim?token="))).toBe(true);
+    // Both halves installed, the shim from the Hub's bytes.
+    expect(existsSync(paths.execdBinary)).toBe(true);
+    expect(readFileSync(paths.execdShim, "utf8")).toBe("fake-shim-binary\n");
+    expect(lines.join("\n")).toContain("muzzle-execd-shim");
+  });
+
+  test("a Hub that refuses the shim download aborts with a --shim-file pointer", async () => {
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+    const { fetch: fetchFn } = fakeFetch({ shimStatus: 404 });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({}),
+      fetch: fetchFn,
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("the Hub refused the shim download (HTTP 404)");
+    expect(summary).toContain("--shim-file");
+    // Nothing was installed: the pair is all-or-nothing.
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test("an offline install without --shim-file refuses before installing anything", async () => {
+    const { paths, target } = installedFixture();
+    const execdSource = join(paths.configDir, "muzzle-execd.download");
+    writeFileSync(execdSource, "execd-bytes\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--execd-file", execdSource],
+      {
+        ...baseDeps(paths, target, lines),
+        exec: fakeExec({}),
+        fetch: fakeFetch().fetch,
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("no muzzle-execd-shim source");
+    // The installed pair is untouched.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(readFileSync(paths.execdShim, "utf8")).toBe(INSTALLED_SHIM_BYTES);
+  });
+
+  test("a legacy (pre-shim) release installs executor-only from a token", async () => {
+    // The currently published execd release predates the shim asset and its
+    // executor does not require one. The installer probes the staged binary,
+    // sees "legacy", and never calls download-shim — no 401 guessing.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+    const { fetch: fetchFn, urls } = fakeFetch({ shimStatus: 404 });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({ legacyExecutor: true }),
+      fetch: fetchFn,
+    });
+
+    expect(code).toBe(0);
+    expect(urls.some((url) => url.includes("/api/execd/download?token="))).toBe(true);
+    // The shim half is never requested for a legacy executor.
+    expect(urls.some((url) => url.includes("/api/execd/download-shim"))).toBe(false);
+    expect(existsSync(paths.execdBinary)).toBe(true);
+    expect(existsSync(paths.execdShim)).toBe(false);
+    expect(lines.join("\n")).toContain("predates the fd-exec shim");
+  });
+
+  test("an offline legacy executor installs alone without --shim-file", async () => {
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.grantKeys), { recursive: true });
+    writeFileSync(
+      paths.grantKeys,
+      JSON.stringify({ v: 1, keys: [{ kid: "aaaaaaaaaaaaaaaa", alg: "ed25519", pubPem: "PEM" }] }),
+    );
+    const execdSource = join(paths.configDir, "muzzle-execd.download");
+    writeFileSync(execdSource, "legacy-execd-bytes\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--execd-file", execdSource],
+      {
+        ...baseDeps(paths, target, lines),
+        exec: fakeExec({ legacyExecutor: true }),
+        fetch: fakeFetch().fetch,
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("legacy-execd-bytes\n");
+    expect(existsSync(paths.execdShim)).toBe(false);
+    expect(lines.join("\n")).toContain("predates the fd-exec shim");
+  });
+
+  test("a shim-requiring executor from a shim-less release is refused precisely", async () => {
+    // Broken release: the executor demands a shim (probe says true) but the
+    // Hub answers download-shim with the dedicated not-required status. The
+    // installer must refuse with the precise message — not guess from a 401 —
+    // and install nothing.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+    const { fetch: fetchFn } = fakeFetch({ shimNotRequired: true });
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({}),
+      fetch: fetchFn,
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("shim_not_required");
+    expect(summary).toContain("the release is incomplete");
+    expect(summary).toContain("--shim-file");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test("a no-source re-run keeps a legacy installed executor with no shim", async () => {
+    // Legacy host: executor installed, no shim (correct for a pre-shim
+    // build). The re-run probes the installed binary and keeps it.
+    const { paths, target } = installedFixture();
+    unlinkSync(paths.execdShim);
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({ legacyExecutor: true }),
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+    });
+
+    expect(code).toBe(0);
+    expect(lines.join("\n")).toContain("not required by the installed muzzle-execd");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test("refuses a shim whose version does not match the executor", async () => {
+    const { paths, target } = installedFixture();
+    const execdSource = join(paths.configDir, "muzzle-execd.download");
+    writeFileSync(execdSource, "execd-bytes\n");
+    const lines: string[] = [];
+    // The staged shim reports 9.9.9 while the staged executor reports 2.0.0.
+    const base = fakeExec({});
+    const execMismatch: ExecFn = (argv) => {
+      if (argv[1] === "--version" && (argv[0] ?? "").includes("muzzle-execd-shim.new-")) {
+        return { status: 0, stdout: "9.9.9\n", stderr: "" };
+      }
+      return base(argv);
+    };
+
+    const code = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        execdSource,
+        "--shim-file",
+        shimSource(paths),
+      ],
+      {
+        ...baseDeps(paths, target, lines),
+        exec: execMismatch,
+        fetch: fakeFetch().fetch,
+      },
+    );
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("the pair must come from the same release");
+    expect(summary).toContain("nothing was installed");
+    // Both artifacts are verified BEFORE the first rename: the installed pair
+    // is untouched and no staged file litters the install directory.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(readFileSync(paths.execdShim, "utf8")).toBe(INSTALLED_SHIM_BYTES);
+    expect(readdirSync(dirname(paths.execdShim)).filter((name) => name.includes(".new-"))).toEqual(
+      [],
+    );
+    expect(
+      readdirSync(dirname(paths.execdBinary)).filter((name) => name.includes(".new-")),
+    ).toEqual([]);
+  });
+
+  test("refuses a --shim-file that fails its --shim-sha256 pin", async () => {
+    const { paths, target } = installedFixture();
+    const execdSource = join(paths.configDir, "muzzle-execd.download");
+    writeFileSync(execdSource, "execd-bytes\n");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(
+      [
+        "--sudo-gate",
+        "--allow-uid",
+        "1001",
+        "--execd-file",
+        execdSource,
+        "--shim-file",
+        shimSource(paths),
+        "--shim-sha256",
+        "0".repeat(64),
+      ],
+      {
+        ...baseDeps(paths, target, lines),
+        exec: fakeExec({}),
+        fetch: fakeFetch().fetch,
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("failed its sha256 check");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(readFileSync(paths.execdShim, "utf8")).toBe(INSTALLED_SHIM_BYTES);
+  });
+
+  test("a token re-run refuses when the installed shim is missing", async () => {
+    const { paths, target } = installedFixture();
+    unlinkSync(paths.execdShim);
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({}),
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("no muzzle-execd-shim is installed");
+    expect(summary).toContain("--execd-file <path> and --shim-file <path>");
+    // The installed executor was kept, not replaced.
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+  });
+
+  test("a token re-run refuses when the installed shim version differs from the executor", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+    const base = fakeExec({});
+    const execMismatch: ExecFn = (argv) => {
+      if (argv[0] === paths.execdShim && argv[1] === "--version") {
+        return { status: 0, stdout: "1.0.0\n", stderr: "" };
+      }
+      return base(argv);
+    };
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...baseDeps(paths, target, lines),
+      exec: execMismatch,
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("the pair must match");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(readFileSync(paths.execdShim, "utf8")).toBe(INSTALLED_SHIM_BYTES);
+  });
+
+  test("a token re-run keeps a matching installed pair without any source flag", async () => {
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({}),
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+    });
+
+    expect(code).toBe(0);
+    const summary = lines.join("\n");
+    expect(summary).toContain("unchanged 2.0.0 (installed; matches the executor)");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    expect(readFileSync(paths.execdShim, "utf8")).toBe(INSTALLED_SHIM_BYTES);
   });
 });
 

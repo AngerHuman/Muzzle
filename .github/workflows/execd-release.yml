@@ -14,9 +14,13 @@ name: execd Release
 # The tag must equal `clients/execd/version.txt` (checked below). The
 # workflow builds linux-x64 and linux-arm64 through `clients/execd/build.sh`
 # (which embeds the version into the binary), writes `sha256sums.txt`, and
-# uploads `muzzle-execd-<ver>-linux-x64`, `muzzle-execd-<ver>-linux-arm64` and
-# `sha256sums.txt` to the release — creating the release if release-please (or
-# nobody) has not created it yet. Exclave binaries are NOT published here.
+# uploads FOUR assets plus the checksums: `muzzle-execd-<ver>-linux-<arch>`
+# and `muzzle-execd-shim-<ver>-linux-<arch>` for x64 and arm64. The shim is a
+# second installed artifact — the daemon fails closed at exec time without
+# it — so a release that published only the executors would brick every
+# token install. The arm64 shim is cross-compiled (aarch64-linux-gnu-gcc) and
+# build.sh verifies each shim's ELF machine, failing the release rather than
+# publishing a wrong-arch shim. Exclave binaries are NOT published here.
 on:
   push:
     tags: ["execd-v*"]
@@ -54,13 +58,29 @@ jobs:
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build linux-x64 and linux-arm64
+      # The arm64 shim needs a cross compiler: build.sh refuses to emit a
+      # host-arch shim for a foreign BUILD_TARGET, and verifies the ELF
+      # machine of every shim it produces.
+      - name: Install the arm64 cross toolchain (for the shim)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build linux-x64 and linux-arm64 (daemon + fd-exec shim)
         run: |
           set -euo pipefail
           mkdir -p dist
           ver="${{ steps.version.outputs.version }}"
-          BUILD_TARGET=bun-linux-x64 OUTFILE="${PWD}/dist/muzzle-execd-${ver}-linux-x64" ./clients/execd/build.sh
-          BUILD_TARGET=bun-linux-arm64 OUTFILE="${PWD}/dist/muzzle-execd-${ver}-linux-arm64" ./clients/execd/build.sh
+          BUILD_TARGET=bun-linux-x64 \
+            OUTFILE="${PWD}/dist/muzzle-execd-${ver}-linux-x64" \
+            SHIM_OUTFILE="${PWD}/dist/muzzle-execd-shim-${ver}-linux-x64" \
+            ./clients/execd/build.sh
+          BUILD_TARGET=bun-linux-arm64 \
+            OUTFILE="${PWD}/dist/muzzle-execd-${ver}-linux-arm64" \
+            SHIM_OUTFILE="${PWD}/dist/muzzle-execd-shim-${ver}-linux-arm64" \
+            SHIM_CC="aarch64-linux-gnu-gcc -static" \
+            SHIM_STRIP="aarch64-linux-gnu-strip" \
+            ./clients/execd/build.sh
 
       # The embedded version is the tag's version: `--version` prints exactly one
       # line. NB: `out="$(…)"` strips the trailing newline, so the line count must
@@ -69,19 +89,42 @@ jobs:
         run: |
           set -euo pipefail
           ver="${{ steps.version.outputs.version }}"
-          bin="./dist/muzzle-execd-${ver}-linux-x64"
-          out="$("${bin}" --version)"
-          lines="$("${bin}" --version | wc -l)"
-          if [ "${out}" != "${ver}" ] || [ "${lines}" != "1" ]; then
-            echo "::error::muzzle-execd --version printed '${out}' (${lines} line(s)), expected one line '${ver}'"
-            exit 1
-          fi
+          for bin in "./dist/muzzle-execd-${ver}-linux-x64" "./dist/muzzle-execd-shim-${ver}-linux-x64"; do
+            out="$("${bin}" --version)"
+            lines="$("${bin}" --version | wc -l)"
+            if [ "${out}" != "${ver}" ] || [ "${lines}" != "1" ]; then
+              echo "::error::${bin} --version printed '${out}' (${lines} line(s)), expected one line '${ver}'"
+              exit 1
+            fi
+          done
+          # The arm64 assets cannot execute on this runner; build.sh already
+          # verified their ELF machine, so re-check it here as a belt-and-braces.
+          for shim in "./dist/muzzle-execd-shim-${ver}-linux-x64" "./dist/muzzle-execd-shim-${ver}-linux-arm64"; do
+            machine="$(od -An -tu2 -j18 -N2 "${shim}" | tr -d '[:space:]')"
+            case "${shim}" in
+              *x64) want=62 ;;
+              *arm64) want=183 ;;
+            esac
+            if [ "${machine}" != "${want}" ]; then
+              echo "::error::${shim} is ELF machine ${machine}, expected ${want}"
+              exit 1
+            fi
+          done
 
+      # Explicit asset list, not a glob: sha256sums.txt must reference exactly
+      # the files this release publishes — no more, no fewer.
       - name: Write sha256sums.txt
         run: |
           set -euo pipefail
           cd dist
-          sha256sum muzzle-execd-* > sha256sums.txt
+          ver="${{ steps.version.outputs.version }}"
+          sha256sum \
+            "muzzle-execd-${ver}-linux-x64" \
+            "muzzle-execd-${ver}-linux-arm64" \
+            "muzzle-execd-shim-${ver}-linux-x64" \
+            "muzzle-execd-shim-${ver}-linux-arm64" \
+            > sha256sums.txt
+          cat sha256sums.txt
 
       - name: Publish the release assets
         env:
@@ -90,16 +133,21 @@ jobs:
           VER: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
+          assets=(
+            dist/muzzle-execd-"${VER}"-linux-x64
+            dist/muzzle-execd-"${VER}"-linux-arm64
+            dist/muzzle-execd-shim-"${VER}"-linux-x64
+            dist/muzzle-execd-shim-"${VER}"-linux-arm64
+            dist/sha256sums.txt
+          )
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/muzzle-execd-"${VER}"-linux-x64 dist/muzzle-execd-"${VER}"-linux-arm64 dist/sha256sums.txt --clobber
+            gh release upload "${TAG}" "${assets[@]}" --clobber
           else
             # --latest=false: an execd-v* release must never take the "Latest"
             # marker away from the newest product v* release.
             gh release create "${TAG}" \
-              dist/muzzle-execd-"${VER}"-linux-x64 \
-              dist/muzzle-execd-"${VER}"-linux-arm64 \
-              dist/sha256sums.txt \
+              "${assets[@]}" \
               --title "${TAG}" \
               --latest=false \
-              --notes "Generic muzzle-execd ${VER} binaries (linux-x64, linux-arm64) + sha256sums.txt. Downloaded by the Muzzle Hub for host sudo-gate installs."
+              --notes "Generic muzzle-execd ${VER} binaries + fd-exec shims (linux-x64, linux-arm64) + sha256sums.txt. Downloaded by the Muzzle Hub for host sudo-gate installs; the daemon and the shim are installed as a version-matched pair."
           fi

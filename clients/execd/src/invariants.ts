@@ -25,6 +25,14 @@
 import { basename } from "node:path";
 import { isAbsolutePath } from "@muzzle/validator";
 
+/**
+ * The one PATH the executor resolves commands through — never
+ * `process.env.PATH`. Shared by the runner (resolution, child env, spawn) and
+ * the attempt registry (the `systemctl` kill path), so both look binaries up
+ * the same way.
+ */
+export const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
+
 const MAX_PATH_LENGTH = 1024;
 
 /**

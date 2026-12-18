@@ -23,12 +23,25 @@ import { HttpError } from "../../core/errors";
  *
  *   GET  /api/execd/latest                        (admin session)  -> { version, tag }
  *   POST /api/execd/download-token                (admin session)  { target }
- *     -> { token, target, version, sha256, url }   — `version` is the execd's own SemVer
+ *     -> { token, target, version, sha256, url, shimSha256?, shimUrl? }
+ *                                                  — `version` is the execd's own SemVer
  *   GET  /api/execd/download?token=…                (token only)
- *     -> application/octet-stream, header x-execd-sha256
+ *     -> application/octet-stream, header x-execd-sha256   (the executor)
+ *   GET  /api/execd/download-shim?token=…           (token only)
+ *     -> application/octet-stream, header x-execd-sha256   (the fd-exec shim)
  *
- * Tokens are single-use and expire after `EXECD_DOWNLOAD_TOKEN_TTL_MS`; the
- * download consumes the token, so a leaked URL is dead on first use.
+ * The daemon and the shim are distributed as a PAIR when the release carries
+ * both: the daemon fails closed at exec time without its shim, so a token
+ * mint carries both artifacts of ONE resolved release. Releases predating the
+ * shim asset mint executor-only tokens — their executors predate the shim and
+ * do not require one, and installers verify that with the binary's own
+ * `--requires-shim` probe rather than guessing from a 401; `download-shim`
+ * answers such tokens with a dedicated `x-execd-shim-status: not-required`
+ * response instead of a bare 401. Each artifact is single-use per token: the
+ * executor download consumes the executor half, the shim download the shim
+ * half, and the token dies once both halves are consumed (or at
+ * `EXECD_DOWNLOAD_TOKEN_TTL_MS`) — a legacy token outlives its executor
+ * download only so `download-shim` can still give the dedicated answer.
  *
  * Cached artifacts are content-addressed by the release version + target
  * (`muzzle-execd-<version>-<target>-<sha256>`), so a Hub restart serves the same
@@ -47,6 +60,9 @@ export const EXECD_BUILD_TARGETS: readonly BuildTarget[] = BUILD_TARGETS.filter(
   target.startsWith("bun-linux-"),
 );
 
+/** The two artifacts a host install needs; the shim rides as the second half. */
+export type ExecdArtifactKind = "execd" | "shim";
+
 /** The `POST /api/execd/download-token` response (and the console's prefill source). */
 export interface ExecdDownloadTokenResponse {
   token: string;
@@ -54,6 +70,15 @@ export interface ExecdDownloadTokenResponse {
   version: string;
   sha256: string;
   url: string;
+  /**
+   * The fd-exec shim half of the pair. Absent when the resolved release
+   * predates the shim asset: those executors predate the shim requirement,
+   * and the installer learns that from the binary's own `--requires-shim`
+   * probe (installing executor-only), not from this field — `download-shim`
+   * answers such live tokens with the dedicated `not-required` status.
+   */
+  shimSha256?: string;
+  shimUrl?: string;
 }
 
 /** A downloaded (or cache-hit) execd artifact. */
@@ -71,9 +96,16 @@ export type ExecdReleaseInfo = ExecdLatestResponse;
 interface PendingDownload {
   token: string;
   target: BuildTarget;
+  /** The release version both halves came from (one resolved release). */
+  version: string;
   sha256: string;
   path: string;
+  /** The shim half; null when the release carries no shim asset. */
+  shimSha256: string | null;
+  shimPath: string | null;
   expiresAtMs: number;
+  /** Per-artifact single-use: each half may be served once per token. */
+  consumed: { execd: boolean; shim: boolean };
 }
 
 /** One HTTP answer, reduced to what the release fetcher needs (test seam). */
@@ -147,7 +179,7 @@ interface ReleaseJson {
 
 export class ExecdDistribution {
   private readonly tokens = new Map<string, PendingDownload>();
-  private readonly inflight = new Map<BuildTarget, Promise<ExecdArtifact>>();
+  private readonly inflight = new Map<string, Promise<ExecdArtifact>>();
   private releaseCache: { release: ReleaseJson; version: string; fetchedAtMs: number } | null =
     null;
 
@@ -177,8 +209,15 @@ export class ExecdDistribution {
     return join(this.deps.config.artifactDir, "execd");
   }
 
-  private artifactName(version: string, target: BuildTarget, sha256: string): string {
-    return `muzzle-execd-${version}-${target}-${sha256}`;
+  private artifactName(
+    kind: ExecdArtifactKind,
+    version: string,
+    target: BuildTarget,
+    sha256: string,
+  ): string {
+    return kind === "shim"
+      ? `muzzle-execd-shim-${version}-${target}-${sha256}`
+      : `muzzle-execd-${version}-${target}-${sha256}`;
   }
 
   /**
@@ -240,18 +279,22 @@ export class ExecdDistribution {
     return { version, tag: release.tag_name as string };
   }
 
-  /** The asset name of the binary for a target inside a release. */
-  private assetName(version: string, target: BuildTarget): string {
+  /** The asset name of one artifact (daemon or shim) for a target in a release. */
+  private assetName(kind: ExecdArtifactKind, version: string, target: BuildTarget): string {
     const platform = platformOf(target);
     if (platform === null) {
       throw new HttpError(400, `target ${target} has no execd asset (Linux only).`);
     }
-    return `muzzle-execd-${version}-${platform}`;
+    return kind === "shim"
+      ? `muzzle-execd-shim-${version}-${platform}`
+      : `muzzle-execd-${version}-${platform}`;
   }
 
   /**
-   * Finds the two assets this target needs (the binary and `sha256sums.txt`)
-   * in the release's asset list.
+   * Finds the assets this target needs in the release's asset list: the
+   * executor binary, `sha256sums.txt`, and — when the release publishes one —
+   * the fd-exec shim. A release predating the shim yields `shimUrl: null`
+   * rather than an error, so old releases keep serving executor-only tokens.
    */
   private findAssets(
     release: ReleaseJson,
@@ -259,19 +302,23 @@ export class ExecdDistribution {
     target: BuildTarget,
   ): {
     binaryUrl: string;
+    shimUrl: string | null;
     sumsUrl: string;
   } {
     if (!Array.isArray(release.assets)) {
       throw new HttpError(502, `release ${release.tag_name ?? "?"} carries no asset list.`);
     }
-    const binaryName = this.assetName(version, target);
+    const binaryName = this.assetName("execd", version, target);
+    const shimName = this.assetName("shim", version, target);
     let binaryUrl: string | null = null;
+    let shimUrl: string | null = null;
     let sumsUrl: string | null = null;
     for (const raw of release.assets) {
       const asset = raw as ReleaseAssetJson;
       if (typeof asset.name !== "string" || typeof asset.browser_download_url !== "string")
         continue;
       if (asset.name === binaryName) binaryUrl = asset.browser_download_url;
+      if (asset.name === shimName) shimUrl = asset.browser_download_url;
       if (asset.name === "sha256sums.txt") sumsUrl = asset.browser_download_url;
     }
     if (binaryUrl === null || sumsUrl === null) {
@@ -280,7 +327,7 @@ export class ExecdDistribution {
         `release ${release.tag_name ?? version} has no ${binaryName} + sha256sums.txt assets.`,
       );
     }
-    return { binaryUrl, sumsUrl };
+    return { binaryUrl, shimUrl, sumsUrl };
   }
 
   /** The sha256 the release's `sha256sums.txt` pins for `assetName`. */
@@ -294,13 +341,14 @@ export class ExecdDistribution {
     throw new HttpError(502, `sha256sums.txt has no entry for ${assetName}.`);
   }
 
-  /** The cached artifact for a release+target when the file is still on disk. */
+  /** The cached artifact for a kind+release+target when the file is still on disk. */
   private cachedArtifact(
+    kind: ExecdArtifactKind,
     version: string,
     target: BuildTarget,
     sha256: string,
   ): ExecdArtifact | null {
-    const path = join(this.artifactDir(), this.artifactName(version, target, sha256));
+    const path = join(this.artifactDir(), this.artifactName(kind, version, target, sha256));
     if (!existsSync(path)) return null;
     return {
       target,
@@ -312,32 +360,51 @@ export class ExecdDistribution {
   }
 
   /**
-   * One download per target at a time: concurrent mints share the in-flight
-   * promise instead of racing two ~90 MiB downloads.
+   * One download per kind+target at a time: concurrent mints share the
+   * in-flight promise instead of racing two ~90 MiB downloads.
    */
-  private fetchArtifact(target: BuildTarget): Promise<ExecdArtifact> {
-    const running = this.inflight.get(target);
+  private fetchArtifact(
+    kind: ExecdArtifactKind,
+    target: BuildTarget,
+    /** Pre-resolved release: both halves of a mint must come from ONE release. */
+    resolved?: { release: ReleaseJson; version: string },
+  ): Promise<ExecdArtifact> {
+    const key =
+      resolved === undefined ? `${kind}:${target}` : `${kind}:${target}@${resolved.version}`;
+    const running = this.inflight.get(key);
     if (running !== undefined) return running;
-    const task = this.runFetch(target).finally(() => {
-      this.inflight.delete(target);
+    const task = this.runFetch(kind, target, resolved).finally(() => {
+      this.inflight.delete(key);
     });
-    this.inflight.set(target, task);
+    this.inflight.set(key, task);
     return task;
   }
 
-  private async runFetch(target: BuildTarget): Promise<ExecdArtifact> {
+  private async runFetch(
+    kind: ExecdArtifactKind,
+    target: BuildTarget,
+    resolved?: { release: ReleaseJson; version: string },
+  ): Promise<ExecdArtifact> {
     if (!EXECD_BUILD_TARGETS.includes(target)) {
       throw new HttpError(
         400,
         `target must be one of: ${EXECD_BUILD_TARGETS.join(", ")} (muzzle-execd is Linux-only).`,
       );
     }
-    const { release: releaseJson, version } = await this.latestReleaseJson();
-    const { binaryUrl, sumsUrl } = this.findAssets(releaseJson, version, target);
-    const binaryName = this.assetName(version, target);
+    const { release: releaseJson, version } = resolved ?? (await this.latestReleaseJson());
+    const { binaryUrl, shimUrl, sumsUrl } = this.findAssets(releaseJson, version, target);
+    const assetUrl = kind === "shim" ? shimUrl : binaryUrl;
+    const assetName = this.assetName(kind, version, target);
+    if (assetUrl === null) {
+      // Only reachable for the shim: the release predates the shim asset.
+      throw new HttpError(
+        502,
+        `release ${releaseJson.tag_name ?? version} has no ${assetName} asset (it predates the fd-exec shim).`,
+      );
+    }
 
     // 1. sha256sums.txt first: the expected digest comes from the release, not
-    //    from the (untrusted until verified) binary download.
+    //    from the (untrusted until verified) artifact download.
     const sumsResponse = await this.fetchFn(sumsUrl, this.apiHeaders());
     if (sumsResponse.status !== 200) {
       throw new HttpError(
@@ -347,32 +414,32 @@ export class ExecdDistribution {
     }
     const expected = this.expectedSha256(
       new TextDecoder().decode(await sumsResponse.bytes()),
-      binaryName,
+      assetName,
     );
 
     // 2. Cache hit: the content address already has a file.
-    const cached = this.cachedArtifact(version, target, expected);
+    const cached = this.cachedArtifact(kind, version, target, expected);
     if (cached !== null) return cached;
 
     // 3. Download to a temp file, verify, then rename into place.
     const dir = this.artifactDir();
     mkdirSync(dir, { recursive: true });
-    const tmpPath = join(dir, `.tmp-${version}-${target}-${randomHex(8)}`);
+    const tmpPath = join(dir, `.tmp-${kind}-${version}-${target}-${randomHex(8)}`);
     try {
-      const binaryResponse = await this.fetchFn(binaryUrl, this.apiHeaders());
+      const binaryResponse = await this.fetchFn(assetUrl, this.apiHeaders());
       if (binaryResponse.status !== 200) {
-        throw new HttpError(502, `${binaryName} answered HTTP ${binaryResponse.status}.`);
+        throw new HttpError(502, `${assetName} answered HTTP ${binaryResponse.status}.`);
       }
       const bytes = await binaryResponse.bytes();
       const actual = sha256Bytes(bytes);
       if (actual !== expected) {
         throw new HttpError(
           502,
-          `${binaryName} failed its sha256 check against sha256sums.txt (expected ${expected}, got ${actual}).`,
+          `${assetName} failed its sha256 check against sha256sums.txt (expected ${expected}, got ${actual}).`,
         );
       }
       writeFileSync(tmpPath, bytes);
-      const finalPath = join(dir, this.artifactName(version, target, actual));
+      const finalPath = join(dir, this.artifactName(kind, version, target, actual));
       if (existsSync(finalPath)) {
         unlinkSync(tmpPath);
       } else {
@@ -395,15 +462,37 @@ export class ExecdDistribution {
     }
   }
 
-  /** The artifact for a target: local cache first, then the public release. */
-  artifactFor(target: BuildTarget): Promise<ExecdArtifact> {
-    return this.fetchArtifact(target);
+  /** The artifact for a kind+target: local cache first, then the public release. */
+  artifactFor(kind: ExecdArtifactKind, target: BuildTarget): Promise<ExecdArtifact> {
+    return this.fetchArtifact(kind, target);
   }
 
   /**
-   * Mints a single-use download token for a target's current artifact.
-   * Admin-only at the route; the token itself is the download credential.
-   * `version` is the execd's own SemVer from the `execd-v*` release tag.
+   * The shim half of the pair, or null when the resolved release predates the
+   * shim asset (executor-only tokens keep working for old releases: the
+   * installer probes the executor's `--requires-shim` flag and installs
+   * executor-only when the binary predates the shim requirement). Fetch
+   * errors propagate — a release that HAS the asset but cannot serve it is a
+   * Hub problem, not an absent shim.
+   */
+  private async shimArtifactOrNull(
+    target: BuildTarget,
+    resolved?: { release: ReleaseJson; version: string },
+  ): Promise<ExecdArtifact | null> {
+    const { release, version } = resolved ?? (await this.latestReleaseJson());
+    const { shimUrl } = this.findAssets(release, version, target);
+    if (shimUrl === null) return null;
+    return this.fetchArtifact("shim", target, resolved);
+  }
+
+  /**
+   * Mints a download token for a target's current artifact PAIR (executor +
+   * fd-exec shim). Admin-only at the route; the token itself is the download
+   * credential. `version` is the execd's own SemVer from the `execd-v*`
+   * release tag. When the release predates the shim asset the token carries
+   * the executor only — those executors do not require a shim, and the
+   * installer discovers that from the binary's `--requires-shim` probe
+   * rather than from the token shape.
    */
   async mintDownloadToken(target: string): Promise<ExecdDownloadTokenResponse> {
     if (!EXECD_BUILD_TARGETS.includes(target as BuildTarget)) {
@@ -412,15 +501,27 @@ export class ExecdDistribution {
         `target must be one of: ${EXECD_BUILD_TARGETS.join(", ")} (muzzle-execd is Linux-only).`,
       );
     }
-    const artifact = await this.artifactFor(target as BuildTarget);
+    const buildTarget = target as BuildTarget;
+    // Resolve the release ONCE: the executor and the shim must come from the
+    // same release. Resolving per artifact could pair executor A with shim B
+    // when the release list changes (or the cache TTL expires) between the
+    // two fetches — a mismatched pair that fails the installer's version
+    // check, or worse, installs.
+    const resolved = await this.latestReleaseJson();
+    const artifact = await this.fetchArtifact("execd", buildTarget, resolved);
+    const shim = await this.shimArtifactOrNull(buildTarget, resolved);
     this.sweepExpiredTokens();
     const token = `exd_${randomHex(32)}`;
     this.tokens.set(token, {
       token,
       target: artifact.target,
+      version: artifact.version,
       sha256: artifact.sha256,
       path: artifact.path,
+      shimSha256: shim?.sha256 ?? null,
+      shimPath: shim?.path ?? null,
       expiresAtMs: this.now() + EXECD_DOWNLOAD_TOKEN_TTL_MS,
+      consumed: { execd: false, shim: false },
     });
     return {
       token,
@@ -428,6 +529,12 @@ export class ExecdDistribution {
       version: artifact.version,
       sha256: artifact.sha256,
       url: `/api/execd/download?token=${encodeURIComponent(token)}`,
+      ...(shim === null
+        ? {}
+        : {
+            shimSha256: shim.sha256,
+            shimUrl: `/api/execd/download-shim?token=${encodeURIComponent(token)}`,
+          }),
     };
   }
 
@@ -443,20 +550,52 @@ export class ExecdDistribution {
       this.tokens.delete(token);
       return false;
     }
-    return existsSync(pending.path);
+    if (!existsSync(pending.path)) return false;
+    return pending.shimPath === null || existsSync(pending.shimPath);
   }
 
   /**
-   * Consumes one download token: single-use and expiring, so the answer is
-   * `null` for unknown, expired and already-used tokens alike (the caller
-   * cannot distinguish "burned" from "never existed").
+   * Non-consuming lookup of a live token. Lets a route distinguish "unknown
+   * or expired token" (401) from "live token whose release carries no shim
+   * half" (the dedicated legacy answer) without burning anything.
    */
-  consumeDownloadToken(token: string): PendingDownload | null {
+  peekDownloadToken(token: string): PendingDownload | null {
     const pending = this.tokens.get(token);
     if (pending === undefined) return null;
-    this.tokens.delete(token);
-    if (pending.expiresAtMs <= this.now()) return null;
-    if (!existsSync(pending.path)) return null;
+    if (pending.expiresAtMs <= this.now()) {
+      this.tokens.delete(token);
+      return null;
+    }
+    return pending;
+  }
+
+  /**
+   * Consumes one half of a download token: each artifact (executor, shim) is
+   * single-use per token, so the answer is `null` for unknown, expired and
+   * already-used halves alike (the caller cannot distinguish "burned" from
+   * "never existed"). The token itself dies only once BOTH halves have been
+   * consumed or it expires — a legacy token (no shim half) stays alive after
+   * its executor download so `download-shim` can still answer the dedicated
+   * `not-required` status instead of a bare 401; it serves no bytes either
+   * way, so the extra lifetime costs nothing.
+   */
+  consumeDownloadToken(token: string, kind: ExecdArtifactKind = "execd"): PendingDownload | null {
+    const pending = this.tokens.get(token);
+    if (pending === undefined) return null;
+    if (pending.expiresAtMs <= this.now()) {
+      this.tokens.delete(token);
+      return null;
+    }
+    if (kind === "shim") {
+      if (pending.shimPath === null || pending.consumed.shim) return null;
+      if (!existsSync(pending.shimPath)) return null;
+      pending.consumed.shim = true;
+    } else {
+      if (pending.consumed.execd) return null;
+      if (!existsSync(pending.path)) return null;
+      pending.consumed.execd = true;
+    }
+    if (pending.consumed.execd && pending.consumed.shim) this.tokens.delete(token);
     return pending;
   }
 

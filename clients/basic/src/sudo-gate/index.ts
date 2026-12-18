@@ -16,13 +16,24 @@
  *      `docs/design/self-update.md`) and this installer never writes it;
  *   3. validate the agent account (`--allow-uid` / `--agent-user`): it must
  *      exist, be non-root, and be root-equivalent nowhere. Never created;
- *   4. install `muzzle-execd` — downloaded with the console's `--token`
- *      (`GET /api/execd/download?token=…`, sha256 from `x-execd-sha256`) or
- *      copied from `--execd-file` (optionally pinned with `--execd-sha256`);
- *      a downgrade needs `--force-downgrade`. With neither flag, an
- *      already-installed binary that reports a valid SemVer inside this
- *      exclave's `execdVersionAllowed` range is reused, so a re-run that only
- *      updates host.json/unit needs no token;
+ *   4. install `muzzle-execd`, plus the fd-exec shim (`muzzle-execd-shim`)
+ *      when the executor requires one — the staged binary's own
+ *      `--requires-shim` probe decides, so legacy pre-shim executors install
+ *      alone (the daemon fails closed at exec time without a shim it needs).
+ *      With the console's `--token` the halves are downloaded
+ *      (`GET /api/execd/download?token=…` and, when required,
+ *      `/api/execd/download-shim?token=…`, each sha256-pinned by its
+ *      `x-execd-sha256` header, each single-use per token); offline, they
+ *      come from `--execd-file` + `--shim-file` (optionally pinned with
+ *      `--execd-sha256` / `--shim-sha256`). A downgrade needs
+ *      `--force-downgrade`. Everything is staged and verified (the shim must
+ *      report the executor's exact version — the pair moves together) BEFORE
+ *      the first rename, and the service restarts only after both are in
+ *      place. With neither source flag, an already-installed executor whose
+ *      SemVer sits inside this exclave's `execdVersionAllowed` range is
+ *      reused (its shim must still match, when the probe says one is
+ *      required), so a re-run that only updates host.json/unit needs no
+ *      token;
  *   5. union this exclave and uid into `/var/lib/muzzle-execd/host.json`
  *      (immutable `hostId`, exclusive lock);
  *   6. write `/etc/muzzle/grant-keys.json` only when absent (`--grant-keys-file`,
@@ -91,6 +102,10 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
   --token-file <path>     read the token from a file (keeps it out of the shell history)
   --execd-file <path>     offline fallback: install this muzzle-execd binary
   --execd-sha256 <hex>    with --execd-file: require this sha256 of the file
+  --shim-file <path>      the fd-exec shim (muzzle-execd-shim) to install with it;
+                          required whenever a new executor is installed — the daemon
+                          fails closed without it
+  --shim-sha256 <hex>     with --shim-file: require this sha256 of the file
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
   --force-downgrade       allow installing an older muzzle-execd than the installed one
   --help                  this text
@@ -162,6 +177,10 @@ export interface SudoGateOptions {
   execdFile: string | null;
   /** Optional sha256 pin for `--execd-file` (the token path carries x-execd-sha256). */
   execdSha256: string | null;
+  /** The fd-exec shim binary to install alongside the executor (required). */
+  shimFile: string | null;
+  /** Optional sha256 pin for `--shim-file`. */
+  shimSha256: string | null;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
   help: boolean;
@@ -185,6 +204,8 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
     tokenFile: null,
     execdFile: null,
     execdSha256: null,
+    shimFile: null,
+    shimSha256: null,
     grantKeysFile: null,
     forceDowngrade: false,
     help: false,
@@ -259,6 +280,22 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         i = at;
         break;
       }
+      case "--shim-file": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.shimFile = value;
+        i = at;
+        break;
+      }
+      case "--shim-sha256": {
+        const [value, at] = takeValue(flag, inline, i);
+        const hex = value.trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(hex)) {
+          throw new Error("--shim-sha256 must be a 64-char hex sha256");
+        }
+        options.shimSha256 = hex;
+        i = at;
+        break;
+      }
       case "--grant-keys-file": {
         const [value, at] = takeValue(flag, inline, i);
         options.grantKeysFile = value;
@@ -275,6 +312,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
   }
   if (options.execdSha256 !== null && options.execdFile === null) {
     throw new Error("--execd-sha256 only makes sense with --execd-file");
+  }
+  if (options.shimSha256 !== null && options.shimFile === null) {
+    throw new Error("--shim-sha256 only makes sense with --shim-file");
   }
   return options;
 }
@@ -430,17 +470,50 @@ interface ExecdInstall {
 }
 
 /**
- * Installs the artifact and reports the version transition. A downgrade is
- * refused unless `--force-downgrade`: versions are compared by the execd's own
- * SemVer, and an older executor is a deliberate operator decision, not a default.
+ * Answers whether an executor binary requires the fd-exec shim, by asking the
+ * binary itself: `--requires-shim` prints "true" (exit 0) on builds that exec
+ * payloads through the shim. Builds predating the shim do not know the flag
+ * and exit non-zero with a usage error — those are legacy executors that
+ * never needed a shim. Any inconclusive answer reads as "not required": the
+ * failure direction is safe, because a shim-requiring daemon installed
+ * without its shim fails closed at exec time with a clear `shim_missing`
+ * error rather than running anything unchecked.
  */
-function installExecd(options: {
+function executorRequiresShim(exec: ExecFn, binaryPath: string): boolean {
+  const result = exec([binaryPath, "--requires-shim"]);
+  return result.status === 0 && result.stdout.trim() === "true";
+}
+
+/**
+ * Installs the executor, plus the fd-exec shim when the executor requires
+ * one, and reports the version transition. A downgrade is refused unless
+ * `--force-downgrade`: versions are compared by the execd's own SemVer, and
+ * an older executor is a deliberate operator decision, not a default.
+ *
+ * The staged executor is probed (`--requires-shim`) to learn whether it needs
+ * the shim — the binary is the authority, not the Hub and not a version
+ * guess. Legacy (pre-shim) executors install alone; shim-requiring executors
+ * install as a pair. Either way everything is staged and verified (the staged
+ * `--version` of each artifact, and the shim's version must equal the
+ * executor's — the pair moves together) BEFORE the first rename, so a corrupt
+ * download or a mismatched shim never leaves a half-installed pair. The two
+ * renames themselves are not atomic together; a failure between them still
+ * leaves the daemon fail-closed (it refuses every exec until a matching shim
+ * is in place), which is the safe direction.
+ */
+async function installExecdPair(options: {
   paths: SudoGatePaths;
-  artifact: ExecdArtifact;
+  execd: ExecdArtifact;
+  /**
+   * Resolves the shim artifact (file or Hub download). Called only when the
+   * staged executor probe says a shim is required, so a legacy executor never
+   * spends a token half or demands a `--shim-file` it does not need.
+   */
+  resolveShim: () => Promise<ExecdArtifact>;
   exec: ExecFn;
   forceDowngrade: boolean;
   log: (line: string) => void;
-}): ExecdInstall {
+}): Promise<ExecdInstall> {
   // A v1 binary has no `--version`, so `installedExecdVersion` returns null for
   // it exactly as for an absent file. The presence check keeps the two apart:
   // an installed binary with an unreadable version is a pre-2.0 executor and
@@ -450,16 +523,27 @@ function installExecd(options: {
     ? installedExecdVersion(options.exec, options.paths.execdBinary)
     : null;
 
-  // Stage the new binary next to the target and read its version before it
-  // replaces anything, so a corrupt download never overwrites a working host.
-  const staged = `${options.paths.execdBinary}.new-${process.pid}`;
+  const stagedExecd = `${options.paths.execdBinary}.new-${process.pid}`;
+  const stagedShim = `${options.paths.execdShim}.new-${process.pid}`;
   mkdirSync(dirname(options.paths.execdBinary), { recursive: true, mode: 0o755 });
-  writeRootOwned(staged, options.artifact.bytes, 0o755);
+  mkdirSync(dirname(options.paths.execdShim), { recursive: true, mode: 0o755 });
+  writeRootOwned(stagedExecd, options.execd.bytes, 0o755);
+  const source = options.execd.source === "download" ? "downloaded" : "given";
+  const cleanup = (): void => {
+    // A refused staged pair must not litter the install directory.
+    for (const staged of [stagedExecd, stagedShim]) {
+      try {
+        unlinkSync(staged);
+      } catch {
+        // Already renamed (the success path) or never written.
+      }
+    }
+  };
   try {
-    const reported = options.exec([staged, "--version"]);
+    const reported = options.exec([stagedExecd, "--version"]);
     if (reported.status !== 0) {
       throw new Error(
-        `the ${options.artifact.source === "download" ? "downloaded" : "given"} muzzle-execd does not run ` +
+        `the ${source} muzzle-execd does not run ` +
           `(${reported.stderr.trim() || `exit ${reported.status}`}); nothing was installed`,
       );
     }
@@ -478,12 +562,44 @@ function installExecd(options: {
       }
     }
 
-    renameSync(staged, options.paths.execdBinary);
-    chmodSync(options.paths.execdBinary, 0o755);
-    try {
-      chownSync(options.paths.execdBinary, 0, 0);
-    } catch {
-      // Non-root tests only.
+    // The binary itself declares whether it needs the shim.
+    const shimRequired = executorRequiresShim(options.exec, stagedExecd);
+    let shimVersion: string | null = null;
+    if (shimRequired) {
+      // Resolve and stage the shim only now: a legacy executor never spends a
+      // token half or demands a --shim-file it does not need, and a refusal
+      // here still happens before anything is renamed.
+      const shim = await options.resolveShim();
+      writeRootOwned(stagedShim, shim.bytes, 0o755);
+      const shimReported = options.exec([stagedShim, "--version"]);
+      if (shimReported.status !== 0) {
+        throw new Error(
+          `the ${source} muzzle-execd-shim does not run ` +
+            `(${shimReported.stderr.trim() || `exit ${shimReported.status}`}); nothing was installed`,
+        );
+      }
+      shimVersion = shimReported.stdout.trim();
+      if (shimVersion !== version) {
+        throw new Error(
+          `the muzzle-execd-shim reports ${shimVersion === "" ? "no version" : shimVersion}, but the ` +
+            `executor being installed is ${version}; the pair must come from the same release ` +
+            "(rebuild both with clients/execd/build.sh); nothing was installed",
+        );
+      }
+    }
+
+    renameSync(stagedExecd, options.paths.execdBinary);
+    if (shimVersion !== null) renameSync(stagedShim, options.paths.execdShim);
+    for (const target of [
+      options.paths.execdBinary,
+      ...(shimVersion === null ? [] : [options.paths.execdShim]),
+    ]) {
+      chmodSync(target, 0o755);
+      try {
+        chownSync(target, 0, 0);
+      } catch {
+        // Non-root tests only.
+      }
     }
 
     const action = !installed ? "installed" : previous === version ? "unchanged" : "upgraded";
@@ -491,14 +607,17 @@ function installExecd(options: {
       `muzzle-execd ${options.paths.execdBinary} — ${action}` +
         (installed ? ` ${previous ?? "no version"} -> ${version}` : ` ${version}`),
     );
+    if (shimVersion !== null) {
+      options.log(`muzzle-execd-shim ${options.paths.execdShim} — ${action} ${shimVersion}`);
+    } else {
+      options.log(
+        `muzzle-execd-shim — not installed: muzzle-execd ${version} predates the fd-exec ` +
+          "shim and does not require one (legacy executor)",
+      );
+    }
     return { version, action };
   } catch (error) {
-    // A refused staged binary must not litter the install directory.
-    try {
-      unlinkSync(staged);
-    } catch {
-      // Already renamed (the success path) or never written.
-    }
+    cleanup();
     throw error;
   }
 }
@@ -546,6 +665,125 @@ function reuseInstalledExecd(options: {
     `${state}. Re-run with --token (from the Console) or --execd-file <path> to install a ` +
       "current muzzle-execd.",
   );
+}
+
+/**
+ * Reads the fd-exec shim from `--shim-file` (offline) or from the Hub's
+ * `GET /api/execd/download-shim?token=…` (the pair's second half, sha-pinned
+ * by its `x-execd-sha256` header). Called only when the executor probe says
+ * the shim is required — legacy executors never reach this. A Hub answer of
+ * `x-execd-shim-status: not-required` means the release carries no shim asset
+ * while the executor demands one: a broken release, refused with a precise
+ * message rather than a guessed 401.
+ */
+async function resolveShimArtifact(options: {
+  token: string | null;
+  shimFile: string | null;
+  /** Optional sha256 pin for the `--shim-file` bytes (hex, lowercase). */
+  shimSha256: string | null;
+  fetch: FetchFn;
+  config: Config;
+}): Promise<ExecdArtifact> {
+  if (options.shimFile !== null) {
+    const bytes = new Uint8Array(readFileSync(options.shimFile));
+    if (bytes.length === 0) throw new Error(`${options.shimFile} is empty`);
+    if (options.shimSha256 !== null) {
+      const actual = sha256Hex(bytes);
+      if (actual !== options.shimSha256) {
+        throw new Error(
+          `${options.shimFile} failed its sha256 check (expected ${options.shimSha256}, got ${actual})`,
+        );
+      }
+    }
+    return { bytes, source: "file" };
+  }
+  if (options.token === null) {
+    throw new Error(
+      "no muzzle-execd-shim source: pass --shim-file <path> (built alongside muzzle-execd by " +
+        "clients/execd/build.sh) or --token <tok> (the Hub serves the shim as the second half " +
+        "of the download pair). The daemon fails closed without its shim, so installing a new " +
+        "executor without one would leave the host unable to exec.",
+    );
+  }
+  // The token path: the Hub serves the shim as the pair's second half, each
+  // half single-use per token (the executor download consumed the first).
+  const base = options.config.baseUrl.replace(/\/+$/, "");
+  const url = `${base}/api/execd/download-shim?token=${encodeURIComponent(options.token)}`;
+  const response = await options.fetch(url, { ca: options.config.serverCerts });
+  if (response.header("x-execd-shim-status") === "not-required") {
+    // The Hub says the release carries no shim asset, but the executor probe
+    // said one is required: the release is incomplete. Refuse precisely
+    // instead of guessing from the status code.
+    throw new Error(
+      "the Hub reports this release carries no shim asset (shim_not_required), but the " +
+        "executor being installed requires one — the release is incomplete; pass " +
+        "--shim-file <path> (built by clients/execd/build.sh) or ask the Hub operator to " +
+        "republish the release with its shim asset",
+    );
+  }
+  if (response.status !== 200) {
+    throw new Error(
+      `the Hub refused the shim download (HTTP ${response.status}); pass --shim-file <path> ` +
+        "(built by clients/execd/build.sh), or mint a fresh token from a Hub whose latest " +
+        "execd release publishes the shim asset",
+    );
+  }
+  const expected = response.header("x-execd-sha256");
+  if (expected === null || !/^[0-9a-fA-F]{64}$/.test(expected)) {
+    throw new Error(
+      "the shim download response carried no x-execd-sha256 header; refusing to install",
+    );
+  }
+  const bytes = await response.bytes();
+  const actual = sha256Hex(bytes);
+  if (actual !== expected.toLowerCase()) {
+    throw new Error(
+      `muzzle-execd-shim download failed its sha256 check (expected ${expected.toLowerCase()}, got ${actual})`,
+    );
+  }
+  return { bytes, source: "download" };
+}
+
+/**
+ * The reuse path keeps an installed executor, so it must also keep its shim:
+ * the daemon fails closed without one. The installed shim has to report the
+ * same version as the installed executor — the pair moves together — otherwise
+ * the host is refused and the operator is told to install a matching pair.
+ */
+function verifyInstalledPair(options: {
+  paths: SudoGatePaths;
+  exec: ExecFn;
+  execdVersion: string;
+  log: (line: string) => void;
+}): void {
+  // The installed binary declares whether it needs the shim — a legacy
+  // (pre-shim) executor re-runs fine with no shim installed.
+  if (!executorRequiresShim(options.exec, options.paths.execdBinary)) {
+    options.log(
+      `muzzle-execd-shim — not required by the installed muzzle-execd ${options.execdVersion} ` +
+        "(legacy pre-shim executor)",
+    );
+    return;
+  }
+  const shim = options.paths.execdShim;
+  const pairHint =
+    "Re-run with --execd-file <path> and --shim-file <path> to install a matching pair.";
+  if (!existsSync(shim)) {
+    throw new Error(
+      `no muzzle-execd-shim is installed at ${shim}, but the executor at ` +
+        `${options.paths.execdBinary} is ${options.execdVersion} and fails closed without its ` +
+        `shim. ${pairHint}`,
+    );
+  }
+  const version = installedExecdVersion(options.exec, shim);
+  if (version !== options.execdVersion) {
+    throw new Error(
+      `the muzzle-execd-shim installed at ${shim} reports ` +
+        `${version === null ? "no version" : version}, but the executor is ` +
+        `${options.execdVersion}; the pair must match. ${pairHint}`,
+    );
+  }
+  options.log(`muzzle-execd-shim ${shim} — unchanged ${version} (installed; matches the executor)`);
 }
 
 /**
@@ -1020,32 +1258,54 @@ export async function runSudoGate(
       log,
     });
 
-    // 4. The executor binary (consumes the single-use token). Only an explicit
-    //    source installs bytes: with neither `--token` nor `--execd-file` this
-    //    keeps an installed binary whose own SemVer satisfies execdVersionAllowed,
-    //    so a re-run that only updates host.json/unit needs no token at all.
-    const install =
-      options.execdFile === null && token === null
-        ? reuseInstalledExecd({
+    // 4. The executor binary, plus the fd-exec shim when the executor
+    //    requires one (the staged binary's own --requires-shim probe decides —
+    //    legacy pre-shim executors install alone). Only an explicit source
+    //    installs bytes: with neither `--token` nor `--execd-file` this keeps
+    //    an installed executor whose SemVer satisfies execdVersionAllowed
+    //    (and whose shim still matches, when required), so a re-run that only
+    //    updates host.json/unit needs no token at all.
+    //
+    //    Token consumption, stated accurately: the executor download spends
+    //    the token's executor half first; the shim half is spent only when
+    //    the probe says a shim is required. A shim download failure therefore
+    //    can consume the executor half — nothing is installed or renamed in
+    //    that case, and the error says to re-mint or pass --shim-file. Offline
+    //    (--execd-file), a missing --shim-file for a shim-requiring executor
+    //    refuses before anything is staged or renamed.
+    const installing = options.execdFile !== null || token !== null;
+    const install = installing
+      ? await installExecdPair({
+          paths,
+          execd: await resolveExecdArtifact({
             paths,
-            exec,
-            log,
-            execdVersionAllowed: cfg.execdVersionAllowed,
-          })
-        : installExecd({
-            paths,
-            artifact: await resolveExecdArtifact({
-              paths,
+            token,
+            execdFile: options.execdFile,
+            execdSha256: options.execdSha256,
+            fetch: fetchFn,
+            config: cfg,
+          }),
+          resolveShim: () =>
+            resolveShimArtifact({
               token,
-              execdFile: options.execdFile,
-              execdSha256: options.execdSha256,
+              shimFile: options.shimFile,
+              shimSha256: options.shimSha256,
               fetch: fetchFn,
               config: cfg,
             }),
-            exec,
-            forceDowngrade: options.forceDowngrade,
-            log,
-          });
+          exec,
+          forceDowngrade: options.forceDowngrade,
+          log,
+        })
+      : reuseInstalledExecd({
+          paths,
+          exec,
+          log,
+          execdVersionAllowed: cfg.execdVersionAllowed,
+        });
+    if (!installing) {
+      verifyInstalledPair({ paths, exec, execdVersion: install.version, log });
+    }
 
     // 5. The host state: union this exclave + uid, keep the hostId.
     const hostOutcome = ensureHostState({

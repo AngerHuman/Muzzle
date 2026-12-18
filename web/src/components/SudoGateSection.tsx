@@ -45,7 +45,8 @@ const MINT_FALLBACK = "Couldn't mint a download token.";
 
 /**
  * The download token's lifetime, mirrored from the server
- * (`EXECD_DOWNLOAD_TOKEN_TTL_MS`): single-use, 10 minutes. The setup block
+ * (`EXECD_DOWNLOAD_TOKEN_TTL_MS`): 10 minutes, each artifact half single-use.
+ * The setup block
  * re-mints when it renders and when the command is copied, and re-arms at
  * expiry, so a token left on screen is never shown dead.
  */
@@ -65,7 +66,7 @@ export interface SudoGateSectionDeps {
   refresh(): void | Promise<void>;
   updateExclaveSudo(id: string, patch: { enabled?: boolean }): Promise<ExclaveRecord>;
   revokeExclaveSudo(id: string, killInFlight?: boolean): Promise<SudoRevokeResponse>;
-  /** Mint a single-use execd download token for a build target (admin). */
+  /** Mint an execd download token (executor + shim halves) for a target (admin). */
   mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse>;
   /** The latest public `execd-v*` release (admin); `null`-able failure. */
   fetchLatest(): Promise<ExecdLatestResponse>;
@@ -148,10 +149,12 @@ function missingElevationReasons(posture: ExclavePosture): string[] {
 
 /**
  * The one-line host activation command: `--sudo-gate` self-installs
- * muzzle-execd and registers this exclave in host.json, `--allow-uid` pins the
- * agent user from the posture, and `--token` fetches the pinned execd binary
- * from the Hub's token-authenticated download endpoint. `--token-file` is
- * accepted for hygiene; `--execd-file` is the offline fallback.
+ * muzzle-execd and its fd-exec shim as a version-matched pair and registers
+ * this exclave in host.json, `--allow-uid` pins the agent user from the
+ * posture, and `--token` fetches both halves from the Hub's token-authenticated
+ * download endpoints (the daemon fails closed without its shim, so the pair
+ * rides on one token). `--token-file` is accepted for hygiene; `--execd-file`
+ * + `--shim-file` are the offline fallback.
  */
 function setupCommand(agentUid: number | null, token: string | null): string {
   const uid = agentUid !== null ? String(agentUid) : "<uid>";
@@ -204,9 +207,9 @@ interface HostSetupProps {
  * The collapsible one-command host setup. Open by default exactly when the
  * posture cannot elevate yet (the operator is here because something is
  * missing); closed when the executor is ready, so the healthy path stays
- * quiet. The command carries a freshly minted single-use `--token`; the token
- * is re-minted when the block renders, when it is copied, and when the
- * previous one hits its 10-minute TTL.
+ * quiet. The command carries a freshly minted `--token` (each artifact half
+ * single-use); the token is re-minted when the block renders, when it is
+ * copied, and when the previous one hits its 10-minute TTL.
  */
 function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupProps): ReactElement {
   const [open, setOpen] = useState(defaultOpen);
@@ -259,8 +262,8 @@ function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupPr
   );
 
   const handleCopy = () => {
-    // Copying re-mints: tokens are single-use, so the copied command always
-    // carries a token that has never been redeemed.
+    // Copying re-mints: each token half is single-use, so the copied command
+    // always carries a token whose halves have never been redeemed.
     void mint().then(async (fresh) => {
       const ok = await copyToClipboard(setupCommand(posture?.agentUid ?? null, fresh));
       setCopyState(ok ? "copied" : "failed");
@@ -299,10 +302,12 @@ function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupPr
             </Button>
           </div>
           <span className="field__hint">
-            Installs muzzle-execd and registers this exclave in host.json. The --token is a
-            single-use download token minted by the Hub (valid 10 minutes); copying re-mints a fresh
-            one. --token-file is accepted for hygiene. Offline, use --execd-file &lt;path&gt;
-            --execd-sha256 &lt;sha256&gt; instead of --token.
+            Installs muzzle-execd (plus its fd-exec shim when the executor requires one — legacy
+            pre-shim releases install the executor alone) and registers this exclave in host.json.
+            The --token is a download token minted by the Hub (valid 10 minutes; each artifact half
+            is single-use); copying re-mints a fresh one. --token-file is accepted for hygiene.
+            Offline, use --execd-file &lt;path&gt; --shim-file &lt;path&gt; (optionally
+            --execd-sha256 / --shim-sha256) instead of --token.
           </span>
           {mintError !== null ? (
             <div className="form-error" role="alert">

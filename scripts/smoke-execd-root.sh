@@ -27,7 +27,8 @@ BUN="${BUN:-$(command -v bun 2>/dev/null || true)}"
 [ -n "${BUN}" ] || BUN="${SMOKE_HOME}/.bun/bin/bun"
 [ -x "${BUN}" ] || { echo "bun not found (set BUN=...)" >&2; exit 1; }
 BIN="${EXECD_BIN:-${REPO}/dist/muzzle-execd}"
-[ -x "${BIN}" ] || "${REPO}/clients/execd/build.sh"
+SHIM_SRC="${EXECD_SHIM:-${REPO}/dist/muzzle-execd-shim}"
+[ -x "${BIN}" ] && [ -x "${SHIM_SRC}" ] || "${REPO}/clients/execd/build.sh"
 
 SMOKE_UID="$(id -u "${SMOKE_USER}")"
 SMOKE_GID="$(id -g "${SMOKE_USER}")"
@@ -75,12 +76,20 @@ chmod 0644 "${CONF}"/*.json "${CONF}"/*.pem
 chown root:root "${CONF}"/*.json "${CONF}"/*.pem "${STATE}/host.json"
 chmod 0644 "${STATE}/host.json"
 
+# The daemon fails closed without a root-owned, non-writable fd-exec shim, so
+# stage a root-owned copy of the built artifact next to the config.
+SHIM="${CONF}/muzzle-execd-shim"
+cp "${SHIM_SRC}" "${SHIM}"
+chown root:root "${SHIM}"
+chmod 0755 "${SHIM}"
+
 "${BIN}" \
   --host "${STATE}/host.json" \
   --keys "${CONF}/grant-keys.json" \
   --socket "${WORK}/exec.sock" \
   --socket-group "${SMOKE_GROUP}" \
   --jti "${STATE}/jti.db" \
+  --shim "${SHIM}" \
   >"${WORK}/execd.log" 2>&1 &
 SERVER_PID=$!
 

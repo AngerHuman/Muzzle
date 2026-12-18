@@ -1,6 +1,6 @@
 import { sign as cryptoSign, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SUDO_GRANT_DOMAIN_PREFIX, type SudoGrantEnvelope } from "@muzzle/protocol/sudo";
@@ -66,6 +66,8 @@ export interface RootExecdOptions {
   /** Primary group of the test user; the socket is chowned to it. */
   socketGroup?: string;
   binaryPath?: string;
+  /** The fd-exec shim; defaults to dist/muzzle-execd-shim next to the binary. */
+  shimPath?: string;
 }
 
 export class RootExecd {
@@ -75,6 +77,7 @@ export class RootExecd {
     proc: Bun.Subprocess<"ignore", "pipe", "pipe">,
     private readonly dir: string,
     private readonly binaryPath: string,
+    private readonly shimPath: string,
     private readonly hostPath: string,
     private readonly keysPath: string,
     private readonly jtiDbPath: string,
@@ -87,8 +90,10 @@ export class RootExecd {
 
   static async start(options: RootExecdOptions): Promise<RootExecd> {
     const binaryPath = options.binaryPath ?? join(REPO_ROOT, "dist/muzzle-execd");
+    const shimSource = options.shimPath ?? join(REPO_ROOT, "dist/muzzle-execd-shim");
     try {
       await stat(binaryPath);
+      await stat(shimSource);
     } catch {
       const built = Bun.spawnSync(["bun", "run", "build:execd"], {
         cwd: REPO_ROOT,
@@ -116,6 +121,13 @@ export class RootExecd {
     const hostPath = join(state, "host.json");
     const keysPath = join(etc, "grant-keys.json");
     const jtiDbPath = join(state, "jti.db");
+    // The daemon fails closed unless the shim is root-owned and not writable,
+    // so the developer-owned dist artifact is copied into the root-owned temp
+    // tree rather than chowned in place.
+    const shimPath = join(etc, "muzzle-execd-shim");
+    await copyFile(shimSource, shimPath);
+    sudo(["chown", "root:root", shimPath], REPO_ROOT);
+    sudo(["chmod", "0755", shimPath], REPO_ROOT);
     await writeFile(
       hostPath,
       `${JSON.stringify(
@@ -139,6 +151,7 @@ export class RootExecd {
       undefined as unknown as Bun.Subprocess<"ignore", "pipe", "pipe">,
       dir,
       binaryPath,
+      shimPath,
       hostPath,
       keysPath,
       jtiDbPath,
@@ -203,6 +216,8 @@ export class RootExecd {
         this.socketPath,
         "--socket-group",
         this.socketGroup,
+        "--shim",
+        this.shimPath,
       ],
       { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
     );

@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { DEFAULT_HOST_STATE_PATH, type HostState } from "@muzzle/protocol/host-state";
 import { createAuditSink } from "./audit";
 import {
@@ -9,6 +8,7 @@ import {
   loadGrantKeys,
   loadHostState,
 } from "./config";
+import { createHostSnapshot, HostSnapshotHolder, reloadSnapshot } from "./host-snapshot";
 import { JtiStore } from "./jti-store";
 import { runKeysSet } from "./keys-set";
 import { probeSocket } from "./probe";
@@ -17,6 +17,9 @@ import { type ExecdServer, peerCredSupported, startExecdServer } from "./server"
 import { runStatus } from "./status";
 import { runUninstall } from "./uninstall";
 import { EXECD_VERSION } from "./version";
+
+export type { ReloadResult } from "./host-snapshot";
+export { reloadState } from "./host-snapshot";
 
 /**
  * `muzzle-execd` CLI and process lifecycle. The binary is host-level and
@@ -43,6 +46,7 @@ const DEFAULT_KEYS_PATH = "/etc/muzzle/grant-keys.json";
 export type CliMode =
   | "run"
   | "version"
+  | "requires-shim"
   | "help"
   | "status"
   | "keys-set"
@@ -57,6 +61,8 @@ export interface CliOptions {
   socketPath: string | null;
   socketGroup: string | null;
   jtiDbPath: string | null;
+  /** `--shim <path>`: override the fd-exec shim location. */
+  shimPath: string | null;
   /** `keys set <path>`: the candidate file to validate and install. */
   sourceKeysPath: string | null;
   /** `uninstall --purge`: also drop `/etc/muzzle` and `/var/lib/muzzle-execd`. */
@@ -88,7 +94,12 @@ Options:
   --socket <path>    override the default UDS path (${EXECD_DEFAULTS.socketPath})
   --socket-group <g> override the socket group (${EXECD_DEFAULTS.socketGroup})
   --jti <path>       override the replay store (${EXECD_DEFAULTS.jtiDbPath})
+  --shim <path>      override the fd-exec shim (${EXECD_DEFAULTS.shimPath})
   --version          print the execd version (clients/execd/version.txt), then exit
+  --requires-shim    print "true" when this build execs payloads through the
+                     fd-exec shim, then exit (installers probe this to decide
+                     whether a host needs the shim installed; builds that
+                     predate the shim do not know the flag and exit 2)
   --help             this text
 
 Signals (run):
@@ -110,6 +121,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     socketPath: null,
     socketGroup: null,
     jtiDbPath: null,
+    shimPath: null,
     sourceKeysPath: null,
     purge: false,
     force: false,
@@ -118,6 +130,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   const positional: string[] = [];
   let help = false;
   let version = false;
+  let requiresShim = false;
   let probe = false;
 
   const takeValue = (flag: string, inline: string | undefined, index: number): [string, number] => {
@@ -142,6 +155,13 @@ export function parseArgs(argv: readonly string[]): CliOptions {
       case "--version":
       case "-v":
         version = true;
+        break;
+      case "--requires-shim":
+        // Capability probe for installers (sudo-gate): this build execs every
+        // payload through the fd-exec shim, so a host needs the shim installed
+        // beside the daemon. Builds predating the shim do not know this flag
+        // and exit 2 — installers read that as "legacy, no shim required".
+        requiresShim = true;
         break;
       case "--probe":
         // Hidden: `status` re-executes this binary as an allowed uid to make
@@ -184,6 +204,12 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         i = at;
         break;
       }
+      case "--shim": {
+        const [value, at] = takeValue(flag, inline, i);
+        options.shimPath = value;
+        i = at;
+        break;
+      }
       default:
         // A bare word is a subcommand (`status`, `keys set …`, `uninstall`);
         // anything that looks like a flag is a typo and must fail loudly — a
@@ -199,7 +225,15 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   }
 
   options.sourceKeysPath = command.sourceKeysPath;
-  options.mode = help ? "help" : version ? "version" : probe ? "probe" : command.mode;
+  options.mode = help
+    ? "help"
+    : version
+      ? "version"
+      : requiresShim
+        ? "requires-shim"
+        : probe
+          ? "probe"
+          : command.mode;
   return options;
 }
 
@@ -242,68 +276,6 @@ function log(message: string): void {
   process.stderr.write(`[muzzle-execd] ${message}\n`);
 }
 
-/** The state a SIGHUP produces: reloaded host/keys plus any journald lines. */
-export interface ReloadResult {
-  host: HostState;
-  keys: GrantKeySet;
-  errors: string[];
-}
-
-/**
- * Pure SIGHUP decision, extracted so the keep-old rules are testable without a
- * live socket or root:
- * - a broken `grant-keys.json` keeps the previous key set (a typo must not take
- *   a working host offline);
- * - a deleted `grant-keys.json` becomes the empty set (explicit deny-all);
- * - a broken `host.json` keeps the previous state (admit the uids/exclaves the
- *   host was already serving rather than locking every agent out);
- * - a `host.json` whose `hostId` changed is refused outright: every signed
- *   grant is bound to the old id, so accepting the new one would silently
- *   invalidate the whole host identity mid-flight;
- * - a deleted `host.json` is an error, not an empty state: an absent file means
- *   the operator removed the host pairing, which needs a restart to be
- *   deliberate.
- */
-export function reloadState(
-  options: Pick<CliOptions, "hostPath" | "keysPath">,
-  current: { host: HostState; keys: GrantKeySet },
-  loaderOptions?: { enforcePermissions?: boolean },
-): ReloadResult {
-  const errors: string[] = [];
-
-  let keys = current.keys;
-  try {
-    keys = existsSync(options.keysPath)
-      ? loadGrantKeys(options.keysPath, loaderOptions)
-      : { keys: [], byKid: new Map() };
-  } catch (error) {
-    errors.push(
-      `grant-keys.json rejected, keeping previous keys: ` +
-        `${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  let host = current.host;
-  try {
-    const next = loadHostState(options.hostPath, loaderOptions);
-    if (next.hostId !== current.host.hostId) {
-      errors.push(
-        `host.json hostId changed (${current.host.hostId} -> ${next.hostId}), keeping previous state: ` +
-          "hostId is immutable, recreate the host pairing instead of renaming it.",
-      );
-    } else {
-      host = next;
-    }
-  } catch (error) {
-    errors.push(
-      `host.json rejected, keeping previous state: ` +
-        `${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  return { host, keys, errors };
-}
-
 async function run(options: CliOptions): Promise<number> {
   if (!peerCredSupported()) {
     log("SO_PEERCRED is unavailable; refusing to start");
@@ -315,6 +287,7 @@ async function run(options: CliOptions): Promise<number> {
     ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
     ...(options.socketGroup === null ? {} : { socketGroup: options.socketGroup }),
     ...(options.jtiDbPath === null ? {} : { jtiDbPath: options.jtiDbPath }),
+    ...(options.shimPath === null ? {} : { shimPath: options.shimPath }),
   };
 
   let host: HostState;
@@ -339,16 +312,14 @@ async function run(options: CliOptions): Promise<number> {
     return 1;
   }
 
-  // SIGHUP mutates these two references under the running process; the
-  // executor and the server read through the accessors, so a reload never
-  // needs a restart.
-  let currentHost: HostState = host;
-  let currentKeys: GrantKeySet = keys;
+  // The one mutable reference in the daemon: an immutable snapshot whose
+  // pointer SIGHUP swaps in a single assignment. The executor and the server
+  // read through the holder, so a reload never mutates state under an
+  // in-flight request — it hands the NEXT request a new frozen generation.
+  const holder = new HostSnapshotHolder(createHostSnapshot(config, host, keys));
 
   const executor = new Executor({
-    config,
-    host: () => currentHost,
-    keys: () => currentKeys,
+    snapshot: () => holder.get(),
     jti,
     audit,
   });
@@ -356,12 +327,10 @@ async function run(options: CliOptions): Promise<number> {
   let server: ExecdServer;
   try {
     server = await startExecdServer({
-      config,
-      // The same reload closures the executor reads through: `probe` and the
-      // uid gate share ONE host state/key set storage, so SIGHUP never needs a
-      // `server.reload()` to stay in sync (F07).
-      host: () => currentHost,
-      keys: () => currentKeys,
+      // The same holder the executor reads through: `probe` and the uid gate
+      // share ONE snapshot storage, so SIGHUP never needs a `server.reload()`
+      // to stay in sync (F07).
+      snapshot: () => holder.get(),
       executor,
       audit,
       ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
@@ -375,7 +344,7 @@ async function run(options: CliOptions): Promise<number> {
     return 1;
   }
 
-  log(`listening on ${server.socketPath} as host ${currentHost.hostId}`);
+  log(`listening on ${server.socketPath} as host ${holder.get().host.hostId}`);
 
   // The jti table is append-only between restarts; without this timer it grows
   // for the lifetime of the daemon. `unref` keeps shutdown independent of it.
@@ -383,16 +352,18 @@ async function run(options: CliOptions): Promise<number> {
   pruneTimer.unref?.();
 
   const reload = (): void => {
-    const next = reloadState(options, { host: currentHost, keys: currentKeys });
+    // Build the next generation off-disk first, then swap the reference once:
+    // the keep-previous/deny-all decisions happen before the swap, so a broken
+    // file can never leave the daemon serving a half-reloaded state.
+    const next = reloadSnapshot(options, holder.get());
     for (const error of next.errors) log(`SIGHUP: ${error}`);
-    currentHost = next.host;
-    currentKeys = next.keys;
-    // No `server.reload`: the server reads host/keys through the same closures
-    // above, so rebinding them here IS the whole reload (F07).
+    holder.swap(next.snapshot);
+    // No `server.reload`: the server reads the snapshot through the same
+    // holder, so rebinding it here IS the whole reload (F07).
     log(
-      `SIGHUP: reloaded ${currentKeys.keys.length} key(s), ` +
-        `${currentHost.allowedUids.length} uid(s), ` +
-        `${currentHost.allowedExclaves.length} exclave(s)`,
+      `SIGHUP: reloaded ${next.snapshot.keys.keys.length} key(s), ` +
+        `${next.snapshot.host.allowedUids.length} uid(s), ` +
+        `${next.snapshot.host.allowedExclaves.length} exclave(s)`,
     );
   };
 
@@ -439,6 +410,15 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     // The execd's own SemVer, embedded at build time from
     // clients/execd/version.txt — one line, no protocol version.
     process.stdout.write(`${EXECD_VERSION}\n`);
+    return 0;
+  }
+
+  if (options.mode === "requires-shim") {
+    // Capability probe for installers: every build from this tree execs
+    // payloads through the fd-exec shim unconditionally, so the answer is
+    // always "true" here. The installer falls back to "legacy, no shim
+    // required" only when the binary does not know the flag at all (exit 2).
+    process.stdout.write("true\n");
     return 0;
   }
 

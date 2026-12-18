@@ -174,11 +174,18 @@ repo itself. The channels are independent by construction:
   literal `v` prefix, so an `execd-v2.1.0` tag never starts a Docker build.
 - execd releases are `execd-vX.Y.Z` tags. `.github/workflows/execd-release.yml`
   triggers on `tags: ["execd-v*"]` only, builds linux-x64 and linux-arm64
-  through `clients/execd/build.sh`, verifies `--version` prints the tag's
-  version as one line, writes `sha256sums.txt`, and uploads
-  `muzzle-execd-<ver>-linux-x64`, `muzzle-execd-<ver>-linux-arm64` and
-  `sha256sums.txt` to the GitHub Release (creating the release if needed).
-  Exclave binaries are never published here.
+  through `clients/execd/build.sh` — each target producing BOTH the daemon and
+  the static fd-exec shim (`muzzle-execd-shim-<ver>-linux-<arch>`; the arm64
+  shim is cross-compiled with `aarch64-linux-gnu-gcc` and every shim's ELF
+  machine is verified, so a wrong-arch shim fails the release instead of
+  shipping) — verifies `--version` prints the tag's version as one line,
+  writes `sha256sums.txt` over exactly the published assets, and uploads
+  `muzzle-execd-<ver>-linux-x64`, `muzzle-execd-<ver>-linux-arm64`,
+  `muzzle-execd-shim-<ver>-linux-x64`, `muzzle-execd-shim-<ver>-linux-arm64`
+  and `sha256sums.txt` to the GitHub Release (creating the release if needed).
+  The daemon and the shim are installed as a version-matched pair — a release
+  that published only the executors would leave every token install unable to
+  exec. Exclave binaries are never published here.
 
 Creating an execd release (the root release-please flow is untouched and keeps
 owning `v*`):
@@ -192,9 +199,27 @@ git push origin execd-v2.1.0
 
 The workflow fails if the tag does not equal `clients/execd/version.txt`. The
 Hub (`server/src/features/sudo/execd-dist.ts`) lists the repo's releases, picks
-the newest `execd-v*` tag, downloads the asset for the host's Linux target,
-verifies its sha256 against the release's `sha256sums.txt` and caches it under
-`<artifactDir>/execd` — the Hub never compiles execd locally anymore.
+the newest `execd-v*` tag, downloads the executor AND shim assets for the
+host's Linux target, verifies both sha256 against the release's
+`sha256sums.txt` and caches them under `<artifactDir>/execd` — the Hub never
+compiles execd locally anymore. `POST /api/execd/download-token` mints a token
+carrying both halves of ONE resolved release (`shimSha256`/`shimUrl` are absent
+only for releases that predate the shim asset; those install executor-only —
+the installer probes the binary's own `--requires-shim` flag rather than
+guessing from a 401, and `download-shim` answers legacy tokens with a dedicated
+`x-execd-shim-status: not-required` response).
+
+**Rollout constraint (old client vs new release):** an old `muzzle-mcp`
+sudo-gate binary only ever fetches `/api/execd/download` — it knows nothing
+about the shim half — so pointed at a shim-requiring release it installs the
+executor WITHOUT its shim and the daemon then fails closed at exec time
+(`exec_failed`, reason `shim_missing`, audited) until the client is upgraded
+or `--shim-file` is supplied. **Upgrade the Hub and every `muzzle-mcp` client
+BEFORE publishing the first shim-requiring `execd-v*` tag**; the daemon's
+fail-closed error is the safety net, not the rollout plan. The reverse
+direction is safe: a current client probes the executor's `--requires-shim`
+flag and installs legacy shim-less releases executor-only. (The same
+constraint is documented in `docs/ops/sudo-execd.md`.)
 
 ## Allowed execd versions: `execdVersionAllowed`
 

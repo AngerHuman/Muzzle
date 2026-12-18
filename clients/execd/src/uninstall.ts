@@ -161,16 +161,21 @@ export function runUninstall(options: UninstallOptions, deps: UninstallDeps = {}
     out("systemd           daemon-reload");
   }
 
-  try {
-    unlink(paths.binary);
-    out(`binary            removed ${paths.binary}`);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      problems.push(
-        `cannot remove ${paths.binary}: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    } else {
-      out(`binary            ${paths.binary} was already absent`);
+  for (const [label, target] of [
+    ["binary", paths.binary],
+    ["shim", paths.shim],
+  ] as const) {
+    try {
+      unlink(target);
+      out(`${label.padEnd(18)}removed ${target}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        problems.push(
+          `cannot remove ${target}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } else {
+        out(`${label.padEnd(18)}${target} was already absent`);
+      }
     }
   }
 

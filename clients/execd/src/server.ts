@@ -12,10 +12,19 @@ import {
   MAX_UDS_RESPONSE_BYTES,
   parseExecdRequest,
 } from "@muzzle/protocol/execd";
-import type { HostState } from "@muzzle/protocol/host-state";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
+import {
+  IsArrayOf,
+  IsOptional,
+  IsString,
+  MinLength,
+  Type,
+  ValidateNested,
+  Validator,
+  type ValidatorClass,
+} from "@muzzle/validator";
 import type { AuditSink } from "./audit";
-import { type ExecdRuntimeConfig, type GrantKeySet } from "./config";
+import type { HostSnapshot } from "./host-snapshot";
 import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
 import { RunnerError } from "./runner";
 import { EXECD_VERSION } from "./version";
@@ -31,8 +40,10 @@ const MAX_PENDING_PER_CONN = 16;
  * `probe|prepare|exec|cancel`, and never let a frame from one connection run in
  * another's name.
  *
- * The uid gate and `probe` read `host.json` through a getter, so a SIGHUP that
- * admits a new exclave (its uid and its exclave id) needs no restart.
+ * The uid gate and `probe` read the CURRENT `HostSnapshot` through the options
+ * getter, one atomic read per connect/probe, so a SIGHUP that admits a new
+ * exclave (its uid and its exclave id) needs no restart and can never hand a
+ * request a mix of two generations.
  *
  * `node:net` (not `Bun.listen`) because Bun exposes no socket fd, and the fd
  * is exactly what `getsockopt(SO_PEERCRED)` needs.
@@ -54,20 +65,16 @@ export interface ExecdExecutorPort {
 }
 
 export interface ExecdServerOptions {
-  /** The compiled-in ceilings (socket path/group, connection cap). */
-  config: ExecdRuntimeConfig;
-  /** The CURRENT `host.json`: the uid gate and `probe` read through this. */
-  host: () => HostState;
   /**
-   * The CURRENT grant keys: SIGHUP rebinds them under the running server and
-   * `probe` reads through this getter, so the key set lives in exactly one
-   * place (the reload closure in `index.ts`) instead of a closure AND a
-   * `RunningServer` copy kept in sync by `reload()` (F07).
+   * The CURRENT host snapshot: the uid gate, `probe` and the listener config
+   * (socket path/group, connection cap) all read through this one getter, so
+   * the snapshot lives in exactly one place (the holder in `index.ts`) instead
+   * of a closure AND a `RunningServer` copy kept in sync by `reload()` (F07).
    */
-  keys: () => GrantKeySet;
+  snapshot: () => HostSnapshot;
   executor: ExecdExecutorPort;
   audit: AuditSink;
-  /** Overrides `config.socketPath` (tests use a temp path). */
+  /** Overrides `snapshot().config.socketPath` (tests use a temp path). */
   socketPath?: string;
 }
 
@@ -94,7 +101,7 @@ export interface ExecdServerSeams {
   probeConnect?: (socketPath: string) => Socket;
 }
 
-/** The live server handle; host state/keys are read through the options getters. */
+/** The live server handle; the snapshot is read through the options getter. */
 export interface ExecdServer {
   readonly socketPath: string;
   /**
@@ -103,6 +110,84 @@ export interface ExecdServer {
    */
   readonly connectionCount: number;
   close(): Promise<void>;
+}
+
+// --- op param DTOs ---------------------------------------------------------------------
+//
+// AGENTS.md: DTO-shaped wire input is validated through `@muzzle/validator`,
+// never handwritten typeof/length checks. These DTOs carry exactly the shape
+// rules the handwritten checks enforced — no stricter, so no UDS error code
+// changes: the executor re-validates everything it trusts (the grant envelope
+// hardening stays in `verifyGrant`, the prepare rules in the runner's DTOs).
+
+const COMMAND_SHAPE_MESSAGE = "`command` must be a non-empty string.";
+const ARGS_SHAPE_MESSAGE = "`args` must be an array of strings.";
+const CWD_SHAPE_MESSAGE = "`cwd` must be a string.";
+const JTI_SHAPE_MESSAGE = "`jti` must be a non-empty string.";
+
+class PrepareParamsDto extends Validator {
+  @MinLength(1, { message: COMMAND_SHAPE_MESSAGE })
+  @IsString({ message: COMMAND_SHAPE_MESSAGE })
+  command: string;
+
+  @IsArrayOf("string", { message: ARGS_SHAPE_MESSAGE, itemMessage: ARGS_SHAPE_MESSAGE })
+  @IsOptional()
+  args?: string[];
+
+  @IsString({ message: CWD_SHAPE_MESSAGE })
+  @IsOptional()
+  cwd?: string;
+}
+
+const GRANT_ENVELOPE_MESSAGE = "`grant` must be an envelope object.";
+const GRANT_CARRY_MESSAGE = "`grant` must carry payloadB64 and sigB64.";
+
+/**
+ * The grant envelope as a nested DTO (AGENTS.md: wire input is validated
+ * through `@muzzle/validator`, never handwritten typeof checks). Both fields
+ * carry the exact pre-refactor refusal message, so a grant with a missing or
+ * wrong-typed `payloadB64`/`sigB64` keeps answering `` `grant` must carry
+ * payloadB64 and sigB64. `` with `bad_request`, and a missing or non-object
+ * grant keeps answering `` `grant` must be an envelope object. `` — in JSON
+ * terms an array is not an object, so an array grant answers the envelope
+ * message (the old JS `typeof [] === "object"` quirk let arrays reach the
+ * field check; no wire caller can rely on that). The base64url alphabet, size
+ * cap and signature check stay in `verifyGrant`, so an empty-but-stringy
+ * envelope still answers `grant_invalid_signature` rather than `bad_request`.
+ * Nested validation rebuilds the envelope from these two fields — the whole
+ * `SudoGrantEnvelope` type — and strips unknown keys, which nothing reads (the
+ * kid lives inside the signed payload).
+ */
+class GrantEnvelopeDto extends Validator {
+  @IsString({ message: GRANT_CARRY_MESSAGE })
+  payloadB64: string;
+
+  @IsString({ message: GRANT_CARRY_MESSAGE })
+  sigB64: string;
+}
+
+class ExecParamsDto extends Validator {
+  @ValidateNested({ message: GRANT_ENVELOPE_MESSAGE })
+  @Type(() => GrantEnvelopeDto)
+  grant: SudoGrantEnvelope;
+}
+
+class CancelParamsDto extends Validator {
+  @MinLength(1, { message: JTI_SHAPE_MESSAGE })
+  @IsString({ message: JTI_SHAPE_MESSAGE })
+  jti: string;
+}
+
+/**
+ * Validates one op's params through its DTO and lifts the first issue into
+ * the protocol error type, keeping the `bad_request` code the handwritten
+ * checks used.
+ */
+function parseOpParams<T>(Dto: ValidatorClass<T>, params: Record<string, unknown>): T {
+  const parsed = Dto.validate<T>(params);
+  if (parsed.ok) return parsed.value;
+  const issue = parsed.issues[0];
+  throw new ExecdProtocolError("bad_request", issue?.message ?? "Invalid request params.");
 }
 
 /**
@@ -214,11 +299,13 @@ class Connection {
       return;
     }
     this.cred = cred;
-    // Read through the getter, not a snapshot: a SIGHUP that adds an exclave's
-    // uid to `host.json` admits it on the next connect without a restart.
-    if (!serverOptions.host().allowedUids.includes(cred.uid)) {
+    // One snapshot read for the whole gate: a SIGHUP that adds an exclave's
+    // uid to `host.json` admits it on the next connect without a restart, and
+    // the uid list and the hostId always come from the same generation.
+    const snap = serverOptions.snapshot();
+    if (!snap.host.allowedUids.includes(cred.uid)) {
       this.closed = true;
-      this.auditRefused(`uid ${cred.uid} is not in allowedUids`, cred);
+      this.auditRefused(`uid ${cred.uid} is not in allowedUids`, cred, snap.host.hostId);
       socket.destroy();
       return;
     }
@@ -230,11 +317,11 @@ class Connection {
     this.armIdle();
   }
 
-  private auditRefused(reason: string, cred?: PeerCred): void {
+  private auditRefused(reason: string, cred?: PeerCred, hostId?: string): void {
     this.serverOptions.audit.write({
       ts: new Date().toISOString(),
       event: "refused",
-      hostId: this.serverOptions.host().hostId,
+      hostId: hostId ?? this.serverOptions.snapshot().host.hostId,
       status: "error",
       // The constructor already read the peer credentials: a refusal that
       // knows them must name the caller instead of reporting an anonymous
@@ -403,10 +490,9 @@ class Connection {
   }
 
   private probe(): ExecdProbeResult {
-    // The getters, not stored copies: a SIGHUP reload rebinds them and the
-    // next probe sees the new set without any `server.reload()` (F07).
-    const host = this.serverOptions.host();
-    const keys = this.serverOptions.keys();
+    // One snapshot read per probe: a SIGHUP reload rebinds the holder and the
+    // next probe sees the new generation without any `server.reload()` (F07).
+    const snap = this.serverOptions.snapshot();
     return {
       available: true,
       // The execd's own SemVer (embedded from clients/execd/version.txt), not a
@@ -414,64 +500,45 @@ class Connection {
       version: EXECD_VERSION,
       os: process.platform,
       arch: process.arch,
-      hostId: host.hostId,
-      pinnedGrantKids: keys.keys.map((key) => key.kid),
+      hostId: snap.host.hostId,
+      pinnedGrantKids: snap.keys.keys.map((key) => key.kid),
       callerUid: this.cred.uid,
     };
   }
 
   private async prepare(params: Record<string, unknown>): Promise<ExecdPrepareResult> {
-    const command = params.command;
-    if (typeof command !== "string" || command.length === 0) {
-      throw new ExecdProtocolError("bad_request", "`command` must be a non-empty string.");
-    }
-    const args = params.args;
-    if (args !== undefined && (!Array.isArray(args) || args.some((a) => typeof a !== "string"))) {
-      throw new ExecdProtocolError("bad_request", "`args` must be an array of strings.");
-    }
-    const cwd = params.cwd;
-    if (cwd !== undefined && typeof cwd !== "string") {
-      throw new ExecdProtocolError("bad_request", "`cwd` must be a string.");
-    }
+    const parsed = parseOpParams(PrepareParamsDto, params);
     return this.serverOptions.executor.prepare(
       {
-        command,
-        ...(args === undefined ? {} : { args: args as string[] }),
-        ...(cwd === undefined ? {} : { cwd }),
+        command: parsed.command,
+        ...(parsed.args === undefined ? {} : { args: parsed.args }),
+        ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }),
       },
       this.cred.uid,
     );
   }
 
   private async exec(params: Record<string, unknown>): Promise<ExecdExecResult> {
-    const grant = params.grant;
-    if (typeof grant !== "object" || grant === null) {
-      throw new ExecdProtocolError("bad_request", "`grant` must be an envelope object.");
-    }
-    const envelope = grant as SudoGrantEnvelope;
-    if (typeof envelope.payloadB64 !== "string" || typeof envelope.sigB64 !== "string") {
-      throw new ExecdProtocolError("bad_request", "`grant` must carry payloadB64 and sigB64.");
-    }
-    return this.serverOptions.executor.exec(envelope, {
+    const parsed = parseOpParams(ExecParamsDto, params);
+    // The gate proved the envelope shape; the raw object passes through
+    // verbatim, exactly as the pre-refactor dispatcher passed it.
+    return this.serverOptions.executor.exec(parsed.grant, {
       uid: this.cred.uid,
       pid: this.cred.pid,
     });
   }
 
   private cancel(params: Record<string, unknown>): { cancelled: boolean } {
-    const jti = params.jti;
-    if (typeof jti !== "string" || jti.length === 0) {
-      throw new ExecdProtocolError("bad_request", "`jti` must be a non-empty string.");
-    }
-    return { cancelled: this.serverOptions.executor.cancel(jti, this.cred.uid) };
+    const parsed = parseOpParams(CancelParamsDto, params);
+    return { cancelled: this.serverOptions.executor.cancel(parsed.jti, this.cred.uid) };
   }
 }
 
 /**
  * The mutable half of the server: accepted connections tracked for `close()`.
- * The host state and keys are NOT stored here — `probe` and the uid gate read
- * them through the options getters the SIGHUP reload rebinds, so there is a
- * single storage (F07) and no `reload()` to keep in sync.
+ * The snapshot is NOT stored here — the uid gate and `probe` read it through
+ * the options getter the SIGHUP swap rebinds, so there is a single storage
+ * (F07) and no `reload()` to keep in sync.
  */
 class RunningServer implements ExecdServer {
   /** Every accepted connection, admitted or over-cap; `close()` drains them all. */
@@ -550,14 +617,16 @@ export async function startExecdServer(
     throw new Error("[muzzle-execd] SO_PEERCRED is unavailable; refusing to start.");
   }
 
-  const socketPath = options.socketPath ?? options.config.socketPath;
+  // The listener config rides in the same snapshot the requests read.
+  const config = options.snapshot().config;
+  const socketPath = options.socketPath ?? config.socketPath;
   await clearStaleSocket(socketPath, seams.probeConnect ?? connect);
   const net = createServer({ allowHalfOpen: false });
   // No `net.maxConnections` (F23): node rejects an over-cap socket with an
   // EPIPE before the client's frame can arrive, so the client reads the
   // saturation as "executor is not reachable" instead of "busy". The cap is
   // an admission cap served through frames — see `Connection.overCap`.
-  const server = new RunningServer(socketPath, net, options.config.maxConnections);
+  const server = new RunningServer(socketPath, net, config.maxConnections);
   net.on("connection", (socket: Socket) => {
     server.attach(socket, options);
   });
@@ -572,9 +641,9 @@ export async function startExecdServer(
 
   if (!seams.skipSocketOwnership) {
     try {
-      const gid = lookupGroupGid(options.config.socketGroup);
+      const gid = lookupGroupGid(config.socketGroup);
       if (gid === null) {
-        throw new Error(`socket group ${options.config.socketGroup} does not exist`);
+        throw new Error(`socket group ${config.socketGroup} does not exist`);
       }
       chownSync(socketPath, 0, gid);
       chmodSync(socketPath, 0o660);

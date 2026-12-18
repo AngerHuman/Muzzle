@@ -12,6 +12,7 @@ import type { HostState } from "@muzzle/protocol/host-state";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import type { AuditEntry } from "./audit";
 import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
+import { createHostSnapshot, type HostSnapshot } from "./host-snapshot";
 import { RunnerError } from "./runner";
 import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
 import { EXECD_VERSION } from "./version";
@@ -66,6 +67,21 @@ function hostState(overrides: Partial<HostState> = {}): HostState {
     allowedExclaves: ["ex_test"],
     ...overrides,
   };
+}
+
+/** One frozen snapshot generation, the shape every server option now reads. */
+function makeSnapshot(
+  overrides: {
+    config?: Partial<ExecdRuntimeConfig>;
+    host?: Partial<HostState>;
+    keys?: GrantKeySet;
+  } = {},
+): HostSnapshot {
+  return createHostSnapshot(
+    config(overrides.config),
+    hostState(overrides.host),
+    overrides.keys ?? keys(),
+  );
 }
 
 const PREPARE_RESULT: ExecdPrepareResult = {
@@ -154,9 +170,7 @@ async function start(): Promise<{
   const executor = new StubExecutor();
   const server = await startExecdServer(
     {
-      config: config(),
-      keys: () => keys(),
-      host: () => hostState(),
+      snapshot: () => makeSnapshot(),
       executor,
       audit: { write: () => {} },
       socketPath,
@@ -272,6 +286,62 @@ describe("execd UDS server", () => {
     expect(replayed.frame).toMatchObject({ id: 5, ok: false, code: "grant_replayed" });
   });
 
+  test("exec grant gate keeps the exact pre-refactor refusal messages", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+
+    // Missing or non-object grant. In JSON terms an array is not an object,
+    // so it answers the envelope message too — the old JS `typeof [] ===
+    // "object"` quirk let arrays reach the field check, but no wire caller
+    // can rely on that (a JSON array cannot carry payloadB64/sigB64).
+    for (const [index, grant] of [undefined, null, "x", 123, []].entries()) {
+      const { frame } = await request(socket, {
+        id: 100 + index,
+        op: "exec",
+        params: grant === undefined ? {} : { grant },
+      });
+      expect(frame).toMatchObject({
+        ok: false,
+        code: "bad_request",
+        message: "`grant` must be an envelope object.",
+      });
+    }
+
+    // Object grant with missing or wrong-typed payloadB64/sigB64.
+    const carryCases: unknown[] = [
+      {},
+      { payloadB64: "abc" },
+      { sigB64: "def" },
+      { payloadB64: 123, sigB64: "def" },
+      { payloadB64: "abc", sigB64: null },
+    ];
+    for (const [index, grant] of carryCases.entries()) {
+      const { frame } = await request(socket, {
+        id: 200 + index,
+        op: "exec",
+        params: { grant },
+      });
+      expect(frame).toMatchObject({
+        ok: false,
+        code: "bad_request",
+        message: "`grant` must carry payloadB64 and sigB64.",
+      });
+    }
+    // None of the refusals reached the executor.
+    expect(executor.state.execCalls).toHaveLength(0);
+
+    // Empty-but-stringy fields pass the gate (verifyGrant, not the
+    // dispatcher, owns the alphabet/signature verdict). Nested DTO validation
+    // rebuilds the envelope from its two declared fields, so an unknown key
+    // is stripped — nothing reads it (the kid lives inside the signed
+    // payload).
+    const envelope = { payloadB64: "", sigB64: "", extra: "stripped" };
+    const { frame } = await request(socket, { id: 300, op: "exec", params: { grant: envelope } });
+    expect(frame).toMatchObject({ id: 300, ok: true, result: EXEC_RESULT });
+    expect(executor.state.execCalls[0]?.envelope).toEqual({ payloadB64: "", sigB64: "" });
+  });
+
   test("routes cancel and keeps the peer uid", async () => {
     if (!linux) return;
     const { socketPath, executor } = await start();
@@ -346,9 +416,7 @@ describe("execd UDS server", () => {
     };
     const server = await startExecdServer(
       {
-        config: config(),
-        keys: () => keys(),
-        host: () => hostState(),
+        snapshot: () => makeSnapshot(),
         executor,
         audit: { write: () => {} },
         socketPath,
@@ -383,11 +451,9 @@ describe("execd UDS server", () => {
     const refused: AuditEntry[] = [];
     const server = await startExecdServer(
       {
-        config: config(),
-        keys: () => keys(),
-        // The uid gate reads `host.json` through this getter: a list without
-        // the caller is exactly the "exclave not paired with this host" case.
-        host: () => hostState({ allowedUids: [uid + 4242] }),
+        // The uid gate reads `host.json` through the snapshot getter: a list
+        // without the caller is exactly the "exclave not paired" case.
+        snapshot: () => makeSnapshot({ host: { allowedUids: [uid + 4242] } }),
         executor: new StubExecutor(),
         audit: { write: (entry: AuditEntry) => refused.push(entry) },
         socketPath,
@@ -455,9 +521,7 @@ describe("execd UDS server", () => {
 
     const server = await startExecdServer(
       {
-        config: config(),
-        keys: () => keys(),
-        host: () => hostState(),
+        snapshot: () => makeSnapshot(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -487,9 +551,7 @@ describe("execd UDS server", () => {
     const started = Date.now();
     const server = await startExecdServer(
       {
-        config: config(),
-        keys: () => keys(),
-        host: () => hostState(),
+        snapshot: () => makeSnapshot(),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -521,9 +583,7 @@ describe("execd UDS server", () => {
     await expect(
       startExecdServer(
         {
-          config: config(),
-          keys: () => keys(),
-          host: () => hostState(),
+          snapshot: () => makeSnapshot(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -543,9 +603,7 @@ describe("execd UDS server", () => {
     await expect(
       startExecdServer(
         {
-          config: config(),
-          keys: () => keys(),
-          host: () => hostState(),
+          snapshot: () => makeSnapshot(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -565,9 +623,7 @@ describe("execd UDS server", () => {
     await expect(
       startExecdServer(
         {
-          config: config({ socketGroup: "definitely-no-such-group" }),
-          keys: () => keys(),
-          host: () => hostState(),
+          snapshot: () => makeSnapshot({ config: { socketGroup: "definitely-no-such-group" } }),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -587,9 +643,7 @@ describe("execd UDS server", () => {
     await expect(
       startExecdServer(
         {
-          config: config(),
-          keys: () => keys(),
-          host: () => hostState(),
+          snapshot: () => makeSnapshot(),
           executor: new StubExecutor(),
           audit: { write: () => {} },
           socketPath,
@@ -609,9 +663,7 @@ describe("execd UDS server", () => {
     const socketPath = tempSocket();
     const server = await startExecdServer(
       {
-        config: config({ maxConnections: 1 }),
-        keys: () => keys(),
-        host: () => hostState(),
+        snapshot: () => makeSnapshot({ config: { maxConnections: 1 } }),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -640,9 +692,7 @@ describe("execd UDS server", () => {
     const socketPath = tempSocket();
     const server = await startExecdServer(
       {
-        config: config({ maxConnections: 1 }),
-        keys: () => keys(),
-        host: () => hostState(),
+        snapshot: () => makeSnapshot({ config: { maxConnections: 1 } }),
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -673,19 +723,16 @@ describe("execd UDS server", () => {
     extra.destroy();
   });
 
-  test("probe and the uid gate follow the reloaded host state and keys (F07)", async () => {
+  test("probe and the uid gate follow the swapped snapshot (F07)", async () => {
     if (!linux || uid < 1) return;
     const socketPath = tempSocket();
-    // The SIGHUP path: the reload closure rebinds `currentKeys`/`currentHost`,
-    // and the server reads them through the same getters — one storage, no
+    // The SIGHUP path: the reload swaps the holder's snapshot reference, and
+    // the server reads through the same getter — one storage, no
     // `server.reload()` to keep in sync (F07).
-    let currentKeys = keys();
-    let currentHost = hostState();
+    let snap = makeSnapshot();
     const server = await startExecdServer(
       {
-        config: config(),
-        keys: () => currentKeys,
-        host: () => currentHost,
+        snapshot: () => snap,
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -699,13 +746,16 @@ describe("execd UDS server", () => {
     expect((before.frame.result as { hostId: string }).hostId).toBe("host_test_0001");
     expect((before.frame.result as { pinnedGrantKids: string[] }).pinnedGrantKids).toEqual([]);
 
-    currentKeys = {
-      keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
-      byKid: new Map(),
-    };
     // A second exclave pairing (the union `--sudo-gate` writes): the lists
-    // widen, the immutable hostId stays.
-    currentHost = hostState({ allowedUids: [uid, uid + 1], allowedExclaves: ["ex_test", "ex_2"] });
+    // widen, the immutable hostId stays. One atomic swap of the whole
+    // generation — keys and host state always move together.
+    snap = makeSnapshot({
+      keys: {
+        keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
+        byKid: new Map(),
+      },
+      host: { allowedUids: [uid, uid + 1], allowedExclaves: ["ex_test", "ex_2"] },
+    });
 
     const after = await request(socket, { id: 11, op: "probe", params: {} });
     expect((after.frame.result as { hostId: string }).hostId).toBe("host_test_0001");
@@ -718,13 +768,11 @@ describe("execd UDS server", () => {
     if (!linux || uid < 1) return;
     const socketPath = tempSocket();
     // Start denying the caller, then admit it — the connection gate reads the
-    // getter, so this needs no restart (the multi-exclave host case).
-    let currentHost = hostState({ allowedUids: [uid + 4242] });
+    // snapshot getter, so this needs no restart (the multi-exclave host case).
+    let snap = makeSnapshot({ host: { allowedUids: [uid + 4242] } });
     const server = await startExecdServer(
       {
-        config: config(),
-        keys: () => keys(),
-        host: () => currentHost,
+        snapshot: () => snap,
         executor: new StubExecutor(),
         audit: { write: () => {} },
         socketPath,
@@ -740,7 +788,7 @@ describe("execd UDS server", () => {
     await deniedClosed;
     expect(server.connectionCount).toBe(0);
 
-    currentHost = hostState({ allowedUids: [uid + 4242, uid] });
+    snap = makeSnapshot({ host: { allowedUids: [uid + 4242, uid] } });
     const admitted = await open(socketPath);
     const probe = await request(admitted, { id: 2, op: "probe", params: {} });
     expect(probe.frame).toMatchObject({ id: 2, ok: true, result: { version: EXECD_VERSION } });
@@ -753,5 +801,57 @@ describe("execd UDS server", () => {
     const socket = await open(socketPath);
     const { frame } = await request(socket, '{"id":12,"op":"probe","params":[]}\n');
     expect(frame).toMatchObject({ id: 12, ok: false, code: "bad_request" });
+  });
+
+  test("an abort mid-request forgets the connection but lets the work settle", async () => {
+    if (!linux) return;
+    const socketPath = tempSocket();
+    // A slow executor: the exec frame is still being processed when the
+    // client aborts the connection.
+    let finishExec: (result: ExecdExecResult) => void = () => {};
+    const execGate = new Promise<ExecdExecResult>((resolve) => {
+      finishExec = resolve;
+    });
+    const executor: ExecdExecutorPort = {
+      prepare: async () => PREPARE_RESULT,
+      exec: () => execGate,
+      cancel: () => false,
+      shutdown: async () => {},
+      inFlight: 0,
+    };
+    const server = await startExecdServer(
+      {
+        snapshot: () => makeSnapshot(),
+        executor,
+        audit: { write: () => {} },
+        socketPath,
+      },
+      { skipSocketOwnership: true },
+    );
+    servers.push(server);
+
+    const socket = await open(socketPath);
+    socket.on("error", () => {});
+    socket.write(
+      `${JSON.stringify({ id: 1, op: "exec", params: { grant: { payloadB64: "abc", sigB64: "def" } } })}\n`,
+    );
+    // The client aborts while the exec is still in flight.
+    socket.destroy();
+
+    // The server forgets the dead connection...
+    for (let i = 0; i < 50 && server.connectionCount > 0; i += 1) await Bun.sleep(10);
+    expect(server.connectionCount).toBe(0);
+
+    // ...the in-flight work still settles cleanly (the response write to the
+    // dead socket is dropped silently, never thrown)...
+    finishExec(EXEC_RESULT);
+    await Bun.sleep(20);
+
+    // ...and the server keeps serving new connections afterwards.
+    const fresh = await open(socketPath);
+    const probe = await request(fresh, { id: 2, op: "probe", params: {} });
+    expect(probe.frame).toMatchObject({ id: 2, ok: true });
+    fresh.destroy();
+    await server.close();
   });
 });
