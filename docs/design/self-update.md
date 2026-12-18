@@ -123,6 +123,27 @@ host's disk. A wrong offset (past the end) answers `bad_request` rather than an
 empty `eof` chunk, so a client that lost its place cannot mistake it for the end
 of the file.
 
+### Rate windows
+
+`update.fetch` does **not** spend the shared tool-ops budget. One artifact is
+thousands of chunk ops — the current ~109 MiB artifact is ~2229 chunks at
+48 KiB — so `composeExclaveOps` (`server/src/core/ops.ts`) gives any method a
+handler declares in `methodRateLimits` its own per-(exclave, method) sliding
+window instead of the shared `opsLimit`/`opsWindowMs` one. `update-ops.ts`
+declares `update.fetch` with `UPDATE_FETCH_OPS_PER_WINDOW` = 4096 ops per
+window: enough headroom for a client to pull a whole current artifact inside
+one window, while still bounding the method. `update.check` and every tool op
+(`secrets.*`, `sudo.*`) keep the shared window, and malformed or unknown frames
+still spend it.
+
+The exclave honors `rate_limited` rather than failing on it: `TcpApi` raises
+`ApiRateLimitedError` carrying the answer's `retryAfterMs`, the updater waits
+that long and retries the same chunk offset (no bytes written, offset unmoved,
+so the exact tiling the stage requires is intact), and a rate-limited
+`update.check` is deferred to the next poll without marking the version failed.
+That is what lets artifacts grow towards the 512 MiB `MAX_UPDATE_ARTIFACT_BYTES`
+cap — ~10k chunks — without protocol changes.
+
 ### Why not a separate mTLS HTTPS endpoint
 
 A second listener would need its own port, its own TLS configuration and a way
@@ -150,7 +171,9 @@ certificate check, same rate limit, same audit trail.
 Any failure removes the temp file and leaves both the running binary and
 `.prev` untouched: a broken update must never cost a working one. The failure
 lands in the posture as `updateStatus: "failed"` plus a one-line
-`updateError`, and that same version is not retried for 30 minutes.
+`updateError`, and that same version is not retried for 30 minutes. A
+`rate_limited` answer is not a failure (§4): the fetch waits out `retryAfterMs`
+and retries the same offset, and a rate-limited check waits for the next poll.
 
 Two invariants of the staging step are worth naming, because both are silent if
 they break:
@@ -329,7 +352,15 @@ moving.
 
 - `clients/basic/src/update/updater.test.ts` — the staging order and every
   refusal: digest/size mismatch, failed and lying `--self-check`, downgrade,
-  `.prev` retention, temp cleanup, retry backoff, chunk pacing.
+  `.prev` retention, temp cleanup, retry backoff, chunk pacing, and the
+  rate-limit paths (a `rate_limited` fetch waits `retryAfterMs` and retries the
+  same offset; a rate-limited check is transient).
+- `clients/basic/src/api/tcp.test.ts` — `rate_limited` answers raise
+  `ApiRateLimitedError` with the parsed `retryAfterMs` (fallback when the
+  details are unusable); other error codes stay plain `Error`s.
+- `server/src/features/exclaves/update-ops.test.ts` — the isolated
+  `update.fetch` window: chunk ops never spend the shared budget, `update.check`
+  still does, and the window is per exclave.
 - `clients/basic/src/update/activation.test.ts` — the marker, the crash-loop
   counter, `.prev` restoration, the exec call and the inherited environment, plus
   `runActivation`'s orderings: a call during the drain postpones the attempt; a

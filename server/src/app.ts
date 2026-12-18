@@ -353,7 +353,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   };
   // One shared op-rate window: `composeExclaveOps` applies a single
   // `opsLimit / opsWindowMs` window across the composed handlers, so
-  // `sudo.*` spends from the same budget as `secrets.*`.
+  // `sudo.*` spends from the same budget as `secrets.*` — except methods a
+  // handler isolates via `methodRateLimits` (`update.fetch`, below).
   const vaultOps = createVaultOpsHandler(db, config, providers, revealFlight);
   const sudoOps = createSudoOpsHandler(sudoDeps);
   // Self-update rides the same ops plane: the mTLS certificate already names

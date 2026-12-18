@@ -11,7 +11,11 @@
  *
  * Failures are a state, not an exception: every failure ends in `failed` with a
  * one-line reason, keeps the running binary, and is retried no sooner than
- * `retryFailedMs` for that same version.
+ * `retryFailedMs` for that same version. The one transient exception is the
+ * Hub's ops rate limit: a `rate_limited` chunk fetch waits out `retryAfterMs`
+ * and retries the same offset (no bytes written, offset unmoved), and a
+ * rate-limited `update.check` is deferred to the next poll without marking the
+ * version failed.
  */
 
 import {
@@ -21,10 +25,11 @@ import {
   SELF_CHECK_TIMEOUT_MS,
   UPDATE_POLL_MAX_MS,
   UPDATE_POLL_MIN_MS,
+  type UpdateChunk,
   type UpdateManifest,
   type UpdateStatus,
 } from "@muzzle/protocol/update";
-import type { UpdateTransport } from "../api";
+import { ApiRateLimitedError, type UpdateTransport } from "../api";
 import {
   nodeUpdateFs,
   runSelfCheck,
@@ -63,6 +68,12 @@ export interface SelfUpdaterDeps {
   nextDelayMs?: () => number;
   retryFailedMs?: number;
   initialDelayMs?: number;
+  /**
+   * The wait between a `rate_limited` answer and the retry of the same op
+   * (defaults to a real timer). Injectable so tests can record the delay
+   * instead of waiting it out.
+   */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface StagedUpdate {
@@ -96,6 +107,14 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
   const nextDelayMs =
     deps.nextDelayMs ??
     (() => Math.round(UPDATE_POLL_MIN_MS + random() * (UPDATE_POLL_MAX_MS - UPDATE_POLL_MIN_MS)));
+  const sleep =
+    deps.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        // Never keep the process alive just to wait out a rate window.
+        timer.unref?.();
+      }));
 
   let status: UpdateStatus = "idle";
   let staged: StagedUpdate | null = null;
@@ -121,6 +140,13 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
     try {
       manifest = await deps.transport.checkUpdate();
     } catch (cause) {
+      // A rate-limited check is transient: the shared ops window was full.
+      // Leave the posture alone — no failed mark, no retryFailed backoff — so
+      // the next poll simply tries again.
+      if (cause instanceof ApiRateLimitedError) {
+        log(`update — check rate limited, trying again on the next poll`);
+        return;
+      }
       const message = cause instanceof Error ? cause.message : String(cause);
       // A Hub that does not advertise `update.check` is not broken — it simply
       // predates self-update. Say so once and keep polling quietly.
@@ -186,7 +212,20 @@ export function createSelfUpdater(deps: SelfUpdaterDeps): SelfUpdater {
           for (;;) {
             // The transport validates the wire shape (offset, digest bounds,
             // eof position); the updater only has to place the bytes.
-            const chunk = await deps.transport.fetchUpdateChunk(offset, MAX_UPDATE_CHUNK_BYTES);
+            let chunk: UpdateChunk;
+            for (;;) {
+              try {
+                chunk = await deps.transport.fetchUpdateChunk(offset, MAX_UPDATE_CHUNK_BYTES);
+                break;
+              } catch (cause) {
+                if (!(cause instanceof ApiRateLimitedError)) throw cause;
+                // The method's rate window filled up: wait it out and retry
+                // the same offset. No bytes were written and the offset did
+                // not move, so the exact tiling the stage requires is intact.
+                log(`update — fetch rate limited, retrying in ${cause.retryAfterMs} ms`);
+                await sleep(cause.retryAfterMs);
+              }
+            }
             const bytes = decodeBase64(chunk.dataBase64);
             if (bytes === null) throw new Error("update.fetch returned undecodable data");
             if (bytes.byteLength === 0) throw new Error("update.fetch returned an empty chunk");
