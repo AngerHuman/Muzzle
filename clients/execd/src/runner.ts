@@ -1,5 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createReadStream, existsSync, realpathSync, type Stats, statSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  type Stats,
+  statSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import {
   type ExecdExecResult,
@@ -26,14 +33,6 @@ import { type AuditEvent, type AuditSink, type AuditStatus } from "./audit";
 import { EXECD_DEFAULTS, type ExecdRuntimeConfig } from "./config";
 import { RunnerError } from "./errors";
 import { type AttemptEvent, type ExecAttempt } from "./exec-attempt";
-import {
-  assertShimUsable,
-  closePinnedBinary,
-  openPinnedBinary,
-  type PinnedBinary,
-  SHIM_FAILURE_PREFIX,
-  shimArgv,
-} from "./fdexec";
 import type { HostSnapshot } from "./host-snapshot";
 import { assertNotInterpreter, assertSafeEnv, FIXED_PATH, InvariantError } from "./invariants";
 import { type JtiStore } from "./jti-store";
@@ -72,11 +71,10 @@ import { verifyGrant } from "./verify";
  * and a real systemd is present; otherwise a detached PGID killed through
  * `process.kill(-pid, ...)` — and a root run refuses outright when no scope
  * is available (`requireSystemdScopeForRoot`). The hash-to-exec TOCTOU window
- * is CLOSED, not just mitigated: the binary is opened once with
- * `O_PATH|O_NOFOLLOW`, every check and the sha256 run against that pinned
- * descriptor (`fdexec.ts`), and the exec goes through `muzzle-execd-shim`
- * with the descriptor as fd 3 — no path is resolved at exec time. The daemon
- * fails closed when the shim is missing or untrustworthy.
+ * is mitigated, not closed: the binary is re-checked by path at exec time
+ * (realpath identity, lstat invariants, root-owned non-writable path chain,
+ * denylist, sha256 — see `assertRootOwnedPathChain`), so only a root writer
+ * inside the chain can swap content between the check and the exec.
  */
 
 /**
@@ -189,15 +187,14 @@ function argvDigest(argv: readonly string[]): { argvCount: number; argvSha256: s
 }
 
 /**
- * The root-owned path-chain invariant, re-proved at exec next to the fd-exec
- * pin (fdexec.ts). Every directory from `dirname(execPath)` up to and
- * including `/` must be root-owned and free of the group/world write bits:
- * the grant was minted against a host whose binary stood on root-owned
- * ground, and a parent that became user-writable since lets the caller swap
- * directory entries (or shadow a path component) under the executor's feet.
- * The hash-to-exec window itself is closed by the pinned descriptor — the
- * exec never re-resolves a path — so this check is the prepare/exec parity
- * invariant and defense in depth, not the TOCTOU fix.
+ * The root-owned path-chain invariant, re-proved at exec next to the binary
+ * re-check. Every directory from `dirname(execPath)` up to and including `/`
+ * must be root-owned and free of the group/world write bits: the grant was
+ * minted against a host whose binary stood on root-owned ground, and a parent
+ * that became user-writable since lets the caller swap directory entries (or
+ * shadow a path component) between the sha256 re-check and the exec — the
+ * practical vector for an unprivileged agent. What remains is only a root
+ * writer inside the chain.
  *
  * The caller must have `realpathSync`'d `execPath` already, so the chain is
  * walked with `statSync` (never `lstat`): every component is resolved, and a
@@ -272,8 +269,6 @@ export function systemdScopeArgs(
   payload: SudoGrantPayload,
   env: Record<string, string>,
   config: Partial<Pick<ExecdRuntimeConfig, "maxTasksPerExec" | "maxMemoryBytesPerExec">>,
-  /** The payload command after `--` — shim-first under fd-exec (see spawnProcess). */
-  command: readonly string[],
 ): SystemdScopeSpawn {
   // The full jti, not a prefix: two concurrent execs must never share a unit
   // name (a shared name makes systemctl kill reach the wrong process).
@@ -302,7 +297,8 @@ export function systemdScopeArgs(
       // there is no 0600 side channel to hide values in.
       ...Object.entries(env).map(([key, value]) => `--setenv=${key}=${value}`),
       "--",
-      ...command,
+      payload.execPath,
+      ...payload.argv,
     ],
   };
 }
@@ -310,31 +306,12 @@ export function systemdScopeArgs(
 /**
  * The spawn seam `spawnProcess` runs through: production is `Bun.spawn`
  * itself; a test swaps it to make `systemd-run` fail to start so the
- * root-run refusal is reachable without a real systemd host.
- *
- * Both spawn shapes now carry the pinned binary descriptor as stdio fd 3 —
- * the fd-exec half of the TOCTOU closure (fdexec.ts). Bun's runtime accepts
- * raw descriptor numbers in the `stdio` tuple (verified on the target host,
- * PGID and `systemd-run --scope` alike) while its types only admit
- * `Readable`, so the seam types the tuple openly and the production adapter
- * casts once, here.
+ * root-run refusal is reachable without a real systemd host. The options
+ * type matches the runner's two spawn shapes (piped stdio, detached).
  */
-export interface ExecdSpawnOptions {
-  cwd?: string;
-  env?: Record<string, string>;
-  detached?: boolean;
-  uid?: number;
-  gid?: number;
-  /**
-   * [stdin, stdout, stderr, ...extra fds]. Entry 4 is the pinned binary's
-   * O_PATH descriptor, which the shim execs as /proc/self/fd/3.
-   */
-  stdio: [string | number, string | number, string | number, ...number[]];
-}
-
 export type ExecdSpawnFn = (
   argv: string[],
-  options: ExecdSpawnOptions,
+  options: Bun.Spawn.SpawnOptions<"ignore", "pipe", "pipe">,
 ) => Bun.Subprocess<"ignore", "pipe", "pipe">;
 
 export interface RunnerOptions {
@@ -368,12 +345,6 @@ export interface ExecutorSeams {
   hashFile?: (path: string) => Promise<string>;
   /** Test seam bounding the registry's graceful shutdown wait. */
   shutdownBoundMs?: number;
-  /**
-   * Test seam for the shim ownership rule (fdexec.ts): unit tests run as a
-   * non-root user and cannot produce a root-owned shim. Production never
-   * sets it — the default true is the fail-closed rule.
-   */
-  enforceShimOwnership?: boolean;
 }
 
 /** A bare command name: no path, no NUL, not a dot segment. */
@@ -516,7 +487,6 @@ export class Executor {
   private readonly audit: AuditSink;
   private readonly spawnFn: ExecdSpawnFn;
   private readonly hashFile: (path: string) => Promise<string>;
-  private readonly enforceShimOwnership: boolean;
   private readonly registry: AttemptRegistry;
   /**
    * In-flight `prepare` hashes keyed by binary (F03): a burst of prepares for
@@ -531,15 +501,8 @@ export class Executor {
     this.snapshot = options.snapshot;
     this.jti = options.jti;
     this.audit = options.audit;
-    // Bun's runtime accepts raw descriptor numbers in the stdio tuple (the
-    // pinned binary fd rides as entry 4) while its types only admit Readable,
-    // so the one cast lives here, at the production adapter.
-    this.spawnFn =
-      seams.spawn ??
-      ((argv, spawnOptions) =>
-        Bun.spawn(argv, spawnOptions as Bun.Spawn.SpawnOptions<"ignore", "pipe", "pipe">));
+    this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
     this.hashFile = seams.hashFile ?? sha256File;
-    this.enforceShimOwnership = seams.enforceShimOwnership ?? true;
     this.registry = new AttemptRegistry({
       config: () => this.snapshot().config,
       audit: options.audit,
@@ -647,7 +610,7 @@ export class Executor {
       // The file is safe; now the ground it stands on: a user-writable parent
       // directory would let the caller swap the binary before any grant is
       // spent (see `assertRootOwnedPathChain`; exec re-proves the chain next
-      // to its pinned-descriptor re-check).
+      // to its path-based re-check).
       assertRootOwnedPathChain(execPath);
 
       let cwd: string;
@@ -778,11 +741,11 @@ export class Executor {
       attempt = this.registry.admit(payload.jti, caller.uid, "exec", startedAt);
       attempt.jti = payload.jti;
 
-      // 3. admitted -> verified: the binary re-check, now PINNED. The file
-      //    must still be exactly what the grant pinned (TOCTOU between
-      //    prepare and exec, §4.2) — and from here on the checks run against
-      //    the pinned descriptor, not the path, so the hash and the exec can
-      //    never diverge (fdexec.ts).
+      // 3. admitted -> verified: the binary re-check. The file must still be
+      //    exactly what the grant pinned (TOCTOU between prepare and exec,
+      //    §4.2): realpath identity, the lstat invariants, the setuid rule,
+      //    the root-owned path chain, the denylist and the sha256 are all
+      //    re-proved against the path before anything is spent or spawned.
       let real: string;
       try {
         real = realpathSync(payload.execPath);
@@ -797,277 +760,234 @@ export class Executor {
           real,
         });
       }
-      // One O_PATH|O_NOFOLLOW open pins the inode; the file invariants are
-      // fstat'd ON THE DESCRIPTOR — the same inode the shim will exec. A
-      // final-component symlink swap lands here as binary_unsafe (the
-      // descriptor refers to the link, S_ISREG fails), fail-closed.
-      const pinned = openPinnedBinary(payload.execPath);
-      // The parent's copy of the descriptor is released exactly once: right
-      // after the spawn returns (the child holds its own dup from that
-      // moment) or on any pre-spawn exit path. The flag makes a second
-      // release a no-op, so a descriptor number reused in between is never
-      // closed by mistake.
-      let pinHeld = true;
-      const releasePin = () => {
-        if (!pinHeld) return;
-        pinHeld = false;
-        closePinnedBinary(pinned);
-      };
+      let binaryStats: Stats;
       try {
-        // Same setuid/setgid rule as `prepare` (F08): the grant's `runAsUid`
-        // is the authority, and a non-root run must not escalate silently.
-        if (payload.runAsUid !== 0 && (pinned.stats.mode & 0o6000) !== 0) {
-          throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
-            execPath: payload.execPath,
-          });
-        }
-        // Same path-chain check as `prepare`: the directories above the binary
-        // must still be root-owned and non-writable — the grant was minted
-        // against a snapshot of the host, and a user-writable parent could have
-        // been made writable (or the file swapped) since.
-        assertRootOwnedPathChain(payload.execPath);
-        // Same denylist rule as `prepare`: a signed grant must not be able to
-        // hand the executor a shell it would have refused to prepare.
-        assertDenylisted(payload.execPath, { execPath: payload.execPath });
-        // The hash streams the PINNED inode through its /proc/self/fd magic
-        // link — the same dentry the descriptor (and the later exec) holds,
-        // never a re-resolved path.
-        const actualSha256 = await this.hashFile(pinned.hashPath);
-        const expected = Buffer.from(payload.binarySha256, "hex");
-        const actual = Buffer.from(actualSha256, "hex");
-        if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
-          throw new RunnerError("binary_changed", "The binary differs from the pinned sha256.", {
-            execPath: payload.execPath,
-            expected: payload.binarySha256,
-            actual: actualSha256,
-          });
-        }
-
-        // Checkpoint (F02): cancel/shutdown may have landed while the re-check
-        // and the sha256 streamed above — the hash is the one await before the
-        // spawn. Settle without spending the jti and without spawning: the grant
-        // stays valid for a retry, and the bounded shutdown cannot hang on a
-        // command that never started.
-        if (attempt.isCancelling) {
-          return this.settleCancelled(attempt, payload, caller, startedAt, snap);
-        }
-
-        // Fail-closed without a trustworthy fd-exec shim: falling back to a
-        // path exec would reopen the hash-to-exec window this pipeline just
-        // closed. Checked before `jti.claim` so the grant stays valid for a
-        // retry once the shim is installed.
-        assertShimUsable(snap.config.shimPath, this.enforceShimOwnership);
-
-        // Fail-closed for root: without a scope a root command would run
-        // unconflicted — no control-group tree for `systemctl kill`, no
-        // TasksMax/MemoryMax ceilings. Checked before `jti.claim` so a host
-        // that lost systemd refuses without spending the grant: the jti stays
-        // valid for a restart that brings the scope back.
-        if (
-          payload.runAsUid === 0 &&
-          snap.config.requireSystemdScopeForRoot !== false &&
-          !this.systemdScopeAvailable(snap.config)
-        ) {
-          throw new RunnerError("exec_failed", "systemd scope is required for root executions", {
-            reason: "scope_required",
-          });
-        }
-
-        // The cwd passed `prepare`, but the filesystem can change between the
-        // two calls: re-apply the same conservative "not writable by the caller"
-        // predicate so root never runs inside a directory the caller just made
-        // writable. Realpath identity matters too — a swapped symlink must not
-        // silently redirect the spawn.
-        let cwdReal: string;
-        try {
-          cwdReal = realpathSync(payload.cwd);
-        } catch {
-          throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
-        }
-        if (cwdReal !== payload.cwd) {
-          throw new RunnerError("bad_request", "`cwd` now resolves elsewhere.", {
-            reason: "cwd",
-          });
-        }
-        let cwdStats: Stats;
-        try {
-          cwdStats = statSync(payload.cwd);
-        } catch {
-          throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
-        }
-        if (
-          !cwdStats.isDirectory() ||
-          (cwdStats.uid === caller.uid && (cwdStats.mode & 0o200) !== 0) ||
-          (cwdStats.mode & 0o022) !== 0
-        ) {
-          throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
-            reason: "cwd",
-          });
-        }
-
-        // Every pre-spawn check passed: verified. From here the table allows
-        // only claim (or cancel/refuse) — spawn is not reachable yet.
-        advance(attempt, "verify");
-
-        // 4. verified -> claimed: spend the jti strictly before the spawn. A
-        //    crash between here and the exit must not re-admit the replay. The
-        //    guard is defensive — no await separates the checkpoint above from
-        //    here — but the table itself refuses claim out of cancelling.
-        if (attempt.isCancelling) {
-          return this.settleCancelled(attempt, payload, caller, startedAt, snap);
-        }
-        const claim = this.jti.claim(payload.jti, payload.exp, Date.now());
-        if (!claim.ok) {
-          throw new RunnerError("grant_replayed", "Grant jti was already spent.", {
-            jti: payload.jti,
-          });
-        }
-        advance(attempt, "claim");
-
-        // 5. claimed -> spawned. The child env is built here and nowhere else:
-        //    the caller's environment never reaches a privileged run, and
-        //    `assertSafeEnv` fails loudly if a future change tries to smuggle
-        //    `PATH`/`HOME`/`LANG`/`LD_*` in (the same three keys the executor
-        //    owns). On the systemd path these values ride `--setenv=` on a
-        //    world-readable cmdline (ps, journald, `systemctl show`), so they
-        //    must stay non-secret anyway.
-        const env: Record<string, string> = {
-          PATH: FIXED_PATH,
-          // `/root` is only meaningful for a root run; a non-root run gets the
-          // neutral `/` rather than a home it cannot read.
-          HOME: payload.runAsUid === 0 ? "/root" : "/",
-          LANG: "C.UTF-8",
-        };
-        assertSafeEnv(env);
-        if (attempt.isCancelling) {
-          return this.settleCancelled(attempt, payload, caller, startedAt, snap);
-        }
-        const { proc, unitName } = this.spawnProcess(payload, env, snap.config, pinned);
-        // The child holds its own dup of the pinned descriptor from the
-        // moment the spawn returns (stdio[3]), so the parent's copy is
-        // released NOW — not when the process exits — and a long-running
-        // payload never coexists with a daemon-held pin on its inode.
-        releasePin();
-        attempt.pid = proc.pid;
-        attempt.unitName = unitName;
-        advance(attempt, "spawn");
-        // Deliberately NO post-spawn cancelling checkpoint: nothing awaits
-        // between the pre-spawn checkpoint above and `advance("spawn")`, so
-        // a cancel cannot land in that window (and a cancel already pending
-        // would have made the transition illegal). A cancel that lands
-        // during the capped reads below is signalled by the registry's own
-        // cancel path.
-
-        // The grant may ask for less than the host ceiling; it can never buy
-        // more (the TTL check bounds the claim, the config bounds the run). The
-        // registry owns the timer and the SIGTERM -> SIGKILL escalation.
-        const timeoutMs = Math.min(payload.timeoutMs, snap.config.maxTimeoutMs);
-        this.registry.armTimeout(attempt, timeoutMs);
-
-        // 6. Capped reads on the one shared output budget (F15): the retained
-        //    pool is sized so the worst-case JSON inflation of the output still
-        //    fits `MAX_UDS_RESPONSE_BYTES` — `too_large` can no longer fire
-        //    after the root command already ran.
-        const perStreamCap = Math.min(payload.maxOutputBytes, snap.config.maxOutputBytes);
-        const frameBudget = Math.floor(
-          (MAX_UDS_RESPONSE_BYTES - FRAME_RESERVE_BYTES) / MAX_JSON_BYTES_PER_RAW_BYTE,
-        );
-        const budget: OutputBudget = { limit: Math.min(perStreamCap, frameBudget), kept: 0 };
-        const [stdout, stderr] = await Promise.all([
-          readCapped(proc.stdout, budget),
-          readCapped(proc.stderr, budget),
-          proc.exited,
-        ]);
-
-        // 7. spawned (or cancelling) -> reaped: the one legal settle move.
-        advance(attempt, "reap");
-
-        const exitCode = proc.exitCode;
-        const signal = proc.signalCode === null ? null : String(proc.signalCode);
-        const durationMs = Math.max(0, Date.now() - startedAt);
-        const outputSha256 = createHash("sha256")
-          .update(stdout.bytes)
-          .update(Buffer.from([0x00]))
-          .update(stderr.bytes)
-          .digest("hex");
-
-        // The shim's own failure signature: exit 127 with its stderr marker
-        // means the execve of the pinned descriptor failed and the payload
-        // NEVER ran. That is a failed exec, not a payload exit code — it is
-        // refused fail-closed as exec_failed (audited as a refusal, like every
-        // other RunnerError) instead of a normal result. A payload that itself
-        // exits 127 without the marker is an ordinary result; the marker is
-        // written only by the shim, only when the payload never started, so it
-        // always heads the otherwise empty stderr stream (fdexec.ts
-        // SHIM_FAILURE_PREFIX).
-        const stderrText = Buffer.from(stderr.bytes).toString("utf8");
-        if (exitCode === 127 && stderrText.startsWith(SHIM_FAILURE_PREFIX)) {
-          // Never fall back to a path exec (that would reopen the TOCTOU
-          // window the shim exists to close) and never report the shim's own
-          // 127 as if the payload had run.
-          throw new RunnerError(
-            "exec_failed",
-            `the fd-exec shim could not exec the pinned binary (${stderrText.trim()})`,
-          );
-        }
-
-        // 8. One audit line per finished exec; raw output stays out of it. The
-        //    event comes from the attempt's recorded facts, not from scattered
-        //    flags: timedOut, then cancel-requested, then a plain exec.
-        const event: AuditEvent = attempt.timedOut
-          ? "timeout"
-          : attempt.wasCancelRequested
-            ? "cancelled"
-            : "exec";
-        const status: AuditStatus = attempt.timedOut
-          ? "timeout"
-          : attempt.wasCancelRequested
-            ? "cancelled"
-            : "ok";
-        this.audit.write({
-          ts: new Date().toISOString(),
-          event,
-          hostId: snap.host.hostId,
-          status,
-          exclaveId: payload.exclaveId,
-          requestId: payload.requestId,
-          jti: payload.jti,
-          callerUid: caller.uid,
-          ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
+        binaryStats = lstatSync(payload.execPath);
+      } catch {
+        throw new RunnerError("binary_not_found", "`execPath` vanished.", {
           execPath: payload.execPath,
-          binarySha256: payload.binarySha256,
-          ...argvDigest(payload.argv),
-          cwd: payload.cwd,
-          exitCode,
-          signal,
-          durationMs,
-          // Bytes the process actually produced (the retained prefix is what
-          // `stdout` carries; `*Truncated` says the cap cut it).
-          stdoutBytes: stdout.totalBytes,
-          stderrBytes: stderr.totalBytes,
-          outputSha256,
         });
-
-        return {
-          jti: payload.jti,
-          requestId: payload.requestId,
-          exitCode,
-          signal,
-          durationMs,
-          stdout: Buffer.from(stdout.bytes).toString("utf8"),
-          stderr: Buffer.from(stderr.bytes).toString("utf8"),
-          stdoutBytes: stdout.totalBytes,
-          stderrBytes: stderr.totalBytes,
-          stdoutTruncated: stdout.truncated,
-          stderrTruncated: stderr.truncated,
-          outputSha256,
-        };
-      } finally {
-        // Every exit path releases the parent's pin exactly once — already
-        // released after a successful spawn (see releasePin above), so this
-        // is a no-op there and the real release on every pre-spawn path.
-        releasePin();
       }
+      if (!binaryStats.isFile() || binaryStats.uid !== 0 || (binaryStats.mode & 0o022) !== 0) {
+        throw new RunnerError("binary_unsafe", "`execPath` is no longer a safe binary.", {
+          execPath: payload.execPath,
+        });
+      }
+      // Same setuid/setgid rule as `prepare` (F08): the grant's `runAsUid`
+      // is the authority, and a non-root run must not escalate silently.
+      if (payload.runAsUid !== 0 && (binaryStats.mode & 0o6000) !== 0) {
+        throw new RunnerError("binary_unsafe", "`execPath` carries a setuid/setgid bit.", {
+          execPath: payload.execPath,
+        });
+      }
+      // Same path-chain check as `prepare`: the directories above the binary
+      // must still be root-owned and non-writable — the grant was minted
+      // against a snapshot of the host, and a user-writable parent could have
+      // been made writable (or the file swapped) since.
+      assertRootOwnedPathChain(payload.execPath);
+      // Same denylist rule as `prepare`: a signed grant must not be able to
+      // hand the executor a shell it would have refused to prepare.
+      assertDenylisted(payload.execPath, { execPath: payload.execPath });
+      // The hash streams the binary by path, exactly as `prepare` hashed it.
+      const actualSha256 = await this.hashFile(payload.execPath);
+      const expected = Buffer.from(payload.binarySha256, "hex");
+      const actual = Buffer.from(actualSha256, "hex");
+      if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+        throw new RunnerError("binary_changed", "The binary differs from the pinned sha256.", {
+          execPath: payload.execPath,
+          expected: payload.binarySha256,
+          actual: actualSha256,
+        });
+      }
+
+      // Checkpoint (F02): cancel/shutdown may have landed while the re-check
+      // and the sha256 streamed above — the hash is the one await before the
+      // spawn. Settle without spending the jti and without spawning: the grant
+      // stays valid for a retry, and the bounded shutdown cannot hang on a
+      // command that never started.
+      if (attempt.isCancelling) {
+        return this.settleCancelled(attempt, payload, caller, startedAt, snap);
+      }
+
+      // Fail-closed for root: without a scope a root command would run
+      // unconflicted — no control-group tree for `systemctl kill`, no
+      // TasksMax/MemoryMax ceilings. Checked before `jti.claim` so a host
+      // that lost systemd refuses without spending the grant: the jti stays
+      // valid for a restart that brings the scope back.
+      if (
+        payload.runAsUid === 0 &&
+        snap.config.requireSystemdScopeForRoot !== false &&
+        !this.systemdScopeAvailable(snap.config)
+      ) {
+        throw new RunnerError("exec_failed", "systemd scope is required for root executions", {
+          reason: "scope_required",
+        });
+      }
+
+      // The cwd passed `prepare`, but the filesystem can change between the
+      // two calls: re-apply the same conservative "not writable by the caller"
+      // predicate so root never runs inside a directory the caller just made
+      // writable. Realpath identity matters too — a swapped symlink must not
+      // silently redirect the spawn.
+      let cwdReal: string;
+      try {
+        cwdReal = realpathSync(payload.cwd);
+      } catch {
+        throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
+      }
+      if (cwdReal !== payload.cwd) {
+        throw new RunnerError("bad_request", "`cwd` now resolves elsewhere.", {
+          reason: "cwd",
+        });
+      }
+      let cwdStats: Stats;
+      try {
+        cwdStats = statSync(payload.cwd);
+      } catch {
+        throw new RunnerError("bad_request", "`cwd` vanished.", { reason: "cwd" });
+      }
+      if (
+        !cwdStats.isDirectory() ||
+        (cwdStats.uid === caller.uid && (cwdStats.mode & 0o200) !== 0) ||
+        (cwdStats.mode & 0o022) !== 0
+      ) {
+        throw new RunnerError("bad_request", "`cwd` is writable by the caller.", {
+          reason: "cwd",
+        });
+      }
+
+      // Every pre-spawn check passed: verified. From here the table allows
+      // only claim (or cancel/refuse) — spawn is not reachable yet.
+      advance(attempt, "verify");
+
+      // 4. verified -> claimed: spend the jti strictly before the spawn. A
+      //    crash between here and the exit must not re-admit the replay. The
+      //    guard is defensive — no await separates the checkpoint above from
+      //    here — but the table itself refuses claim out of cancelling.
+      if (attempt.isCancelling) {
+        return this.settleCancelled(attempt, payload, caller, startedAt, snap);
+      }
+      const claim = this.jti.claim(payload.jti, payload.exp, Date.now());
+      if (!claim.ok) {
+        throw new RunnerError("grant_replayed", "Grant jti was already spent.", {
+          jti: payload.jti,
+        });
+      }
+      advance(attempt, "claim");
+
+      // 5. claimed -> spawned. The child env is built here and nowhere else:
+      //    the caller's environment never reaches a privileged run, and
+      //    `assertSafeEnv` fails loudly if a future change tries to smuggle
+      //    `PATH`/`HOME`/`LANG`/`LD_*` in (the same three keys the executor
+      //    owns). On the systemd path these values ride `--setenv=` on a
+      //    world-readable cmdline (ps, journald, `systemctl show`), so they
+      //    must stay non-secret anyway.
+      const env: Record<string, string> = {
+        PATH: FIXED_PATH,
+        // `/root` is only meaningful for a root run; a non-root run gets the
+        // neutral `/` rather than a home it cannot read.
+        HOME: payload.runAsUid === 0 ? "/root" : "/",
+        LANG: "C.UTF-8",
+      };
+      assertSafeEnv(env);
+      if (attempt.isCancelling) {
+        return this.settleCancelled(attempt, payload, caller, startedAt, snap);
+      }
+      const { proc, unitName } = this.spawnProcess(payload, env, snap.config);
+      attempt.pid = proc.pid;
+      attempt.unitName = unitName;
+      advance(attempt, "spawn");
+      // Deliberately NO post-spawn cancelling checkpoint: nothing awaits
+      // between the pre-spawn checkpoint above and `advance("spawn")`, so
+      // a cancel cannot land in that window (and a cancel already pending
+      // would have made the transition illegal). A cancel that lands
+      // during the capped reads below is signalled by the registry's own
+      // cancel path.
+
+      // The grant may ask for less than the host ceiling; it can never buy
+      // more (the TTL check bounds the claim, the config bounds the run). The
+      // registry owns the timer and the SIGTERM -> SIGKILL escalation.
+      const timeoutMs = Math.min(payload.timeoutMs, snap.config.maxTimeoutMs);
+      this.registry.armTimeout(attempt, timeoutMs);
+
+      // 6. Capped reads on the one shared output budget (F15): the retained
+      //    pool is sized so the worst-case JSON inflation of the output still
+      //    fits `MAX_UDS_RESPONSE_BYTES` — `too_large` can no longer fire
+      //    after the root command already ran.
+      const perStreamCap = Math.min(payload.maxOutputBytes, snap.config.maxOutputBytes);
+      const frameBudget = Math.floor(
+        (MAX_UDS_RESPONSE_BYTES - FRAME_RESERVE_BYTES) / MAX_JSON_BYTES_PER_RAW_BYTE,
+      );
+      const budget: OutputBudget = { limit: Math.min(perStreamCap, frameBudget), kept: 0 };
+      const [stdout, stderr] = await Promise.all([
+        readCapped(proc.stdout, budget),
+        readCapped(proc.stderr, budget),
+        proc.exited,
+      ]);
+
+      // 7. spawned (or cancelling) -> reaped: the one legal settle move.
+      advance(attempt, "reap");
+
+      const exitCode = proc.exitCode;
+      const signal = proc.signalCode === null ? null : String(proc.signalCode);
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const outputSha256 = createHash("sha256")
+        .update(stdout.bytes)
+        .update(Buffer.from([0x00]))
+        .update(stderr.bytes)
+        .digest("hex");
+
+      // 8. One audit line per finished exec; raw output stays out of it. The
+      //    event comes from the attempt's recorded facts, not from scattered
+      //    flags: timedOut, then cancel-requested, then a plain exec.
+      const event: AuditEvent = attempt.timedOut
+        ? "timeout"
+        : attempt.wasCancelRequested
+          ? "cancelled"
+          : "exec";
+      const status: AuditStatus = attempt.timedOut
+        ? "timeout"
+        : attempt.wasCancelRequested
+          ? "cancelled"
+          : "ok";
+      this.audit.write({
+        ts: new Date().toISOString(),
+        event,
+        hostId: snap.host.hostId,
+        status,
+        exclaveId: payload.exclaveId,
+        requestId: payload.requestId,
+        jti: payload.jti,
+        callerUid: caller.uid,
+        ...(caller.pid !== undefined ? { callerPid: caller.pid } : {}),
+        execPath: payload.execPath,
+        binarySha256: payload.binarySha256,
+        ...argvDigest(payload.argv),
+        cwd: payload.cwd,
+        exitCode,
+        signal,
+        durationMs,
+        // Bytes the process actually produced (the retained prefix is what
+        // `stdout` carries; `*Truncated` says the cap cut it).
+        stdoutBytes: stdout.totalBytes,
+        stderrBytes: stderr.totalBytes,
+        outputSha256,
+      });
+
+      return {
+        jti: payload.jti,
+        requestId: payload.requestId,
+        exitCode,
+        signal,
+        durationMs,
+        stdout: Buffer.from(stdout.bytes).toString("utf8"),
+        stderr: Buffer.from(stderr.bytes).toString("utf8"),
+        stdoutBytes: stdout.totalBytes,
+        stderrBytes: stderr.totalBytes,
+        stdoutTruncated: stdout.truncated,
+        stderrTruncated: stderr.truncated,
+        outputSha256,
+      };
     } catch (error) {
       if (attempt !== undefined) {
         // An error after the spawn must not leave the tree running
@@ -1212,35 +1132,26 @@ export class Executor {
    * The fallback is not audited because from the caller's side the exec
    * either ran or refused, and which isolation delivered it is an
    * implementation detail.
-   *
-   * This seam IS the fd-exec spawn: the pinned descriptor rides as stdio
-   * fd 3 in both branches and the shim execs it, so no path is resolved at
-   * exec time; everything around it (the claimed → spawned transition, the
-   * registry's kill path) is unchanged by that.
    */
   private spawnProcess(
     payload: SudoGrantPayload,
     env: Record<string, string>,
     config: ExecdRuntimeConfig,
-    pinned: PinnedBinary,
   ) {
-    // The payload argv rides behind the shim: [shim, execPath, ...argv], and
-    // the pinned descriptor goes out-of-band as stdio fd 3. The shim execs
-    // /proc/self/fd/3 — the same inode that was checked and hashed — so no
-    // path is resolved at exec time (fdexec.ts, shim/execveat-shim.c).
-    const command = shimArgv(config.shimPath, payload.execPath, payload.argv);
     const spawnPgid = () =>
-      this.spawnFn(command, {
+      this.spawnFn([payload.execPath, ...payload.argv], {
         cwd: payload.cwd,
         env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
         detached: true,
         uid: payload.runAsUid,
         gid: payload.runAsGid,
-        stdio: ["ignore", "pipe", "pipe", pinned.fd],
       });
 
     if (this.systemdScopeAvailable(config)) {
-      const { unitName, args } = systemdScopeArgs(payload, env, config, command);
+      const { unitName, args } = systemdScopeArgs(payload, env, config);
       try {
         const systemdRun = Bun.which("systemd-run", { PATH: FIXED_PATH }) ?? "/usr/bin/systemd-run";
         return {
@@ -1249,11 +1160,12 @@ export class Executor {
             // is built from `--setenv`. Besides that, `detached: true` makes
             // `-pid` a real process group, so the PGID fallback in
             // `signalTree` can reach the wrapper even if `systemctl kill`
-            // fails. The pinned descriptor rides as fd 3 through
-            // `systemd-run --scope` to the shim (verified on the target host).
+            // fails.
             env: { PATH: FIXED_PATH },
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
             detached: true,
-            stdio: ["ignore", "pipe", "pipe", pinned.fd],
           }),
           unitName,
         };

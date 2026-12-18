@@ -3,7 +3,6 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import { DEFAULT_EXECD_SOCKET_PATH } from "@muzzle/protocol/execd";
 import { type HostState, validateHostState } from "@muzzle/protocol/host-state";
 import { SUDO_GRANT_ALGS, type SudoGrantAlg } from "@muzzle/protocol/sudo";
-import { DEFAULT_EXECD_SHIM_PATH } from "./paths";
 
 /**
  * The two root-owned inputs of `muzzle-execd` and the compiled-in ceilings it
@@ -88,12 +87,6 @@ export interface ExecdRuntimeConfig {
   maxMemoryBytesPerExec: number;
   /** Fail closed instead of demoting when a root run has no scope available. */
   requireSystemdScopeForRoot: boolean;
-  /**
-   * The fd-exec shim (`muzzle-execd-shim`): every exec runs through it so the
-   * verified binary's pinned descriptor — not a path — is what execs
-   * (`fdexec.ts`). Missing or untrustworthy shim = fail-closed refusal.
-   */
-  shimPath: string;
 }
 
 /** The one source of the compiled-in ceilings (`maxConcurrentPerUid <= maxConcurrentExecs`). */
@@ -112,7 +105,6 @@ export const EXECD_DEFAULTS: ExecdRuntimeConfig = {
   maxTasksPerExec: 256,
   maxMemoryBytesPerExec: 512 * 1024 * 1024,
   requireSystemdScopeForRoot: true,
-  shimPath: DEFAULT_EXECD_SHIM_PATH,
 };
 
 /**

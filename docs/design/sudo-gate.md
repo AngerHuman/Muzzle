@@ -1,7 +1,7 @@
 # Sudo Gate v2 — design (allow-all mediated root channel)
 
 **Status:** implemented; `muzzle-execd` carries its own SemVer
-(`clients/execd/version.txt`, currently `2.2.0`) — there is no
+(`clients/execd/version.txt`, currently `2.1.0`) — there is no
 `EXECD_PROTOCOL_VERSION` and no protocol-version negotiation. This is
 the design record of shipped behavior, not a plan. Operations:
 [`docs/ops/sudo-execd.md`](../ops/sudo-execd.md); normative wire/state shapes:

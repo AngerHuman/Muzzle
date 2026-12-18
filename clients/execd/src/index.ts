@@ -46,7 +46,6 @@ const DEFAULT_KEYS_PATH = "/etc/muzzle/grant-keys.json";
 export type CliMode =
   | "run"
   | "version"
-  | "requires-shim"
   | "help"
   | "status"
   | "keys-set"
@@ -61,8 +60,6 @@ export interface CliOptions {
   socketPath: string | null;
   socketGroup: string | null;
   jtiDbPath: string | null;
-  /** `--shim <path>`: override the fd-exec shim location. */
-  shimPath: string | null;
   /** `keys set <path>`: the candidate file to validate and install. */
   sourceKeysPath: string | null;
   /** `uninstall --purge`: also drop `/etc/muzzle` and `/var/lib/muzzle-execd`. */
@@ -94,12 +91,7 @@ Options:
   --socket <path>    override the default UDS path (${EXECD_DEFAULTS.socketPath})
   --socket-group <g> override the socket group (${EXECD_DEFAULTS.socketGroup})
   --jti <path>       override the replay store (${EXECD_DEFAULTS.jtiDbPath})
-  --shim <path>      override the fd-exec shim (${EXECD_DEFAULTS.shimPath})
   --version          print the execd version (clients/execd/version.txt), then exit
-  --requires-shim    print "true" when this build execs payloads through the
-                     fd-exec shim, then exit (installers probe this to decide
-                     whether a host needs the shim installed; builds that
-                     predate the shim do not know the flag and exit 2)
   --help             this text
 
 Signals (run):
@@ -121,7 +113,6 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     socketPath: null,
     socketGroup: null,
     jtiDbPath: null,
-    shimPath: null,
     sourceKeysPath: null,
     purge: false,
     force: false,
@@ -130,7 +121,6 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   const positional: string[] = [];
   let help = false;
   let version = false;
-  let requiresShim = false;
   let probe = false;
 
   const takeValue = (flag: string, inline: string | undefined, index: number): [string, number] => {
@@ -155,13 +145,6 @@ export function parseArgs(argv: readonly string[]): CliOptions {
       case "--version":
       case "-v":
         version = true;
-        break;
-      case "--requires-shim":
-        // Capability probe for installers (sudo-gate): this build execs every
-        // payload through the fd-exec shim, so a host needs the shim installed
-        // beside the daemon. Builds predating the shim do not know this flag
-        // and exit 2 — installers read that as "legacy, no shim required".
-        requiresShim = true;
         break;
       case "--probe":
         // Hidden: `status` re-executes this binary as an allowed uid to make
@@ -204,12 +187,6 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         i = at;
         break;
       }
-      case "--shim": {
-        const [value, at] = takeValue(flag, inline, i);
-        options.shimPath = value;
-        i = at;
-        break;
-      }
       default:
         // A bare word is a subcommand (`status`, `keys set …`, `uninstall`);
         // anything that looks like a flag is a typo and must fail loudly — a
@@ -225,15 +202,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   }
 
   options.sourceKeysPath = command.sourceKeysPath;
-  options.mode = help
-    ? "help"
-    : version
-      ? "version"
-      : requiresShim
-        ? "requires-shim"
-        : probe
-          ? "probe"
-          : command.mode;
+  options.mode = help ? "help" : version ? "version" : probe ? "probe" : command.mode;
   return options;
 }
 
@@ -287,7 +256,6 @@ async function run(options: CliOptions): Promise<number> {
     ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
     ...(options.socketGroup === null ? {} : { socketGroup: options.socketGroup }),
     ...(options.jtiDbPath === null ? {} : { jtiDbPath: options.jtiDbPath }),
-    ...(options.shimPath === null ? {} : { shimPath: options.shimPath }),
   };
 
   let host: HostState;
@@ -410,15 +378,6 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     // The execd's own SemVer, embedded at build time from
     // clients/execd/version.txt — one line, no protocol version.
     process.stdout.write(`${EXECD_VERSION}\n`);
-    return 0;
-  }
-
-  if (options.mode === "requires-shim") {
-    // Capability probe for installers: every build from this tree execs
-    // payloads through the fd-exec shim unconditionally, so the answer is
-    // always "true" here. The installer falls back to "legacy, no shim
-    // required" only when the binary does not know the flag at all (exit 2).
-    process.stdout.write("true\n");
     return 0;
   }
 

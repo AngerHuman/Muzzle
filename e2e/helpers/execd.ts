@@ -1,8 +1,8 @@
 import { sign as cryptoSign, randomUUID } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { SUDO_GRANT_DOMAIN_PREFIX, type SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import { createExecdClient, type ExecdClient } from "../../clients/basic/src/execd/client";
 
@@ -44,38 +44,6 @@ function sudo(args: string[], cwd?: string): void {
   }
 }
 
-/** Like `sudo`, but captures stdout (for commands that print a path). */
-function sudoOutput(args: string[]): string {
-  const result = Bun.spawnSync(["sudo", "-n", ...args], {
-    cwd: REPO_ROOT,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  if (result.exitCode !== 0) {
-    throw new Error(`sudo ${args.join(" ")} failed: ${result.stderr.toString()}`);
-  }
-  return result.stdout.toString().trim();
-}
-
-/**
- * The first root-owned, non-writable directory that can parent the staged
- * shim — the daemon refuses a shim whose path chain is not root-owned and
- * non-writable (fdexec.ts assertShimUsable), so the /tmp temp tree cannot
- * hold it.
- */
-function shimParent(): string {
-  for (const candidate of ["/var/lib", "/opt", "/usr/local/lib", "/root"]) {
-    try {
-      const stats = statSync(candidate);
-      if (stats.isDirectory() && stats.uid === 0 && (stats.mode & 0o022) === 0) return candidate;
-    } catch {
-      // Try the next candidate.
-    }
-  }
-  throw new Error("e2e root executor needs a root-owned non-writable parent for the shim");
-}
-
 function currentUid(): number {
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error("e2e root executor needs a POSIX uid");
@@ -98,8 +66,6 @@ export interface RootExecdOptions {
   /** Primary group of the test user; the socket is chowned to it. */
   socketGroup?: string;
   binaryPath?: string;
-  /** The fd-exec shim; defaults to dist/muzzle-execd-shim next to the binary. */
-  shimPath?: string;
 }
 
 export class RootExecd {
@@ -109,7 +75,6 @@ export class RootExecd {
     proc: Bun.Subprocess<"ignore", "pipe", "pipe">,
     private readonly dir: string,
     private readonly binaryPath: string,
-    private readonly shimPath: string,
     private readonly hostPath: string,
     private readonly keysPath: string,
     private readonly jtiDbPath: string,
@@ -122,10 +87,8 @@ export class RootExecd {
 
   static async start(options: RootExecdOptions): Promise<RootExecd> {
     const binaryPath = options.binaryPath ?? join(REPO_ROOT, "dist/muzzle-execd");
-    const shimSource = options.shimPath ?? join(REPO_ROOT, "dist/muzzle-execd-shim");
     try {
       await stat(binaryPath);
-      await stat(shimSource);
     } catch {
       const built = Bun.spawnSync(["bun", "run", "build:execd"], {
         cwd: REPO_ROOT,
@@ -153,21 +116,6 @@ export class RootExecd {
     const hostPath = join(state, "host.json");
     const keysPath = join(etc, "grant-keys.json");
     const jtiDbPath = join(state, "jti.db");
-    // The daemon refuses a shim whose path chain is not root-owned and
-    // non-writable (fdexec.ts assertShimUsable) — the /tmp temp tree cannot
-    // hold it. Stage the shim in a root-owned directory under a safe parent;
-    // only the root daemon ever reads it, so everything goes through sudo and
-    // the developer needs no write access there.
-    const shimDir = sudoOutput(["mktemp", "-d", join(shimParent(), "muzzle-e2e-shim.XXXXXX")]);
-    // 0755, not mktemp's 0700: the daemon setuids to the payload uid BEFORE
-    // exec'ing the shim, so the run-as uid must be able to traverse the dir
-    // (root-owned and non-writable still satisfies the chain rule — the same
-    // shape as /usr/local/sbin in production).
-    sudo(["chmod", "0755", shimDir], REPO_ROOT);
-    const shimPath = join(shimDir, "muzzle-execd-shim");
-    sudo(["cp", shimSource, shimPath], REPO_ROOT);
-    sudo(["chown", "root:root", shimPath], REPO_ROOT);
-    sudo(["chmod", "0755", shimPath], REPO_ROOT);
     await writeFile(
       hostPath,
       `${JSON.stringify(
@@ -191,7 +139,6 @@ export class RootExecd {
       undefined as unknown as Bun.Subprocess<"ignore", "pipe", "pipe">,
       dir,
       binaryPath,
-      shimPath,
       hostPath,
       keysPath,
       jtiDbPath,
@@ -256,8 +203,6 @@ export class RootExecd {
         this.socketPath,
         "--socket-group",
         this.socketGroup,
-        "--shim",
-        this.shimPath,
       ],
       { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
     );
@@ -295,9 +240,9 @@ export class RootExecd {
     });
   }
 
-  /** Removes this instance's temp dirs; their files are root-owned, so `sudo rm`. */
+  /** Removes this instance's temp dir; its files are root-owned, so `sudo rm`. */
   private removeDir(): void {
-    Bun.spawnSync(["sudo", "-n", "rm", "-rf", this.dir, dirname(this.shimPath)], {
+    Bun.spawnSync(["sudo", "-n", "rm", "-rf", this.dir], {
       cwd: REPO_ROOT,
       stdin: "ignore",
       stdout: "ignore",

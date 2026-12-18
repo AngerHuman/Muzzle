@@ -107,7 +107,7 @@ describe("runUninstall", () => {
       ["systemctl", "disable", "--now", "muzzle-execd"],
       ["systemctl", "daemon-reload"],
     ]);
-    expect(result.removed).toEqual([EXECD_PATHS.unit, EXECD_PATHS.binary, EXECD_PATHS.shim]);
+    expect(result.removed).toEqual([EXECD_PATHS.unit, EXECD_PATHS.binary]);
   });
 
   test("a single-exclave host needs no --force", () => {
@@ -116,7 +116,7 @@ describe("runUninstall", () => {
     const result = run({ purge: false, force: false }, { paths: { hostState: hostPath } });
 
     expect(result.code).toBe(0);
-    expect(result.removed).toEqual([EXECD_PATHS.unit, EXECD_PATHS.binary, EXECD_PATHS.shim]);
+    expect(result.removed).toEqual([EXECD_PATHS.unit, EXECD_PATHS.binary]);
   });
 
   test("keeps /etc/muzzle and /var/lib/muzzle-execd unless --purge", () => {

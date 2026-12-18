@@ -22,7 +22,7 @@ export const UNKNOWN_EXECD_VERSION = "unknown";
 
 /** One candidate execd version, validated like any other version in Muzzle. */
 class ExecdVersionDto extends Validator {
-  @Matches(EXECD_VERSION_RE, "expected an execd SemVer like 2.2.0")
+  @Matches(EXECD_VERSION_RE, "expected an execd SemVer like 2.1.0")
   @IsBlankAsAbsent()
   @Trim()
   @IsString()

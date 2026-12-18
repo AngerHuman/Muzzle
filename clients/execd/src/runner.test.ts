@@ -40,7 +40,6 @@ import {
   RunnerError,
   systemdScopeArgs,
 } from "./runner";
-import { testShimPath } from "./test-shim";
 
 /**
  * The runner pipeline against real binaries: no mocks for spawn, clocks and
@@ -161,9 +160,6 @@ function outputSha256(stdout: string, stderr: string): string {
 function config(overrides: Partial<ExecdRuntimeConfig> = {}): ExecdRuntimeConfig {
   return {
     ...EXECD_DEFAULTS,
-    // Every exec runs through the fd-exec shim; tests use the harness-built
-    // one (real static C shim when a compiler exists, script fallback otherwise).
-    shimPath: testShimPath(),
     maxConcurrentPerUid: 1,
     maxTimeoutMs: 10_000,
     maxOutputBytes: 65_536,
@@ -252,9 +248,7 @@ function setup(
       jti,
       audit,
     },
-    // The test user cannot produce a root-owned shim; production never relaxes
-    // this (fdexec.ts fail-closed rule).
-    { enforceShimOwnership: false, ...options.seams },
+    options.seams,
   );
   executors.push(executor);
   return {
@@ -785,66 +779,22 @@ describe("Executor.exec", () => {
     expect(harness.executor.inFlight).toBe(0);
   });
 
-  testWithBinary(
-    "a shim exec failure (exit 127 + marker) answers exec_failed, not a result",
-    async () => {
-      // The shim's own failure signature: exit 127 with its stderr marker means
-      // the execve of the pinned descriptor failed and the payload never ran.
-      // The runner must report that fail-closed as exec_failed (audited as an
-      // error), never as a normal exit-127 result.
-      const target = requireTarget(echoTarget, "echo binary");
-      const harness = setup({
-        seams: {
-          spawn: fixtureSpawn(
-            'echo "muzzle-execd-shim: exec of /proc/self/fd/3 failed: Bad file descriptor" >&2; exit 127',
-          ),
-        },
-      });
-      const claim = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
+  testWithBinary("a payload that exits 127 is a normal result, not a refusal", async () => {
+    // A payload exit code of 127 is an ordinary result and must not be
+    // swallowed or remapped.
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup({ seams: { spawn: fixtureSpawn("exit 127") } });
+    const claim = grantPayload(harness.keys, {
+      execPath: target.execPath,
+      binarySha256: sha256Of(target.execPath),
+      argv: ["hi"],
+    });
 
-      const error = await expectRunnerError(
-        harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
-        "exec_failed",
-      );
-      expect(error.message).toContain("the fd-exec shim could not exec the pinned binary");
-      expect(error.message).toContain("Bad file descriptor");
-      // Audited as a refusal (the standard RunnerError audit), not as an ok exec.
-      expect(harness.auditLines).toHaveLength(1);
-      const line = JSON.parse(harness.auditLines[0] ?? "{}") as {
-        status?: string;
-        event?: string;
-        reason?: string;
-      };
-      expect(line.event).toBe("refused");
-      expect(line.status).toBe("error");
-      expect(line.reason).toBe("exec_failed");
-      expect(harness.executor.inFlight).toBe(0);
-    },
-  );
-
-  testWithBinary(
-    "a payload that itself exits 127 without the marker is a normal result",
-    async () => {
-      // Only the shim's marker turns a 127 into exec_failed; a payload exit code
-      // of 127 is an ordinary result and must not be swallowed.
-      const target = requireTarget(echoTarget, "echo binary");
-      const harness = setup({ seams: { spawn: fixtureSpawn("exit 127") } });
-      const claim = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
-
-      const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
-      expect(result.exitCode).toBe(127);
-      const line = JSON.parse(harness.auditLines[0] ?? "{}") as { status?: string };
-      expect(line.status).toBe("ok");
-    },
-  );
+    const result = await harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER);
+    expect(result.exitCode).toBe(127);
+    const line = JSON.parse(harness.auditLines[0] ?? "{}") as { status?: string };
+    expect(line.status).toBe("ok");
+  });
 
   testWithBinary("refuses a replayed grant", async () => {
     const target = requireTarget(echoTarget, "echo binary");
@@ -1257,8 +1207,8 @@ describe("Executor.exec", () => {
  */
 const failingSystemdRun: ExecdSpawnFn = (argv, options) => {
   if (argv[0]?.endsWith("systemd-run")) throw new Error("systemd-run failed to start");
-  // Forward the options verbatim — the fallback PGID spawn must keep the
-  // pinned descriptor on stdio fd 3 or the shim would have nothing to exec.
+  // Forward the options verbatim so the fallback PGID spawn behaves exactly
+  // like the production one.
   return Bun.spawn(argv, options as Bun.Spawn.SpawnOptions<"ignore", "pipe", "pipe">);
 };
 
@@ -1502,9 +1452,7 @@ describe("systemdScopeArgs", () => {
 
   test("pins the P1 ceilings and names the unit after the full jti", () => {
     const env = { PATH: FIXED_PATH, HOME: "/root", LANG: "C.UTF-8" };
-    // The payload command is shim-first under fd-exec: [shim, execPath, ...argv].
-    const command = ["/usr/local/sbin/muzzle-execd-shim", "/usr/bin/uname", "-a"];
-    const spawn = systemdScopeArgs(scopePayload(), env, {}, command);
+    const spawn = systemdScopeArgs(scopePayload(), env, {});
 
     expect(spawn.unitName).toBe(`muzzle-exec-${jti.replaceAll("-", "")}`);
     expect(spawn.args).toContain("--quiet");
@@ -1526,9 +1474,9 @@ describe("systemdScopeArgs", () => {
     expect(spawn.args).toContain("--uid=0");
     expect(spawn.args).toContain("--gid=0");
     expect(spawn.args).toContain(`--setenv=PATH=${FIXED_PATH}`);
-    // The payload command rides after `--`, verbatim (shim first).
+    // The payload command rides after `--`, verbatim: execPath then argv.
     const dash = spawn.args.indexOf("--");
-    expect(spawn.args.slice(dash + 1)).toEqual(command);
+    expect(spawn.args.slice(dash + 1)).toEqual(["/usr/bin/uname", "-a"]);
   });
 
   test("honours explicit ceilings from the config", () => {
@@ -1539,7 +1487,6 @@ describe("systemdScopeArgs", () => {
         maxTasksPerExec: 4_096,
         maxMemoryBytesPerExec: 67_108_864,
       },
-      ["/usr/local/sbin/muzzle-execd-shim", "/usr/bin/uname", "-a"],
     );
     expect(spawn.args).toContain("--property=TasksMax=4096");
     expect(spawn.args).toContain("--property=MemoryMax=67108864");
@@ -1818,69 +1765,4 @@ describe("ExecAttempt lifecycle races", () => {
       expect(harness.executor.inFlight).toBe(0);
     },
   );
-});
-
-describe("fd-exec fail-closed gate", () => {
-  testWithBinary(
-    "a missing shim refuses the exec before the jti is spent, and recovers on swap",
-    async () => {
-      const target = requireTarget(echoTarget, "echo binary");
-      const dir = tempDir();
-      const harness = setup({
-        configOverrides: { shimPath: join(dir, "no-such-shim") },
-      });
-      const claim = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
-      const envelope = signGrant(claim, harness.keys.privateKey);
-
-      const error = await expectRunnerError(harness.executor.exec(envelope, CALLER), "exec_failed");
-      expect(error.details).toMatchObject({ reason: "shim_missing" });
-      expect(error.message).toContain("refusing to exec");
-      // The refusal landed before jti.claim: the grant is still valid.
-      expect(harness.jti.claim(claim.jti, claim.exp, Date.now()).ok).toBe(true);
-      expect(harness.executor.inFlight).toBe(0);
-
-      // Operator installs the shim; the next generation of the snapshot carries
-      // the fixed path and the SAME envelope now runs (a fresh jti, since the
-      // direct claim above spent the old one).
-      const fixed = grantPayload(harness.keys, {
-        execPath: target.execPath,
-        binarySha256: sha256Of(target.execPath),
-        argv: ["hi"],
-      });
-      harness.holder.swap(
-        createHostSnapshot(
-          { ...config(), shimPath: testShimPath() },
-          harness.host,
-          harness.keys.keys,
-        ),
-      );
-      const result = await harness.executor.exec(signGrant(fixed, harness.keys.privateKey), CALLER);
-      expect(result.stdout).toBe("hi\n");
-    },
-  );
-
-  testWithBinary("an untrustworthy shim (writable) refuses with shim_unsafe", async () => {
-    const target = requireTarget(echoTarget, "echo binary");
-    const dir = tempDir();
-    const badShim = join(dir, "writable-shim");
-    writeFileSync(badShim, "#!/bin/sh\nexit 0\n");
-    chmodSync(badShim, 0o777);
-    const harness = setup({ configOverrides: { shimPath: badShim } });
-    const claim = grantPayload(harness.keys, {
-      execPath: target.execPath,
-      binarySha256: sha256Of(target.execPath),
-      argv: ["hi"],
-    });
-    // Ownership is relaxed for the test user, so the write-bit rule is what
-    // fires here — the same rule production enforces together with uid 0.
-    const error = await expectRunnerError(
-      harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
-      "exec_failed",
-    );
-    expect(error.details).toMatchObject({ reason: "shim_unsafe" });
-  });
 });

@@ -308,9 +308,8 @@ describe("posture states", () => {
       "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>",
     );
     expect(container.textContent).toContain("--execd-file");
-    expect(container.textContent).toContain("--shim-file");
-    // The offline fallback is the pinned file pair, not --token.
-    expect(container.textContent).toContain("--execd-sha256 / --shim-sha256) instead of --token");
+    // The offline fallback is the pinned --execd-file, not --token.
+    expect(container.textContent).toContain("--execd-sha256 <sha256> instead of --token");
     // Enabling is blocked while outdated; the setup block is open.
     expect(switchButton(container)?.disabled).toBe(true);
     expect(container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded")).toBe(

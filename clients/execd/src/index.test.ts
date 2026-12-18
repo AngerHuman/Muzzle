@@ -20,7 +20,6 @@ describe("parseArgs", () => {
       socketPath: null,
       socketGroup: null,
       jtiDbPath: null,
-      shimPath: null,
       sourceKeysPath: null,
       purge: false,
       force: false,
@@ -93,27 +92,8 @@ describe("parseArgs", () => {
   test("selects the offline modes", () => {
     expect(parseArgs(["--version"]).mode).toBe("version");
     expect(parseArgs(["-v"]).mode).toBe("version");
-    expect(parseArgs(["--requires-shim"]).mode).toBe("requires-shim");
     expect(parseArgs(["--help"]).mode).toBe("help");
     expect(parseArgs(["-h"]).mode).toBe("help");
-  });
-
-  test("--requires-shim prints true: the installer capability probe", async () => {
-    // Every build from this tree execs payloads through the fd-exec shim, so
-    // the probe always answers "true"; pre-shim builds exit 2 on the unknown
-    // flag instead (verified against a legacy binary, not unit-testable here).
-    const writes: string[] = [];
-    const original = process.stdout.write.bind(process.stdout);
-    process.stdout.write = ((chunk: unknown) => {
-      writes.push(String(chunk));
-      return true;
-    }) as typeof process.stdout.write;
-    try {
-      expect(await main(["--requires-shim"])).toBe(0);
-    } finally {
-      process.stdout.write = original;
-    }
-    expect(writes).toEqual(["true\n"]);
   });
 
   test("--version prints exactly the embedded execd SemVer as one line", async () => {
@@ -161,9 +141,7 @@ describe("parseArgs", () => {
       "--socket",
       "--socket-group",
       "--jti",
-      "--shim",
       "--version",
-      "--requires-shim",
       "--help",
       "--purge",
       "--force",

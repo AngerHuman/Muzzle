@@ -25,8 +25,6 @@ export interface SudoGatePaths {
   grantKeys: string;
   /** `/usr/local/sbin/muzzle-execd` — the installed executor binary. */
   execdBinary: string;
-  /** `/usr/local/sbin/muzzle-execd-shim` — the fd-exec shim the executor fails closed without. */
-  execdShim: string;
   /** `/var/lib/muzzle-execd/host.json` — the single host state file. */
   hostState: string;
   /** `/etc/systemd/system/muzzle-execd.service`. */
@@ -46,7 +44,6 @@ export const SUDO_GATE_PATHS: SudoGatePaths = {
   configDir: "/etc/muzzle",
   grantKeys: "/etc/muzzle/grant-keys.json",
   execdBinary: "/usr/local/sbin/muzzle-execd",
-  execdShim: "/usr/local/sbin/muzzle-execd-shim",
   hostState: "/var/lib/muzzle-execd/host.json",
   unit: "/etc/systemd/system/muzzle-execd.service",
   systemdDir: "/run/systemd/system",

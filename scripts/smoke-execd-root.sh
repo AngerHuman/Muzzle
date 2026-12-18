@@ -27,8 +27,7 @@ BUN="${BUN:-$(command -v bun 2>/dev/null || true)}"
 [ -n "${BUN}" ] || BUN="${SMOKE_HOME}/.bun/bin/bun"
 [ -x "${BUN}" ] || { echo "bun not found (set BUN=...)" >&2; exit 1; }
 BIN="${EXECD_BIN:-${REPO}/dist/muzzle-execd}"
-SHIM_SRC="${EXECD_SHIM:-${REPO}/dist/muzzle-execd-shim}"
-[ -x "${BIN}" ] && [ -x "${SHIM_SRC}" ] || "${REPO}/clients/execd/build.sh"
+[ -x "${BIN}" ] || "${REPO}/clients/execd/build.sh"
 
 SMOKE_UID="$(id -u "${SMOKE_USER}")"
 SMOKE_GID="$(id -g "${SMOKE_USER}")"
@@ -47,7 +46,6 @@ cleanup() {
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
   if [ "${SMOKE_KEEP:-0}" = "1" ]; then echo "kept ${WORK}" >&2; else rm -rf "${WORK}"; fi
-  if [ -n "${SHIM_DIR:-}" ] && [ "${SMOKE_KEEP:-0}" != "1" ]; then rm -rf "${SHIM_DIR}"; fi
 }
 trap cleanup EXIT
 
@@ -77,37 +75,12 @@ chmod 0644 "${CONF}"/*.json "${CONF}"/*.pem
 chown root:root "${CONF}"/*.json "${CONF}"/*.pem "${STATE}/host.json"
 chmod 0644 "${STATE}/host.json"
 
-# The daemon fails closed without a trustworthy fd-exec shim: root-owned,
-# non-writable, and on a root-owned non-writable path chain (fdexec.ts
-# assertShimUsable refuses /tmp). Stage it in a root-owned directory under a
-# safe parent — only the root daemon ever reads it, so the smoke user never
-# needs to traverse it.
-SHIM_DIR=""
-for parent in /var/lib /opt /usr/local/lib /root; do
-  if [ -d "${parent}" ] && [ "$(stat -c %u "${parent}")" = "0" ] \
-     && [ -z "$(find "${parent}" -maxdepth 0 -perm /022 -print -quit 2>/dev/null)" ]; then
-    SHIM_DIR="$(mktemp -d "${parent}/muzzle-execd-smoke-shim.XXXXXX")"
-    break
-  fi
-done
-[ -n "${SHIM_DIR}" ] || { echo "no root-owned non-writable parent directory for the shim" >&2; exit 1; }
-# 0755, not mktemp's 0700: the daemon setuids to the payload uid BEFORE
-# exec'ing the shim, so every run-as uid must be able to traverse the dir
-# (root-owned and non-writable still satisfies the chain rule — the same
-# shape as /usr/local/sbin in production).
-chmod 0755 "${SHIM_DIR}"
-SHIM="${SHIM_DIR}/muzzle-execd-shim"
-cp "${SHIM_SRC}" "${SHIM}"
-chown root:root "${SHIM}"
-chmod 0755 "${SHIM}"
-
 "${BIN}" \
   --host "${STATE}/host.json" \
   --keys "${CONF}/grant-keys.json" \
   --socket "${WORK}/exec.sock" \
   --socket-group "${SMOKE_GROUP}" \
   --jti "${STATE}/jti.db" \
-  --shim "${SHIM}" \
   >"${WORK}/execd.log" 2>&1 &
 SERVER_PID=$!
 

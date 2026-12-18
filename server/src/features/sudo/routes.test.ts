@@ -47,7 +47,7 @@ interface Harness {
   pushes: Array<{ exclaveId: string; kind: string; payload: unknown }>;
 }
 
-async function makeHarness(options: { legacyRelease?: boolean } = {}): Promise<Harness> {
+async function makeHarness(): Promise<Harness> {
   const db = openDatabase(":memory:");
   const config = loadConfig({ dbPath: ":memory:" }, {});
   const auth = new Auth(db, config);
@@ -74,14 +74,8 @@ async function makeHarness(options: { legacyRelease?: boolean } = {}): Promise<H
   const buildDir = mkdtempSync(join(tmpdir(), "muzzle-execd-routes-test-"));
   const binaryBytes = new TextEncoder().encode("fake-execd-binary");
   const binarySha = createHash("sha256").update(binaryBytes).digest("hex");
-  const shimBytes = new TextEncoder().encode("fake-shim-binary");
-  const shimSha = createHash("sha256").update(shimBytes).digest("hex");
-  const legacy = options.legacyRelease === true;
   const sums = new TextEncoder().encode(
-    `${binarySha}  muzzle-execd-2.1.0-linux-x64\n${binarySha}  muzzle-execd-2.1.0-linux-arm64\n` +
-      (legacy
-        ? ""
-        : `${shimSha}  muzzle-execd-shim-2.1.0-linux-x64\n${shimSha}  muzzle-execd-shim-2.1.0-linux-arm64\n`),
+    `${binarySha}  muzzle-execd-2.1.0-linux-x64\n${binarySha}  muzzle-execd-2.1.0-linux-arm64\n`,
   );
   const asset = (name: string, url: string) => ({ name, browser_download_url: url });
   const releaseFetch: ReleaseFetchFn = async (url) => {
@@ -95,12 +89,6 @@ async function makeHarness(options: { legacyRelease?: boolean } = {}): Promise<H
             assets: [
               asset("muzzle-execd-2.1.0-linux-x64", "https://example.test/bin-x64"),
               asset("muzzle-execd-2.1.0-linux-arm64", "https://example.test/bin-arm64"),
-              ...(legacy
-                ? []
-                : [
-                    asset("muzzle-execd-shim-2.1.0-linux-x64", "https://example.test/shim-x64"),
-                    asset("muzzle-execd-shim-2.1.0-linux-arm64", "https://example.test/shim-arm64"),
-                  ]),
               asset("sha256sums.txt", "https://example.test/sums"),
             ],
           },
@@ -110,9 +98,6 @@ async function makeHarness(options: { legacyRelease?: boolean } = {}): Promise<H
     }
     if (url.endsWith("/sums")) {
       return { status: 200, json: async () => ({}), bytes: async () => sums };
-    }
-    if (url.includes("/shim-")) {
-      return { status: 200, json: async () => ({}), bytes: async () => shimBytes };
     }
     if (url.includes("/bin-")) {
       return { status: 200, json: async () => ({}), bytes: async () => binaryBytes };
@@ -384,8 +369,6 @@ describe("execd distribution routes", () => {
       version: string;
       sha256: string;
       url: string;
-      shimSha256?: string;
-      shimUrl?: string;
     };
     expect(body.target).toBe("bun-linux-x64");
     // The version is the execd's own SemVer from the execd-v* tag, not a
@@ -395,9 +378,6 @@ describe("execd distribution routes", () => {
     // sha256 of the fake binary, pinned by the release's sha256sums.txt.
     expect(body.sha256).toBe(createHash("sha256").update("fake-execd-binary").digest("hex"));
     expect(body.url).toBe(`/api/execd/download?token=${body.token}`);
-    // The shim half of the pair rides along (the daemon fails closed without it).
-    expect(body.shimSha256).toBe(createHash("sha256").update("fake-shim-binary").digest("hex"));
-    expect(body.shimUrl).toBe(`/api/execd/download-shim?token=${body.token}`);
   });
 
   test("GET /api/execd/latest answers the newest execd-v* release, not the app v* one", async () => {
@@ -417,16 +397,15 @@ describe("execd distribution routes", () => {
     }
   });
 
-  test("GET /api/execd/download streams the binary with x-execd-sha256; each half is single-use", async () => {
+  test("GET /api/execd/download streams the binary with x-execd-sha256 and consumes the token", async () => {
     const harness = await makeHarness();
 
     const mint = await call(harness, "POST", "/api/execd/download-token", {
       body: { target: "bun-linux-arm64" },
     });
-    const { sha256, url, shimUrl } = (await mint.json()) as {
+    const { sha256, url } = (await mint.json()) as {
       sha256: string;
       url: string;
-      shimUrl: string;
     };
 
     // The download needs no admin session — only the token.
@@ -436,98 +415,14 @@ describe("execd distribution routes", () => {
     expect(download.headers.get("x-execd-sha256")).toBe(sha256);
     expect(await download.text()).toBe("fake-execd-binary");
 
-    // The executor half is single-use...
+    // Single-use: the same token is dead now.
     const replay = await call(harness, "GET", url, { token: null });
     expect(replay.status).toBe(401);
-    // ...but the shim half of the same token still lives.
-    const shim = await call(harness, "GET", shimUrl, { token: null });
-    expect(shim.status).toBe(200);
-    expect(shim.headers.get("x-execd-sha256")).toBe(
-      createHash("sha256").update("fake-shim-binary").digest("hex"),
-    );
-    expect(await shim.text()).toBe("fake-shim-binary");
-    // Both halves served: the token is dead entirely.
-    expect((await call(harness, "GET", shimUrl, { token: null })).status).toBe(401);
   });
 
-  test("GET /api/execd/download-shim streams the shim; unknown token 401, missing param 400", async () => {
-    const harness = await makeHarness();
-    expect((await call(harness, "GET", "/api/execd/download-shim?token=nope")).status).toBe(401);
-    // Missing AND empty param answer the exact DTO message, on both routes.
-    for (const path of ["/api/execd/download-shim", "/api/execd/download-shim?token="]) {
-      const missing = await call(harness, "GET", path);
-      expect(missing.status).toBe(400);
-      expect(await missing.json()).toEqual({ error: "The token query parameter is required." });
-    }
-
-    const mint = await call(harness, "POST", "/api/execd/download-token", {
-      body: { target: "bun-linux-x64" },
-    });
-    const { shimUrl } = (await mint.json()) as { shimUrl: string };
-    // The shim half can be served first, in either order.
-    const shim = await call(harness, "GET", shimUrl, { token: null });
-    expect(shim.status).toBe(200);
-    expect(await shim.text()).toBe("fake-shim-binary");
-    expect((await call(harness, "GET", shimUrl, { token: null })).status).toBe(401);
-    // The executor half still lives after the shim half was served.
-    const mint2 = await call(harness, "POST", "/api/execd/download-token", {
-      body: { target: "bun-linux-x64" },
-    });
-    const { url } = (await mint2.json()) as { url: string };
-    expect((await call(harness, "GET", url, { token: null })).status).toBe(200);
-  });
-
-  test("a legacy release token gets the dedicated not-required status, not a bare 401", async () => {
-    // A release predating the shim asset mints an executor-only token. The
-    // shim endpoint must say so explicitly (x-execd-shim-status: not-required)
-    // so installers never guess from a 401 — while a genuinely bad token
-    // still answers a plain 401.
-    const harness = await makeHarness({ legacyRelease: true });
-
-    const mint = await call(harness, "POST", "/api/execd/download-token", {
-      body: { target: "bun-linux-x64" },
-    });
-    expect(mint.status).toBe(200);
-    const body = (await mint.json()) as {
-      token: string;
-      url: string;
-      shimSha256?: string;
-      shimUrl?: string;
-    };
-    expect(body.shimSha256).toBeUndefined();
-    expect(body.shimUrl).toBeUndefined();
-
-    // The executor half still downloads fine.
-    const download = await call(harness, "GET", body.url, { token: null });
-    expect(download.status).toBe(200);
-    expect(await download.text()).toBe("fake-execd-binary");
-
-    // The shim endpoint answers the dedicated legacy status for this token…
-    const shimUrl = `/api/execd/download-shim?token=${body.token}`;
-    const shim = await call(harness, "GET", shimUrl, { token: null });
-    expect(shim.status).toBe(404);
-    expect(shim.headers.get("x-execd-shim-status")).toBe("not-required");
-    const shimBody = (await shim.json()) as { error?: string; message?: string };
-    expect(shimBody.error).toBe("shim_not_required");
-    expect(shimBody.message).toContain("predates the fd-exec shim");
-
-    // …while an unknown token is still a plain 401, distinguishable from legacy.
-    const bogus = await call(harness, "GET", "/api/execd/download-shim?token=nope", {
-      token: null,
-    });
-    expect(bogus.status).toBe(401);
-    expect(bogus.headers.get("x-execd-shim-status")).toBeNull();
-  });
-
-  test("an unknown token is 401; a missing token param is 400 with the exact DTO message", async () => {
+  test("an unknown token is 401; a missing token param is 400", async () => {
     const harness = await makeHarness();
     expect((await call(harness, "GET", "/api/execd/download?token=nope")).status).toBe(401);
-    for (const path of ["/api/execd/download", "/api/execd/download?token="]) {
-      const missing = await call(harness, "GET", path);
-      expect(missing.status).toBe(400);
-      expect(await missing.json()).toEqual({ error: "The token query parameter is required." });
-    }
-    // A whitespace token is not a shape refusal: it reaches the lookup (401).
-    expect((await call(harness, "GET", "/api/execd/download?token=%20")).status).toBe(401);
+    expect((await call(harness, "GET", "/api/execd/download")).status).toBe(400);
   });
 });
