@@ -453,7 +453,12 @@ describe("execd distribution routes", () => {
   test("GET /api/execd/download-shim streams the shim; unknown token 401, missing param 400", async () => {
     const harness = await makeHarness();
     expect((await call(harness, "GET", "/api/execd/download-shim?token=nope")).status).toBe(401);
-    expect((await call(harness, "GET", "/api/execd/download-shim")).status).toBe(400);
+    // Missing AND empty param answer the exact DTO message, on both routes.
+    for (const path of ["/api/execd/download-shim", "/api/execd/download-shim?token="]) {
+      const missing = await call(harness, "GET", path);
+      expect(missing.status).toBe(400);
+      expect(await missing.json()).toEqual({ error: "The token query parameter is required." });
+    }
 
     const mint = await call(harness, "POST", "/api/execd/download-token", {
       body: { target: "bun-linux-x64" },
@@ -514,9 +519,15 @@ describe("execd distribution routes", () => {
     expect(bogus.headers.get("x-execd-shim-status")).toBeNull();
   });
 
-  test("an unknown token is 401; a missing token param is 400", async () => {
+  test("an unknown token is 401; a missing token param is 400 with the exact DTO message", async () => {
     const harness = await makeHarness();
     expect((await call(harness, "GET", "/api/execd/download?token=nope")).status).toBe(401);
-    expect((await call(harness, "GET", "/api/execd/download")).status).toBe(400);
+    for (const path of ["/api/execd/download", "/api/execd/download?token="]) {
+      const missing = await call(harness, "GET", path);
+      expect(missing.status).toBe(400);
+      expect(await missing.json()).toEqual({ error: "The token query parameter is required." });
+    }
+    // A whitespace token is not a shape refusal: it reaches the lookup (401).
+    expect((await call(harness, "GET", "/api/execd/download?token=%20")).status).toBe(401);
   });
 });

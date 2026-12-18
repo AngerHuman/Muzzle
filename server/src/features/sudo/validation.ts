@@ -467,3 +467,33 @@ export function parseRequestsQuery(query: URLSearchParams): SudoRequestsQuery {
     limit: parsed.limit ?? DEFAULT_REQUESTS_LIMIT,
   };
 }
+
+// --- execd download routes ------------------------------------------------------------
+
+/** The exact 400 both execd download routes answer for a missing/empty token. */
+const DOWNLOAD_TOKEN_MESSAGE = "The token query parameter is required.";
+
+/**
+ * The `token` query parameter of `GET /api/execd/download` and
+ * `GET /api/execd/download-shim`. Required and non-empty — nothing more: an
+ * unknown or over-long token is the route's 401 (a lookup miss), not a 400,
+ * so no length or format check may fire here. Whitespace-only values pass
+ * through to the lookup exactly as the hand-rolled check let them.
+ */
+class DownloadTokenQueryDto extends Validator {
+  @IsNotEmpty(DOWNLOAD_TOKEN_MESSAGE)
+  @IsString(DOWNLOAD_TOKEN_MESSAGE)
+  token: string;
+}
+
+/**
+ * Parses the download routes' `token` query parameter through the DTO (AGENTS.md:
+ * structured input is validated, never hand-checked). Absent or empty answers
+ * the exact `bad_request` the pre-DTO check produced — same message, same 400
+ * via the routes' SudoError mapping; anything else is returned verbatim.
+ */
+export function parseDownloadTokenQuery(query: URLSearchParams): string {
+  const result = DownloadTokenQueryDto.validate({ token: query.get("token") ?? undefined });
+  if (!result.ok) badRequest(result.issues);
+  return result.value.token;
+}

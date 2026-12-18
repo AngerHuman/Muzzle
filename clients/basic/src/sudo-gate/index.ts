@@ -594,11 +594,15 @@ async function installExecdPair(options: {
       // token half or demands a --shim-file it does not need, and a refusal
       // here still happens before anything is renamed.
       const shim = await options.resolveShim();
+      // The shim's OWN source, not the executor's: `--token` + `--shim-file`
+      // is a downloaded executor with a GIVEN shim, and the error must say
+      // which artifact actually failed to run.
+      const shimSource = shim.source === "download" ? "downloaded" : "given";
       writeRootOwned(stagedShim, shim.bytes, 0o755);
       const shimReported = options.exec([stagedShim, "--version"]);
       if (shimReported.status !== 0) {
         throw new Error(
-          `the ${source} muzzle-execd-shim does not run ` +
+          `the ${shimSource} muzzle-execd-shim does not run ` +
             `(${shimReported.stderr.trim() || `exit ${shimReported.status}`}); nothing was installed`,
         );
       }

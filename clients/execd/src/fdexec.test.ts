@@ -209,6 +209,22 @@ describe("the TOCTOU proof: a swap between pin/hash and exec runs the ORIGINAL i
 });
 
 describe("assertShimUsable (fail-closed gate)", () => {
+  test("a relative or dot-dot shim path is refused up front (the chain walk can never spin)", () => {
+    // dirname() converges to "." for relative paths and never reaches "/":
+    // pre-fix the ownership-enforced chain walk looped forever on these.
+    // The refusal must be immediate, typed, and identical on both seams.
+    for (const shimPath of ["relative/shim", "./shim", "shim", "/tmp/../etc/shim"]) {
+      for (const enforceOwnership of [true, false]) {
+        const error = expectRunnerError(
+          () => assertShimUsable(shimPath, enforceOwnership),
+          "exec_failed",
+        );
+        expect(error.details).toMatchObject({ reason: "shim_unsafe" });
+        expect(error.message).toContain("absolute path");
+      }
+    }
+  });
+
   test("a missing shim answers exec_failed / shim_missing with an actionable message", () => {
     const error = expectRunnerError(
       () => assertShimUsable(join(tempDir(), "no-shim"), true),

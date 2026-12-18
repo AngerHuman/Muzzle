@@ -145,6 +145,11 @@ function fakeExec(
      * neither "true" nor the legacy unknown-flag signature.
      */
     requiresShimProbe?: ExecResult;
+    /**
+     * Make `--version` fail for binaries whose path contains this substring
+     * (simulates an artifact that does not run, e.g. a corrupt download).
+     */
+    failVersionContaining?: string;
   } = {},
 ): ExecFn {
   const calls: string[][] = [];
@@ -152,6 +157,12 @@ function fakeExec(
     calls.push(argv);
     const binary = argv[0] ?? "";
     if (argv[1] === "--version") {
+      if (
+        options.failVersionContaining !== undefined &&
+        binary.includes(options.failVersionContaining)
+      ) {
+        return { status: 1, stdout: "", stderr: "exec format error" };
+      }
       const version = options.versions?.[binary] ?? options.defaultVersion ?? "2.0.0";
       return { status: 0, stdout: `${version}\n`, stderr: "" };
     }
@@ -1517,6 +1528,52 @@ describe("the fd-exec shim pair", () => {
 
     expect(code).toBe(1);
     expect(lines.join("\n")).toContain("cannot determine whether");
+  });
+
+  test("a failing shim names its OWN source: --token + --shim-file says 'given', not 'downloaded'", async () => {
+    // The executor is downloaded but the shim comes from --shim-file; the
+    // shim's run error must name the SHIM's source, not the executor's.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const shimFile = shimSource(paths);
+    const lines: string[] = [];
+
+    const code = await runSudoGate(
+      ["--sudo-gate", "--allow-uid", "1001", "--token", "tok", "--shim-file", shimFile],
+      {
+        ...baseDeps(paths, target, lines),
+        exec: fakeExec({ failVersionContaining: "muzzle-execd-shim" }),
+        fetch: fakeFetch().fetch,
+      },
+    );
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("the given muzzle-execd-shim does not run");
+    expect(summary).not.toContain("the downloaded muzzle-execd-shim does not run");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test("a failing downloaded shim still says 'downloaded' (pure token install)", async () => {
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({ failVersionContaining: "muzzle-execd-shim" }),
+      fetch: fakeFetch().fetch,
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("the downloaded muzzle-execd-shim does not run");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
   });
 
   test("refuses a shim whose version does not match the executor", async () => {

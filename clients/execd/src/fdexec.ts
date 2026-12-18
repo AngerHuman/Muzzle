@@ -9,6 +9,7 @@ import {
   statSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { isAbsolutePath } from "@muzzle/validator";
 import { RunnerError } from "./errors";
 
 /**
@@ -132,7 +133,10 @@ export function closePinnedBinary(pinned: PinnedBinary): void {
 /**
  * Fail-closed shim gate: the daemon refuses to exec without a trustworthy
  * shim, because falling back to a path exec would reopen the very window this
- * module closes. The shim must be a regular file — `lstat`, never `stat`:
+ * module closes. The path must be ABSOLUTE without ".." segments (validated
+ * through @muzzle/validator's `isAbsolutePath` — a relative path would make
+ * the chain walk below spin, since dirname() converges to "." and never
+ * reaches "/"). The shim must be a regular file — `lstat`, never `stat`:
  * a symlink is REFUSED, not followed (a followed link could be retargeted
  * between this check and the exec) — not group/world-writable and
  * executable — and, in production, root-owned (the same rule the config
@@ -154,6 +158,18 @@ export function closePinnedBinary(pinned: PinnedBinary): void {
  * so the grant stays valid for a retry once the shim is installed.
  */
 export function assertShimUsable(shimPath: string, enforceOwnership: boolean): void {
+  // A relative path can never satisfy the chain walk below — dirname()
+  // converges to "." and never reaches "/", so the walk would spin forever —
+  // and a ".." segment could escape the checked chain. Refuse both up front,
+  // before any stat, through @muzzle/validator's isAbsolutePath (the repo's
+  // structured-input rule), so the walk below is guaranteed to converge.
+  if (!isAbsolutePath(shimPath)) {
+    throw new RunnerError(
+      "exec_failed",
+      `the fd-exec shim path ${shimPath} must be an absolute path without ".." segments.`,
+      { reason: "shim_unsafe", shimPath },
+    );
+  }
   let stats: Stats;
   try {
     stats = lstatSync(shimPath);
@@ -223,7 +239,18 @@ export function assertShimUsable(shimPath: string, enforceOwnership: boolean): v
         );
       }
       if (directory === "/") break;
-      directory = dirname(directory);
+      const parent = dirname(directory);
+      if (parent === directory) {
+        // Defensive only: for an absolute path (guaranteed by the upfront
+        // isAbsolutePath refusal) dirname() always converges to "/", but a
+        // non-converging walk must fail closed, never spin.
+        throw new RunnerError(
+          "exec_failed",
+          `the fd-exec shim path chain does not converge above ${directory}.`,
+          { reason: "shim_unsafe", shimPath },
+        );
+      }
+      directory = parent;
     }
   }
 }
