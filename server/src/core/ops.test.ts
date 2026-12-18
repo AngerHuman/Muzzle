@@ -5,6 +5,7 @@ import type {
   ExclaveOpsDescriptor,
   ExclaveOpsHandler,
   ExclaveOpsLimits,
+  MethodRateLimit,
   OpOutcome,
   OpsPeer,
 } from "./ops";
@@ -51,7 +52,7 @@ interface FakeHandler extends ExclaveOpsHandler {
 
 function fakeHandler(
   capabilities: string[],
-  overrides: { limits?: ExclaveOpsLimits } = {},
+  overrides: { limits?: ExclaveOpsLimits; methodRateLimits?: Record<string, MethodRateLimit> } = {},
 ): FakeHandler {
   const calls: Array<Record<string, unknown>> = [];
   const oversizes: number[] = [];
@@ -59,7 +60,13 @@ function fakeHandler(
     calls,
     oversizes,
     describe(): ExclaveOpsDescriptor {
-      return { capabilities, limits: overrides.limits ?? DEFAULT_LIMITS };
+      return {
+        capabilities,
+        limits: overrides.limits ?? DEFAULT_LIMITS,
+        ...(overrides.methodRateLimits !== undefined
+          ? { methodRateLimits: overrides.methodRateLimits }
+          : {}),
+      };
     },
     async handle(conn, payload): Promise<OpOutcome> {
       calls.push(payload);
@@ -115,6 +122,27 @@ describe("composeExclaveOps describe", () => {
         sessionStaleMs: config.sessionStaleMs,
       },
     });
+  });
+
+  test("advertises the union of the handlers' methodRateLimits, first declaration wins", () => {
+    const composed = composeExclaveOps(
+      [
+        fakeHandler(["a.one"], { methodRateLimits: { "a.one": { limit: 100 } } }),
+        fakeHandler(["b.two"], {
+          methodRateLimits: { "a.one": { limit: 1 }, "b.two": { limit: 50, windowMs: 1000 } },
+        }),
+      ],
+      testConfig(),
+    );
+    expect(composed.describe().methodRateLimits).toEqual({
+      "a.one": { limit: 100 },
+      "b.two": { limit: 50, windowMs: 1000 },
+    });
+  });
+
+  test("a composition without isolated methods advertises no methodRateLimits key", () => {
+    const composed = composeExclaveOps([fakeHandler(["a.one"])], testConfig());
+    expect(composed.describe()).not.toHaveProperty("methodRateLimits");
   });
 });
 
@@ -225,6 +253,120 @@ describe("composeExclaveOps shared rate limit", () => {
       params: {},
     });
     expect(otherOutcome.status).toBe("ok");
+  });
+});
+
+describe("composeExclaveOps isolated method rate limit", () => {
+  test("an isolated method spends its own window, not the shared budget", async () => {
+    // Shared budget of 1: any shared spend would be visible immediately.
+    const config = testConfig({ opsLimit: 1, opsWindowMs: 10_000 });
+    const handler = fakeHandler(["a.one", "a.iso"], {
+      methodRateLimits: { "a.iso": { limit: 2 } },
+    });
+    const composed = composeExclaveOps([handler], config);
+
+    // Two isolated calls are admitted and never touch the shared window.
+    for (const opId of [1, 2]) {
+      const peer = makePeer();
+      const outcome = await composed.handle(peer, { opId, method: "a.iso", params: {} });
+      expect(outcome).toEqual({ status: "ok", errorCode: null });
+    }
+
+    // The shared budget is still whole: an ordinary method is admitted.
+    const shared = makePeer();
+    const sharedOutcome = await composed.handle(shared, {
+      opId: 3,
+      method: "a.one",
+      params: {},
+    });
+    expect(sharedOutcome.status).toBe("ok");
+
+    // The third isolated call hits its own limit, with retryAfterMs.
+    const limited = makePeer();
+    const limitedOutcome = await composed.handle(limited, {
+      opId: 4,
+      method: "a.iso",
+      params: {},
+    });
+    expect(limitedOutcome).toEqual({ status: "err", errorCode: "rate_limited" });
+    const frame = onlyFrame(limited);
+    expect(frame.code).toBe("rate_limited");
+    const details = frame.details as { retryAfterMs: number };
+    expect(details.retryAfterMs).toBeGreaterThan(0);
+    expect(details.retryAfterMs).toBeLessThanOrEqual(10_000);
+    expect(handler.calls).toHaveLength(3);
+  });
+
+  test("the isolated window is per exclave", async () => {
+    const config = testConfig({ opsLimit: 1, opsWindowMs: 10_000 });
+    const handler = fakeHandler(["a.iso"], { methodRateLimits: { "a.iso": { limit: 1 } } });
+    const composed = composeExclaveOps([handler], config);
+
+    const first = makePeer("ex_1");
+    expect((await composed.handle(first, { opId: 1, method: "a.iso", params: {} })).status).toBe(
+      "ok",
+    );
+    const limited = makePeer("ex_1");
+    expect(
+      (await composed.handle(limited, { opId: 2, method: "a.iso", params: {} })).errorCode,
+    ).toBe("rate_limited");
+
+    // A different exclave owns its own isolated window.
+    const other = makePeer("ex_2");
+    expect((await composed.handle(other, { opId: 3, method: "a.iso", params: {} })).status).toBe(
+      "ok",
+    );
+  });
+
+  test("a malformed frame still spends the shared window, not the isolated one", async () => {
+    const config = testConfig({ opsLimit: 1, opsWindowMs: 10_000 });
+    const handler = fakeHandler(["a.one", "a.iso"], {
+      methodRateLimits: { "a.iso": { limit: 100 } },
+    });
+    const composed = composeExclaveOps([handler], config);
+
+    // Malformed (params not a record) despite naming the isolated method.
+    const malformed = makePeer();
+    const malformedOutcome = await composed.handle(malformed, {
+      opId: 1,
+      method: "a.iso",
+      params: "nope",
+    });
+    expect(malformedOutcome).toEqual({ status: "err", errorCode: "bad_request" });
+
+    // The malformed frame spent the one shared slot: an ordinary method is
+    // now rate_limited, while the isolated method is unaffected.
+    const shared = makePeer();
+    expect(
+      (await composed.handle(shared, { opId: 2, method: "a.one", params: {} })).errorCode,
+    ).toBe("rate_limited");
+    const isolated = makePeer();
+    expect((await composed.handle(isolated, { opId: 3, method: "a.iso", params: {} })).status).toBe(
+      "ok",
+    );
+  });
+
+  test("an unknown method spends the shared window", async () => {
+    const config = testConfig({ opsLimit: 1, opsWindowMs: 10_000 });
+    const isolated = fakeHandler(["a.iso"], { methodRateLimits: { "a.iso": { limit: 100 } } });
+    const plain = fakeHandler(["a.one"]);
+    const composed = composeExclaveOps([isolated, plain], config);
+
+    // The unknown frame answers unknown_op and spends the one shared slot.
+    const unknown = makePeer();
+    expect(
+      (await composed.handle(unknown, { opId: 1, method: "nope.nope", params: {} })).errorCode,
+    ).toBe("unknown_op");
+
+    // So an ordinary method is now rate_limited...
+    expect(
+      (await composed.handle(makePeer(), { opId: 2, method: "a.one", params: {} })).errorCode,
+    ).toBe("rate_limited");
+
+    // ...while the isolated method still owns a whole window of its own.
+    expect(
+      (await composed.handle(makePeer(), { opId: 3, method: "a.iso", params: {} })).status,
+    ).toBe("ok");
   });
 });
 

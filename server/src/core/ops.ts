@@ -39,6 +39,12 @@ export interface ExclaveOpsLimits {
   sessionStaleMs: number;
 }
 
+/** One method's isolated rate window: its own limit, on the shared window length unless overridden. */
+export interface MethodRateLimit {
+  limit: number;
+  windowMs?: number;
+}
+
 /**
  * What the ops handler tells the hub to put in `welcome`: the advertised
  * capabilities and limits. There is no protocol version here — one product
@@ -48,6 +54,13 @@ export interface ExclaveOpsLimits {
 export interface ExclaveOpsDescriptor {
   capabilities: readonly string[];
   limits: ExclaveOpsLimits;
+  /**
+   * Methods that run on their own per-(exclave, method) sliding window instead
+   * of the shared `limits.opsPerWindow` budget — for high-volume methods whose
+   * op count is not a tool-call count (e.g. `update.fetch` chunks). Absent
+   * means every method spends the shared window.
+   */
+  methodRateLimits?: Record<string, MethodRateLimit>;
 }
 
 /** Outcome of dispatching one `op` frame, used for audit logging. */
@@ -153,13 +166,17 @@ function sendComposeErr(
  * - `describe()` advertises the **union** of the handlers' capabilities;
  *   `limits` come from the first handler (the composed features agree on the
  *   wire contract; the first one defines it).
- * - `handle()` admits the frame the same way the vault handler does: **one
- *   shared sliding window** (`opsLimit / opsWindowMs` per exclave) runs
+ * - `handle()` admits the frame the same way the vault handler does: one
+ *   shared sliding window (`opsLimit / opsWindowMs` per exclave) runs
  *   **before admission and dispatch** — every frame, even a malformed one,
  *   spends the same per-exclave budget — and then routes by method to the
  *   handler that advertises it. The shared window is what keeps `sudo.*` from
  *   doubling the op budget: `secrets.*` and `sudo.*` spend from the same
- *   window.
+ *   window. A method a handler declares in `methodRateLimits` is the one
+ *   exception: a well-formed frame for it spends that method's own
+ *   per-(exclave, method) window instead, leaving the shared budget (and the
+ *   other methods) untouched; malformed and unknown frames still spend the
+ *   shared window.
  * - `oversize()` is forwarded to the first handler, which owns the frame cap.
  *
  * The composed handler never rejects; a defect inside a sub-handler becomes a
@@ -170,15 +187,24 @@ export function composeExclaveOps(
   handlers: ExclaveOpsHandler[],
   config: ServerConfig,
 ): ExclaveOpsHandler {
-  /** One sliding window across every composed handler, keyed by exclave id. */
+  /** One shared sliding window across every composed handler, keyed by exclave id. */
   const opWindows: Map<string, number[]> = new Map();
+  /** Isolated per-method windows: exclave id -> method -> timestamps. */
+  const methodWindows: Map<string, Map<string, number[]>> = new Map();
   const dispatch = new Map<string, ExclaveOpsHandler>();
   const capabilities: string[] = [];
+  const methodRateLimits: Record<string, MethodRateLimit> = {};
   for (const handler of handlers) {
-    for (const capability of handler.describe().capabilities) {
+    const described = handler.describe();
+    for (const capability of described.capabilities) {
       if (!dispatch.has(capability)) {
         dispatch.set(capability, handler);
         capabilities.push(capability);
+      }
+    }
+    for (const [method, rule] of Object.entries(described.methodRateLimits ?? {})) {
+      if (methodRateLimits[method] === undefined) {
+        methodRateLimits[method] = rule;
       }
     }
   }
@@ -195,29 +221,63 @@ export function composeExclaveOps(
     return Math.max(1, config.opsWindowMs - (now - oldest));
   }
 
+  /** The isolated window of one method; same sliding math, own budget per exclave and method. */
+  function methodRateGate(
+    conn: OpsPeer,
+    method: string,
+    rule: MethodRateLimit,
+    now: number,
+  ): number | null {
+    const windowMs = rule.windowMs ?? config.opsWindowMs;
+    const exclaveId = conn.identity.exclaveId;
+    let byMethod = methodWindows.get(exclaveId);
+    if (byMethod === undefined) {
+      byMethod = new Map();
+      methodWindows.set(exclaveId, byMethod);
+    }
+    const recent = recentInWindow(byMethod, method, now, windowMs);
+    if (recent.length < rule.limit) {
+      byMethod.set(method, [...recent, now]);
+      return null;
+    }
+    const oldest = recent[0] ?? now;
+    return Math.max(1, windowMs - (now - oldest));
+  }
+
   return {
     describe(): ExclaveOpsDescriptor {
       const [first] = handlers;
       const base = first?.describe();
-      return {
+      const descriptor: ExclaveOpsDescriptor = {
         capabilities: [...capabilities],
         limits: base?.limits ?? buildOpsLimits(config),
       };
+      if (Object.keys(methodRateLimits).length > 0) {
+        descriptor.methodRateLimits = { ...methodRateLimits };
+      }
+      return descriptor;
     },
     async handle(conn, payload): Promise<OpOutcome> {
       const opId = parseOpId(payload.opId);
       try {
-        // One shared window before admission and dispatch, exactly like the
-        // vault handler: every composed method — and every malformed frame —
-        // spends the same per-exclave budget, so a burst of `sudo.*` cannot
-        // outrun `secrets.*` (nor vice versa) and the pair never double-charges.
-        const retryAfterMs = rateGate(conn, Date.now());
+        const method = payload.method;
+        const params = payload.params;
+        // A well-formed frame for a dispatched method with an isolated limit
+        // spends that method's own window; every other frame — malformed,
+        // unknown, or an ordinary method — spends the shared window as before,
+        // so a burst of `sudo.*` still cannot outrun `secrets.*`.
+        const isolated =
+          opId !== null && typeof method === "string" && isRecord(params) && dispatch.has(method)
+            ? methodRateLimits[method]
+            : undefined;
+        const retryAfterMs =
+          isolated !== undefined && typeof method === "string"
+            ? methodRateGate(conn, method, isolated, Date.now())
+            : rateGate(conn, Date.now());
         if (retryAfterMs !== null) {
           return sendComposeErr(conn, opId, "rate_limited", { retryAfterMs });
         }
 
-        const method = payload.method;
-        const params = payload.params;
         if (opId === null || typeof method !== "string" || !isRecord(params)) {
           return sendComposeErr(conn, opId, "bad_request");
         }

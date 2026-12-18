@@ -15,6 +15,7 @@ import type { ExclaveEvent, ExclaveOpAnswer, ExclaveSession } from "../exclave/s
 import { parseUpdateChunk, parseUpdateManifest } from "../update/validate";
 import {
   Api,
+  ApiRateLimitedError,
   ApiTransportError,
   assertValidField,
   type InjectResult,
@@ -336,6 +337,16 @@ export class TcpApi extends Api implements UpdateTransport {
     this.pending.delete(answer.opId);
     clearTimeout(op.timer);
 
+    // `rate_limited` is the one error with structured details: the caller
+    // waits `retryAfterMs` and retries the same op, so it gets its own error
+    // class instead of a plain Error. Every other code stays a plain Error.
+    if (answer.code === "rate_limited") {
+      op.reject(
+        new ApiRateLimitedError(formatServerError(answer), readRetryAfterMs(answer.details)),
+      );
+      return;
+    }
+
     // Unknown error codes are rendered verbatim — never branched on locally.
     op.reject(new Error(formatServerError(answer)));
   }
@@ -427,6 +438,25 @@ function formatServerError(error: ErrorMessage): string {
   const text =
     typeof error.message === "string" && error.message !== "" ? error.message : "operation failed";
   return `muzzle: ${code}: ${text}`;
+}
+
+/** Fallback wait when a `rate_limited` answer carries no usable `retryAfterMs`. */
+const DEFAULT_RETRY_AFTER_MS = 1000;
+
+/**
+ * `retryAfterMs` out of a `rate_limited` answer's `details`: a finite,
+ * non-negative number, or the fallback when the details are absent or
+ * malformed. Wire-answer parsing stays hand-written like the rest of this
+ * file's answer guards.
+ */
+function readRetryAfterMs(details: unknown): number {
+  if (isRecord(details)) {
+    const value = details.retryAfterMs;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      return value;
+    }
+  }
+  return DEFAULT_RETRY_AFTER_MS;
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

@@ -17,7 +17,7 @@ import type {
   ExclaveSessionState,
   ExclaveSessionStateChange,
 } from "../exclave/session";
-import { ApiTransportError } from ".";
+import { ApiRateLimitedError, ApiTransportError } from ".";
 import { TcpApi } from "./tcp";
 
 /**
@@ -628,6 +628,86 @@ describe("TcpApi secrets.inject (env map)", () => {
       values: { username: "alice", password: "pw" },
       sensitiveFields: [],
     });
+  });
+});
+
+describe("TcpApi rate_limited answers", () => {
+  function updateSession(): FakeExclaveSession {
+    const session = new FakeExclaveSession();
+    session.advertisedCapabilities = [
+      ...session.advertisedCapabilities,
+      "update.check",
+      "update.fetch",
+    ];
+    return session;
+  }
+
+  test("a rate_limited error rejects with ApiRateLimitedError carrying retryAfterMs", async () => {
+    const session = updateSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.fetchUpdateChunk(0, 1024);
+    const op = session.lastOp();
+    expect(op.method).toBe("update.fetch");
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: op.opId,
+        code: "rate_limited",
+        message: "Operation rate limit exceeded.",
+        retryable: true,
+        details: { retryAfterMs: 2500 },
+      }),
+    );
+
+    const error = await pending.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiRateLimitedError);
+    expect((error as ApiRateLimitedError).retryAfterMs).toBe(2500);
+    expect((error as Error).message).toBe("muzzle: rate_limited: Operation rate limit exceeded.");
+  });
+
+  test("a rate_limited error without usable details falls back to the default wait", async () => {
+    const session = updateSession();
+    const api = new TcpApi(CONFIG, session);
+
+    for (const details of [undefined, null, { retryAfterMs: "soon" }, { retryAfterMs: -5 }]) {
+      const pending = api.fetchUpdateChunk(0, 1024);
+      const op = session.lastOp();
+      session.emitAnswer(
+        ErrorMessage.build({
+          opId: op.opId,
+          code: "rate_limited",
+          message: "Operation rate limit exceeded.",
+          retryable: true,
+          details,
+        }),
+      );
+      const error = await pending.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ApiRateLimitedError);
+      expect((error as ApiRateLimitedError).retryAfterMs).toBe(1000);
+    }
+  });
+
+  test("other error codes stay plain Errors with the same message", async () => {
+    const session = updateSession();
+    const api = new TcpApi(CONFIG, session);
+
+    const pending = api.fetchUpdateChunk(0, 1024);
+    const op = session.lastOp();
+    session.emitAnswer(
+      ErrorMessage.build({
+        opId: op.opId,
+        code: "not_found",
+        message: "No artifact is available for this exclave.",
+        retryable: false,
+      }),
+    );
+
+    const error = await pending.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(ApiRateLimitedError);
+    expect((error as Error).message).toBe(
+      "muzzle: not_found: No artifact is available for this exclave.",
+    );
   });
 });
 

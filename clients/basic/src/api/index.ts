@@ -92,6 +92,22 @@ export class ApiTransportError extends Error {
 }
 
 /**
+ * The Hub's ops rate limit (`rate_limited`): transient by definition — the
+ * caller waits `retryAfterMs` and retries the same op. The updater relies on
+ * this class (never on message text) to pace chunk fetches and to treat a
+ * rate-limited `update.check` as "try again on the next poll", not a failure.
+ */
+export class ApiRateLimitedError extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterMs: number,
+  ) {
+    super(message);
+    this.name = "ApiRateLimitedError";
+  }
+}
+
+/**
  * The self-update half of the exclave→Hub API (`docs/design/self-update.md`).
  *
  * Deliberately not part of `Api`: the updater needs two ops calls, not the MCP

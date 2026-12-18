@@ -11,6 +11,10 @@
  * only after it has written the previous one, so backpressure is the caller's
  * natural pace and the Hub never buffers a whole binary per request.
  *
+ * One artifact is thousands of chunk ops, so `update.fetch` runs on its own
+ * per-exclave rate window (`UPDATE_FETCH_OPS_PER_WINDOW`) instead of spending
+ * the shared tool-ops budget; `update.check` stays on the shared window.
+ *
  * A revoked exclave never gets here (the handshake answers 4403), and every
  * answer re-reads the row: a fleet rollback mid-download changes what the next
  * chunk describes, never leaks bytes across exclaves.
@@ -72,10 +76,27 @@ function sendOpErr(conn: OpsPeer, opId: number | null, code: UpdateErrorCode): O
 /** The wire capability list: exactly the methods this handler dispatches. */
 export const UPDATE_OPS_METHODS = ["update.check", "update.fetch"] as const;
 
+/**
+ * `update.fetch` ops per sliding window, on its own per-exclave window
+ * (`methodRateLimits` in `describe()`) instead of the shared tool-ops budget.
+ * A chunked artifact is thousands of ops — the current ~109 MiB artifact is
+ * ~2229 chunks at `MAX_UPDATE_CHUNK_BYTES` — so the shared window (20 ops by
+ * default) would rate-limit every real download. 4096 leaves enough headroom
+ * for a client to pull a whole current artifact inside one window while still
+ * bounding the method; the client honors `rate_limited`/`retryAfterMs` and
+ * retries the same offset, so larger artifacts (up to
+ * `MAX_UPDATE_ARTIFACT_BYTES`) still complete. `update.check` stays on the
+ * shared window.
+ */
+export const UPDATE_FETCH_OPS_PER_WINDOW = 4096;
+
 function describe(config: ServerConfig): ExclaveOpsDescriptor {
   return {
     capabilities: [...UPDATE_OPS_METHODS],
     limits: buildOpsLimits(config),
+    methodRateLimits: {
+      "update.fetch": { limit: UPDATE_FETCH_OPS_PER_WINDOW },
+    },
   };
 }
 

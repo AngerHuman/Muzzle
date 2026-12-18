@@ -5,7 +5,7 @@ import {
   type UpdateChunk,
   type UpdateManifest,
 } from "@muzzle/protocol/update";
-import type { UpdateTransport } from "../api";
+import { ApiRateLimitedError, type UpdateTransport } from "../api";
 import { type SelfCheckResult, type UpdateFs, UpdateStageError } from "./install";
 import { runtimePaths } from "./paths";
 import { createSelfUpdater } from "./updater";
@@ -173,6 +173,157 @@ function updater(
   });
   return { updater: instance, fs, transport, bytes, manifest, logs: checks };
 }
+
+describe("self updater rate limiting", () => {
+  /** A transport that fails its first fetch with `rate_limited`, then serves the artifact. */
+  function flakyTransport(
+    manifest: UpdateManifest,
+    bytes: Uint8Array,
+    rateLimitError: ApiRateLimitedError,
+  ): { transport: UpdateTransport; fetchedOffsets: number[] } {
+    const fetchedOffsets: number[] = [];
+    let fetches = 0;
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async (offset, length) => {
+        fetchedOffsets.push(offset);
+        fetches += 1;
+        if (fetches === 1) throw rateLimitError;
+        const end = Math.min(offset + length, bytes.byteLength);
+        return {
+          offset,
+          dataBase64: Buffer.from(bytes.slice(offset, end)).toString("base64"),
+          eof: end >= bytes.byteLength,
+          sizeBytes: bytes.byteLength,
+        };
+      },
+    };
+    return { transport, fetchedOffsets };
+  }
+
+  test("a rate_limited chunk fetch waits retryAfterMs and retries the same offset", async () => {
+    // Two chunks, so the retry must not disturb the tiling of the second.
+    const bytes = artifact(MAX_UPDATE_CHUNK_BYTES + 10);
+    const manifest = manifestFor(bytes);
+    const fs = memoryFs({ "/rt/muzzle-mcp": "old-binary" });
+    const { transport, fetchedOffsets } = flakyTransport(
+      manifest,
+      bytes,
+      new ApiRateLimitedError("muzzle: rate_limited: Operation rate limit exceeded.", 1234),
+    );
+    const sleeps: number[] = [];
+    const logs: string[] = [];
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs,
+      log: (line) => logs.push(line),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      selfCheck: async () => ({
+        kind: "ok",
+        report: { ok: true, version: NEW_VERSION, sha256: sha256(bytes) },
+      }),
+    });
+
+    await instance.checkNow();
+
+    // One wait of exactly the advertised delay, then the same offset retried.
+    expect(sleeps).toEqual([1234]);
+    expect(fetchedOffsets).toEqual([0, 0, MAX_UPDATE_CHUNK_BYTES]);
+    expect(logs.some((line) => line.includes("rate limited"))).toBe(true);
+    // The staged result is byte-exact despite the failed first fetch.
+    expect(instance.posture()).toEqual({ stagedVersion: NEW_VERSION, updateStatus: "staged" });
+    expect(fs.files.get("/rt/muzzle-mcp")).toEqual(bytes);
+    expect(instance.staged()).toEqual({
+      path: "/rt/muzzle-mcp",
+      version: NEW_VERSION,
+      sha256: sha256(bytes),
+    });
+  });
+
+  test("a non-rate fetch error still fails the update without sleeping", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes);
+    const fs = memoryFs({ "/rt/muzzle-mcp": "old-binary" });
+    const sleeps: number[] = [];
+    const transport: UpdateTransport = {
+      checkUpdate: async () => manifest,
+      fetchUpdateChunk: async () => {
+        throw new Error("muzzle: exclave session lost");
+      },
+    };
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    await instance.checkNow();
+
+    expect(sleeps).toEqual([]);
+    expect(instance.posture().updateStatus).toBe("failed");
+    expect(instance.posture().updateError).toContain("session lost");
+  });
+
+  test("a rate_limited update.check is transient: no failure, no backoff, next poll retries", async () => {
+    const bytes = artifact();
+    const manifest = manifestFor(bytes);
+    const fs = memoryFs({ "/rt/muzzle-mcp": "old-binary" });
+    let checks = 0;
+    const transport: UpdateTransport = {
+      checkUpdate: async () => {
+        checks += 1;
+        if (checks === 1) {
+          throw new ApiRateLimitedError(
+            "muzzle: rate_limited: Operation rate limit exceeded.",
+            500,
+          );
+        }
+        return manifest;
+      },
+      fetchUpdateChunk: async (offset, length) => {
+        const end = Math.min(offset + length, bytes.byteLength);
+        return {
+          offset,
+          dataBase64: Buffer.from(bytes.slice(offset, end)).toString("base64"),
+          eof: end >= bytes.byteLength,
+          sizeBytes: bytes.byteLength,
+        };
+      },
+    };
+    // A long backoff and a frozen clock: if the rate-limited check marked the
+    // version failed, the immediate second pass would be skipped.
+    const instance = createSelfUpdater({
+      version: VERSION,
+      paths: PATHS,
+      transport,
+      isReady: () => true,
+      fs,
+      retryFailedMs: 60 * 60 * 1000,
+      now: () => 1_000_000,
+      selfCheck: async () => ({
+        kind: "ok",
+        report: { ok: true, version: NEW_VERSION, sha256: sha256(bytes) },
+      }),
+    });
+
+    await instance.checkNow();
+    expect(instance.posture()).toEqual({});
+
+    await instance.checkNow();
+    expect(instance.posture()).toEqual({ stagedVersion: NEW_VERSION, updateStatus: "staged" });
+    expect(fs.files.get("/rt/muzzle-mcp")).toEqual(bytes);
+  });
+});
 
 describe("self updater", () => {
   test("stages a newer release, keeping the running binary as .prev", async () => {
