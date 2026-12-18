@@ -54,27 +54,26 @@ function reachable(from: AttemptState, events: readonly AttemptEvent[]): Set<Att
 }
 
 describe("ATTEMPT_TRANSITIONS table", () => {
-  test("covers every state and declares only known events", () => {
+  /**
+   * The contract, written out independently of the implementation: the table
+   * must equal THIS literal, not merely agree with its own lookup function.
+   */
+  const EXPECTED_TABLE: Record<AttemptState, Partial<Record<AttemptEvent, AttemptState>>> = {
+    admitted: { verify: "verified", cancel: "cancelling", refuse: "refused" },
+    verified: { claim: "claimed", finish: "reaped", cancel: "cancelling", refuse: "refused" },
+    claimed: { spawn: "spawned", cancel: "cancelling", refuse: "refused" },
+    spawned: { reap: "reaped", cancel: "cancelling", refuse: "refused" },
+    cancelling: { reap: "reaped", cancel: "cancelling", refuse: "refused" },
+    reaped: {},
+    refused: {},
+  };
+
+  test("the table matches the independently written contract, state for state", () => {
+    expect(ATTEMPT_TRANSITIONS).toEqual(EXPECTED_TABLE);
+    expect(Object.keys(ATTEMPT_TRANSITIONS).sort()).toEqual([...ALL_STATES].sort());
     for (const state of ALL_STATES) {
-      expect(ATTEMPT_TRANSITIONS[state]).toBeDefined();
       for (const event of Object.keys(ATTEMPT_TRANSITIONS[state])) {
         expect(ALL_EVENTS).toContain(event as AttemptEvent);
-      }
-    }
-    expect(Object.keys(ATTEMPT_TRANSITIONS).sort()).toEqual([...ALL_STATES].sort());
-  });
-
-  test("every declared move lands on a known state, and nextAttemptState agrees", () => {
-    for (const state of ALL_STATES) {
-      for (const event of ALL_EVENTS) {
-        const declared = ATTEMPT_TRANSITIONS[state][event];
-        const looked = nextAttemptState(state, event);
-        if (declared === undefined) {
-          expect(looked).toBeNull();
-        } else {
-          expect(ALL_STATES).toContain(declared);
-          expect(looked).toBe(declared);
-        }
       }
     }
   });
@@ -167,7 +166,6 @@ describe("transition-table property tests (seeded random walks)", () => {
         id: `walk-${seed}`,
         callerUid: 1000,
         kind: "exec",
-        startedAt: 0,
       });
       let enteredCancelling = false;
       for (let i = 0; i < 64; i += 1) {
@@ -208,7 +206,6 @@ describe("transition-table property tests (seeded random walks)", () => {
         id: `cancel-${state}`,
         callerUid: 1000,
         kind: "exec",
-        startedAt: 0,
       });
       // Walk the attempt into `state` along the table's own forward chain.
       // `cancelling` is entered through the idempotent cancel() path itself.
@@ -243,7 +240,6 @@ describe("transition-table property tests (seeded random walks)", () => {
         id: `term-${terminal}`,
         callerUid: 1000,
         kind: "exec",
-        startedAt: 0,
       });
       if (terminal === "reaped") {
         expect(attempt.transition("verify")).toBe(true);
@@ -267,7 +263,6 @@ describe("ExecAttempt recorded facts", () => {
       id: "jti-1",
       callerUid: 1000,
       kind: "exec",
-      startedAt: 123,
     });
     expect(attempt.currentState).toBe("admitted");
     expect(attempt.isTerminal).toBe(false);
@@ -276,7 +271,6 @@ describe("ExecAttempt recorded facts", () => {
     expect(attempt.pid).toBeNull();
     expect(attempt.unitName).toBeNull();
     expect(attempt.timedOut).toBe(false);
-    expect(attempt.startedAt).toBe(123);
   });
 
   test("wasCancelRequested survives the settle, so the audit can still map it", () => {
@@ -284,9 +278,27 @@ describe("ExecAttempt recorded facts", () => {
       id: "jti-2",
       callerUid: 1000,
       kind: "exec",
-      startedAt: 0,
     });
     attempt.cancel();
+    expect(attempt.transition("reap")).toBe(true);
+    expect(attempt.currentState).toBe("reaped");
+    expect(attempt.wasCancelRequested).toBe(true);
+  });
+
+  test("transition('cancel') is the single cancel authority, not just cancel()", () => {
+    const attempt = new ExecAttempt({
+      id: "jti-3",
+      callerUid: 1000,
+      kind: "exec",
+    });
+    // A direct table move records the request exactly like cancel() does.
+    expect(attempt.transition("cancel")).toBe(true);
+    expect(attempt.isCancelling).toBe(true);
+    expect(attempt.wasCancelRequested).toBe(true);
+    // Idempotent: cancel() on an already-cancelling attempt performs nothing.
+    expect(attempt.cancel()).toBe(false);
+    expect(attempt.currentState).toBe("cancelling");
+    // ...and the record survives the settle, which is what the audit reads.
     expect(attempt.transition("reap")).toBe(true);
     expect(attempt.currentState).toBe("reaped");
     expect(attempt.wasCancelRequested).toBe(true);

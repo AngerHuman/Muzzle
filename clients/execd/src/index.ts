@@ -11,15 +11,13 @@ import {
 import { createHostSnapshot, HostSnapshotHolder, reloadSnapshot } from "./host-snapshot";
 import { JtiStore } from "./jti-store";
 import { runKeysSet } from "./keys-set";
+import { EXECD_PATHS } from "./paths";
 import { probeSocket } from "./probe";
 import { Executor } from "./runner";
 import { type ExecdServer, peerCredSupported, startExecdServer } from "./server";
 import { runStatus } from "./status";
 import { runUninstall } from "./uninstall";
 import { EXECD_VERSION } from "./version";
-
-export type { ReloadResult } from "./host-snapshot";
-export { reloadState } from "./host-snapshot";
 
 /**
  * `muzzle-execd` CLI and process lifecycle. The binary is host-level and
@@ -41,7 +39,7 @@ export { reloadState } from "./host-snapshot";
  *   gate has no policy file, so there is nothing on disk that could widen them.
  */
 
-const DEFAULT_KEYS_PATH = "/etc/muzzle/grant-keys.json";
+const DEFAULT_KEYS_PATH = EXECD_PATHS.grantKeys;
 
 export type CliMode =
   | "run"

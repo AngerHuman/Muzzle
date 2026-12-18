@@ -12,8 +12,8 @@ import type { HostState } from "@muzzle/protocol/host-state";
 import type { SudoGrantEnvelope } from "@muzzle/protocol/sudo";
 import type { AuditEntry } from "./audit";
 import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
+import { RunnerError } from "./errors";
 import { createHostSnapshot, type HostSnapshot } from "./host-snapshot";
-import { RunnerError } from "./runner";
 import { type ExecdExecutorPort, type ExecdServer, startExecdServer } from "./server";
 import { EXECD_VERSION } from "./version";
 
@@ -54,7 +54,7 @@ function config(overrides: Partial<ExecdRuntimeConfig> = {}): ExecdRuntimeConfig
 }
 
 function keys(): GrantKeySet {
-  return { keys: [], byKid: new Map() };
+  return { keys: [] };
 }
 
 function hostState(overrides: Partial<HostState> = {}): HostState {
@@ -115,7 +115,6 @@ interface StubState {
   prepareCalls: { request: unknown; callerUid: number }[];
   execCalls: { envelope: SudoGrantEnvelope; caller: { uid: number; pid?: number } }[];
   cancelCalls: { jti: string; callerUid: number }[];
-  shutdowns: number;
 }
 
 class StubExecutor implements ExecdExecutorPort {
@@ -123,9 +122,7 @@ class StubExecutor implements ExecdExecutorPort {
     prepareCalls: [],
     execCalls: [],
     cancelCalls: [],
-    shutdowns: 0,
   };
-  inFlight = 0;
 
   async prepare(
     request: { command: string; args?: string[]; cwd?: string },
@@ -154,10 +151,6 @@ class StubExecutor implements ExecdExecutorPort {
   cancel(jti: string, callerUid: number): boolean {
     this.state.cancelCalls.push({ jti, callerUid });
     return jti === "jti-1" && callerUid === uid;
-  }
-
-  async shutdown(): Promise<void> {
-    this.state.shutdowns += 1;
   }
 }
 
@@ -411,8 +404,6 @@ describe("execd UDS server", () => {
       prepare: async () => ({ ...PREPARE_RESULT, blob: "x".repeat(1024 * 1024) }),
       exec: async () => EXEC_RESULT,
       cancel: () => false,
-      shutdown: async () => {},
-      inFlight: 0,
     };
     const server = await startExecdServer(
       {
@@ -752,7 +743,6 @@ describe("execd UDS server", () => {
     snap = makeSnapshot({
       keys: {
         keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
-        byKid: new Map(),
       },
       host: { allowedUids: [uid, uid + 1], allowedExclaves: ["ex_test", "ex_2"] },
     });
@@ -816,8 +806,6 @@ describe("execd UDS server", () => {
       prepare: async () => PREPARE_RESULT,
       exec: () => execGate,
       cancel: () => false,
-      shutdown: async () => {},
-      inFlight: 0,
     };
     const server = await startExecdServer(
       {

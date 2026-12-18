@@ -99,8 +99,6 @@ export interface ExecAttemptOptions {
   id: string;
   callerUid: number;
   kind: AttemptKind;
-  /** The pipeline's clock, for duration reporting. */
-  startedAt: number;
 }
 
 /**
@@ -112,13 +110,10 @@ export class ExecAttempt {
   readonly id: string;
   readonly callerUid: number;
   readonly kind: AttemptKind;
-  readonly startedAt: number;
 
   private state: AttemptState = "admitted";
   private cancelRequested = false;
 
-  /** The grant jti; set by the executor right after admission of an exec. */
-  jti: string | null = null;
   /** PGID of the spawned process; `null` until the spawn lands. */
   pid: number | null = null;
   /** systemd scope unit, when the spawn went through `systemd-run`. */
@@ -130,7 +125,6 @@ export class ExecAttempt {
     this.id = options.id;
     this.callerUid = options.callerUid;
     this.kind = options.kind;
-    this.startedAt = options.startedAt;
   }
 
   get currentState(): AttemptState {
@@ -156,11 +150,15 @@ export class ExecAttempt {
   /**
    * Applies one table move. Returns `false` (and changes nothing) when the
    * move is illegal — callers treat that as a pipeline bug, never as input.
+   * A successful `cancel` move also records the request, so `transition` is
+   * the single cancel authority: `wasCancelRequested` stays true through the
+   * later settle (reap/refuse), which is what the audit event choice reads.
    */
   transition(event: AttemptEvent): boolean {
     const next = nextAttemptState(this.state, event);
     if (next === null) return false;
     this.state = next;
+    if (event === "cancel") this.cancelRequested = true;
     return true;
   }
 
@@ -170,8 +168,7 @@ export class ExecAttempt {
    * when this call performed the transition.
    */
   cancel(): boolean {
-    if (this.isTerminal || this.state === "cancelling") return false;
-    this.cancelRequested = true;
+    if (this.isTerminal || this.isCancelling) return false;
     return this.transition("cancel");
   }
 }

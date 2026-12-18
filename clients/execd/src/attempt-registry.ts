@@ -22,7 +22,9 @@ import { FIXED_PATH } from "./invariants";
  * what its checkpoint reads to settle without spawning, F02), escalates to
  * SIGKILL after the grace window, and waits for the tracked pipelines only
  * until `shutdownBoundMs` elapses — a stuck hash or read can delay the
- * wait, never hang it.
+ * wait, never hang it. Once closing, admission is REFUSED outright
+ * (`executor_busy`): a late operation must not take a slot the drain is
+ * waiting on.
  *
  * Transport sockets stay with the UDS server (they are not attempt
  * lifecycle); everything per-attempt lives here.
@@ -40,11 +42,18 @@ export const KILL_GRACE_MS = 3_000;
 export const SHUTDOWN_BOUND_MS = 10_000;
 
 export interface AttemptRegistryOptions {
-  /** Read per admission, so a snapshot swap moves the ceilings atomically too. */
-  config: () => ExecdRuntimeConfig;
+  /**
+   * The admission ceilings. Concrete, not a closure: the config is compiled
+   * in and a SIGHUP reload never widens it (the snapshot's config rides over
+   * untouched), so one read at construction is always current.
+   */
+  config: ExecdRuntimeConfig;
   audit: AuditSink;
-  /** `hostId` for the systemctl-failure audit lines. */
-  hostId: () => string;
+  /**
+   * `hostId` for the systemctl-failure audit lines. Concrete for the same
+   * reason: a reload that changed `hostId` is refused, so it never moves.
+   */
+  hostId: string;
   /** Test seam: bounds the graceful shutdown wait (production default above). */
   shutdownBoundMs?: number;
 }
@@ -61,9 +70,9 @@ export class AttemptRegistry {
   private readonly attempts = new Map<string, ExecAttempt>();
   private readonly timers = new Map<ExecAttempt, AttemptTimers>();
   private readonly pending = new Set<Promise<unknown>>();
-  private readonly config: () => ExecdRuntimeConfig;
+  private readonly config: ExecdRuntimeConfig;
   private readonly audit: AuditSink;
-  private readonly hostId: () => string;
+  private readonly hostId: string;
   private readonly shutdownBoundMs: number;
   private closing = false;
   private shutdownPromise: Promise<void> | null = null;
@@ -80,20 +89,21 @@ export class AttemptRegistry {
     return this.attempts.size;
   }
 
-  /** True once shutdown started; new admissions start life already cancelling. */
-  get isClosing(): boolean {
-    return this.closing;
-  }
-
   /**
    * Reserves one slot synchronously. Throws the same typed refusals v1 raised
-   * inline in the exec pipeline, in the same precedence order: global ceiling,
-   * per-uid ceiling, then the in-flight replay guard. An admission that lands
-   * while the registry is closing returns an attempt that is ALREADY
-   * cancelling, so the pipeline's checkpoints settle it without spawning.
+   * inline in the exec pipeline, in the same precedence order: a closing
+   * registry (shutdown started — no new operation may take a slot the drain
+   * is waiting on), the global ceiling, the per-uid ceiling, then the
+   * in-flight replay guard.
    */
-  admit(id: string, callerUid: number, kind: AttemptKind, startedAt: number): ExecAttempt {
-    const config = this.config();
+  admit(id: string, callerUid: number, kind: AttemptKind): ExecAttempt {
+    if (this.closing) {
+      throw new RunnerError(
+        "executor_busy",
+        "The executor is shutting down; no new operations are admitted.",
+      );
+    }
+    const config = this.config;
     if (this.attempts.size >= config.maxConcurrentExecs) {
       throw new RunnerError(
         "executor_busy",
@@ -115,18 +125,9 @@ export class AttemptRegistry {
       // even before the SQLite store sees it, and the slot map stays 1:1.
       throw new RunnerError("grant_replayed", "Grant jti is already in flight.", { jti: id });
     }
-    const attempt = new ExecAttempt({ id, callerUid, kind, startedAt });
+    const attempt = new ExecAttempt({ id, callerUid, kind });
     this.attempts.set(id, attempt);
-    if (this.closing) attempt.cancel();
     return attempt;
-  }
-
-  get(id: string): ExecAttempt | undefined {
-    return this.attempts.get(id);
-  }
-
-  has(id: string): boolean {
-    return this.attempts.has(id);
   }
 
   /**
@@ -210,7 +211,7 @@ export class AttemptRegistry {
             this.audit.write({
               ts: new Date().toISOString(),
               event: "refused",
-              hostId: this.hostId(),
+              hostId: this.hostId,
               status: "error",
               reason: `systemctl kill ${signal} ${attempt.unitName} exited ${code}: ${stderr.trim()}`,
             });
@@ -220,7 +221,7 @@ export class AttemptRegistry {
         this.audit.write({
           ts: new Date().toISOString(),
           event: "refused",
-          hostId: this.hostId(),
+          hostId: this.hostId,
           status: "error",
           reason: `systemctl kill ${signal} failed to start: ${error instanceof Error ? error.message : String(error)}`,
         });
@@ -237,9 +238,9 @@ export class AttemptRegistry {
   /**
    * Bounded graceful shutdown, idempotent. Flags every attempt cancelling
    * BEFORE signalling (F02), escalates to SIGKILL after the grace window, and
-   * waits for the tracked pipelines only until the bound elapses — re-snapshotting
-   * each round so an attempt admitted while closing cannot extend the wait
-   * past the bound.
+   * waits for the tracked pipelines only until the bound elapses. Admission
+   * is refused once closing, so no new pipeline can extend the wait past the
+   * bound — only the pipelines admitted before the shutdown can delay it.
    */
   shutdown(): Promise<void> {
     this.shutdownPromise ??= this.drain();

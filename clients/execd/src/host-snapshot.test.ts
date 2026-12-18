@@ -39,7 +39,7 @@ function hostState(overrides: Partial<HostState> = {}): HostState {
   };
 }
 
-const emptyKeys: GrantKeySet = { keys: [], byKid: new Map() };
+const emptyKeys: GrantKeySet = { keys: [] };
 
 function writeKeys(path: string): string {
   const { publicKey } = generateKeyPairSync("ed25519");
@@ -65,6 +65,35 @@ describe("createHostSnapshot", () => {
       (snap as { host: HostState }).host = hostState({ allowedUids: [1] });
     }).toThrow();
   });
+
+  test("the freeze is deep: config, host, allow lists, key set, array and entries", () => {
+    const entry = { kid: "0123456789abcdef" } as GrantKeySet["keys"][number];
+    const keys: GrantKeySet = { keys: [entry] };
+    const host = hostState();
+    const cfg = config();
+    const snap = createHostSnapshot(cfg, host, keys);
+
+    expect(Object.isFrozen(snap.config)).toBe(true);
+    expect(Object.isFrozen(snap.host)).toBe(true);
+    expect(Object.isFrozen(snap.host.allowedUids)).toBe(true);
+    expect(Object.isFrozen(snap.host.allowedExclaves)).toBe(true);
+    expect(Object.isFrozen(snap.keys)).toBe(true);
+    expect(Object.isFrozen(snap.keys.keys)).toBe(true);
+    expect(Object.isFrozen(snap.keys.keys[0])).toBe(true);
+
+    // Test files are ESM, i.e. strict mode: every mutation below throws
+    // instead of silently no-op'ing.
+    expect(() => (cfg as { maxConcurrentExecs: number }).maxConcurrentExecs++).toThrow();
+    expect(() => (host.allowedUids as number[]).push(1)).toThrow();
+    expect(() => (host.allowedExclaves as string[]).push("ex_x")).toThrow();
+    expect(() => ((host as { hostId: string }).hostId = "host_other")).toThrow();
+    expect(() => (keys.keys as GrantKeySet["keys"]).push(entry)).toThrow();
+    expect(() => ((keys as { keys: unknown }).keys = [])).toThrow();
+    expect(() => ((entry as { kid: string }).kid = "fedcba9876543210")).toThrow();
+    // The snapshot still reads exactly what it was built from.
+    expect(snap.host.allowedUids).toEqual([1000]);
+    expect(snap.keys.keys.map((key) => key.kid)).toEqual(["0123456789abcdef"]);
+  });
 });
 
 describe("HostSnapshotHolder", () => {
@@ -75,7 +104,6 @@ describe("HostSnapshotHolder", () => {
 
     const nextKeys: GrantKeySet = {
       keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
-      byKid: new Map(),
     };
     holder.swap(createHostSnapshot(config(), hostState({ allowedUids: [1000, 1001] }), nextKeys));
 
@@ -95,6 +123,30 @@ describe("HostSnapshotHolder", () => {
     holder.swap(createHostSnapshot(cfg, hostState({ allowedUids: [1, 2] }), emptyKeys));
     expect(holder.get().config).toBe(cfg);
     expect(holder.get().config.maxConcurrentExecs).toBe(7);
+  });
+
+  test("a swap moves host AND keys together as one generation, never a mix", () => {
+    const holder = new HostSnapshotHolder(createHostSnapshot(config(), hostState(), emptyKeys));
+    // A request in flight holds the old generation across the swap.
+    const inFlight = holder.get();
+
+    const nextHost = hostState({ allowedUids: [1000, 1001], allowedExclaves: ["ex_test", "ex_2"] });
+    const nextKeys: GrantKeySet = {
+      keys: [{ kid: "0123456789abcdef" } as GrantKeySet["keys"][number]],
+    };
+    holder.swap(createHostSnapshot(config(), nextHost, nextKeys));
+
+    // The next request sees the new host and the new keys from the SAME
+    // generation — full-generation atomicity, not two independent updates.
+    const after = holder.get();
+    expect(after.host).toBe(nextHost);
+    expect(after.keys).toBe(nextKeys);
+    expect(after.host.allowedUids).toEqual([1000, 1001]);
+    expect(after.keys.keys.map((key) => key.kid)).toEqual(["0123456789abcdef"]);
+    // The in-flight request still reads the old host and the old keys.
+    expect(inFlight.host.allowedUids).toEqual([1000]);
+    expect(inFlight.host.allowedExclaves).toEqual(["ex_test"]);
+    expect(inFlight.keys.keys).toHaveLength(0);
   });
 });
 
@@ -132,7 +184,7 @@ describe("reloadSnapshot (the SIGHUP decision at the snapshot level)", () => {
     writeFileSync(keysPath, "{ broken");
     writeHost(hostPath, hostState());
 
-    const previousKeys: GrantKeySet = { keys: [], byKid: new Map([["keep", {} as never]]) };
+    const previousKeys: GrantKeySet = { keys: [] };
     const current = createHostSnapshot(config(), hostState(), previousKeys);
     const next = reloadSnapshot({ keysPath, hostPath }, current, { enforcePermissions: false });
 
@@ -146,15 +198,13 @@ describe("reloadSnapshot (the SIGHUP decision at the snapshot level)", () => {
     writeHost(hostPath, hostState());
 
     const current = createHostSnapshot(config(), hostState(), {
-      keys: [],
-      byKid: new Map([["old", {} as never]]),
+      keys: [{ kid: "old" } as GrantKeySet["keys"][number]],
     });
     const next = reloadSnapshot({ keysPath: join(dir, "missing.json"), hostPath }, current, {
       enforcePermissions: false,
     });
 
     expect(next.snapshot.keys.keys).toEqual([]);
-    expect(next.snapshot.keys.byKid.size).toBe(0);
     expect(next.errors).toEqual([]);
   });
 

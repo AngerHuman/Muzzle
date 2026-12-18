@@ -169,7 +169,8 @@ describe("loadGrantKeys", () => {
     expect(set.keys[0]?.alg).toBe("ed25519");
     expect(set.keys[0]?.pubPem).toBe(key.pubPem);
     expect(set.keys[0]?.spkiSha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(set.byKid.get(key.kid)).toEqual(set.keys[0]);
+    // The kid lookup verify.ts needs is a find over this one array.
+    expect(set.keys.find((entry) => entry.kid === key.kid)).toEqual(set.keys[0]);
   });
 
   test("an empty key list is a valid deny-all set, not an error", () => {
@@ -177,7 +178,6 @@ describe("loadGrantKeys", () => {
     const file = writeJson(dir, "grant-keys.json", { v: 1, keys: [] });
     const set = loadGrantKeys(file, NO_PERMISSIONS);
     expect(set.keys).toEqual([]);
-    expect(set.byKid.size).toBe(0);
   });
 
   test("loads two keys for the rotation window", () => {
@@ -190,7 +190,6 @@ describe("loadGrantKeys", () => {
     });
     const set = loadGrantKeys(file, NO_PERMISSIONS);
     expect(set.keys.map((entry) => entry.kid)).toEqual([first.kid, second.kid]);
-    expect(set.byKid.size).toBe(2);
   });
 
   test("rejects a kid that does not match the PEM", () => {

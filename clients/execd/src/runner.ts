@@ -36,7 +36,9 @@ import { type AttemptEvent, type ExecAttempt } from "./exec-attempt";
 import type { HostSnapshot } from "./host-snapshot";
 import { assertNotInterpreter, assertSafeEnv, FIXED_PATH, InvariantError } from "./invariants";
 import { type JtiStore } from "./jti-store";
+import { EXECD_PATHS } from "./paths";
 import { verifyGrant } from "./verify";
+import { ARGS_SHAPE_MESSAGE, CWD_SHAPE_MESSAGE } from "./wire-messages";
 
 /**
  * The v1 execution half of the sudo gate (Phase 2 plan §4.2), restructured
@@ -90,9 +92,6 @@ const FRAME_RESERVE_BYTES = 8 * 1024;
  * U+FFFD (three chars), so six dominates both (F15).
  */
 const MAX_JSON_BYTES_PER_RAW_BYTE = 6;
-
-/** Present only when a real systemd manages the host; otherwise no scopes. */
-const SYSTEMD_SYSTEM_DIR = "/run/systemd/system";
 
 interface CappedOutput {
   /** The retained prefix: at most `budget.limit` bytes, no truncation marker. */
@@ -359,27 +358,29 @@ function isBareCommandName(value: unknown): boolean {
 }
 
 const COMMAND_MESSAGE = "`command` must be a bare command name.";
-const CWD_MESSAGE = "`cwd` must be a string.";
 const CWD_LENGTH_MESSAGE = `\`cwd\` must be at most ${SUDO_REQUEST_LIMITS.maxCwdLength} characters.`;
-const ARGS_MESSAGE = "`args` must be an array of strings.";
 const ARG_ITEM_MESSAGE = `Every arg must be a NUL-free string of at most ${SUDO_REQUEST_LIMITS.maxArgLength} chars.`;
 const ARGS_COUNT_MESSAGE = `Too many args (max ${SUDO_REQUEST_LIMITS.maxArgs}).`;
 
 /**
- * The whole prepare request as one DTO (AGENTS.md: op params are validated
- * through `@muzzle/validator`, never handwritten typeof/length checks). Field
- * order is the refusal priority — command, then cwd, then args — and
- * `abortEarly` keeps the first refusal the one that answers, as the old
- * handwritten pipeline did. Notes vs the pre-refactor contract:
+ * The prepare request validated in three staged DTOs (AGENTS.md: op params
+ * are validated through `@muzzle/validator`, never handwritten
+ * typeof/length checks — the one bare-name predicate lives inside `@Custom`,
+ * which is where AGENTS.md allows it). The stages mirror the pre-refactor
+ * refusal order — command, then cwd, then args — so `parsePrepareRequest`
+ * can defer the cwd and args refusals to their old pipeline positions while
+ * every value it returns comes from a DTO result, never from a raw cast.
+ * Notes vs the pre-refactor contract:
  * - every command failure answers the ONE bare-name message (old step 1),
- *   with `details.reason = "command"`;
- * - cwd is shape-checked here INCLUDING `maxCwdLength`: the old executor let
+ *   with `details.reason = "command"`; the root message covers a non-object
+ *   request;
+ * - cwd is shape-checked INCLUDING `maxCwdLength`: the old executor let
  *   an over-long cwd reach `realpathSync` and fail there, but the cap matches
  *   `SUDO_REQUEST_LIMITS.maxCwdLength` (and the agent-side tool DTO), and the
  *   message now says what actually failed instead of the filesystem verdict;
  * - args refusals keep the old count/item messages and carry NO details.
  */
-class PrepareRequestDto extends Validator {
+class PrepareCommandDto extends Validator {
   static override readonly validateOptions: CompileOptions = {
     abortEarly: true,
     rootMessage: COMMAND_MESSAGE,
@@ -390,14 +391,18 @@ class PrepareRequestDto extends Validator {
   @MinLength(1, { message: COMMAND_MESSAGE })
   @IsString({ message: COMMAND_MESSAGE })
   command: string;
+}
 
+class PrepareCwdDto extends Validator {
   @MaxLength(SUDO_REQUEST_LIMITS.maxCwdLength, { message: CWD_LENGTH_MESSAGE })
-  @IsString({ message: CWD_MESSAGE })
+  @IsString({ message: CWD_SHAPE_MESSAGE })
   @IsOptional()
   cwd?: string;
+}
 
+class PrepareArgsDto extends Validator {
   @IsArrayOf("string", {
-    message: ARGS_MESSAGE,
+    message: ARGS_SHAPE_MESSAGE,
     itemMessage: ARG_ITEM_MESSAGE,
     maxSize: SUDO_REQUEST_LIMITS.maxArgs,
     maxSizeMessage: ARGS_COUNT_MESSAGE,
@@ -427,43 +432,46 @@ interface PreparedRequest {
 }
 
 /**
- * Validates the request through {@link PrepareRequestDto} and lifts the
- * refusal into the executor's error type with the old contract's details
- * shape: command and cwd refusals carry `details.reason`, args refusals
- * carry NO details object. A command refusal throws immediately (old step 1,
- * before admission); cwd and args refusals are deferred (see
- * {@link PreparedRequest}). Fields the DTO did not refuse were validated
- * clean, so their values are read straight from the raw request.
+ * Validates the request through the staged DTOs, in the old refusal order,
+ * and lifts the refusal into the executor's error type with the old
+ * contract's details shape: command and cwd refusals carry `details.reason`,
+ * args refusals carry NO details object. A command refusal throws
+ * immediately (old step 1, before admission); cwd and args refusals are
+ * deferred (see {@link PreparedRequest}). Every returned value comes from
+ * the DTO stage that validated it — a stage only runs once the earlier
+ * stages validated clean, so no raw cast is ever needed.
  */
 function parsePrepareRequest(raw: unknown): PreparedRequest {
-  const parsed = PrepareRequestDto.validate(raw);
-  if (parsed.ok) {
-    return {
-      command: parsed.value.command,
-      cwd: parsed.value.cwd,
-      args: parsed.value.args ?? [],
-    };
+  const command = PrepareCommandDto.validate(raw);
+  if (!command.ok) {
+    throw new RunnerError("bad_request", command.issues[0]?.message ?? COMMAND_MESSAGE, {
+      reason: "command",
+    });
   }
-  const issue = parsed.issues[0];
-  const path = issue?.path ?? "";
-  const message = issue?.message ?? COMMAND_MESSAGE;
-  if (path === "" || path === "command") {
-    throw new RunnerError("bad_request", message, { reason: "command" });
-  }
-  const command = (raw as { command: string }).command;
-  if (path === "cwd") {
+  const cwd = PrepareCwdDto.validate(raw);
+  if (!cwd.ok) {
     return {
-      command,
+      command: command.value.command,
       cwd: undefined,
       args: [],
-      cwdError: new RunnerError("bad_request", message, { reason: "cwd" }),
+      cwdError: new RunnerError("bad_request", cwd.issues[0]?.message ?? CWD_SHAPE_MESSAGE, {
+        reason: "cwd",
+      }),
+    };
+  }
+  const args = PrepareArgsDto.validate(raw);
+  if (!args.ok) {
+    return {
+      command: command.value.command,
+      cwd: cwd.value.cwd,
+      args: [],
+      argsError: new RunnerError("bad_request", args.issues[0]?.message ?? ARGS_SHAPE_MESSAGE),
     };
   }
   return {
-    command,
-    cwd: (raw as { cwd?: string }).cwd,
-    args: [],
-    argsError: new RunnerError("bad_request", message),
+    command: command.value.command,
+    cwd: cwd.value.cwd,
+    args: args.value.args ?? [],
   };
 }
 
@@ -503,10 +511,14 @@ export class Executor {
     this.audit = options.audit;
     this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
     this.hashFile = seams.hashFile ?? sha256File;
+    // One snapshot read at construction: the registry's ceilings and audit
+    // hostId are immutable across reloads (the config rides over untouched
+    // and a changed hostId is refused), so concrete values are always current.
+    const initial = this.snapshot();
     this.registry = new AttemptRegistry({
-      config: () => this.snapshot().config,
+      config: initial.config,
       audit: options.audit,
-      hostId: () => this.snapshot().host.hostId,
+      hostId: initial.host.hostId,
       ...(seams.shutdownBoundMs === undefined ? {} : { shutdownBoundMs: seams.shutdownBoundMs }),
     });
   }
@@ -558,12 +570,10 @@ export class Executor {
     // takes a slot. cwd and args shape refusals are deferred to their old
     // pipeline positions inside the tracked run (see parsePrepareRequest).
     const prepared = parsePrepareRequest(request);
-    const attempt = this.registry.admit(
-      `prepare:${++this.prepareSeq}`,
-      callerUid,
-      "prepare",
-      Date.now(),
-    );
+    // Admission refuses once the registry is closing (executor_busy), so an
+    // attempt that exists here was admitted before the shutdown and every
+    // checkpoint below only ever sees a cancel/shutdown that landed mid-flight.
+    const attempt = this.registry.admit(`prepare:${++this.prepareSeq}`, callerUid, "prepare");
     const run = this.runPrepare(prepared, callerUid, snap, attempt);
     return this.registry.track(run);
   }
@@ -654,21 +664,20 @@ export class Executor {
       // obvious first move and keeps the audit trail legible.
       assertDenylisted(execPath, { command, execPath });
 
-      // Every cheap check passed: the attempt is verified. The hash is the
-      // most expensive step, so it runs last — a request that fails any check
-      // above never streams the binary (F03). An attempt admitted while the
-      // registry was ALREADY closing starts life cancelling, where `verify`
-      // is an illegal move — and the observation is read-only, so it skips
-      // the transition and settles through the cancelling row below, exactly
-      // like an attempt a shutdown cancelled mid-hash. (The exec pipeline
-      // has the same guarantee from its post-hash checkpoint: no advance is
-      // reachable while cancelling.)
-      if (!attempt.isCancelling) advance(attempt, "verify");
+      // Every cheap check passed. The hash is the most expensive step, so it
+      // runs last — a request that fails any check above never streams the
+      // binary (F03). `verified` includes the sha256 (the state machine
+      // defines it as every pre-spawn re-check), so the verify move lands
+      // only AFTER the hash; a cancel/shutdown that landed during the hash
+      // routes the settle through the cancelling row instead — the
+      // observation is read-only and is still returned.
       const binarySha256 = await this.hashForPrepare(execPath);
-
-      // Read-only completion: a cancel that landed during the hash does not
-      // change the observation, it only chooses the legal settle move.
-      advance(attempt, attempt.isCancelling ? "reap" : "finish");
+      if (attempt.isCancelling) {
+        advance(attempt, "reap");
+      } else {
+        advance(attempt, "verify");
+        advance(attempt, "finish");
+      }
 
       return {
         hostId: snap.host.hostId,
@@ -737,9 +746,9 @@ export class Executor {
       // 2. Admission — the registry owns the ceilings and the in-flight replay
       //    guard, checked and reserved synchronously before the first await so
       //    two connections cannot race for the last slot. The attempt starts
-      //    in `admitted`.
-      attempt = this.registry.admit(payload.jti, caller.uid, "exec", startedAt);
-      attempt.jti = payload.jti;
+      //    in `admitted`; a shutdown already in progress refuses the admission
+      //    outright (executor_busy) before any slot is taken.
+      attempt = this.registry.admit(payload.jti, caller.uid, "exec");
 
       // 3. admitted -> verified: the binary re-check. The file must still be
       //    exactly what the grant pinned (TOCTOU between prepare and exec,
@@ -1118,7 +1127,8 @@ export class Executor {
     // The one source of the switch (F06): `config.useSystemdScope`.
     if (!config.useSystemdScope) return false;
     if (Bun.which("systemd-run", { PATH: FIXED_PATH }) === null) return false;
-    return existsSync(SYSTEMD_SYSTEM_DIR);
+    // Present only when a real systemd manages the host; otherwise no scopes.
+    return existsSync(EXECD_PATHS.systemdDir);
   }
 
   /**
@@ -1195,5 +1205,3 @@ export class Executor {
     }
   }
 }
-
-export { RunnerError } from "./errors";

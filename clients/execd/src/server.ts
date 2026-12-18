@@ -28,6 +28,7 @@ import { RunnerError } from "./errors";
 import type { HostSnapshot } from "./host-snapshot";
 import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
 import { EXECD_VERSION } from "./version";
+import { ARGS_SHAPE_MESSAGE, CWD_SHAPE_MESSAGE } from "./wire-messages";
 
 /** Per-connection in-flight cap: a pipelining client cannot exhaust root's heap. */
 const MAX_PENDING_PER_CONN = 16;
@@ -60,8 +61,6 @@ export interface ExecdExecutorPort {
     caller: { uid: number; pid?: number },
   ): Promise<ExecdExecResult>;
   cancel(jti: string, callerUid: number): boolean;
-  shutdown(): Promise<void>;
-  readonly inFlight: number;
 }
 
 export interface ExecdServerOptions {
@@ -121,8 +120,6 @@ export interface ExecdServer {
 // hardening stays in `verifyGrant`, the prepare rules in the runner's DTOs).
 
 const COMMAND_SHAPE_MESSAGE = "`command` must be a non-empty string.";
-const ARGS_SHAPE_MESSAGE = "`args` must be an array of strings.";
-const CWD_SHAPE_MESSAGE = "`cwd` must be a string.";
 const JTI_SHAPE_MESSAGE = "`jti` must be a non-empty string.";
 
 class PrepareParamsDto extends Validator {
@@ -520,8 +517,10 @@ class Connection {
 
   private async exec(params: Record<string, unknown>): Promise<ExecdExecResult> {
     const parsed = parseOpParams(ExecParamsDto, params);
-    // The gate proved the envelope shape; the raw object passes through
-    // verbatim, exactly as the pre-refactor dispatcher passed it.
+    // The gate proved the envelope shape; `parsed.grant` is the DTO-rebuilt
+    // { payloadB64, sigB64 } envelope — unknown keys are stripped, which
+    // nothing reads (the kid lives inside the signed payload). The base64url
+    // alphabet, size cap and signature check stay in `verifyGrant`.
     return this.serverOptions.executor.exec(parsed.grant, {
       uid: this.cred.uid,
       pid: this.cred.pid,

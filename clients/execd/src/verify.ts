@@ -225,7 +225,7 @@ export function verifyGrant(input: VerifyGrantInput): VerifyGrantOutcome {
   // one UDS code (`grant_invalid_signature`) but are distinguishable in the
   // message/details: an unpinned kid, an algorithm drift and a bad signature
   // are different operator actions (F47).
-  const key = input.keys.byKid.get(payload.kid);
+  const key = input.keys.keys.find((entry) => entry.kid === payload.kid);
   if (key === undefined) {
     return refuse("grant_invalid_signature", "Grant kid is not pinned on this host.", {
       reason: "unknown_kid",

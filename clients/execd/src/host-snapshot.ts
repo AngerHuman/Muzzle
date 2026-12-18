@@ -27,12 +27,29 @@ export interface HostSnapshot {
   readonly keys: GrantKeySet;
 }
 
-/** Builds a frozen snapshot; callers must treat every field as read-only. */
+/**
+ * Builds a frozen snapshot. The freeze is DEEP, not just on the outer
+ * object: a generation is read-only at runtime, so every nested mutable
+ * surface (the config, the host object and its two allow lists, the key set
+ * object, its array and each key entry) is frozen explicitly —
+ * `Object.freeze` is shallow, and freezing a wrapper would leave the
+ * contents writable under an in-flight reader. Identities are preserved:
+ * freezing is idempotent, so the keep-previous reload path can hand the
+ * previous generation's host/keys straight into the next snapshot, and the
+ * config object is the same reference across every generation.
+ */
 export function createHostSnapshot(
   config: ExecdRuntimeConfig,
   host: HostState,
   keys: GrantKeySet,
 ): HostSnapshot {
+  Object.freeze(config);
+  Object.freeze(host.allowedUids);
+  Object.freeze(host.allowedExclaves);
+  Object.freeze(host);
+  for (const key of keys.keys) Object.freeze(key);
+  Object.freeze(keys.keys);
+  Object.freeze(keys);
   return Object.freeze({ config, host, keys });
 }
 
@@ -90,10 +107,10 @@ export function reloadState(
   try {
     keys = existsSync(options.keysPath)
       ? loadGrantKeys(options.keysPath, loaderOptions)
-      : { keys: [], byKid: new Map() };
+      : { keys: [] };
   } catch (error) {
     errors.push(
-      `grant-keys.json rejected, keeping previous keys: ` +
+      `${options.keysPath} rejected, keeping previous keys: ` +
         `${error instanceof Error ? error.message : String(error)}`,
     );
   }
@@ -103,7 +120,7 @@ export function reloadState(
     const next = loadHostState(options.hostPath, loaderOptions);
     if (next.hostId !== current.host.hostId) {
       errors.push(
-        `host.json hostId changed (${current.host.hostId} -> ${next.hostId}), keeping previous state: ` +
+        `${options.hostPath} hostId changed (${current.host.hostId} -> ${next.hostId}), keeping previous state: ` +
           "hostId is immutable, recreate the host pairing instead of renaming it.",
       );
     } else {
@@ -111,7 +128,7 @@ export function reloadState(
     }
   } catch (error) {
     errors.push(
-      `host.json rejected, keeping previous state: ` +
+      `${options.hostPath} rejected, keeping previous state: ` +
         `${error instanceof Error ? error.message : String(error)}`,
     );
   }

@@ -30,14 +30,16 @@ import {
 } from "@muzzle/protocol/sudo";
 import { type AuditEntry, createAuditSink } from "./audit";
 import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
+import { RunnerError } from "./errors";
 import { createHostSnapshot, HostSnapshotHolder } from "./host-snapshot";
+import { FIXED_PATH } from "./invariants";
 import { JtiStore } from "./jti-store";
+import { EXECD_PATHS } from "./paths";
 import {
   assertRootOwnedPathChain,
   type ExecdSpawnFn,
   Executor,
   type ExecutorSeams,
-  RunnerError,
   systemdScopeArgs,
 } from "./runner";
 
@@ -53,10 +55,20 @@ import {
  * exercised only through the fail-closed `scope_required` path.
  */
 
-const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
 const CALLER_UID = process.getuid?.() ?? 1000;
 const CALLER = { uid: CALLER_UID, pid: process.pid };
 const RUN_AS = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+
+/**
+ * Boundary inputs derived from the shared limits, so a change to
+ * `SUDO_REQUEST_LIMITS` cannot leave a hardcoded test input silently
+ * drifting away from the cap it is meant to cross.
+ */
+const OVER_COMMAND = "x".repeat(SUDO_REQUEST_LIMITS.maxCommandLength + 1);
+const OVER_ARG = "x".repeat(SUDO_REQUEST_LIMITS.maxArgLength + 1);
+const OVER_ARGS_COUNT = SUDO_REQUEST_LIMITS.maxArgs + 1;
+/** One char past `maxCwdLength` (the leading slash counts towards the cap). */
+const OVER_CWD = `/${"a".repeat(SUDO_REQUEST_LIMITS.maxCwdLength)}`;
 
 const dirs: string[] = [];
 const executors: Executor[] = [];
@@ -123,13 +135,12 @@ const testWithDenylisted = dashTarget === null ? test.skip : test;
 
 /**
  * True when the host can reach `spawnProcess`'s systemd branch at all (the
- * same two inputs `runner.ts`'s `systemdScopeAvailable()` checks besides the
- * flags: the `systemd-run` binary and the real-systemd directory, which is
- * not exported — the literal mirrors `SYSTEMD_SYSTEM_DIR`). The spawn
+ * same inputs `runner.ts`'s `systemdScopeAvailable()` checks besides the
+ * flags: the `systemd-run` binary and the real-systemd directory). The spawn
  * fallback tests skip themselves on hosts without one.
  */
 const systemdHostReady =
-  Bun.which("systemd-run", { PATH: FIXED_PATH }) !== null && existsSync("/run/systemd/system");
+  Bun.which("systemd-run", { PATH: FIXED_PATH }) !== null && existsSync(EXECD_PATHS.systemdDir);
 const testWithSystemdHost = systemdHostReady ? test : test.skip;
 
 function requireTarget(target: Target | null, what: string): Target {
@@ -195,7 +206,7 @@ function makeKeys(): TestKeys {
   const kid = spkiSha256.slice(0, 16);
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
   const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256, key: publicKey };
-  return { keys: { keys: [entry], byKid: new Map([[kid, entry]]) }, kid, privateKey };
+  return { keys: { keys: [entry] }, kid, privateKey };
 }
 
 /** Mirrors `server/src/features/sudo/signing.ts` — the two lines the Hub signs. */
@@ -403,7 +414,7 @@ describe("Executor.prepare", () => {
     // `bad_request` and not a policy verdict: the shape is the caller's bug,
     // not a judgement about the command.
     const harness = setup();
-    for (const command of ["", "echo/hi", ".", "..", "x".repeat(1025)]) {
+    for (const command of ["", "echo/hi", ".", "..", OVER_COMMAND]) {
       const error = await expectRunnerError(
         harness.executor.prepare({ command }, CALLER_UID),
         "bad_request",
@@ -480,7 +491,7 @@ describe("Executor.prepare", () => {
 
     await expectRunnerError(
       harness.executor.prepare(
-        { command: target.command, args: Array.from({ length: 129 }, () => "x") },
+        { command: target.command, args: Array.from({ length: OVER_ARGS_COUNT }, () => "x") },
         CALLER_UID,
       ),
       "bad_request",
@@ -490,15 +501,18 @@ describe("Executor.prepare", () => {
       "bad_request",
     );
     await expectRunnerError(
-      harness.executor.prepare({ command: target.command, args: ["x".repeat(1025)] }, CALLER_UID),
+      harness.executor.prepare({ command: target.command, args: [OVER_ARG] }, CALLER_UID),
       "bad_request",
     );
-    // 128 args is exactly the cap and must pass the limit check.
+    // Exactly `maxArgs` args is the cap and must pass the limit check.
     const result = await harness.executor.prepare(
-      { command: target.command, args: Array.from({ length: 128 }, () => "x") },
+      {
+        command: target.command,
+        args: Array.from({ length: SUDO_REQUEST_LIMITS.maxArgs }, () => "x"),
+      },
       CALLER_UID,
     );
-    expect(result.argv).toHaveLength(128);
+    expect(result.argv).toHaveLength(SUDO_REQUEST_LIMITS.maxArgs);
   });
 
   testWithBigBinary("refuses a malformed request before hashing the binary", async () => {
@@ -564,7 +578,7 @@ describe("Executor.prepare", () => {
 describe("Executor.prepare refusal contract parity", () => {
   test("every command failure answers the one bare-name message with reason command", async () => {
     const harness = setup();
-    for (const command of ["", "echo/hi", ".", "..", "x".repeat(1025), 123, null]) {
+    for (const command of ["", "echo/hi", ".", "..", OVER_COMMAND, 123, null]) {
       const error = await expectRunnerError(
         harness.executor.prepare({ command } as never, CALLER_UID),
         "bad_request",
@@ -587,7 +601,7 @@ describe("Executor.prepare refusal contract parity", () => {
 
     const tooMany = await expectRunnerError(
       harness.executor.prepare(
-        { command: target.command, args: Array.from({ length: 129 }, () => "x") },
+        { command: target.command, args: Array.from({ length: OVER_ARGS_COUNT }, () => "x") },
         CALLER_UID,
       ),
       "bad_request",
@@ -595,7 +609,7 @@ describe("Executor.prepare refusal contract parity", () => {
     expect(tooMany.message).toBe(`Too many args (max ${SUDO_REQUEST_LIMITS.maxArgs}).`);
     expect(tooMany.details).toBeUndefined();
 
-    for (const args of [["a\0b"], ["x".repeat(1025)], [123]]) {
+    for (const args of [["a\0b"], [OVER_ARG], [123]]) {
       const error = await expectRunnerError(
         harness.executor.prepare({ command: target.command, args: args as never }, CALLER_UID),
         "bad_request",
@@ -633,10 +647,7 @@ describe("Executor.prepare refusal contract parity", () => {
       const target = requireTarget(echoTarget, "echo binary");
       const harness = setup();
       const error = await expectRunnerError(
-        harness.executor.prepare(
-          { command: target.command, cwd: `/${"a".repeat(2000)}` },
-          CALLER_UID,
-        ),
+        harness.executor.prepare({ command: target.command, cwd: OVER_CWD }, CALLER_UID),
         "bad_request",
       );
       expect(error.message).toBe(
@@ -684,7 +695,7 @@ describe("Executor.prepare refusal contract parity", () => {
         {
           command: target.command,
           cwd: join(tempDir(), "nope"),
-          args: Array.from({ length: 129 }, () => "x"),
+          args: Array.from({ length: OVER_ARGS_COUNT }, () => "x"),
         },
         CALLER_UID,
       ),
@@ -702,7 +713,7 @@ describe("Executor.prepare refusal contract parity", () => {
     const harness = setup();
     const error = await expectRunnerError(
       harness.executor.prepare(
-        { command: "definitely-not-on-the-fixed-path", cwd: `/${"a".repeat(2000)}` },
+        { command: "definitely-not-on-the-fixed-path", cwd: OVER_CWD },
         CALLER_UID,
       ),
       "binary_not_found",
@@ -719,8 +730,8 @@ describe("Executor.prepare refusal contract parity", () => {
       harness.executor.prepare(
         {
           command: target.command,
-          cwd: `/${"a".repeat(2000)}`,
-          args: Array.from({ length: 129 }, () => "x"),
+          cwd: OVER_CWD,
+          args: Array.from({ length: OVER_ARGS_COUNT }, () => "x"),
         },
         CALLER_UID,
       ),
@@ -738,8 +749,8 @@ describe("Executor.prepare refusal contract parity", () => {
       harness.executor.prepare(
         {
           command: "echo/hi",
-          cwd: `/${"a".repeat(2000)}`,
-          args: Array.from({ length: 129 }, () => "x"),
+          cwd: OVER_CWD,
+          args: Array.from({ length: OVER_ARGS_COUNT }, () => "x"),
         } as never,
         CALLER_UID,
       ),
@@ -1723,24 +1734,36 @@ describe("ExecAttempt lifecycle races", () => {
     expect(harness.executor.inFlight).toBe(0);
   });
 
-  testWithBinary("a prepare admitted while the registry is closing settles legally", async () => {
+  testWithBinary("a prepare admitted while the registry is closing is refused", async () => {
     const target = requireTarget(echoTarget, "echo binary");
     const harness = setup();
-    // Shutdown first: the registry is closing, so this admission starts life
-    // ALREADY cancelling — pre-fix the pipeline crashed with an illegal
-    // `verify` transition out of cancelling (internal_error).
+    // Shutdown first: admission is refused outright (executor_busy) instead
+    // of creating an already-cancelling attempt — pre-fix the pipeline
+    // crashed with an illegal `verify` transition out of cancelling
+    // (internal_error). No slot is taken and no observation is produced.
     const closing = harness.executor.shutdown();
-    const prepared = await harness.executor.prepare({ command: target.command }, CALLER_UID);
+    const error = await expectRunnerError(
+      harness.executor.prepare({ command: target.command }, CALLER_UID),
+      "executor_busy",
+    );
+    expect(error.message).toContain("shutting down");
     await closing;
-    // The observation is read-only: it completes like an in-flight prepare a
-    // shutdown interrupted, through the legal cancelling -> reap row.
-    expect(prepared.execPath).toBe(target.execPath);
-    expect(prepared.binarySha256).toBe(sha256Of(target.execPath));
+    expect(harness.executor.inFlight).toBe(0);
+  });
+
+  testWithBinary("a prepare after the shutdown resolved is still refused", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup();
+    await harness.executor.shutdown();
+    await expectRunnerError(
+      harness.executor.prepare({ command: target.command }, CALLER_UID),
+      "executor_busy",
+    );
     expect(harness.executor.inFlight).toBe(0);
   });
 
   testWithBinary(
-    "an exec admitted while the registry is closing settles without spawning",
+    "an exec admitted while the registry is closing is refused without spawning",
     async () => {
       const target = requireTarget(echoTarget, "echo binary");
       const spawn = { calls: 0 };
@@ -1753,14 +1776,15 @@ describe("ExecAttempt lifecycle races", () => {
       const envelope = signGrant(claim, harness.keys.privateKey);
 
       const closing = harness.executor.shutdown();
-      const result = await harness.executor.exec(envelope, CALLER);
+      // The grant verifies, then the admission itself is refused: no slot,
+      // no spawn, no jti spent, no illegal transition.
+      const error = await expectRunnerError(
+        harness.executor.exec(envelope, CALLER),
+        "executor_busy",
+      );
+      expect(error.message).toContain("shutting down");
       await closing;
-      // The post-hash checkpoint settles the already-cancelling attempt through
-      // the legal cancelling -> reap row: no spawn, no jti spent, no illegal
-      // transition (the exec pipeline's checkpoint precedes every advance).
       expect(spawn.calls).toBe(0);
-      expect(result.signal).toBe("SIGTERM");
-      expect(result.exitCode).toBeNull();
       expect(harness.jti.claim(claim.jti, claim.exp, Date.now()).ok).toBe(true);
       expect(harness.executor.inFlight).toBe(0);
     },

@@ -42,7 +42,7 @@ function makeKeys(): TestKeys {
   const kid = spkiSha256.slice(0, 16);
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
   const entry = { kid, alg: "ed25519" as const, pubPem, spkiSha256, key: publicKey };
-  return { keys: { keys: [entry], byKid: new Map([[kid, entry]]) }, kid, privateKey };
+  return { keys: { keys: [entry] }, kid, privateKey };
 }
 
 /**
@@ -418,9 +418,7 @@ describe("verifyGrant interop with the Hub signer", () => {
             key: createPublicKey(key.pubPem),
           },
         ],
-        byKid: new Map(),
       };
-      keys.byKid.set(key.kid, keys.keys[0] as never);
 
       const claim = payload({ kid: key.kid, alg: key.alg });
       const envelope = signer.signGrant(claim);

@@ -39,9 +39,9 @@ function setup(overrides: Partial<ExecdRuntimeConfig> = {}, shutdownBoundMs?: nu
   const auditLines: AuditEntry[] = [];
   const cfg = config(overrides);
   const registry = new AttemptRegistry({
-    config: () => cfg,
+    config: cfg,
     audit: { write: (entry) => auditLines.push(entry) },
-    hostId: () => "host_test",
+    hostId: "host_test",
     ...(shutdownBoundMs === undefined ? {} : { shutdownBoundMs }),
   });
   registries.push(registry);
@@ -62,22 +62,21 @@ function expectRunnerError(fn: () => unknown, code: ExecdErrorCode): RunnerError
 describe("AttemptRegistry admission", () => {
   test("reserves slots synchronously and releases them", () => {
     const { registry } = setup();
-    const attempt = registry.admit("jti-1", 1000, "exec", 0);
+    const attempt = registry.admit("jti-1", 1000, "exec");
     expect(registry.inFlight).toBe(1);
-    expect(registry.get("jti-1")).toBe(attempt);
-    expect(registry.has("jti-1")).toBe(true);
+    // Asserted through behavior, not accessors: the admitted attempt is
+    // addressable by the cancel path...
+    expect(registry.cancel("jti-1", 1000)).toBe(true);
     registry.release(attempt);
     expect(registry.inFlight).toBe(0);
-    expect(registry.has("jti-1")).toBe(false);
+    // ...and once released, the id is gone from the registry again.
+    expect(registry.cancel("jti-1", 1000)).toBe(false);
   });
 
   test("the global ceiling refuses with executor_busy before the per-uid one", () => {
     const { registry } = setup({ maxConcurrentExecs: 1, maxConcurrentPerUid: 2 });
-    registry.admit("jti-1", 1000, "exec", 0);
-    const error = expectRunnerError(
-      () => registry.admit("jti-2", 1001, "exec", 0),
-      "executor_busy",
-    );
+    registry.admit("jti-1", 1000, "exec");
+    const error = expectRunnerError(() => registry.admit("jti-2", 1001, "exec"), "executor_busy");
     expect(error.message).toContain("slot");
     // The refused admission took nothing.
     expect(registry.inFlight).toBe(1);
@@ -85,35 +84,43 @@ describe("AttemptRegistry admission", () => {
 
   test("the per-uid ceiling counts prepare and exec attempts together (unified)", () => {
     const { registry } = setup({ maxConcurrentExecs: 4, maxConcurrentPerUid: 1 });
-    registry.admit("prepare:1", 1000, "prepare", 0);
+    registry.admit("prepare:1", 1000, "prepare");
     // A prepare holds the uid's one slot: an exec for the same uid is busy.
-    expectRunnerError(() => registry.admit("jti-1", 1000, "exec", 0), "executor_busy");
+    expectRunnerError(() => registry.admit("jti-1", 1000, "exec"), "executor_busy");
     // Another uid is unaffected.
-    registry.admit("jti-2", 1001, "exec", 0);
+    registry.admit("jti-2", 1001, "exec");
     expect(registry.inFlight).toBe(2);
   });
 
   test("an in-flight id is a replay even before the jti store sees it", () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
-    registry.admit("jti-1", 1000, "exec", 0);
-    const error = expectRunnerError(
-      () => registry.admit("jti-1", 1000, "exec", 0),
-      "grant_replayed",
-    );
+    registry.admit("jti-1", 1000, "exec");
+    const error = expectRunnerError(() => registry.admit("jti-1", 1000, "exec"), "grant_replayed");
     expect(error.details).toMatchObject({ jti: "jti-1" });
     // The legitimate running entry survives the refused replay.
     expect(registry.inFlight).toBe(1);
   });
 
-  test("an admission that lands while closing starts life already cancelling", async () => {
+  test("an admission that lands while closing is refused with executor_busy", async () => {
     const { registry } = setup();
     const pending = registry.shutdown();
-    const attempt = registry.admit("jti-late", 1000, "exec", 0);
-    expect(registry.isClosing).toBe(true);
-    expect(attempt.isCancelling).toBe(true);
-    expect(attempt.wasCancelRequested).toBe(true);
-    registry.release(attempt);
+    // No slot is taken and no already-cancelling attempt is created: the
+    // refusal is typed, so the pipeline never reaches an illegal transition.
+    const error = expectRunnerError(
+      () => registry.admit("jti-late", 1000, "exec"),
+      "executor_busy",
+    );
+    expect(error.message).toContain("shutting down");
+    expect(registry.inFlight).toBe(0);
     await pending;
+  });
+
+  test("an admission after the shutdown has resolved is still refused", async () => {
+    const { registry } = setup();
+    await registry.shutdown();
+    expectRunnerError(() => registry.admit("jti-late", 1000, "exec"), "executor_busy");
+    expectRunnerError(() => registry.admit("prepare:1", 1000, "prepare"), "executor_busy");
+    expect(registry.inFlight).toBe(0);
   });
 });
 
@@ -121,8 +128,8 @@ describe("AttemptRegistry cancel", () => {
   test("refuses an unknown jti, the wrong uid and a prepare attempt", () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
     expect(registry.cancel("nope", 1000)).toBe(false);
-    const exec = registry.admit("jti-1", 1000, "exec", 0);
-    const prepare = registry.admit("prepare:1", 1000, "prepare", 0);
+    const exec = registry.admit("jti-1", 1000, "exec");
+    const prepare = registry.admit("prepare:1", 1000, "prepare");
     expect(registry.cancel("jti-1", 1001)).toBe(false);
     // A prepare id is not a jti: the cancel op cannot reach it.
     expect(registry.cancel("prepare:1", 1000)).toBe(false);
@@ -133,7 +140,7 @@ describe("AttemptRegistry cancel", () => {
 
   test("is idempotent: a second cancel re-signals but never stacks escalation timers", () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
-    const attempt = registry.admit("jti-1", 1000, "exec", 0);
+    const attempt = registry.admit("jti-1", 1000, "exec");
     expect(registry.cancel("jti-1", 1000)).toBe(true);
     expect(registry.cancel("jti-1", 1000)).toBe(true);
     expect(attempt.isCancelling).toBe(true);
@@ -142,7 +149,7 @@ describe("AttemptRegistry cancel", () => {
 
   test("signals the whole process group of a spawned tree", async () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
-    const attempt = registry.admit("jti-1", 1000, "exec", 0);
+    const attempt = registry.admit("jti-1", 1000, "exec");
     const child = Bun.spawn(["sleep", "30"], {
       stdin: "ignore",
       stdout: "ignore",
@@ -167,12 +174,13 @@ describe("AttemptRegistry cancel", () => {
 describe("AttemptRegistry shutdown", () => {
   test("flags every attempt cancelling before signalling (F02)", async () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
-    const early = registry.admit("jti-early", 1000, "exec", 0);
-    const late = registry.admit("jti-late", 1001, "exec", 0);
+    const early = registry.admit("jti-early", 1000, "exec");
+    const late = registry.admit("jti-late", 1001, "exec");
     await registry.shutdown();
     expect(early.isCancelling).toBe(true);
     expect(late.isCancelling).toBe(true);
-    expect(registry.isClosing).toBe(true);
+    // Behaviorally closed: a new admission is refused, not queued.
+    expectRunnerError(() => registry.admit("jti-new", 1002, "exec"), "executor_busy");
   });
 
   test("is bounded: a pipeline that never settles cannot hang the shutdown", async () => {
@@ -205,7 +213,7 @@ describe("AttemptRegistry shutdown", () => {
 
   test("release clears the armed timers so nothing fires after the slot is gone", async () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
-    const attempt = registry.admit("jti-1", 1000, "exec", 0);
+    const attempt = registry.admit("jti-1", 1000, "exec");
     registry.armTimeout(attempt, 20);
     registry.release(attempt);
     // The timeout would have fired by now if release had not cleared it;
