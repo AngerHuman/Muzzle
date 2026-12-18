@@ -54,15 +54,19 @@ function validHostState(overrides: Record<string, unknown> = {}): Record<string,
 interface TestKey {
   kid: string;
   pubPem: string;
+  /** The full 64-hex sha256 of the SPKI DER, derived independently here. */
+  spkiSha256: string;
 }
 
 /** The same derivation the loader applies: kid = sha256(spkiDer).slice(0, 16). */
 function makeEd25519Key(): TestKey {
   const { publicKey } = generateKeyPairSync("ed25519");
   const spkiDer = Buffer.from(publicKey.export({ type: "spki", format: "der" }));
+  const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
   return {
-    kid: createHash("sha256").update(spkiDer).digest("hex").slice(0, 16),
+    kid: spkiSha256.slice(0, 16),
     pubPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+    spkiSha256,
   };
 }
 
@@ -81,7 +85,7 @@ describe("loadHostState", () => {
     });
   });
 
-  test("keeps the list order, so a re-run only ever appends", () => {
+  test("keeps the list order from the file", () => {
     const file = writeJson(
       makeDir(),
       "host.json",
@@ -112,42 +116,44 @@ describe("loadHostState", () => {
     }
   });
 
-  test("rejects broken JSON and non-object roots", () => {
+  test("rejects broken JSON and non-object roots, each with its own message", () => {
     const dir = makeDir();
-    const cases = [
-      writeRaw(dir, "broken.json", "{ nope"),
-      writeJson(dir, "array.json", []),
-      writeJson(dir, "null.json", null),
-      writeJson(dir, "string.json", "host"),
-      writeJson(dir, "number.json", 1),
+    const cases: Array<[string, RegExp]> = [
+      [writeRaw(dir, "broken.json", "{ nope"), /is not valid JSON/],
+      [writeJson(dir, "array.json", []), /must contain a JSON object/],
+      [writeJson(dir, "null.json", null), /must contain a JSON object/],
+      [writeJson(dir, "string.json", "host"), /must contain a JSON object/],
+      [writeJson(dir, "number.json", 1), /must contain a JSON object/],
     ];
-    for (const file of cases) {
-      expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+    for (const [file, message] of cases) {
+      expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(message);
     }
   });
 
-  test("rejects every field violation", () => {
+  test("rejects every field violation, naming the offending field", () => {
     const dir = makeDir();
     // `undefined` overrides disappear through JSON.stringify: they are the
-    // "field absent" cases, and absence is as fatal as a wrong value.
-    const cases: Array<Record<string, unknown>> = [
-      { v: 2 },
-      { hostId: undefined },
-      { hostId: "host" }, // shorter than 8
-      { hostId: "host/one" }, // "/" is outside the alphabet
-      { allowedUids: undefined },
-      { allowedUids: [0] }, // uid 0 is the executor, never a caller
-      { allowedUids: [1000, 1000] }, // duplicate
-      { allowedUids: [1000.5] }, // not a whole number
-      { allowedUids: "1000" }, // not an array
-      { allowedExclaves: undefined },
-      { allowedExclaves: [""] }, // empty id
-      { allowedExclaves: ["ex_a", "ex_a"] }, // duplicate
-      { allowedExclaves: [42] }, // not a string
+    // "field absent" cases, and absence is as fatal as a wrong value. Each
+    // case pins the message regex of the field it breaks, so a wrong-field
+    // regression (e.g. a uid rule answering for an exclave rule) fails here.
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ v: 2 }, /v must be 1/],
+      [{ hostId: undefined }, /hostId must be/],
+      [{ hostId: "host" }, /hostId must be/], // shorter than 8
+      [{ hostId: "host/one" }, /hostId must be/], // "/" is outside the alphabet
+      [{ allowedUids: undefined }, /allowedUids must be an array/],
+      [{ allowedUids: [0] }, /whole numbers >= 1/], // uid 0 is the executor
+      [{ allowedUids: [1000, 1000] }, /repeats the uid 1000/], // duplicate
+      [{ allowedUids: [1000.5] }, /whole numbers >= 1/], // not a whole number
+      [{ allowedUids: "1000" }, /allowedUids must be an array/], // not an array
+      [{ allowedExclaves: undefined }, /allowedExclaves must be an array/],
+      [{ allowedExclaves: [""] }, /allowedExclaves entries must be non-empty/], // empty id
+      [{ allowedExclaves: ["ex_a", "ex_a"] }, /repeats "ex_a"/], // duplicate
+      [{ allowedExclaves: [42] }, /allowedExclaves entries must be non-empty/], // not a string
     ];
-    for (const [index, overrides] of cases.entries()) {
+    for (const [index, [overrides, message]] of cases.entries()) {
       const file = writeJson(dir, `host-${index}.json`, validHostState(overrides));
-      expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+      expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(message);
     }
   });
 
@@ -168,9 +174,8 @@ describe("loadGrantKeys", () => {
     expect(set.keys[0]?.kid).toBe(key.kid);
     expect(set.keys[0]?.alg).toBe("ed25519");
     expect(set.keys[0]?.pubPem).toBe(key.pubPem);
-    expect(set.keys[0]?.spkiSha256).toMatch(/^[0-9a-f]{64}$/);
-    // The kid lookup verify.ts needs is a find over this one array.
-    expect(set.keys.find((entry) => entry.kid === key.kid)).toEqual(set.keys[0]);
+    // The full hash equals the independently derived value, not just a shape.
+    expect(set.keys[0]?.spkiSha256).toBe(key.spkiSha256);
   });
 
   test("an empty key list is a valid deny-all set, not an error", () => {
@@ -200,7 +205,7 @@ describe("loadGrantKeys", () => {
       v: 1,
       keys: [keyEntry(a, { kid: b.kid })], // b's kid on a's PEM
     });
-    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(/does not match the PEM/);
   });
 
   test("rejects an alg that does not match the PEM", () => {
@@ -214,7 +219,9 @@ describe("loadGrantKeys", () => {
       v: 1,
       keys: [{ kid, alg: "ed25519", pubPem }],
     });
-    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(/alg/);
+    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(
+      /declares alg "ed25519" but the PEM carries/,
+    );
   });
 
   test("rejects a duplicate kid", () => {
@@ -224,28 +231,43 @@ describe("loadGrantKeys", () => {
       v: 1,
       keys: [keyEntry(key), keyEntry(key)],
     });
-    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(/duplicate/);
+    expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(/duplicate grant key kid/);
   });
 
-  test("rejects malformed entries", () => {
+  test("rejects malformed entries, naming the broken field", () => {
     const dir = makeDir();
     const key = makeEd25519Key();
-    const cases: Array<Record<string, unknown>> = [
-      { v: 2, keys: [] },
-      { v: 1 }, // keys missing
-      { v: 1, keys: "nope" }, // keys not an array
-      { v: 1, keys: ["nope"] }, // entry not an object
-      { v: 1, keys: [keyEntry(key, { kid: "ZZZZZZZZZZZZZZZZ" })] }, // kid alphabet
-      { v: 1, keys: [keyEntry(key, { kid: key.kid.slice(0, 15) })] }, // kid length
-      { v: 1, keys: [keyEntry(key, { alg: "rsa" })] }, // unknown alg
-      { v: 1, keys: [keyEntry(key, { alg: undefined })] }, // alg missing
-      { v: 1, keys: [keyEntry(key, { pubPem: "" })] }, // empty PEM
-      { v: 1, keys: [keyEntry(key, { pubPem: "-----BEGIN PUBLIC KEY-----\nnope\n" })] },
-      { v: 1, keys: [keyEntry(key, { pubPem: 42 })] }, // PEM not a string
+    const cases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ v: 2, keys: [] }, /v must be 1/],
+      [{ v: 1 }, /keys must be an array/], // keys missing
+      [{ v: 1, keys: "nope" }, /keys must be an array/], // keys not an array
+      [{ v: 1, keys: ["nope"] }, /keys\[0\] must be an object/], // entry not an object
+      [
+        { v: 1, keys: [keyEntry(key, { kid: "ZZZZZZZZZZZZZZZZ" })] },
+        /keys\[0\]\.kid must be 16 lowercase hex chars/,
+      ], // kid alphabet
+      [
+        { v: 1, keys: [keyEntry(key, { kid: key.kid.slice(0, 15) })] },
+        /keys\[0\]\.kid must be 16 lowercase hex chars/,
+      ], // kid length
+      [{ v: 1, keys: [keyEntry(key, { alg: "rsa" })] }, /keys\[0\]\.alg must be one of/], // unknown alg
+      [{ v: 1, keys: [keyEntry(key, { alg: undefined })] }, /keys\[0\]\.alg must be one of/], // alg missing
+      [
+        { v: 1, keys: [keyEntry(key, { pubPem: "" })] },
+        /keys\[0\]\.pubPem must be a non-empty PEM public key/,
+      ], // empty PEM
+      [
+        { v: 1, keys: [keyEntry(key, { pubPem: "-----BEGIN PUBLIC KEY-----\nnope\n" })] },
+        /keys\[0\]\.pubPem is not a parseable PEM public key/,
+      ],
+      [
+        { v: 1, keys: [keyEntry(key, { pubPem: 42 })] },
+        /keys\[0\]\.pubPem must be a non-empty PEM public key/,
+      ], // PEM not a string
     ];
-    for (const [index, value] of cases.entries()) {
+    for (const [index, [value, message]] of cases.entries()) {
       const file = writeJson(dir, `grant-keys-${index}.json`, value);
-      expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(ExecdStartupError);
+      expect(() => loadGrantKeys(file, NO_PERMISSIONS)).toThrow(message);
     }
   });
 });

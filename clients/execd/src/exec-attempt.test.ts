@@ -4,14 +4,15 @@ import {
   type AttemptEvent,
   type AttemptState,
   ExecAttempt,
-  nextAttemptState,
   TERMINAL_STATES,
 } from "./exec-attempt";
 
 /**
- * The declarative transition table is the contract: these tests pin it
- * exhaustively (every state × every event) and then property-test the
- * invariants the ticket demands — cancel is legal and idempotent from any
+ * The declarative transition table is the contract. Every expectation below
+ * derives from EXPECTED_TABLE — a literal written independently of the
+ * implementation — never from the table's own lookup function, so a drift in
+ * either the table or the class fails here. The property tests then pin the
+ * invariants the ticket demands: cancel is legal and idempotent from any
  * non-terminal state, spawn is reachable only via verified → claimed, and
  * once an attempt is cancelling, spawned is unreachable (no root process
  * after cancel).
@@ -36,14 +37,34 @@ const ALL_EVENTS: AttemptEvent[] = [
   "refuse",
 ];
 
-/** Breadth-first reachability over the table, from `from` following `events`. */
+/**
+ * The contract, written out independently of the implementation: the table
+ * must equal THIS literal, and every expected transition below is looked up
+ * here — not through `nextAttemptState`, which is the same code under test.
+ */
+const EXPECTED_TABLE: Record<AttemptState, Partial<Record<AttemptEvent, AttemptState>>> = {
+  admitted: { verify: "verified", cancel: "cancelling", refuse: "refused" },
+  verified: { claim: "claimed", finish: "reaped", cancel: "cancelling", refuse: "refused" },
+  claimed: { spawn: "spawned", cancel: "cancelling", refuse: "refused" },
+  spawned: { reap: "reaped", cancel: "cancelling", refuse: "refused" },
+  cancelling: { reap: "reaped", cancel: "cancelling", refuse: "refused" },
+  reaped: {},
+  refused: {},
+};
+
+/** The independent lookup every expectation in this file uses. */
+function expectedNext(state: AttemptState, event: AttemptEvent): AttemptState | null {
+  return EXPECTED_TABLE[state][event] ?? null;
+}
+
+/** Breadth-first reachability over the EXPECTED table, from `from` following `events`. */
 function reachable(from: AttemptState, events: readonly AttemptEvent[]): Set<AttemptState> {
   const seen = new Set<AttemptState>([from]);
   const queue: AttemptState[] = [from];
   while (queue.length > 0) {
     const state = queue.shift() as AttemptState;
     for (const event of events) {
-      const next = nextAttemptState(state, event);
+      const next = expectedNext(state, event);
       if (next !== null && !seen.has(next)) {
         seen.add(next);
         queue.push(next);
@@ -53,21 +74,27 @@ function reachable(from: AttemptState, events: readonly AttemptEvent[]): Set<Att
   return seen;
 }
 
-describe("ATTEMPT_TRANSITIONS table", () => {
-  /**
-   * The contract, written out independently of the implementation: the table
-   * must equal THIS literal, not merely agree with its own lookup function.
-   */
-  const EXPECTED_TABLE: Record<AttemptState, Partial<Record<AttemptEvent, AttemptState>>> = {
-    admitted: { verify: "verified", cancel: "cancelling", refuse: "refused" },
-    verified: { claim: "claimed", finish: "reaped", cancel: "cancelling", refuse: "refused" },
-    claimed: { spawn: "spawned", cancel: "cancelling", refuse: "refused" },
-    spawned: { reap: "reaped", cancel: "cancelling", refuse: "refused" },
-    cancelling: { reap: "reaped", cancel: "cancelling", refuse: "refused" },
-    reaped: {},
-    refused: {},
-  };
+/** The forward chain that walks a fresh attempt into each reachable state. */
+const FORWARD_CHAIN: Record<AttemptState, AttemptEvent[]> = {
+  admitted: [],
+  verified: ["verify"],
+  claimed: ["verify", "claim"],
+  spawned: ["verify", "claim", "spawn"],
+  cancelling: ["cancel"],
+  reaped: ["verify", "finish"],
+  refused: ["refuse"],
+};
 
+function attemptIn(state: AttemptState): ExecAttempt {
+  const attempt = new ExecAttempt({ id: `chain-${state}`, callerUid: 1000, kind: "exec" });
+  for (const event of FORWARD_CHAIN[state]) {
+    expect(attempt.transition(event)).toBe(true);
+  }
+  expect(attempt.currentState).toBe(state);
+  return attempt;
+}
+
+describe("ATTEMPT_TRANSITIONS table", () => {
   test("the table matches the independently written contract, state for state", () => {
     expect(ATTEMPT_TRANSITIONS).toEqual(EXPECTED_TABLE);
     expect(Object.keys(ATTEMPT_TRANSITIONS).sort()).toEqual([...ALL_STATES].sort());
@@ -76,38 +103,11 @@ describe("ATTEMPT_TRANSITIONS table", () => {
         expect(ALL_EVENTS).toContain(event as AttemptEvent);
       }
     }
-  });
-
-  test("the terminal states have no outgoing transitions", () => {
-    for (const state of TERMINAL_STATES) {
-      expect(Object.keys(ATTEMPT_TRANSITIONS[state])).toHaveLength(0);
-      for (const event of ALL_EVENTS) {
-        expect(nextAttemptState(state, event)).toBeNull();
-      }
-    }
+    // The literal equality above already pins every row (terminal rows empty,
+    // cancel legal everywhere non-terminal, spawn only on claimed, finish only
+    // on verified, reap only on spawned/cancelling); what remains is the set
+    // of terminal states itself.
     expect([...TERMINAL_STATES].sort()).toEqual(["reaped", "refused"]);
-  });
-
-  test("cancel is legal from every non-terminal state and idempotent on cancelling", () => {
-    for (const state of ALL_STATES) {
-      if (TERMINAL_STATES.has(state)) continue;
-      expect(nextAttemptState(state, "cancel")).toBe("cancelling");
-    }
-    // Idempotent: cancelling --cancel--> cancelling, never an error, never a
-    // different state.
-    expect(nextAttemptState("cancelling", "cancel")).toBe("cancelling");
-  });
-
-  test("spawn exists only on the claimed row; claim only on verified; verify only on admitted", () => {
-    for (const state of ALL_STATES) {
-      const row = ATTEMPT_TRANSITIONS[state];
-      if (state === "claimed") expect(row.spawn).toBe("spawned");
-      else expect(row.spawn).toBeUndefined();
-      if (state === "verified") expect(row.claim).toBe("claimed");
-      else expect(row.claim).toBeUndefined();
-      if (state === "admitted") expect(row.verify).toBe("verified");
-      else expect(row.verify).toBeUndefined();
-    }
   });
 
   test("spawned is reachable only via admitted -> verified -> claimed -> spawned", () => {
@@ -115,9 +115,9 @@ describe("ATTEMPT_TRANSITIONS table", () => {
     const withoutChain = ALL_EVENTS.filter((e) => e !== "verify" && e !== "claim" && e !== "spawn");
     expect(reachable("admitted", withoutChain).has("spawned")).toBe(false);
     // And the chain itself reaches it in exactly that order.
-    expect(nextAttemptState("admitted", "verify")).toBe("verified");
-    expect(nextAttemptState("verified", "claim")).toBe("claimed");
-    expect(nextAttemptState("claimed", "spawn")).toBe("spawned");
+    expect(expectedNext("admitted", "verify")).toBe("verified");
+    expect(expectedNext("verified", "claim")).toBe("claimed");
+    expect(expectedNext("claimed", "spawn")).toBe("spawned");
   });
 
   test("once cancelling, spawned/claimed/verified are unreachable (no spawn after cancel)", () => {
@@ -127,22 +127,6 @@ describe("ATTEMPT_TRANSITIONS table", () => {
     expect(seen.has("verified")).toBe(false);
     // The only ways out of cancelling are the terminal states (and staying).
     expect([...seen].sort()).toEqual(["cancelling", "reaped", "refused"]);
-  });
-
-  test("finish is the read-only prepare completion: verified -> reaped only", () => {
-    for (const state of ALL_STATES) {
-      const row = ATTEMPT_TRANSITIONS[state];
-      if (state === "verified") expect(row.finish).toBe("reaped");
-      else expect(row.finish).toBeUndefined();
-    }
-  });
-
-  test("reap exists only on the spawned and cancelling rows", () => {
-    for (const state of ALL_STATES) {
-      const row = ATTEMPT_TRANSITIONS[state];
-      if (state === "spawned" || state === "cancelling") expect(row.reap).toBe("reaped");
-      else expect(row.reap).toBeUndefined();
-    }
   });
 });
 
@@ -172,8 +156,9 @@ describe("transition-table property tests (seeded random walks)", () => {
         const event = ALL_EVENTS[Math.floor(rand() * ALL_EVENTS.length)] as AttemptEvent;
         const before = attempt.currentState;
         const moved = attempt.transition(event);
-        const expected = nextAttemptState(before, event);
-        // The class agrees with the pure table on every move.
+        // The class is checked against the INDEPENDENT literal, not against
+        // the lookup it shares with the table.
+        const expected = expectedNext(before, event);
         expect(moved).toBe(expected !== null);
         if (expected !== null) {
           expect(attempt.currentState).toBe(expected);
@@ -202,25 +187,7 @@ describe("transition-table property tests (seeded random walks)", () => {
   test("cancel from any non-terminal state is accepted exactly once, then idempotent", () => {
     for (const state of ALL_STATES) {
       if (TERMINAL_STATES.has(state)) continue;
-      const attempt = new ExecAttempt({
-        id: `cancel-${state}`,
-        callerUid: 1000,
-        kind: "exec",
-      });
-      // Walk the attempt into `state` along the table's own forward chain.
-      // `cancelling` is entered through the idempotent cancel() path itself.
-      const chain: AttemptEvent[] =
-        state === "admitted" || state === "cancelling"
-          ? []
-          : state === "verified"
-            ? ["verify"]
-            : state === "claimed"
-              ? ["verify", "claim"]
-              : ["verify", "claim", "spawn"];
-      for (const event of chain) expect(attempt.transition(event)).toBe(true);
-      if (state === "cancelling") expect(attempt.cancel()).toBe(true);
-      expect(attempt.currentState).toBe(state);
-
+      const attempt = attemptIn(state);
       expect(attempt.cancel()).toBe(state !== "cancelling");
       expect(attempt.currentState).toBe("cancelling");
       expect(attempt.wasCancelRequested).toBe(true);
@@ -236,23 +203,15 @@ describe("transition-table property tests (seeded random walks)", () => {
 
   test("a terminal attempt refuses every event, including cancel", () => {
     for (const terminal of ["reaped", "refused"] as const) {
-      const attempt = new ExecAttempt({
-        id: `term-${terminal}`,
-        callerUid: 1000,
-        kind: "exec",
-      });
-      if (terminal === "reaped") {
-        expect(attempt.transition("verify")).toBe(true);
-        expect(attempt.transition("finish")).toBe(true);
-      } else {
-        expect(attempt.transition("refuse")).toBe(true);
-      }
+      const attempt = attemptIn(terminal);
       expect(attempt.isTerminal).toBe(true);
       for (const event of ALL_EVENTS) {
         expect(attempt.transition(event)).toBe(false);
         expect(attempt.currentState).toBe(terminal);
       }
+      // An illegal cancel on a terminal attempt records nothing.
       expect(attempt.cancel()).toBe(false);
+      expect(attempt.wasCancelRequested).toBe(false);
     }
   });
 });
@@ -273,21 +232,9 @@ describe("ExecAttempt recorded facts", () => {
     expect(attempt.timedOut).toBe(false);
   });
 
-  test("wasCancelRequested survives the settle, so the audit can still map it", () => {
+  test("transition('cancel') is the single cancel authority and the record survives the settle", () => {
     const attempt = new ExecAttempt({
       id: "jti-2",
-      callerUid: 1000,
-      kind: "exec",
-    });
-    attempt.cancel();
-    expect(attempt.transition("reap")).toBe(true);
-    expect(attempt.currentState).toBe("reaped");
-    expect(attempt.wasCancelRequested).toBe(true);
-  });
-
-  test("transition('cancel') is the single cancel authority, not just cancel()", () => {
-    const attempt = new ExecAttempt({
-      id: "jti-3",
       callerUid: 1000,
       kind: "exec",
     });

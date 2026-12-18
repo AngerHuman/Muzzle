@@ -5,10 +5,14 @@ import { DEFAULT_HOST_STATE_PATH } from "@muzzle/protocol/host-state";
 import { main, parseArgs, USAGE } from "./index";
 import { EXECD_VERSION, normalizeExecdVersion } from "./version";
 
-/** The execd's own SemVer, read from the source of truth — never hardcoded. */
-const FILE_VERSION = normalizeExecdVersion(
-  readFileSync(join(import.meta.dir, "..", "version.txt"), "utf8"),
-);
+/**
+ * The raw version.txt content. The --version expectation is derived from this
+ * file DIRECTLY (one bare SemVer line), independently of
+ * `normalizeExecdVersion` — comparing two outputs of the same normalizer
+ * would pass even if the normalizer itself drifted.
+ */
+const RAW_VERSION_FILE = readFileSync(join(import.meta.dir, "..", "version.txt"), "utf8");
+const EXPECTED_VERSION = RAW_VERSION_FILE.trim();
 
 describe("parseArgs", () => {
   test("defaults to the systemd paths and run mode", () => {
@@ -96,9 +100,15 @@ describe("parseArgs", () => {
   });
 
   test("--version prints exactly the embedded execd SemVer as one line", async () => {
+    // The file carries exactly one bare SemVer line — pinned here without
+    // the DTO normalizer, so a normalizer drift cannot hide behind it.
+    expect(RAW_VERSION_FILE).toBe(`${EXPECTED_VERSION}\n`);
+    expect(EXPECTED_VERSION).toMatch(
+      /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/,
+    );
     // Running from source reads version.txt (a compiled binary gets it
     // inlined by build.sh) — either way one line, no protocol version.
-    expect(EXECD_VERSION).toBe(FILE_VERSION);
+    expect(EXECD_VERSION).toBe(EXPECTED_VERSION);
     const writes: string[] = [];
     const original = process.stdout.write.bind(process.stdout);
     process.stdout.write = ((chunk: unknown) => {
@@ -110,7 +120,7 @@ describe("parseArgs", () => {
     } finally {
       process.stdout.write = original;
     }
-    expect(writes).toEqual([`${FILE_VERSION}\n`]);
+    expect(writes).toEqual([`${EXPECTED_VERSION}\n`]);
   });
 
   test("normalizeExecdVersion validates through the shared SemVer shape", () => {

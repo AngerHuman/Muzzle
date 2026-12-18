@@ -279,7 +279,7 @@ describe("execd UDS server", () => {
     expect(replayed.frame).toMatchObject({ id: 5, ok: false, code: "grant_replayed" });
   });
 
-  test("exec grant gate keeps the exact pre-refactor refusal messages", async () => {
+  test("exec grant gate keeps the exact pre-refactor refusal frames", async () => {
     if (!linux) return;
     const { socketPath, executor } = await start();
     const socket = await open(socketPath);
@@ -288,16 +288,20 @@ describe("execd UDS server", () => {
     // so it answers the envelope message too — the old JS `typeof [] ===
     // "object"` quirk let arrays reach the field check, but no wire caller
     // can rely on that (a JSON array cannot carry payloadB64/sigB64).
+    // The FULL frame is pinned (toEqual): id, ok, code, message, retryable
+    // and the ABSENCE of a details key.
     for (const [index, grant] of [undefined, null, "x", 123, []].entries()) {
       const { frame } = await request(socket, {
         id: 100 + index,
         op: "exec",
         params: grant === undefined ? {} : { grant },
       });
-      expect(frame).toMatchObject({
+      expect(frame).toEqual({
+        id: 100 + index,
         ok: false,
         code: "bad_request",
         message: "`grant` must be an envelope object.",
+        retryable: false,
       });
     }
 
@@ -315,24 +319,79 @@ describe("execd UDS server", () => {
         op: "exec",
         params: { grant },
       });
-      expect(frame).toMatchObject({
+      expect(frame).toEqual({
+        id: 200 + index,
         ok: false,
         code: "bad_request",
         message: "`grant` must carry payloadB64 and sigB64.",
+        retryable: false,
       });
     }
     // None of the refusals reached the executor.
     expect(executor.state.execCalls).toHaveLength(0);
+  });
 
+  test("the grant DTO rebuilds the envelope and strips unknown keys", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
     // Empty-but-stringy fields pass the gate (verifyGrant, not the
     // dispatcher, owns the alphabet/signature verdict). Nested DTO validation
     // rebuilds the envelope from its two declared fields, so an unknown key
     // is stripped — nothing reads it (the kid lives inside the signed
-    // payload).
+    // payload). The stub proves what the executor actually received.
     const envelope = { payloadB64: "", sigB64: "", extra: "stripped" };
     const { frame } = await request(socket, { id: 300, op: "exec", params: { grant: envelope } });
     expect(frame).toMatchObject({ id: 300, ok: true, result: EXEC_RESULT });
+    expect(executor.state.execCalls).toHaveLength(1);
     expect(executor.state.execCalls[0]?.envelope).toEqual({ payloadB64: "", sigB64: "" });
+  });
+
+  test("prepare and cancel param DTOs refuse bad shapes before the executor", async () => {
+    if (!linux) return;
+    const { socketPath, executor } = await start();
+    const socket = await open(socketPath);
+
+    // prepare: a wrong-typed command answers the server boundary message.
+    const badCommand = await request(socket, {
+      id: 400,
+      op: "prepare",
+      params: { command: 123 },
+    });
+    expect(badCommand.frame).toEqual({
+      id: 400,
+      ok: false,
+      code: "bad_request",
+      message: "`command` must be a non-empty string.",
+      retryable: false,
+    });
+    // prepare: a wrong-typed args array item answers the args shape message.
+    const badArgs = await request(socket, {
+      id: 401,
+      op: "prepare",
+      params: { command: "echo", args: [123] },
+    });
+    expect(badArgs.frame).toEqual({
+      id: 401,
+      ok: false,
+      code: "bad_request",
+      message: "`args` must be an array of strings.",
+      retryable: false,
+    });
+    // cancel: a missing jti and an empty jti answer the jti shape message.
+    for (const [index, params] of [{}, { jti: "" }].entries()) {
+      const { frame } = await request(socket, { id: 410 + index, op: "cancel", params });
+      expect(frame).toEqual({
+        id: 410 + index,
+        ok: false,
+        code: "bad_request",
+        message: "`jti` must be a non-empty string.",
+        retryable: false,
+      });
+    }
+    // None of the refusals reached the executor.
+    expect(executor.state.prepareCalls).toHaveLength(0);
+    expect(executor.state.cancelCalls).toHaveLength(0);
   });
 
   test("routes cancel and keeps the peer uid", async () => {
@@ -714,7 +773,7 @@ describe("execd UDS server", () => {
     extra.destroy();
   });
 
-  test("probe and the uid gate follow the swapped snapshot (F07)", async () => {
+  test("probe follows the swapped snapshot (F07)", async () => {
     if (!linux || uid < 1) return;
     const socketPath = tempSocket();
     // The SIGHUP path: the reload swaps the holder's snapshot reference, and
@@ -796,15 +855,32 @@ describe("execd UDS server", () => {
   test("an abort mid-request forgets the connection but lets the work settle", async () => {
     if (!linux) return;
     const socketPath = tempSocket();
-    // A slow executor: the exec frame is still being processed when the
-    // client aborts the connection.
+    // A slow executor with explicit gates: the test proves the exec REALLY
+    // started before the abort, and REALLY completed after it — no sleeps
+    // standing in for either fact.
+    let markExecStarted: () => void = () => {};
+    const execStarted = new Promise<void>((resolve) => {
+      markExecStarted = resolve;
+    });
     let finishExec: (result: ExecdExecResult) => void = () => {};
     const execGate = new Promise<ExecdExecResult>((resolve) => {
       finishExec = resolve;
     });
+    let markExecSettled: () => void = () => {};
+    const execSettled = new Promise<void>((resolve) => {
+      markExecSettled = resolve;
+    });
+    let execCalls = 0;
     const executor: ExecdExecutorPort = {
       prepare: async () => PREPARE_RESULT,
-      exec: () => execGate,
+      exec: () => {
+        execCalls += 1;
+        markExecStarted();
+        return execGate.then((result) => {
+          markExecSettled();
+          return result;
+        });
+      },
       cancel: () => false,
     };
     const server = await startExecdServer(
@@ -823,7 +899,8 @@ describe("execd UDS server", () => {
     socket.write(
       `${JSON.stringify({ id: 1, op: "exec", params: { grant: { payloadB64: "abc", sigB64: "def" } } })}\n`,
     );
-    // The client aborts while the exec is still in flight.
+    // The exec is genuinely in flight before the client aborts.
+    await execStarted;
     socket.destroy();
 
     // The server forgets the dead connection...
@@ -833,7 +910,8 @@ describe("execd UDS server", () => {
     // ...the in-flight work still settles cleanly (the response write to the
     // dead socket is dropped silently, never thrown)...
     finishExec(EXEC_RESULT);
-    await Bun.sleep(20);
+    await execSettled;
+    expect(execCalls).toBe(1);
 
     // ...and the server keeps serving new connections afterwards.
     const fresh = await open(socketPath);

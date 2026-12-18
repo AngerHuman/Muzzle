@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   createHash,
   createPublicKey,
@@ -6,9 +6,6 @@ import {
   generateKeyPairSync,
   type KeyObject,
 } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { HostState } from "@muzzle/protocol/host-state";
 import {
   SUDO_GRANT_DOMAIN_PREFIX,
@@ -115,12 +112,13 @@ function input(
 describe("verifyGrant", () => {
   test("accepts a valid Ed25519 grant and returns the verified claim", () => {
     const keys = makeKeys();
-    const outcome = verifyGrant(input(keys, sign(payload({ kid: keys.kid }), keys.privateKey)));
+    const claim = payload({ kid: keys.kid });
+    const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey)));
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("expected a verified grant");
-    expect(outcome.payload.exclaveId).toBe("ex_test");
-    expect(outcome.payload.hostId).toBe("host_test");
-    expect(outcome.payload.callerUid).toBe(1000);
+    // The complete claim comes back verbatim — the executor trusts exactly
+    // what the Hub signed, field for field.
+    expect(outcome.payload).toEqual(claim);
     // No profile rides the outcome any more: the claim is the whole answer.
     expect("profile" in outcome).toBe(false);
   });
@@ -184,24 +182,37 @@ describe("verifyGrant", () => {
     });
   });
 
-  test("hardens the envelope before decoding", () => {
+  test("hardens the envelope before decoding, with the exact message per failure", () => {
     const keys = makeKeys();
-    const oversize = verifyGrant(
-      input(keys, { payloadB64: "a".repeat(16 * 1024), sigB64: "a".repeat(16 * 1024) }),
-    );
-    expect(oversize.ok).toBe(false);
-    if (oversize.ok) throw new Error("expected refusal");
-    expect(oversize.code).toBe("grant_invalid_signature");
-
-    const badAlphabet = verifyGrant(input(keys, { payloadB64: "not base64url!", sigB64: "abc" }));
-    expect(badAlphabet.ok).toBe(false);
-    if (badAlphabet.ok) throw new Error("expected refusal");
-    expect(badAlphabet.code).toBe("grant_invalid_signature");
-
-    const notJson = verifyGrant(input(keys, { payloadB64: "bm90LWpzb24", sigB64: "abc" }));
-    expect(notJson.ok).toBe(false);
-    if (notJson.ok) throw new Error("expected refusal");
-    expect(notJson.code).toBe("grant_invalid_signature");
+    const cases: Array<{ label: string; envelope: SudoGrantEnvelope; message: string }> = [
+      {
+        label: "oversize",
+        envelope: { payloadB64: "a".repeat(16 * 1024), sigB64: "a".repeat(16 * 1024) },
+        message: "Malformed grant envelope.",
+      },
+      {
+        label: "bad alphabet",
+        envelope: { payloadB64: "not base64url!", sigB64: "abc" },
+        message: "Malformed grant envelope.",
+      },
+      {
+        label: "not JSON",
+        envelope: { payloadB64: "bm90LWpzb24", sigB64: "abc" },
+        message: "Grant payload is not JSON.",
+      },
+      {
+        label: "invalid shape",
+        envelope: { payloadB64: Buffer.from("{}", "utf8").toString("base64url"), sigB64: "abc" },
+        message: "Grant payload has an invalid shape.",
+      },
+    ];
+    for (const c of cases) {
+      const outcome = verifyGrant(input(keys, c.envelope));
+      expect(outcome.ok, c.label).toBe(false);
+      if (outcome.ok) throw new Error("expected refusal");
+      expect(outcome.code, c.label).toBe("grant_invalid_signature");
+      expect(outcome.message, c.label).toBe(c.message);
+    }
   });
 
   test("rejects a jti that is not systemd-unit safe (F10)", () => {
@@ -240,44 +251,59 @@ describe("verifyGrant", () => {
     expect(wrongUid.code).toBe("peer_unauthorized");
   });
 
-  test("rejects a grant that expires before it was issued", () => {
+  test("enforces the freshness window with the exact verdict of each branch", () => {
     const keys = makeKeys();
-    const outcome = verifyGrant(
-      input(
-        keys,
-        sign(payload({ kid: keys.kid, iat: NOW_SEC + 30, exp: NOW_SEC + 10 }), keys.privateKey),
-      ),
-    );
-    expect(outcome.ok).toBe(false);
-    if (outcome.ok) throw new Error("expected refusal");
-    expect(outcome.code).toBe("grant_expired");
-  });
-
-  test("enforces exp, future iat and the host TTL ceiling", () => {
-    const keys = makeKeys();
-    const expired = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, exp: NOW_SEC }), keys.privateKey)),
-    );
-    expect(expired.ok).toBe(false);
-    if (expired.ok) throw new Error("expected refusal");
-    expect(expired.code).toBe("grant_expired");
-
-    const future = verifyGrant(
-      input(keys, sign(payload({ kid: keys.kid, iat: NOW_SEC + 30 }), keys.privateKey)),
-    );
-    expect(future.ok).toBe(false);
-    if (future.ok) throw new Error("expected refusal");
-    expect(future.code).toBe("grant_expired");
-
-    const longTtl = verifyGrant(
-      input(
-        keys,
-        sign(payload({ kid: keys.kid, iat: NOW_SEC, exp: NOW_SEC + 120 }), keys.privateKey),
-      ),
-    );
-    expect(longTtl.ok).toBe(false);
-    if (longTtl.ok) throw new Error("expected refusal");
-    expect(longTtl.code).toBe("grant_expired");
+    // Independent expectations per branch of verify.ts step 4, in check
+    // order: future iat -> expired -> exp <= iat -> TTL ceiling.
+    const cases: Array<{
+      label: string;
+      iat: number;
+      exp: number;
+      message: string;
+      reason: string;
+    }> = [
+      {
+        label: "issued in the future",
+        iat: NOW_SEC + 30,
+        exp: NOW_SEC + 60,
+        message: "Grant is issued in the future.",
+        reason: "iat",
+      },
+      {
+        label: "already expired",
+        iat: NOW_SEC - 10,
+        exp: NOW_SEC,
+        message: "Grant has expired.",
+        reason: "exp",
+      },
+      {
+        // iat inside the allowed clock skew and exp still in the future, but
+        // exp <= iat. The old test missed this branch: its iat was far in the
+        // future, so the future-iat check answered first.
+        label: "expires before it was issued",
+        iat: NOW_SEC + 3,
+        exp: NOW_SEC + 2,
+        message: "Grant expires before it was issued.",
+        reason: "ttl",
+      },
+      {
+        label: "TTL over the host ceiling",
+        iat: NOW_SEC,
+        exp: NOW_SEC + 120,
+        message: "Grant TTL exceeds the host ceiling.",
+        reason: "ttl",
+      },
+    ];
+    for (const c of cases) {
+      const outcome = verifyGrant(
+        input(keys, sign(payload({ kid: keys.kid, iat: c.iat, exp: c.exp }), keys.privateKey)),
+      );
+      expect(outcome.ok, c.label).toBe(false);
+      if (outcome.ok) throw new Error("expected refusal");
+      expect(outcome.code, c.label).toBe("grant_expired");
+      expect(outcome.message, c.label).toBe(c.message);
+      expect(outcome.details, c.label).toEqual({ reason: c.reason });
+    }
   });
 
   test("host.json is the whole authorization: an exclave must be allow-listed", () => {
@@ -348,7 +374,7 @@ describe("verifyGrant", () => {
     }
   });
 
-  test("accepts boundary-valid shapes and ignores unknown extra keys", () => {
+  test("accepts boundary-valid shapes and carries the signed claim verbatim", () => {
     const keys = makeKeys();
     const claim = payload({
       kid: keys.kid,
@@ -365,6 +391,41 @@ describe("verifyGrant", () => {
     claim.extraUnknownKey = "ignored";
     const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey), { callerUid: 1 }));
     expect(outcome.ok).toBe(true);
+    if (!outcome.ok) throw new Error("expected a verified grant");
+    // The unknown key neither breaks verification (forward compatibility: a
+    // newer Hub may add fields) nor gets stripped: the signature covers
+    // payloadB64 byte-for-byte, so the outcome carries the signed claim
+    // verbatim and the executor simply never reads the undeclared field.
+    expect(outcome.payload).toEqual(claim);
+    expect((outcome.payload as unknown as Record<string, unknown>).extraUnknownKey).toBe("ignored");
+  });
+
+  test("finds the pinned key by kid across a rotation window (the second key verifies)", () => {
+    const first = makeKeys();
+    const second = makeKeys();
+    const combined: GrantKeySet = { keys: [...first.keys.keys, ...second.keys.keys] };
+    const verify = (claim: SudoGrantPayload, privateKey: KeyObject) =>
+      verifyGrant({
+        envelope: sign(claim, privateKey),
+        keys: combined,
+        host: hostState(),
+        limits: { maxGrantTtlSec: 60, clockSkewSec: 5 },
+        callerUid: 1000,
+        nowMs: NOW_MS,
+      });
+
+    // A grant signed by the SECOND key must verify against the set: the kid
+    // lookup is a find over the array, not a first-entry shortcut.
+    const secondOutcome = verify(payload({ kid: second.kid }), second.privateKey);
+    expect(secondOutcome.ok).toBe(true);
+    if (!secondOutcome.ok) throw new Error("expected a verified grant");
+    expect(secondOutcome.payload.kid).toBe(second.kid);
+
+    // And the first key still verifies its own grants.
+    const firstOutcome = verify(payload({ kid: first.kid }), first.privateKey);
+    expect(firstOutcome.ok).toBe(true);
+    if (!firstOutcome.ok) throw new Error("expected a verified grant");
+    expect(firstOutcome.payload.kid).toBe(first.kid);
   });
 
   test("the claim's argv and identity are accepted as signed (no local policy)", () => {
@@ -387,25 +448,30 @@ describe("verifyGrant", () => {
 
 // --- cross-package interop ----------------------------------------------------------
 
-const dirs: string[] = [];
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+/**
+ * True when this runtime can generate keys for `alg`. ONLY an unsupported
+ * algorithm skips its interop test — any other setup failure below must fail
+ * the test loudly, never silently pass. ed25519 is always expected to be
+ * supported, so it never skips.
+ */
+function canGenerateKeys(alg: "ed25519" | "ml-dsa-65"): boolean {
+  try {
+    if (alg === "ed25519") generateKeyPairSync("ed25519");
+    else generateKeyPairSync("ml-dsa-65");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 describe("verifyGrant interop with the Hub signer", () => {
   for (const alg of ["ed25519", "ml-dsa-65"] as const) {
-    test(`verifies a grant produced by server/.../signing.ts (${alg})`, () => {
-      const dir = mkdtempSync(join(tmpdir(), "muzzle-verify-interop-"));
-      dirs.push(dir);
-
-      let signer: ReturnType<typeof ensureSudoSigningKeys>;
-      try {
-        signer = ensureSudoSigningKeys({ dbPath: join(dir, "muzzle.db"), sudoSigningAlg: alg });
-      } catch {
-        // Older Node/Bun builds without the PQ primitive: the server's own
-        // signing suite skips the same way.
-        return;
-      }
+    const testWithAlg = canGenerateKeys(alg) ? test : test.skip;
+    testWithAlg(`verifies a grant produced by server/.../signing.ts (${alg})`, () => {
+      // ":memory:" keeps the signer's key store off the filesystem, so the
+      // only way this test fails is a real contract drift — there is no
+      // catch-all here: an ensureSudoSigningKeys failure is a bug, not a skip.
+      const signer = ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: alg });
 
       const key = signer.active;
       const keys: GrantKeySet = {
@@ -432,8 +498,8 @@ describe("verifyGrant interop with the Hub signer", () => {
       });
       expect(outcome.ok).toBe(true);
       if (!outcome.ok) throw new Error("expected the Hub-signed grant to verify");
-      expect(outcome.payload.kid).toBe(key.kid);
-      expect(outcome.payload.alg).toBe(key.alg);
+      // The complete Hub-signed claim comes back verbatim.
+      expect(outcome.payload).toEqual(claim);
     });
   }
 });
