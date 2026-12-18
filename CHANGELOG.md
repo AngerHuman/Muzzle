@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.3.2](https://github.com/AngerHuman/Muzzle/compare/v0.3.1...v0.3.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **update:** isolate update.fetch rate limit and retry rate_limited chunks ([9924475](https://github.com/AngerHuman/Muzzle/commit/99244753b450ccf6030633a17040c940f2d10f6d))
+* **update:** isolate update.fetch rate limit and retry rate_limited chunks ([9d744ad](https://github.com/AngerHuman/Muzzle/commit/9d744adce1213e19596f9f3faba0ca9d58db4506))
+
 ## [0.3.1](https://github.com/AngerHuman/Muzzle/compare/v0.3.0...v0.3.1) (2026-12-17)
 
 
