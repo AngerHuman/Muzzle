@@ -693,8 +693,14 @@ export class Executor {
 
       // Every cheap check passed: the attempt is verified. The hash is the
       // most expensive step, so it runs last — a request that fails any check
-      // above never streams the binary (F03).
-      advance(attempt, "verify");
+      // above never streams the binary (F03). An attempt admitted while the
+      // registry was ALREADY closing starts life cancelling, where `verify`
+      // is an illegal move — and the observation is read-only, so it skips
+      // the transition and settles through the cancelling row below, exactly
+      // like an attempt a shutdown cancelled mid-hash. (The exec pipeline
+      // has the same guarantee from its post-hash checkpoint: no advance is
+      // reachable while cancelling.)
+      if (!attempt.isCancelling) advance(attempt, "verify");
       const binarySha256 = await this.hashForPrepare(execPath);
 
       // Read-only completion: a cancel that landed during the hash does not

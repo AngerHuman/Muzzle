@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_HOST_STATE_PATH, type HostState } from "@muzzle/protocol/host-state";
 import type { GrantKeySet } from "./config";
 import { main, parseArgs, reloadState, USAGE } from "./index";
 import { EXECD_VERSION, normalizeExecdVersion } from "./version";
+
+/** The execd's own SemVer, read from the source of truth — never hardcoded. */
+const FILE_VERSION = readFileSync(join(import.meta.dir, "..", "version.txt"), "utf8").trim();
 
 describe("parseArgs", () => {
   test("defaults to the systemd paths and run mode", () => {
@@ -114,9 +117,9 @@ describe("parseArgs", () => {
   });
 
   test("--version prints exactly the embedded execd SemVer as one line", async () => {
-    // version.txt holds 2.1.0; running from source reads it, a compiled binary
-    // gets it inlined by build.sh — either way one line, no protocol version.
-    expect(EXECD_VERSION).toBe("2.1.0");
+    // Running from source reads version.txt (a compiled binary gets it
+    // inlined by build.sh) — either way one line, no protocol version.
+    expect(EXECD_VERSION).toBe(FILE_VERSION);
     const writes: string[] = [];
     const original = process.stdout.write.bind(process.stdout);
     process.stdout.write = ((chunk: unknown) => {
@@ -128,12 +131,12 @@ describe("parseArgs", () => {
     } finally {
       process.stdout.write = original;
     }
-    expect(writes).toEqual(["2.1.0\n"]);
+    expect(writes).toEqual([`${FILE_VERSION}\n`]);
   });
 
   test("normalizeExecdVersion validates through the shared SemVer shape", () => {
-    expect(normalizeExecdVersion("2.1.0")).toBe("2.1.0");
-    expect(normalizeExecdVersion(" v2.1.0-rc.1\n")).toBe("v2.1.0-rc.1");
+    expect(normalizeExecdVersion("1.2.3")).toBe("1.2.3");
+    expect(normalizeExecdVersion(" v1.2.3-rc.1\n")).toBe("v1.2.3-rc.1");
     expect(normalizeExecdVersion("2.1")).toBe("");
     expect(normalizeExecdVersion(undefined)).toBe("");
   });

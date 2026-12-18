@@ -22,7 +22,11 @@ BUN_BIN="${BUN_BIN:-$(command -v bun 2>/dev/null || echo "${HOME}/.bun/bin/bun")
 # The execd's own SemVer (version.txt next to this script) is embedded into the
 # binary: `src/version.ts` reads the literal `process.env.MUZZLE_EXECD_VERSION`,
 # which `--env=` inlines at compile time, so `muzzle-execd --version` prints it
-# with no repository next to the artifact. The shim is stamped with the SAME
+# with no repository next to the artifact. The value MUST keep the `*` prefix
+# form: bun's `--env` accepts only `inline`, `disable` or a prefix ending in
+# `*`, so an exact-key `--env="MUZZLE_EXECD_VERSION"` fails the build (verified
+# on Bun 1.4.5). Only MUZZLE_EXECD_VERSION is read in the tree today, so the
+# prefix inlines exactly that one key. The shim is stamped with the SAME
 # version — the installer refuses a pair whose versions differ.
 EXECD_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/version.txt")"
 if [ -z "${EXECD_VERSION}" ]; then
@@ -70,6 +74,9 @@ fi
 # fail at exec time on the target host, so the build refuses to produce one):
 #   - the expected arch comes from SHIM_ARCH, else BUILD_TARGET
 #     (bun-linux-x64 -> x86_64, bun-linux-arm64 -> aarch64), else the host;
+#     aliases are normalized (amd64/x64 -> x86_64, arm64 -> aarch64) and any
+#     unrecognized architecture fails the build BEFORE compiling — the ELF
+#     e_machine check below then always runs (no silent skip);
 #   - a target arch different from the host REQUIRES SHIM_CC to name a cross
 #     compiler (e.g. SHIM_CC="aarch64-linux-gnu-gcc -static") — otherwise the
 #     build fails loudly instead of silently producing a host-arch shim;
@@ -103,6 +110,26 @@ if [ "${BUILD_SHIM:-1}" = "1" ]; then
         ;;
     esac
   fi
+
+  # Normalize aliases and pin the expected ELF machine in ONE place: an
+  # unrecognized architecture fails loudly HERE, before compiling, instead of
+  # silently skipping the e_machine verification below (fail-closed — a
+  # wrong-arch or unverifiable shim must never reach the output directory).
+  case "${want_arch}" in
+    x86_64 | amd64 | x64)
+      want_arch=x86_64
+      want_machine=62
+      ;;
+    aarch64 | arm64)
+      want_arch=aarch64
+      want_machine=183
+      ;;
+    *)
+      echo "unknown shim architecture '${want_arch}' (from SHIM_ARCH/BUILD_TARGET);" >&2
+      echo "expected x86_64 (aliases: amd64, x64) or aarch64 (alias: arm64)" >&2
+      exit 1
+      ;;
+  esac
   host="$(host_arch)"
 
   SHIM_CC="${SHIM_CC:-}"
@@ -129,18 +156,13 @@ if [ "${BUILD_SHIM:-1}" = "1" ]; then
   ${SHIM_STRIP:-strip} "${SHIM_TMP}" 2>/dev/null || true
   chmod 0755 "${SHIM_TMP}"
 
-  # ELF e_machine (offset 18, uint16 LE): 62 = x86-64, 183 = AArch64.
-  case "${want_arch}" in
-    x86_64) want_machine=62 ;;
-    aarch64) want_machine=183 ;;
-    *) want_machine="" ;;
-  esac
-  if [ -n "${want_machine}" ]; then
-    machine="$(od -An -tu2 -j18 -N2 "${SHIM_TMP}" | tr -d '[:space:]')"
-    if [ "${machine}" != "${want_machine}" ]; then
-      echo "refusing to publish ${SHIM_OUTFILE}: ELF machine ${machine:-unknown}, expected ${want_machine} (${want_arch})" >&2
-      exit 1
-    fi
+  # ELF e_machine (offset 18, uint16 LE): 62 = x86-64, 183 = AArch64. Always
+  # verified — want_machine is pinned by the arch case above, or the build
+  # already failed there.
+  machine="$(od -An -tu2 -j18 -N2 "${SHIM_TMP}" | tr -d '[:space:]')"
+  if [ "${machine}" != "${want_machine}" ]; then
+    echo "refusing to publish ${SHIM_OUTFILE}: ELF machine ${machine:-unknown}, expected ${want_machine} (${want_arch})" >&2
+    exit 1
   fi
 fi
 

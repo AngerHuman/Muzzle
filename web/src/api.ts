@@ -421,10 +421,14 @@ export function updateExclaveSudo(
 }
 
 /**
- * Mints a single-use execd download token (admin session; TTL 10 minutes).
- * The one-line host setup command carries it as `--token`; the binary itself
- * streams from `GET /api/execd/download?token=…` with an `x-execd-sha256`
- * header the host verifies before installing.
+ * Mints an execd download token (admin session; TTL 10 minutes). The token
+ * carries the executor + shim pair of one resolved release, each half
+ * single-use: the one-line host setup command carries it as `--token`; the
+ * binary streams from `GET /api/execd/download?token=…` (executor half) and,
+ * when the staged binary's `--requires-shim` probe demands it,
+ * `GET /api/execd/download-shim?token=…` (shim half), each with an
+ * `x-execd-sha256` header the host verifies before installing. Releases that
+ * predate the shim asset mint executor-only tokens.
  */
 export function mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse> {
   return request<ExecdDownloadTokenResponse>("/api/execd/download-token", {

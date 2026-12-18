@@ -127,7 +127,7 @@ muzzle-execd /usr/local/sbin/muzzle-execd — unchanged 2.0.0 (installed; no tok
 ```
 
 `muzzle-execd` has its **own** version (`clients/execd/version.txt`, currently
-`2.1.0`; an installed `2.0.0` compares naturally as older than `2.1.0` and is
+`2.2.0`; an installed `2.1.0` compares naturally as older than `2.2.0` and is
 allowed under `*`). There is no protocol-version constant to match anymore.
 A missing binary, a pre-2.0 one (no `--version`), an unparseable version, or a
 version outside `execdVersionAllowed` is **refused** instead of quietly
@@ -147,12 +147,12 @@ just wrote:
 sudo gate posture
   agent account     agent (uid 1001)
   exclave           ex_b9b8d009
-  muzzle-execd      /usr/local/sbin/muzzle-execd (2.1.0)
+  muzzle-execd      /usr/local/sbin/muzzle-execd (2.2.0)
   service           muzzle-execd reloaded (SIGHUP: host.json + grant-keys.json)
   socket            /run/muzzle/exec.sock
   host.json         host host_0194f0c0-… · uids [1001] · exclaves [ex_b9b8d009]
   grant keys        1 key(s): a1b2c3d4e5f60708
-  probe             v2.1.0 · hostId host_0194f0c0-…
+  probe             v2.2.0 · hostId host_0194f0c0-…
 ```
 
 `probe` is a live reachability check, and it runs **as the agent uid** — the
@@ -305,13 +305,13 @@ the array carries `[old, new]` and `probe` reports both as `pinnedGrantKids`.
 `muzzle-execd` with no command runs the daemon — that is what the unit does;
 everything else is a read-mostly operator command. Usage: `muzzle-execd --help`.
 
-| Command                                      | What it does                                                                                              |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `muzzle-execd` (or `muzzle-execd run`)       | run the executor (the unit's `ExecStart`)                                                                 |
-| `muzzle-execd --version`                     | print the execd's own SemVer (`clients/execd/version.txt`, e.g. `2.1.0`) — exactly one line               |
-| `muzzle-execd status`                        | diagnose the host, read-only — see below                                                                  |
-| `muzzle-execd keys set <path>`               | validate `<path>`, install it as `--keys` atomically, `SIGHUP` the daemon                                 |
-| `muzzle-execd uninstall [--purge] [--force]` | `disable --now`, remove the unit + binary; `--purge` also drops `/etc/muzzle` and `/var/lib/muzzle-execd` |
+| Command                                      | What it does                                                                                                     |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `muzzle-execd` (or `muzzle-execd run`)       | run the executor (the unit's `ExecStart`)                                                                        |
+| `muzzle-execd --version`                     | print the execd's own SemVer (`clients/execd/version.txt`, e.g. `2.2.0`) — exactly one line                      |
+| `muzzle-execd status`                        | diagnose the host, read-only — see below                                                                         |
+| `muzzle-execd keys set <path>`               | validate `<path>`, install it as `--keys` atomically, `SIGHUP` the daemon                                        |
+| `muzzle-execd uninstall [--purge] [--force]` | `disable --now`, remove the unit + binary + shim; `--purge` also drops `/etc/muzzle` and `/var/lib/muzzle-execd` |
 
 `keys set` reads `<path>` under the daemon's own root-owned-file rule, so the
 source must already be root-owned and not group/world-writable. Copy it into
@@ -324,13 +324,14 @@ sudo muzzle-execd keys set /etc/muzzle/grant-keys.next
 
 Flags (accepted by every command):
 
-| Flag                 | Default                           | Meaning                                   |
-| -------------------- | --------------------------------- | ----------------------------------------- |
-| `--host <path>`      | `/var/lib/muzzle-execd/host.json` | `host.json`                               |
-| `--keys <path>`      | `/etc/muzzle/grant-keys.json`     | `grant-keys.json` (the `keys set` target) |
-| `--socket <path>`    | `/run/muzzle/exec.sock`           | UDS path                                  |
-| `--socket-group <g>` | `muzzle-sudo`                     | group chowned onto the socket (`0660`)    |
-| `--jti <path>`       | `/var/lib/muzzle-execd/jti.db`    | replay ledger                             |
+| Flag                 | Default                             | Meaning                                                                      |
+| -------------------- | ----------------------------------- | ---------------------------------------------------------------------------- |
+| `--host <path>`      | `/var/lib/muzzle-execd/host.json`   | `host.json`                                                                  |
+| `--keys <path>`      | `/etc/muzzle/grant-keys.json`       | `grant-keys.json` (the `keys set` target)                                    |
+| `--socket <path>`    | `/run/muzzle/exec.sock`             | UDS path                                                                     |
+| `--socket-group <g>` | `muzzle-sudo`                       | group chowned onto the socket (`0660`)                                       |
+| `--jti <path>`       | `/var/lib/muzzle-execd/jti.db`      | replay ledger                                                                |
+| `--shim <path>`      | `/usr/local/sbin/muzzle-execd-shim` | the fd-exec shim (required when the build's `--requires-shim` probe says so) |
 
 Any unknown flag or subcommand exits `2` with the usage text: a typo in a unit
 file must never start the executor on defaults.
@@ -408,7 +409,8 @@ sudo /usr/local/sbin/muzzle-execd uninstall --purge    # remove them too
 
 It warns first that stopping the daemon kills a command that is running right
 now, then `systemctl disable --now muzzle-execd`, removes the unit, runs
-`systemctl daemon-reload`, removes `/usr/local/sbin/muzzle-execd`. A failed
+`systemctl daemon-reload`, removes `/usr/local/sbin/muzzle-execd` and the
+fd-exec shim `/usr/local/sbin/muzzle-execd-shim`. A failed
 `disable` is a warning and the file removal continues (a broken host must still
 be cleanable); a failed `daemon-reload` is an error (exit `1`).
 
@@ -572,11 +574,13 @@ values. Refusals (including `SO_PEERCRED` drops) are audited too.
   `muzzle-execd --host … --keys … --socket …` (`e2e/helpers/execd.ts`).
 - `bun run smoke:execd-root` — the `sudo`-driven smoke harness
   (`scripts/smoke-execd-root.sh` + `scripts/smoke-execd-client.ts`). It writes a
-  throwaway `host.json`/`grant-keys.json`, starts
-  `muzzle-execd --host … --keys … --socket … --socket-group … --jti …`, and runs
-  the client as the unprivileged `SMOKE_USER`. Set `SMOKE_USER` to a non-root
-  login and `EXECD_BIN` to a built binary (or let the script build
-  `dist/muzzle-execd`).
+  throwaway `host.json`/`grant-keys.json`, stages the fd-exec shim in a
+  root-owned directory under a safe parent (the daemon refuses a shim on a
+  user-writable path chain, so `/tmp` cannot hold it), starts
+  `muzzle-execd --host … --keys … --socket … --socket-group … --jti … --shim …`,
+  and runs the client as the unprivileged `SMOKE_USER`. Set `SMOKE_USER` to a
+  non-root login and `EXECD_BIN`/`EXECD_SHIM` to built binaries (or let the
+  script build `dist/muzzle-execd` + `dist/muzzle-execd-shim`).
 
 ## Uninstall
 
@@ -584,8 +588,9 @@ values. Refusals (including `SO_PEERCRED` drops) are audited too.
 sudo /usr/local/sbin/muzzle-execd uninstall [--purge] [--force]
 ```
 
-See the CLI section above. After it: the unit and `/usr/local/sbin/muzzle-execd`
-are gone, the socket disappears with the service, and each exclave's
+See the CLI section above. After it: the unit, `/usr/local/sbin/muzzle-execd`
+and the fd-exec shim `/usr/local/sbin/muzzle-execd-shim` are gone, the socket
+disappears with the service, and each exclave's
 `muzzle-mcp` reports `sudo_unavailable` (secrets keep working). `/etc/muzzle`
 and `/var/lib/muzzle-execd` survive unless `--purge`; keeping them is the safe
 default, because `host.json` carries the `hostId` every future grant must be

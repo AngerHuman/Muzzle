@@ -1775,6 +1775,49 @@ describe("ExecAttempt lifecycle races", () => {
     expect(prepared.execPath).toBe(target.execPath);
     expect(harness.executor.inFlight).toBe(0);
   });
+
+  testWithBinary("a prepare admitted while the registry is closing settles legally", async () => {
+    const target = requireTarget(echoTarget, "echo binary");
+    const harness = setup();
+    // Shutdown first: the registry is closing, so this admission starts life
+    // ALREADY cancelling — pre-fix the pipeline crashed with an illegal
+    // `verify` transition out of cancelling (internal_error).
+    const closing = harness.executor.shutdown();
+    const prepared = await harness.executor.prepare({ command: target.command }, CALLER_UID);
+    await closing;
+    // The observation is read-only: it completes like an in-flight prepare a
+    // shutdown interrupted, through the legal cancelling -> reap row.
+    expect(prepared.execPath).toBe(target.execPath);
+    expect(prepared.binarySha256).toBe(sha256Of(target.execPath));
+    expect(harness.executor.inFlight).toBe(0);
+  });
+
+  testWithBinary(
+    "an exec admitted while the registry is closing settles without spawning",
+    async () => {
+      const target = requireTarget(echoTarget, "echo binary");
+      const spawn = { calls: 0 };
+      const harness = setup({ seams: { spawn: countingSpawn(spawn) } });
+      const claim = grantPayload(harness.keys, {
+        execPath: target.execPath,
+        binarySha256: sha256Of(target.execPath),
+        argv: ["hi"],
+      });
+      const envelope = signGrant(claim, harness.keys.privateKey);
+
+      const closing = harness.executor.shutdown();
+      const result = await harness.executor.exec(envelope, CALLER);
+      await closing;
+      // The post-hash checkpoint settles the already-cancelling attempt through
+      // the legal cancelling -> reap row: no spawn, no jti spent, no illegal
+      // transition (the exec pipeline's checkpoint precedes every advance).
+      expect(spawn.calls).toBe(0);
+      expect(result.signal).toBe("SIGTERM");
+      expect(result.exitCode).toBeNull();
+      expect(harness.jti.claim(claim.jti, claim.exp, Date.now()).ok).toBe(true);
+      expect(harness.executor.inFlight).toBe(0);
+    },
+  );
 });
 
 describe("fd-exec fail-closed gate", () => {

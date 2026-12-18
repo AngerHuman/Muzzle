@@ -24,9 +24,9 @@ import {
   type ValidatorClass,
 } from "@muzzle/validator";
 import type { AuditSink } from "./audit";
+import { RunnerError } from "./errors";
 import type { HostSnapshot } from "./host-snapshot";
 import { type PeerCred, peerCredSupported, readSocketPeerCred } from "./peercred";
-import { RunnerError } from "./runner";
 import { EXECD_VERSION } from "./version";
 
 /** Per-connection in-flight cap: a pipelining client cannot exhaust root's heap. */

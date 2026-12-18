@@ -98,13 +98,15 @@ Usage: sudo ./muzzle-mcp --sudo-gate (--allow-uid <uid> | --agent-user <name>) [
 
   --allow-uid <uid>       admit this existing uid (the Console prefills it)
   --agent-user <name>     admit this existing account instead of a uid
-  --token <token>         Console download token (fetches muzzle-execd)
+  --token <token>         Console download token (fetches muzzle-execd, plus the
+                          shim when the binary's --requires-shim probe demands it;
+                          each half is single-use per token)
   --token-file <path>     read the token from a file (keeps it out of the shell history)
   --execd-file <path>     offline fallback: install this muzzle-execd binary
   --execd-sha256 <hex>    with --execd-file: require this sha256 of the file
   --shim-file <path>      the fd-exec shim (muzzle-execd-shim) to install with it;
-                          required whenever a new executor is installed — the daemon
-                          fails closed without it
+                          required only when the executor's --requires-shim probe
+                          says so — legacy pre-shim executors install alone
   --shim-sha256 <hex>     with --shim-file: require this sha256 of the file
   --grant-keys-file <p>   offline fallback: install this grant-keys.json
   --force-downgrade       allow installing an older muzzle-execd than the installed one
@@ -177,7 +179,7 @@ export interface SudoGateOptions {
   execdFile: string | null;
   /** Optional sha256 pin for `--execd-file` (the token path carries x-execd-sha256). */
   execdSha256: string | null;
-  /** The fd-exec shim binary to install alongside the executor (required). */
+  /** The fd-exec shim binary to install alongside the executor (only when the executor's --requires-shim probe demands it). */
   shimFile: string | null;
   /** Optional sha256 pin for `--shim-file`. */
   shimSha256: string | null;
@@ -471,17 +473,39 @@ interface ExecdInstall {
 
 /**
  * Answers whether an executor binary requires the fd-exec shim, by asking the
- * binary itself: `--requires-shim` prints "true" (exit 0) on builds that exec
- * payloads through the shim. Builds predating the shim do not know the flag
- * and exit non-zero with a usage error — those are legacy executors that
- * never needed a shim. Any inconclusive answer reads as "not required": the
- * failure direction is safe, because a shim-requiring daemon installed
- * without its shim fails closed at exec time with a clear `shim_missing`
- * error rather than running anything unchecked.
+ * binary itself. Exactly three answers exist, and anything else is REFUSED:
+ *
+ * - exit 0 printing `true` — a shim-requiring build (every build from the
+ *   fd-exec tree);
+ * - the explicit legacy signature — exit 2 with `unknown argument:
+ *   --requires-shim`, the old CLI parser rejecting a flag it does not know —
+ *   a pre-shim build that never needed a shim;
+ * - ANY other result (a crash, a wrong exit code, unexpected output) throws:
+ *   a broken new binary must not be misclassified as legacy and installed
+ *   without its shim. The install aborts with a clear error before anything
+ *   is renamed — fail-closed, not fail-open.
  */
 function executorRequiresShim(exec: ExecFn, binaryPath: string): boolean {
   const result = exec([binaryPath, "--requires-shim"]);
-  return result.status === 0 && result.stdout.trim() === "true";
+  if (result.status === 0 && result.stdout.trim() === "true") return true;
+  if (isLegacyRequiresShimProbe(result)) return false;
+  const seen = (result.stderr.trim() || result.stdout.trim() || "no output").slice(0, 200);
+  throw new Error(
+    `cannot determine whether ${binaryPath} requires the fd-exec shim: ` +
+      `--requires-shim exited ${result.status} with unexpected output (${seen}); ` +
+      "refusing to install an executor whose shim requirement is unknown " +
+      '(expected exit 0 printing "true", or the legacy exit-2 unknown-flag answer)',
+  );
+}
+
+/**
+ * The explicit pre-shim signature: the legacy CLI parser rejecting the new
+ * flag (exit 2, `unknown argument: --requires-shim` on stderr). Only this
+ * shape reads as legacy — any other failure is a broken binary, not a legacy
+ * one, and must not silently install without a shim.
+ */
+function isLegacyRequiresShimProbe(result: ExecResult): boolean {
+  return result.status === 2 && result.stderr.includes("unknown argument: --requires-shim");
 }
 
 /**

@@ -99,8 +99,9 @@ function homeBinary(paths: SudoGatePaths): string {
 
 /**
  * Writes a shim artifact file into the fixture tree and returns its path, so
- * an install test can pass `--shim-file <path>` (the shim has no token
- * download; it always comes from a local file built by clients/execd/build.sh).
+ * an install test can pass `--shim-file <path>` (the offline shim source; the
+ * token path downloads the shim half from the Hub when the executor's probe
+ * requires it).
  */
 function shimSource(paths: SudoGatePaths, bytes = "shim-from-file\n"): string {
   const source = join(paths.configDir, "muzzle-execd-shim.download");
@@ -138,6 +139,12 @@ function fakeExec(
      * Default false — fakes answer "true" like a current-build daemon.
      */
     legacyExecutor?: boolean;
+    /**
+     * Return this verbatim for `--requires-shim` (takes precedence over
+     * legacyExecutor): simulates a broken binary whose probe answer is
+     * neither "true" nor the legacy unknown-flag signature.
+     */
+    requiresShimProbe?: ExecResult;
   } = {},
 ): ExecFn {
   const calls: string[][] = [];
@@ -149,6 +156,7 @@ function fakeExec(
       return { status: 0, stdout: `${version}\n`, stderr: "" };
     }
     if (argv[1] === "--requires-shim") {
+      if (options.requiresShimProbe !== undefined) return options.requiresShimProbe;
       return options.legacyExecutor === true
         ? { status: 2, stdout: "", stderr: "unknown argument: --requires-shim" }
         : { status: 0, stdout: "true\n", stderr: "" };
@@ -1449,6 +1457,66 @@ describe("the fd-exec shim pair", () => {
     expect(lines.join("\n")).toContain("not required by the installed muzzle-execd");
     expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
     expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test("a broken --requires-shim probe refuses the install (fail-closed, not legacy)", async () => {
+    // A new binary that crashes on the probe must NOT be misclassified as
+    // legacy and installed without its shim: only the explicit exit-2
+    // unknown-flag signature reads as legacy.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({ requiresShimProbe: { status: 1, stdout: "", stderr: "boom" } }),
+      fetch: fakeFetch().fetch,
+    });
+
+    expect(code).toBe(1);
+    const summary = lines.join("\n");
+    expect(summary).toContain("cannot determine whether");
+    expect(summary).toContain("requires the fd-exec shim");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test('an unexpected probe output (exit 0 without "true") also refuses the install', async () => {
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({ requiresShimProbe: { status: 0, stdout: "yes\n", stderr: "" } }),
+      fetch: fakeFetch().fetch,
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("cannot determine whether");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+    expect(existsSync(paths.execdShim)).toBe(false);
+  });
+
+  test("a broken probe on a no-source re-run refuses instead of keeping the pair blind", async () => {
+    // verifyInstalledPair probes the INSTALLED binary; an inconclusive answer
+    // must refuse the re-run, not silently keep an unverified pair.
+    const { paths, target } = installedFixture();
+    const lines: string[] = [];
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      ...baseDeps(paths, target, lines),
+      exec: fakeExec({ requiresShimProbe: { status: 127, stdout: "", stderr: "" } }),
+      fetch: fakeFetch().fetch,
+      exists: () => true,
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("cannot determine whether");
   });
 
   test("refuses a shim whose version does not match the executor", async () => {

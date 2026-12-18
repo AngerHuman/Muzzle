@@ -6,7 +6,9 @@ import {
   lstatSync,
   openSync,
   type Stats,
+  statSync,
 } from "node:fs";
+import { dirname } from "node:path";
 import { RunnerError } from "./errors";
 
 /**
@@ -137,12 +139,19 @@ export function closePinnedBinary(pinned: PinnedBinary): void {
  * files carry, because a writable or user-owned shim would let a non-root
  * user choose what root execs).
  *
- * `enforceOwnership` relaxes ONLY the root-ownership check, for unit tests
- * running as a non-root user (the same switch `config.ts` carries for its
- * files); the type, write-bit and executable rules always apply. Production
- * never relaxes it. Errors are `exec_failed` with a `reason` the operator can
- * act on, raised BEFORE the jti is claimed so the grant stays valid for a
- * retry once the shim is installed.
+ * With ownership enforced, the shim's PATH CHAIN carries the same rule the
+ * payload binary carries (runner.ts `assertRootOwnedPathChain`): every
+ * ancestor directory from `dirname(shimPath)` up to `/` must be root-owned
+ * and free of the group/world write bits. The shim is exec'd by path — it is
+ * the pin mechanism itself, so it cannot ride a descriptor — and a
+ * user-writable ancestor could swap it between this check and the spawn.
+ *
+ * `enforceOwnership` relaxes ONLY the root-ownership checks (the file's and
+ * the chain's), for unit tests running as a non-root user (the same switch
+ * `config.ts` carries for its files); the type, write-bit and executable
+ * rules always apply. Production never relaxes it. Errors are `exec_failed`
+ * with a `reason` the operator can act on, raised BEFORE the jti is claimed
+ * so the grant stays valid for a retry once the shim is installed.
  */
 export function assertShimUsable(shimPath: string, enforceOwnership: boolean): void {
   let stats: Stats;
@@ -187,6 +196,35 @@ export function assertShimUsable(shimPath: string, enforceOwnership: boolean): v
       reason: "shim_unsafe",
       shimPath,
     });
+  }
+  if (enforceOwnership) {
+    // The path-chain rule (see the module comment): walked with `statSync`
+    // (never `lstat`), so every component is resolved — the same walk
+    // `assertRootOwnedPathChain` performs for the payload binary.
+    let directory = dirname(shimPath);
+    for (;;) {
+      let dirStats: Stats;
+      try {
+        dirStats = statSync(directory);
+      } catch {
+        throw new RunnerError(
+          "exec_failed",
+          `the fd-exec shim path ${directory} cannot be stat'd.`,
+          { reason: "shim_unsafe", shimPath },
+        );
+      }
+      if (!dirStats.isDirectory() || dirStats.uid !== 0 || (dirStats.mode & 0o022) !== 0) {
+        throw new RunnerError(
+          "exec_failed",
+          `the fd-exec shim at ${shimPath} stands on a path that is not root-owned and ` +
+            `non-writable (${directory}); install it under a root-owned directory such as ` +
+            "/usr/local/sbin.",
+          { reason: "shim_unsafe", shimPath },
+        );
+      }
+      if (directory === "/") break;
+      directory = dirname(directory);
+    }
   }
 }
 

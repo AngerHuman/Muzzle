@@ -10,6 +10,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -103,10 +104,6 @@ function config(overrides: Partial<ExecdRuntimeConfig> = {}): ExecdRuntimeConfig
     // PGID-mode tests opt out of the root scope requirement; the scope test
     // below opts back in explicitly.
     requireSystemdScopeForRoot: false,
-    // The shim built by the test helper is owned by the running user — root
-    // here — so the production ownership rule (enforceShimOwnership default)
-    // applies unrelaxed.
-    shimPath: testShimPath(),
     ...overrides,
   };
 }
@@ -161,13 +158,22 @@ function setup(
   options: { configOverrides?: Partial<ExecdRuntimeConfig>; seams?: { spawn?: ExecdSpawnFn } } = {},
 ): Harness {
   const dir = tempDir();
+  // Stage the shim inside the test tree: the production path-chain rule
+  // (fdexec.ts assertShimUsable, enforcement on) refuses a shim under /tmp,
+  // where the shared test shim lives — every ancestor up to / must be
+  // root-owned and non-writable, which tempDir()'s root-owned parent
+  // guarantees. The shim is root-owned here, so the production ownership
+  // rule (enforceShimOwnership default) applies unrelaxed.
+  const shimPath = join(dir, "muzzle-execd-shim");
+  copyFileSync(testShimPath(), shimPath);
+  chmodSync(shimPath, 0o755);
   const keys = makeKeys();
   const auditLines: string[] = [];
   const audit = createAuditSink((line) => auditLines.push(line));
   const jti = JtiStore.open(join(dir, "jti.db"));
   stores.push(jti);
   const holder = new HostSnapshotHolder(
-    createHostSnapshot(config(options.configOverrides), hostState(), keys.keys),
+    createHostSnapshot(config({ shimPath, ...options.configOverrides }), hostState(), keys.keys),
   );
   const executor = new Executor({ snapshot: () => holder.get(), jti, audit }, options.seams ?? {});
   executors.push(executor);
@@ -415,6 +421,39 @@ describe("fd-exec as root: full pipeline", () => {
     );
     expect(error.details).toMatchObject({ reason: "shim_unsafe" });
   });
+
+  testAsRoot(
+    "a root-owned shim under a world-writable ancestor is refused (path-chain rule)",
+    async () => {
+      // The shim itself is root-owned, clean and executable — but one ancestor
+      // directory is world-writable, so it could be swapped between the check
+      // and the spawn. The chain rule refuses it (fdexec.ts assertShimUsable).
+      const dir = tempDir();
+      const payload = compilePrinter(dir, "payload-badchain", "SHOULD-NOT-RUN");
+      const writableDir = join(dir, "writable");
+      mkdirSync(writableDir);
+      chmodSync(writableDir, 0o777);
+      const badChainShim = join(writableDir, "muzzle-execd-shim");
+      copyFileSync(testShimPath(), badChainShim);
+      chmodSync(badChainShim, 0o755);
+      const harness = setup({
+        configOverrides: { useSystemdScope: false, shimPath: badChainShim },
+      });
+      const claim = grantPayload(harness.keys, {
+        execPath: payload,
+        binarySha256: sha256Of(payload),
+      });
+
+      const error = await expectRunnerError(
+        harness.executor.exec(signGrant(claim, harness.keys.privateKey), CALLER),
+        "exec_failed",
+      );
+      expect(error.details).toMatchObject({ reason: "shim_unsafe" });
+      expect(error.message).toContain("not root-owned and non-writable");
+      // Refused before the jti is spent: the grant stays valid for a retry.
+      expect(harness.jti.claim(claim.jti, claim.exp, Date.now()).ok).toBe(true);
+    },
+  );
 
   testAsRoot("cancel through the shim still kills the tree", async () => {
     const dir = tempDir();
