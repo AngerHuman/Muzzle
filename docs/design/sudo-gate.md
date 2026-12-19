@@ -174,6 +174,51 @@ eventWindow: 0`), `EVENT` is a nudge only and Hub SQLite is the single source
 of truth; after a reconnect the client polls `OP sudo.status { requestId }` and
 receives the same signed grant if it has not expired.
 
+### 2.1. The installer's secret-free download (mTLS one-shot mint)
+
+`sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>` carries **no token**. The
+installer mints its own single-use download token over the build-time-embedded
+mTLS credentials:
+
+1. **Bootstrap first (locked decision).** The operator may enable «Allow sudo»
+   on an active, non-revoked **Linux-target** exclave BEFORE `muzzle-execd` is
+   installed or the posture is elevatable — `updateExclaveSudoPolicy` refuses
+   only a revoked exclave, a non-Linux build target, or an attested non-Linux
+   posture (`unsupported_target`). Grants stay fail-closed independently:
+   `evaluateSudoGate` still demands an elevatable posture and an allowed execd
+   version on every `sudo.request`, so an enabled-but-not-installed gate mints
+   nothing.
+2. **Ephemeral pre-HELLO op.** The installer opens one mTLS connection to the
+   Hub's exclave TCP port (same port, same pinned server certificates, same
+   ML-DSA sigalgs as the agent channel) and sends a single `OP
+   sudo.execdDownloadToken` as the **first frame** — no HELLO, no ATTEST. The
+   tunnel kernel (`packages/tunnel/src/hub.ts`, `HubServerOptions.ephemeralOps`)
+   dispatches whitelisted methods through `HubOpsPort.onEphemeralOp` **without
+   `admit()`**: no session id, no session row, no slot, no 4409 arbitration,
+   so the mint never conflicts with a live agent tunnel. Any other pre-HELLO op
+   keeps the `1002 phase_violation` close; a second frame is never read; the
+   connection closes `1000` once the single answer frame is sent. Peer
+   authentication still happens up front in `resolvePeer` (unknown certificate
+   → 4401, revoked → 4403), so only a known exclave reaches the handler.
+3. **Hub authz.** `handleSudoExecdDownloadToken` answers only for an existing,
+   non-revoked exclave with `sudo_enabled = 1`; the target defaults to the
+   exclave's own build target and a mismatch is `bad_request /
+   target_mismatch`; a non-execd target is `sudo_unavailable /
+   unsupported_target`. The minted token is bound to `(exclaveId, target)`,
+   single-use, 10-minute TTL; the structured audit line never carries it.
+4. **Token-free delivery.** The result's `url` is the token-free
+   `/api/execd/download`; the token rides **only** the `Authorization: Bearer`
+   header of the download and of `GET /api/sudo/signing-keys` (which validates
+   without consuming, so one token serves keys-then-binary). A `?token=` query
+   is ignored, not honored. Defense in depth: `ExecdDistribution` re-checks
+   `isExclaveAllowed` (active + sudo-enabled) at validate/consume time, so a
+   token minted before a revoke/disable dies afterwards.
+5. **Client discipline.** `--token`/`--token-file` are refused with an
+   actionable message; the mint is lazy (a run needing no network never opens a
+   connection) and happens at most once per run; a log redactor scrubs
+   `exd_…` tokens as defense in depth; every mint failure names the
+   `--execd-file` offline fallback.
+
 ---
 
 ## 3. Signed grant payload

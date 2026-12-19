@@ -133,6 +133,16 @@ export interface HubOpsPort {
   onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
   onEventAck?(exclaveId: ExclaveId, ack: EventAck): void;
   onDrainAck?(exclaveId: ExclaveId, ack: DrainAck): void;
+  /**
+   * One whitelisted op on a connection that never handshaked: the peer's
+   * certificate was already resolved by `resolvePeer` (unknown/revoked are
+   * rejected before the tunnel exists), but no HELLO ran, so there is no
+   * session id, no slot and no session row. The host answers exactly one
+   * Result/ErrorMessage frame on the tunnel and the kernel then closes it
+   * cleanly. Only methods listed in `HubServerOptions.ephemeralOps` ever
+   * arrive here.
+   */
+  onEphemeralOp?(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
 }
 
 /**
@@ -186,6 +196,16 @@ export interface HubServerOptions extends TunnelTimingOptions {
    * Default `max(16, maxInflight * 4)`, where `maxInflight` is the welcome value.
    */
   maxQueuedOps?: number;
+  /**
+   * Op methods allowed as the FIRST frame of a connection, before any HELLO:
+   * a single ephemeral op is dispatched through `HubOpsPort.onEphemeralOp`
+   * without admission (no session slot, no session row, no 4409 arbitration)
+   * and the connection closes cleanly once its one answer frame is sent.
+   * Peer authentication still happens up front in `auth.resolvePeer`, so only
+   * a known, non-revoked certificate can use this path. Default `[]` — every
+   * pre-HELLO op is a phase violation, exactly as before.
+   */
+  ephemeralOps?: readonly string[];
   writer?: WriterOptions;
 }
 
@@ -257,6 +277,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
   const slotPolicy = options.slotPolicy ?? "evict-old";
   const rejectRetryAfterMs = options.rejectRetryAfterMs ?? DEFAULT_REJECT_RETRY_AFTER_MS;
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  const ephemeralOps = options.ephemeralOps ?? [];
 
   let binding: { close(): Promise<void> } | null = null;
   let listenPromise: Promise<void> | null = null;
@@ -657,8 +678,41 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.OP: {
-          // Ready/draining only: an op before admission is a phase violation.
           if (phaseState.phase === "handshaking") {
+            // The ephemeral path: a whitelisted method as the very first
+            // frame (no HELLO answered yet) is dispatched exactly once,
+            // outside the session slot, and the connection closes cleanly
+            // once its single answer frame is sent. Any other pre-HELLO op
+            // keeps the phase-violation close below.
+            if (!welcomeSent && ephemeralOps.includes(msg.method)) {
+              const onEphemeralOp = ops.onEphemeralOp;
+              if (onEphemeralOp === undefined) {
+                // Host misconfiguration: the method is whitelisted but the
+                // ops port cannot serve it.
+                tunnel.close(1011, "ephemeral op unsupported", { hard: true });
+                break readLoop;
+              }
+              // The handshake deadline no longer applies: the connection has
+              // a purpose now, and the op itself (an artifact resolution can
+              // fetch ~90 MiB) may outlive it. The kernel's dead window stays
+              // the backstop for a peer that never reads the answer.
+              clearTimeout(handshakeTimer);
+              void Promise.resolve()
+                .then(() => onEphemeralOp(exclaveId, tunnel, msg))
+                .catch(() => {
+                  tunnel.close(1011, "port failure", { hard: true });
+                })
+                .finally(() => {
+                  // One op, one answer, then a clean close. A tunnel the port
+                  // already closed (or that died mid-op) needs no second close.
+                  if (tunnel.state === "open") {
+                    tunnel.close(1000, "ephemeral op complete");
+                  }
+                });
+              break readLoop;
+            }
+            // Ready/draining only: any other op before admission is a phase
+            // violation.
             closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execdSystemdUnit } from "@muzzle/protocol/daemon-unit";
 import { compareSemVer, parseSemVer } from "@muzzle/protocol/execd";
+import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import type { Config } from "../config";
 import {
   type ExecFn,
@@ -111,6 +112,10 @@ function sha256(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** The fake execd binary every download test serves, and its digest. */
+const FAKE_EXECD_BYTES = new TextEncoder().encode("#!/bin/sh\necho execd\n");
+const FAKE_EXECD_SHA256 = sha256(FAKE_EXECD_BYTES);
+
 /** A fake `exec` that answers `--version`, systemctl and the group commands. */
 function fakeExec(
   options: { versions?: Record<string, string>; defaultVersion?: string; active?: boolean } = {},
@@ -139,7 +144,7 @@ function callsOf(exec: ExecFn): string[][] {
   return (exec as unknown as { calls: string[][] }).calls ?? [];
 }
 
-/** The download + signing-keys seam; records every URL it was asked for. */
+/** The download + signing-keys seam; records every URL and Authorization header. */
 function fakeFetch(
   options: {
     execdVersion?: string;
@@ -148,11 +153,12 @@ function fakeFetch(
     grantKeysJson?: string;
     keysStatus?: number;
   } = {},
-): { fetch: FetchFn; urls: string[] } {
+): { fetch: FetchFn; urls: string[]; authorizations: Array<string | undefined> } {
   const urls: string[] = [];
-  const execdBytes = new TextEncoder().encode("#!/bin/sh\necho execd\n");
-  const fetchFn: FetchFn = async (url) => {
+  const authorizations: Array<string | undefined> = [];
+  const fetchFn: FetchFn = async (url, init) => {
     urls.push(url);
+    authorizations.push(init?.authorization);
     if (url.includes("/api/execd/download")) {
       const status = options.status ?? 200;
       return {
@@ -160,10 +166,10 @@ function fakeFetch(
         header: (name) =>
           name.toLowerCase() === "x-execd-sha256"
             ? options.headerSha256 === undefined
-              ? sha256(execdBytes)
+              ? FAKE_EXECD_SHA256
               : options.headerSha256
             : null,
-        bytes: async () => execdBytes,
+        bytes: async () => FAKE_EXECD_BYTES,
       };
     }
     const keysBody = new TextEncoder().encode(
@@ -182,7 +188,38 @@ function fakeFetch(
       bytes: async () => keysBody,
     };
   };
-  return { fetch: fetchFn, urls };
+  return { fetch: fetchFn, urls, authorizations };
+}
+
+/** The well-formed token the fake mint returns. */
+const MINTED_TOKEN = `exd_${"a".repeat(64)}`;
+
+/**
+ * The mTLS mint seam: one fixed well-formed token, counting the calls. A run
+ * that needs no network must never call it; a run that fetches keys and the
+ * binary must call it exactly once (one token serves both). The promised
+ * sha256 defaults to the digest of the bytes `fakeFetch` serves, so the
+ * mint-vs-header cross-check passes unless a test overrides it.
+ */
+function fakeMint(options: { token?: string; sha256?: string } = {}): {
+  mintDownloadToken: (config: Config) => Promise<SudoExecdDownloadTokenResult>;
+  calls: () => number;
+} {
+  let count = 0;
+  return {
+    mintDownloadToken: async () => {
+      count += 1;
+      return {
+        token: options.token ?? MINTED_TOKEN,
+        target: "bun-linux-x64",
+        version: "2.0.0",
+        sha256: options.sha256 ?? FAKE_EXECD_SHA256,
+        url: "/api/execd/download",
+        expiresAt: "2026-01-01T00:10:00.000Z",
+      };
+    },
+    calls: () => count,
+  };
 }
 
 /** The stat seam that makes a temp tree look like a root-owned install path. */
@@ -271,7 +308,6 @@ describe("parseSudoGateArgs", () => {
       "--sudo-gate",
       "--allow-uid",
       "1001",
-      "--token=abc",
       "--execd-file",
       "/tmp/execd",
       "--execd-sha256",
@@ -282,8 +318,6 @@ describe("parseSudoGateArgs", () => {
     expect(options).toEqual({
       allowUid: 1001,
       agentUser: null,
-      token: "abc",
-      tokenFile: null,
       execdFile: "/tmp/execd",
       execdSha256: "a".repeat(64),
       grantKeysFile: "/tmp/keys.json",
@@ -292,10 +326,18 @@ describe("parseSudoGateArgs", () => {
     });
   });
 
-  test("refuses a uid 0, an empty user, both token sources and unknown flags", () => {
+  test("refuses --token and --token-file with an actionable message", () => {
+    // The installer mints its own token over mTLS; an old Console command
+    // carrying --token must fail loudly, never silently ignore the flag.
+    expect(() => parseSudoGateArgs(["--token", "abc"])).toThrow(/no longer accepted/);
+    expect(() => parseSudoGateArgs(["--token=abc"])).toThrow(/no longer accepted/);
+    expect(() => parseSudoGateArgs(["--token-file", "/tmp/t"])).toThrow(/no longer accepted/);
+    expect(() => parseSudoGateArgs(["--token", "abc"])).toThrow(/--execd-file/);
+  });
+
+  test("refuses a uid 0, an empty user and unknown flags", () => {
     expect(() => parseSudoGateArgs(["--allow-uid", "0"])).toThrow(/uid 0/);
     expect(() => parseSudoGateArgs(["--agent-user", "  "])).toThrow(/must not be empty/);
-    expect(() => parseSudoGateArgs(["--token", "a", "--token-file", "/tmp/t"])).toThrow(/not both/);
     expect(() => parseSudoGateArgs(["--frobnicate"])).toThrow(/unknown argument/);
     expect(() => parseSudoGateArgs(["--allow-uid"])).toThrow(/requires a value/);
     expect(() => parseSudoGateArgs(["--execd-sha256", "zz"])).toThrow(/64-char hex/);
@@ -304,12 +346,10 @@ describe("parseSudoGateArgs", () => {
     );
   });
 
-  test("usage documents every flag and the never-creates rule", () => {
+  test("usage documents every flag, no token flag, and the never-creates rule", () => {
     for (const flag of [
       "--allow-uid",
       "--agent-user",
-      "--token",
-      "--token-file",
       "--execd-file",
       "--execd-sha256",
       "--grant-keys-file",
@@ -317,7 +357,10 @@ describe("parseSudoGateArgs", () => {
     ]) {
       expect(SUDO_GATE_USAGE).toContain(flag);
     }
+    // The secret-free flow: no token flag is documented anymore.
+    expect(SUDO_GATE_USAGE).not.toContain("--token");
     expect(SUDO_GATE_USAGE).toContain("never creates the agent user");
+    expect(SUDO_GATE_USAGE).toContain("mTLS");
   });
 });
 
@@ -474,12 +517,13 @@ describe("runSudoGate", () => {
     writeFileSync(join(paths.configDir, "sudo-policy.json"), "{}\n");
     // The service is not running yet on a first install: `enable --now`.
     const exec = fakeExec({ active: false });
-    const { fetch: fetchFn, urls } = fakeFetch();
+    const { fetch: fetchFn, urls, authorizations } = fakeFetch();
+    const mint = fakeMint();
     const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok_1"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -487,14 +531,21 @@ describe("runSudoGate", () => {
       stat: rootOwnedStat(),
       exec,
       fetch: fetchFn,
+      mintDownloadToken: mint.mintDownloadToken,
       log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
-    // Keys first (the token is only validated there), then the single-use
-    // binary download, both over the pinned certificate.
+    // One mint serves both fetches: keys first (the token is only validated
+    // there), then the single-use binary download — token-free URL, token in
+    // the Authorization header only.
+    expect(mint.calls()).toBe(1);
     expect(urls[0]).toBe("https://hub.test:8081/api/sudo/signing-keys");
-    expect(urls[1]).toBe("https://hub.test:8081/api/execd/download?token=tok_1");
+    expect(urls[1]).toBe("https://hub.test:8081/api/execd/download");
+    expect(authorizations[0]).toBe(`Bearer ${MINTED_TOKEN}`);
+    expect(authorizations[1]).toBe(`Bearer ${MINTED_TOKEN}`);
+    // No token in any URL.
+    expect(urls.every((url) => !url.includes("token="))).toBe(true);
 
     // The executor binary landed at the install path, mode 0755.
     expect(existsSync(paths.execdBinary)).toBe(true);
@@ -530,6 +581,8 @@ describe("runSudoGate", () => {
     expect(summary).toContain("host.json — created");
     expect(summary).toContain("agent (uid 1001)");
     expect(summary).toContain("point the agent's MCP config at");
+    // The minted token never reached a log line.
+    expect(summary).not.toContain(MINTED_TOKEN);
 
     // The v1 files are archived, not left looking like active configuration.
     expect(existsSync(join(paths.configDir, "executor.json"))).toBe(false);
@@ -547,7 +600,8 @@ describe("runSudoGate", () => {
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
     const lines: string[] = [];
-    // The installed binary reports 2.0.0; the artifact (staged temp) reports 1.9.0.
+    // The installed binary reports 2.0.0, outside the allowed range (so the
+    // installer downloads); the artifact (staged temp) reports 1.9.0.
     const exec = fakeExec({ versions: { [paths.execdBinary]: "2.0.0" } });
     // The staged artifact is the older 1.9.0 the operator pointed at.
     const execWithStaged: ExecFn = (argv) => {
@@ -557,14 +611,15 @@ describe("runSudoGate", () => {
       return exec(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
-      config: CONFIG,
+      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
       binaryPath: target,
       stat: rootOwnedStat(),
       exec: execWithStaged,
       fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
       log: (line) => lines.push(line),
     });
 
@@ -580,9 +635,11 @@ describe("runSudoGate", () => {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "binary-v2");
     const lines: string[] = [];
+    // The header names a digest the served bytes do not have; the mint agrees
+    // with the header, so it is the bytes-vs-header check that fires.
     const { fetch: fetchFn } = fakeFetch({ headerSha256: "0".repeat(64) });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -590,11 +647,41 @@ describe("runSudoGate", () => {
       stat: rootOwnedStat(),
       exec: fakeExec({}),
       fetch: fetchFn,
+      mintDownloadToken: fakeMint({ sha256: "0".repeat(64) }).mintDownloadToken,
       log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
     expect(lines.join("\n")).toContain("failed its sha256 check");
+    expect(existsSync(paths.execdBinary)).toBe(false);
+  });
+
+  test("a download header that disagrees with the minted sha256 is refused", async () => {
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    const lines: string[] = [];
+    // The mint promised one digest over mTLS; the HTTPS response names
+    // another. The artifact is pinned to the mint, so the run refuses before
+    // anything is installed — even though the header alone is well-formed and
+    // matches the served bytes.
+    const { fetch: fetchFn } = fakeFetch();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeExec({}),
+      fetch: fetchFn,
+      mintDownloadToken: fakeMint({ sha256: "b".repeat(64) }).mintDownloadToken,
+      log: (line) => lines.push(line),
+    });
+
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("does not match the sha256 the mTLS mint promised");
     expect(existsSync(paths.execdBinary)).toBe(false);
   });
 
@@ -611,7 +698,7 @@ describe("runSudoGate", () => {
     writeFileSync(paths.grantKeys, existing);
     const { fetch: fetchFn, urls } = fakeFetch();
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -619,6 +706,7 @@ describe("runSudoGate", () => {
       stat: rootOwnedStat(),
       exec: fakeExec({}),
       fetch: fetchFn,
+      mintDownloadToken: fakeMint().mintDownloadToken,
       log: () => {},
     });
 
@@ -639,24 +727,24 @@ describe("runSudoGate", () => {
       stat: rootOwnedStat(),
       exec: fakeExec({}),
       fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
       log: () => {},
     };
 
     expect(
-      await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "a"], {
-        ...base,
-        config: CONFIG,
-      }),
+      await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], { ...base, config: CONFIG }),
     ).toBe(0);
     const afterFirst = JSON.parse(readFileSync(paths.hostState, "utf8"));
 
-    // A second exclave on the same host: new id, new uid, same hostId.
+    // A second exclave on the same host: new id, new uid, same hostId. The
+    // executor installed by the first run is reusable, so the second run
+    // needs no download at all.
     const second = { ...CONFIG, exclaveId: "ex_second" };
     const secondTarget = join(dirname(first), "..", "ex_second", "muzzle-mcp");
     mkdirSync(dirname(secondTarget), { recursive: true });
     writeFileSync(secondTarget, "binary-v2");
     expect(
-      await runSudoGate(["--sudo-gate", "--agent-user", "agent", "--token", "b"], {
+      await runSudoGate(["--sudo-gate", "--agent-user", "agent"], {
         ...base,
         config: second,
         binaryPath: secondTarget,
@@ -669,7 +757,7 @@ describe("runSudoGate", () => {
     expect(afterSecond.allowedUids).toEqual([1001]);
   });
 
-  test("a running service is reloaded, a version change restarts it", async () => {
+  test("a running service is reloaded when a reinstall brings the same version", async () => {
     const { paths } = hostFixture();
     const target = homeBinary(paths);
     mkdirSync(dirname(target), { recursive: true });
@@ -685,23 +773,60 @@ describe("runSudoGate", () => {
     );
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
 
-    // Same version (the artifact also reports 2.0.0): a SIGHUP is enough.
-    {
-      const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
-        paths,
-        getuid: () => 0,
-        config: CONFIG,
-        binaryPath: target,
-        stat: rootOwnedStat(),
-        exec,
-        fetch: fakeFetch().fetch,
-        log: () => {},
-      });
-      expect(code).toBe(0);
-      const argv = callsOf(exec).map((call) => call.join(" "));
-      expect(argv).toContain("systemctl reload muzzle-execd");
-      expect(argv).not.toContain("systemctl restart muzzle-execd");
-    }
+    // The installed 2.0.0 is outside the allowed range, so the installer
+    // downloads; the artifact also reports 2.0.0: a SIGHUP is enough.
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
+      log: () => {},
+    });
+    expect(code).toBe(0);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl reload muzzle-execd");
+    expect(argv).not.toContain("systemctl restart muzzle-execd");
+  });
+
+  test("an in-range installed executor is reused and the running service is reloaded", async () => {
+    // No download at all: the installed 2.0.0 satisfies "*", so only
+    // host.json/the keys change and a SIGHUP re-reads them.
+    const { paths } = hostFixture();
+    const target = homeBinary(paths);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "binary-v2");
+    mkdirSync(dirname(paths.execdBinary), { recursive: true });
+    writeFileSync(paths.execdBinary, "old");
+    mkdirSync(dirname(paths.unit), { recursive: true });
+    writeFileSync(
+      paths.unit,
+      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
+    );
+    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+    const mint = fakeMint();
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec,
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: mint.mintDownloadToken,
+      log: () => {},
+    });
+    expect(code).toBe(0);
+    // The mint ran only for the missing grant keys, never for the binary.
+    expect(mint.calls()).toBe(1);
+    const argv = callsOf(exec).map((call) => call.join(" "));
+    expect(argv).toContain("systemctl reload muzzle-execd");
+    expect(argv).not.toContain("systemctl restart muzzle-execd");
+    expect(readFileSync(paths.execdBinary, "utf8")).toBe("old");
   });
 
   test("an upgrade restarts instead of reloading", async () => {
@@ -711,6 +836,8 @@ describe("runSudoGate", () => {
     writeFileSync(target, "binary-v2");
     mkdirSync(dirname(paths.execdBinary), { recursive: true });
     writeFileSync(paths.execdBinary, "old");
+    // The installed 1.0.0 is outside the allowed range, so the installer
+    // downloads the current artifact (2.0.0): an upgrade, hence a restart.
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "1.0.0" } });
     // The staged artifact reports 2.0.0 (the default fake for any unknown path).
     const execUpgrade: ExecFn = (argv) => {
@@ -720,14 +847,15 @@ describe("runSudoGate", () => {
       return exec(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
-      config: CONFIG,
+      config: { ...CONFIG, execdVersionAllowed: "^2.0.0" },
       binaryPath: target,
       stat: rootOwnedStat(),
       exec: execUpgrade,
       fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
       log: () => {},
     });
     expect(code).toBe(0);
@@ -751,7 +879,7 @@ describe("runSudoGate", () => {
       return base(argv);
     };
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -759,6 +887,7 @@ describe("runSudoGate", () => {
       stat: rootOwnedStat(),
       exec: execV1,
       fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
       log: () => {},
     });
     expect(code).toBe(0);
@@ -778,7 +907,7 @@ describe("runSudoGate", () => {
     writeFileSync(paths.unit, "[Unit]\nDescription=old v1 unit\n");
     const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -786,6 +915,7 @@ describe("runSudoGate", () => {
       stat: rootOwnedStat(),
       exec,
       fetch: fakeFetch().fetch,
+      mintDownloadToken: fakeMint().mintDownloadToken,
       log: () => {},
     });
     expect(code).toBe(0);
@@ -802,7 +932,7 @@ describe("runSudoGate", () => {
     writeFileSync(paths.sudoers, "agent ALL=(ALL) NOPASSWD: ALL\n");
     const lines: string[] = [];
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001", "--token", "tok"], {
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
       getuid: () => 0,
       config: CONFIG,
@@ -822,7 +952,7 @@ describe("runSudoGate", () => {
   });
 });
 
-describe("re-running without a token", () => {
+describe("re-running without a download", () => {
   test("an installed current muzzle-execd is reused and nothing is downloaded", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
@@ -830,6 +960,7 @@ describe("re-running without a token", () => {
       probe: { status: 1, stdout: '{"ok":false,"reason":"connect ENOENT"}\n', stderr: "" },
     });
     const { fetch: fetchFn, urls } = fakeFetch();
+    const mint = fakeMint();
 
     const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
@@ -839,16 +970,18 @@ describe("re-running without a token", () => {
       stat: rootOwnedStat(),
       exec,
       fetch: fetchFn,
+      mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
       log: (line) => lines.push(line),
     });
 
     expect(code).toBe(0);
-    // Neither the binary nor the keys are fetched: the whole point of the
-    // re-run is host.json/unit.
+    // Neither the binary nor the keys are fetched and the mTLS mint never
+    // runs: the whole point of the re-run is host.json/unit.
     expect(urls).toEqual([]);
+    expect(mint.calls()).toBe(0);
     expect(lines.join("\n")).toContain(
-      `muzzle-execd ${paths.execdBinary} — unchanged 2.0.0 (installed; no token needed)`,
+      `muzzle-execd ${paths.execdBinary} — unchanged 2.0.0 (installed; no download needed)`,
     );
     // The installed bytes were not rewritten; the rest of the flow still ran.
     expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
@@ -879,17 +1012,18 @@ describe("re-running without a token", () => {
     expect(code).toBe(0);
     const summary = lines.join("\n");
     expect(summary).toContain(
-      `muzzle-execd ${paths.execdBinary} — unchanged 2.0.0 (installed; no token needed)`,
+      `muzzle-execd ${paths.execdBinary} — unchanged 2.0.0 (installed; no download needed)`,
     );
     // No protocol constant is consulted: any valid SemVer within the range is kept.
     expect(urls).toEqual([]);
     expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
   });
 
-  test("an installed version outside execdVersionAllowed is refused, naming the range and the two sources", async () => {
+  test("an installed version outside execdVersionAllowed is replaced by an mTLS-minted download", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
-    const { fetch: fetchFn, urls } = fakeFetch();
+    const { fetch: fetchFn, urls, authorizations } = fakeFetch();
+    const mint = fakeMint();
 
     const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
@@ -902,22 +1036,23 @@ describe("re-running without a token", () => {
         probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
       }),
       fetch: fetchFn,
+      mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
       log: (line) => lines.push(line),
     });
 
-    expect(code).toBe(1);
-    const summary = lines.join("\n");
-    expect(summary).toContain(`the muzzle-execd installed at ${paths.execdBinary} is 2.0.0`);
-    expect(summary).toContain("execdVersionAllowed range ^2.1.0");
-    expect(summary).toContain("--token");
-    expect(summary).toContain("--execd-file");
-    expect(urls).toEqual([]);
-    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
-    expect(existsSync(paths.hostState)).toBe(false);
+    // Out of range is no longer a refusal: the installer mints its own token
+    // and downloads a current executor (grant-keys.json already exists, so
+    // only the binary is fetched).
+    expect(code).toBe(0);
+    expect(mint.calls()).toBe(1);
+    expect(urls).toEqual(["https://hub.test:8081/api/execd/download"]);
+    expect(authorizations).toEqual([`Bearer ${MINTED_TOKEN}`]);
+    expect(readFileSync(paths.execdBinary, "utf8")).not.toBe(INSTALLED_BYTES);
+    expect(existsSync(paths.hostState)).toBe(true);
   });
 
-  test("an installed 2.1.0 satisfies ^2.1.0 and is reused without a token", async () => {
+  test("an installed 2.1.0 satisfies ^2.1.0 and is reused without a download", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
 
@@ -937,10 +1072,10 @@ describe("re-running without a token", () => {
     });
 
     expect(code).toBe(0);
-    expect(lines.join("\n")).toContain("unchanged 2.1.0 (installed; no token needed)");
+    expect(lines.join("\n")).toContain("unchanged 2.1.0 (installed; no download needed)");
   });
 
-  test("an unreadable (pre-2.0) installed muzzle-execd is refused the same way", async () => {
+  test("an unreadable (pre-2.0) installed muzzle-execd is replaced by a download", async () => {
     const { paths, target } = installedFixture();
     const lines: string[] = [];
     const base = fakeHostExec({
@@ -953,6 +1088,7 @@ describe("re-running without a token", () => {
       }
       return base(argv);
     };
+    const mint = fakeMint();
 
     const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
@@ -962,13 +1098,16 @@ describe("re-running without a token", () => {
       stat: rootOwnedStat(),
       exec: execV1,
       fetch: fakeFetch().fetch,
+      mintDownloadToken: mint.mintDownloadToken,
       exists: () => true,
       log: (line) => lines.push(line),
     });
 
-    expect(code).toBe(1);
-    expect(lines.join("\n")).toContain("reports no version (a pre-2.0 build)");
-    expect(readFileSync(paths.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
+    // A pre-2.0 binary reports no version, so it is not reusable: the
+    // installer downloads a current executor over the minted token.
+    expect(code).toBe(0);
+    expect(mint.calls()).toBe(1);
+    expect(readFileSync(paths.execdBinary, "utf8")).not.toBe(INSTALLED_BYTES);
   });
 
   test("an explicit --execd-file still replaces the installed binary", async () => {
@@ -1060,13 +1199,13 @@ describe("re-running without a token", () => {
     expect(readFileSync(paths2.execdBinary, "utf8")).toBe(INSTALLED_BYTES);
   });
 
-  test("no installed binary and no token is refused with both sources named", async () => {
+  test("no installed binary downloads one with the minted token", async () => {
     const { paths, target } = installedFixture();
-    // grant-keys.json still exists: this test isolates the executor step, so
-    // the failure must name the missing muzzle-execd, not the keys.
+    // grant-keys.json still exists: this test isolates the executor step.
     rmSync(paths.execdBinary);
     const lines: string[] = [];
-    const { fetch: fetchFn, urls } = fakeFetch();
+    const { fetch: fetchFn, urls, authorizations } = fakeFetch();
+    const mint = fakeMint();
 
     const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
       paths,
@@ -1078,18 +1217,52 @@ describe("re-running without a token", () => {
         probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
       }),
       fetch: fetchFn,
+      mintDownloadToken: mint.mintDownloadToken,
+      exists: () => true,
+      log: (line) => lines.push(line),
+    });
+
+    // The bootstrap case: nothing installed, so the installer mints over
+    // mTLS and downloads — no Console token involved.
+    expect(code).toBe(0);
+    expect(mint.calls()).toBe(1);
+    expect(urls).toEqual(["https://hub.test:8081/api/execd/download"]);
+    expect(authorizations).toEqual([`Bearer ${MINTED_TOKEN}`]);
+    expect(existsSync(paths.execdBinary)).toBe(true);
+    expect(existsSync(paths.hostState)).toBe(true);
+  });
+
+  test("a mint failure is reported with the offline fallback and never leaks the token into the log", async () => {
+    const { paths, target } = installedFixture();
+    rmSync(paths.execdBinary);
+    rmSync(paths.grantKeys);
+    const lines: string[] = [];
+    const leaking = new Error(`dial failed while holding ${MINTED_TOKEN}`);
+
+    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+      paths,
+      getuid: () => 0,
+      config: CONFIG,
+      binaryPath: target,
+      stat: rootOwnedStat(),
+      exec: fakeHostExec({
+        probe: { status: 1, stdout: '{"ok":false,"reason":"unused"}\n', stderr: "" },
+      }),
+      fetch: fakeFetch().fetch,
+      mintDownloadToken: async () => {
+        throw leaking;
+      },
       exists: () => true,
       log: (line) => lines.push(line),
     });
 
     expect(code).toBe(1);
     const summary = lines.join("\n");
-    expect(summary).toContain(`no muzzle-execd is installed at ${paths.execdBinary}`);
-    expect(summary).toContain("--token");
-    expect(summary).toContain("--execd-file");
-    // Nothing was downloaded and no host state was written.
-    expect(urls).toEqual([]);
-    expect(existsSync(paths.hostState)).toBe(false);
+    expect(summary).toContain("could not mint a download token over mTLS");
+    expect(summary).toContain("--grant-keys-file");
+    // Defense in depth: the redactor scrubbed the token out of the message.
+    expect(summary).not.toContain(MINTED_TOKEN);
+    expect(summary).toContain("exd_<redacted>");
   });
 });
 

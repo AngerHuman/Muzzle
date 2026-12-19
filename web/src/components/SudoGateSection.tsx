@@ -1,10 +1,9 @@
-import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   apiErrorStatus,
   fetchExecdLatest,
   listExclaves,
-  mintExecdDownloadToken,
   revokeExclaveSudo,
   updateExclaveSudo,
 } from "../api";
@@ -19,7 +18,6 @@ import {
   type ExclavePosture,
   type ExclaveRecord,
   type ExclaveSudoState,
-  type ExecdDownloadTokenResponse,
   type ExecdLatestResponse,
   execdVersionSatisfies,
   isExclaveSudoState,
@@ -35,21 +33,13 @@ import { ConfirmDialog } from "./ConfirmDialog";
 const AUTO_APPROVE_CAPTION =
   "Auto-approve (always): every call is signed by the Hub, audited in Logs, and run as root by the host's muzzle-execd under systemd limits.";
 const NON_LINUX_CAPTION = "Sudo gate v2 supports Linux hosts with systemd only.";
-const NO_EXECD_CAPTION = "Run the one-line host setup below to install muzzle-execd.";
+const NO_EXECD_CAPTION =
+  "Run the one-line host setup below to install muzzle-execd; the installer fetches it over the binary's embedded mTLS credentials.";
 const REVOKED_CAPTION = "This exclave is revoked and cannot run sudo commands.";
 
 const UPDATE_FALLBACK = "Couldn't update the sudo gate.";
 const REVOKE_FALLBACK = "Couldn't revoke sudo.";
 const GONE_MESSAGE = "This exclave no longer exists.";
-const MINT_FALLBACK = "Couldn't mint a download token.";
-
-/**
- * The download token's lifetime, mirrored from the server
- * (`EXECD_DOWNLOAD_TOKEN_TTL_MS`): single-use, 10 minutes. The setup block
- * re-mints when it renders and when the command is copied, and re-arms at
- * expiry, so a token left on screen is never shown dead.
- */
-const EXECD_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 // --- deps ---------------------------------------------------------------------------
 
@@ -65,8 +55,6 @@ export interface SudoGateSectionDeps {
   refresh(): void | Promise<void>;
   updateExclaveSudo(id: string, patch: { enabled?: boolean }): Promise<ExclaveRecord>;
   revokeExclaveSudo(id: string, killInFlight?: boolean): Promise<SudoRevokeResponse>;
-  /** Mint a single-use execd download token for a build target (admin). */
-  mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse>;
   /** The latest public `execd-v*` release (admin); `null`-able failure. */
   fetchLatest(): Promise<ExecdLatestResponse>;
 }
@@ -148,15 +136,15 @@ function missingElevationReasons(posture: ExclavePosture): string[] {
 
 /**
  * The one-line host activation command: `--sudo-gate` self-installs
- * muzzle-execd and registers this exclave in host.json, `--allow-uid` pins the
- * agent user from the posture, and `--token` fetches the pinned execd binary
- * from the Hub's token-authenticated download endpoint. `--token-file` is
- * accepted for hygiene; `--execd-file` is the offline fallback.
+ * muzzle-execd and registers this exclave in host.json, `--allow-uid` pins
+ * the agent user from the posture. The command is secret-free — the
+ * installer mints its own single-use download token over the binary's
+ * embedded mTLS credentials (`sudo.execdDownloadToken`), so there is no
+ * token to prefill, copy or expire; `--execd-file` is the offline fallback.
  */
-function setupCommand(agentUid: number | null, token: string | null): string {
+function setupCommand(agentUid: number | null): string {
   const uid = agentUid !== null ? String(agentUid) : "<uid>";
-  const tok = token !== null && token !== "" ? token : "<download-token>";
-  return `sudo ./muzzle-mcp --sudo-gate --allow-uid ${uid} --token ${tok}`;
+  return `sudo ./muzzle-mcp --sudo-gate --allow-uid ${uid}`;
 }
 
 /**
@@ -192,64 +180,23 @@ async function copyToClipboard(text: string): Promise<boolean> {
 // --- host setup command -----------------------------------------------------------------
 
 interface HostSetupProps {
-  /** Build target of this exclave: the execd binary is downloaded per target. */
-  target: string;
   posture: ExclavePosture | null;
   /** Open by default when the operator is here because something is missing. */
   defaultOpen: boolean;
-  mintToken: (target: string) => Promise<ExecdDownloadTokenResponse>;
 }
 
 /**
  * The collapsible one-command host setup. Open by default exactly when the
  * posture cannot elevate yet (the operator is here because something is
  * missing); closed when the executor is ready, so the healthy path stays
- * quiet. The command carries a freshly minted single-use `--token`; the token
- * is re-minted when the block renders, when it is copied, and when the
- * previous one hits its 10-minute TTL.
+ * quiet. The command is secret-free: the installer mints its own single-use
+ * download token over the embedded mTLS credentials, so there is nothing to
+ * mint here and nothing that can expire on screen.
  */
-function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupProps): ReactElement {
+function HostSetupBlock({ posture, defaultOpen }: HostSetupProps): ReactElement {
   const [open, setOpen] = useState(defaultOpen);
-  const [token, setToken] = useState<string | null>(null);
-  const [mintedAt, setMintedAt] = useState<number | null>(null);
-  const [mintError, setMintError] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const copyTimerRef = useRef<number | null>(null);
-
-  const mint = useCallback(async (): Promise<string | null> => {
-    try {
-      const response = await mintToken(target);
-      setToken(response.token);
-      setMintedAt(Date.now());
-      setMintError(null);
-      return response.token;
-    } catch (cause) {
-      setToken(null);
-      setMintedAt(null);
-      setMintError(cause instanceof ApiError ? cause.message : MINT_FALLBACK);
-      return null;
-    }
-  }, [mintToken, target]);
-
-  // Mint when the block renders open; re-arm at the TTL so an expired token
-  // is replaced while the block sits on screen, never displayed dead.
-  useEffect(() => {
-    if (!open) return;
-    let alive = true;
-    let timer: number | null = null;
-    const age = mintedAt === null ? Number.POSITIVE_INFINITY : Date.now() - mintedAt;
-    const ensure = async (): Promise<void> => {
-      const fresh = await mint();
-      if (!alive || fresh === null) return;
-      timer = window.setTimeout(() => void ensure(), EXECD_TOKEN_TTL_MS);
-    };
-    if (age >= EXECD_TOKEN_TTL_MS) void ensure();
-    else timer = window.setTimeout(() => void ensure(), EXECD_TOKEN_TTL_MS - age);
-    return () => {
-      alive = false;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [open, mintedAt, mint]);
 
   useEffect(
     () => () => {
@@ -258,11 +205,10 @@ function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupPr
     [],
   );
 
+  const command = setupCommand(posture?.agentUid ?? null);
+
   const handleCopy = () => {
-    // Copying re-mints: tokens are single-use, so the copied command always
-    // carries a token that has never been redeemed.
-    void mint().then(async (fresh) => {
-      const ok = await copyToClipboard(setupCommand(posture?.agentUid ?? null, fresh));
+    void copyToClipboard(command).then((ok) => {
       setCopyState(ok ? "copied" : "failed");
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
@@ -271,8 +217,6 @@ function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupPr
       }, 2_000);
     });
   };
-
-  const command = setupCommand(posture?.agentUid ?? null, token);
 
   return (
     <>
@@ -299,17 +243,12 @@ function HostSetupBlock({ target, posture, defaultOpen, mintToken }: HostSetupPr
             </Button>
           </div>
           <span className="field__hint">
-            Installs muzzle-execd and registers this exclave in host.json. The --token is a
-            single-use download token minted by the Hub (valid 10 minutes); copying re-mints a fresh
-            one. --token-file is accepted for hygiene. Offline, use --execd-file &lt;path&gt;
-            --execd-sha256 &lt;sha256&gt; instead of --token.
+            Installs muzzle-execd and registers this exclave in host.json. Enable "Allow sudo" first
+            if the switch is off — the installer then mints its own single-use download token over
+            the binary's embedded mTLS credentials, so the command carries no token. Offline, use
+            --execd-file &lt;path&gt; --execd-sha256 &lt;sha256&gt; (and --grant-keys-file
+            &lt;path&gt; for the signing keys).
           </span>
-          {mintError !== null ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{mintError}</span>
-            </div>
-          ) : null}
         </div>
       ) : null}
     </>
@@ -449,14 +388,20 @@ export function SudoGateSectionView({
 
   // --- toggle handler ---------------------------------------------------------------------
 
-  // Fail-closed blocks *enabling* on a degraded host, never disabling: an
+  // Bootstrap (docs/design/sudo-gate.md): the operator may enable the gate
+  // BEFORE muzzle-execd is installed or the posture is elevatable — the
+  // installer then mints its download token over mTLS against exactly this
+  // enabled flag, and grants stay fail-closed server-side until the posture
+  // arrives. Enabling is blocked only where the server would refuse it: a
+  // revoked exclave, a non-Linux build target, or an attested non-Linux
+  // posture. Fail-closed blocks *enabling* on those, never disabling: an
   // already-enabled exclave must be switchable off even if the executor
-  // disappeared in the meantime. An `outdated` execd (outside execdVersionAllowed)
-  // blocks enabling — the Hub refuses those grants; a soft "update available"
-  // does not.
+  // disappeared in the meantime.
   const execd = posture === null ? "missing" : execdStatus(posture, latest);
+  const isLinuxTarget = exclave.target.startsWith("bun-linux-");
+  const postureOsBlocked = posture !== null && posture.os !== "linux";
   const switchDisabled =
-    revoked || (!sudo.enabled && (!elevatable || execd === "outdated")) || toggle.pending || gone;
+    revoked || (!sudo.enabled && (!isLinuxTarget || postureOsBlocked)) || toggle.pending || gone;
   const toggleBusy = useRef(false);
 
   /**
@@ -523,23 +468,25 @@ export function SudoGateSectionView({
         ].join(" · ");
   /**
    * The manual update command for the two version states: `outdated` (the Hub
-   * blocks the gate) and the soft `update-available`. The token is minted by
-   * the host setup block below; this line shows the command shape including the
-   * offline `--execd-file` fallback.
+   * blocks sudo grants; a re-run downloads a current execd automatically) and
+   * the soft `update-available` (the installed execd still satisfies the
+   * allowed range, so a re-run keeps it — an actual upgrade goes through
+   * `--execd-file`). The command is secret-free — the installer mints its own
+   * download token over mTLS.
    */
-  const updateCommand = setupCommand(posture?.agentUid ?? null, null);
+  const updateCommand = setupCommand(posture?.agentUid ?? null);
   const execdNotice =
     posture !== null && posture.os === "linux" && execd === "outdated"
       ? `execd ${posture.executor.version ?? "unknown"} is outside the allowed range ${allowed}. ` +
-        `Update: ${updateCommand} — the Hub blocks sudo until then. ` +
-        "Offline: use --execd-file <path> --execd-sha256 <sha256> instead of --token."
+        `Update: ${updateCommand} — the Hub blocks sudo grants until then. ` +
+        "Offline: use --execd-file <path> --execd-sha256 <sha256>."
       : execd === "update-available"
-        ? `execd ${latest} is available. Update: ${updateCommand}. ` +
-          "Offline: use --execd-file <path> --execd-sha256 <sha256> instead of --token."
+        ? `execd ${latest} is available; the installed ${posture?.executor.version ?? "unknown"} still satisfies the allowed range ${allowed}, so re-running the installer keeps it. ` +
+          `To upgrade, download the release binary and run: ${updateCommand} --execd-file <path> --execd-sha256 <sha256>.`
         : null;
   const switchCaption = revoked
     ? REVOKED_CAPTION
-    : posture !== null && (posture.os === "darwin" || posture.os === "win32")
+    : !isLinuxTarget || postureOsBlocked
       ? NON_LINUX_CAPTION
       : elevatable
         ? AUTO_APPROVE_CAPTION
@@ -625,10 +572,8 @@ export function SudoGateSectionView({
       {showHostSetup ? (
         <HostSetupBlock
           key={exclave.id}
-          target={exclave.target}
           posture={posture}
           defaultOpen={!elevatable || execd === "outdated"}
-          mintToken={deps.mintExecdDownloadToken}
         />
       ) : null}
 
@@ -680,7 +625,6 @@ export function SudoGateSection({ exclave }: { exclave: ExclaveRecord }): ReactE
       },
       updateExclaveSudo,
       revokeExclaveSudo,
-      mintExecdDownloadToken,
       fetchLatest: fetchExecdLatest,
     }),
     [live.patchSudo, live.isLive, live.resync, exclave.id],

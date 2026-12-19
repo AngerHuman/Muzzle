@@ -8,9 +8,15 @@ import {
   sendOpsOk,
 } from "../../core/ops";
 import { isRecord } from "../../core/validation";
-import { handleSudoReport, handleSudoRequest, handleSudoStatus } from "./service";
+import {
+  handleSudoExecdDownloadToken,
+  handleSudoReport,
+  handleSudoRequest,
+  handleSudoStatus,
+} from "./service";
 import { SudoError, type SudoServiceDeps } from "./types";
 import {
+  validateSudoExecdDownloadTokenParams,
   validateSudoReportParams,
   validateSudoRequestParams,
   validateSudoStatusParams,
@@ -33,7 +39,22 @@ import {
  */
 
 /** Exactly the methods this handler dispatches; `composeExclaveOps` unions them into `welcome`. */
-const SUDO_OP_METHODS = ["sudo.request", "sudo.status", "sudo.report"] as const;
+const SUDO_OP_METHODS = [
+  "sudo.request",
+  "sudo.status",
+  "sudo.report",
+  "sudo.execdDownloadToken",
+] as const;
+
+/**
+ * The methods allowed as the FIRST frame of a connection, before any HELLO
+ * (the tunnel kernel's `ephemeralOps`): the installer's one-shot token mint.
+ * It needs no session — the mTLS certificate names the exclave — so it rides
+ * the ephemeral pre-HELLO path outside the session slot and never contends
+ * for the 4409 slot while the agent tunnel is live. The composition root
+ * passes this list to the exclave TCP transport.
+ */
+export const SUDO_EPHEMERAL_OP_METHODS: readonly string[] = ["sudo.execdDownloadToken"];
 
 /**
  * The errors this handler itself raises reuse the shared
@@ -121,6 +142,18 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
             const validated = validateSudoReportParams(params);
             handleSudoReport(deps, conn.identity.exclaveId, validated);
             return sendOpOk(conn, opId, { reported: true });
+          }
+          case "sudo.execdDownloadToken": {
+            // The installer's one-shot mint. On the ephemeral pre-HELLO path
+            // `conn.sessionId` is absent — this op never reads it; on an
+            // admitted tunnel it behaves identically (same authz).
+            const validated = validateSudoExecdDownloadTokenParams(params);
+            const result = await handleSudoExecdDownloadToken(
+              deps,
+              conn.identity.exclaveId,
+              validated,
+            );
+            return sendOpOk(conn, opId, result);
           }
           default:
             return sendOpErr(conn, opId, "unknown_op", COMPOSE_ERROR_MESSAGES.unknown_op);

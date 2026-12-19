@@ -222,7 +222,10 @@ describe("ExecdDistribution: download tokens", () => {
     const minted = await dist.mintDownloadToken("bun-linux-x64");
     expect(minted.version).toBe("2.1.0");
     expect(minted.sha256).toBe(BINARY_SHA);
-    expect(minted.url).toBe(`/api/execd/download?token=${minted.token}`);
+    // Token-free URL: the token rides only the Authorization header.
+    expect(minted.url).toBe("/api/execd/download");
+    expect(minted.url).not.toContain("token=");
+    expect(minted.expiresAt).toBe(new Date(5_000_000 + 10 * 60 * 1000).toISOString());
     expect(dist.validateDownloadToken(minted.token)).toBe(true);
 
     const consumed = dist.consumeDownloadToken(minted.token);
@@ -235,6 +238,36 @@ describe("ExecdDistribution: download tokens", () => {
     const second = await dist.mintDownloadToken("bun-linux-x64");
     now += 10 * 60 * 1000 + 1;
     expect(dist.consumeDownloadToken(second.token)).toBeNull();
+  });
+
+  test("an exclave-bound token dies when the exclave is no longer allowed", async () => {
+    const github = fakeGithub();
+    let allowed = true;
+    const { dist } = fixture(github, { isExclaveAllowed: () => allowed });
+
+    const minted = await dist.mintDownloadToken("bun-linux-x64", { exclaveId: "ex_1" });
+    expect(dist.validateDownloadToken(minted.token)).toBe(true);
+
+    // Revoked/disabled after the mint: validate and consume both refuse, and
+    // the token is dropped so it cannot come back.
+    allowed = false;
+    expect(dist.validateDownloadToken(minted.token)).toBe(false);
+    const second = await dist.mintDownloadToken("bun-linux-x64", { exclaveId: "ex_1" });
+    allowed = false;
+    expect(dist.consumeDownloadToken(second.token)).toBeNull();
+  });
+
+  test("an unbound (admin-minted) token is not re-checked against the exclave gate", async () => {
+    const github = fakeGithub();
+    const { dist } = fixture(github, {
+      isExclaveAllowed: () => {
+        throw new Error("must not be asked for an unbound token");
+      },
+    });
+
+    const minted = await dist.mintDownloadToken("bun-linux-x64");
+    expect(dist.validateDownloadToken(minted.token)).toBe(true);
+    expect(dist.consumeDownloadToken(minted.token)?.sha256).toBe(BINARY_SHA);
   });
 
   test("an unknown target is a 400 before any fetch", async () => {

@@ -24,7 +24,7 @@ const SUDO_REQUESTS_RETENTION_MS = SUDO_REQUESTS_RETENTION_DAYS * 24 * 60 * 60 *
 // in the schema but v2 is allow-all, so the gate never reads a bin scope.
 const EXCLAVE_SUDO_SELECT = `
   SELECT id, sudo_enabled, sudo_policy, sudo_lease_expires_at,
-         last_posture_json, last_posture_at, last_seen_at, revoked_at
+         last_posture_json, last_posture_at, last_seen_at, revoked_at, target
   FROM exclaves
 `;
 

@@ -424,6 +424,7 @@ describe("exclave ops", () => {
       "sudo.request",
       "sudo.status",
       "sudo.report",
+      "sudo.execdDownloadToken",
       "update.check",
       "update.fetch",
     ]);
@@ -443,6 +444,7 @@ describe("exclave ops", () => {
       "secrets.get",
       "secrets.inject",
       "secrets.list",
+      "sudo.execdDownloadToken",
       "sudo.report",
       "sudo.request",
       "sudo.status",

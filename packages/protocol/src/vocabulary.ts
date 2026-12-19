@@ -49,6 +49,10 @@ export const OPS_METHOD_NAMES = [
   "sudo.request",
   "sudo.status",
   "sudo.report",
+  // The installer's one-shot token mint: rides the ephemeral pre-HELLO path
+  // of the exclave TCP listener (no session slot), authenticated by the mTLS
+  // client certificate alone — see docs/design/sudo-gate.md.
+  "sudo.execdDownloadToken",
   // Self-update: the per-exclave artifact the Hub built for this very exclave
   // (`docs/design/self-update.md`). Both ride the existing mTLS ops plane, so
   // the client certificate — not a token in the payload — names the exclave.

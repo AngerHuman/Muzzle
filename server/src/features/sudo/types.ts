@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { AdminEvent, ExclaveRecord, SudoPolicy, SudoRequestRecord } from "@muzzle/protocol";
 import type { ServerConfig } from "../../core/config";
 import type { ExclaveEventPort } from "../../core/ops";
+import type { ExecdDistribution } from "./execd-dist";
 import type { SudoGrantSigner } from "./signing";
 
 /**
@@ -127,6 +128,8 @@ export interface ExclaveSudoRow {
   last_posture_at: string | null;
   last_seen_at: string | null;
   revoked_at: string | null;
+  /** The exclave's build target; the sudo gate and the execd mint are Linux-only. */
+  target: string;
 }
 
 /**
@@ -142,6 +145,12 @@ export interface SudoServiceDeps {
   eventPort: ExclaveEventPort;
   adminEvents: { broadcast(event: AdminEvent): void };
   expiry?: { arm(): void };
+  /**
+   * The execd distribution, needed only by the installer's one-shot download
+   * token mint (`sudo.execdDownloadToken`). Optional so domain tests that
+   * never mint can omit it; the composition root always wires it.
+   */
+  execdDist?: ExecdDistribution;
 }
 
 // The feature re-exports the protocol types its rows and events are built

@@ -4,7 +4,6 @@ import type {
   ExclaveRecord,
   ExclaveReleaseInfo,
   ExclaveSession,
-  ExecdDownloadTokenResponse,
   ExecdLatestResponse,
   OpLogEntry,
   OpLogStatus,
@@ -417,19 +416,6 @@ export function updateExclaveSudo(
   return request<ExclaveRecord>(`/api/exclaves/${encodeURIComponent(id)}/sudo`, {
     method: "PATCH",
     body: JSON.stringify(patch),
-  });
-}
-
-/**
- * Mints a single-use execd download token (admin session; TTL 10 minutes).
- * The one-line host setup command carries it as `--token`; the binary itself
- * streams from `GET /api/execd/download?token=…` with an `x-execd-sha256`
- * header the host verifies before installing.
- */
-export function mintExecdDownloadToken(target: string): Promise<ExecdDownloadTokenResponse> {
-  return request<ExecdDownloadTokenResponse>("/api/execd/download-token", {
-    method: "POST",
-    body: JSON.stringify({ target }),
   });
 }
 

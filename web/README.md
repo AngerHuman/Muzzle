@@ -139,14 +139,16 @@ Two surfaces, both driven by the admin REST/WS above (server side:
 - **The gate** — `SudoGateSection` inside the exclave detail dialog
   (`/exclaves` → exclave → Sudo): a posture badge from the exclave's attested
   `muzzle-execd` posture (`hostId`, pinned grant kids; Refresh re-reads it via
-  resync/REST), the «Allow sudo» toggle, «Revoke & Kill», and one copyable
-  command `sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token <one-shot>`.
-  The token is minted on render and re-minted on copy/TTL expiry; there is no
-  `allowedBins` editor and no host-setup snippets, because the host has no
-  command allowlist. Non-Linux hosts, revoked exclaves and a missing executor
-  each get an explicit caption instead of a dead toggle; enabling without an
-  elevating posture is a `409`. Live `exclave.updated` events keep the section
-  in sync.
+  resync/REST), the «Allow sudo» toggle, «Revoke & Kill», and one copyable,
+  **secret-free** command `sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>`.
+  The installer mints its own single-use download token over the binary's
+  embedded mTLS credentials, so there is nothing to mint, copy or expire here.
+  There is no `allowedBins` editor and no host-setup snippets, because the host
+  has no command allowlist. Non-Linux targets, revoked exclaves and an attested
+  non-Linux posture each get an explicit caption instead of a dead toggle;
+  enabling before the executor is installed (the bootstrap flow) is allowed —
+  grants stay fail-closed server-side until the posture arrives. Live
+  `exclave.updated` events keep the section in sync.
 - **The history** — the `Sudo` tab of `/logs`: every `sudo_requests` row via
   `GET /api/sudo/requests` (newest first, filters by exclave and status,
   «Load older» over the opaque cursor, a 2 000-row ceiling in the browser).

@@ -58,11 +58,13 @@ import {
   createSudoOpsHandler,
   ExecdDistribution,
   ensureSudoSigningKeys,
+  isExclaveSudoEnabled,
   isExclaveSudoReady,
   onExclaveRevoked,
   pruneSudoRequests,
   reconcileRevokedSudoGates,
   registerSudoRoutes,
+  SUDO_EPHEMERAL_OP_METHODS,
   type SudoServiceDeps,
 } from "./features/sudo";
 import { createVaultOpsHandler, provenanceForSecrets } from "./features/vault";
@@ -351,6 +353,17 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     adminEvents,
     expiry: sudoExpiry,
   };
+  // Execd distribution, built before the ops handler so the sudo deps can
+  // carry it (the installer's `sudo.execdDownloadToken` mint). Its
+  // defense-in-depth check re-reads the live gate state at token
+  // validate/consume time through the service helper, so a token minted
+  // before a revoke/disable dies afterwards. The closure runs at request
+  // time, long after `sudoDeps` is assigned.
+  const execdDist = new ExecdDistribution({
+    config,
+    isExclaveAllowed: (exclaveId) => isExclaveSudoEnabled(sudoDeps, exclaveId),
+  });
+  sudoDeps.execdDist = execdDist;
   // One shared op-rate window: `composeExclaveOps` applies a single
   // `opsLimit / opsWindowMs` window across the composed handlers, so
   // `sudo.*` spends from the same budget as `secrets.*` — except methods a
@@ -376,6 +389,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     maxPerIp: config.exclaveMaxPerIp,
     config,
     ops,
+    // The installer's one-shot token mint rides the ephemeral pre-HELLO path
+    // (no session slot, so no 4409 conflict while the agent tunnel is live).
+    ephemeralOps: SUDO_EPHEMERAL_OP_METHODS,
     resolveSudoEnabled: (exclaveId) => isExclaveSudoReady(sudoDeps, exclaveId),
   });
   const adminTransport = new AdminWsTransport({ auth, notifications: hub });
@@ -507,8 +523,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   });
 
   // Execd distribution downloads the public `execd-v*` release from GitHub
-  // instead of building locally; no build queue is involved anymore.
-  const execdDist = new ExecdDistribution({ config });
+  // instead of building locally; no build queue is involved anymore. The
+  // instance was built above (the sudo ops handler mints through it).
   registerSudoRoutes(router, { db, auth, config, sudo: sudoDeps, execdDist, presence: hub });
 
   const stopFlag = { stopped: false };

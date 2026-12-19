@@ -1,9 +1,11 @@
 import { basename } from "node:path";
 import {
+  BUILD_TARGETS,
   SHA256_HEX_RE,
   SUDO_POLICIES,
   SUDO_REQUEST_LIMITS,
   SUDO_REQUEST_STATUSES,
+  type SudoExecdDownloadTokenParams,
   type SudoPolicy,
   type SudoReportParams,
   type SudoRequestParams,
@@ -280,6 +282,27 @@ class SudoRevokeBodyDto extends Validator {
   killInFlight: boolean;
 }
 
+const TARGET_MESSAGE = `target must be one of: ${BUILD_TARGETS.join(", ")}.`;
+
+/**
+ * The `sudo.execdDownloadToken` op params: an optional target that must match
+ * the exclave's own build target (the service answers `target_mismatch` /
+ * `unsupported_target`; the DTO only keeps garbage off the wire).
+ */
+class SudoExecdDownloadTokenParamsDto extends Validator {
+  @IsIn(BUILD_TARGETS, TARGET_MESSAGE)
+  @IsString(TARGET_MESSAGE)
+  @IsOptional()
+  target?: string;
+}
+
+/** The admin `POST /api/execd/download-token` body: one required build target. */
+class ExecdDownloadTokenBodyDto extends Validator {
+  @IsIn(BUILD_TARGETS, TARGET_MESSAGE)
+  @IsString(TARGET_MESSAGE)
+  target: string;
+}
+
 // --- public API ---------------------------------------------------------------------
 
 /**
@@ -334,6 +357,18 @@ export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
 /** Validates the revoke body: `killInFlight` optional, default true. */
 export function validateRevokeBody(body: unknown): { killInFlight: boolean } {
   return parseSudoDto(SudoRevokeBodyDto, body);
+}
+
+/** Validates `sudo.execdDownloadToken` params. */
+export function validateSudoExecdDownloadTokenParams(
+  params: unknown,
+): SudoExecdDownloadTokenParams {
+  return parseSudoDto(SudoExecdDownloadTokenParamsDto, params);
+}
+
+/** Validates the admin `POST /api/execd/download-token` body. */
+export function validateExecdDownloadTokenBody(body: unknown): { target: string } {
+  return parseSudoDto(ExecdDownloadTokenBodyDto, body);
 }
 
 const BEFORE_CURSOR_MESSAGE =

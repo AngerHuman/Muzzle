@@ -8,6 +8,7 @@ import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import type { ExclaveEventPort, OpsPeer } from "../../core/ops";
+import type { ExecdDistribution } from "./execd-dist";
 import { createSudoOpsHandler } from "./ops";
 import { getSudoRequestForExclave } from "./repository";
 import { ensureSudoSigningKeys, type SudoGrantSigner } from "./signing";
@@ -91,7 +92,12 @@ function makeHarness(db: Database): TestHarness {
 }
 
 /** Inserts one exclave with the sudo gate open by default (fail-open fixture). */
-function insertExclave(db: Database, id: string, seed: { sudoEnabled?: number } = {}): void {
+function insertExclave(
+  db: Database,
+  id: string,
+  seed: { sudoEnabled?: number; target?: string; posture?: ExclavePosture | null } = {},
+): void {
+  const posture = seed.posture === undefined ? LINUX_POSTURE : seed.posture;
   db.query(
     `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at,
        sudo_enabled, last_posture_json, last_posture_at)
@@ -102,10 +108,10 @@ function insertExclave(db: Database, id: string, seed: { sudoEnabled?: number } 
     `hash-${id}`,
     "prefix1",
     "http://localhost:8081",
-    "/app",
+    seed.target ?? "bun-linux-x64",
     "2026-01-01T00:00:00.000Z",
     seed.sudoEnabled ?? 1,
-    JSON.stringify(LINUX_POSTURE),
+    posture === null ? null : JSON.stringify(posture),
     "2026-01-01T00:00:00.000Z",
   );
 }
@@ -135,13 +141,18 @@ function onlyFrame(peer: FakePeer): Record<string, unknown> {
 }
 
 describe("createSudoOpsHandler describe", () => {
-  test("advertises the three sudo capabilities with the vault-shaped limits", () => {
+  test("advertises the four sudo capabilities with the vault-shaped limits", () => {
     const db = openDatabase(":memory:");
     const { deps } = makeHarness(db);
     const handler = createSudoOpsHandler(deps);
     const descriptor = handler.describe();
 
-    expect(descriptor.capabilities).toEqual(["sudo.request", "sudo.status", "sudo.report"]);
+    expect(descriptor.capabilities).toEqual([
+      "sudo.request",
+      "sudo.status",
+      "sudo.report",
+      "sudo.execdDownloadToken",
+    ]);
     expect(descriptor.limits).toEqual({
       maxOpFrameBytes: Math.min(deps.config.opsFrameBytes, 131_072),
       maxConcurrentOps: deps.config.opsMaxConcurrent,
@@ -492,5 +503,88 @@ describe("sudo ops error mapping", () => {
     expect(frame.details).toMatchObject({ reason: "exclave", exclaveId: "ex_missing" });
     // The frame carries no `retryable`: the hub's error matrix stamps it.
     expect(Object.hasOwn(frame, "retryable")).toBe(false);
+  });
+});
+
+describe("sudo.execdDownloadToken op", () => {
+  /** A stub distribution wired into the deps under test. */
+  function stubDist(): ExecdDistribution {
+    return {
+      async mintDownloadToken(target: string) {
+        return {
+          token: "exd_stub",
+          target,
+          version: "2.0.0",
+          sha256: "a".repeat(64),
+          url: "/api/execd/download",
+          expiresAt: "2026-01-01T00:10:00.000Z",
+        };
+      },
+    } as unknown as ExecdDistribution;
+  }
+
+  test("dispatches to the service and answers an ok frame with the mint result", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { posture: null });
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler({ ...deps, execdDist: stubDist() });
+    // The ephemeral peer carries no session id.
+    const peer = makePeer(EXCLAVE_ID, null);
+
+    const outcome = await handler.handle(peer, {
+      opId: 3,
+      method: "sudo.execdDownloadToken",
+      params: {},
+    });
+
+    expect(outcome).toEqual({ status: "ok", errorCode: null });
+    expect(onlyFrame(peer)).toMatchObject({
+      type: "ok",
+      opId: 3,
+      result: {
+        token: "exd_stub",
+        target: "bun-linux-x64",
+        url: "/api/execd/download",
+      },
+    });
+  });
+
+  test("a disabled gate answers a sudo_disabled err frame", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, { sudoEnabled: 0 });
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler({ ...deps, execdDist: stubDist() });
+    const peer = makePeer(EXCLAVE_ID, null);
+
+    const outcome = await handler.handle(peer, {
+      opId: 4,
+      method: "sudo.execdDownloadToken",
+      params: {},
+    });
+
+    expect(outcome).toEqual({ status: "err", errorCode: "sudo_disabled" });
+    expect(onlyFrame(peer)).toMatchObject({
+      type: "err",
+      opId: 4,
+      code: "sudo_disabled",
+      details: { reason: "disabled" },
+    });
+  });
+
+  test("a garbage target answers a bad_request err frame with the field reason", async () => {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID);
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler({ ...deps, execdDist: stubDist() });
+    const peer = makePeer(EXCLAVE_ID, null);
+
+    const outcome = await handler.handle(peer, {
+      opId: 5,
+      method: "sudo.execdDownloadToken",
+      params: { target: "sparc-solaris" },
+    });
+
+    expect(outcome).toEqual({ status: "err", errorCode: "bad_request" });
+    expect(onlyFrame(peer)).toMatchObject({ type: "err", opId: 5, code: "bad_request" });
   });
 });

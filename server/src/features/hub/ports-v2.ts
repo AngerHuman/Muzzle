@@ -438,6 +438,25 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   // Ops port
   // ---------------------------------------------------------------------------
 
+  /**
+   * The connection an ephemeral (pre-HELLO) op rides on. No HELLO ran, so
+   * there is no session id, no slot and no session row; the connection exists
+   * only to translate this one op's answer frames onto the tunnel. It is
+   * deliberately NOT cached in `connections`: an ephemeral tunnel is never
+   * admitted, so `notifyPort.onClosed` never fires for it and a cached entry
+   * would leak.
+   */
+  function ephemeralConnection(exclaveId: ExclaveId, tunnel: Tunnel): TunnelExclaveConnection {
+    const ctx: AppContext = { kind: "ws", requestId: newRequestId(), exclaveId };
+    const connection = new TunnelExclaveConnection(
+      tunnel,
+      { exclaveId, remoteAddr: null, userAgent: null, ctx },
+      hub,
+    );
+    connection.sessionId = "";
+    return connection;
+  }
+
   const opsPort: HubOpsPort = {
     async onOp(exclaveId: ExclaveId, tunnel: Tunnel, op) {
       // The connection always exists here: the kernel dispatches ops only
@@ -510,6 +529,67 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       const connection = tunnel === undefined ? undefined : connections.get(tunnel);
       if (connection) hub.heartbeat(connection);
       deps.onEventAck?.(exclaveId, ack.eventId);
+    },
+
+    /**
+     * The ephemeral pre-HELLO op (e.g. the installer's `sudo.execdDownloadToken`
+     * mint): the peer certificate already named the exclave in
+     * `resolvePeer`, but no session exists — the ops_log row carries a null
+     * `sessionId`, no slot is touched and no 4409 arbitration runs. The peer
+     * waits on exactly one answer, so a handler that crashed before sending
+     * must still get an error frame rather than a silent hang.
+     */
+    async onEphemeralOp(exclaveId: ExclaveId, tunnel: Tunnel, op) {
+      const connection = ephemeralConnection(exclaveId, tunnel);
+      connection.noteOpStart(op.opId);
+      const startedAt = performance.now();
+      const ts = new Date().toISOString();
+      const payload: Record<string, unknown> = {
+        type: "op",
+        opId: op.opId,
+        method: op.method,
+        params: op.params,
+        deadlineMs: op.deadlineMs,
+        ...(op.idempotencyKey !== undefined ? { idempotencyKey: op.idempotencyKey } : {}),
+      };
+
+      await appContext.run(connection.identity.ctx, async () => {
+        const record = (outcome: OpOutcome): void => {
+          try {
+            const entry = insertOpLog(db, {
+              ts,
+              exclaveId,
+              // No session ever existed on this connection.
+              sessionId: null,
+              opId: op.opId,
+              method: op.method,
+              params: op.params,
+              status: outcome.status,
+              errorCode: outcome.errorCode,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              sourceId: outcome.sourceId ?? null,
+            });
+            hub.broadcastLogEntry(entry);
+          } catch (error) {
+            console.warn("[ops-log] failed to record op:", (error as Error).message);
+          }
+        };
+
+        try {
+          record(await ops.handle(connection, payload));
+        } catch {
+          connection.noteOpAbort(op.opId);
+          // The peer is blocked on this one answer: answer the crash with a
+          // server_error frame instead of letting it time out silently.
+          connection.send({
+            type: "err",
+            opId: op.opId,
+            code: "server_error",
+            message: "Internal server error.",
+          });
+          record({ status: "err", errorCode: "server_error" });
+        }
+      });
     },
     // onDrainAck intentionally absent: no v1 counterpart yet.
   };
