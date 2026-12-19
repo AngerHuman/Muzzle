@@ -354,3 +354,5 @@ export const FIELD_PRESENT = "<REDACTED>";
 /** A field is absent or empty upstream. */
 export const FIELD_EMPTY = "EMPTY";
 export const FIELD_MARKERS: readonly string[] = [FIELD_PRESENT, FIELD_EMPTY];
+/** The presence marker a `secrets.list` entry carries per string field. */
+export type FieldMarker = typeof FIELD_PRESENT | typeof FIELD_EMPTY;
