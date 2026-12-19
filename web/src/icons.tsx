@@ -10,12 +10,15 @@ export type IconName =
   | "edit"
   | "exclaves"
   | "eye"
+  | "filter"
   | "globe"
   | "info"
   | "key"
   | "lock"
   | "logout"
   | "menu"
+  | "pause"
+  | "play"
   | "plus"
   | "refresh"
   | "search"
@@ -52,6 +55,7 @@ const ICONS: Record<
     circles: [[12, 12, 3]],
     paths: ["M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12Z"],
   },
+  filter: { circles: [], paths: ["M4 5h16l-6.5 7.5V19l-3 1.5v-8L4 5Z"] },
   globe: {
     circles: [[12, 12, 9]],
     paths: ["M3.5 12h17", "M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18Z"],
@@ -68,6 +72,15 @@ const ICONS: Record<
     paths: ["M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4", "M14 8l4 4-4 4", "M18 12H9"],
   },
   menu: { circles: [], paths: ["M4 7h16", "M4 12h16", "M4 17h16"] },
+  pause: {
+    circles: [],
+    rects: [
+      [8.5, 7, 3, 10, 1.2],
+      [14.5, 7, 3, 10, 1.2],
+    ],
+    paths: [],
+  },
+  play: { circles: [], paths: ["M9 7.5v9l7.5-4.5L9 7.5Z"] },
   plus: { circles: [], paths: ["M12 5v14", "M5 12h14"] },
   refresh: {
     circles: [],

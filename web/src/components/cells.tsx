@@ -33,7 +33,9 @@ export function IdentityCell({
         <Icon name={icon} size={17} />
       </span>
       <span className="exclave-cell__copy">
-        <span className="exclave-cell__name">{name}</span>
+        <span className="exclave-cell__name" title={typeof name === "string" ? name : undefined}>
+          {name}
+        </span>
         <span className="exclave-cell__id">{id}</span>
       </span>
     </div>

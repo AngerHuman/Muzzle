@@ -152,7 +152,7 @@ describe("App shell", () => {
     await mount();
 
     expect(document.title).toBe("Logs · Muzzle");
-    expect(text()).toContain("Recent ops");
+    expect(text()).toContain("Unified chronological ledger");
     const active = document.querySelector(".nav-item.is-active");
     expect(active?.getAttribute("href")).toBe("/logs");
   });

@@ -12,7 +12,7 @@ export function PageHeader({
 }: {
   eyebrow: string;
   title: string;
-  description: string;
+  description: ReactNode;
   actions?: ReactNode;
 }) {
   return (
@@ -213,11 +213,14 @@ function popDialog(id: string): DialogEntry | undefined {
   return topDialog();
 }
 
-/** Body scroll lock, reference-counted so overlapping dialogs unlock once. */
+/**
+ * Body scroll lock, reference-counted so overlapping dialogs unlock once.
+ * Exported for overlay surfaces outside DialogShell (the logs inspector).
+ */
 let scrollLocks = 0;
 let overflowBeforeLock = "";
 
-function lockScroll(): void {
+export function lockScroll(): void {
   if (scrollLocks === 0) {
     overflowBeforeLock = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -225,7 +228,7 @@ function lockScroll(): void {
   scrollLocks += 1;
 }
 
-function unlockScroll(): void {
+export function unlockScroll(): void {
   if (scrollLocks === 0) return;
   scrollLocks -= 1;
   if (scrollLocks === 0) document.body.style.overflow = overflowBeforeLock;
@@ -435,12 +438,13 @@ export function DialogShell({
  * `[tabindex="-1"]` and `disabled` are filtered for every candidate, not just
  * for buttons: an element the author took out of the tab order, or a control
  * that cannot take a focus, must not be mistaken for the first control.
+ * Exported for overlay surfaces outside DialogShell (the logs inspector).
  */
 const FOCUSABLE = ["a[href]", "button", "input", "select", "textarea", "[tabindex]"]
   .map((selector) => `${selector}:not([disabled]):not([tabindex="-1"])`)
   .join(", ");
 
-function focusableIn(container: HTMLElement | null): HTMLElement[] {
+export function focusableIn(container: HTMLElement | null): HTMLElement[] {
   if (!container) return [];
   return [...container.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
     // A hidden input can never take the focus; counting it as the first
@@ -450,11 +454,12 @@ function focusableIn(container: HTMLElement | null): HTMLElement[] {
 }
 
 /**
- * Tab stays inside the dialog: from the last control it wraps to the first,
- * Shift+Tab from the first wraps to the last, and a focus that escaped the
- * dialog is pulled back in.
+ * Tab stays inside the container: from the last control it wraps to the
+ * first, Shift+Tab from the first wraps to the last, and a focus that escaped
+ * the container is pulled back in. Exported for overlay surfaces outside
+ * DialogShell (the logs inspector) so the traps cannot drift apart.
  */
-function trapFocus(event: KeyboardEvent, container: HTMLElement | null): void {
+export function trapFocus(event: KeyboardEvent, container: HTMLElement | null): void {
   const items = focusableIn(container);
   const first = items[0];
   const last = items[items.length - 1];
@@ -475,4 +480,17 @@ function trapFocus(event: KeyboardEvent, container: HTMLElement | null): void {
     event.preventDefault();
     first.focus();
   }
+}
+
+/**
+ * One label/value row of a detail meta grid — shared by the logs inspector
+ * and the exclave detail dialog so the markup cannot drift.
+ */
+export function MetaItem({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="detail-meta__item">
+      <span className="detail-meta__label">{label}</span>
+      <span className="detail-meta__value">{children}</span>
+    </div>
+  );
 }
