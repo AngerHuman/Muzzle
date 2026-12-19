@@ -8,7 +8,6 @@ import type {
   ExclaveExecutorPosture,
   ExclaveRecord,
   ExclaveSudoState,
-  ExecdDownloadTokenResponse,
   ExecdLatestResponse,
 } from "../shared/types";
 import { type SudoGateSectionDeps, SudoGateSectionView } from "./SudoGateSection";
@@ -57,13 +56,10 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
   updates: UpdateCall[];
   revokes: RevokeCall[];
   refreshes: () => number;
-  mints: () => number;
-  mintTokens: () => string[];
 } {
   const patches: PatchCall[] = [];
   const updates: UpdateCall[] = [];
   const revokes: RevokeCall[] = [];
-  const mintTokens: string[] = [];
   let refreshCount = 0;
   const base: SudoGateSectionDeps = {
     patchSudo(id, patch) {
@@ -80,18 +76,6 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
       revokes.push({ id, killInFlight });
       return { revoked: true, pushed: true };
     },
-    async mintExecdDownloadToken(target) {
-      const token = `exd_${mintTokens.length + 1}`;
-      mintTokens.push(token);
-      const payload: ExecdDownloadTokenResponse = {
-        token,
-        target,
-        version: latestRelease.version,
-        sha256: "a".repeat(64),
-        url: `/api/execd/download?token=${token}`,
-      };
-      return payload;
-    },
     async fetchLatest() {
       return latestRelease;
     },
@@ -102,8 +86,6 @@ function makeDeps(overrides: Partial<SudoGateSectionDeps> = {}): {
     updates,
     revokes,
     refreshes: () => refreshCount,
-    mints: () => mintTokens.length,
-    mintTokens: () => [...mintTokens],
   };
 }
 
@@ -175,7 +157,7 @@ describe("posture states", () => {
       label: "Linux · no executor detected",
       switchDisabled: false,
       setup: "open",
-      contains: "Run the one-line host setup below to install muzzle-execd.",
+      contains: "Run the one-line host setup below to install muzzle-execd",
     },
     {
       name: "linux executor missing the host identity",
@@ -217,7 +199,7 @@ describe("posture states", () => {
       setup: "hidden",
     },
     {
-      name: "outdated execd (2.0.0 outside ^2.1.0) blocks enabling and shows the update command",
+      name: "outdated execd (2.0.0 outside ^2.1.0) shows the update command; enabling stays open (grants stay blocked server-side)",
       record: exclave({
         sudo: sudoState({
           enabled: false,
@@ -226,9 +208,50 @@ describe("posture states", () => {
       }),
       tone: "warn",
       label: "Linux · execd outdated (2.0.0 not in ^2.1.0)",
-      switchDisabled: true,
+      switchDisabled: false,
       setup: "open",
-      contains: "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>",
+      contains: "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000",
+    },
+    {
+      name: "bootstrap: gate disabled, no posture yet — enabling stays open so the installer can mint over mTLS",
+      record: exclave({ sudo: sudoState({ enabled: false, posture: null, lastPostureAt: null }) }),
+      tone: "offline",
+      label: "No posture reported (legacy binary)",
+      switchDisabled: false,
+      setup: "open",
+    },
+    {
+      name: "bootstrap: gate disabled, executor missing — enabling stays open",
+      record: exclave({
+        sudo: sudoState({ enabled: false, posture: posture({ executor: NO_EXECUTOR }) }),
+      }),
+      tone: "warn",
+      label: "Linux · no executor detected",
+      switchDisabled: false,
+      setup: "open",
+    },
+    {
+      name: "gate disabled on a non-Linux build target — enabling is blocked",
+      record: exclave({
+        target: "bun-darwin-arm64",
+        sudo: sudoState({ enabled: false }),
+      }),
+      tone: "active",
+      label: "Linux · muzzle-execd",
+      switchDisabled: true,
+      setup: "closed",
+      contains: "Sudo gate v2 supports Linux hosts with systemd only.",
+    },
+    {
+      name: "gate disabled with an attested macOS posture — enabling is blocked",
+      record: exclave({
+        sudo: sudoState({ enabled: false, posture: posture({ os: "darwin" }) }),
+      }),
+      tone: "offline",
+      label: "macOS · unsupported in v2",
+      switchDisabled: true,
+      setup: "hidden",
+      contains: "Sudo gate v2 supports Linux hosts with systemd only.",
     },
     {
       name: "soft update available (2.1.0 > installed 2.0.0, allowed *)",
@@ -304,14 +327,14 @@ describe("posture states", () => {
       "Linux · execd outdated (2.0.0 not in ^2.1.0)",
     );
     expect(container.textContent).toContain("execd=2.0.0 · allowed=^2.1.0");
-    expect(container.textContent).toContain(
-      "sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>",
-    );
+    expect(container.textContent).toContain("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000");
+    expect(container.textContent).not.toContain("--token");
     expect(container.textContent).toContain("--execd-file");
-    // The offline fallback is the pinned --execd-file, not --token.
-    expect(container.textContent).toContain("--execd-sha256 <sha256> instead of --token");
-    // Enabling is blocked while outdated; the setup block is open.
-    expect(switchButton(container)?.disabled).toBe(true);
+    // The offline fallback is the pinned --execd-file.
+    expect(container.textContent).toContain("--execd-sha256 <sha256>");
+    // Enabling is NOT blocked by an outdated execd anymore (the bootstrap
+    // flow): the Hub still refuses the grants themselves until the update.
+    expect(switchButton(container)?.disabled).toBe(false);
     expect(container.querySelector(".sudo-setup-toggle")?.getAttribute("aria-expanded")).toBe(
       "true",
     );
@@ -330,6 +353,10 @@ describe("posture states", () => {
     );
     expect(container.textContent).toContain("execd=2.0.0 · allowed=* · latest=2.1.0");
     expect(switchButton(container)?.disabled).toBe(false);
+    // The notice is honest about the reuse semantics: a re-run keeps the
+    // in-range installed execd; a real upgrade goes through --execd-file.
+    expect(container.textContent).toContain("so re-running the installer keeps it");
+    expect(container.textContent).toContain("--execd-file <path> --execd-sha256 <sha256>");
   });
 });
 
@@ -354,6 +381,25 @@ describe("allow sudo switch", () => {
     await settle();
 
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
+    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
+  });
+
+  test("bootstrap: enabling with no executor installed PATCHes {enabled:true} (the installer mints over mTLS afterwards)", async () => {
+    const { deps, updates, patches } = makeDeps();
+    const { container } = renderSection(
+      exclave({
+        sudo: sudoState({ enabled: false, posture: posture({ executor: NO_EXECUTOR }) }),
+      }),
+      deps,
+    );
+    await settle();
+
+    // The switch is open even though nothing can elevate yet.
+    expect(switchButton(container)?.disabled).toBe(false);
+    click(".sudo-switch", container);
+    await settle();
+
     expect(updates).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
     expect(patches).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
   });
@@ -602,20 +648,31 @@ describe("host setup", () => {
     expect(noExec.container.querySelector("#sudo-host-setup")).not.toBeNull();
   });
 
-  test("prefills the one command with the posture agent uid and a minted token", async () => {
-    const { deps, mints, mintTokens } = makeDeps();
+  test("prefills the secret-free command with the posture agent uid", async () => {
+    const { deps } = makeDeps();
     const { container } = renderSection(noExecRecord(), deps);
     await settle();
 
-    // Rendering the open block mints a token for the exclave's target.
-    expect(mints()).toBe(1);
-    expect(mintTokens()[0]).toBe("exd_1");
     const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
-    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token exd_1");
+    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000");
+    // No token anywhere in the setup block.
+    expect(container.querySelector("#sudo-host-setup")?.textContent ?? "").not.toContain("--token");
     // The old multi-file setup snippets are gone.
     expect(container.querySelector("#sudo-host-setup")?.textContent ?? "").not.toContain(
       "grant-keys.json",
     );
+  });
+
+  test("the hint names the enable-first order, the automatic mTLS mint and the offline fallback", async () => {
+    const { deps } = makeDeps();
+    const { container } = renderSection(noExecRecord(), deps);
+    await settle();
+
+    const hint = container.querySelector("#sudo-host-setup .field__hint")?.textContent ?? "";
+    expect(hint).toContain('Enable "Allow sudo" first');
+    expect(hint).toContain("embedded mTLS credentials");
+    expect(hint).toContain("--execd-file");
+    expect(hint).toContain("--grant-keys-file");
   });
 
   test("prefills <uid> when the posture carries no agent uid", async () => {
@@ -627,33 +684,18 @@ describe("host setup", () => {
     await settle();
 
     const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
-    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token exd_1");
+    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>");
   });
 
-  test("a failed mint shows the command with a placeholder and the server error", async () => {
-    const { deps } = makeDeps({
-      mintExecdDownloadToken: async () => {
-        throw new ApiError("no token", 500);
-      },
-    });
-    const { container } = renderSection(noExecRecord(), deps);
-    await settle();
-
-    const snippet = container.querySelector("#sudo-host-setup pre")?.textContent ?? "";
-    expect(snippet).toBe("sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token <download-token>");
-    expect(container.querySelector('.form-error[role="alert"]')?.textContent).toContain("no token");
-  });
-
-  test("copying re-mints a fresh single-use token and copies that command", async () => {
+  test("copying copies the secret-free command", async () => {
     const written: string[] = [];
     Object.defineProperty(globalThis.navigator, "clipboard", {
       value: { writeText: async (text: string) => void written.push(text) },
       configurable: true,
     });
-    const { deps, mints, mintTokens } = makeDeps();
+    const { deps } = makeDeps();
     const { container } = renderSection(noExecRecord(), deps);
     await settle();
-    expect(mints()).toBe(1);
 
     const button = container.querySelector<HTMLButtonElement>(".sudo-snippet button");
     interact(() => {
@@ -661,11 +703,7 @@ describe("host setup", () => {
     });
     await settle();
 
-    // The copy re-minted: the clipboard carries the fresh token, not the
-    // one shown before the click.
-    expect(mints()).toBe(2);
-    expect(mintTokens()[1]).toBe("exd_2");
-    expect(written).toEqual(["sudo ./muzzle-mcp --sudo-gate --allow-uid 1000 --token exd_2"]);
+    expect(written).toEqual(["sudo ./muzzle-mcp --sudo-gate --allow-uid 1000"]);
     expect(button?.textContent).toBe("Copied");
   });
 

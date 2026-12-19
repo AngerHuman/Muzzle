@@ -6,6 +6,8 @@ import {
   type ExclavePosture,
   type ExclaveSudoState,
   SUDO_REQUEST_LIMITS,
+  type SudoExecdDownloadTokenParams,
+  type SudoExecdDownloadTokenResult,
   type SudoGrantEnvelope,
   type SudoGrantPayload,
   type SudoPolicy,
@@ -15,8 +17,11 @@ import {
   type SudoRevokeReason,
   type SudoStatusResult,
 } from "@muzzle/protocol/sudo";
+import type { BuildTarget } from "@muzzle/protocol/vocabulary";
+import { HttpError } from "../../core/errors";
 import { parseExclaveSudoState } from "../../core/sudo-state";
 import { type ExclaveRecord, getExclaveRecord, type PresenceSource } from "../exclaves";
+import { EXECD_BUILD_TARGETS, type ExecdDownloadTokenResponse } from "./execd-dist";
 import {
   createSudoRequest,
   findSudoRequestByIdempotency,
@@ -604,6 +609,96 @@ export function handleSudoReport(
 }
 
 /**
+ * `sudo.execdDownloadToken`: the installer's one-shot download-token mint.
+ * The mTLS client certificate already named the exclave (the ephemeral
+ * pre-HELLO path resolves it before any frame is read, and unknown/revoked
+ * certificates never reach this handler), so the remaining questions are the
+ * gate state and the target binding. The minted token is bound to this
+ * exclave and target, single-use and short-lived; the structured audit line
+ * deliberately never carries it.
+ */
+export async function handleSudoExecdDownloadToken(
+  deps: SudoServiceDeps,
+  exclaveId: string,
+  params: SudoExecdDownloadTokenParams,
+): Promise<SudoExecdDownloadTokenResult> {
+  const row = getExclaveSudoRow(deps.db, exclaveId);
+  if (row === undefined) {
+    throw new SudoError("not_found", `unknown exclave "${exclaveId}".`, {
+      reason: "exclave",
+      exclaveId,
+    });
+  }
+  // Revocation outranks everything, exactly like the grant gate: a token
+  // minted a second ago must not survive the revoke.
+  if (row.revoked_at !== null) {
+    throw new SudoError("sudo_unavailable", "exclave revoked", {
+      reason: "revoked",
+      exclaveId,
+    });
+  }
+  if (row.sudo_enabled !== 1) {
+    throw new SudoError("sudo_disabled", "sudo disabled", {
+      reason: "disabled",
+      exclaveId,
+    });
+  }
+  // The mint is bound to the exclave's own build target: an absent param
+  // defaults to it, a present one must match it exactly — the certificate
+  // names the exclave, never an arbitrary target.
+  const target = params.target ?? row.target;
+  if (target !== row.target) {
+    throw new SudoError("bad_request", "target does not match the exclave's build target.", {
+      reason: "target_mismatch",
+      exclaveId,
+    });
+  }
+  if (!EXECD_BUILD_TARGETS.includes(target as BuildTarget)) {
+    throw new SudoError("sudo_unavailable", "unsupported target", {
+      reason: "unsupported_target",
+      exclaveId,
+      target,
+    });
+  }
+  const execdDist = deps.execdDist;
+  if (execdDist === undefined) {
+    throw new SudoError("server_error", "execd distribution is not wired.", {
+      reason: "execd_dist_missing",
+    });
+  }
+  let minted: ExecdDownloadTokenResponse;
+  try {
+    minted = await execdDist.mintDownloadToken(target, { exclaveId });
+  } catch (error) {
+    // A release-resolution failure (GitHub unreachable, no asset) is an
+    // unavailable download, not a defect: answer it with the domain code so
+    // the installer can suggest the --execd-file fallback.
+    if (error instanceof HttpError) {
+      throw new SudoError("sudo_unavailable", error.message, {
+        reason: "download_unavailable",
+        exclaveId,
+      });
+    }
+    throw error;
+  }
+  // Structured audit line (F53) — deliberately WITHOUT the token.
+  warnSudo("execd download token minted", {
+    exclaveId,
+    target: minted.target,
+    version: minted.version,
+    expiresAt: minted.expiresAt,
+  });
+  return {
+    token: minted.token,
+    target: minted.target,
+    version: minted.version,
+    sha256: minted.sha256,
+    url: minted.url,
+    expiresAt: minted.expiresAt,
+  };
+}
+
+/**
  * Whether one exclave may use sudo right now: the gate enabled, the exclave
  * not revoked, and a posture that can actually elevate. The hub's
  * `Ready.sudoEnabled` resolves through this, so it stays pure — no minting,
@@ -614,6 +709,19 @@ export function isExclaveSudoReady(deps: SudoServiceDeps, exclaveId: string): bo
   if (row === undefined || row.sudo_enabled !== 1 || row.revoked_at !== null) return false;
   const posture = parseSudoGateState(row).posture;
   return posture !== null && canPostureElevate(posture);
+}
+
+/**
+ * Whether an exclave may hold a live download token right now: the row
+ * exists, is not revoked and the gate is enabled. This is the
+ * defense-in-depth check the execd distribution asks at token
+ * validate/consume time — deliberately NOT the elevatable-posture readiness
+ * of `isExclaveSudoReady`: the installer must be able to mint BEFORE execd
+ * is installed (the bootstrap flow, docs/design/sudo-gate.md).
+ */
+export function isExclaveSudoEnabled(deps: SudoServiceDeps, exclaveId: string): boolean {
+  const row = getExclaveSudoRow(deps.db, exclaveId);
+  return row !== undefined && row.revoked_at === null && row.sudo_enabled === 1;
 }
 
 /**
@@ -699,10 +807,18 @@ function requireSudoGateRow(deps: SudoServiceDeps, exclaveId: string): ExclaveSu
 
 /**
  * `PATCH /api/exclaves/:id/sudo`: reshapes one exclave's gate. Opening it
- * (`enabled: true`) demands a posture that can actually elevate — the REST
- * route maps the refusal to 409. Closing it (`enabled: false`) is the full
- * revoke triple: grants scrubbed, pendings turned `revoked`, the exclave
- * pushed `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
+ * (`enabled: true`) is the bootstrap step of the installer flow
+ * (docs/design/sudo-gate.md): the operator may flip the switch BEFORE
+ * muzzle-execd is installed or the posture is elevatable — the installer
+ * then mints its download token over mTLS against exactly this enabled
+ * flag, installs execd, and the posture arrives afterwards. What stays
+ * refused when opening: a revoked exclave, a non-Linux build target (no
+ * execd artifact exists for it) and an attested non-Linux posture. Grants
+ * remain fail-closed independently — `evaluateSudoGate` still demands an
+ * elevatable posture and an allowed execd version on every `sudo.request`.
+ * Closing it (`enabled: false`) is the full revoke triple: grants scrubbed,
+ * pendings turned `revoked`, the exclave pushed
+ * `sudo.revoke { reason: "policy_disabled", killInFlight: true }`.
  */
 export function updateExclaveSudoPolicy(
   deps: SudoServiceDeps,
@@ -721,10 +837,23 @@ export function updateExclaveSudoPolicy(
         exclaveId,
       });
     }
+    // muzzle-execd is Linux-only: a gate on any other build target could
+    // never become elevatable, so opening it is refused up front.
+    if (!EXECD_BUILD_TARGETS.includes(row.target as BuildTarget)) {
+      throw new SudoError("sudo_unavailable", "unsupported target", {
+        reason: "unsupported_target",
+        exclaveId,
+        target: row.target,
+      });
+    }
+    // An attested non-Linux posture contradicts the Linux target; a missing
+    // posture (execd not installed yet) is the bootstrap case and passes.
     const posture = parseSudoGateState(row).posture;
-    if (posture === null || !canPostureElevate(posture)) {
-      throw new SudoError("sudo_unavailable", "executor unavailable", {
-        reason: "executor_unavailable",
+    if (posture !== null && posture.os !== "linux") {
+      throw new SudoError("sudo_unavailable", "unsupported target", {
+        reason: "unsupported_target",
+        exclaveId,
+        os: posture.os,
       });
     }
   }

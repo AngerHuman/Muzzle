@@ -232,46 +232,45 @@ All routes except `/api/health` and public auth steps require admin
 credentials. Errors are JSON `{ "error": "..." }`, request bodies are capped at
 1 000 000 bytes, and responses carry `cache-control: no-store`.
 
-| Method and path                         | Notes                                                                                                         |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `GET /api/health`                       | `{ok, mock, version, commit}`; public, no auth. `version` is the root `version.txt`, `commit` the image build |
-| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; does **not** set a cookie                                          |
-| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                                              |
-| `POST /api/auth/pair/redeem`            | public (code = credential); sets HttpOnly cookie                                                              |
-| `POST /api/auth/pair/consume`           | public; returns bearer token for CLI                                                                          |
-| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                                            |
-| `POST /api/auth/logout`                 | deletes session and clears cookie                                                                             |
-| `GET /api/exclaves`                     | list with live presence                                                                                       |
-| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` on duplicate name                          |
-| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`                      |
-| `GET`/`DELETE /api/exclaves/:id`        | record; hard delete (row, artifact, live socket) → `204`                                                      |
-| `GET /api/exclaves/:id/download`        | streams artifact; `410` after revoke                                                                          |
-| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; closes live session with `4403`                                                              |
-| `GET /api/exclaves/:id/sessions`        | session history for one exclave                                                                               |
-| `GET /api/secrets`                      | masked entries + provenance (origin, source, freshness, pending…)                                             |
-| `POST /api/secrets`                     | `201`; `data` up to 256 KiB, `note` up to 4 KiB                                                               |
-| `PATCH /api/secrets/:id`                | editing `value`/`data`/`type` on a bound secret → `422 value_managed_by_source`                               |
-| `DELETE /api/secrets/:id`               | `204`                                                                                                         |
-| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                                                  |
-| `POST /api/sources`                     | `201`                                                                                                         |
-| `GET /api/sources/kinds`                | `{kinds}` — form descriptors; sole driver is `vaultwarden`                                                    |
-| `GET`/`PATCH`/`DELETE /api/sources/:id` | record, partial update, delete (`?force=1` unbinds secrets)                                                   |
-| `POST /api/sources/:id/probe`           | tests connection/decryption; success triggers sync                                                            |
-| `GET /api/sources/:id/items`            | source items as seen by the provider                                                                          |
-| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                                                  |
-| `POST /api/sources/:id/sync`            | `{report}`; manual presence sync                                                                              |
-| `GET /api/secrets/:id/binding`          | secret binding; `404` if unbound                                                                              |
-| `POST /api/secrets/:id/unbind`          | unbind secret → `{secretId}` (also `DELETE /api/bindings/:secretId`)                                          |
-| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                                 |
-| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id cursor), `limit` 1..1000 (200)                          |
-| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`                          |
-| `PATCH /api/exclaves/:id/sudo`          | `{enabled?}`; `409` without an elevating posture                                                              |
-| `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                                           |
-| `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit` 1..200, `requestId`) → `{requests, nextBefore}`  |
-| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet                                       |
-| `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                                      |
-| `POST /api/execd/download-token`        | admin-only; mints a single-use 10-minute token for `--sudo-gate`                                              |
-| `GET /api/execd/download?token=`        | token-only; streams compiled `muzzle-execd` with `x-execd-sha256`                                             |
+| Method and path                         | Notes                                                                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/health`                       | `{ok, mock, version, commit}`; public, no auth. `version` is the root `version.txt`, `commit` the image build                                                 |
+| `POST /api/auth/login`                  | `{password}` → `{token, user, expiresAt}`; does **not** set a cookie                                                                                          |
+| `POST /api/auth/pair`                   | admin-only; `{code, expires_in}`                                                                                                                              |
+| `POST /api/auth/pair/redeem`            | public (code = credential); sets HttpOnly cookie                                                                                                              |
+| `POST /api/auth/pair/consume`           | public; returns bearer token for CLI                                                                                                                          |
+| `GET /api/auth/session`                 | `{authenticated, user, expiresAt}`                                                                                                                            |
+| `POST /api/auth/logout`                 | deletes session and clears cookie                                                                                                                             |
+| `GET /api/exclaves`                     | list with live presence                                                                                                                                       |
+| `POST /api/exclaves/build`              | `{name, port, baseUrl, target}` → `201 {exclave, fileName}`; `409` on duplicate name                                                                          |
+| `GET /api/exclaves/rotation-status`     | `?pinsHash=<sha256-hex>`; `{rotationWindowMs, expectPinsHash, safeToRotate, exclaves[]}`                                                                      |
+| `GET`/`DELETE /api/exclaves/:id`        | record; hard delete (row, artifact, live socket) → `204`                                                                                                      |
+| `GET /api/exclaves/:id/download`        | streams artifact; `410` after revoke                                                                                                                          |
+| `POST /api/exclaves/:id/revoke`         | `ExclaveRecord`; closes live session with `4403`                                                                                                              |
+| `GET /api/exclaves/:id/sessions`        | session history for one exclave                                                                                                                               |
+| `GET /api/secrets`                      | masked entries + provenance (origin, source, freshness, pending…)                                                                                             |
+| `POST /api/secrets`                     | `201`; `data` up to 256 KiB, `note` up to 4 KiB                                                                                                               |
+| `PATCH /api/secrets/:id`                | editing `value`/`data`/`type` on a bound secret → `422 value_managed_by_source`                                                                               |
+| `DELETE /api/secrets/:id`               | `204`                                                                                                                                                         |
+| `GET /api/sources`                      | `{sources}` + `bindingCount`                                                                                                                                  |
+| `POST /api/sources`                     | `201`                                                                                                                                                         |
+| `GET /api/sources/kinds`                | `{kinds}` — form descriptors; sole driver is `vaultwarden`                                                                                                    |
+| `GET`/`PATCH`/`DELETE /api/sources/:id` | record, partial update, delete (`?force=1` unbinds secrets)                                                                                                   |
+| `POST /api/sources/:id/probe`           | tests connection/decryption; success triggers sync                                                                                                            |
+| `GET /api/sources/:id/items`            | source items as seen by the provider                                                                                                                          |
+| `GET /api/sources/:id/bindings`         | `{bindings}`                                                                                                                                                  |
+| `POST /api/sources/:id/sync`            | `{report}`; manual presence sync                                                                                                                              |
+| `GET /api/secrets/:id/binding`          | secret binding; `404` if unbound                                                                                                                              |
+| `POST /api/secrets/:id/unbind`          | unbind secret → `{secretId}` (also `DELETE /api/bindings/:secretId`)                                                                                          |
+| `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                                                                                 |
+| `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id cursor), `limit` 1..1000 (200)                                                                          |
+| `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`                                                                          |
+| `PATCH /api/exclaves/:id/sudo`          | `{enabled?}`; `409` for a revoked exclave or a non-Linux target/posture (enabling before execd is installed — the bootstrap flow — is allowed)                |
+| `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                                                                                           |
+| `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit` 1..200, `requestId`) → `{requests, nextBefore}`                                                  |
+| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet; also accepts a Bearer download token                                                 |
+| `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                                                                                      |
+| `GET /api/execd/download`               | Bearer-token-only (query ignored); streams `muzzle-execd` with `x-execd-sha256`; tokens are minted over mTLS (`sudo.execdDownloadToken`), no admin mint route |
 
 - `before` on `/api/logs` is an exclusive id cursor: responses return only rows
   with a smaller `id`; request `limit + 1` to check for more.

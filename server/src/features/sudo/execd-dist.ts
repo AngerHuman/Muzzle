@@ -15,20 +15,26 @@ import { HttpError } from "../../core/errors";
  * `muzzle-execd-<version>-<platform>` asset for the requested Linux target,
  * verifies it against the release's `sha256sums.txt`, caches it under
  * `<artifactDir>/execd` and hands it out over the token-authenticated HTTP
- * endpoint, so `sudo ./muzzle-mcp --sudo-gate --token …` on a host can fetch a
- * pinned binary without admin cookies and without base64-ing ~90 MiB through
- * a JSON-RPC frame.
+ * endpoint, so `sudo ./muzzle-mcp --sudo-gate` on a host can fetch a pinned
+ * binary without admin cookies and without base64-ing ~90 MiB through a
+ * JSON-RPC frame. The installer mints its single-use token itself over the
+ * exclave mTLS channel (`sudo.execdDownloadToken`), so no user token ever
+ * appears in the Console, argv, a URL or a log line.
  *
  * Delivery contract (separate from the exclave TCP ops channel):
  *
  *   GET  /api/execd/latest                        (admin session)  -> { version, tag }
- *   POST /api/execd/download-token                (admin session)  { target }
- *     -> { token, target, version, sha256, url }   — `version` is the execd's own SemVer
- *   GET  /api/execd/download?token=…                (token only)
+ *   GET  /api/execd/download                      (Bearer token only)
  *     -> application/octet-stream, header x-execd-sha256
  *
- * Tokens are single-use and expire after `EXECD_DOWNLOAD_TOKEN_TTL_MS`; the
- * download consumes the token, so a leaked URL is dead on first use.
+ * The installer mints its own token over the exclave mTLS channel
+ * (`sudo.execdDownloadToken`, docs/design/sudo-gate.md) — there is no admin
+ * mint route — so the token never appears in a URL, argv or log line: `url` is the token-free download path
+ * and the token rides only the `Authorization: Bearer` header. Tokens are
+ * single-use and expire after `EXECD_DOWNLOAD_TOKEN_TTL_MS`; the download
+ * consumes the token, so a leaked header value is dead on first use. A token
+ * minted for an exclave stops working the moment that exclave is revoked or
+ * its sudo gate is disabled (`isExclaveAllowed`, defense in depth).
  *
  * Cached artifacts are content-addressed by the release version + target
  * (`muzzle-execd-<version>-<target>-<sha256>`), so a Hub restart serves the same
@@ -36,7 +42,7 @@ import { HttpError } from "../../core/errors";
  * `EXECD_RELEASE_LIST_TTL_MS` and refreshed stale-while-revalidate on error.
  */
 
-/** Download tokens live 10 minutes: long enough to copy, short enough to leak safely. */
+/** Download tokens live 10 minutes: short-lived for the installer's immediate use. */
 export const EXECD_DOWNLOAD_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 /** How long the resolved latest `execd-v*` release is cached before re-listing. */
@@ -47,13 +53,19 @@ export const EXECD_BUILD_TARGETS: readonly BuildTarget[] = BUILD_TARGETS.filter(
   target.startsWith("bun-linux-"),
 );
 
-/** The `POST /api/execd/download-token` response (and the console's prefill source). */
+/** The token-free download path; the token rides the Authorization header only. */
+export const EXECD_DOWNLOAD_PATH = "/api/execd/download";
+
+/** The `sudo.execdDownloadToken` op result the installer mints over mTLS. */
 export interface ExecdDownloadTokenResponse {
   token: string;
   target: BuildTarget;
   version: string;
   sha256: string;
+  /** Token-free download path (`EXECD_DOWNLOAD_PATH`); never carries the token. */
   url: string;
+  /** ISO expiry of the single-use token. */
+  expiresAt: string;
 }
 
 /** A downloaded (or cache-hit) execd artifact. */
@@ -74,6 +86,12 @@ interface PendingDownload {
   sha256: string;
   path: string;
   expiresAtMs: number;
+  /**
+   * The exclave the token was minted for (every mint comes over the mTLS ops
+   * channel and is bound). The token stops validating the moment that
+   * exclave is revoked or its sudo gate closes.
+   */
+  exclaveId: string;
 }
 
 /** One HTTP answer, reduced to what the release fetcher needs (test seam). */
@@ -111,6 +129,13 @@ export interface ExecdDistributionDeps {
   fetchFn?: ReleaseFetchFn;
   /** Release-list cache TTL override (tests shrink it). */
   releaseListTtlMs?: number;
+  /**
+   * Defense in depth for the bound tokens: asked at validate/consume time
+   * whether the minted-for exclave may still download (active and
+   * sudo-enabled). A token minted before a revoke/disable must fail after
+   * it. The composition root always wires it.
+   */
+  isExclaveAllowed: (exclaveId: string) => boolean;
 }
 
 /** sha256 of the downloaded bytes (verified against the release's sha256sums.txt). */
@@ -401,11 +426,17 @@ export class ExecdDistribution {
   }
 
   /**
-   * Mints a single-use download token for a target's current artifact.
-   * Admin-only at the route; the token itself is the download credential.
-   * `version` is the execd's own SemVer from the `execd-v*` release tag.
+   * Mints a single-use download token for a target's current artifact,
+   * bound to the exclave the installer authenticated as over the mTLS ops
+   * channel (`sudo.execdDownloadToken`). `version` is the execd's own SemVer
+   * from the `execd-v*` release tag. The returned `url` is token-free — the
+   * token rides only the `Authorization: Bearer` header, never a URL, argv
+   * or log line.
    */
-  async mintDownloadToken(target: string): Promise<ExecdDownloadTokenResponse> {
+  async mintDownloadToken(
+    target: string,
+    opts: { exclaveId: string },
+  ): Promise<ExecdDownloadTokenResponse> {
     if (!EXECD_BUILD_TARGETS.includes(target as BuildTarget)) {
       throw new HttpError(
         400,
@@ -415,26 +446,38 @@ export class ExecdDistribution {
     const artifact = await this.artifactFor(target as BuildTarget);
     this.sweepExpiredTokens();
     const token = `exd_${randomHex(32)}`;
+    const expiresAtMs = this.now() + EXECD_DOWNLOAD_TOKEN_TTL_MS;
     this.tokens.set(token, {
       token,
       target: artifact.target,
       sha256: artifact.sha256,
       path: artifact.path,
-      expiresAtMs: this.now() + EXECD_DOWNLOAD_TOKEN_TTL_MS,
+      expiresAtMs,
+      exclaveId: opts.exclaveId,
     });
     return {
       token,
       target: artifact.target,
       version: artifact.version,
       sha256: artifact.sha256,
-      url: `/api/execd/download?token=${encodeURIComponent(token)}`,
+      url: EXECD_DOWNLOAD_PATH,
+      expiresAt: new Date(expiresAtMs).toISOString(),
     };
   }
 
   /**
-   * True when the token is live and its artifact is still on disk. Does not
-   * consume it: the host reads the public grant keys with the same Console
-   * token before the single-use binary download.
+   * Defense in depth: a token minted before the exclave was revoked or its
+   * sudo gate disabled must fail afterwards, even inside its TTL.
+   */
+  private exclaveStillAllowed(pending: PendingDownload): boolean {
+    return this.deps.isExclaveAllowed(pending.exclaveId);
+  }
+
+  /**
+   * True when the token is live, its exclave is still allowed and its
+   * artifact is still on disk. Does not consume it: the host reads the
+   * public grant keys with the same token before the single-use binary
+   * download.
    */
   validateDownloadToken(token: string): boolean {
     const pending = this.tokens.get(token);
@@ -443,19 +486,24 @@ export class ExecdDistribution {
       this.tokens.delete(token);
       return false;
     }
+    if (!this.exclaveStillAllowed(pending)) {
+      this.tokens.delete(token);
+      return false;
+    }
     return existsSync(pending.path);
   }
 
   /**
    * Consumes one download token: single-use and expiring, so the answer is
-   * `null` for unknown, expired and already-used tokens alike (the caller
-   * cannot distinguish "burned" from "never existed").
+   * `null` for unknown, expired, already-used and newly-disallowed tokens
+   * alike (the caller cannot distinguish "burned" from "never existed").
    */
   consumeDownloadToken(token: string): PendingDownload | null {
     const pending = this.tokens.get(token);
     if (pending === undefined) return null;
     this.tokens.delete(token);
     if (pending.expiresAtMs <= this.now()) return null;
+    if (!this.exclaveStillAllowed(pending)) return null;
     if (!existsSync(pending.path)) return null;
     return pending;
   }

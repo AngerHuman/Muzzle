@@ -7,6 +7,7 @@ import {
   parseRequestsQuery,
   validatePolicyPatch,
   validateRevokeBody,
+  validateSudoExecdDownloadTokenParams,
   validateSudoReportParams,
   validateSudoRequestParams,
   validateSudoStatusParams,
@@ -496,5 +497,28 @@ describe("before cursor", () => {
     expectSudoError(() => parseBeforeCursor(encodeJson("[1,2]")), "before");
     expectSudoError(() => parseBeforeCursor(encodeJson("42")), "before");
     expectSudoError(() => parseBeforeCursor(encodeJson('"sr_3"')), "before");
+  });
+});
+
+describe("validateSudoExecdDownloadTokenParams", () => {
+  test("an absent target defaults to the exclave's own; a known build target rides through", () => {
+    expect(validateSudoExecdDownloadTokenParams({})).toEqual({});
+    expect(validateSudoExecdDownloadTokenParams({ target: "bun-linux-x64" })).toEqual({
+      target: "bun-linux-x64",
+    });
+    // A known but non-execd target passes the DTO; the service answers
+    // target_mismatch / unsupported_target with the domain code.
+    expect(validateSudoExecdDownloadTokenParams({ target: "bun-darwin-arm64" })).toEqual({
+      target: "bun-darwin-arm64",
+    });
+  });
+
+  test("garbage targets and wrong types are a bad_request naming the field", () => {
+    expectSudoError(
+      () => validateSudoExecdDownloadTokenParams({ target: "sparc-solaris" }),
+      "target",
+    );
+    expectSudoError(() => validateSudoExecdDownloadTokenParams({ target: 42 }), "target");
+    expectSudoError(() => validateSudoExecdDownloadTokenParams(null), "params");
   });
 });

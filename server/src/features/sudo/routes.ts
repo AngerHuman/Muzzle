@@ -11,7 +11,7 @@ import { errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
-import { type ExecdDistribution, type ExecdDownloadTokenResponse } from "./execd-dist";
+import { type ExecdDistribution } from "./execd-dist";
 import {
   getSudoRequestById,
   getSudoRotationStatus,
@@ -32,8 +32,11 @@ import {
 /**
  * The sudo gate's REST surface: the operator mutations (policy patch, revoke),
  * the read surfaces (audit history, signing keys, rotation status) and the
- * execd distribution pair (`POST /api/execd/download-token` admin-only,
- * `GET /api/execd/download` token-only — the token is the credential).
+ * execd distribution reads (`GET /api/execd/latest` for the console's update
+ * badge, `GET /api/execd/download` Bearer-token-only — the token is the
+ * credential, and it never travels in a URL). The installer mints its
+ * download token over the exclave mTLS channel (`sudo.execdDownloadToken`),
+ * so no admin mint route exists.
  * Every session route is admin-only (`requireAdmin`), and the mutations ride
  * the existing cross-site Origin guard in `MuzzleApp` — the routes themselves
  * add no transport of their own; pushes leave through the service's event port.
@@ -123,9 +126,10 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
 
   router.add("/api/sudo/signing-keys", {
     GET: async (req, ctx) => {
-      // The host's `--sudo-gate` presents the Console download token it was
-      // given; the keys are public, and the token is admin-minted and
-      // short-lived. An admin session still works.
+      // The host's `--sudo-gate` presents the download token its own mTLS
+      // mint produced; the keys are public, and the token is short-lived and
+      // (for exclave-bound mints) re-checked against the live gate state.
+      // An admin session still works.
       const authorization = req.headers.get("authorization");
       const bearer = authorization?.startsWith("Bearer ")
         ? authorization.slice("Bearer ".length).trim()
@@ -154,11 +158,12 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     },
   });
 
-  // Execd distribution. The token mint is admin-only; the download itself is
-  // authenticated by the single-use token alone, because the fetching host
-  // runs `curl` with no admin cookie — the token IS the credential.
-  // `GET /api/execd/latest` is the additive read for the console's
-  // "update available" badge: the newest public `execd-v*` release.
+  // Execd distribution. The installer mints its download token over the
+  // exclave mTLS channel (`sudo.execdDownloadToken`), so the download itself
+  // is authenticated by the single-use Bearer token alone — the fetching host
+  // runs with no admin cookie. `GET /api/execd/latest` is the additive read
+  // for the console's "update available" badge: the newest public `execd-v*`
+  // release.
   router.add("/api/execd/latest", {
     GET: async (req, ctx) =>
       withSudoErrors(async () => {
@@ -168,29 +173,21 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       }),
   });
 
-  router.add("/api/execd/download-token", {
-    POST: (req, ctx) =>
-      withSudoErrors(async () => {
-        await requireAdmin(req, deps.auth, ctx.ip);
-        const body = await readJsonObject(req);
-        const target = body.target;
-        if (typeof target !== "string" || target === "") {
-          return errorJson("target must be a build target string.", 400);
-        }
-        const token: ExecdDownloadTokenResponse = await deps.execdDist.mintDownloadToken(target);
-        return json(token);
-      }),
-  });
-
   router.add("/api/execd/download", {
-    GET: (_req, ctx) => {
-      const token = ctx.url.searchParams.get("token");
-      if (token === null || token === "") {
-        return errorJson("The token query parameter is required.", 400);
+    GET: (req, _ctx) => {
+      // The token rides ONLY the Authorization header — never a URL query
+      // (a query token would land in access logs, proxies and shell
+      // history). A `?token=…` query is ignored, not honored.
+      const authorization = req.headers.get("authorization");
+      const bearer = authorization?.startsWith("Bearer ")
+        ? authorization.slice("Bearer ".length).trim()
+        : null;
+      if (bearer === null || bearer === "") {
+        return errorJson("A Bearer download token is required.", 401);
       }
       // Single-use: consuming the token here is the whole point — a replayed
-      // or leaked URL is dead on first use.
-      const pending = deps.execdDist.consumeDownloadToken(token);
+      // or leaked header value is dead on first use.
+      const pending = deps.execdDist.consumeDownloadToken(bearer);
       if (pending === null) {
         return errorJson("Invalid, expired or already-used download token.", 401);
       }

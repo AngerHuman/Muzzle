@@ -43,6 +43,8 @@ interface Harness {
   db: Database;
   config: ServerConfig;
   token: string;
+  /** The distribution object, so tests mint bound tokens without the removed admin route. */
+  execdDist: ExecdDistribution;
   /** Every `sudo.revoke` nudge the route pushed through the event port. */
   pushes: Array<{ exclaveId: string; kind: string; payload: unknown }>;
 }
@@ -108,10 +110,16 @@ async function makeHarness(): Promise<Harness> {
     ...config,
     artifactDir: join(buildDir, "artifacts"),
   };
-  const distDeps: ExecdDistributionDeps = { config: execdConfig, fetchFn: releaseFetch };
+  const distDeps: ExecdDistributionDeps = {
+    config: execdConfig,
+    fetchFn: releaseFetch,
+    // Bound-token defense in depth is pinned in execd-dist.test.ts and the
+    // wire-level suite; here every minted exclave stays allowed.
+    isExclaveAllowed: () => true,
+  };
   const execdDist = new ExecdDistribution(distDeps);
   registerSudoRoutes(router, { db, auth, config: execdConfig, sudo, execdDist });
-  return { router, db, config: execdConfig, token, pushes };
+  return { router, db, config: execdConfig, token, execdDist, pushes };
 }
 
 /** One API call through the router; `token: null` skips the Authorization header. */
@@ -119,13 +127,16 @@ async function call(
   harness: Harness,
   method: string,
   path: string,
-  options: { body?: unknown; token?: string | null } = {},
+  options: { body?: unknown; token?: string | null; authorization?: string } = {},
 ): Promise<Response> {
   const url = new URL(path, "http://muzzle.test");
   const token = options.token === null ? null : harness.token;
+  const headers: Record<string, string> = {};
+  if (token !== null) headers.authorization = `Bearer ${token}`;
+  if (options.authorization !== undefined) headers.authorization = options.authorization;
   const req = new Request(url.href, {
     method,
-    headers: token === null ? {} : { authorization: `Bearer ${token}` },
+    headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
   try {
@@ -141,7 +152,7 @@ async function call(
 function insertExclave(
   db: Database,
   id: string,
-  seed: { posture?: ExclavePosture | null; enabled?: number } = {},
+  seed: { posture?: ExclavePosture | null; enabled?: number; target?: string } = {},
 ): void {
   const posture = seed.posture === undefined ? LINUX_POSTURE : seed.posture;
   db.query(
@@ -154,7 +165,7 @@ function insertExclave(
     `hash-${id}`,
     "prefix1",
     "http://localhost:8081",
-    "/app",
+    seed.target ?? "bun-linux-x64",
     "2026-01-01T00:00:00.000Z",
     seed.enabled ?? 1,
     posture === null ? null : JSON.stringify(posture),
@@ -177,13 +188,9 @@ describe("sudo routes: admin guard", () => {
       const response = await call(harness, "GET", path, { token: null });
       expect(response.status).toBe(401);
     }
-    // The token mint is admin-only; the download itself is token-authenticated
-    // (no session), so it answers 401 on a *token*, not a missing session.
-    const mint = await call(harness, "POST", "/api/execd/download-token", {
-      token: null,
-      body: { target: "bun-linux-x64" },
-    });
-    expect(mint.status).toBe(401);
+    // The download itself is token-authenticated (no session), so it answers
+    // 401 on a *token*, not a missing session. There is no admin mint route
+    // anymore: the installer mints over mTLS (`sudo.execdDownloadToken`).
     const download = await call(harness, "GET", "/api/execd/download?token=bogus", {
       token: null,
     });
@@ -201,14 +208,38 @@ describe("sudo routes: admin guard", () => {
 });
 
 describe("PATCH /api/exclaves/:id/sudo error mapping", () => {
-  test("sudo_unavailable (no elevating posture) is 409", async () => {
+  test("sudo_unavailable (revoked, non-Linux target/posture) is 409; the bootstrap open is 200", async () => {
     const harness = await makeHarness();
+    insertExclave(harness.db, "ex_revoked", { posture: null, enabled: 0 });
+    harness.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = ?")
+      .run("2026-01-01T00:00:00.000Z", "ex_revoked");
+    insertExclave(harness.db, "ex_darwin", {
+      posture: null,
+      enabled: 0,
+      target: "bun-darwin-arm64",
+    });
+    // The bootstrap case: no posture yet, Linux target — enabling is allowed.
     insertExclave(harness.db, "ex_no_posture", { posture: null, enabled: 0 });
 
-    const response = await call(harness, "PATCH", "/api/exclaves/ex_no_posture/sudo", {
-      body: { enabled: true },
-    });
-    expect(response.status).toBe(409);
+    expect(
+      (
+        await call(harness, "PATCH", "/api/exclaves/ex_revoked/sudo", {
+          body: { enabled: true },
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (await call(harness, "PATCH", "/api/exclaves/ex_darwin/sudo", { body: { enabled: true } }))
+        .status,
+    ).toBe(409);
+    expect(
+      (
+        await call(harness, "PATCH", "/api/exclaves/ex_no_posture/sudo", {
+          body: { enabled: true },
+        })
+      ).status,
+    ).toBe(200);
   });
 
   test("policy_not_supported (approve/lease in v1) is 422, other bad_request is 400", async () => {
@@ -356,30 +387,6 @@ describe("GET /api/sudo/rotation-status", () => {
 });
 
 describe("execd distribution routes", () => {
-  test("POST /api/execd/download-token mints a single-use 10-minute token", async () => {
-    const harness = await makeHarness();
-
-    const response = await call(harness, "POST", "/api/execd/download-token", {
-      body: { target: "bun-linux-x64" },
-    });
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as {
-      token: string;
-      target: string;
-      version: string;
-      sha256: string;
-      url: string;
-    };
-    expect(body.target).toBe("bun-linux-x64");
-    // The version is the execd's own SemVer from the execd-v* tag, not a
-    // protocol constant.
-    expect(body.version).toBe("2.1.0");
-    expect(body.token).toMatch(/^exd_[0-9a-f]{64}$/u);
-    // sha256 of the fake binary, pinned by the release's sha256sums.txt.
-    expect(body.sha256).toBe(createHash("sha256").update("fake-execd-binary").digest("hex"));
-    expect(body.url).toBe(`/api/execd/download?token=${body.token}`);
-  });
-
   test("GET /api/execd/latest answers the newest execd-v* release, not the app v* one", async () => {
     const harness = await makeHarness();
     const response = await call(harness, "GET", "/api/execd/latest");
@@ -387,42 +394,72 @@ describe("execd distribution routes", () => {
     expect(await response.json()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
   });
 
-  test("a non-linux or unknown target is 400", async () => {
-    const harness = await makeHarness();
-    for (const target of ["bun-darwin-arm64", "bun-windows-x64", "sparc-solaris", ""]) {
-      const response = await call(harness, "POST", "/api/execd/download-token", {
-        body: { target },
-      });
-      expect(response.status).toBe(400);
-    }
-  });
-
-  test("GET /api/execd/download streams the binary with x-execd-sha256 and consumes the token", async () => {
+  test("GET /api/execd/download takes the token ONLY as a Bearer header and consumes it", async () => {
     const harness = await makeHarness();
 
-    const mint = await call(harness, "POST", "/api/execd/download-token", {
-      body: { target: "bun-linux-arm64" },
+    // No admin mint route exists: the installer mints over mTLS. Mint bound
+    // to an exclave directly through the distribution object.
+    const mint = await harness.execdDist.mintDownloadToken("bun-linux-arm64", {
+      exclaveId: "ex_1",
     });
-    const { sha256, url } = (await mint.json()) as {
-      sha256: string;
-      url: string;
-    };
+    const { token, sha256 } = mint;
 
-    // The download needs no admin session — only the token.
-    const download = await call(harness, "GET", url, { token: null });
+    // A query-string token is ignored, not honored: no header means 401 even
+    // when the query carries a valid token.
+    const queryOnly = await call(harness, "GET", `/api/execd/download?token=${token}`, {
+      token: null,
+    });
+    expect(queryOnly.status).toBe(401);
+
+    // The download needs no admin session — only the Bearer token.
+    const download = await call(harness, "GET", "/api/execd/download", {
+      token: null,
+      authorization: `Bearer ${token}`,
+    });
     expect(download.status).toBe(200);
     expect(download.headers.get("content-type")).toBe("application/octet-stream");
     expect(download.headers.get("x-execd-sha256")).toBe(sha256);
     expect(await download.text()).toBe("fake-execd-binary");
 
     // Single-use: the same token is dead now.
-    const replay = await call(harness, "GET", url, { token: null });
+    const replay = await call(harness, "GET", "/api/execd/download", {
+      token: null,
+      authorization: `Bearer ${token}`,
+    });
     expect(replay.status).toBe(401);
   });
 
-  test("an unknown token is 401; a missing token param is 400", async () => {
+  test("an unknown Bearer token is 401; a missing header is 401", async () => {
     const harness = await makeHarness();
-    expect((await call(harness, "GET", "/api/execd/download?token=nope")).status).toBe(401);
-    expect((await call(harness, "GET", "/api/execd/download")).status).toBe(400);
+    expect(
+      (
+        await call(harness, "GET", "/api/execd/download", {
+          token: null,
+          authorization: "Bearer nope",
+        })
+      ).status,
+    ).toBe(401);
+    expect((await call(harness, "GET", "/api/execd/download", { token: null })).status).toBe(401);
+  });
+
+  test("the signing-keys endpoint accepts the Bearer download token without consuming it", async () => {
+    const harness = await makeHarness();
+    const { token } = await harness.execdDist.mintDownloadToken("bun-linux-x64", {
+      exclaveId: "ex_1",
+    });
+
+    // No admin session: the Bearer download token authenticates the read...
+    const keys = await call(harness, "GET", "/api/sudo/signing-keys", {
+      token: null,
+      authorization: `Bearer ${token}`,
+    });
+    expect(keys.status).toBe(200);
+
+    // ...without consuming it: the binary download still works afterwards.
+    const download = await call(harness, "GET", "/api/execd/download", {
+      token: null,
+      authorization: `Bearer ${token}`,
+    });
+    expect(download.status).toBe(200);
   });
 });

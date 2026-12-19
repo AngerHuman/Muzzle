@@ -231,6 +231,35 @@ export interface SudoReportParams {
   outputSha256: string | null;
 }
 
+// --- the installer's one-shot download token mint -----------------------------------
+
+/**
+ * The `sudo.execdDownloadToken` params. `target` is optional: absent means
+ * the exclave's own build target (the row's `target` column); a present value
+ * must match it exactly — the mint is bound to the exclave the mTLS
+ * certificate named, never to an arbitrary target.
+ */
+export interface SudoExecdDownloadTokenParams {
+  target?: string;
+}
+
+/**
+ * The `sudo.execdDownloadToken` answer: a single-use, short-lived download
+ * token bound to the calling exclave and target. `url` is token-free — the
+ * token travels only in the `Authorization: Bearer` header of the download
+ * and signing-keys requests, never in a URL, argv or log line.
+ */
+export interface SudoExecdDownloadTokenResult {
+  token: string;
+  target: string;
+  version: string;
+  sha256: string;
+  /** Token-free download path; the token rides the Authorization header. */
+  url: string;
+  /** ISO expiry of the single-use token. */
+  expiresAt: string;
+}
+
 // --- event payloads ------------------------------------------------------------------------
 
 /** The `sudo.revoke` nudge: grants were wiped, optionally killing the in-flight run. */

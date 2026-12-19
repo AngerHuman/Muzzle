@@ -23,23 +23,28 @@ so installing the daemon changes nothing by itself.
 
 Run it as root on the target Linux host (systemd with cgroup v2). The command
 comes **prefilled from the Console** (Exclaves → exclave → Sudo → _Host setup_):
-the agent uid and a short-lived download token.
+just the agent uid — the command is **secret-free**. Enable «Allow sudo» in the
+Console first if the switch is off: the installer mints its own single-use
+download token over the binary's embedded mTLS credentials, so no token ever
+appears in the command, a URL or a log line.
 
 ```bash
 sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
 ```
 
-| Flag                    | What it does                                                                     |
-| ----------------------- | -------------------------------------------------------------------------------- |
-| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                            |
-| `--agent-user <name>`   | admit this existing account instead of a uid                                     |
-| `--token <token>`       | Console download token: fetches `muzzle-execd` and (if absent) `grant-keys.json` |
-| `--token-file <path>`   | read the token from a file, keeping it out of `~/.bash_history`                  |
-| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it   |
-| `--execd-sha256 <hex>`  | with `--execd-file`: require this sha256 of the file before installing           |
-| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it          |
-| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present            |
-| `--help`                | print usage text and exit                                                        |
+| Flag                    | What it does                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                          |
+| `--agent-user <name>`   | admit this existing account instead of a uid                                   |
+| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it |
+| `--execd-sha256 <hex>`  | with `--execd-file`: require this sha256 of the file before installing         |
+| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it        |
+| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present          |
+| `--help`                | print usage text and exit                                                      |
+
+`--token` / `--token-file` are **no longer accepted**: they fail with a message
+pointing at the automatic mTLS mint or `--execd-file`, so an old Console command
+cannot silently install a half-configured host.
 
 The installer refuses — loudly, before writing anything — when: it is not run
 as root; there is no `/run/systemd/system`; the binary was built without an
@@ -47,25 +52,31 @@ embedded exclave id; the source directory is writable by anyone other than root
 or the invoking admin (such as `/tmp`); the uid/account does not exist or is uid
 `0`; the account is in
 `sudo`/`wheel`/`admin`/`root` or has any `sudoers` rule (including one it
-reaches through a group such as `%sudo`); there is no `muzzle-execd` source —
-neither `--token` nor `--execd-file`, and the installed binary is absent, reports
-no SemVer, or reports one outside this exclave's `execdVersionAllowed` range;
-`grant-keys.json` is missing and there is no token and no
-`--grant-keys-file`. **It never creates a user.** It also never
+reaches through a group such as `%sudo`); the mTLS mint fails and no offline
+fallback was given; `grant-keys.json` is missing and neither the fetch nor
+`--grant-keys-file` can supply it. **It never creates a user.** It also never
 overwrites an existing `grant-keys.json` — that file is owned by rotation (see
 `keys set` below) and by the two-step key dance.
 
-The Console's `--token` is a single-use download token minted by the Hub
-(`POST /api/execd/download-token`). The Hub does **not** build `muzzle-execd`
-locally anymore: it resolves the latest public `execd-v*` release of
-`AngerHuman/Muzzle` (GitHub Releases are public; override with `MUZZLE_EXECD_GITHUB_REPO` / `MUZZLE_EXECD_GITHUB_API_BASE`),
+The download token is minted **by the installer itself**, over the exclave mTLS
+channel: one ephemeral `sudo.execdDownloadToken` op on the Hub's exclave TCP
+port (the build-time-embedded client certificate names the exclave; no HELLO,
+no session slot, so no 4409 conflict while the agent tunnel is live). The Hub
+answers only for an active, non-revoked exclave whose gate is enabled, and binds
+the token to that exclave and its build target. The Hub does **not** build
+`muzzle-execd` locally anymore: it resolves the latest public `execd-v*` release
+of `AngerHuman/Muzzle` (GitHub Releases are public; override with `MUZZLE_EXECD_GITHUB_REPO` / `MUZZLE_EXECD_GITHUB_API_BASE`),
 downloads the `muzzle-execd-<version>-linux-<arch>` asset, verifies its sha256
 against the release's `sha256sums.txt`, caches it under `<artifactDir>/execd`,
-and serves it at `GET /api/execd/download?token=…` with the `x-execd-sha256`
-header. `download-token.version` is the execd's own SemVer (the release tag),
-and `GET /api/execd/latest` exposes it to the console for the soft
-"update available" badge. Creating a release: tag `execd-vX.Y.Z` matching
-`clients/execd/version.txt` — see `docs/versioning.md`.
+and serves it at `GET /api/execd/download` — the token rides **only** the
+`Authorization: Bearer` header, never a URL query — with the `x-execd-sha256`
+header. Tokens are single-use, expire after 10 minutes, and stop working the
+moment the exclave is revoked or its gate is disabled. The mint result's
+`version` is the execd's own SemVer (the release tag), and `GET /api/execd/latest`
+exposes it to the console for the soft "update available" badge. Creating a
+release: tag `execd-vX.Y.Z` matching `clients/execd/version.txt` — see
+`docs/versioning.md`. There is no admin mint route: the mTLS op is the only
+way a download token comes into existence.
 
 Re-running is idempotent and additive: the same exclave/uid changes nothing, and
 a second exclave appends to `host.json` (keeping `hostId`). Service reload vs.
@@ -80,29 +91,31 @@ restart follows three cases:
 On a host upgraded from v1, the installer also archives legacy
 `/etc/muzzle/executor.json` and `/etc/muzzle/sudo-policy.json` to `*.migrated`.
 
-### Re-running without a token
+### Re-running without a download
 
 A re-run that only has to update `host.json`, the socket group or the unit does
-not need the Console at all. With neither `--token` nor `--execd-file`, the
-installer keeps `/usr/local/sbin/muzzle-execd` when it already reports a valid
-SemVer inside this exclave's `execdVersionAllowed` range (default `*`) and
-prints:
+not need the network at all. With no `--execd-file`, the installer keeps
+`/usr/local/sbin/muzzle-execd` when it already reports a valid SemVer inside
+this exclave's `execdVersionAllowed` range (default `*`) and `grant-keys.json`
+is present, and prints:
 
 ```
-muzzle-execd /usr/local/sbin/muzzle-execd — unchanged 2.0.0 (installed; no token needed)
+muzzle-execd /usr/local/sbin/muzzle-execd — unchanged 2.0.0 (installed; no download needed)
 ```
 
 `muzzle-execd` has its **own** version (`clients/execd/version.txt`, currently
 `2.1.0`; an installed `2.0.0` compares naturally as older than `2.1.0` and is
 allowed under `*`). There is no protocol-version constant to match anymore.
 A missing binary, a pre-2.0 one (no `--version`), an unparseable version, or a
-version outside `execdVersionAllowed` is **refused** instead of quietly
-reused — the refusal names the installed version (and the range) and points at
-`--token` / `--execd-file`. Passing either flag always installs the bytes it
-names; with `--execd-file` you can pin them with `--execd-sha256 <hex>` (the
-token path already verifies the `x-execd-sha256` header), and the downgrade
-guard still applies (`--force-downgrade`). `grant-keys.json` keeps its own rule:
-never overwritten, and fetched only when it is absent and a token is given.
+version outside `execdVersionAllowed` is **not** refused anymore: the installer
+mints a fresh token over mTLS and downloads a current executor (the Console
+shows `outdated` until then, and the Hub keeps refusing grants). Passing
+`--execd-file` always installs the bytes it names; you can pin them with
+`--execd-sha256 <hex>` (the download path already verifies the `x-execd-sha256`
+header), and the downgrade guard still applies (`--force-downgrade`).
+`grant-keys.json` keeps its own rule: never overwritten, and fetched only when
+it is absent (with the same minted token — the keys endpoint only validates it,
+the download consumes it, so keys are fetched first).
 
 ### The posture summary
 
@@ -499,20 +512,20 @@ The Hub signs grants with `<dbDir>/sudo-grant-key.pem` (`0600`) and
 
 ## Diagnostics
 
-| Symptom / code                       | Where                             | What to check                                                                                                                                                                                                                |
-| ------------------------------------ | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `execd_unavailable` (client)         | `clients/basic` stderr, MCP error | daemon down (`muzzle-execd status`), wrong `MUZZLE_EXECD_SOCKET`, directory/socket permissions (`0750`/`0660`, `muzzle-sudo` membership)                                                                                     |
-| `executor_version_not_allowed`       | Hub-side 409 on `sudo.request`    | the attested execd version is outside the posture's `execdVersionAllowed` range — update the host (`sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token <tok>`, or `--execd-file` offline); the Console shows `outdated` |
-| `peer_unauthorized`                  | UDS error + audit `refused`       | `SO_PEERCRED` uid not in `host.json` `allowedUids`; or the exclave id is not in `allowedExclaves`; or the grant's `callerUid` is another uid                                                                                 |
-| `grant_invalid_signature`            | UDS error + audit `refused`       | `kid` not pinned on this host (rotation mismatch), tampered `payloadB64`, or an algorithm drift between the Hub and the pinned key                                                                                           |
-| `grant_host_mismatch`                | UDS error                         | grant signed for another `hostId` — two hosts sharing one `host.json` by copy-paste                                                                                                                                          |
-| `grant_expired`                      | UDS error                         | `exp` passed, `iat` in the future beyond the 5 s skew, or `exp - iat` over the 60 s ceiling                                                                                                                                  |
-| `grant_replayed`                     | UDS error + audit                 | the `jti` was already spent (`jti.db` survives restarts, so this is expected after a retry — mint a fresh request)                                                                                                           |
-| `binary_changed`                     | UDS error                         | the binary changed between `prepare` and `exec` (the TOCTOU re-check)                                                                                                                                                        |
-| `binary_unsafe` / `binary_not_found` | UDS error                         | not a regular file / not root-owned / group-writable / a non-root-writable path chain breaks; or not on the fixed `PATH`                                                                                                     |
-| `executor_busy`                      | UDS error, **retryable**          | `maxConnections` (128), `maxConcurrentExecs` (2) or `maxConcurrentPerUid` (2) reached                                                                                                                                        |
-| `too_large`                          | UDS error                         | the response exceeds the 4 MiB frame cap                                                                                                                                                                                     |
-| `exec_failed {scope_required}`       | UDS error                         | a root run on a host without a systemd scope (`/run/systemd/system` missing, container)                                                                                                                                      |
+| Symptom / code                       | Where                             | What to check                                                                                                                                                                                                  |
+| ------------------------------------ | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `execd_unavailable` (client)         | `clients/basic` stderr, MCP error | daemon down (`muzzle-execd status`), wrong `MUZZLE_EXECD_SOCKET`, directory/socket permissions (`0750`/`0660`, `muzzle-sudo` membership)                                                                       |
+| `executor_version_not_allowed`       | Hub-side 409 on `sudo.request`    | the attested execd version is outside the posture's `execdVersionAllowed` range — update the host (`sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>`, or `--execd-file` offline); the Console shows `outdated` |
+| `peer_unauthorized`                  | UDS error + audit `refused`       | `SO_PEERCRED` uid not in `host.json` `allowedUids`; or the exclave id is not in `allowedExclaves`; or the grant's `callerUid` is another uid                                                                   |
+| `grant_invalid_signature`            | UDS error + audit `refused`       | `kid` not pinned on this host (rotation mismatch), tampered `payloadB64`, or an algorithm drift between the Hub and the pinned key                                                                             |
+| `grant_host_mismatch`                | UDS error                         | grant signed for another `hostId` — two hosts sharing one `host.json` by copy-paste                                                                                                                            |
+| `grant_expired`                      | UDS error                         | `exp` passed, `iat` in the future beyond the 5 s skew, or `exp - iat` over the 60 s ceiling                                                                                                                    |
+| `grant_replayed`                     | UDS error + audit                 | the `jti` was already spent (`jti.db` survives restarts, so this is expected after a retry — mint a fresh request)                                                                                             |
+| `binary_changed`                     | UDS error                         | the binary changed between `prepare` and `exec` (the TOCTOU re-check)                                                                                                                                          |
+| `binary_unsafe` / `binary_not_found` | UDS error                         | not a regular file / not root-owned / group-writable / a non-root-writable path chain breaks; or not on the fixed `PATH`                                                                                       |
+| `executor_busy`                      | UDS error, **retryable**          | `maxConnections` (128), `maxConcurrentExecs` (2) or `maxConcurrentPerUid` (2) reached                                                                                                                          |
+| `too_large`                          | UDS error                         | the response exceeds the 4 MiB frame cap                                                                                                                                                                       |
+| `exec_failed {scope_required}`       | UDS error                         | a root run on a host without a systemd scope (`/run/systemd/system` missing, container)                                                                                                                        |
 
 `muzzle-execd status` is the first stop for all of the above: it separates "the
 inputs are broken" (exit `1`) from "an allowed uid cannot connect" (also exit

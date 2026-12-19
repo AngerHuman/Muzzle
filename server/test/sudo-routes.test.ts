@@ -47,7 +47,7 @@ function insertExclave(id: string, seed: ExclaveSeed = {}): void {
       `hash-${id}`,
       "prefix1",
       "http://localhost:8081",
-      "/app",
+      "bun-linux-x64",
       "2026-01-01T00:00:00.000Z",
       seed.enabled ?? 1,
       posture === null ? null : JSON.stringify(posture),
@@ -105,15 +105,29 @@ describe("sudo routes: admin guard", () => {
 });
 
 describe("PATCH /api/exclaves/:id/sudo", () => {
-  test("enabling without an elevating posture is 409", async () => {
+  test("bootstrap: enabling without an elevating posture opens the gate (200)", async () => {
+    // The operator may flip the switch before muzzle-execd is installed; the
+    // installer then mints its download token over mTLS against this flag.
     insertExclave("ex_route_no_posture", { posture: null, enabled: 0 });
     const response = await ctx.api("/api/exclaves/ex_route_no_posture/sudo", {
       method: "PATCH",
       body: JSON.stringify({ enabled: true }),
     });
+    expect(response.status).toBe(200);
+    expect(sudoEnabled("ex_route_no_posture")).toBe(1);
+  });
+
+  test("enabling a revoked exclave is still 409", async () => {
+    insertExclave("ex_route_revoked_open", { posture: null, enabled: 0 });
+    ctx.instance.db
+      .query("UPDATE exclaves SET revoked_at = ? WHERE id = ?")
+      .run("2026-01-01T00:00:00.000Z", "ex_route_revoked_open");
+    const response = await ctx.api("/api/exclaves/ex_route_revoked_open/sudo", {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: true }),
+    });
     expect(response.status).toBe(409);
-    // The refusal changed nothing: the gate is still closed.
-    expect(sudoEnabled("ex_route_no_posture")).toBe(0);
+    expect(sudoEnabled("ex_route_revoked_open")).toBe(0);
   });
 
   test("policy approve/lease is 422 until v1 opens them", async () => {
