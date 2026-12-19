@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [0.4.0](https://github.com/AngerHuman/Muzzle/compare/v0.3.2...v0.4.0) (2026-12-19)
+
+
+### Features
+
+* **sudo:** download execd over mTLS without a user token ([c34fd76](https://github.com/AngerHuman/Muzzle/commit/c34fd76bf5fb4cdf96636d91d2e146c53160e8bb))
+* **sudo:** download execd over mTLS without a user token ([d7a0d69](https://github.com/AngerHuman/Muzzle/commit/d7a0d6982618065846f05aae1377f8a6b1571ded))
+
+
+### Bug Fixes
+
+* **execd:** close hash-to-exec TOCTOU and own attempt lifecycle ([67563c3](https://github.com/AngerHuman/Muzzle/commit/67563c38bd78cca6681b8eb2b46928849489608b))
+* **execd:** harden shim path and download token validation ([423b4b7](https://github.com/AngerHuman/Muzzle/commit/423b4b7dc119ea5886e898994605c7fd932eb0f7))
+* **execd:** harden shim validation and shutdown handling ([846c770](https://github.com/AngerHuman/Muzzle/commit/846c77059c9f51c336f13a454faa8df1ce2a54af))
+* **execd:** keep cancelled classification over late timeout ([cabdc0f](https://github.com/AngerHuman/Muzzle/commit/cabdc0f01c8f8604c88a4c7c946745e594a5b4d4))
+* **execd:** strengthen and deduplicate lifecycle tests ([943b4ee](https://github.com/AngerHuman/Muzzle/commit/943b4ee82ced8890735a3d93d84c40a5fc7f2f98))
+* **execd:** tighten lifecycle invariants after review ([d5e6d73](https://github.com/AngerHuman/Muzzle/commit/d5e6d73c6eaaf0fb9dc305c2f503500cee384d66))
+
 ## [0.3.2](https://github.com/AngerHuman/Muzzle/compare/v0.3.1...v0.3.2) (2026-12-18)
 
 
