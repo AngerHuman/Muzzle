@@ -1,14 +1,14 @@
 import {
   ALL_SECRET_FIELD_NAMES,
   FIELD_RE,
-  type LoginUri,
   SECRET_FIELD_NAMES_BY_TYPE,
   SECRET_TYPES,
   type SecretModes,
   type SecretType,
+  type UriMatch,
 } from "@muzzle/protocol";
 
-export type { LoginUri, SecretModes, SecretRecord, SecretType, UriMatch } from "@muzzle/protocol";
+export type { SecretModes, SecretRecord, SecretType, UriMatch } from "@muzzle/protocol";
 export { ALL_SECRET_FIELD_NAMES, SECRET_TYPES, URI_MATCHES } from "@muzzle/protocol";
 
 /**
@@ -40,6 +40,11 @@ export interface ResolvedSecretPatch {
 /** Row values may predate the enum or come from outside: keep known types, fall back otherwise. */
 export function asSecretType(value: string, fallback: SecretType): SecretType {
   return (SECRET_TYPES as readonly string[]).includes(value) ? (value as SecretType) : fallback;
+}
+
+export interface LoginUri {
+  uri: string;
+  match: UriMatch;
 }
 
 export type SecretData =

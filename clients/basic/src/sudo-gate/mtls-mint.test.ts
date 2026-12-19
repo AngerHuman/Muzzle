@@ -17,9 +17,8 @@ import { mintExecdDownloadTokenOverMtls } from "./mtls-mint";
 
 /**
  * The one-shot mTLS mint against a fake dialer: the fake socket answers the
- * written Op frame with scripted wire frames, so the whole request/answer
- * contract (method name, single op, result validation, error mapping, close
- * handling) is pinned without a real TLS socket.
+ * written Op with scripted wire frames, pinning the request/answer contract
+ * (method, single op, result validation, error mapping, close) without TLS.
  */
 
 const CONFIG: Config = {
@@ -54,9 +53,8 @@ interface RecordedOp {
 }
 
 /**
- * A dialer whose socket answers each written frame with the scripted
- * responses (delivered on a later tick, like a real socket). `closeOnWrite`
- * closes the connection on the first write instead of answering.
+ * A dialer whose socket answers each written frame with the scripted responses
+ * (on a later tick, like a real socket); `closeOnWrite` closes on first write.
  */
 function fakeDialer(
   respond: (op: RecordedOp) => Uint8Array[],
@@ -77,11 +75,8 @@ function fakeDialer(
           for (const frame of frames) {
             const message = decodeFrame(frame);
             if (message instanceof Op) {
-              const op: RecordedOp = {
-                method: message.method,
-                params: message.params,
-                opId: message.opId,
-              };
+              const { method, params, opId } = message;
+              const op: RecordedOp = { method, params, opId };
               recorded.push(op);
               queueMicrotask(() => {
                 for (const response of respond(op)) hooks?.onData(response);
@@ -90,16 +85,12 @@ function fakeDialer(
           }
           return chunk.length;
         },
-        end() {
-          queueMicrotask(() => hooks?.onClose(false));
-        },
-        terminate() {
-          queueMicrotask(() => hooks?.onClose(true));
-        },
+        end: () => queueMicrotask(() => hooks?.onClose(false)),
+        terminate: () => queueMicrotask(() => hooks?.onClose(true)),
       };
       return {
         socket,
-        attach(h) {
+        attach: (h) => {
           hooks = h;
         },
       };
@@ -117,10 +108,19 @@ type Script =
   | { kind: "bye"; code: WireCloseCode; reason: string }
   | { kind: "result"; result: unknown }
   | { kind: "silence" }
+  | { kind: "close" }
   | { kind: "dialError"; error: Error };
+
+const errorScript = (code: string, message: string, reason: string): Script => ({
+  kind: "error",
+  code,
+  message,
+  reason,
+});
 
 function dialerFor(script: Script): ExclaveDialer {
   if (script.kind === "dialError") return fakeDialer(() => [], { dialError: script.error });
+  if (script.kind === "close") return fakeDialer(() => [], { closeOnWrite: true });
   return fakeDialer((op) => {
     switch (script.kind) {
       case "error":
@@ -158,30 +158,20 @@ describe("mintExecdDownloadTokenOverMtls", () => {
     expect(recorded[0]?.params).toEqual({});
   });
 
-  const REJECTION_CASES: Array<{
+  const REJECTION_CASES: {
     name: string;
     script: Script;
     timeoutMs?: number;
     expect: RegExp;
-  }> = [
+  }[] = [
     {
       name: "maps a sudo_disabled error frame to the enable-first guidance",
-      script: {
-        kind: "error",
-        code: "sudo_disabled",
-        message: "sudo disabled",
-        reason: "disabled",
-      },
+      script: errorScript("sudo_disabled", "sudo disabled", "disabled"),
       expect: /Allow sudo/,
     },
     {
       name: "maps a sudo_unavailable error frame to the offline fallback",
-      script: {
-        kind: "error",
-        code: "sudo_unavailable",
-        message: "exclave revoked",
-        reason: "revoked",
-      },
+      script: errorScript("sudo_unavailable", "exclave revoked", "revoked"),
       expect: /--execd-file/,
     },
     {
@@ -223,22 +213,20 @@ describe("mintExecdDownloadTokenOverMtls", () => {
       timeoutMs: 50,
       expect: /did not answer/,
     },
+    {
+      name: "rejects when the connection closes before any answer",
+      script: { kind: "close" },
+      expect: /closed the connection/,
+    },
   ];
 
   for (const c of REJECTION_CASES) {
     test(c.name, async () => {
-      const options = c.timeoutMs === undefined ? {} : { timeoutMs: c.timeoutMs };
-      await expect(
-        mintExecdDownloadTokenOverMtls(CONFIG, { dialer: dialerFor(c.script), ...options }),
-      ).rejects.toThrow(c.expect);
+      const deps = {
+        dialer: dialerFor(c.script),
+        ...(c.timeoutMs === undefined ? {} : { timeoutMs: c.timeoutMs }),
+      };
+      await expect(mintExecdDownloadTokenOverMtls(CONFIG, deps)).rejects.toThrow(c.expect);
     });
   }
-
-  test("rejects when the connection closes before any answer", async () => {
-    const dialer = fakeDialer(() => [], { closeOnWrite: true });
-
-    await expect(mintExecdDownloadTokenOverMtls(CONFIG, { dialer })).rejects.toThrow(
-      /closed the connection/,
-    );
-  });
 });

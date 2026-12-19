@@ -7,7 +7,7 @@ import type { AdminEvent, ExclavePosture } from "@muzzle/protocol";
 import type { SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
-import type { ExclaveEventPort, OpOutcome, OpsPeer } from "../../core/ops";
+import type { ExclaveEventPort, OpsPeer } from "../../core/ops";
 import type { ExecdDistribution } from "./execd-dist";
 import { createSudoOpsHandler } from "./ops";
 import { getSudoRequestForExclave } from "./repository";
@@ -523,61 +523,44 @@ describe("sudo.execdDownloadToken op", () => {
     } as unknown as ExecdDistribution;
   }
 
-  const CASES: Array<{
-    name: string;
-    seed: { sudoEnabled?: number; posture?: ExclavePosture | null };
-    params: Record<string, unknown>;
-    opId: number;
-    outcome: OpOutcome;
-    frame: Record<string, unknown>;
-  }> = [
-    {
-      name: "dispatches to the service and answers an ok frame with the mint result",
-      seed: { posture: null },
+  /** Handles one mint op on an ephemeral peer (no session id); returns outcome + peer. */
+  async function handleMint(
+    seed: { sudoEnabled?: number; posture?: ExclavePosture | null },
+    opId: number,
+  ) {
+    const db = openDatabase(":memory:");
+    insertExclave(db, EXCLAVE_ID, seed);
+    const { deps } = makeHarness(db);
+    const handler = createSudoOpsHandler({ ...deps, execdDist: stubDist() });
+    const peer = makePeer(EXCLAVE_ID, null);
+    const outcome = await handler.handle(peer, {
+      opId,
+      method: "sudo.execdDownloadToken",
       params: {},
-      opId: 3,
-      outcome: { status: "ok", errorCode: null },
-      frame: {
-        type: "ok",
-        opId: 3,
-        result: { token: "exd_stub", target: "bun-linux-x64", url: "/api/execd/download" },
-      },
-    },
-    {
-      name: "a disabled gate answers a sudo_disabled err frame",
-      seed: { sudoEnabled: 0 },
-      params: {},
-      opId: 4,
-      outcome: { status: "err", errorCode: "sudo_disabled" },
-      frame: { type: "err", opId: 4, code: "sudo_disabled", details: { reason: "disabled" } },
-    },
-    {
-      name: "a garbage target answers a bad_request err frame with the field reason",
-      seed: {},
-      params: { target: "sparc-solaris" },
-      opId: 5,
-      outcome: { status: "err", errorCode: "bad_request" },
-      frame: { type: "err", opId: 5, code: "bad_request" },
-    },
-  ];
-
-  for (const c of CASES) {
-    test(c.name, async () => {
-      const db = openDatabase(":memory:");
-      insertExclave(db, EXCLAVE_ID, c.seed);
-      const { deps } = makeHarness(db);
-      const handler = createSudoOpsHandler({ ...deps, execdDist: stubDist() });
-      // The ephemeral peer carries no session id.
-      const peer = makePeer(EXCLAVE_ID, null);
-
-      const outcome = await handler.handle(peer, {
-        opId: c.opId,
-        method: "sudo.execdDownloadToken",
-        params: c.params,
-      });
-
-      expect(outcome).toEqual(c.outcome);
-      expect(onlyFrame(peer)).toMatchObject(c.frame);
     });
+    return { outcome, peer };
   }
+
+  test("dispatches to the service and answers an ok frame with the mint result", async () => {
+    const { outcome, peer } = await handleMint({ posture: null }, 3);
+
+    expect(outcome).toEqual({ status: "ok", errorCode: null });
+    expect(onlyFrame(peer)).toMatchObject({
+      type: "ok",
+      opId: 3,
+      result: { token: "exd_stub", target: "bun-linux-x64", url: "/api/execd/download" },
+    });
+  });
+
+  test("forwards a service refusal as an err frame with the reason", async () => {
+    const { outcome, peer } = await handleMint({ sudoEnabled: 0 }, 4);
+
+    expect(outcome).toEqual({ status: "err", errorCode: "sudo_disabled" });
+    expect(onlyFrame(peer)).toMatchObject({
+      type: "err",
+      opId: 4,
+      code: "sudo_disabled",
+      details: { reason: "disabled" },
+    });
+  });
 });

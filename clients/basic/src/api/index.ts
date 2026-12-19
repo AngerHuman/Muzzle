@@ -1,4 +1,3 @@
-import type { SecretSummaryList } from "@muzzle/protocol/secrets";
 import type {
   SudoReportParams,
   SudoRequestParams,
@@ -7,17 +6,41 @@ import type {
   SudoStatusResult,
 } from "@muzzle/protocol/sudo";
 import type { UpdateChunk, UpdateManifest } from "@muzzle/protocol/update";
-import { FIELD_MAX_LENGTH, FIELD_RE } from "@muzzle/protocol/vocabulary";
+import { FIELD_MAX_LENGTH, FIELD_RE, type SecretModes } from "@muzzle/protocol/vocabulary";
 import { IsString, Matches, Validator } from "@muzzle/validator";
 import type { Config } from "../config";
 
+export interface SecretUri {
+  uri: string;
+  /** Bitwarden UriMatchType: default | host | startsWith | exact | regex | never. */
+  match: string;
+}
+
 /**
- * The canonical `secrets.list` wire shapes live in `@muzzle/protocol/secrets`
- * (with the presence markers in `@muzzle/protocol/vocabulary`); re-exported
- * here so the API consumers keep one import site. `type`/`fields` are optional
- * there because a pre-typed server does not send them.
+ * What `secrets.list` exposes: never a value, size, id or scope — only the
+ * key, modes, type, per-field presence markers, the non-secret `note`
+ * annotation (e.g. the host an API key belongs to) and, for logins, the URIs.
+ * `"<REDACTED>"` = the string field is non-empty, `"EMPTY"` = absent or
+ * empty. The extra keys are optional because a pre-typed server does not
+ * send them.
  */
-export type { LoginUri, SecretSummary, SecretSummaryList } from "@muzzle/protocol/secrets";
+export interface SecretSummary {
+  key: string;
+  modes: SecretModes;
+  type?: string;
+  fields?: Record<string, string>;
+  uris?: SecretUri[];
+  note?: string;
+}
+
+/** The full `secrets.list` envelope: paging state travels with the page. */
+export interface SecretSummaryList {
+  secrets: SecretSummary[];
+  /** Real row count in the vault, independent of the page. */
+  total: number;
+  /** More rows exist beyond this page (count or byte budget) — keep paging. */
+  truncated: boolean;
+}
 
 export { FIELD_MAX_LENGTH, FIELD_RE };
 

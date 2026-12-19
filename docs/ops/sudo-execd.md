@@ -32,15 +32,16 @@ appears in the command, a URL or a log line.
 sudo ./muzzle-mcp --sudo-gate --allow-uid 1001
 ```
 
-| Flag                    | What it does                                                                   |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                          |
-| `--agent-user <name>`   | admit this existing account instead of a uid                                   |
-| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it |
-| `--execd-sha256 <hex>`  | with `--execd-file`: require this sha256 of the file before installing         |
-| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it        |
-| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present          |
-| `--help`                | print usage text and exit                                                      |
+<!-- biome-ignore format: keep the pre-existing column grid so the diff stays semantic -->
+| Flag                    | What it does                                                                     |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `--allow-uid <uid>`     | admit this **existing** uid (the Console prefills it)                            |
+| `--agent-user <name>`   | admit this existing account instead of a uid                                     |
+| `--execd-file <path>`   | offline fallback: install this `muzzle-execd` binary instead of downloading it   |
+| `--execd-sha256 <hex>`  | with `--execd-file`: require this sha256 of the file before installing           |
+| `--grant-keys-file <p>` | offline fallback: install this `grant-keys.json` instead of fetching it          |
+| `--force-downgrade`     | allow installing an older `muzzle-execd` than the one already present            |
+| `--help`                | print usage text and exit                                                        |
 
 `--token` / `--token-file` are **no longer accepted**: they fail with a message
 pointing at the automatic mTLS mint or `--execd-file`, so an old Console command

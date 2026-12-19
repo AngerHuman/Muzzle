@@ -100,17 +100,18 @@ const OFFLINE_FALLBACK = "use --execd-file <path> (with --execd-sha256) for an o
 /** `error.message`, or String(error) for non-Errors. */
 const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** One actionable failure line ending with the offline fallback. */
+const withFallback = (prefix: string): Error => new Error(`${prefix} ${OFFLINE_FALLBACK}.`);
+
 /** Maps a dial failure to one actionable line; never echoes certificate material. */
 function dialFailure(error: unknown): Error {
   if (error instanceof ExclavePinError) {
-    return new Error(
-      "the Hub's TLS certificate does not match the certificate pinned into this binary " +
-        `(pin mismatch). Rebuild the exclave binary against the current Hub certificate, or ${OFFLINE_FALLBACK}.`,
+    return withFallback(
+      "the Hub's TLS certificate does not match the certificate pinned into this binary (pin mismatch). Rebuild the exclave binary against the current Hub certificate, or",
     );
   }
-  return new Error(
-    `could not reach the Hub over mTLS (${errMsg(error)}). Check the network and the Hub's exclave ` +
-      `TCP port, or ${OFFLINE_FALLBACK}.`,
+  return withFallback(
+    `could not reach the Hub over mTLS (${errMsg(error)}). Check the network and the Hub's exclave TCP port, or`,
   );
 }
 
@@ -118,21 +119,18 @@ function dialFailure(error: unknown): Error {
 function byeFailure(bye: Bye): Error {
   switch (bye.code) {
     case 4401:
-      return new Error(
-        "the Hub does not know this binary's client certificate (4401 invalid_certificate). " +
-          `Rebuild/register the exclave, or ${OFFLINE_FALLBACK}.`,
+      return withFallback(
+        "the Hub does not know this binary's client certificate (4401 invalid_certificate). Rebuild/register the exclave, or",
       );
     case 4403:
-      return new Error(
-        "this exclave is revoked on the Hub (4403); a revoked exclave cannot mint download " +
-          `tokens. ${OFFLINE_FALLBACK}.`,
+      return withFallback(
+        "this exclave is revoked on the Hub (4403); a revoked exclave cannot mint download tokens.",
       );
     case 4408:
-      return new Error(`the Hub closed the handshake (4408 ${bye.reason}); ${OFFLINE_FALLBACK}.`);
+      return withFallback(`the Hub closed the handshake (4408 ${bye.reason});`);
     default:
-      return new Error(
-        `the Hub closed the connection (${bye.code} ${bye.reason}) before answering the token ` +
-          `mint; ${OFFLINE_FALLBACK}.`,
+      return withFallback(
+        `the Hub closed the connection (${bye.code} ${bye.reason}) before answering the token mint;`,
       );
   }
 }
@@ -142,22 +140,15 @@ function opErrorFailure(error: ErrorMessage): Error {
   const details = MintErrorDetailsDto.validatePartial(error.details);
   const reason = details.ok ? details.value.reason : undefined;
   const base = `${error.code}${reason === undefined ? "" : ` (${reason})`}: ${error.message}`;
-  switch (error.code) {
-    case "sudo_disabled":
-      return new Error(
-        `${base} — enable "Allow sudo" for this exclave in the Console first, then re-run.`,
-      );
-    case "sudo_unavailable":
-      return new Error(`${base} — ${OFFLINE_FALLBACK}.`);
-    default:
-      return new Error(`${base}; ${OFFLINE_FALLBACK}.`);
+  if (error.code === "sudo_disabled") {
+    return new Error(
+      `${base} — enable "Allow sudo" for this exclave in the Console first, then re-run.`,
+    );
   }
+  return withFallback(error.code === "sudo_unavailable" ? `${base} —` : `${base};`);
 }
 
-/**
- * Mints one single-use download token over the embedded mTLS credentials;
- * one actionable `Error` per failure class, the token itself never logged.
- */
+/** Mints one single-use download token over mTLS; one actionable Error per failure class. */
 export async function mintExecdDownloadTokenOverMtls(
   config: Config,
   deps: MintExecdDownloadTokenDeps = {},
@@ -210,11 +201,7 @@ export async function mintExecdDownloadTokenOverMtls(
     const timer = setTimeout(() => {
       finish(() => {
         socket.terminate();
-        reject(
-          new Error(
-            `the Hub did not answer the token mint within ${timeoutMs}ms; ${OFFLINE_FALLBACK}.`,
-          ),
-        );
+        reject(withFallback(`the Hub did not answer the token mint within ${timeoutMs}ms;`));
       });
     }, timeoutMs);
 
@@ -226,11 +213,7 @@ export async function mintExecdDownloadTokenOverMtls(
         } catch (error) {
           finish(() => {
             socket.terminate();
-            reject(
-              new Error(
-                `the Hub sent an unreadable frame (${errMsg(error)}); ${OFFLINE_FALLBACK}.`,
-              ),
-            );
+            reject(withFallback(`the Hub sent an unreadable frame (${errMsg(error)});`));
           });
           return;
         }
@@ -248,9 +231,8 @@ export async function mintExecdDownloadTokenOverMtls(
               const parsed = MintResultDto.validate(message.result);
               if (!parsed.ok) {
                 reject(
-                  new Error(
-                    `the Hub's token-mint answer was malformed (${parsed.issues[0]?.message ?? "invalid"}); ` +
-                      `${OFFLINE_FALLBACK}.`,
+                  withFallback(
+                    `the Hub's token-mint answer was malformed (${parsed.issues[0]?.message ?? "invalid"});`,
                   ),
                 );
                 return;
@@ -278,13 +260,9 @@ export async function mintExecdDownloadTokenOverMtls(
         // One small frame; backpressure cannot build up here.
       },
       onClose() {
-        finish(() => {
-          reject(
-            new Error(
-              `the Hub closed the connection before answering the token mint; ${OFFLINE_FALLBACK}.`,
-            ),
-          );
-        });
+        finish(() =>
+          reject(withFallback("the Hub closed the connection before answering the token mint;")),
+        );
       },
       onError(error) {
         finish(() => {
@@ -310,9 +288,7 @@ export async function mintExecdDownloadTokenOverMtls(
       return;
     }
     if (written === false) {
-      finish(() => {
-        reject(new Error(`could not send the token-mint request to the Hub; ${OFFLINE_FALLBACK}.`));
-      });
+      finish(() => reject(withFallback("could not send the token-mint request to the Hub;")));
     }
   });
 }

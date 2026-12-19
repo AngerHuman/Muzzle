@@ -3,12 +3,9 @@ import { basename } from "node:path";
 import {
   FIELD_EMPTY,
   FIELD_PRESENT,
-  type FieldMarker,
   MAX_LIST_ENTRIES,
   SECRET_FIELD_NAMES_BY_TYPE,
   SENSITIVE_FIELD_NAMES_BY_TYPE,
-  type SecretSummary,
-  type SecretSummaryList,
 } from "@muzzle/protocol";
 import { HttpError } from "../../core/errors";
 import { isRecord } from "../../core/validation";
@@ -219,15 +216,35 @@ function stripUriForAgents(raw: string): string {
   return scheme + host + path;
 }
 
-export type { FieldMarker, SecretSummary, SecretSummaryList };
-/**
- * Wire markers and the `secrets.list` shapes, re-exported for the feature's
- * consumers (the vault read-model imports them through the feature barrel).
- * The canonical definitions live in `@muzzle/protocol` (`./secrets` for the
- * shapes, `./vocabulary` for the markers) so the producer and the exclave
- * client cannot drift apart.
- */
+/** Wire markers re-exported for the feature's consumers (`packages/wire/src/messages/ops.ts`). */
 export { FIELD_EMPTY, FIELD_PRESENT };
+export type FieldMarker = typeof FIELD_PRESENT | typeof FIELD_EMPTY;
+
+export interface SecretSummary {
+  key: string;
+  type: SecretType;
+  modes: SecretModes;
+  /** Set only when the stored `data` blob is unreadable or type-mismatched. */
+  corrupt?: boolean;
+  /** Presence marker per string field of the type — never a size or a value. */
+  fields: Record<string, FieldMarker>;
+  /**
+   * Login URIs in agent-safe form `scheme://host[:port]/path` — query,
+   * fragment and userinfo are stripped; the full URI stays in the vault.
+   */
+  uris?: LoginUri[];
+  /**
+   * Non-secret annotation (e.g. the host an API key belongs to), sent verbatim
+   * only when non-empty. Never a payload value — it is stored outside `data`.
+   */
+  note?: string;
+}
+
+export interface SecretSummaryList {
+  secrets: SecretSummary[];
+  total: number;
+  truncated: boolean;
+}
 
 /** Paging params for `secrets.list`: `limit` 1..512 (default 512), `offset` ≥ 0. */
 export interface SecretListQuery {
