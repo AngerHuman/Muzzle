@@ -25,6 +25,9 @@
 import { basename } from "node:path";
 import { isAbsolutePath } from "@muzzle/validator";
 
+/** The one PATH the executor resolves through — never `process.env.PATH`. */
+export const FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin";
+
 const MAX_PATH_LENGTH = 1024;
 
 /**

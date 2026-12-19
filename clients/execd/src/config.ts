@@ -231,10 +231,9 @@ export interface GrantPublicKey {
   key: KeyObject;
 }
 
-/** The loaded key set: the ordered list plus the kid lookup `verify.ts` uses. */
+/** The loaded key set: one ordered array; the kid lookup is a linear `find`. */
 export interface GrantKeySet {
   keys: GrantPublicKey[];
-  byKid: Map<string, GrantPublicKey>;
 }
 
 /**
@@ -256,7 +255,7 @@ export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantK
   }
 
   const keys: GrantPublicKey[] = [];
-  const byKid = new Map<string, GrantPublicKey>();
+  const seenKids = new Set<string>();
   for (const [index, entry] of (rawKeys as unknown[]).entries()) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
       throw new ExecdStartupError(`[muzzle-execd] ${path}: keys[${index}] must be an object.`);
@@ -312,14 +311,13 @@ export function loadGrantKeys(path: string, options?: ConfigLoadOptions): GrantK
           `("${spkiSha256.slice(0, 16)}").`,
       );
     }
-    if (byKid.has(kid)) {
+    if (seenKids.has(kid)) {
       throw new ExecdStartupError(`[muzzle-execd] ${path}: duplicate grant key kid "${kid}".`);
     }
+    seenKids.add(kid);
 
-    const grantKey: GrantPublicKey = { kid, alg, pubPem, spkiSha256, key: publicKey };
-    byKid.set(kid, grantKey);
-    keys.push(grantKey);
+    keys.push({ kid, alg, pubPem, spkiSha256, key: publicKey });
   }
 
-  return { keys, byKid };
+  return { keys };
 }

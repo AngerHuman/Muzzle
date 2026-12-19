@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { DEFAULT_HOST_STATE_PATH, type HostState } from "@muzzle/protocol/host-state";
 import { createAuditSink } from "./audit";
 import {
@@ -9,8 +8,10 @@ import {
   loadGrantKeys,
   loadHostState,
 } from "./config";
+import { createHostSnapshot, type HostSnapshot, reloadSnapshot } from "./host-snapshot";
 import { JtiStore } from "./jti-store";
 import { runKeysSet } from "./keys-set";
+import { EXECD_PATHS } from "./paths";
 import { probeSocket } from "./probe";
 import { Executor } from "./runner";
 import { type ExecdServer, peerCredSupported, startExecdServer } from "./server";
@@ -38,7 +39,7 @@ import { EXECD_VERSION } from "./version";
  *   gate has no policy file, so there is nothing on disk that could widen them.
  */
 
-const DEFAULT_KEYS_PATH = "/etc/muzzle/grant-keys.json";
+const DEFAULT_KEYS_PATH = EXECD_PATHS.grantKeys;
 
 export type CliMode =
   | "run"
@@ -242,68 +243,6 @@ function log(message: string): void {
   process.stderr.write(`[muzzle-execd] ${message}\n`);
 }
 
-/** The state a SIGHUP produces: reloaded host/keys plus any journald lines. */
-export interface ReloadResult {
-  host: HostState;
-  keys: GrantKeySet;
-  errors: string[];
-}
-
-/**
- * Pure SIGHUP decision, extracted so the keep-old rules are testable without a
- * live socket or root:
- * - a broken `grant-keys.json` keeps the previous key set (a typo must not take
- *   a working host offline);
- * - a deleted `grant-keys.json` becomes the empty set (explicit deny-all);
- * - a broken `host.json` keeps the previous state (admit the uids/exclaves the
- *   host was already serving rather than locking every agent out);
- * - a `host.json` whose `hostId` changed is refused outright: every signed
- *   grant is bound to the old id, so accepting the new one would silently
- *   invalidate the whole host identity mid-flight;
- * - a deleted `host.json` is an error, not an empty state: an absent file means
- *   the operator removed the host pairing, which needs a restart to be
- *   deliberate.
- */
-export function reloadState(
-  options: Pick<CliOptions, "hostPath" | "keysPath">,
-  current: { host: HostState; keys: GrantKeySet },
-  loaderOptions?: { enforcePermissions?: boolean },
-): ReloadResult {
-  const errors: string[] = [];
-
-  let keys = current.keys;
-  try {
-    keys = existsSync(options.keysPath)
-      ? loadGrantKeys(options.keysPath, loaderOptions)
-      : { keys: [], byKid: new Map() };
-  } catch (error) {
-    errors.push(
-      `grant-keys.json rejected, keeping previous keys: ` +
-        `${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  let host = current.host;
-  try {
-    const next = loadHostState(options.hostPath, loaderOptions);
-    if (next.hostId !== current.host.hostId) {
-      errors.push(
-        `host.json hostId changed (${current.host.hostId} -> ${next.hostId}), keeping previous state: ` +
-          "hostId is immutable, recreate the host pairing instead of renaming it.",
-      );
-    } else {
-      host = next;
-    }
-  } catch (error) {
-    errors.push(
-      `host.json rejected, keeping previous state: ` +
-        `${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  return { host, keys, errors };
-}
-
 async function run(options: CliOptions): Promise<number> {
   if (!peerCredSupported()) {
     log("SO_PEERCRED is unavailable; refusing to start");
@@ -339,16 +278,12 @@ async function run(options: CliOptions): Promise<number> {
     return 1;
   }
 
-  // SIGHUP mutates these two references under the running process; the
-  // executor and the server read through the accessors, so a reload never
-  // needs a restart.
-  let currentHost: HostState = host;
-  let currentKeys: GrantKeySet = keys;
+  // The one mutable reference: SIGHUP swaps it in a single assignment.
+  let currentSnapshot: HostSnapshot = createHostSnapshot(config, host, keys);
+  const snapshot = (): HostSnapshot => currentSnapshot;
 
   const executor = new Executor({
-    config,
-    host: () => currentHost,
-    keys: () => currentKeys,
+    snapshot,
     jti,
     audit,
   });
@@ -356,12 +291,7 @@ async function run(options: CliOptions): Promise<number> {
   let server: ExecdServer;
   try {
     server = await startExecdServer({
-      config,
-      // The same reload closures the executor reads through: `probe` and the
-      // uid gate share ONE host state/key set storage, so SIGHUP never needs a
-      // `server.reload()` to stay in sync (F07).
-      host: () => currentHost,
-      keys: () => currentKeys,
+      snapshot,
       executor,
       audit,
       ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
@@ -375,7 +305,7 @@ async function run(options: CliOptions): Promise<number> {
     return 1;
   }
 
-  log(`listening on ${server.socketPath} as host ${currentHost.hostId}`);
+  log(`listening on ${server.socketPath} as host ${currentSnapshot.host.hostId}`);
 
   // The jti table is append-only between restarts; without this timer it grows
   // for the lifetime of the daemon. `unref` keeps shutdown independent of it.
@@ -383,16 +313,13 @@ async function run(options: CliOptions): Promise<number> {
   pruneTimer.unref?.();
 
   const reload = (): void => {
-    const next = reloadState(options, { host: currentHost, keys: currentKeys });
+    const next = reloadSnapshot(options, currentSnapshot);
     for (const error of next.errors) log(`SIGHUP: ${error}`);
-    currentHost = next.host;
-    currentKeys = next.keys;
-    // No `server.reload`: the server reads host/keys through the same closures
-    // above, so rebinding them here IS the whole reload (F07).
+    currentSnapshot = next.snapshot;
     log(
-      `SIGHUP: reloaded ${currentKeys.keys.length} key(s), ` +
-        `${currentHost.allowedUids.length} uid(s), ` +
-        `${currentHost.allowedExclaves.length} exclave(s)`,
+      `SIGHUP: reloaded ${next.snapshot.keys.keys.length} key(s), ` +
+        `${next.snapshot.host.allowedUids.length} uid(s), ` +
+        `${next.snapshot.host.allowedExclaves.length} exclave(s)`,
     );
   };
 
