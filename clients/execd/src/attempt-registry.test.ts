@@ -207,9 +207,64 @@ describe("AttemptRegistry cancel", () => {
     expect(attempt.wasCancelRequested).toBe(true);
     registry.release(attempt);
   });
+
+  test("a cancel disarms the armed timeout: no late timedOut, no timeout SIGTERM", async () => {
+    const { registry } = setup({ maxConcurrentPerUid: 2 });
+    const signals = spyOnSignalTree(registry);
+    const attempt = registry.admit("jti-1", 1000, "exec");
+    registry.armTimeout(attempt, 25);
+    expect(registry.cancel("jti-1", 1000)).toBe(true);
+    await Bun.sleep(100); // past the 25 ms timeout
+    expect(attempt.timedOut).toBe(false);
+    expect(signals).toEqual(["SIGTERM"]); // the cancel's own SIGTERM only
+    // A repeated cancel stays idempotent: re-signals SIGTERM, stacks nothing.
+    expect(registry.cancel("jti-1", 1000)).toBe(true);
+    await Bun.sleep(50);
+    expect(attempt.timedOut).toBe(false);
+    expect(signals).toEqual(["SIGTERM", "SIGTERM"]);
+    registry.release(attempt); // clears the 3 s kill escalation
+  });
+});
+
+describe("AttemptRegistry timeout classification", () => {
+  test("the timeout callback refuses to mark an already-cancelling attempt", async () => {
+    const { registry } = setup({ maxConcurrentPerUid: 2 });
+    const signals = spyOnSignalTree(registry);
+    const attempt = registry.admit("jti-1", 1000, "exec");
+    registry.armTimeout(attempt, 25);
+    attempt.cancel(); // direct: the registry timer is NOT disarmed
+    await Bun.sleep(100);
+    expect(attempt.timedOut).toBe(false);
+    expect(signals).toEqual([]);
+    registry.release(attempt);
+  });
+
+  test("a timeout that fires before any cancel still marks timedOut", async () => {
+    const { registry } = setup({ maxConcurrentPerUid: 2 });
+    const signals = spyOnSignalTree(registry);
+    const attempt = registry.admit("jti-1", 1000, "exec");
+    registry.armTimeout(attempt, 25);
+    await Bun.sleep(100);
+    expect(attempt.timedOut).toBe(true);
+    expect(signals).toEqual(["SIGTERM"]);
+    registry.release(attempt); // clears the armed SIGKILL escalation
+  });
 });
 
 describe("AttemptRegistry shutdown", () => {
+  test("shutdown disarms armed timeouts: no late timedOut flip", async () => {
+    const { registry } = setup({ maxConcurrentPerUid: 2 });
+    const signals = spyOnSignalTree(registry);
+    const attempt = registry.admit("jti-1", 1000, "exec");
+    registry.armTimeout(attempt, 25);
+    const pending = registry.shutdown();
+    await Bun.sleep(100); // past the 25 ms timeout
+    expect(attempt.timedOut).toBe(false);
+    expect(signals).toEqual(["SIGTERM"]); // shutdown's own SIGTERM only
+    registry.release(attempt);
+    await pending;
+  });
+
   test("flags every attempt cancelling BEFORE signalling (F02)", async () => {
     const { registry } = setup({ maxConcurrentPerUid: 2 });
     const cancellingAtSignal: boolean[] = [];

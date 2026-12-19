@@ -104,6 +104,7 @@ export class AttemptRegistry {
       return false;
     }
     const newlyCancelling = attempt.cancel();
+    this.disarmTimeout(attempt);
     this.signalTree(attempt, "SIGTERM");
     if (newlyCancelling) this.scheduleSigkill(attempt, KILL_GRACE_MS);
     return true;
@@ -114,6 +115,8 @@ export class AttemptRegistry {
     const timers = this.timersFor(attempt);
     if (timers.timeout !== undefined) clearTimeout(timers.timeout);
     timers.timeout = setTimeout(() => {
+      // A cancel/shutdown that landed first owns the audit classification.
+      if (attempt.wasCancelRequested) return;
       attempt.markTimedOut();
       this.signalTree(attempt, "SIGTERM");
       this.scheduleSigkill(attempt, KILL_GRACE_MS);
@@ -169,6 +172,7 @@ export class AttemptRegistry {
     this.closing = true;
     for (const attempt of this.attempts.values()) {
       attempt.cancel();
+      this.disarmTimeout(attempt);
       this.signalTree(attempt, "SIGTERM");
     }
     const killer = setTimeout(() => {
@@ -208,6 +212,14 @@ export class AttemptRegistry {
     if (timers.kill !== undefined) return;
     timers.kill = setTimeout(() => this.signalTree(attempt, "SIGKILL"), delayMs);
     timers.kill.unref();
+  }
+
+  private disarmTimeout(attempt: ExecAttempt): void {
+    const timers = this.timers.get(attempt);
+    if (timers === undefined || timers.timeout === undefined) return;
+    clearTimeout(timers.timeout);
+    timers.timeout = undefined;
+    if (timers.kill === undefined) this.timers.delete(attempt);
   }
 
   private clearTimers(attempt: ExecAttempt): void {
