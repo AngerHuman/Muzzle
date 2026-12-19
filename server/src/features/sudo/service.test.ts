@@ -28,7 +28,7 @@ import {
   updateExclaveSudoPolicy,
 } from "./service";
 import { ensureSudoSigningKeys } from "./signing";
-import { SudoError, type SudoServiceDeps } from "./types";
+import { SudoError, type SudoErrorCode, type SudoServiceDeps } from "./types";
 
 /**
  * The sudo domain service against an in-memory database: every gate branch,
@@ -1295,48 +1295,40 @@ describe("handleSudoExecdDownloadToken", () => {
     expect(calls).toHaveLength(2);
   });
 
-  test("refuses an unknown exclave, a revoked one and a disabled gate", async () => {
+  test("refusals never reach the distribution: unknown, revoked, disabled, foreign and non-execd targets", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, "ex_revoked");
     setRevokedAt(db, "ex_revoked");
     insertExclave(db, "ex_disabled", { sudoEnabled: 0 });
-    const harness = makeHarness(db);
-    const { dist, calls } = stubDist();
-    const deps: SudoServiceDeps = { ...harness.deps, execdDist: dist };
-
-    const missing = await rejectedError(handleSudoExecdDownloadToken(deps, "ex_missing", {}));
-    expect(missing.code).toBe("not_found");
-
-    const revoked = await rejectedError(handleSudoExecdDownloadToken(deps, "ex_revoked", {}));
-    expect(revoked.code).toBe("sudo_unavailable");
-    expect(revoked.details?.reason).toBe("revoked");
-
-    const disabled = await rejectedError(handleSudoExecdDownloadToken(deps, "ex_disabled", {}));
-    expect(disabled.code).toBe("sudo_disabled");
-    expect(disabled.details?.reason).toBe("disabled");
-
-    // No refusal ever reached the distribution.
-    expect(calls).toHaveLength(0);
-  });
-
-  test("refuses a foreign target (target_mismatch) and a non-execd target (unsupported_target)", async () => {
-    const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
     insertExclave(db, "ex_darwin", { target: "bun-darwin-arm64" });
     const harness = makeHarness(db);
     const { dist, calls } = stubDist();
     const deps: SudoServiceDeps = { ...harness.deps, execdDist: dist };
 
-    const mismatch = await rejectedError(
-      handleSudoExecdDownloadToken(deps, EXCLAVE_ID, { target: "bun-linux-arm64" }),
-    );
-    expect(mismatch.code).toBe("bad_request");
-    expect(mismatch.details?.reason).toBe("target_mismatch");
-
-    const unsupported = await rejectedError(handleSudoExecdDownloadToken(deps, "ex_darwin", {}));
-    expect(unsupported.code).toBe("sudo_unavailable");
-    expect(unsupported.details?.reason).toBe("unsupported_target");
-
+    const cases: Array<{
+      id: string;
+      params: Parameters<typeof handleSudoExecdDownloadToken>[2];
+      code: SudoErrorCode;
+      reason?: string;
+    }> = [
+      { id: "ex_missing", params: {}, code: "not_found" },
+      { id: "ex_revoked", params: {}, code: "sudo_unavailable", reason: "revoked" },
+      { id: "ex_disabled", params: {}, code: "sudo_disabled", reason: "disabled" },
+      {
+        id: EXCLAVE_ID,
+        params: { target: "bun-linux-arm64" },
+        code: "bad_request",
+        reason: "target_mismatch",
+      },
+      { id: "ex_darwin", params: {}, code: "sudo_unavailable", reason: "unsupported_target" },
+    ];
+    for (const c of cases) {
+      const error = await rejectedError(handleSudoExecdDownloadToken(deps, c.id, c.params));
+      expect(error.code).toBe(c.code);
+      if (c.reason !== undefined) expect(error.details?.reason).toBe(c.reason);
+    }
+    // No refusal ever reached the distribution.
     expect(calls).toHaveLength(0);
   });
 
@@ -1424,40 +1416,36 @@ describe("updateExclaveSudoPolicy", () => {
     expect(isExclaveSudoReady(harness.deps, "ex_no_executor")).toBe(false);
   });
 
-  test("enabling a non-Linux build target is refused as unsupported_target", () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, "ex_darwin_target", { sudoEnabled: 0, target: "bun-darwin-arm64" });
-    const harness = makeHarness(db);
+  test("enabling a non-Linux build target or attested non-Linux posture is unsupported_target", () => {
+    const cases: Array<{ id: string; seed: ExclaveSeed; details: Record<string, unknown> }> = [
+      {
+        id: "ex_darwin_target",
+        seed: { sudoEnabled: 0, target: "bun-darwin-arm64" },
+        details: {
+          reason: "unsupported_target",
+          exclaveId: "ex_darwin_target",
+          target: "bun-darwin-arm64",
+        },
+      },
+      {
+        id: "ex_darwin_posture",
+        seed: { sudoEnabled: 0, posture: DARWIN_POSTURE },
+        details: { reason: "unsupported_target", exclaveId: "ex_darwin_posture", os: "darwin" },
+      },
+    ];
+    for (const c of cases) {
+      const db = openDatabase(":memory:");
+      insertExclave(db, c.id, c.seed);
+      const harness = makeHarness(db);
 
-    const error = thrownError(() =>
-      updateExclaveSudoPolicy(harness.deps, "ex_darwin_target", { enabled: true }),
-    );
-    expect(error.code).toBe("sudo_unavailable");
-    expect(error.details).toEqual({
-      reason: "unsupported_target",
-      exclaveId: "ex_darwin_target",
-      target: "bun-darwin-arm64",
-    });
-    expect(getExclaveSudoRow(db, "ex_darwin_target")?.sudo_enabled).toBe(0);
-    expect(harness.broadcasts).toHaveLength(0);
-  });
-
-  test("enabling with an attested non-Linux posture is refused as unsupported_target", () => {
-    const db = openDatabase(":memory:");
-    insertExclave(db, "ex_darwin_posture", { sudoEnabled: 0, posture: DARWIN_POSTURE });
-    const harness = makeHarness(db);
-
-    const error = thrownError(() =>
-      updateExclaveSudoPolicy(harness.deps, "ex_darwin_posture", { enabled: true }),
-    );
-    expect(error.code).toBe("sudo_unavailable");
-    expect(error.details).toEqual({
-      reason: "unsupported_target",
-      exclaveId: "ex_darwin_posture",
-      os: "darwin",
-    });
-    expect(getExclaveSudoRow(db, "ex_darwin_posture")?.sudo_enabled).toBe(0);
-    expect(harness.broadcasts).toHaveLength(0);
+      const error = thrownError(() =>
+        updateExclaveSudoPolicy(harness.deps, c.id, { enabled: true }),
+      );
+      expect(error.code).toBe("sudo_unavailable");
+      expect(error.details).toEqual(c.details);
+      expect(getExclaveSudoRow(db, c.id)?.sudo_enabled).toBe(0);
+      expect(harness.broadcasts).toHaveLength(0);
+    }
   });
 
   test("enabling a revoked exclave is refused before the posture check", () => {

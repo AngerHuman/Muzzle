@@ -29,13 +29,11 @@ import { HttpError } from "../../core/errors";
  *     -> application/octet-stream, header x-execd-sha256
  *
  * The installer mints its own token over the exclave mTLS channel
- * (`sudo.execdDownloadToken`, docs/design/sudo-gate.md) — there is no admin
- * mint route — so the token never appears in a URL, argv or log line: `url` is the token-free download path
- * and the token rides only the `Authorization: Bearer` header. Tokens are
- * single-use and expire after `EXECD_DOWNLOAD_TOKEN_TTL_MS`; the download
- * consumes the token, so a leaked header value is dead on first use. A token
- * minted for an exclave stops working the moment that exclave is revoked or
- * its sudo gate is disabled (`isExclaveAllowed`, defense in depth).
+ * (`sudo.execdDownloadToken`) — there is no admin mint route — so the token
+ * never appears in a URL, argv or log line: `url` is the token-free path and
+ * the token rides only the `Authorization: Bearer` header. Tokens are
+ * single-use, expire after `EXECD_DOWNLOAD_TOKEN_TTL_MS`, and stop working
+ * the moment the exclave is revoked or its gate disabled (`isExclaveAllowed`).
  *
  * Cached artifacts are content-addressed by the release version + target
  * (`muzzle-execd-<version>-<target>-<sha256>`), so a Hub restart serves the same
@@ -75,11 +73,7 @@ interface PendingDownload {
   sha256: string;
   path: string;
   expiresAtMs: number;
-  /**
-   * The exclave the token was minted for (every mint comes over the mTLS ops
-   * channel and is bound). The token stops validating the moment that
-   * exclave is revoked or its sudo gate closes.
-   */
+  /** The bound exclave; the token stops validating when it is revoked or its gate closes. */
   exclaveId: string;
 }
 
@@ -118,12 +112,7 @@ export interface ExecdDistributionDeps {
   fetchFn?: ReleaseFetchFn;
   /** Release-list cache TTL override (tests shrink it). */
   releaseListTtlMs?: number;
-  /**
-   * Defense in depth for the bound tokens: asked at validate/consume time
-   * whether the minted-for exclave may still download (active and
-   * sudo-enabled). A token minted before a revoke/disable must fail after
-   * it. The composition root always wires it.
-   */
+  /** Defense in depth, asked at validate/consume time: may the minted-for exclave still download? */
   isExclaveAllowed: (exclaveId: string) => boolean;
 }
 
@@ -415,12 +404,10 @@ export class ExecdDistribution {
   }
 
   /**
-   * Mints a single-use download token for a target's current artifact,
-   * bound to the exclave the installer authenticated as over the mTLS ops
-   * channel (`sudo.execdDownloadToken`). `version` is the execd's own SemVer
-   * from the `execd-v*` release tag. The returned `url` is token-free — the
-   * token rides only the `Authorization: Bearer` header, never a URL, argv
-   * or log line.
+   * Mints a single-use token for a target's current artifact, bound to the
+   * exclave the installer authenticated as (`sudo.execdDownloadToken`).
+   * `version` is the execd SemVer from the `execd-v*` tag; `url` is
+   * token-free — the token rides only the `Authorization: Bearer` header.
    */
   async mintDownloadToken(
     target: string,
@@ -455,18 +442,9 @@ export class ExecdDistribution {
   }
 
   /**
-   * Defense in depth: a token minted before the exclave was revoked or its
-   * sudo gate disabled must fail afterwards, even inside its TTL.
-   */
-  private exclaveStillAllowed(pending: PendingDownload): boolean {
-    return this.deps.isExclaveAllowed(pending.exclaveId);
-  }
-
-  /**
-   * True when the token is live, its exclave is still allowed and its
-   * artifact is still on disk. Does not consume it: the host reads the
-   * public grant keys with the same token before the single-use binary
-   * download.
+   * True when the token is live, its exclave still allowed and its artifact
+   * on disk. Does not consume: grant keys are read with the same token
+   * before the single-use download.
    */
   validateDownloadToken(token: string): boolean {
     const pending = this.tokens.get(token);
@@ -475,7 +453,8 @@ export class ExecdDistribution {
       this.tokens.delete(token);
       return false;
     }
-    if (!this.exclaveStillAllowed(pending)) {
+    // Defense in depth: a token minted before a revoke/disable fails after it.
+    if (!this.deps.isExclaveAllowed(pending.exclaveId)) {
       this.tokens.delete(token);
       return false;
     }
@@ -492,7 +471,7 @@ export class ExecdDistribution {
     if (pending === undefined) return null;
     this.tokens.delete(token);
     if (pending.expiresAtMs <= this.now()) return null;
-    if (!this.exclaveStillAllowed(pending)) return null;
+    if (!this.deps.isExclaveAllowed(pending.exclaveId)) return null;
     if (!existsSync(pending.path)) return null;
     return pending;
   }

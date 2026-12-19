@@ -235,19 +235,16 @@ export interface SudoReportParams {
 
 /**
  * The `sudo.execdDownloadToken` params. `target` is optional: absent means
- * the exclave's own build target (the row's `target` column); a present value
- * must match it exactly — the mint is bound to the exclave the mTLS
- * certificate named, never to an arbitrary target.
+ * the exclave's own build target; a present value must match it exactly.
  */
 export interface SudoExecdDownloadTokenParams {
   target?: string;
 }
 
 /**
- * The `sudo.execdDownloadToken` answer: a single-use, short-lived download
- * token bound to the calling exclave and target. `url` is token-free — the
- * token travels only in the `Authorization: Bearer` header of the download
- * and signing-keys requests, never in a URL, argv or log line.
+ * The answer: a single-use, short-lived token bound to the calling exclave
+ * and target. `url` is token-free — the token rides only the
+ * `Authorization: Bearer` header, never a URL, argv or log line.
  */
 export interface SudoExecdDownloadTokenResult {
   token: string;

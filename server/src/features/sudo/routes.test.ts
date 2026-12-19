@@ -222,24 +222,16 @@ describe("PATCH /api/exclaves/:id/sudo error mapping", () => {
     // The bootstrap case: no posture yet, Linux target — enabling is allowed.
     insertExclave(harness.db, "ex_no_posture", { posture: null, enabled: 0 });
 
-    expect(
-      (
-        await call(harness, "PATCH", "/api/exclaves/ex_revoked/sudo", {
-          body: { enabled: true },
-        })
-      ).status,
-    ).toBe(409);
-    expect(
-      (await call(harness, "PATCH", "/api/exclaves/ex_darwin/sudo", { body: { enabled: true } }))
-        .status,
-    ).toBe(409);
-    expect(
-      (
-        await call(harness, "PATCH", "/api/exclaves/ex_no_posture/sudo", {
-          body: { enabled: true },
-        })
-      ).status,
-    ).toBe(200);
+    for (const c of [
+      { id: "ex_revoked", status: 409 },
+      { id: "ex_darwin", status: 409 },
+      { id: "ex_no_posture", status: 200 },
+    ]) {
+      const response = await call(harness, "PATCH", `/api/exclaves/${c.id}/sudo`, {
+        body: { enabled: true },
+      });
+      expect(response.status).toBe(c.status);
+    }
   });
 
   test("policy_not_supported (approve/lease in v1) is 422, other bad_request is 400", async () => {

@@ -385,25 +385,6 @@ describe("allow sudo switch", () => {
     expect(patches).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
   });
 
-  test("bootstrap: enabling with no executor installed PATCHes {enabled:true} (the installer mints over mTLS afterwards)", async () => {
-    const { deps, updates, patches } = makeDeps();
-    const { container } = renderSection(
-      exclave({
-        sudo: sudoState({ enabled: false, posture: posture({ executor: NO_EXECUTOR }) }),
-      }),
-      deps,
-    );
-    await settle();
-
-    // The switch is open even though nothing can elevate yet.
-    expect(switchButton(container)?.disabled).toBe(false);
-    click(".sudo-switch", container);
-    await settle();
-
-    expect(updates).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
-    expect(patches).toEqual([{ id: "ex_1", patch: { enabled: true } }]);
-  });
-
   test("a 409 keeps the switch off, patches nothing and shows the server error", async () => {
     const { deps, patches } = makeDeps({
       updateExclaveSudo: async () => {

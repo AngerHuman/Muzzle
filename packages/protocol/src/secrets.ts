@@ -2,25 +2,20 @@ import type { FieldMarker, SecretModes, SecretType, UriMatch } from "./vocabular
 
 /**
  * The `secrets.list` wire contract: what a listing exposes about a secret —
- * never a value, size, id or scope. Pure data shapes shared by the Hub (the
- * producer), the exclave client (the consumer) and the tests, so the emitted
- * shape cannot drift between them.
+ * never a value, size, id or scope. Shared by Hub, client and tests so the
+ * emitted shape cannot drift.
  */
 
 /**
- * A login URI with its Bitwarden match strategy. In a `secrets.list` entry the
- * Hub sends the agent-safe form `scheme://host[:port]/path` (query, fragment
- * and userinfo stripped); the stored payload keeps the full URI.
+ * A login URI with its Bitwarden match strategy; in `secrets.list` the Hub
+ * sends the agent-safe form (query, fragment, userinfo stripped).
  */
 export interface LoginUri {
   uri: string;
   match: UriMatch;
 }
 
-/**
- * One `secrets.list` entry. `type` and `fields` are absent on pre-typed
- * servers; current servers always send them, so consumers must tolerate both.
- */
+/** One `secrets.list` entry; `type`/`fields` are absent on pre-typed servers. */
 export interface SecretSummary {
   key: string;
   modes: SecretModes;
@@ -28,20 +23,11 @@ export interface SecretSummary {
   type?: SecretType;
   /** Set only when the stored `data` blob is unreadable or type-mismatched. */
   corrupt?: boolean;
-  /**
-   * Presence marker per string field of the type — never a size or a value.
-   * Absent on pre-typed servers.
-   */
+  /** Presence marker per string field — never a size or value; absent pre-typed. */
   fields?: Record<string, FieldMarker>;
-  /**
-   * Login URIs in agent-safe form `scheme://host[:port]/path` — query,
-   * fragment and userinfo are stripped; the full URI stays in the vault.
-   */
+  /** Login URIs in agent-safe form (query/fragment/userinfo stripped). */
   uris?: LoginUri[];
-  /**
-   * Non-secret annotation (e.g. the host an API key belongs to), sent verbatim
-   * only when non-empty. Never a payload value — it is stored outside `data`.
-   */
+  /** Non-secret annotation, sent verbatim only when non-empty; never a payload value. */
   note?: string;
 }
 

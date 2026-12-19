@@ -98,34 +98,34 @@ What happens on the login page:
 
 The pages call the real server API (`src/api.ts`):
 
-| Method         | Path                                                    | Description                                                                                                                                                             |
-| -------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET            | `/api/health`                                           | Public health probe; the console reads `version`/`commit` from it, never from the bundle                                                                                |
-| GET            | `/api/auth/session`                                     | Current session (`401` when signed out)                                                                                                                                 |
-| POST           | `/api/auth/pair/redeem`                                 | Pairing code → `muzzle_session` cookie (login)                                                                                                                          |
-| POST           | `/api/auth/logout`                                      | Revokes the session and clears the cookie                                                                                                                               |
-| GET            | `/api/exclaves`                                         | Exclaves                                                                                                                                                                |
-| POST           | `/api/exclaves/build`                                   | Builds an exclave artifact                                                                                                                                              |
-| GET            | `/api/exclaves/:id/download`                            | Downloads the artifact                                                                                                                                                  |
-| POST           | `/api/exclaves/:id/revoke`                              | Revokes the exclave (closes its live session)                                                                                                                           |
-| DELETE         | `/api/exclaves/:id`                                     | Hard-deletes the exclave                                                                                                                                                |
-| GET            | `/api/exclaves/:id/sessions`                            | Session history of one exclave (detail dialog)                                                                                                                          |
-| GET            | `/api/secrets` · POST `/api/secrets`                    | Vault list / create (`409` on duplicate)                                                                                                                                |
-| PATCH · DELETE | `/api/secrets/:id`                                      | Edit / delete one secret                                                                                                                                                |
-| GET            | `/api/logs?exclaveId=&method=&status=&before=&limit=`   | Ops log, newest first (default limit 200, max 1000); live tail rides `/ws/admin`                                                                                        |
-| GET            | `/api/sources` · POST `/api/sources`                    | External sources list / create                                                                                                                                          |
-| GET            | `/api/sources/kinds`                                    | Supported source kinds and their config                                                                                                                                 |
-| PATCH          | `/api/sources/:id`                                      | Rename / change default modes                                                                                                                                           |
-| POST           | `/api/sources/:id/sync`                                 | Import + reconcile all items the source reports                                                                                                                         |
-| POST           | `/api/sources/:id/probe` · GET `/api/sources/:id/items` | Probe a source / inspect its items                                                                                                                                      |
-| GET            | `/api/stats`                                            | Aggregate stats (admin)                                                                                                                                                 |
-| GET            | `/api/sessions?exclaveId=&active=&limit=`               | Session list across exclaves (default limit 100)                                                                                                                        |
-| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?}` (v1 policy only `always`; `409` for a revoked exclave or non-Linux target — enabling before execd is installed, the bootstrap flow, is allowed) |
-| POST           | `/api/exclaves/:id/sudo/revoke`                         | Revoke the gate: `{killInFlight?}` → `{revoked, pushed}`                                                                                                                |
-| GET            | `/api/sudo/requests?exclaveId=&status=&before=&limit=`  | Sudo audit history, newest first (opaque `before` cursor → `nextBefore`; `limit` ≤ 200)                                                                                 |
-| GET            | `/api/sudo/requests?requestId=`                         | One full audit record (the only surface with the complete `args` argv; list rows carry `argsCount` + `argsPreview`)                                                     |
-| GET            | `/api/sudo/rotation-status?kid=`                        | Grant-key rotation gate over the enabled exclaves' `pinnedGrantKids`                                                                                                    |
-| WS             | `/ws/admin`                                             | Live admin event tail (logs page)                                                                                                                                       |
+| Method         | Path                                                    | Description                                                                                                         |
+| -------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| GET            | `/api/health`                                           | Public health probe; the console reads `version`/`commit` from it, never from the bundle                            |
+| GET            | `/api/auth/session`                                     | Current session (`401` when signed out)                                                                             |
+| POST           | `/api/auth/pair/redeem`                                 | Pairing code → `muzzle_session` cookie (login)                                                                      |
+| POST           | `/api/auth/logout`                                      | Revokes the session and clears the cookie                                                                           |
+| GET            | `/api/exclaves`                                         | Exclaves                                                                                                            |
+| POST           | `/api/exclaves/build`                                   | Builds an exclave artifact                                                                                          |
+| GET            | `/api/exclaves/:id/download`                            | Downloads the artifact                                                                                              |
+| POST           | `/api/exclaves/:id/revoke`                              | Revokes the exclave (closes its live session)                                                                       |
+| DELETE         | `/api/exclaves/:id`                                     | Hard-deletes the exclave                                                                                            |
+| GET            | `/api/exclaves/:id/sessions`                            | Session history of one exclave (detail dialog)                                                                      |
+| GET            | `/api/secrets` · POST `/api/secrets`                    | Vault list / create (`409` on duplicate)                                                                            |
+| PATCH · DELETE | `/api/secrets/:id`                                      | Edit / delete one secret                                                                                            |
+| GET            | `/api/logs?exclaveId=&method=&status=&before=&limit=`   | Ops log, newest first (default limit 200, max 1000); live tail rides `/ws/admin`                                    |
+| GET            | `/api/sources` · POST `/api/sources`                    | External sources list / create                                                                                      |
+| GET            | `/api/sources/kinds`                                    | Supported source kinds and their config                                                                             |
+| PATCH          | `/api/sources/:id`                                      | Rename / change default modes                                                                                       |
+| POST           | `/api/sources/:id/sync`                                 | Import + reconcile all items the source reports                                                                     |
+| POST           | `/api/sources/:id/probe` · GET `/api/sources/:id/items` | Probe a source / inspect its items                                                                                  |
+| GET            | `/api/stats`                                            | Aggregate stats (admin)                                                                                             |
+| GET            | `/api/sessions?exclaveId=&active=&limit=`               | Session list across exclaves (default limit 100)                                                                    |
+| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?}` (v1 policy only `always`; `409` revoked/non-Linux; bootstrap enable pre-execd allowed)      |
+| POST           | `/api/exclaves/:id/sudo/revoke`                         | Revoke the gate: `{killInFlight?}` → `{revoked, pushed}`                                                            |
+| GET            | `/api/sudo/requests?exclaveId=&status=&before=&limit=`  | Sudo audit history, newest first (opaque `before` cursor → `nextBefore`; `limit` ≤ 200)                             |
+| GET            | `/api/sudo/requests?requestId=`                         | One full audit record (the only surface with the complete `args` argv; list rows carry `argsCount` + `argsPreview`) |
+| GET            | `/api/sudo/rotation-status?kid=`                        | Grant-key rotation gate over the enabled exclaves' `pinnedGrantKids`                                                |
+| WS             | `/ws/admin`                                             | Live admin event tail (logs page)                                                                                   |
 
 `POST /api/auth/login` still exists for CLI and mobile clients, but this console
 does not use it. The full admin REST contract is in `server/README.md`.
@@ -136,18 +136,15 @@ Two surfaces, both driven by the admin REST/WS above (server side:
 `server/src/features/sudo/`; host side: [`docs/ops/sudo-execd.md`](../docs/ops/sudo-execd.md)):
 
 - **The gate** — `SudoGateSection` inside the exclave detail dialog
-  (`/exclaves` → exclave → Sudo): a posture badge from the exclave's attested
-  `muzzle-execd` posture (`hostId`, pinned grant kids; Refresh re-reads it via
-  resync/REST), the «Allow sudo» toggle, «Revoke & Kill», and one copyable,
-  **secret-free** command `sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>`.
-  The installer mints its own single-use download token over the binary's
-  embedded mTLS credentials, so there is nothing to mint, copy or expire here.
-  There is no `allowedBins` editor and no host-setup snippets, because the host
-  has no command allowlist. Non-Linux targets, revoked exclaves and an attested
-  non-Linux posture each get an explicit caption instead of a dead toggle;
-  enabling before the executor is installed (the bootstrap flow) is allowed —
-  grants stay fail-closed server-side until the posture arrives. Live
-  `exclave.updated` events keep the section in sync.
+  (`/exclaves` → exclave → Sudo): a posture badge from the attested
+  `muzzle-execd` posture, the «Allow sudo» toggle, «Revoke & Kill», and one
+  copyable, **secret-free** command `sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>`:
+  the installer mints its own single-use download token over the embedded mTLS
+  credentials (canonical flow: `docs/design/sudo-gate.md` §2.1), so nothing is
+  minted, copied or expired in the Console. Enabling before the executor is
+  installed (bootstrap) is allowed — grants stay fail-closed until the posture
+  arrives; non-Linux targets and revoked exclaves get an explicit caption
+  instead of a dead toggle. Live `exclave.updated` events keep the section in sync.
 - **The history** — the `Sudo` tab of `/logs`: every `sudo_requests` row via
   `GET /api/sudo/requests` (newest first, filters by exclave and status,
   «Load older» over the opaque cursor, a 2 000-row ceiling in the browser).

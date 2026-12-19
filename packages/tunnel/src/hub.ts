@@ -134,13 +134,9 @@ export interface HubOpsPort {
   onEventAck?(exclaveId: ExclaveId, ack: EventAck): void;
   onDrainAck?(exclaveId: ExclaveId, ack: DrainAck): void;
   /**
-   * One whitelisted op on a connection that never handshaked: the peer's
-   * certificate was already resolved by `resolvePeer` (unknown/revoked are
-   * rejected before the tunnel exists), but no HELLO ran, so there is no
-   * session id, no slot and no session row. The host answers exactly one
-   * Result/ErrorMessage frame on the tunnel and the kernel then closes it
-   * cleanly. Only methods listed in `HubServerOptions.ephemeralOps` ever
-   * arrive here.
+   * One whitelisted op pre-HELLO: the certificate was resolved by
+   * `resolvePeer` up front; no session id, slot or row. One answer frame,
+   * then a clean close.
    */
   onEphemeralOp?(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
 }
@@ -197,13 +193,10 @@ export interface HubServerOptions extends TunnelTimingOptions {
    */
   maxQueuedOps?: number;
   /**
-   * Op methods allowed as the FIRST frame of a connection, before any HELLO:
-   * a single ephemeral op is dispatched through `HubOpsPort.onEphemeralOp`
-   * without admission (no session slot, no session row, no 4409 arbitration)
-   * and the connection closes cleanly once its one answer frame is sent.
-   * Peer authentication still happens up front in `auth.resolvePeer`, so only
-   * a known, non-revoked certificate can use this path. Default `[]` — every
-   * pre-HELLO op is a phase violation, exactly as before.
+   * Op methods allowed as the FIRST frame, before any HELLO: dispatched via
+   * `onEphemeralOp` without admission (no slot/row/4409), one answer, clean
+   * close. Peer auth still happens in `auth.resolvePeer`. Default `[]` —
+   * every pre-HELLO op is a phase violation, as before.
    */
   ephemeralOps?: readonly string[];
   writer?: WriterOptions;
@@ -679,23 +672,17 @@ export function createHubServer(options: HubServerOptions): HubServer {
         }
         case MESSAGE_TYPE.OP: {
           if (phaseState.phase === "handshaking") {
-            // The ephemeral path: a whitelisted method as the very first
-            // frame (no HELLO answered yet) is dispatched exactly once,
-            // outside the session slot, and the connection closes cleanly
-            // once its single answer frame is sent. Any other pre-HELLO op
-            // keeps the phase-violation close below.
+            // The ephemeral path: a whitelisted first-frame op is dispatched once,
+            // outside the session slot; any other pre-HELLO op stays a phase violation.
             if (!welcomeSent && ephemeralOps.includes(msg.method)) {
               const onEphemeralOp = ops.onEphemeralOp;
               if (onEphemeralOp === undefined) {
-                // Host misconfiguration: the method is whitelisted but the
-                // ops port cannot serve it.
+                // Host misconfiguration: whitelisted but the ops port cannot serve it.
                 tunnel.close(1011, "ephemeral op unsupported", { hard: true });
                 break readLoop;
               }
-              // The handshake deadline no longer applies: the connection has
-              // a purpose now, and the op itself (an artifact resolution can
-              // fetch ~90 MiB) may outlive it. The kernel's dead window stays
-              // the backstop for a peer that never reads the answer.
+              // The handshake deadline no longer applies (the op may outlive
+              // it); the kernel's dead window stays the backstop.
               clearTimeout(handshakeTimer);
               void Promise.resolve()
                 .then(() => onEphemeralOp(exclaveId, tunnel, msg))
@@ -703,8 +690,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
                   tunnel.close(1011, "port failure", { hard: true });
                 })
                 .finally(() => {
-                  // One op, one answer, then a clean close. A tunnel the port
-                  // already closed (or that died mid-op) needs no second close.
+                  // One op, one answer, then a clean close (a dead tunnel needs no second close).
                   if (tunnel.state === "open") {
                     tunnel.close(1000, "ephemeral op complete");
                   }

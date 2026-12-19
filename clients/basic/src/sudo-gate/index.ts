@@ -17,21 +17,17 @@
  *   3. validate the agent account (`--allow-uid` / `--agent-user`): it must
  *      exist, be non-root, and be root-equivalent nowhere. Never created;
  *   4. install `muzzle-execd` — downloaded with a single-use token the
- *      installer mints ITSELF over the binary's embedded mTLS credentials
- *      (one ephemeral op on the Hub's exclave TCP port, then
- *      `GET /api/execd/download` with the token in the Authorization header,
- *      sha256 from `x-execd-sha256`) or copied from `--execd-file`
- *      (optionally pinned with `--execd-sha256`); a downgrade needs
- *      `--force-downgrade`. With no `--execd-file`, an already-installed
- *      binary that reports a valid SemVer inside this exclave's
- *      `execdVersionAllowed` range is reused, so a re-run that only updates
- *      host.json/unit needs no network;
+ *      installer mints itself over the embedded mTLS credentials (one
+ *      ephemeral Hub op, then `GET /api/execd/download` with the token in the
+ *      Authorization header, sha256 from `x-execd-sha256`), or copied from
+ *      `--execd-file` (pinned with `--execd-sha256`); a downgrade needs
+ *      `--force-downgrade`. An installed binary with a valid SemVer inside
+ *      `execdVersionAllowed` is reused — a host.json/unit update needs no
+ *      network;
  *   5. union this exclave and uid into `/var/lib/muzzle-execd/host.json`
  *      (immutable `hostId`, exclusive lock);
  *   6. write `/etc/muzzle/grant-keys.json` only when absent (`--grant-keys-file`,
- *      or fetched from `GET /api/sudo/signing-keys` with the same minted
- *      token — the keys endpoint only validates it, the download consumes
- *      it, so keys are fetched first);
+ *      or fetched from `GET /api/sudo/signing-keys` with the same minted token);
  *   7. ensure the `muzzle-sudo` group exists and the agent is in it;
  *   8. write the systemd unit, `daemon-reload`, then reload the running service
  *      (same/older binary) or `enable --now` / `restart` it (absent / upgrade);
@@ -40,12 +36,9 @@
  *      the daemon admits nobody else and a root probe would be a refused line
  *      in journald on every install.
  *
- * The installer never handles a user token: the Console shows a secret-free
- * command, and the download token is minted on the host over the embedded
- * mTLS client certificate (`sudo.execdDownloadToken`, see
- * `mtls-mint.ts` and docs/design/sudo-gate.md). It is short-lived and
- * single-use, travels only in the `Authorization: Bearer` header, and never
- * appears in argv, a URL or a log line.
+ * No user token: the download token is minted on the host over the embedded
+ * mTLS client certificate (`sudo.execdDownloadToken`, see `mtls-mint.ts`),
+ * travels only in the `Authorization: Bearer` header, never in argv/URLs/logs.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -148,12 +141,7 @@ export interface SudoGateDeps {
   log?: (line: string) => void;
   exec?: ExecFn;
   fetch?: FetchFn;
-  /**
-   * The one-shot mTLS token mint seam. Production defaults to
-   * `mintExecdDownloadTokenOverMtls` (the embedded client certificate against
-   * the Hub's exclave TCP port); tests inject a fake. Called at most once per
-   * run, and only when a remote fetch is actually needed.
-   */
+  /** One-shot mTLS token mint seam (tests inject a fake); at most once per run. */
   mintDownloadToken?: (config: Config) => Promise<SudoExecdDownloadTokenResult>;
   readFile?: (path: string) => string;
   /** `host_<uuidv7>` generator for a fresh `host.json`. */
@@ -175,7 +163,6 @@ export interface SudoGateOptions {
   allowUid: number | null;
   agentUser: string | null;
   execdFile: string | null;
-  /** Optional sha256 pin for `--execd-file` (the download path carries x-execd-sha256). */
   execdSha256: string | null;
   grantKeysFile: string | null;
   forceDowngrade: boolean;
@@ -245,10 +232,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
       }
       case "--token":
       case "--token-file": {
-        // Removed from the flow: the installer mints its own download token
-        // over the embedded mTLS credentials. Refuse loudly (with the value
-        // NEVER stored or echoed) so an old Console command cannot silently
-        // install a half-configured host.
+        // Legacy flags: the installer mints its own token over mTLS; refuse without echoing the value.
         throw new Error(
           `${flag} is no longer accepted: the installer mints its own download token over ` +
             "the binary's embedded mTLS credentials. Re-copy the secret-free command from " +
@@ -278,8 +262,7 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         break;
       }
       default:
-        // Echo the flag only, never the raw argument: an inline value
-        // (`--typo=<secret>`) must not reach stderr or a shell history.
+        // Echo the flag only, never the raw argument (`--typo=<secret>` must not reach stderr).
         throw new Error(`unknown argument: ${flag}`);
     }
   }
@@ -300,11 +283,7 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/**
- * Defense in depth: a download token must never reach a log line or stderr,
- * even if a future message interpolates one (tokens look like exd_<64 hex>).
- * Exported so the redaction itself is unit-testable.
- */
+/** Defense in depth: a token (exd_<hex>) must never reach a log line or stderr. Exported for tests. */
 export function redactToken(line: string): string {
   return line.replace(/exd_[0-9a-f]{16,}/g, "exd_<redacted>");
 }
@@ -381,15 +360,10 @@ interface ExecdArtifact {
 }
 
 /**
- * Reads the executor binary from `--execd-file`, or downloads it with the
- * token the installer minted itself over mTLS. The download's
- * `x-execd-sha256` is mandatory: without it there is nothing to compare the
- * streamed bytes against, and installing a truncated ~50 MiB binary as root
- * is exactly the failure this check exists for. The header is additionally
- * cross-checked against the sha256 the mTLS mint promised, so the HTTPS
- * artifact is pinned to the exact digest resolved over the authenticated
- * channel. The URL is token-free — the token rides only the Authorization
- * header.
+ * `--execd-file` bytes, or a download with the installer-minted token.
+ * `x-execd-sha256` is mandatory (truncated-binary guard) and cross-checked
+ * against the sha256 the mTLS mint promised; the URL is token-free — the
+ * token rides only the Authorization header.
  */
 async function resolveExecdArtifact(options: {
   paths: SudoGatePaths;
@@ -404,10 +378,8 @@ async function resolveExecdArtifact(options: {
   if (options.execdFile !== null) {
     const bytes = new Uint8Array(readFileSync(options.execdFile));
     if (bytes.length === 0) throw new Error(`${options.execdFile} is empty`);
-    // The offline path pins by an explicit `--execd-sha256` (the download
-    // path carries `x-execd-sha256` instead): without either there is nothing
-    // to compare the bytes against, and installing a truncated binary as
-    // root is exactly the failure the check exists for.
+    // The offline path pins by `--execd-sha256`; without it there is nothing
+    // to compare the bytes against (a truncated binary installed as root).
     if (options.execdSha256 !== null) {
       const actual = sha256Hex(bytes);
       if (actual !== options.execdSha256) {
@@ -435,9 +407,7 @@ async function resolveExecdArtifact(options: {
     throw new Error("the download response carried no x-execd-sha256 header; refusing to install");
   }
   const pinned = expected.toLowerCase();
-  // Pin the HTTPS artifact to the digest the mTLS mint promised: a header
-  // that disagrees means the bytes did not come from the artifact the Hub
-  // resolved over the authenticated channel.
+  // Cross-check: the header must match the digest the mTLS mint promised.
   if (pinned !== mint.sha256.toLowerCase()) {
     throw new Error(
       `the download's x-execd-sha256 (${pinned}) does not match the sha256 the mTLS mint ` +
@@ -539,13 +509,9 @@ function installExecd(options: {
 }
 
 /**
- * The no-download path: an installed executor is kept when it reports a valid
- * SemVer that satisfies this exclave's `execdVersionAllowed` range. Demanding
- * a fresh download for that would be pointless — nothing about the binary
- * changed. Returns the reusable version, or null when anything is off (no
- * binary, a pre-2.0 build without `--version`, an unparseable version, or a
- * version outside the range) — any of those means the installer downloads a
- * current execd with its own mTLS-minted token.
+ * The no-download path: keep an installed executor whose reported SemVer
+ * satisfies `execdVersionAllowed`; null (missing, pre-2.0, unparseable or
+ * out-of-range) means download a current execd with the minted token.
  */
 function reusableInstalledExecdVersion(options: {
   paths: SudoGatePaths;
@@ -570,9 +536,8 @@ function reusableInstalledExecdVersion(options: {
  * `/etc/muzzle/grant-keys.json`, written only when absent: a rotation in
  * progress must not be flattened back to the Hub's current pair by a re-run.
  * The content comes from `--grant-keys-file`, or from the Hub's
- * `GET /api/sudo/signing-keys` using the same installer-minted token as the
- * download (the keys endpoint only validates the token, so the single-use
- * download still works afterwards — which is why keys are fetched first).
+ * `GET /api/sudo/signing-keys` with the same minted token (keys only validate
+ * it, so keys are fetched before the single-use download).
  */
 async function ensureGrantKeys(options: {
   paths: SudoGatePaths;
@@ -964,8 +929,7 @@ export async function runSudoGate(
     ((line: string) => {
       process.stderr.write(`[sudo-gate] ${line}\n`);
     });
-  // Defense in depth: a download token must never reach a log line, even if
-  // a future message interpolates one (tokens look like exd_<64 hex>).
+  // Defense in depth: a token (exd_<hex>) must never reach a log line.
   const log = (line: string) => rawLog(redactToken(line));
   const exec = deps.exec ?? defaultExec;
   const fetchFn = deps.fetch ?? defaultFetch;
@@ -978,8 +942,7 @@ export async function runSudoGate(
   try {
     options = parseSudoGateArgs(argv);
   } catch (error) {
-    // Redacted on the way out: a parse error must never echo a token-shaped
-    // argument (defense in depth behind the flag-only unknown-argument message).
+    // Redacted on the way out: a parse error must never echo a token-shaped argument.
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`${redactToken(message)}\n`);
     process.stderr.write(SUDO_GATE_USAGE);
@@ -1035,15 +998,10 @@ export async function runSudoGate(
     });
     log(`agent user — ${user.name} (uid ${user.uid}); checked ${user.checked.join(", ")}`);
 
-    // 3. Pinned grant keys, only when absent. This runs before the binary
-    //    download because the minted token is single-use: the keys endpoint
-    //    only validates it, while the download consumes it — one token serves
-    //    both, keys first. The mint itself happens lazily over the embedded
-    //    mTLS credentials, at most once per run, and only when a remote fetch
-    //    is actually needed (a run with present keys and a reusable installed
-    //    execd — or two offline files — never opens a connection). The cached
-    //    result serves both the keys fetch (its token) and the download (its
-    //    token and promised sha256).
+    // 3. Pinned grant keys, only when absent — fetched before the binary
+    //    download because the minted token is single-use (keys only validate
+    //    it, the download consumes it). The mint is lazy and cached: a run
+    //    needing no remote fetch never opens a connection.
     let minted: Promise<SudoExecdDownloadTokenResult> | null = null;
     const getMint = (): Promise<SudoExecdDownloadTokenResult> => {
       minted ??= (deps.mintDownloadToken ?? mintExecdDownloadTokenOverMtls)(cfg);
@@ -1059,10 +1017,8 @@ export async function runSudoGate(
       log,
     });
 
-    // 4. The executor binary. An explicit --execd-file never opens the mTLS
-    //    channel; with no file, an installed binary whose own SemVer satisfies
-    //    execdVersionAllowed is reused; anything else (missing, pre-2.0,
-    //    out-of-range) downloads with the installer-minted token.
+    // 4. The executor binary: --execd-file never opens mTLS; an installed
+    //    binary satisfying execdVersionAllowed is reused, else download.
     const reusableVersion =
       options.execdFile === null
         ? reusableInstalledExecdVersion({

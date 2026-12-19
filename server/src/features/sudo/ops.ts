@@ -47,12 +47,9 @@ const SUDO_OP_METHODS = [
 ] as const;
 
 /**
- * The methods allowed as the FIRST frame of a connection, before any HELLO
- * (the tunnel kernel's `ephemeralOps`): the installer's one-shot token mint.
- * It needs no session — the mTLS certificate names the exclave — so it rides
- * the ephemeral pre-HELLO path outside the session slot and never contends
- * for the 4409 slot while the agent tunnel is live. The composition root
- * passes this list to the exclave TCP transport.
+ * Methods allowed as the FIRST frame pre-HELLO (the kernel's `ephemeralOps`):
+ * the installer's one-shot token mint — the mTLS certificate names the
+ * exclave, so no session is needed and no 4409 slot is contended.
  */
 export const SUDO_EPHEMERAL_OP_METHODS: readonly string[] = ["sudo.execdDownloadToken"];
 
@@ -144,9 +141,7 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
             return sendOpOk(conn, opId, { reported: true });
           }
           case "sudo.execdDownloadToken": {
-            // The installer's one-shot mint. On the ephemeral pre-HELLO path
-            // `conn.sessionId` is absent — this op never reads it; on an
-            // admitted tunnel it behaves identically (same authz).
+            // The one-shot mint; it never reads `conn.sessionId` (absent pre-HELLO).
             const validated = validateSudoExecdDownloadTokenParams(params);
             const result = await handleSudoExecdDownloadToken(
               deps,

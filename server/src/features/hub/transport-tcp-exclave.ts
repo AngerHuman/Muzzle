@@ -64,10 +64,9 @@ export interface ExclaveTcpTransportDeps {
   /** The v1 op handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
   ops: ExclaveOpsHandler;
   /**
-   * Op methods allowed as the first frame of a connection, before any HELLO
-   * (the installer's one-shot token mint). Dispatched through the ops port's
-   * `onEphemeralOp` without a session slot; absent means every pre-HELLO op
-   * is a phase violation, exactly as before.
+   * Op methods allowed as the first frame pre-HELLO (the installer's one-shot
+   * mint), dispatched via `onEphemeralOp` without a session slot; absent
+   * means every pre-HELLO op is a phase violation, as before.
    */
   ephemeralOps?: readonly string[];
   /**

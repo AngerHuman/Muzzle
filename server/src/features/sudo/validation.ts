@@ -285,9 +285,8 @@ class SudoRevokeBodyDto extends Validator {
 const TARGET_MESSAGE = `target must be one of: ${BUILD_TARGETS.join(", ")}.`;
 
 /**
- * The `sudo.execdDownloadToken` op params: an optional target that must match
- * the exclave's own build target (the service answers `target_mismatch` /
- * `unsupported_target`; the DTO only keeps garbage off the wire).
+ * The `sudo.execdDownloadToken` params: an optional target matching the
+ * exclave's build target; the DTO only keeps garbage off the wire.
  */
 class SudoExecdDownloadTokenParamsDto extends Validator {
   @IsIn(BUILD_TARGETS, TARGET_MESSAGE)

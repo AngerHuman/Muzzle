@@ -232,8 +232,11 @@ describe("ephemeral sudo.execdDownloadToken over exclave mTLS", () => {
       deadlineMs: 30_000,
     });
     const closed = await connection.closed;
+    // Exact code and reason: the kernel's phase-violation close for an OP
+    // before HELLO (the kernel unit test for this path was removed as a
+    // duplicate — this wire-level test now pins the full behavior).
     expect(closed.code).toBe(1002);
-    expect(closed.reason).toContain("phase_violation");
+    expect(closed.reason).toBe("phase_violation:OP@handshaking");
   });
 
   test("mints alongside a live admitted session without a 4409 conflict", async () => {

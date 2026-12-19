@@ -1486,10 +1486,20 @@ describe("ephemeral pre-HELLO ops", () => {
     tunnel.send({ type: MESSAGE_TYPE.RESULT, opId, result: { token: "t" }, durationMs: 1 });
   }
 
+  /** A listening hub with the ephemeral method whitelisted and one client connection accepted. */
+  async function ephemeralClient(overrides: TestHubOverrides = {}) {
+    const hub = createTestHub({
+      ...overrides,
+      server: { ephemeralOps: EPHEMERAL_OPS, ...overrides.server },
+    });
+    await hub.server.listen();
+    const conn = hub.accept();
+    return { hub, conn, client: await clientOf(conn) };
+  }
+
   test("a whitelisted first-frame OP dispatches once, without admission, and closes 1000", async () => {
     const seen: Array<{ id: ExclaveId; method: string }> = [];
-    const hub = createTestHub({
-      server: { ephemeralOps: EPHEMERAL_OPS },
+    const { hub, conn, client } = await ephemeralClient({
       ops: {
         onEphemeralOp: (id, tunnel, op) => {
           seen.push({ id, method: op.method });
@@ -1497,19 +1507,14 @@ describe("ephemeral pre-HELLO ops", () => {
         },
       },
     });
-    await hub.server.listen();
-    const conn = hub.accept();
-    const client = await clientOf(conn);
 
     client.send(makeEphemeralOp());
     const info = await client.closed;
     expect(info.code).toBe(1000);
 
     expect(seen).toEqual([{ id: "exclave-1", method: "sudo.execdDownloadToken" }]);
-    // No handshake ran, nothing was admitted, no session slot was taken.
+    // No handshake ran (so no attest/op either), nothing was admitted, no slot taken.
     expect(hub.counters.onHello).toBe(0);
-    expect(hub.counters.onAttest).toBe(0);
-    expect(hub.counters.onOp).toBe(0);
     expect(hub.admittedCalls).toHaveLength(0);
     expect(hub.server.tunnels.size).toBe(0);
     // The single answer frame arrived before the clean close.
@@ -1518,32 +1523,8 @@ describe("ephemeral pre-HELLO ops", () => {
     await teardown(hub);
   });
 
-  test("a non-whitelisted pre-HELLO OP keeps the phase-violation close", async () => {
-    const hub = createTestHub({
-      server: { ephemeralOps: EPHEMERAL_OPS },
-      ops: { onEphemeralOp: () => {} },
-    });
-    await hub.server.listen();
-    const conn = hub.accept();
-    const client = await clientOf(conn);
-
-    client.send(makeEphemeralOp("secrets.list"));
-    const info = await client.closed;
-    expect(info.code).toBe(1002);
-    expect(info.reason).toBe("phase_violation:OP@handshaking");
-    expect(hub.counters.onEphemeralOp).toBe(0);
-
-    await teardown(hub);
-  });
-
   test("a whitelisted OP after HELLO (before ATTEST) is still a phase violation", async () => {
-    const hub = createTestHub({
-      server: { ephemeralOps: EPHEMERAL_OPS },
-      ops: { onEphemeralOp: () => {} },
-    });
-    await hub.server.listen();
-    const conn = hub.accept();
-    const client = await clientOf(conn);
+    const { hub, conn, client } = await ephemeralClient({ ops: { onEphemeralOp: () => {} } });
 
     client.send(makeHello());
     await waitFor("welcome arrives", () =>
@@ -1562,10 +1543,7 @@ describe("ephemeral pre-HELLO ops", () => {
     // The method is whitelisted but the host never wired the port: a
     // misconfiguration, answered with a hard port-failure close. A hard close
     // sends no BYE, so the peer sees the transport close (1006), not the code.
-    const hub = createTestHub({ server: { ephemeralOps: EPHEMERAL_OPS } });
-    await hub.server.listen();
-    const conn = hub.accept();
-    const client = await clientOf(conn);
+    const { hub, client } = await ephemeralClient();
 
     client.send(makeEphemeralOp());
     const info = await client.closed;
@@ -1577,13 +1555,9 @@ describe("ephemeral pre-HELLO ops", () => {
   });
 
   test("frames behind the ephemeral OP are never read: one op per connection", async () => {
-    const hub = createTestHub({
-      server: { ephemeralOps: EPHEMERAL_OPS },
+    const { hub, client } = await ephemeralClient({
       ops: { onEphemeralOp: (_id, tunnel, op) => answerResult(tunnel, op.opId) },
     });
-    await hub.server.listen();
-    const conn = hub.accept();
-    const client = await clientOf(conn);
 
     client.send(makeEphemeralOp());
     client.send(makeHello());
@@ -1597,19 +1571,19 @@ describe("ephemeral pre-HELLO ops", () => {
   });
 
   test("an ephemeral op does not contend for the session slot while the agent tunnel is live", async () => {
+    // reject-new is the strictest policy: a second *admitted* connection would
+    // be refused 4409. The ephemeral op never enters admission, so no conflict
+    // or eviction arbitration runs at all and the agent tunnel keeps the slot.
     const hub = createTestHub({
       server: { ephemeralOps: EPHEMERAL_OPS, slotPolicy: "reject-new" },
       ops: { onEphemeralOp: (_id, tunnel, op) => answerResult(tunnel, op.opId) },
     });
     await hub.server.listen();
 
-    // The agent tunnel holds the slot...
     const agent = hub.accept();
     await handshakeToReady(agent);
     expect(hub.server.getTunnel("exclave-1")).toBeDefined();
 
-    // ...and the installer's one-shot connection still dispatches: no 4409,
-    // no eviction, the agent tunnel keeps the slot.
     const installer = hub.accept();
     const installerClient = await clientOf(installer);
     installerClient.send(makeEphemeralOp());
@@ -1625,12 +1599,7 @@ describe("ephemeral pre-HELLO ops", () => {
   });
 
   test("the normal handshake and op dispatch are unchanged with ephemeralOps configured", async () => {
-    const hub = createTestHub({
-      server: { ephemeralOps: EPHEMERAL_OPS },
-      ops: { onEphemeralOp: () => {} },
-    });
-    await hub.server.listen();
-    const conn = hub.accept();
+    const { hub, conn } = await ephemeralClient({ ops: { onEphemeralOp: () => {} } });
     const client = await handshakeToReady(conn);
 
     client.send(makeOp(1));

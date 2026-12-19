@@ -799,76 +799,55 @@ describe("runSudoGate", () => {
     expect(afterSecond.allowedUids).toEqual([1001]);
   });
 
-  test("a running service is reloaded when a reinstall brings the same version", async () => {
-    const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
-    mkdirSync(dirname(paths.execdBinary), { recursive: true });
-    writeFileSync(paths.execdBinary, "old");
-    // The unit already matches what this reinstall writes: only host.json and
-    // grant-keys.json changed, so a SIGHUP is enough.
-    mkdirSync(dirname(paths.unit), { recursive: true });
-    writeFileSync(
-      paths.unit,
-      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
-    );
-    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+  test("a running service is reloaded on a same-version reinstall or an in-range reuse", async () => {
+    // One shape, two runs: an active service, a unit that already matches what
+    // the installer writes, an installed 2.0.0. The first run forces a download
+    // (the installed version is out of range), the second reuses the installed
+    // binary; both change only host.json/keys, so a SIGHUP suffices, never a restart.
+    const run = async (range: string | null) => {
+      const { paths } = hostFixture();
+      const target = homeBinary(paths);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, "binary-v2");
+      mkdirSync(dirname(paths.execdBinary), { recursive: true });
+      writeFileSync(paths.execdBinary, "old");
+      mkdirSync(dirname(paths.unit), { recursive: true });
+      writeFileSync(
+        paths.unit,
+        execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
+      );
+      const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
+      const mint = fakeMint();
 
-    // The installed 2.0.0 is outside the allowed range, so the installer
-    // downloads; the artifact also reports 2.0.0: a SIGHUP is enough.
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: { ...CONFIG, execdVersionAllowed: "^2.1.0" },
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec,
-      fetch: fakeFetch().fetch,
-      mintDownloadToken: fakeMint().mintDownloadToken,
-      log: () => {},
-    });
-    expect(code).toBe(0);
-    const argv = callsOf(exec).map((call) => call.join(" "));
-    expect(argv).toContain("systemctl reload muzzle-execd");
-    expect(argv).not.toContain("systemctl restart muzzle-execd");
-  });
+      const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
+        paths,
+        getuid: () => 0,
+        config: range === null ? CONFIG : { ...CONFIG, execdVersionAllowed: range },
+        binaryPath: target,
+        stat: rootOwnedStat(),
+        exec,
+        fetch: fakeFetch().fetch,
+        mintDownloadToken: mint.mintDownloadToken,
+        log: () => {},
+      });
+      return { code, argv: callsOf(exec).map((call) => call.join(" ")), mint, paths };
+    };
 
-  test("an in-range installed executor is reused and the running service is reloaded", async () => {
-    // No download at all: the installed 2.0.0 satisfies "*", so only
-    // host.json/the keys change and a SIGHUP re-reads them.
-    const { paths } = hostFixture();
-    const target = homeBinary(paths);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, "binary-v2");
-    mkdirSync(dirname(paths.execdBinary), { recursive: true });
-    writeFileSync(paths.execdBinary, "old");
-    mkdirSync(dirname(paths.unit), { recursive: true });
-    writeFileSync(
-      paths.unit,
-      execdSystemdUnit({ binaryPath: paths.execdBinary, configDir: paths.configDir }),
-    );
-    const exec = fakeExec({ active: true, versions: { [paths.execdBinary]: "2.0.0" } });
-    const mint = fakeMint();
+    // Download path: the installed 2.0.0 is outside ^2.1.0, the artifact also
+    // reports 2.0.0 — same version, so a SIGHUP is enough.
+    const downloaded = await run("^2.1.0");
+    expect(downloaded.code).toBe(0);
+    expect(downloaded.argv).toContain("systemctl reload muzzle-execd");
+    expect(downloaded.argv).not.toContain("systemctl restart muzzle-execd");
 
-    const code = await runSudoGate(["--sudo-gate", "--allow-uid", "1001"], {
-      paths,
-      getuid: () => 0,
-      config: CONFIG,
-      binaryPath: target,
-      stat: rootOwnedStat(),
-      exec,
-      fetch: fakeFetch().fetch,
-      mintDownloadToken: mint.mintDownloadToken,
-      log: () => {},
-    });
-    expect(code).toBe(0);
-    // The mint ran only for the missing grant keys, never for the binary.
-    expect(mint.calls()).toBe(1);
-    const argv = callsOf(exec).map((call) => call.join(" "));
-    expect(argv).toContain("systemctl reload muzzle-execd");
-    expect(argv).not.toContain("systemctl restart muzzle-execd");
-    expect(readFileSync(paths.execdBinary, "utf8")).toBe("old");
+    // Reuse path: the installed 2.0.0 satisfies "*", so no binary download at
+    // all — the mint ran only for the missing grant keys.
+    const reused = await run(null);
+    expect(reused.code).toBe(0);
+    expect(reused.mint.calls()).toBe(1);
+    expect(reused.argv).toContain("systemctl reload muzzle-execd");
+    expect(reused.argv).not.toContain("systemctl restart muzzle-execd");
+    expect(readFileSync(reused.paths.execdBinary, "utf8")).toBe("old");
   });
 
   test("an upgrade restarts instead of reloading", async () => {

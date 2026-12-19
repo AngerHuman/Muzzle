@@ -142,32 +142,25 @@ describe("A1: unprivileged client without muzzle-execd", () => {
       });
 
       const record = await server.exclave(built.exclaveId);
-      // F88: the os attestation and the `sudo_exec` tool are Linux-only — the
-      // tool is absent from `tools/list` on every other platform.
-      if (process.platform === "linux") {
-        expect(record.sudo?.posture?.os).toBe("linux");
-        const tools = await client.toolsList();
-        expect(tools.map((tool) => tool.name)).toContain("sudo_exec");
-      }
-      expect(record.sudo?.posture?.executor.available).toBe(false);
       expect(record.sudo?.enabled).toBe(false);
-
       const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
         method: "PATCH",
         body: JSON.stringify({ enabled: true }),
       });
+      // F88: the os attestation and the `sudo_exec` tool are Linux-only — the
+      // tool is absent from `tools/list` elsewhere. On Linux the bootstrap
+      // opens the gate before execd exists (the installer mints its token over
+      // mTLS against this flag; grants stay fail-closed — the next test); a
+      // non-Linux target can never become elevatable, so it stays closed.
       if (process.platform === "linux") {
-        // Bootstrap: the operator may open the gate before muzzle-execd is
-        // installed — the secret-free installer then mints its download token
-        // over mTLS against this flag. The posture is untouched by the policy
-        // write, and grants stay fail-closed (the next test).
+        expect(record.sudo?.posture?.os).toBe("linux");
+        const tools = await client.toolsList();
+        expect(tools.map((tool) => tool.name)).toContain("sudo_exec");
         expect(enable.status).toBe(200);
         const opened = await server.exclave(built.exclaveId);
         expect(opened.sudo?.enabled).toBe(true);
         expect(opened.sudo?.posture?.executor.available).toBe(false);
       } else {
-        // A non-Linux build target can never become elevatable, so the gate
-        // stays closed (unsupported_target).
         expect(enable.status).toBe(409);
       }
     },
@@ -180,12 +173,10 @@ describe("A1: unprivileged client without muzzle-execd", () => {
       // F88: `sudo_exec` only exists on Linux; elsewhere the call would fail
       // with "Tool sudo_exec not found" before the gate is ever consulted.
       if (process.platform === "linux") {
-        // The previous test opened the gate (bootstrap). The live session learns
-        // it through the pushed `sudo.state` event; until the push lands the
-        // stale READY flag still refuses with `sudo_disabled`. Poll until the
-        // refusal is `execd_unavailable` — the local prepare failing on the
-        // missing executor — so the refusal proven here is the fail-closed one:
-        // an open gate without execd grants nothing.
+        // The previous test opened the gate (bootstrap); the session learns it
+        // via the pushed `sudo.state` event. Poll until the refusal is
+        // `execd_unavailable` — the fail-closed proof: an open gate without
+        // execd grants nothing.
         await waitFor(async () => {
           try {
             await client.callTool("sudo_exec", { command: "uname", args: ["-a"], reason: "e2e" });
@@ -194,9 +185,6 @@ describe("A1: unprivileged client without muzzle-execd", () => {
             return /execd_unavailable/.test((error as Error).message);
           }
         });
-        await expect(
-          client.callTool("sudo_exec", { command: "uname", args: ["-a"], reason: "e2e" }),
-        ).rejects.toThrow(/sudo_disabled|execd_unavailable/);
       }
 
       const text = await client.callTool("get_plain_secret", { key: "e2e_plain" });

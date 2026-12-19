@@ -439,12 +439,10 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   // ---------------------------------------------------------------------------
 
   /**
-   * The connection an ephemeral (pre-HELLO) op rides on. No HELLO ran, so
-   * there is no session id, no slot and no session row; the connection exists
-   * only to translate this one op's answer frames onto the tunnel. It is
-   * deliberately NOT cached in `connections`: an ephemeral tunnel is never
-   * admitted, so `notifyPort.onClosed` never fires for it and a cached entry
-   * would leak.
+   * The connection an ephemeral (pre-HELLO) op rides on: no session id, no
+   * slot, no session row. Deliberately NOT cached in `connections` — an
+   * ephemeral tunnel is never admitted, so `notifyPort.onClosed` never fires
+   * for it and a cached entry would leak.
    */
   function ephemeralConnection(exclaveId: ExclaveId, tunnel: Tunnel): TunnelExclaveConnection {
     const ctx: AppContext = { kind: "ws", requestId: newRequestId(), exclaveId };
@@ -533,11 +531,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
 
     /**
      * The ephemeral pre-HELLO op (e.g. the installer's `sudo.execdDownloadToken`
-     * mint): the peer certificate already named the exclave in
-     * `resolvePeer`, but no session exists — the ops_log row carries a null
-     * `sessionId`, no slot is touched and no 4409 arbitration runs. The peer
-     * waits on exactly one answer, so a handler that crashed before sending
-     * must still get an error frame rather than a silent hang.
+     * mint): no session exists — null `sessionId` in ops_log, no slot, no
+     * 4409 arbitration. The peer waits on one answer, so a handler crash
+     * still gets an error frame rather than a silent hang.
      */
     async onEphemeralOp(exclaveId: ExclaveId, tunnel: Tunnel, op) {
       const connection = ephemeralConnection(exclaveId, tunnel);
@@ -559,7 +555,6 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             const entry = insertOpLog(db, {
               ts,
               exclaveId,
-              // No session ever existed on this connection.
               sessionId: null,
               opId: op.opId,
               method: op.method,

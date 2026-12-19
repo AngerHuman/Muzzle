@@ -354,11 +354,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     expiry: sudoExpiry,
   };
   // Execd distribution, built before the ops handler so the sudo deps can
-  // carry it (the installer's `sudo.execdDownloadToken` mint). Its
-  // defense-in-depth check re-reads the live gate state at token
-  // validate/consume time through the service helper, so a token minted
-  // before a revoke/disable dies afterwards. The closure runs at request
-  // time, long after `sudoDeps` is assigned.
+  // carry it; its defense-in-depth check re-reads the live gate state at
+  // validate/consume time (a token minted before a revoke/disable dies).
   const execdDist = new ExecdDistribution({
     config,
     isExclaveAllowed: (exclaveId) => isExclaveSudoEnabled(sudoDeps, exclaveId),
@@ -389,8 +386,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     maxPerIp: config.exclaveMaxPerIp,
     config,
     ops,
-    // The installer's one-shot token mint rides the ephemeral pre-HELLO path
-    // (no session slot, so no 4409 conflict while the agent tunnel is live).
+    // The one-shot mint rides the ephemeral pre-HELLO path (no slot, no 4409 conflict).
     ephemeralOps: SUDO_EPHEMERAL_OP_METHODS,
     resolveSudoEnabled: (exclaveId) => isExclaveSudoReady(sudoDeps, exclaveId),
   });
@@ -523,8 +519,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   });
 
   // Execd distribution downloads the public `execd-v*` release from GitHub
-  // instead of building locally; no build queue is involved anymore. The
-  // instance was built above (the sudo ops handler mints through it).
+  // instead of building locally; the instance was built above.
   registerSudoRoutes(router, { db, auth, config, sudo: sudoDeps, execdDist, presence: hub });
 
   const stopFlag = { stopped: false };

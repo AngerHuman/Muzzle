@@ -238,7 +238,6 @@ describe("ExecdDistribution: download tokens", () => {
     expect(minted.token).toMatch(/^exd_[0-9a-f]{64}$/);
     // Token-free URL: the token rides only the Authorization header.
     expect(minted.url).toBe("/api/execd/download");
-    expect(minted.url).not.toContain("token=");
     expect(minted.expiresAt).toBe(new Date(5_000_000 + 10 * 60 * 1000).toISOString());
     expect(dist.validateDownloadToken(minted.token)).toBe(true);
 
@@ -267,7 +266,6 @@ describe("ExecdDistribution: download tokens", () => {
     allowed = false;
     expect(dist.validateDownloadToken(minted.token)).toBe(false);
     const second = await dist.mintDownloadToken("bun-linux-x64", { exclaveId: "ex_1" });
-    allowed = false;
     expect(dist.consumeDownloadToken(second.token)).toBeNull();
   });
 

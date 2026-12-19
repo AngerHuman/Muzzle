@@ -34,9 +34,8 @@ import {
  * the read surfaces (audit history, signing keys, rotation status) and the
  * execd distribution reads (`GET /api/execd/latest` for the console's update
  * badge, `GET /api/execd/download` Bearer-token-only — the token is the
- * credential, and it never travels in a URL). The installer mints its
- * download token over the exclave mTLS channel (`sudo.execdDownloadToken`),
- * so no admin mint route exists.
+ * credential, never a URL; the installer mints it over mTLS
+ * (`sudo.execdDownloadToken`), so no admin mint route exists.
  * Every session route is admin-only (`requireAdmin`), and the mutations ride
  * the existing cross-site Origin guard in `MuzzleApp` — the routes themselves
  * add no transport of their own; pushes leave through the service's event port.
@@ -126,9 +125,8 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
 
   router.add("/api/sudo/signing-keys", {
     GET: async (req, ctx) => {
-      // The host's `--sudo-gate` presents the download token its own mTLS
-      // mint produced; the keys are public, and the token is short-lived and
-      // re-checked against the live gate state. An admin session still works.
+      // The host presents the token its own mTLS mint produced; the keys are
+      // public and the token is re-checked against the live gate state. Admin still works.
       const bearer = readBearerToken(req);
       if (bearer === null || !deps.execdDist.validateDownloadToken(bearer)) {
         await requireAdmin(req, deps.auth, ctx.ip);
@@ -154,12 +152,9 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     },
   });
 
-  // Execd distribution. The installer mints its download token over the
-  // exclave mTLS channel (`sudo.execdDownloadToken`), so the download itself
-  // is authenticated by the single-use Bearer token alone — the fetching host
-  // runs with no admin cookie. `GET /api/execd/latest` is the additive read
-  // for the console's "update available" badge: the newest public `execd-v*`
-  // release.
+  // Execd distribution: the installer mints its token over mTLS
+  // (`sudo.execdDownloadToken`), so the download needs no admin cookie.
+  // `GET /api/execd/latest` feeds the console's "update available" badge.
   router.add("/api/execd/latest", {
     GET: async (req, ctx) =>
       withSudoErrors(async () => {
@@ -171,15 +166,13 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
 
   router.add("/api/execd/download", {
     GET: (req, _ctx) => {
-      // The token rides ONLY the Authorization header — never a URL query
-      // (a query token would land in access logs, proxies and shell
-      // history). A `?token=…` query is ignored, not honored.
+      // The token rides ONLY the Authorization header, never a URL query
+      // (queries land in access logs/proxies/history); `?token=…` is ignored.
       const bearer = readBearerToken(req);
       if (bearer === null) {
         return errorJson("A Bearer download token is required.", 401);
       }
-      // Single-use: consuming the token here is the whole point — a replayed
-      // or leaked header value is dead on first use.
+      // Single-use: consuming the token here is the point — a replayed value is dead on first use.
       const pending = deps.execdDist.consumeDownloadToken(bearer);
       if (pending === null) {
         return errorJson("Invalid, expired or already-used download token.", 401);
@@ -219,11 +212,7 @@ function sudoErrorStatus(error: SudoError): number {
   }
 }
 
-/**
- * The Bearer credential of a request, or null when the header is absent, the
- * scheme is not exactly `Bearer ` (case-sensitive, matching the admin auth
- * convention in `features/auth`) or the credential is empty.
- */
+/** The Bearer credential, or null when absent/wrong-scheme/empty (case-sensitive `Bearer `, matching `features/auth`). */
 function readBearerToken(req: Request): string | null {
   const authorization = req.headers.get("authorization");
   if (authorization === null || !authorization.startsWith("Bearer ")) return null;

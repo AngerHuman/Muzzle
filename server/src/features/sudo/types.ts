@@ -146,9 +146,8 @@ export interface SudoServiceDeps {
   adminEvents: { broadcast(event: AdminEvent): void };
   expiry?: { arm(): void };
   /**
-   * The execd distribution, needed only by the installer's one-shot download
-   * token mint (`sudo.execdDownloadToken`). Optional so domain tests that
-   * never mint can omit it; the composition root always wires it.
+   * The execd distribution, needed only by the one-shot mint
+   * (`sudo.execdDownloadToken`); optional so non-minting tests can omit it.
    */
   execdDist?: ExecdDistribution;
 }

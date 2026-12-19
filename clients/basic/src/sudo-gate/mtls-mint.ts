@@ -1,19 +1,12 @@
 /**
- * The installer's one-shot mTLS token mint.
- *
- * `sudo ./muzzle-mcp --sudo-gate` needs a single-use download token for
- * muzzle-execd (and the grant keys). Instead of a Console-minted token pasted
- * into argv, the installer mints its own: it opens one mTLS connection to the
- * Hub's exclave TCP port with the build-time-embedded client certificate,
- * sends a single `sudo.execdDownloadToken` op as the FIRST frame (the Hub's
- * ephemeral pre-HELLO path — no HELLO, no session slot, so no 4409 conflict
- * while the agent tunnel is live), reads one answer frame and closes.
- *
- * The peer certificate is verified by fingerprint AND SPKI pin inside the
- * dialer (the same identity check the agent channel uses), with the ML-DSA
- * sigalgs override when the embedded certificates need it. The minted token
- * never appears in a URL, argv or log line — it rides only the
- * `Authorization: Bearer` header of the follow-up HTTPS requests.
+ * The installer's one-shot mTLS token mint: one connection to the Hub's
+ * exclave TCP port with the embedded client certificate, a single
+ * `sudo.execdDownloadToken` op as the FIRST frame (the Hub's ephemeral
+ * pre-HELLO path — no session slot, so no 4409 conflict while the agent
+ * tunnel is live), one answer frame, close. The peer certificate is verified
+ * by fingerprint AND SPKI pin inside the dialer, with the ML-DSA sigalgs
+ * override. The minted token never appears in a URL, argv or log line — it
+ * rides only the `Authorization: Bearer` header.
  */
 
 import { type SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
@@ -59,10 +52,7 @@ function isTokenFreeUrl(value: unknown): boolean {
   return typeof value === "string" && !value.includes("token=");
 }
 
-/**
- * The mint answer, validated as a DTO (AGENTS.md): a malformed result is a
- * Hub bug and must surface as one clear error, never as a half-parsed token.
- */
+/** The mint answer, validated as a DTO: a malformed result is a Hub bug, surfaced as one clear error. */
 class MintResultDto extends Validator {
   @Matches(TOKEN_RE, "token must look like exd_<64 hex>")
   @IsString("token must be a string")
@@ -107,6 +97,9 @@ export interface MintExecdDownloadTokenDeps {
 /** The offline fallback every mint failure points at. */
 const OFFLINE_FALLBACK = "use --execd-file <path> (with --execd-sha256) for an offline install";
 
+/** `error.message`, or String(error) for non-Errors. */
+const errMsg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
 /** Maps a dial failure to one actionable line; never echoes certificate material. */
 function dialFailure(error: unknown): Error {
   if (error instanceof ExclavePinError) {
@@ -115,9 +108,8 @@ function dialFailure(error: unknown): Error {
         `(pin mismatch). Rebuild the exclave binary against the current Hub certificate, or ${OFFLINE_FALLBACK}.`,
     );
   }
-  const message = error instanceof Error ? error.message : String(error);
   return new Error(
-    `could not reach the Hub over mTLS (${message}). Check the network and the Hub's exclave ` +
+    `could not reach the Hub over mTLS (${errMsg(error)}). Check the network and the Hub's exclave ` +
       `TCP port, or ${OFFLINE_FALLBACK}.`,
   );
 }
@@ -163,9 +155,8 @@ function opErrorFailure(error: ErrorMessage): Error {
 }
 
 /**
- * Mints one single-use execd download token over the embedded mTLS
- * credentials. Throws one actionable `Error` per failure class; the token
- * itself is only ever returned to the caller, never logged here.
+ * Mints one single-use download token over the embedded mTLS credentials;
+ * one actionable `Error` per failure class, the token itself never logged.
  */
 export async function mintExecdDownloadTokenOverMtls(
   config: Config,
@@ -174,8 +165,7 @@ export async function mintExecdDownloadTokenOverMtls(
   const timeoutMs = deps.timeoutMs ?? DEFAULT_MINT_TIMEOUT_MS;
   const host = new URL(config.baseUrl).hostname;
 
-  // The identity material (pins, sigalgs) is only derived when the production
-  // dialer is built; an injected dialer (tests) brings its own verification.
+  // Identity material is derived only for the production dialer; an injected dialer brings its own.
   const dialer =
     deps.dialer ??
     (() => {
@@ -238,9 +228,7 @@ export async function mintExecdDownloadTokenOverMtls(
             socket.terminate();
             reject(
               new Error(
-                `the Hub sent an unreadable frame (${
-                  error instanceof Error ? error.message : String(error)
-                }); ${OFFLINE_FALLBACK}.`,
+                `the Hub sent an unreadable frame (${errMsg(error)}); ${OFFLINE_FALLBACK}.`,
               ),
             );
           });
