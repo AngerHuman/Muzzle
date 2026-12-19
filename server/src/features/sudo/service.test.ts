@@ -4,13 +4,13 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AdminEvent, type ExclavePosture } from "@muzzle/protocol";
-import type { SudoRequestParams } from "@muzzle/protocol/sudo";
+import type { SudoExecdDownloadTokenResult, SudoRequestParams } from "@muzzle/protocol/sudo";
 import { loadConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
 import { HttpError } from "../../core/errors";
 import type { ExclaveEventPort } from "../../core/ops";
 import type { PresenceSource } from "../exclaves";
-import { type ExecdDistribution, type ExecdDownloadTokenResponse } from "./execd-dist";
+import { type ExecdDistribution } from "./execd-dist";
 import { getExclaveSudoRow, getSudoRequestForExclave } from "./repository";
 import {
   evaluateSudoGate,
@@ -1238,7 +1238,7 @@ describe("isExclaveSudoEnabled", () => {
 describe("handleSudoExecdDownloadToken", () => {
   /** A stub distribution: records the mint calls, answers a fixed payload. */
   function stubDist(
-    overrides: { mintError?: Error; payload?: Partial<ExecdDownloadTokenResponse> } = {},
+    overrides: { mintError?: Error; payload?: Partial<SudoExecdDownloadTokenResult> } = {},
   ): { dist: ExecdDistribution; calls: Array<{ target: string; exclaveId: string }> } {
     const calls: Array<{ target: string; exclaveId: string }> = [];
     const dist = {

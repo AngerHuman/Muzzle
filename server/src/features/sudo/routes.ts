@@ -128,12 +128,8 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     GET: async (req, ctx) => {
       // The host's `--sudo-gate` presents the download token its own mTLS
       // mint produced; the keys are public, and the token is short-lived and
-      // (for exclave-bound mints) re-checked against the live gate state.
-      // An admin session still works.
-      const authorization = req.headers.get("authorization");
-      const bearer = authorization?.startsWith("Bearer ")
-        ? authorization.slice("Bearer ".length).trim()
-        : null;
+      // re-checked against the live gate state. An admin session still works.
+      const bearer = readBearerToken(req);
       if (bearer === null || !deps.execdDist.validateDownloadToken(bearer)) {
         await requireAdmin(req, deps.auth, ctx.ip);
       }
@@ -178,11 +174,8 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
       // The token rides ONLY the Authorization header — never a URL query
       // (a query token would land in access logs, proxies and shell
       // history). A `?token=…` query is ignored, not honored.
-      const authorization = req.headers.get("authorization");
-      const bearer = authorization?.startsWith("Bearer ")
-        ? authorization.slice("Bearer ".length).trim()
-        : null;
-      if (bearer === null || bearer === "") {
+      const bearer = readBearerToken(req);
+      if (bearer === null) {
         return errorJson("A Bearer download token is required.", 401);
       }
       // Single-use: consuming the token here is the whole point — a replayed
@@ -224,6 +217,18 @@ function sudoErrorStatus(error: SudoError): number {
     default:
       return 400;
   }
+}
+
+/**
+ * The Bearer credential of a request, or null when the header is absent, the
+ * scheme is not exactly `Bearer ` (case-sensitive, matching the admin auth
+ * convention in `features/auth`) or the credential is empty.
+ */
+function readBearerToken(req: Request): string | null {
+  const authorization = req.headers.get("authorization");
+  if (authorization === null || !authorization.startsWith("Bearer ")) return null;
+  const token = authorization.slice("Bearer ".length).trim();
+  return token === "" ? null : token;
 }
 
 /**

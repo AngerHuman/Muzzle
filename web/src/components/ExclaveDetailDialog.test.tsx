@@ -40,18 +40,6 @@ function stubSessions(rows: ExclaveSession[]): { release: () => void } {
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.endsWith("/api/sudo/signing-keys")) {
-      return json({
-        active: {
-          kid: "a1b2c3d4e5f60708",
-          alg: "ed25519",
-          pubPem: "-----BEGIN PUBLIC KEY-----\nkey\n-----END PUBLIC KEY-----\n",
-          spkiSha256: "a".repeat(64),
-        },
-        staged: null,
-        grantKeysJson: '{ "v": 1, "keys": [] }\n',
-      });
-    }
     if (!url.endsWith("/sessions")) return json({ error: "not found" }, 404);
     await held;
     return json(rows);

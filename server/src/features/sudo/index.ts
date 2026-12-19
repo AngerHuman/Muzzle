@@ -11,7 +11,6 @@ export {
   EXECD_DOWNLOAD_TOKEN_TTL_MS,
   type ExecdArtifact,
   ExecdDistribution,
-  type ExecdDownloadTokenResponse,
 } from "./execd-dist";
 export { createExpiryCoordinator } from "./expiry";
 export { createSudoOpsHandler, SUDO_EPHEMERAL_OP_METHODS } from "./ops";

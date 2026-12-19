@@ -42,7 +42,6 @@ export type {
   SudoRevokeResponse,
   SudoRotationExclave,
   SudoRotationStatus,
-  SudoSigningKeysResponse,
 } from "@muzzle/protocol/admin";
 export { isSudoRequestsResponse } from "@muzzle/protocol/admin";
 // The execd's own SemVer helpers (pure): the console compares the attested

@@ -16,7 +16,6 @@ import type {
   SudoRequestStatus,
   SudoRequestsResponse,
   SudoRevokeResponse,
-  SudoSigningKeysResponse,
 } from "./shared/types";
 import { draftToCreateBody, draftToPatchBody, draftToPolicyPatchBody } from "./shared/types";
 
@@ -437,11 +436,6 @@ export function revokeExclaveSudo(id: string, killInFlight = true): Promise<Sudo
     method: "POST",
     body: JSON.stringify({ killInFlight }),
   });
-}
-
-/** The Hub's grant-signing keys plus the ready `grant-keys.json` payload. */
-export function fetchSudoSigningKeys(): Promise<SudoSigningKeysResponse> {
-  return request<SudoSigningKeysResponse>("/api/sudo/signing-keys");
 }
 
 export interface SudoRequestsQuery {

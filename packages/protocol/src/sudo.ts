@@ -7,7 +7,7 @@
  */
 
 import type { ExclaveUpdateState } from "./update";
-import { MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
+import { type BuildTarget, MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
 
 // --- enums -------------------------------------------------------------------
 
@@ -251,7 +251,7 @@ export interface SudoExecdDownloadTokenParams {
  */
 export interface SudoExecdDownloadTokenResult {
   token: string;
-  target: string;
+  target: BuildTarget;
   version: string;
   sha256: string;
   /** Token-free download path; the token rides the Authorization header. */

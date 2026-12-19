@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync 
 import { join } from "node:path";
 import type { ExecdLatestResponse } from "@muzzle/protocol/admin";
 import { parseSemVer } from "@muzzle/protocol/execd";
+import type { SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
 import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import type { ServerConfig } from "../../core/config";
 import { randomHex } from "../../core/crypto";
@@ -55,18 +56,6 @@ export const EXECD_BUILD_TARGETS: readonly BuildTarget[] = BUILD_TARGETS.filter(
 
 /** The token-free download path; the token rides the Authorization header only. */
 export const EXECD_DOWNLOAD_PATH = "/api/execd/download";
-
-/** The `sudo.execdDownloadToken` op result the installer mints over mTLS. */
-export interface ExecdDownloadTokenResponse {
-  token: string;
-  target: BuildTarget;
-  version: string;
-  sha256: string;
-  /** Token-free download path (`EXECD_DOWNLOAD_PATH`); never carries the token. */
-  url: string;
-  /** ISO expiry of the single-use token. */
-  expiresAt: string;
-}
 
 /** A downloaded (or cache-hit) execd artifact. */
 export interface ExecdArtifact {
@@ -436,7 +425,7 @@ export class ExecdDistribution {
   async mintDownloadToken(
     target: string,
     opts: { exclaveId: string },
-  ): Promise<ExecdDownloadTokenResponse> {
+  ): Promise<SudoExecdDownloadTokenResult> {
     if (!EXECD_BUILD_TARGETS.includes(target as BuildTarget)) {
       throw new HttpError(
         400,

@@ -21,6 +21,7 @@ import {
   type FetchFn,
   isSudoGateInvocation,
   parseSudoGateArgs,
+  redactToken,
   runSudoGate,
   SUDO_GATE_USAGE,
 } from "./index";
@@ -344,6 +345,47 @@ describe("parseSudoGateArgs", () => {
     expect(() => parseSudoGateArgs(["--execd-sha256", "a".repeat(64)])).toThrow(
       /only makes sense with --execd-file/,
     );
+  });
+
+  test("an unknown flag never echoes its inline value", () => {
+    // `--typo=<secret>` must not reach the error message: only the flag name.
+    const secret = "s3cr3t-inline-value";
+    let message = "";
+    try {
+      parseSudoGateArgs(["--sudo-gate", `--typo=${secret}`]);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe("unknown argument: --typo");
+    expect(message).not.toContain(secret);
+  });
+
+  test("redactToken masks exd_ tokens at the 16-hex threshold and leaves other text alone", () => {
+    expect(redactToken(`token exd_${"a".repeat(64)} leaked`)).toBe("token exd_<redacted> leaked");
+    expect(redactToken(`exd_${"a".repeat(16)}`)).toBe("exd_<redacted>");
+    expect(redactToken(`exd_${"a".repeat(15)}`)).toBe(`exd_${"a".repeat(15)}`);
+    expect(redactToken("no token here")).toBe("no token here");
+  });
+
+  test("a parse error on stderr never carries a token-shaped argument", async () => {
+    // A bare token-shaped argument is an unknown flag, so the flag-only
+    // message still names it — the stderr boundary must redact it.
+    const token = `exd_${"b".repeat(64)}`;
+    const writes: string[] = [];
+    const original = process.stderr.write;
+    process.stderr.write = ((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const code = await runSudoGate(["--sudo-gate", token]);
+      expect(code).toBe(2);
+    } finally {
+      process.stderr.write = original;
+    }
+    const out = writes.join("");
+    expect(out).toContain("unknown argument: exd_<redacted>");
+    expect(out).not.toContain(token);
   });
 
   test("usage documents every flag, no token flag, and the never-creates rule", () => {

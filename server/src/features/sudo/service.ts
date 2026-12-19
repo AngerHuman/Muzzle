@@ -21,7 +21,7 @@ import type { BuildTarget } from "@muzzle/protocol/vocabulary";
 import { HttpError } from "../../core/errors";
 import { parseExclaveSudoState } from "../../core/sudo-state";
 import { type ExclaveRecord, getExclaveRecord, type PresenceSource } from "../exclaves";
-import { EXECD_BUILD_TARGETS, type ExecdDownloadTokenResponse } from "./execd-dist";
+import { EXECD_BUILD_TARGETS } from "./execd-dist";
 import {
   createSudoRequest,
   findSudoRequestByIdempotency,
@@ -666,7 +666,7 @@ export async function handleSudoExecdDownloadToken(
       reason: "execd_dist_missing",
     });
   }
-  let minted: ExecdDownloadTokenResponse;
+  let minted: SudoExecdDownloadTokenResult;
   try {
     minted = await execdDist.mintDownloadToken(target, { exclaveId });
   } catch (error) {
@@ -688,14 +688,7 @@ export async function handleSudoExecdDownloadToken(
     version: minted.version,
     expiresAt: minted.expiresAt,
   });
-  return {
-    token: minted.token,
-    target: minted.target,
-    version: minted.version,
-    sha256: minted.sha256,
-    url: minted.url,
-    expiresAt: minted.expiresAt,
-  };
+  return minted;
 }
 
 /**

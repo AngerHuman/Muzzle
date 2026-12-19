@@ -4,14 +4,13 @@ import {
   ApiError,
   buildExclave,
   fetchHealth,
-  fetchSudoSigningKeys,
   listSudoRequests,
   probeSession,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
 } from "./api";
-import type { SudoRequestRecord, SudoSigningKeysResponse } from "./shared/types";
+import type { SudoRequestRecord } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -142,20 +141,6 @@ describe("sudo endpoints", () => {
     const result = await revokeExclaveSudo("ex_1", false);
     expect(result.pushed).toBe(false);
     expect(calls[0]?.init?.body).toBe(JSON.stringify({ killInFlight: false }));
-  });
-
-  test("fetchSudoSigningKeys GETs the keys, the staged slot and grant-keys.json", async () => {
-    const payload: SudoSigningKeysResponse = {
-      active: { kid: "a1b2c3d4e5f60708", alg: "ed25519", pubPem: "PEM", spkiSha256: "ab" },
-      staged: null,
-      grantKeysJson: '{"v":1,"keys":[]}',
-    };
-    const calls = mockFetch(() => Response.json(payload));
-    const result = await fetchSudoSigningKeys();
-    expect(result).toEqual(payload);
-    expect(calls[0]?.url).toBe("/api/sudo/signing-keys");
-    expect(calls[0]?.init?.method).toBeUndefined();
-    expect(calls[0]?.init?.credentials).toBe("include");
   });
 
   test("listSudoRequests GETs /api/sudo/requests with only the set filters", async () => {

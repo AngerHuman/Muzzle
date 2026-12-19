@@ -17,10 +17,19 @@
  */
 
 import { type SudoExecdDownloadTokenResult } from "@muzzle/protocol/sudo";
+import { BUILD_TARGETS, type BuildTarget } from "@muzzle/protocol/vocabulary";
 import { pinsOfPem } from "@muzzle/protocol/x509";
 import { type BunTlsOptions, createBunDialer } from "@muzzle/tunnel/bun";
 import { type ConnectedSocket, type ExclaveDialer, ExclavePinError } from "@muzzle/tunnel/exclave";
-import { Custom, IsNotEmpty, IsOptional, IsString, Matches, Validator } from "@muzzle/validator";
+import {
+  Custom,
+  IsIn,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+  Validator,
+} from "@muzzle/validator";
 import {
   Bye,
   decodeFrame,
@@ -59,9 +68,9 @@ class MintResultDto extends Validator {
   @IsString("token must be a string")
   token: string;
 
-  @IsNotEmpty("target must be non-empty")
+  @IsIn(BUILD_TARGETS, "target must be a known build target")
   @IsString("target must be a string")
-  target: string;
+  target: BuildTarget;
 
   @IsNotEmpty("version must be non-empty")
   @IsString("version must be a string")

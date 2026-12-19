@@ -278,7 +278,9 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
         break;
       }
       default:
-        throw new Error(`unknown argument: ${raw}`);
+        // Echo the flag only, never the raw argument: an inline value
+        // (`--typo=<secret>`) must not reach stderr or a shell history.
+        throw new Error(`unknown argument: ${flag}`);
     }
   }
 
@@ -296,6 +298,15 @@ export function parseSudoGateArgs(argv: readonly string[]): SudoGateOptions {
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Defense in depth: a download token must never reach a log line or stderr,
+ * even if a future message interpolates one (tokens look like exd_<64 hex>).
+ * Exported so the redaction itself is unit-testable.
+ */
+export function redactToken(line: string): string {
+  return line.replace(/exd_[0-9a-f]{16,}/g, "exd_<redacted>");
 }
 
 /** Writes `bytes` to `path` atomically as `mode root:root`. */
@@ -955,7 +966,7 @@ export async function runSudoGate(
     });
   // Defense in depth: a download token must never reach a log line, even if
   // a future message interpolates one (tokens look like exd_<64 hex>).
-  const log = (line: string) => rawLog(line.replace(/exd_[0-9a-f]{16,}/g, "exd_<redacted>"));
+  const log = (line: string) => rawLog(redactToken(line));
   const exec = deps.exec ?? defaultExec;
   const fetchFn = deps.fetch ?? defaultFetch;
   const exists = deps.exists ?? ((path: string) => existsSync(path));
@@ -967,7 +978,10 @@ export async function runSudoGate(
   try {
     options = parseSudoGateArgs(argv);
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    // Redacted on the way out: a parse error must never echo a token-shaped
+    // argument (defense in depth behind the flag-only unknown-argument message).
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`${redactToken(message)}\n`);
     process.stderr.write(SUDO_GATE_USAGE);
     return 2;
   }
