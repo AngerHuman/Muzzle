@@ -41,42 +41,9 @@ import { verifyGrant } from "./verify";
 import { ARGS_SHAPE_MESSAGE, CWD_SHAPE_MESSAGE } from "./wire-messages";
 
 /**
- * The v1 execution half of the sudo gate (Phase 2 plan §4.2), restructured
- * around three owners so the operation lifecycle is no longer scattered
- * across mutable flags read at arbitrary points of linear code:
- *
- * - `HostSnapshot` (`host-snapshot.ts`) — the immutable { config, host, keys }
- *   generation every operation reads ONCE, atomically swapped on SIGHUP;
- * - `ExecAttempt` (`exec-attempt.ts`) — the explicit state machine
- *   admitted → verified → claimed → spawned → reaped, with an idempotent
- *   cancelling path from any non-terminal state; spawn is legal only out of
- *   claimed, which is reachable only out of verified, and `jti.claim()`
- *   strictly precedes it;
- * - `AttemptRegistry` (`attempt-registry.ts`) — the single owner of the
- *   in-flight attempts, the unified prepare/exec admission ceilings, the
- *   PGIDs, systemd unit names and every kill/timeout timer, and the bounded
- *   graceful shutdown.
- *
- * `prepare` is the read-only pre-flight (fixed-PATH resolution, root-owned
- * binary + path chain, caller-safe cwd, argv limits, a denylist sanity guard,
- * streaming sha256 — last and single-flighted, so refused requests never
- * hash); `exec` is the verified spawn (re-check the binary and the denylist,
- * spend the jti, clean env, timeout SIGTERM -> SIGKILL, capped reads with
- * draining); `cancel` and `shutdown` kill process trees through the registry.
- *
- * There is no policy and no profile any more: the Hub signs one exact command
- * and the executor runs exactly that command. What is left here is the
- * envelope — which file may be executed at all — not a judgement about which
- * command is acceptable.
- *
- * Isolation is `systemd-run --scope` when the compiled-in config enables it
- * and a real systemd is present; otherwise a detached PGID killed through
- * `process.kill(-pid, ...)` — and a root run refuses outright when no scope
- * is available (`requireSystemdScopeForRoot`). The hash-to-exec TOCTOU window
- * is mitigated, not closed: the binary is re-checked by path at exec time
- * (realpath identity, lstat invariants, root-owned non-writable path chain,
- * denylist, sha256 — see `assertRootOwnedPathChain`), so only a root writer
- * inside the chain can swap content between the check and the exec.
+ * The execution half of the sudo gate: one HostSnapshot per operation,
+ * ExecAttempt's state machine (jti.claim() strictly before spawn), and the
+ * AttemptRegistry owning in-flight attempts, kill timers and bounded shutdown.
  */
 
 /**
@@ -186,18 +153,11 @@ function argvDigest(argv: readonly string[]): { argvCount: number; argvSha256: s
 }
 
 /**
- * The root-owned path-chain invariant, re-proved at exec next to the binary
- * re-check. Every directory from `dirname(execPath)` up to and including `/`
- * must be root-owned and free of the group/world write bits: the grant was
- * minted against a host whose binary stood on root-owned ground, and a parent
- * that became user-writable since lets the caller swap directory entries (or
- * shadow a path component) between the sha256 re-check and the exec — the
- * practical vector for an unprivileged agent. What remains is only a root
- * writer inside the chain.
- *
+ * Every directory from `dirname(execPath)` up to `/` must be root-owned and
+ * non-writable: a user-writable parent lets the caller swap the binary
+ * between the sha256 re-check and the exec (mitigated, not closed).
  * The caller must have `realpathSync`'d `execPath` already, so the chain is
- * walked with `statSync` (never `lstat`): every component is resolved, and a
- * symlinked directory component must not smuggle in an unresolved target.
+ * walked with `statSync` (never `lstat`): every component is resolved.
  */
 export function assertRootOwnedPathChain(execPath: string): void {
   let directory = dirname(execPath);
@@ -314,11 +274,6 @@ export type ExecdSpawnFn = (
 ) => Bun.Subprocess<"ignore", "pipe", "pipe">;
 
 export interface RunnerOptions {
-  /**
-   * The CURRENT host snapshot. Every operation reads it exactly once, so
-   * config, host state and keys always come from the same generation and a
-   * SIGHUP swap mid-flight cannot mix them.
-   */
   snapshot: () => HostSnapshot;
   jti: JtiStore;
   audit: AuditSink;
@@ -336,17 +291,11 @@ export interface ExecutorSeams {
    * root-run refusal in `spawnProcess` off a systemd host.
    */
   spawn?: ExecdSpawnFn;
-  /**
-   * Test seam for the binary hash; defaults to the streaming `sha256File`.
-   * A deferred or never-settling hash is how the race tests place a cancel or
-   * a shutdown exactly inside the sha256 window.
-   */
+  /** Test seam: a deferred hash parks a pipeline inside the sha256 window. */
   hashFile?: (path: string) => Promise<string>;
-  /** Test seam bounding the registry's graceful shutdown wait. */
   shutdownBoundMs?: number;
 }
 
-/** A bare command name: no path, no NUL, not a dot segment. */
 function isBareCommandName(value: unknown): boolean {
   return (
     typeof value === "string" &&
@@ -363,22 +312,9 @@ const ARG_ITEM_MESSAGE = `Every arg must be a NUL-free string of at most ${SUDO_
 const ARGS_COUNT_MESSAGE = `Too many args (max ${SUDO_REQUEST_LIMITS.maxArgs}).`;
 
 /**
- * The prepare request validated in three staged DTOs (AGENTS.md: op params
- * are validated through `@muzzle/validator`, never handwritten
- * typeof/length checks — the one bare-name predicate lives inside `@Custom`,
- * which is where AGENTS.md allows it). The stages mirror the pre-refactor
- * refusal order — command, then cwd, then args — so `parsePrepareRequest`
- * can defer the cwd and args refusals to their old pipeline positions while
- * every value it returns comes from a DTO result, never from a raw cast.
- * Notes vs the pre-refactor contract:
- * - every command failure answers the ONE bare-name message (old step 1),
- *   with `details.reason = "command"`; the root message covers a non-object
- *   request;
- * - cwd is shape-checked INCLUDING `maxCwdLength`: the old executor let
- *   an over-long cwd reach `realpathSync` and fail there, but the cap matches
- *   `SUDO_REQUEST_LIMITS.maxCwdLength` (and the agent-side tool DTO), and the
- *   message now says what actually failed instead of the filesystem verdict;
- * - args refusals keep the old count/item messages and carry NO details.
+ * Staged DTOs mirror the pre-refactor refusal order (command, cwd, args) so
+ * cwd/args refusals defer to their old pipeline positions; exact wire
+ * messages/details/precedence are pinned by the parity tests in runner.test.ts.
  */
 class PrepareCommandDto extends Validator {
   static override readonly validateOptions: CompileOptions = {
@@ -415,14 +351,6 @@ class PrepareArgsDto extends Validator {
   args?: string[];
 }
 
-/**
- * What {@link parsePrepareRequest} settled on. A cwd or args SHAPE refusal is
- * not thrown here but returned as `cwdError`/`argsError`, so the pipeline can
- * raise it at its pre-refactor position — the cwd shape refusal before the
- * cwd filesystem checks, the args refusal after them, before the denylist —
- * and a request faulty in several ways still answers in the old order
- * (command shape → binary resolution → cwd → args → denylist).
- */
 interface PreparedRequest {
   command: string;
   cwd: string | undefined;
@@ -431,16 +359,6 @@ interface PreparedRequest {
   argsError?: RunnerError;
 }
 
-/**
- * Validates the request through the staged DTOs, in the old refusal order,
- * and lifts the refusal into the executor's error type with the old
- * contract's details shape: command and cwd refusals carry `details.reason`,
- * args refusals carry NO details object. A command refusal throws
- * immediately (old step 1, before admission); cwd and args refusals are
- * deferred (see {@link PreparedRequest}). Every returned value comes from
- * the DTO stage that validated it — a stage only runs once the earlier
- * stages validated clean, so no raw cast is ever needed.
- */
 function parsePrepareRequest(raw: unknown): PreparedRequest {
   const command = PrepareCommandDto.validate(raw);
   if (!command.ok) {
@@ -475,11 +393,7 @@ function parsePrepareRequest(raw: unknown): PreparedRequest {
   };
 }
 
-/**
- * Applies one forward state-machine move, treating an illegal transition as
- * the pipeline bug it is: the table, not the call site, decides what is
- * legal, so a false here means the pipeline forgot a checkpoint.
- */
+/** One forward move; an illegal transition is a pipeline bug, never input. */
 function advance(attempt: ExecAttempt, event: AttemptEvent): void {
   if (!attempt.transition(event)) {
     throw new RunnerError(
@@ -496,12 +410,6 @@ export class Executor {
   private readonly spawnFn: ExecdSpawnFn;
   private readonly hashFile: (path: string) => Promise<string>;
   private readonly registry: AttemptRegistry;
-  /**
-   * In-flight `prepare` hashes keyed by binary (F03): a burst of prepares for
-   * the same command shares one sha256 stream instead of fanning out one
-   * stream per request. A hash cache, not lifecycle state — the attempts
-   * themselves live in the registry.
-   */
   private readonly preparingHashes = new Map<string, Promise<string>>();
   private prepareSeq = 0;
 
@@ -511,9 +419,6 @@ export class Executor {
     this.audit = options.audit;
     this.spawnFn = seams.spawn ?? ((argv, spawnOptions) => Bun.spawn(argv, spawnOptions));
     this.hashFile = seams.hashFile ?? sha256File;
-    // One snapshot read at construction: the registry's ceilings and audit
-    // hostId are immutable across reloads (the config rides over untouched
-    // and a changed hostId is refused), so concrete values are always current.
     const initial = this.snapshot();
     this.registry = new AttemptRegistry({
       config: initial.config,
@@ -523,7 +428,6 @@ export class Executor {
     });
   }
 
-  /** The live number of reserved slots (prepare + exec); tests and the server read it. */
   get inFlight(): number {
     return this.registry.inFlight;
   }
@@ -545,34 +449,13 @@ export class Executor {
     return hash;
   }
 
-  /**
-   * Read-only pre-flight: fixed-PATH resolution, the root-owned binary and its
-   * path chain, the caller-safe cwd, argv limits, the interpreter denylist and
-   * — only for a request that survives every cheap check — the streaming
-   * sha256 (single-flighted per binary). Never audits: a refused prepare is
-   * not worth a journald line, and a successful one writes nothing.
-   *
-   * Pure observation means exactly that: the answer is the command as it would
-   * run (`execPath`, `binarySha256`, argv, cwd) plus the compiled-in ceilings.
-   * Nothing here decides whether the command is *allowed* — the Hub does that,
-   * and `exec` re-proves every fact before spawning. A prepare reserves an
-   * admission slot like an exec (unified ceiling), but a cancel/shutdown flag
-   * never changes the observation — it is read-only — it only routes the
-   * attempt's settle through the cancelling row of the transition table.
-   */
+  /** Read-only pre-flight; never audits. Whether it is allowed is the Hub's call. */
   async prepare(
     request: { command: string; args?: string[]; cwd?: string },
     callerUid: number,
   ): Promise<ExecdPrepareResult> {
-    // One snapshot read for the whole operation (see runExec).
     const snap = this.snapshot();
-    // Shape before admission (pre-refactor step 1): a malformed command never
-    // takes a slot. cwd and args shape refusals are deferred to their old
-    // pipeline positions inside the tracked run (see parsePrepareRequest).
     const prepared = parsePrepareRequest(request);
-    // Admission refuses once the registry is closing (executor_busy), so an
-    // attempt that exists here was admitted before the shutdown and every
-    // checkpoint below only ever sees a cancel/shutdown that landed mid-flight.
     const attempt = this.registry.admit(`prepare:${++this.prepareSeq}`, callerUid, "prepare");
     const run = this.runPrepare(prepared, callerUid, snap, attempt);
     return this.registry.track(run);
@@ -617,17 +500,10 @@ export class Executor {
           { command, execPath },
         );
       }
-      // The file is safe; now the ground it stands on: a user-writable parent
-      // directory would let the caller swap the binary before any grant is
-      // spent (see `assertRootOwnedPathChain`; exec re-proves the chain next
-      // to its path-based re-check).
       assertRootOwnedPathChain(execPath);
 
       let cwd: string;
       let cwdStats: Stats;
-      // A cwd SHAPE refusal (wrong type, over maxCwdLength) answers here,
-      // before the filesystem checks, with its explicit DTO message and
-      // reason "cwd" — the old contract's details shape for cwd errors.
       if (prepared.cwdError !== undefined) throw prepared.cwdError;
       try {
         cwd = realpathSync(prepared.cwd ?? "/");
@@ -640,9 +516,7 @@ export class Executor {
       if (!cwdStats.isDirectory()) {
         throw new RunnerError("bad_request", "`cwd` is not a directory.", { reason: "cwd" });
       }
-      // Caller groups are unknown here, so the check is conservative: an
-      // owner-writable cwd for the caller's own uid, or any group/world-write
-      // bit at all, lets the caller steer what root would execute inside it.
+      // Conservative: caller groups are unknown, so any caller-writable bit refuses.
       if (
         (cwdStats.uid === callerUid && (cwdStats.mode & 0o200) !== 0) ||
         (cwdStats.mode & 0o022) !== 0
@@ -652,25 +526,12 @@ export class Executor {
         });
       }
 
-      // The argv shape refusal answers at its pre-refactor position (old
-      // steps 7-8): after the cwd filesystem checks, before the denylist, so
-      // a request with both a bad cwd and bad args still answers the cwd
-      // refusal first. Args refusals carry no details object (old contract).
       if (prepared.argsError !== undefined) throw prepared.argsError;
       const args = prepared.args;
 
-      // The denylist is a sanity guard, not a security boundary (see
-      // `invariants.ts`): it keeps `sudo_exec("bash", ["-c", …])` from being the
-      // obvious first move and keeps the audit trail legible.
+      // Sanity guard, not a security boundary (see `invariants.ts`).
       assertDenylisted(execPath, { command, execPath });
 
-      // Every cheap check passed. The hash is the most expensive step, so it
-      // runs last — a request that fails any check above never streams the
-      // binary (F03). `verified` includes the sha256 (the state machine
-      // defines it as every pre-spawn re-check), so the verify move lands
-      // only AFTER the hash; a cancel/shutdown that landed during the hash
-      // routes the settle through the cancelling row instead — the
-      // observation is read-only and is still returned.
       const binarySha256 = await this.hashForPrepare(execPath);
       if (attempt.isCancelling) {
         advance(attempt, "reap");
@@ -691,7 +552,6 @@ export class Executor {
         maxOutputBytes: snap.config.maxOutputBytes,
       };
     } catch (error) {
-      // Best-effort terminal move on the error path; the original error wins.
       if (!attempt.isTerminal) attempt.transition("refuse");
       throw error;
     } finally {
@@ -701,11 +561,6 @@ export class Executor {
 
   // --- exec ------------------------------------------------------------------------
 
-  /**
-   * Verifies one envelope and runs it. The public wrapper exists so the
-   * registry's bounded shutdown can await every in-flight exec; `runExec`
-   * carries the pipeline.
-   */
   async exec(
     envelope: SudoGrantEnvelope,
     caller: { uid: number; pid?: number },
@@ -718,18 +573,12 @@ export class Executor {
     envelope: SudoGrantEnvelope,
     caller: { uid: number; pid?: number },
   ): Promise<ExecdExecResult> {
-    // ONE snapshot read per operation: config, host and keys always come from
-    // the same generation, so a SIGHUP swap while this exec is in flight
-    // cannot leave it verifying against one key set and auditing against
-    // another host state.
     const snap = this.snapshot();
     const startedAt = Date.now();
     let payload: SudoGrantPayload | undefined;
     let attempt: ExecAttempt | undefined;
 
     try {
-      // 1. Verify — the only trust anchor; nothing is trusted before it
-      //    passes. The whole snapshot is read once and used for the whole call.
       const outcome = verifyGrant({
         envelope,
         keys: snap.keys,
@@ -743,18 +592,8 @@ export class Executor {
       }
       payload = outcome.payload;
 
-      // 2. Admission — the registry owns the ceilings and the in-flight replay
-      //    guard, checked and reserved synchronously before the first await so
-      //    two connections cannot race for the last slot. The attempt starts
-      //    in `admitted`; a shutdown already in progress refuses the admission
-      //    outright (executor_busy) before any slot is taken.
       attempt = this.registry.admit(payload.jti, caller.uid, "exec");
 
-      // 3. admitted -> verified: the binary re-check. The file must still be
-      //    exactly what the grant pinned (TOCTOU between prepare and exec,
-      //    §4.2): realpath identity, the lstat invariants, the setuid rule,
-      //    the root-owned path chain, the denylist and the sha256 are all
-      //    re-proved against the path before anything is spent or spawned.
       let real: string;
       try {
         real = realpathSync(payload.execPath);
@@ -797,7 +636,6 @@ export class Executor {
       // Same denylist rule as `prepare`: a signed grant must not be able to
       // hand the executor a shell it would have refused to prepare.
       assertDenylisted(payload.execPath, { execPath: payload.execPath });
-      // The hash streams the binary by path, exactly as `prepare` hashed it.
       const actualSha256 = await this.hashFile(payload.execPath);
       const expected = Buffer.from(payload.binarySha256, "hex");
       const actual = Buffer.from(actualSha256, "hex");
@@ -809,11 +647,8 @@ export class Executor {
         });
       }
 
-      // Checkpoint (F02): cancel/shutdown may have landed while the re-check
-      // and the sha256 streamed above — the hash is the one await before the
-      // spawn. Settle without spending the jti and without spawning: the grant
-      // stays valid for a retry, and the bounded shutdown cannot hang on a
-      // command that never started.
+      // Checkpoint: a cancel/shutdown may have landed during the hash (the one
+      // await before spawn); settle without spending the jti or spawning.
       if (attempt.isCancelling) {
         return this.settleCancelled(attempt, payload, caller, startedAt, snap);
       }
@@ -865,14 +700,9 @@ export class Executor {
         });
       }
 
-      // Every pre-spawn check passed: verified. From here the table allows
-      // only claim (or cancel/refuse) — spawn is not reachable yet.
       advance(attempt, "verify");
 
-      // 4. verified -> claimed: spend the jti strictly before the spawn. A
-      //    crash between here and the exit must not re-admit the replay. The
-      //    guard is defensive — no await separates the checkpoint above from
-      //    here — but the table itself refuses claim out of cancelling.
+      // Spend the jti strictly before the spawn: a crash must not re-admit the replay.
       if (attempt.isCancelling) {
         return this.settleCancelled(attempt, payload, caller, startedAt, snap);
       }
@@ -884,13 +714,6 @@ export class Executor {
       }
       advance(attempt, "claim");
 
-      // 5. claimed -> spawned. The child env is built here and nowhere else:
-      //    the caller's environment never reaches a privileged run, and
-      //    `assertSafeEnv` fails loudly if a future change tries to smuggle
-      //    `PATH`/`HOME`/`LANG`/`LD_*` in (the same three keys the executor
-      //    owns). On the systemd path these values ride `--setenv=` on a
-      //    world-readable cmdline (ps, journald, `systemctl show`), so they
-      //    must stay non-secret anyway.
       const env: Record<string, string> = {
         PATH: FIXED_PATH,
         // `/root` is only meaningful for a root run; a non-root run gets the
@@ -902,27 +725,17 @@ export class Executor {
       if (attempt.isCancelling) {
         return this.settleCancelled(attempt, payload, caller, startedAt, snap);
       }
-      const { proc, unitName } = this.spawnProcess(payload, env, snap.config);
-      attempt.pid = proc.pid;
-      attempt.unitName = unitName;
+      // Guard BEFORE the factory: an illegal spawn fails closed without spawning;
+      // a factory throw refuses from `spawned` (legal row) with the same error/audit.
       advance(attempt, "spawn");
-      // Deliberately NO post-spawn cancelling checkpoint: nothing awaits
-      // between the pre-spawn checkpoint above and `advance("spawn")`, so
-      // a cancel cannot land in that window (and a cancel already pending
-      // would have made the transition illegal). A cancel that lands
-      // during the capped reads below is signalled by the registry's own
-      // cancel path.
+      const { proc, unitName } = this.spawnProcess(payload, env, snap.config);
+      attempt.recordSpawn(proc.pid, unitName);
+      // Deliberately NO post-spawn checkpoint: nothing awaits between the
+      // pre-spawn checkpoint and the spawn, so no cancel can land there.
 
-      // The grant may ask for less than the host ceiling; it can never buy
-      // more (the TTL check bounds the claim, the config bounds the run). The
-      // registry owns the timer and the SIGTERM -> SIGKILL escalation.
       const timeoutMs = Math.min(payload.timeoutMs, snap.config.maxTimeoutMs);
       this.registry.armTimeout(attempt, timeoutMs);
 
-      // 6. Capped reads on the one shared output budget (F15): the retained
-      //    pool is sized so the worst-case JSON inflation of the output still
-      //    fits `MAX_UDS_RESPONSE_BYTES` — `too_large` can no longer fire
-      //    after the root command already ran.
       const perStreamCap = Math.min(payload.maxOutputBytes, snap.config.maxOutputBytes);
       const frameBudget = Math.floor(
         (MAX_UDS_RESPONSE_BYTES - FRAME_RESERVE_BYTES) / MAX_JSON_BYTES_PER_RAW_BYTE,
@@ -934,7 +747,6 @@ export class Executor {
         proc.exited,
       ]);
 
-      // 7. spawned (or cancelling) -> reaped: the one legal settle move.
       advance(attempt, "reap");
 
       const exitCode = proc.exitCode;
@@ -946,9 +758,6 @@ export class Executor {
         .update(stderr.bytes)
         .digest("hex");
 
-      // 8. One audit line per finished exec; raw output stays out of it. The
-      //    event comes from the attempt's recorded facts, not from scattered
-      //    flags: timedOut, then cancel-requested, then a plain exec.
       const event: AuditEvent = attempt.timedOut
         ? "timeout"
         : attempt.wasCancelRequested
@@ -976,8 +785,6 @@ export class Executor {
         exitCode,
         signal,
         durationMs,
-        // Bytes the process actually produced (the retained prefix is what
-        // `stdout` carries; `*Truncated` says the cap cut it).
         stdoutBytes: stdout.totalBytes,
         stderrBytes: stderr.totalBytes,
         outputSha256,
@@ -999,16 +806,12 @@ export class Executor {
       };
     } catch (error) {
       if (attempt !== undefined) {
-        // An error after the spawn must not leave the tree running
-        // unsupervised now that its slot is about to be released.
+        // An error after spawn must not leave the tree unsupervised.
         if (attempt.pid !== null && !attempt.isTerminal) {
           this.registry.signalTree(attempt, "SIGKILL");
         }
-        // Best-effort terminal move on the error path; the original error wins.
         if (!attempt.isTerminal) attempt.transition("refuse");
       }
-      // 9. Every refusal is audited with whatever the pipeline knew; anything
-      //    that is not a typed refusal becomes `internal_error`.
       if (error instanceof RunnerError) {
         this.auditRefused(caller, payload, error.code, snap);
         throw error;
@@ -1021,13 +824,6 @@ export class Executor {
     }
   }
 
-  /**
-   * The cancel-settle path (F02): the attempt is `cancelling`, so reaping it
-   * here is the legal terminal move for a cancel that landed before the
-   * spawn. The jti is NOT spent and nothing was spawned — the grant stays
-   * valid for a retry. Audited as `cancelled`, answered with the same result
-   * shape a killed run would produce.
-   */
   private settleCancelled(
     attempt: ExecAttempt,
     payload: SudoGrantPayload,
@@ -1035,7 +831,7 @@ export class Executor {
     startedAt: number,
     snap: HostSnapshot,
   ): ExecdExecResult {
-    attempt.transition("reap");
+    advance(attempt, "reap");
     const cancelledDurationMs = Math.max(0, Date.now() - startedAt);
     const cancelledSha256 = createHash("sha256")
       .update(Buffer.from([0x00]))
@@ -1107,16 +903,10 @@ export class Executor {
 
   // --- cancel / shutdown ------------------------------------------------------------
 
-  /**
-   * Interrupts one running exec through the registry, which owns the tree
-   * signalling and the SIGKILL escalation. Only the owning uid may kill its
-   * own tree; never throws on an already-dead process.
-   */
   cancel(jti: string, callerUid: number): boolean {
     return this.registry.cancel(jti, callerUid);
   }
 
-  /** Bounded graceful shutdown: the registry flags, signals and waits. */
   shutdown(): Promise<void> {
     return this.registry.shutdown();
   }
@@ -1124,10 +914,8 @@ export class Executor {
   // --- spawning ----------------------------------------------------------------------
 
   private systemdScopeAvailable(config: ExecdRuntimeConfig): boolean {
-    // The one source of the switch (F06): `config.useSystemdScope`.
     if (!config.useSystemdScope) return false;
     if (Bun.which("systemd-run", { PATH: FIXED_PATH }) === null) return false;
-    // Present only when a real systemd manages the host; otherwise no scopes.
     return existsSync(EXECD_PATHS.systemdDir);
   }
 

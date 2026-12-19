@@ -8,7 +8,7 @@ import {
   loadGrantKeys,
   loadHostState,
 } from "./config";
-import { createHostSnapshot, HostSnapshotHolder, reloadSnapshot } from "./host-snapshot";
+import { createHostSnapshot, type HostSnapshot, reloadSnapshot } from "./host-snapshot";
 import { JtiStore } from "./jti-store";
 import { runKeysSet } from "./keys-set";
 import { EXECD_PATHS } from "./paths";
@@ -278,14 +278,12 @@ async function run(options: CliOptions): Promise<number> {
     return 1;
   }
 
-  // The one mutable reference in the daemon: an immutable snapshot whose
-  // pointer SIGHUP swaps in a single assignment. The executor and the server
-  // read through the holder, so a reload never mutates state under an
-  // in-flight request — it hands the NEXT request a new frozen generation.
-  const holder = new HostSnapshotHolder(createHostSnapshot(config, host, keys));
+  // The one mutable reference: SIGHUP swaps it in a single assignment.
+  let currentSnapshot: HostSnapshot = createHostSnapshot(config, host, keys);
+  const snapshot = (): HostSnapshot => currentSnapshot;
 
   const executor = new Executor({
-    snapshot: () => holder.get(),
+    snapshot,
     jti,
     audit,
   });
@@ -293,10 +291,7 @@ async function run(options: CliOptions): Promise<number> {
   let server: ExecdServer;
   try {
     server = await startExecdServer({
-      // The same holder the executor reads through: `probe` and the uid gate
-      // share ONE snapshot storage, so SIGHUP never needs a `server.reload()`
-      // to stay in sync (F07).
-      snapshot: () => holder.get(),
+      snapshot,
       executor,
       audit,
       ...(options.socketPath === null ? {} : { socketPath: options.socketPath }),
@@ -310,7 +305,7 @@ async function run(options: CliOptions): Promise<number> {
     return 1;
   }
 
-  log(`listening on ${server.socketPath} as host ${holder.get().host.hostId}`);
+  log(`listening on ${server.socketPath} as host ${currentSnapshot.host.hostId}`);
 
   // The jti table is append-only between restarts; without this timer it grows
   // for the lifetime of the daemon. `unref` keeps shutdown independent of it.
@@ -318,14 +313,9 @@ async function run(options: CliOptions): Promise<number> {
   pruneTimer.unref?.();
 
   const reload = (): void => {
-    // Build the next generation off-disk first, then swap the reference once:
-    // the keep-previous/deny-all decisions happen before the swap, so a broken
-    // file can never leave the daemon serving a half-reloaded state.
-    const next = reloadSnapshot(options, holder.get());
+    const next = reloadSnapshot(options, currentSnapshot);
     for (const error of next.errors) log(`SIGHUP: ${error}`);
-    holder.swap(next.snapshot);
-    // No `server.reload`: the server reads the snapshot through the same
-    // holder, so rebinding it here IS the whole reload (F07).
+    currentSnapshot = next.snapshot;
     log(
       `SIGHUP: reloaded ${next.snapshot.keys.keys.length} key(s), ` +
         `${next.snapshot.host.allowedUids.length} uid(s), ` +

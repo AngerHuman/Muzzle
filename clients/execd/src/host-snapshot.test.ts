@@ -5,14 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostState } from "@muzzle/protocol/host-state";
 import { EXECD_DEFAULTS, type ExecdRuntimeConfig, type GrantKeySet } from "./config";
-import { createHostSnapshot, HostSnapshotHolder, reloadSnapshot } from "./host-snapshot";
-
-/**
- * The snapshot contract: immutable generations, one atomic reference swap,
- * and the keep-previous / deny-all reload semantics preserved exactly — a
- * request in flight keeps reading the generation it started with while the
- * next request sees the new one.
- */
+import { createHostSnapshot, type HostSnapshot, reloadSnapshot } from "./host-snapshot";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -72,25 +65,17 @@ function writeHost(path: string, body: unknown): void {
   writeFileSync(path, JSON.stringify(body));
 }
 
-describe("createHostSnapshot", () => {
-  test("freezes the generation so no reader can mutate it under another", () => {
-    const snap = createHostSnapshot(config(), hostState(), emptyKeys());
-    expect(Object.isFrozen(snap)).toBe(true);
-    expect(snap.config.maxConcurrentExecs).toBe(EXECD_DEFAULTS.maxConcurrentExecs);
-    expect(snap.host.hostId).toBe(hostState().hostId);
-    expect(snap.keys.keys).toHaveLength(0);
-    expect(() => {
-      (snap as { host: HostState }).host = hostState({ allowedUids: [1] });
-    }).toThrow();
-  });
+const HOST_ID = "host_0194f0c0-1111-7222-8333-444455556666";
 
-  test("the freeze is deep: config, host, allow lists, key set, array and entries", () => {
+describe("createHostSnapshot", () => {
+  test("the freeze is deep: generation, config, host, allow lists, key set, array, entries", () => {
     const entry = { kid: "0123456789abcdef" } as GrantKeySet["keys"][number];
     const keys: GrantKeySet = { keys: [entry] };
     const host = hostState();
     const cfg = config();
     const snap = createHostSnapshot(cfg, host, keys);
 
+    expect(Object.isFrozen(snap)).toBe(true);
     expect(Object.isFrozen(snap.config)).toBe(true);
     expect(Object.isFrozen(snap.host)).toBe(true);
     expect(Object.isFrozen(snap.host.allowedUids)).toBe(true);
@@ -99,8 +84,10 @@ describe("createHostSnapshot", () => {
     expect(Object.isFrozen(snap.keys.keys)).toBe(true);
     expect(Object.isFrozen(snap.keys.keys[0])).toBe(true);
 
-    // Test files are ESM, i.e. strict mode: every mutation below throws
-    // instead of silently no-op'ing.
+    // ESM strict mode: every mutation below throws instead of silently no-op'ing.
+    expect(() => {
+      (snap as { host: HostState }).host = hostState({ allowedUids: [1] });
+    }).toThrow();
     expect(() => (cfg as { maxConcurrentExecs: number }).maxConcurrentExecs++).toThrow();
     expect(() => (host.allowedUids as number[]).push(1)).toThrow();
     expect(() => (host.allowedExclaves as string[]).push("ex_x")).toThrow();
@@ -108,130 +95,81 @@ describe("createHostSnapshot", () => {
     expect(() => (keys.keys as GrantKeySet["keys"]).push(entry)).toThrow();
     expect(() => ((keys as { keys: unknown }).keys = [])).toThrow();
     expect(() => ((entry as { kid: string }).kid = "fedcba9876543210")).toThrow();
-    // The snapshot still reads exactly what it was built from.
     expect(snap.host.allowedUids).toEqual([1000]);
     expect(snap.keys.keys.map((key) => key.kid)).toEqual(["0123456789abcdef"]);
   });
 });
 
-describe("HostSnapshotHolder", () => {
-  test("a swap moves host AND keys together as one generation, never a mix", () => {
-    const holder = new HostSnapshotHolder(createHostSnapshot(config(), hostState(), emptyKeys()));
-    // A request in flight holds the old generation across the swap.
-    const inFlight = holder.get();
-
-    const nextHost = hostState({ allowedUids: [1000, 1001], allowedExclaves: ["ex_test", "ex_2"] });
-    const nextKeySet = makeKeySet();
-    const nextKeys = nextKeySet.keys;
-    const nextSnapshot = createHostSnapshot(config(), nextHost, nextKeys);
-    holder.swap(nextSnapshot);
-
-    // The next request sees the new host and the new keys from the SAME
-    // generation — full-generation atomicity, not two independent updates.
-    expect(holder.get()).toBe(nextSnapshot);
-    const after = holder.get();
-    expect(after.host).toBe(nextHost);
-    expect(after.keys).toBe(nextKeys);
-    expect(after.host.allowedUids).toEqual([1000, 1001]);
-    expect(after.keys.keys.map((key) => key.kid)).toEqual([nextKeySet.kid]);
-    // The in-flight request still reads the old host and the old keys.
-    expect(inFlight).not.toBe(after);
-    expect(inFlight.host.allowedUids).toEqual([1000]);
-    expect(inFlight.host.allowedExclaves).toEqual(["ex_test"]);
-    expect(inFlight.keys.keys).toHaveLength(0);
-  });
-});
-
-describe("reloadSnapshot (the SIGHUP decision at the snapshot level)", () => {
-  test("a healthy reload builds a new frozen generation; the config identity and ceilings ride over", () => {
+describe("reloadSnapshot (the SIGHUP decision)", () => {
+  test("a healthy reload builds a fresh frozen generation; config identity and ceilings ride over", () => {
     const dir = tempDir();
     const keysPath = join(dir, "keys.json");
     const hostPath = join(dir, "host.json");
     const kid = writeKeys(keysPath);
     writeHost(hostPath, {
       v: 1,
-      hostId: "host_0194f0c0-1111-7222-8333-444455556666",
+      hostId: HOST_ID,
       allowedUids: [1000, 1001],
       allowedExclaves: ["ex_test", "ex_second"],
     });
 
-    // A non-default ceiling makes "the reload never widens a ceiling" observable.
     const cfg = config({ maxConcurrentExecs: 7 });
     const current = createHostSnapshot(cfg, hostState(), emptyKeys());
     const next = reloadSnapshot({ keysPath, hostPath }, current, { enforcePermissions: false });
 
     expect(next.errors).toEqual([]);
-    // A FRESH frozen generation, not the current one mutated in place.
     expect(next.snapshot).not.toBe(current);
     expect(Object.isFrozen(next.snapshot)).toBe(true);
-    // The config is the same reference with the same ceiling: a SIGHUP can
-    // change host and keys, never the compiled-in limits.
     expect(next.snapshot.config).toBe(cfg);
     expect(next.snapshot.config.maxConcurrentExecs).toBe(7);
     expect(next.snapshot.keys.keys.map((key) => key.kid)).toEqual([kid]);
     expect(next.snapshot.host.allowedUids).toEqual([1000, 1001]);
     expect(next.snapshot.host.allowedExclaves).toEqual(["ex_test", "ex_second"]);
-    // The previous generation is untouched.
     expect(current.host.allowedUids).toEqual([1000]);
     expect(current.keys.keys).toHaveLength(0);
   });
 
-  test("a corrupt key file keeps the previous NON-EMPTY keys but still loads a valid host", () => {
-    const dir = tempDir();
-    const keysPath = join(dir, "keys.json");
-    const hostPath = join(dir, "host.json");
-    writeFileSync(keysPath, "{ broken");
-    writeHost(hostPath, {
-      v: 1,
-      hostId: "host_0194f0c0-1111-7222-8333-444455556666",
-      allowedUids: [1000, 1001],
-      allowedExclaves: ["ex_test"],
-    });
+  test("keys-file failures: corrupt keeps the previous keys, deleted is deny-all", () => {
+    const cases = [
+      { label: "corrupt", content: "{ broken", errors: 1, kept: true },
+      { label: "deleted", content: null, errors: 0, kept: false },
+    ];
+    for (const c of cases) {
+      const dir = tempDir();
+      const keysPath = join(dir, "keys.json");
+      const hostPath = join(dir, "host.json");
+      if (c.content !== null) writeFileSync(keysPath, c.content);
+      writeHost(hostPath, {
+        v: 1,
+        hostId: HOST_ID,
+        allowedUids: [1000, 1001],
+        allowedExclaves: ["ex_test"],
+      });
 
-    const previousKeys = makeKeySet();
-    const previousHost = hostState();
-    const cfg = config();
-    const current = createHostSnapshot(cfg, previousHost, previousKeys.keys);
-    const next = reloadSnapshot({ keysPath, hostPath }, current, { enforcePermissions: false });
+      // Non-empty previous keys: keeping an empty set would be vacuous.
+      const previousKeys = makeKeySet();
+      const cfg = config();
+      const current = createHostSnapshot(cfg, hostState(), previousKeys.keys);
+      const next = reloadSnapshot({ keysPath, hostPath }, current, { enforcePermissions: false });
 
-    // Exactly one error, naming the keys file and the keep-previous decision.
-    expect(next.errors).toHaveLength(1);
-    expect(next.errors[0]).toContain(keysPath);
-    expect(next.errors[0]).toContain("keeping previous keys");
-    // The kept half is the previous key set BY IDENTITY (keeping an empty set
-    // would make this assertion vacuous — the fixture is non-empty).
-    expect(next.snapshot.keys).toBe(previousKeys.keys);
-    expect(next.snapshot.keys.keys.map((key) => key.kid)).toEqual([previousKeys.kid]);
-    // The unaffected half is actually loaded from disk, not kept.
-    expect(next.snapshot.host).not.toBe(previousHost);
-    expect(next.snapshot.host.allowedUids).toEqual([1000, 1001]);
-    // A fresh frozen generation on the same config.
-    expect(next.snapshot).not.toBe(current);
-    expect(Object.isFrozen(next.snapshot)).toBe(true);
-    expect(next.snapshot.config).toBe(cfg);
-  });
-
-  test("a deleted key file becomes an explicit deny-all generation while the host reloads", () => {
-    const dir = tempDir();
-    const hostPath = join(dir, "host.json");
-    writeHost(hostPath, {
-      v: 1,
-      hostId: "host_0194f0c0-1111-7222-8333-444455556666",
-      allowedUids: [1000, 1001],
-      allowedExclaves: ["ex_test"],
-    });
-
-    const previousKeys = makeKeySet();
-    const current = createHostSnapshot(config(), hostState(), previousKeys.keys);
-    const next = reloadSnapshot({ keysPath: join(dir, "missing.json"), hostPath }, current, {
-      enforcePermissions: false,
-    });
-
-    // No error: a deleted keys file is the deliberate deny-all posture.
-    expect(next.errors).toEqual([]);
-    expect(next.snapshot.keys.keys).toEqual([]);
-    // ...and the host half still reloaded from disk.
-    expect(next.snapshot.host.allowedUids).toEqual([1000, 1001]);
+      expect(next.errors, c.label).toHaveLength(c.errors);
+      if (c.kept) {
+        expect(next.errors[0], c.label).toContain(keysPath);
+        expect(next.errors[0], c.label).toContain("keeping previous keys");
+        // Kept BY IDENTITY, and the valid host half still loaded from disk.
+        expect(next.snapshot.keys, c.label).toBe(previousKeys.keys);
+        expect(
+          next.snapshot.keys.keys.map((key) => key.kid),
+          c.label,
+        ).toEqual([previousKeys.kid]);
+      } else {
+        expect(next.snapshot.keys.keys, c.label).toEqual([]);
+      }
+      expect(next.snapshot.host.allowedUids, c.label).toEqual([1000, 1001]);
+      expect(next.snapshot).not.toBe(current);
+      expect(Object.isFrozen(next.snapshot), c.label).toBe(true);
+      expect(next.snapshot.config, c.label).toBe(cfg);
+    }
   });
 
   test("a broken or absent host.json keeps the previous host but still loads valid keys", () => {
@@ -246,18 +184,15 @@ describe("reloadSnapshot (the SIGHUP decision at the snapshot level)", () => {
       const next = reloadSnapshot({ keysPath, hostPath }, current, {
         enforcePermissions: false,
       });
-      // Exactly one error, naming the host file and the keep-previous decision.
       expect(next.errors).toHaveLength(1);
       expect(next.errors[0]).toContain(hostPath);
       expect(next.errors[0]).toContain("keeping previous state");
-      // The kept half is the previous host BY IDENTITY...
       expect(next.snapshot.host).toBe(previousHost);
-      // ...and the unaffected keys half is actually loaded from disk.
       expect(next.snapshot.keys.keys.map((key) => key.kid)).toEqual([kid]);
     }
   });
 
-  test("a changed hostId is refused: the identity is immutable mid-flight, keys still load", () => {
+  test("a changed hostId is refused: identity is immutable, keys still load", () => {
     const dir = tempDir();
     const keysPath = join(dir, "keys.json");
     const hostPath = join(dir, "host.json");
@@ -277,40 +212,34 @@ describe("reloadSnapshot (the SIGHUP decision at the snapshot level)", () => {
     expect(next.errors[0]).toContain(hostPath);
     expect(next.errors[0]).toContain("hostId changed");
     expect(next.errors[0]).toContain("immutable");
-    // The refused file is not applied — not even its uid list...
     expect(next.snapshot.host).toBe(previousHost);
-    expect(next.snapshot.host.hostId).toBe(previousHost.hostId);
     expect(next.snapshot.host.allowedUids).toEqual([1000]);
-    // ...but the valid keys half still reloads.
     expect(next.snapshot.keys.keys.map((key) => key.kid)).toEqual([kid]);
   });
 
-  test("the SIGHUP pattern: swap(reloadSnapshot(...)) moves the holder in one step", () => {
+  test("the SIGHUP pattern: one closure assignment moves the reader to the new generation", () => {
     const dir = tempDir();
     const keysPath = join(dir, "keys.json");
     const hostPath = join(dir, "host.json");
     const kid = writeKeys(keysPath);
     writeHost(hostPath, {
       v: 1,
-      hostId: "host_0194f0c0-1111-7222-8333-444455556666",
+      hostId: HOST_ID,
       allowedUids: [1000, 1003],
       allowedExclaves: ["ex_test", "ex_third"],
     });
 
-    const holder = new HostSnapshotHolder(createHostSnapshot(config(), hostState(), emptyKeys()));
-    const inFlight = holder.get();
+    let current: HostSnapshot = createHostSnapshot(config(), hostState(), emptyKeys());
+    const read = (): HostSnapshot => current;
+    const inFlight = read();
 
-    const next = reloadSnapshot({ keysPath, hostPath }, holder.get(), {
-      enforcePermissions: false,
-    });
-    holder.swap(next.snapshot);
+    const next = reloadSnapshot({ keysPath, hostPath }, read(), { enforcePermissions: false });
+    current = next.snapshot;
 
-    // The holder now IS the reloaded generation...
-    expect(holder.get()).toBe(next.snapshot);
-    expect(holder.get().keys.keys.map((key) => key.kid)).toEqual([kid]);
-    expect(holder.get().host.allowedUids).toEqual([1000, 1003]);
-    // ...and the generation an in-flight request holds never changes under it.
-    expect(inFlight).not.toBe(holder.get());
+    expect(read()).toBe(next.snapshot);
+    expect(read().keys.keys.map((key) => key.kid)).toEqual([kid]);
+    expect(read().host.allowedUids).toEqual([1000, 1003]);
+    expect(inFlight).not.toBe(read());
     expect(inFlight.keys.keys).toHaveLength(0);
     expect(inFlight.host.allowedUids).toEqual([1000]);
   });

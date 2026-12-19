@@ -116,8 +116,6 @@ describe("verifyGrant", () => {
     const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey)));
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("expected a verified grant");
-    // The complete claim comes back verbatim — the executor trusts exactly
-    // what the Hub signed, field for field.
     expect(outcome.payload).toEqual(claim);
     // No profile rides the outcome any more: the claim is the whole answer.
     expect("profile" in outcome).toBe(false);
@@ -253,8 +251,7 @@ describe("verifyGrant", () => {
 
   test("enforces the freshness window with the exact verdict of each branch", () => {
     const keys = makeKeys();
-    // Independent expectations per branch of verify.ts step 4, in check
-    // order: future iat -> expired -> exp <= iat -> TTL ceiling.
+    // Independent expectations per verify.ts branch, in check order.
     const cases: Array<{
       label: string;
       iat: number;
@@ -277,9 +274,6 @@ describe("verifyGrant", () => {
         reason: "exp",
       },
       {
-        // iat inside the allowed clock skew and exp still in the future, but
-        // exp <= iat. The old test missed this branch: its iat was far in the
-        // future, so the future-iat check answered first.
         label: "expires before it was issued",
         iat: NOW_SEC + 3,
         exp: NOW_SEC + 2,
@@ -392,10 +386,8 @@ describe("verifyGrant", () => {
     const outcome = verifyGrant(input(keys, sign(claim, keys.privateKey), { callerUid: 1 }));
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("expected a verified grant");
-    // The unknown key neither breaks verification (forward compatibility: a
-    // newer Hub may add fields) nor gets stripped: the signature covers
-    // payloadB64 byte-for-byte, so the outcome carries the signed claim
-    // verbatim and the executor simply never reads the undeclared field.
+    // A newer Hub may add fields: the signature covers payloadB64 byte-for-byte,
+    // so the outcome carries the signed claim verbatim, undeclared fields included.
     expect(outcome.payload).toEqual(claim);
     expect((outcome.payload as unknown as Record<string, unknown>).extraUnknownKey).toBe("ignored");
   });
@@ -414,14 +406,11 @@ describe("verifyGrant", () => {
         nowMs: NOW_MS,
       });
 
-    // A grant signed by the SECOND key must verify against the set: the kid
-    // lookup is a find over the array, not a first-entry shortcut.
     const secondOutcome = verify(payload({ kid: second.kid }), second.privateKey);
     expect(secondOutcome.ok).toBe(true);
     if (!secondOutcome.ok) throw new Error("expected a verified grant");
     expect(secondOutcome.payload.kid).toBe(second.kid);
 
-    // And the first key still verifies its own grants.
     const firstOutcome = verify(payload({ kid: first.kid }), first.privateKey);
     expect(firstOutcome.ok).toBe(true);
     if (!firstOutcome.ok) throw new Error("expected a verified grant");
@@ -450,9 +439,7 @@ describe("verifyGrant", () => {
 
 /**
  * True when this runtime can generate keys for `alg`. ONLY an unsupported
- * algorithm skips its interop test — any other setup failure below must fail
- * the test loudly, never silently pass. ed25519 is always expected to be
- * supported, so it never skips.
+ * algorithm skips; any other setup failure must fail loudly. ed25519 never skips.
  */
 function canGenerateKeys(alg: "ed25519" | "ml-dsa-65"): boolean {
   try {
@@ -468,9 +455,7 @@ describe("verifyGrant interop with the Hub signer", () => {
   for (const alg of ["ed25519", "ml-dsa-65"] as const) {
     const testWithAlg = canGenerateKeys(alg) ? test : test.skip;
     testWithAlg(`verifies a grant produced by server/.../signing.ts (${alg})`, () => {
-      // ":memory:" keeps the signer's key store off the filesystem, so the
-      // only way this test fails is a real contract drift — there is no
-      // catch-all here: an ensureSudoSigningKeys failure is a bug, not a skip.
+      // ":memory:" keeps the signer's key store off the filesystem.
       const signer = ensureSudoSigningKeys({ dbPath: ":memory:", sudoSigningAlg: alg });
 
       const key = signer.active;
@@ -498,7 +483,6 @@ describe("verifyGrant interop with the Hub signer", () => {
       });
       expect(outcome.ok).toBe(true);
       if (!outcome.ok) throw new Error("expected the Hub-signed grant to verify");
-      // The complete Hub-signed claim comes back verbatim.
       expect(outcome.payload).toEqual(claim);
     });
   }

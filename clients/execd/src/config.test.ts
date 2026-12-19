@@ -103,22 +103,11 @@ describe("loadHostState", () => {
     expect(loadHostState(file, NO_PERMISSIONS).allowedUids).toEqual([]);
   });
 
-  test("rejects a missing file with a named ExecdStartupError", () => {
-    const missing = join(makeDir(), "absent.json");
-    expect(() => loadHostState(missing, NO_PERMISSIONS)).toThrow(ExecdStartupError);
-    try {
-      loadHostState(missing, NO_PERMISSIONS);
-      expect.unreachable("the missing file must fail");
-    } catch (error) {
-      expect(error).toBeInstanceOf(ExecdStartupError);
-      expect((error as Error).name).toBe("ExecdStartupError");
-      expect((error as Error).message).toContain("absent.json");
-    }
-  });
-
-  test("rejects broken JSON and non-object roots, each with its own message", () => {
+  test("rejects a missing file, broken JSON and non-object roots, each with its own message", () => {
     const dir = makeDir();
+    const missing = join(dir, "absent.json");
     const cases: Array<[string, RegExp]> = [
+      [missing, /absent\.json/],
       [writeRaw(dir, "broken.json", "{ nope"), /is not valid JSON/],
       [writeJson(dir, "array.json", []), /must contain a JSON object/],
       [writeJson(dir, "null.json", null), /must contain a JSON object/],
@@ -128,14 +117,20 @@ describe("loadHostState", () => {
     for (const [file, message] of cases) {
       expect(() => loadHostState(file, NO_PERMISSIONS)).toThrow(message);
     }
+    // A missing file is a named startup error, not a generic fs failure.
+    try {
+      loadHostState(missing, NO_PERMISSIONS);
+      expect.unreachable("the missing file must fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ExecdStartupError);
+      expect((error as Error).name).toBe("ExecdStartupError");
+    }
   });
 
   test("rejects every field violation, naming the offending field", () => {
     const dir = makeDir();
     // `undefined` overrides disappear through JSON.stringify: they are the
-    // "field absent" cases, and absence is as fatal as a wrong value. Each
-    // case pins the message regex of the field it breaks, so a wrong-field
-    // regression (e.g. a uid rule answering for an exclave rule) fails here.
+    // Each case pins the message regex of the field it breaks, so a wrong-field regression fails here.
     const cases: Array<[Record<string, unknown>, RegExp]> = [
       [{ v: 2 }, /v must be 1/],
       [{ hostId: undefined }, /hostId must be/],
@@ -174,7 +169,6 @@ describe("loadGrantKeys", () => {
     expect(set.keys[0]?.kid).toBe(key.kid);
     expect(set.keys[0]?.alg).toBe("ed25519");
     expect(set.keys[0]?.pubPem).toBe(key.pubPem);
-    // The full hash equals the independently derived value, not just a shape.
     expect(set.keys[0]?.spkiSha256).toBe(key.spkiSha256);
   });
 

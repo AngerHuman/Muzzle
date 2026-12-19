@@ -34,20 +34,10 @@ import { ARGS_SHAPE_MESSAGE, CWD_SHAPE_MESSAGE } from "./wire-messages";
 const MAX_PENDING_PER_CONN = 16;
 
 /**
- * The local UDS server: NDJSON over `/run/muzzle/exec.sock`, with the kernel's
- * `SO_PEERCRED` as the only caller identity. It is deliberately a thin
- * dispatcher — verification and spawning live in `Executor` — so the trust
- * boundary is one short file: read the credentials, refuse unknown uids, route
- * `probe|prepare|exec|cancel`, and never let a frame from one connection run in
- * another's name.
- *
- * The uid gate and `probe` read the CURRENT `HostSnapshot` through the options
- * getter, one atomic read per connect/probe, so a SIGHUP that admits a new
- * exclave (its uid and its exclave id) needs no restart and can never hand a
- * request a mix of two generations.
- *
- * `node:net` (not `Bun.listen`) because Bun exposes no socket fd, and the fd
- * is exactly what `getsockopt(SO_PEERCRED)` needs.
+ * The local UDS server: NDJSON with the kernel's `SO_PEERCRED` as the only
+ * caller identity; a thin dispatcher (verification and spawning live in
+ * `Executor`). `node:net` because Bun exposes no socket fd for
+ * `getsockopt(SO_PEERCRED)`.
  */
 
 /** What the server needs from the executor; `Executor` satisfies it structurally. */
@@ -64,12 +54,6 @@ export interface ExecdExecutorPort {
 }
 
 export interface ExecdServerOptions {
-  /**
-   * The CURRENT host snapshot: the uid gate, `probe` and the listener config
-   * (socket path/group, connection cap) all read through this one getter, so
-   * the snapshot lives in exactly one place (the holder in `index.ts`) instead
-   * of a closure AND a `RunningServer` copy kept in sync by `reload()` (F07).
-   */
   snapshot: () => HostSnapshot;
   executor: ExecdExecutorPort;
   audit: AuditSink;
@@ -100,7 +84,6 @@ export interface ExecdServerSeams {
   probeConnect?: (socketPath: string) => Socket;
 }
 
-/** The live server handle; the snapshot is read through the options getter. */
 export interface ExecdServer {
   readonly socketPath: string;
   /**
@@ -111,13 +94,8 @@ export interface ExecdServer {
   close(): Promise<void>;
 }
 
-// --- op param DTOs ---------------------------------------------------------------------
-//
-// AGENTS.md: DTO-shaped wire input is validated through `@muzzle/validator`,
-// never handwritten typeof/length checks. These DTOs carry exactly the shape
-// rules the handwritten checks enforced — no stricter, so no UDS error code
-// changes: the executor re-validates everything it trusts (the grant envelope
-// hardening stays in `verifyGrant`, the prepare rules in the runner's DTOs).
+// Op param DTOs (`@muzzle/validator`): exactly the old shape rules, so no UDS
+// error code changes; the executor re-validates what it trusts.
 
 const COMMAND_SHAPE_MESSAGE = "`command` must be a non-empty string.";
 const JTI_SHAPE_MESSAGE = "`jti` must be a non-empty string.";
@@ -140,20 +118,9 @@ const GRANT_ENVELOPE_MESSAGE = "`grant` must be an envelope object.";
 const GRANT_CARRY_MESSAGE = "`grant` must carry payloadB64 and sigB64.";
 
 /**
- * The grant envelope as a nested DTO (AGENTS.md: wire input is validated
- * through `@muzzle/validator`, never handwritten typeof checks). Both fields
- * carry the exact pre-refactor refusal message, so a grant with a missing or
- * wrong-typed `payloadB64`/`sigB64` keeps answering `` `grant` must carry
- * payloadB64 and sigB64. `` with `bad_request`, and a missing or non-object
- * grant keeps answering `` `grant` must be an envelope object. `` — in JSON
- * terms an array is not an object, so an array grant answers the envelope
- * message (the old JS `typeof [] === "object"` quirk let arrays reach the
- * field check; no wire caller can rely on that). The base64url alphabet, size
- * cap and signature check stay in `verifyGrant`, so an empty-but-stringy
- * envelope still answers `grant_invalid_signature` rather than `bad_request`.
- * Nested validation rebuilds the envelope from these two fields — the whole
- * `SudoGrantEnvelope` type — and strips unknown keys, which nothing reads (the
- * kid lives inside the signed payload).
+ * The grant envelope as a nested DTO; both fields carry the exact pre-refactor
+ * refusal message. Nested validation rebuilds the envelope from the two
+ * declared fields and strips unknown keys.
  */
 class GrantEnvelopeDto extends Validator {
   @IsString({ message: GRANT_CARRY_MESSAGE })
@@ -175,11 +142,6 @@ class CancelParamsDto extends Validator {
   jti: string;
 }
 
-/**
- * Validates one op's params through its DTO and lifts the first issue into
- * the protocol error type, keeping the `bad_request` code the handwritten
- * checks used.
- */
 function parseOpParams<T>(Dto: ValidatorClass<T>, params: Record<string, unknown>): T {
   const parsed = Dto.validate<T>(params);
   if (parsed.ok) return parsed.value;
@@ -296,9 +258,6 @@ class Connection {
       return;
     }
     this.cred = cred;
-    // One snapshot read for the whole gate: a SIGHUP that adds an exclave's
-    // uid to `host.json` admits it on the next connect without a restart, and
-    // the uid list and the hostId always come from the same generation.
     const snap = serverOptions.snapshot();
     if (!snap.host.allowedUids.includes(cred.uid)) {
       this.closed = true;
@@ -487,8 +446,6 @@ class Connection {
   }
 
   private probe(): ExecdProbeResult {
-    // One snapshot read per probe: a SIGHUP reload rebinds the holder and the
-    // next probe sees the new generation without any `server.reload()` (F07).
     const snap = this.serverOptions.snapshot();
     return {
       available: true,
@@ -517,10 +474,6 @@ class Connection {
 
   private async exec(params: Record<string, unknown>): Promise<ExecdExecResult> {
     const parsed = parseOpParams(ExecParamsDto, params);
-    // The gate proved the envelope shape; `parsed.grant` is the DTO-rebuilt
-    // { payloadB64, sigB64 } envelope — unknown keys are stripped, which
-    // nothing reads (the kid lives inside the signed payload). The base64url
-    // alphabet, size cap and signature check stay in `verifyGrant`.
     return this.serverOptions.executor.exec(parsed.grant, {
       uid: this.cred.uid,
       pid: this.cred.pid,
@@ -533,12 +486,6 @@ class Connection {
   }
 }
 
-/**
- * The mutable half of the server: accepted connections tracked for `close()`.
- * The snapshot is NOT stored here — the uid gate and `probe` read it through
- * the options getter the SIGHUP swap rebinds, so there is a single storage
- * (F07) and no `reload()` to keep in sync.
- */
 class RunningServer implements ExecdServer {
   /** Every accepted connection, admitted or over-cap; `close()` drains them all. */
   private readonly connections = new Set<Connection>();
@@ -616,7 +563,6 @@ export async function startExecdServer(
     throw new Error("[muzzle-execd] SO_PEERCRED is unavailable; refusing to start.");
   }
 
-  // The listener config rides in the same snapshot the requests read.
   const config = options.snapshot().config;
   const socketPath = options.socketPath ?? config.socketPath;
   await clearStaleSocket(socketPath, seams.probeConnect ?? connect);

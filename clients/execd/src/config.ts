@@ -231,12 +231,7 @@ export interface GrantPublicKey {
   key: KeyObject;
 }
 
-/**
- * The loaded key set: the ordered list, the single representation every
- * consumer reads. The kid lookup `verify.ts` needs is a linear `find` over
- * this array — key sets are tiny (a rotation window holds two), so a second
- * indexed copy would be a dual source of truth for no gain.
- */
+/** The loaded key set: one ordered array; the kid lookup is a linear `find`. */
 export interface GrantKeySet {
   keys: GrantPublicKey[];
 }
