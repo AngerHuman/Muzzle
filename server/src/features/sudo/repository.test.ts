@@ -46,7 +46,7 @@ function insertExclave(db: Database, id: string): void {
   db.query(
     `INSERT INTO exclaves (id, name, token_hash, token_prefix, base_url, target, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, `exclave-${id}`, `hash-${id}`, "prefix1", "http://localhost:8081", "/app", T0);
+  ).run(id, `exclave-${id}`, `hash-${id}`, "prefix1", "http://localhost:8081", "bun-linux-x64", T0);
 }
 
 function newRequestRow(overrides: Partial<NewSudoRequestRow> = {}): NewSudoRequestRow {
@@ -109,6 +109,7 @@ describe("exclave sudo gate rows", () => {
       last_posture_at: null,
       last_seen_at: null,
       revoked_at: null,
+      target: "bun-linux-x64",
     });
     expect(getExclaveSudoRow(db, "ex_missing")).toBeUndefined();
   });

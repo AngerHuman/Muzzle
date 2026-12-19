@@ -42,7 +42,6 @@ export type {
   SudoRevokeResponse,
   SudoRotationExclave,
   SudoRotationStatus,
-  SudoSigningKeysResponse,
 } from "@muzzle/protocol/admin";
 export { isSudoRequestsResponse } from "@muzzle/protocol/admin";
 // The execd's own SemVer helpers (pure): the console compares the attested
@@ -114,19 +113,6 @@ export const LEGACY_SUDO: ExclaveSudoState = {
   posture: null,
   lastPostureAt: null,
 };
-
-/**
- * `POST /api/execd/download-token` response (server side:
- * `server/src/features/sudo/execd-dist.ts`). The console prefills the
- * one-line `--sudo-gate` command with the minted `--token`.
- */
-export interface ExecdDownloadTokenResponse {
-  token: string;
-  target: string;
-  version: string;
-  sha256: string;
-  url: string;
-}
 
 /** The presence vocabulary the UI derives from a record's live fields. */
 export type ExclavePresenceState = "connected" | "offline" | "revoked";

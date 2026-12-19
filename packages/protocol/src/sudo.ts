@@ -7,7 +7,7 @@
  */
 
 import type { ExclaveUpdateState } from "./update";
-import { MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
+import { type BuildTarget, MAX_ARGS, MAX_COMMAND_LENGTH } from "./vocabulary";
 
 // --- enums -------------------------------------------------------------------
 
@@ -229,6 +229,32 @@ export interface SudoReportParams {
   stderrBytes: number;
   truncated: boolean;
   outputSha256: string | null;
+}
+
+// --- the installer's one-shot download token mint -----------------------------------
+
+/**
+ * The `sudo.execdDownloadToken` params. `target` is optional: absent means
+ * the exclave's own build target; a present value must match it exactly.
+ */
+export interface SudoExecdDownloadTokenParams {
+  target?: string;
+}
+
+/**
+ * The answer: a single-use, short-lived token bound to the calling exclave
+ * and target. `url` is token-free — the token rides only the
+ * `Authorization: Bearer` header, never a URL, argv or log line.
+ */
+export interface SudoExecdDownloadTokenResult {
+  token: string;
+  target: BuildTarget;
+  version: string;
+  sha256: string;
+  /** Token-free download path; the token rides the Authorization header. */
+  url: string;
+  /** ISO expiry of the single-use token. */
+  expiresAt: string;
 }
 
 // --- event payloads ------------------------------------------------------------------------

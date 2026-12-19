@@ -133,6 +133,12 @@ export interface HubOpsPort {
   onOp(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
   onEventAck?(exclaveId: ExclaveId, ack: EventAck): void;
   onDrainAck?(exclaveId: ExclaveId, ack: DrainAck): void;
+  /**
+   * One whitelisted op pre-HELLO: the certificate was resolved by
+   * `resolvePeer` up front; no session id, slot or row. One answer frame,
+   * then a clean close.
+   */
+  onEphemeralOp?(exclaveId: ExclaveId, tunnel: Tunnel, op: Op): void | Promise<void>;
 }
 
 /**
@@ -186,6 +192,13 @@ export interface HubServerOptions extends TunnelTimingOptions {
    * Default `max(16, maxInflight * 4)`, where `maxInflight` is the welcome value.
    */
   maxQueuedOps?: number;
+  /**
+   * Op methods allowed as the FIRST frame, before any HELLO: dispatched via
+   * `onEphemeralOp` without admission (no slot/row/4409), one answer, clean
+   * close. Peer auth still happens in `auth.resolvePeer`. Default `[]` —
+   * every pre-HELLO op is a phase violation, as before.
+   */
+  ephemeralOps?: readonly string[];
   writer?: WriterOptions;
 }
 
@@ -257,6 +270,7 @@ export function createHubServer(options: HubServerOptions): HubServer {
   const slotPolicy = options.slotPolicy ?? "evict-old";
   const rejectRetryAfterMs = options.rejectRetryAfterMs ?? DEFAULT_REJECT_RETRY_AFTER_MS;
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  const ephemeralOps = options.ephemeralOps ?? [];
 
   let binding: { close(): Promise<void> } | null = null;
   let listenPromise: Promise<void> | null = null;
@@ -657,8 +671,34 @@ export function createHubServer(options: HubServerOptions): HubServer {
           break;
         }
         case MESSAGE_TYPE.OP: {
-          // Ready/draining only: an op before admission is a phase violation.
           if (phaseState.phase === "handshaking") {
+            // The ephemeral path: a whitelisted first-frame op is dispatched once,
+            // outside the session slot; any other pre-HELLO op stays a phase violation.
+            if (!welcomeSent && ephemeralOps.includes(msg.method)) {
+              const onEphemeralOp = ops.onEphemeralOp;
+              if (onEphemeralOp === undefined) {
+                // Host misconfiguration: whitelisted but the ops port cannot serve it.
+                tunnel.close(1011, "ephemeral op unsupported", { hard: true });
+                break readLoop;
+              }
+              // The handshake deadline no longer applies (the op may outlive
+              // it); the kernel's dead window stays the backstop.
+              clearTimeout(handshakeTimer);
+              void Promise.resolve()
+                .then(() => onEphemeralOp(exclaveId, tunnel, msg))
+                .catch(() => {
+                  tunnel.close(1011, "port failure", { hard: true });
+                })
+                .finally(() => {
+                  // One op, one answer, then a clean close (a dead tunnel needs no second close).
+                  if (tunnel.state === "open") {
+                    tunnel.close(1000, "ephemeral op complete");
+                  }
+                });
+              break readLoop;
+            }
+            // Ready/draining only: any other op before admission is a phase
+            // violation.
             closePhaseViolation(tunnel, msg.type, phaseState.phase);
             break readLoop;
           }

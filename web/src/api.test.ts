@@ -4,19 +4,13 @@ import {
   ApiError,
   buildExclave,
   fetchHealth,
-  fetchSudoSigningKeys,
   listSudoRequests,
-  mintExecdDownloadToken,
   probeSession,
   revokeExclaveSudo,
   UNAUTHORIZED_EVENT,
   updateExclaveSudo,
 } from "./api";
-import type {
-  ExecdDownloadTokenResponse,
-  SudoRequestRecord,
-  SudoSigningKeysResponse,
-} from "./shared/types";
+import type { SudoRequestRecord } from "./shared/types";
 
 const realFetch = globalThis.fetch;
 
@@ -133,23 +127,6 @@ describe("sudo endpoints", () => {
     expect(new Headers(calls[0]?.init?.headers).get("content-type")).toBe("application/json");
   });
 
-  test("mintExecdDownloadToken POSTs the target and returns the token payload", async () => {
-    const payload: ExecdDownloadTokenResponse = {
-      token: "exd_abc",
-      target: "bun-linux-x64",
-      version: "2.0.0",
-      sha256: "a".repeat(64),
-      url: "/api/execd/download?token=exd_abc",
-    };
-    const calls = mockFetch(() => Response.json(payload));
-    const result = await mintExecdDownloadToken("bun-linux-x64");
-    expect(result).toEqual(payload);
-    expect(calls[0]?.url).toBe("/api/execd/download-token");
-    expect(calls[0]?.init?.method).toBe("POST");
-    expect(calls[0]?.init?.body).toBe(JSON.stringify({ target: "bun-linux-x64" }));
-    expect(calls[0]?.init?.credentials).toBe("include");
-  });
-
   test("revokeExclaveSudo POSTs killInFlight (true by default) and returns the push flag", async () => {
     const calls = mockFetch(() => Response.json({ revoked: true, pushed: true }));
     const result = await revokeExclaveSudo("ex_1");
@@ -164,20 +141,6 @@ describe("sudo endpoints", () => {
     const result = await revokeExclaveSudo("ex_1", false);
     expect(result.pushed).toBe(false);
     expect(calls[0]?.init?.body).toBe(JSON.stringify({ killInFlight: false }));
-  });
-
-  test("fetchSudoSigningKeys GETs the keys, the staged slot and grant-keys.json", async () => {
-    const payload: SudoSigningKeysResponse = {
-      active: { kid: "a1b2c3d4e5f60708", alg: "ed25519", pubPem: "PEM", spkiSha256: "ab" },
-      staged: null,
-      grantKeysJson: '{"v":1,"keys":[]}',
-    };
-    const calls = mockFetch(() => Response.json(payload));
-    const result = await fetchSudoSigningKeys();
-    expect(result).toEqual(payload);
-    expect(calls[0]?.url).toBe("/api/sudo/signing-keys");
-    expect(calls[0]?.init?.method).toBeUndefined();
-    expect(calls[0]?.init?.credentials).toBe("include");
   });
 
   test("listSudoRequests GETs /api/sudo/requests with only the set filters", async () => {

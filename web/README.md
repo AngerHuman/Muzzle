@@ -120,11 +120,10 @@ The pages call the real server API (`src/api.ts`):
 | POST           | `/api/sources/:id/probe` · GET `/api/sources/:id/items` | Probe a source / inspect its items                                                                                  |
 | GET            | `/api/stats`                                            | Aggregate stats (admin)                                                                                             |
 | GET            | `/api/sessions?exclaveId=&active=&limit=`               | Session list across exclaves (default limit 100)                                                                    |
-| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?}` (v1 policy only `always`; `409` without an elevating posture)                               |
+| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?}` (v1 policy only `always`; `409` revoked/non-Linux; bootstrap enable pre-execd allowed)      |
 | POST           | `/api/exclaves/:id/sudo/revoke`                         | Revoke the gate: `{killInFlight?}` → `{revoked, pushed}`                                                            |
 | GET            | `/api/sudo/requests?exclaveId=&status=&before=&limit=`  | Sudo audit history, newest first (opaque `before` cursor → `nextBefore`; `limit` ≤ 200)                             |
 | GET            | `/api/sudo/requests?requestId=`                         | One full audit record (the only surface with the complete `args` argv; list rows carry `argsCount` + `argsPreview`) |
-| GET            | `/api/sudo/signing-keys`                                | Active/staged grant public keys + a ready `grant-keys.json` snippet                                                 |
 | GET            | `/api/sudo/rotation-status?kid=`                        | Grant-key rotation gate over the enabled exclaves' `pinnedGrantKids`                                                |
 | WS             | `/ws/admin`                                             | Live admin event tail (logs page)                                                                                   |
 
@@ -137,16 +136,15 @@ Two surfaces, both driven by the admin REST/WS above (server side:
 `server/src/features/sudo/`; host side: [`docs/ops/sudo-execd.md`](../docs/ops/sudo-execd.md)):
 
 - **The gate** — `SudoGateSection` inside the exclave detail dialog
-  (`/exclaves` → exclave → Sudo): a posture badge from the exclave's attested
-  `muzzle-execd` posture (`hostId`, pinned grant kids; Refresh re-reads it via
-  resync/REST), the «Allow sudo» toggle, «Revoke & Kill», and one copyable
-  command `sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token <one-shot>`.
-  The token is minted on render and re-minted on copy/TTL expiry; there is no
-  `allowedBins` editor and no host-setup snippets, because the host has no
-  command allowlist. Non-Linux hosts, revoked exclaves and a missing executor
-  each get an explicit caption instead of a dead toggle; enabling without an
-  elevating posture is a `409`. Live `exclave.updated` events keep the section
-  in sync.
+  (`/exclaves` → exclave → Sudo): a posture badge from the attested
+  `muzzle-execd` posture, the «Allow sudo» toggle, «Revoke & Kill», and one
+  copyable, **secret-free** command `sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>`:
+  the installer mints its own single-use download token over the embedded mTLS
+  credentials (canonical flow: `docs/design/sudo-gate.md` §2.1), so nothing is
+  minted, copied or expired in the Console. Enabling before the executor is
+  installed (bootstrap) is allowed — grants stay fail-closed until the posture
+  arrives; non-Linux targets and revoked exclaves get an explicit caption
+  instead of a dead toggle. Live `exclave.updated` events keep the section in sync.
 - **The history** — the `Sudo` tab of `/logs`: every `sudo_requests` row via
   `GET /api/sudo/requests` (newest first, filters by exclave and status,
   «Load older» over the opaque cursor, a 2 000-row ceiling in the browser).

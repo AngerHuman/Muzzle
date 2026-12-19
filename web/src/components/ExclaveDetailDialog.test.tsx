@@ -40,18 +40,6 @@ function stubSessions(rows: ExclaveSession[]): { release: () => void } {
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.endsWith("/api/sudo/signing-keys")) {
-      return json({
-        active: {
-          kid: "a1b2c3d4e5f60708",
-          alg: "ed25519",
-          pubPem: "-----BEGIN PUBLIC KEY-----\nkey\n-----END PUBLIC KEY-----\n",
-          spkiSha256: "a".repeat(64),
-        },
-        staged: null,
-        grantKeysJson: '{ "v": 1, "keys": [] }\n',
-      });
-    }
     if (!url.endsWith("/sessions")) return json({ error: "not found" }, 404);
     await held;
     return json(rows);
@@ -106,9 +94,8 @@ describe("ExclaveDetailDialog session history", () => {
     expect(document.body.textContent).toContain("Sudo gate");
     expect(document.body.textContent).toContain("No posture reported (legacy binary)");
     expect(document.body.textContent).toContain("Host setup (Linux)");
-    expect(document.body.textContent).toContain(
-      "sudo ./muzzle-mcp --sudo-gate --allow-uid <uid> --token",
-    );
+    expect(document.body.textContent).toContain("sudo ./muzzle-mcp --sudo-gate --allow-uid <uid>");
+    expect(document.body.textContent).not.toContain("--token");
   });
   test("a live session that lands mid-read survives the slower REST answer", async () => {
     installStubWebSocket();

@@ -16,7 +16,7 @@ Everything else derives from it:
 
 | Consumer                                    | How it gets the version                                                            |
 | ------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Hub (`server/`)                             | reads `version.txt` at startup (`server/src/core/version.ts`)                      |
+| Hub (`server/`)                             | resolves the latest public `execd-v*` release; mint tokens carry its `version`     |
 | `GET /api/health`                           | `{ ok, mock, version, commit }` — `version` from the file, `commit` from the image |
 | Web console (`web/`)                        | reads the version from `/api/health`; the bundle carries none                      |
 | Exclave binary (`clients/basic/`)           | embedded at build time (`MUZZLE_EMBED_VERSION`), reported by `--version`           |

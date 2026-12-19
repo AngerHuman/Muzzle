@@ -64,6 +64,12 @@ export interface ExclaveTcpTransportDeps {
   /** The v1 op handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
   ops: ExclaveOpsHandler;
   /**
+   * Op methods allowed as the first frame pre-HELLO (the installer's one-shot
+   * mint), dispatched via `onEphemeralOp` without a session slot; absent
+   * means every pre-HELLO op is a phase violation, as before.
+   */
+  ephemeralOps?: readonly string[];
+  /**
    * Computes `Ready.sudoEnabled` from persisted state + the attested posture
    * (Step 0.3 wiring). Absent in Phase 0: every exclave answers `false`.
    */
@@ -145,6 +151,8 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
       deadWindowMs: this.deps.config.sessionTimeoutMs,
       // A rejected duplicate retries after the operator-tuned stale window.
       rejectRetryAfterMs: this.deps.sessionStaleMs,
+      // The installer's one-shot ops ride the pre-HELLO ephemeral path.
+      ephemeralOps: this.deps.ephemeralOps,
       // The kernel's default inbound queue is 8 MiB; an operator-raised frame
       // cap must not overflow it before the ops handler can answer `too_large`.
       inboundQueueBytes: Math.max(DEFAULT_INBOUND_QUEUE_BYTES, this.deps.maxOpFrameBytes * 3),

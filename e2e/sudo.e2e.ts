@@ -10,8 +10,10 @@ import { type BuiltExclave, E2eServer } from "./helpers/server";
 /**
  * Phase 5 sudo E2E.
  *
- * - A1 always runs: a compiled client with no `muzzle-execd` must degrade to
- *   `sudo_disabled`/`executor.available=false` while secrets keep working.
+ * - A1 always runs: a compiled client with no `muzzle-execd` reports
+ *   `executor.available=false`. On Linux the operator can still open the gate
+ *   before execd exists (the bootstrap the secret-free installer mints its
+ *   download token against); grants stay fail-closed and secrets keep working.
  *   Its Linux-only assertions (the os attestation, the `sudo_exec` tool) are
  *   guarded by `process.platform` — the tool does not exist elsewhere (F88).
  * - The real-root suite runs only where `sudo -n true` works. It starts the
@@ -131,43 +133,66 @@ describe("A1: unprivileged client without muzzle-execd", () => {
     await server?.dispose();
   }, SETUP_TIMEOUT);
 
-  test("posture reports no executor and sudo stays disabled", async () => {
-    await waitFor(async () => {
+  test(
+    "posture reports no executor; the gate bootstrap opens it on Linux",
+    async () => {
+      await waitFor(async () => {
+        const record = await server.exclave(built.exclaveId);
+        return record.sudo?.posture?.executor.available === false;
+      });
+
       const record = await server.exclave(built.exclaveId);
-      return record.sudo?.posture?.executor.available === false;
-    });
+      expect(record.sudo?.enabled).toBe(false);
+      const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: true }),
+      });
+      // F88: the os attestation and the `sudo_exec` tool are Linux-only — the
+      // tool is absent from `tools/list` elsewhere. On Linux the bootstrap
+      // opens the gate before execd exists (the installer mints its token over
+      // mTLS against this flag; grants stay fail-closed — the next test); a
+      // non-Linux target can never become elevatable, so it stays closed.
+      if (process.platform === "linux") {
+        expect(record.sudo?.posture?.os).toBe("linux");
+        const tools = await client.toolsList();
+        expect(tools.map((tool) => tool.name)).toContain("sudo_exec");
+        expect(enable.status).toBe(200);
+        const opened = await server.exclave(built.exclaveId);
+        expect(opened.sudo?.enabled).toBe(true);
+        expect(opened.sudo?.posture?.executor.available).toBe(false);
+      } else {
+        expect(enable.status).toBe(409);
+      }
+    },
+    TEST_TIMEOUT,
+  );
 
-    const record = await server.exclave(built.exclaveId);
-    // F88: the os attestation and the `sudo_exec` tool are Linux-only — the
-    // tool is absent from `tools/list` on every other platform.
-    if (process.platform === "linux") {
-      expect(record.sudo?.posture?.os).toBe("linux");
-      const tools = await client.toolsList();
-      expect(tools.map((tool) => tool.name)).toContain("sudo_exec");
-    }
-    expect(record.sudo?.posture?.executor.available).toBe(false);
-    expect(record.sudo?.enabled).toBe(false);
+  test(
+    "sudo_exec refuses locally with the gate open; secrets keep working",
+    async () => {
+      // F88: `sudo_exec` only exists on Linux; elsewhere the call would fail
+      // with "Tool sudo_exec not found" before the gate is ever consulted.
+      if (process.platform === "linux") {
+        // The previous test opened the gate (bootstrap); the session learns it
+        // via the pushed `sudo.state` event. Poll until the refusal is
+        // `execd_unavailable` — the fail-closed proof: an open gate without
+        // execd grants nothing.
+        await waitFor(async () => {
+          try {
+            await client.callTool("sudo_exec", { command: "uname", args: ["-a"], reason: "e2e" });
+            return false;
+          } catch (error) {
+            return /execd_unavailable/.test((error as Error).message);
+          }
+        });
+      }
 
-    const enable = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled: true }),
-    });
-    expect(enable.status).toBe(409);
-  });
-
-  test("sudo_exec refuses locally; secrets keep working", async () => {
-    // F88: `sudo_exec` only exists on Linux; elsewhere the call would fail
-    // with "Tool sudo_exec not found" before the gate is ever consulted.
-    if (process.platform === "linux") {
-      await expect(
-        client.callTool("sudo_exec", { command: "uname", args: ["-a"], reason: "e2e" }),
-      ).rejects.toThrow(/sudo_disabled|execd_unavailable/);
-    }
-
-    const text = await client.callTool("get_plain_secret", { key: "e2e_plain" });
-    expect(text).toBe("plain");
-    await client.ping();
-  });
+      const text = await client.callTool("get_plain_secret", { key: "e2e_plain" });
+      expect(text).toBe("plain");
+      await client.ping();
+    },
+    TEST_TIMEOUT,
+  );
 });
 
 /**

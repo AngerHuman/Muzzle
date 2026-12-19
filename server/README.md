@@ -265,13 +265,12 @@ credentials. Errors are JSON `{ "error": "..." }`, request bodies are capped at
 | `GET /api/sessions`                     | `exclaveId` (legacy `enclaveId`), `active=true\|false`, `limit` 1..1000 (100)                                 |
 | `GET /api/logs`                         | `exclaveId`, `method`, `status=ok\|err`, `before` (id cursor), `limit` 1..1000 (200)                          |
 | `GET /api/stats`                        | `{exclaves{total,active,revoked,connected}, secrets{total}, sessions{active,total}}`                          |
-| `PATCH /api/exclaves/:id/sudo`          | `{enabled?}`; `409` without an elevating posture                                                              |
+| `PATCH /api/exclaves/:id/sudo`          | `{enabled?}`; `409` for revoked/non-Linux target; enabling pre-execd (bootstrap) is allowed                   |
 | `POST /api/exclaves/:id/sudo/revoke`    | `{killInFlight?}` → `{revoked, pushed}`; pushes `Event sudo.revoke`                                           |
 | `GET /api/sudo/requests`                | sudo audit history (`exclaveId`, `status`, `before`, `limit` 1..200, `requestId`) → `{requests, nextBefore}`  |
-| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet                                       |
+| `GET /api/sudo/signing-keys`            | active/staged grant public keys + `/etc/muzzle/grant-keys.json` snippet; also accepts a Bearer download token |
 | `GET /api/sudo/rotation-status?kid=`    | rotation gate over `pinnedGrantKids` of enabled exclaves                                                      |
-| `POST /api/execd/download-token`        | admin-only; mints a single-use 10-minute token for `--sudo-gate`                                              |
-| `GET /api/execd/download?token=`        | token-only; streams compiled `muzzle-execd` with `x-execd-sha256`                                             |
+| `GET /api/execd/download`               | Bearer-token-only (query ignored); streams `muzzle-execd` with `x-execd-sha256`; tokens minted over mTLS      |
 
 - `before` on `/api/logs` is an exclusive id cursor: responses return only rows
   with a smaller `id`; request `limit + 1` to check for more.
