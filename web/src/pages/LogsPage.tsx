@@ -1,687 +1,675 @@
-import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
-import { apiErrorMessage, listLogs } from "../api";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../components/Button";
-import { DateCell, IdentityCell, TokenBadge } from "../components/cells";
-import { type Column, DataTable } from "../components/DataTable";
-import { Panel, PanelError, PanelHead, PanelPadded } from "../components/Panel";
-import { SelectWrap } from "../components/SelectWrap";
-import { SudoRequestsPanel } from "../components/SudoRequestsPanel";
+import { LogFeed } from "../components/LogFeed";
+import { LogInspectorDrawer } from "../components/LogInspectorDrawer";
+import { LogsFilterBar } from "../components/LogsFilterBar";
+import { Panel, PanelError, PanelHead } from "../components/Panel";
 import { EmptyState, PageHeader, PhasePill } from "../components/Ui";
-import { Icon } from "../icons";
+import { useUnifiedLogs } from "../hooks/useUnifiedLogs";
 import { useAdminLive } from "../shared/admin-live";
-import { isOpLogEntry, OPS_METHOD_NAMES, type OpLogEntry, type OpLogStatus } from "../shared/types";
-
-/** Which visual family an op belongs to: secret reads, sudo elevation, or neither. */
-export type LogCategory = "secrets" | "sudo" | "other";
+import {
+  AUTO_PAUSE_SCROLL_PX,
+  HISTORY_RETENTION_DAYS,
+  HISTORY_RETENTION_GIB,
+} from "../shared/limits";
+import { parseLogsUrl, serializeLogsUrl } from "../shared/logs-url";
+import {
+  applyUnifiedViewFilter,
+  displayExclaveName,
+  EMPTY_FILTER_STATE,
+  hasActiveFilters,
+  isSudoOnlyOutcome,
+  isTriageOutcome,
+  MAX_UNIFIED_ROWS,
+  opFamily,
+  tallyCategories,
+  type UnifiedFilterState,
+  type UnifiedLogItem,
+} from "../shared/unified-logs";
 
 /**
- * The family a method belongs to, used for the row stripe and the kind badge.
- * Prefix-based on purpose: a future `secrets.*`/`sudo.*` op is categorized
- * without anyone touching this function.
+ * The docked-inspector breakpoint, single-sourced for the page and its
+ * tests. The stylesheet cannot import this constant — the matching media
+ * queries in web/src/index.css carry a comment pointing here.
  */
-export function logCategory(method: string | null | undefined): LogCategory {
-  if (method?.startsWith("secrets.")) return "secrets";
-  if (method?.startsWith("sudo.")) return "sudo";
-  return "other";
-}
+export const DOCKED_INSPECTOR_QUERY = "(min-width: 1440px)";
 
-/** Page size for `GET /api/logs`; the REST ceiling is 1000. */
-const PAGE_LIMIT = 200;
-/** Hard ceiling on kept rows: the history is deep, the browser is not. */
-const MAX_ROWS = 2_000;
-
-/** Which history the page shows: the raw gateway ops stream or sudo lifecycle. */
-type LogTab = "ops" | "sudo";
-
-/** Every filter empty: the honest "show me everything" state. */
-const EMPTY_FILTER: Readonly<LogFilter> = { exclaveId: "", method: "", status: "" };
-
-interface LogFilter {
-  exclaveId: string;
-  method: string;
-  status: "" | OpLogStatus;
-}
-
-function matchesFilter(filter: LogFilter, entry: OpLogEntry): boolean {
-  if (filter.exclaveId && entry.exclaveId !== filter.exclaveId) return false;
-  if (filter.method && entry.method !== filter.method) return false;
-  if (filter.status && entry.status !== filter.status) return false;
-  return true;
+/**
+ * A media query as state. `matchMedia` may be absent (test harnesses); the
+ * safe default is the overlay layout, which never hides content.
+ */
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window.matchMedia === "function" ? window.matchMedia(query).matches : false,
+  );
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia(query);
+    const onChange = () => setMatches(mql.matches);
+    onChange();
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, [query]);
+  return matches;
 }
 
 /**
- * Ops and sudo history in one place, behind an `Ops | Sudo` tab switcher:
- * ops an exclave made against the gateway — which exclave, which method,
- * with what params, and the outcome — and the sudo elevation lifecycle
- * (`sudo_requests`) that goes with them.
+ * The unified Logs page — "the host flight recorder": one chronological,
+ * filterable, live-updating ledger over both history sources (gateway ops and
+ * the sudo request lifecycle), replacing the old Ops | Sudo tabs.
  *
- * The Ops tab stays mounted while Sudo is active (hidden, not unmounted):
- * its loaded rows and its `logs.watch` tail survive the switch. The Sudo
- * panel mounts lazily — only while its tab is active — so nothing fetches
- * for it until an operator asks for it.
+ * The hook owns the filter state and the server-scope routing (outcome and
+ * Errors & Denied route to the existing status parameters where
+ * representable); family pills and search filter the loaded rows in place.
+ * Sudo lifecycle RPCs fold into one rich row per request; the row mutates in
+ * place as the request resolves.
  *
- * Reads are REST (`GET /api/logs`, newest first, exclusive `before` cursor),
- * so a page loads and pages even when the socket is down; the admin socket
- * carries only the live tail (`logs.watch` filter in, `logs.entry` rows out).
- * History from a page and rows from the tail are merged by id: ids are
- * immutable and monotonic, so a duplicate is the same row, never a newer one.
+ * Honesty rules: `live` is claimed only by the hub's snapshot; a refusal is
+ * an error, not a silently empty log; a partial failure keeps the rows that
+ * did load under a banner naming the failed stream; after a reconnect both
+ * sources rebuild from fresh first pages. Pausing the tail buffers incoming
+ * events (deduplicated, capped) instead of dropping them, scrolling deep
+ * pauses automatically, and the buffer count is always stated.
  *
- * Honesty rules: `live` is claimed only by the hub's first snapshot; a row of
- * another filter never stands under the current label; a refusal is an error,
- * not a silently empty log; after a reconnect the table is rebuilt from a
- * fresh page, because older retained rows would hide a silent middle gap.
- *
- * History is kept for 30 days (up to 1 GB) per exclave. Secret values are never stored;
- * `params` are shown as the exclave sent them (up to 4 KiB, `secrets.inject`
- * therefore shows `command`/`args`).
+ * History retention and the stored-params bound are the server contract
+ * (see web/src/shared/limits.ts for the authoritative constants). Secret
+ * values are never stored; `params` are shown as the exclave sent them.
  */
 export function LogsPage() {
   const live = useAdminLive();
-  const exclaves = live.exclaves;
   const phase = live.phase;
+  const exclaves = live.exclaves;
 
-  // Default: Ops — the page's original job, and the tab that loads first.
-  const [tab, setTab] = useState<LogTab>("ops");
+  // The deep-link state, read once on mount (validated in logs-url.ts).
+  const [initial] = useState(() => parseLogsUrl(window.location.search));
+  const feed = useUnifiedLogs(initial.filter);
+  const { filter, changeFilter, scope } = feed;
+  const { refresh, setPaused, paused, bufferedCount } = feed;
 
-  const [logs, setLogs] = useState<OpLogEntry[] | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [paging, setPaging] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [hasMore, setHasMore] = useState(false);
-  // What the table claims to show. The state is the source of truth; the ref
-  // is the content guard the handlers update synchronously (a row of the old
-  // filter can land before the effect flush) and the sync effect re-asserts
-  // from the state for everything else.
-  const [filter, setFilter] = useState<LogFilter>(EMPTY_FILTER);
-  const filterRef = useRef<LogFilter>(EMPTY_FILTER);
-  // Every first-page read takes a generation; a slower, older answer must not
-  // paint over a newer one. This replaces the old wire-level echo: the page
-  // knows which of its own requests is current.
-  const gen = useRef(0);
-  // Set whenever the feed is not live; the next live transition rebuilds the
-  // table from a fresh page instead of merging across the outage.
-  const missedWhileDown = useRef(false);
-  const filterKeyRef = useRef<string | null>(null);
-
-  const mergeEntries = useCallback((current: OpLogEntry[], incoming: OpLogEntry[]) => {
-    const known = new Set(current.map((entry) => entry.id));
-    const fresh = incoming.filter((entry) => !known.has(entry.id));
-    if (fresh.length === 0) return current;
-    return [...current, ...fresh].sort((a, b) => b.id - a.id).slice(0, MAX_ROWS);
+  const [selectedUid, setSelectedUid] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  // A deep-linked inspection waits for both first-page reads to settle (or
+  // for the row to appear); it stays in the URL until resolved or abandoned.
+  const [pendingInspect, setPendingInspect] = useState<string | null>(initial.inspect);
+  const pendingFocusUid = useRef<string | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * Programmatic scrolls (resume-to-top, j/k scrollIntoView) must never
+   * re-trigger auto-pause: the scroll events they emit would otherwise read
+   * as the user scrolling deep and pause the tail again mid-resume. The
+   * suppression window outlives the smoothest scroll animation.
+   */
+  const autoPauseSuppressUntil = useRef(0);
+  const suppressAutoPause = useCallback(() => {
+    autoPauseSuppressUntil.current = Date.now() + 500;
   }, []);
 
-  /**
-   * First-page read. `baseline` keeps only tail rows newer than the page (an
-   * entry that arrived while the read was in flight cannot be in it) and
-   * drops older retained history — the honest response to "the socket was
-   * away, the middle of the list may be missing". `merge` keeps whatever was
-   * already loaded and folds the page in by id.
-   */
-  const fetchFirst = useCallback(
-    async (mode: "baseline" | "merge") => {
-      const sequence = ++gen.current;
-      const filter = filterRef.current;
-      setLoading(true);
+  const [announcement, setAnnouncement] = useState("");
+  // Docked only on wide desktops: below the breakpoint the drawer would
+  // crush the feed next to the sidebar, so it overlays instead.
+  const docked = useMediaQuery(DOCKED_INSPECTOR_QUERY);
 
-      try {
-        const rows = await listLogs({
-          exclaveId: filter.exclaveId || undefined,
-          method: filter.method || undefined,
-          status: filter.status || undefined,
-          limit: PAGE_LIMIT + 1,
-        });
-        if (sequence !== gen.current) return;
+  const items = feed.items;
+  const shown = useMemo(() => applyUnifiedViewFilter(items ?? [], filter), [items, filter]);
+  // Pill counts honor every non-family filter, so the All badge always equals
+  // the visible stream count and never contradicts it under search/triage.
+  const counts = useMemo(
+    () => tallyCategories(applyUnifiedViewFilter(items ?? [], { ...filter, family: "all" })),
+    [items, filter],
+  );
+  const triageCount = useMemo(
+    () =>
+      applyUnifiedViewFilter(items ?? [], { ...filter, family: "all", errorsOnly: true }).length,
+    [items, filter],
+  );
+  // One owner for the fleet name map: the feed hook.
+  const namesMap = feed.exclaveNames;
+  const selectedItem = useMemo(
+    () => shown.find((item) => item.uid === selectedUid) ?? null,
+    [shown, selectedUid],
+  );
 
-        const valid = rows.filter(isOpLogEntry);
-        if (rows.length > 0 && valid.length === 0) {
-          // A protocol anomaly is not "no ops logged".
-          setError("The log history came back malformed.");
-          return;
-        }
-        const page = valid.slice(0, PAGE_LIMIT);
-        // Paging is decided by what the server sent, not by what survived the
-        // shape check: one malformed row must not hide the pages behind it.
-        const more = rows.length > PAGE_LIMIT;
+  // An unknown exclave (deep link, deleted record) gets a removable chip and
+  // a fallback option rather than a silently empty select.
+  const unknownExclaveId =
+    filter.exclaveId !== "" && exclaves !== null && !namesMap.has(filter.exclaveId)
+      ? filter.exclaveId
+      : null;
 
-        if (mode === "baseline") {
-          // The page's own newest id, not `page[0]`: the filter below keeps
-          // tail rows *newer* than the page, and that must not depend on the
-          // order the server happened to send (ids are monotonic, not sorted).
-          const newest = page.reduce((max, entry) => Math.max(max, entry.id), 0);
-          setLogs((current) => {
-            const tail = (current ?? []).filter((entry) => entry.id > newest);
-            return mergeEntries(tail, page);
-          });
-        } else {
-          setLogs((current) => mergeEntries(current ?? [], page));
-        }
-        setHasMore(more);
-        setError(null);
-      } catch (readError) {
-        if (sequence !== gen.current) return;
-        setError(apiErrorMessage(readError, "The log history is unavailable."));
-      } finally {
-        if (sequence === gen.current) {
-          setLoading(false);
-          setPaging(false);
+  // The scope line under the filters states what is client-side only, what
+  // the cap means, and — when a filter combination can never match — why,
+  // with a one-click fix instead of a silent empty table.
+  const conflict = useMemo(() => {
+    if (filter.errorsOnly && filter.outcome !== "" && !isTriageOutcome(filter.outcome)) {
+      return {
+        message: `Errors & Denied keeps err, denied and revoked rows only — the ${filter.outcome} outcome cannot add matches.`,
+        fixLabel: "Clear outcome",
+        fix: { outcome: "" } as Partial<UnifiedFilterState>,
+      };
+    }
+    if (
+      filter.outcome !== "" &&
+      isSudoOnlyOutcome(filter.outcome) &&
+      filter.family !== "all" &&
+      filter.family !== "sudo"
+    ) {
+      return {
+        message: `No ${filter.family} event can be ${filter.outcome} — that outcome exists only on sudo rows.`,
+        fixLabel: "Show all categories",
+        fix: { family: "all" } as Partial<UnifiedFilterState>,
+      };
+    }
+    if (
+      filter.method !== "" &&
+      filter.family !== "all" &&
+      opFamily(filter.method) !== filter.family
+    ) {
+      return {
+        message: `${filter.method} is a ${opFamily(filter.method)} method — the ${filter.family} category cannot match it.`,
+        fixLabel: "Clear method",
+        fix: { method: "" } as Partial<UnifiedFilterState>,
+      };
+    }
+    return null;
+  }, [filter]);
+
+  const scopeLine = useMemo(() => {
+    const notes: string[] = [];
+    if (filter.q !== "") {
+      notes.push(`${shown.length} of ${items?.length ?? 0} loaded rows match the search`);
+    }
+    if (scope.sudoClientRefined) {
+      notes.push("sudo rows filtered from loaded pages");
+    }
+    if (feed.atCap && feed.hasMore) {
+      notes.push(
+        `showing the newest ${MAX_UNIFIED_ROWS.toLocaleString("en-US")} rows — exclave, outcome and method filters reach older history; category and search only narrow loaded rows`,
+      );
+    }
+    return notes.length > 0 ? notes.join(" · ") : null;
+  }, [filter.q, shown.length, items, scope.sudoClientRefined, feed.atCap, feed.hasMore]);
+
+  // A selected row that the filters (or a refetch) removed closes the
+  // inspector rather than leaving it rendering a stale event.
+  useEffect(() => {
+    if (inspectorOpen && selectedUid !== null && selectedItem === null) {
+      setInspectorOpen(false);
+      setSelectedUid(null);
+    }
+  }, [inspectorOpen, selectedUid, selectedItem]);
+
+  // Deep link: open the inspector once the linked row has loaded, or abandon
+  // it once both first-page reads have settled without it. Until then the
+  // inspect param stays in the URL.
+  useEffect(() => {
+    if (pendingInspect === null) return;
+    if (items?.some((item) => item.uid === pendingInspect)) {
+      setSelectedUid(pendingInspect);
+      setInspectorOpen(true);
+      setPendingInspect(null);
+      return;
+    }
+    if (items !== null && !feed.loading) setPendingInspect(null);
+  }, [pendingInspect, items, feed.loading]);
+
+  // URL state: replaceState, never a reload, so the view can be copied into
+  // an incident ticket and reopened exactly. One serializer owns the
+  // parameter names (logs-url.ts).
+  useEffect(() => {
+    const inspect = inspectorOpen && selectedUid !== null ? selectedUid : pendingInspect;
+    const search = serializeLogsUrl({ filter, inspect });
+    const next = search === "" ? window.location.pathname : `${window.location.pathname}?${search}`;
+    window.history.replaceState(null, "", next);
+  }, [filter, inspectorOpen, selectedUid, pendingInspect]);
+
+  const selectItem = useCallback((item: UnifiedLogItem, trigger: HTMLElement | null) => {
+    triggerRef.current = trigger;
+    setSelectedUid(item.uid);
+    setInspectorOpen(true);
+  }, []);
+
+  /** The inspect button of a row, found by uid (ids are exclave-supplied
+   *  text, so no selector interpolation — compare the dataset instead). */
+  const inspectButtonOf = useCallback((uid: string): HTMLElement | null => {
+    const rows = feedRef.current?.querySelectorAll<HTMLElement>("tr[data-uid]");
+    if (!rows) return null;
+    for (const row of rows) {
+      if (row.dataset.uid === uid) {
+        return row.querySelector<HTMLElement>(".log-row__inspect");
+      }
+    }
+    return null;
+  }, []);
+
+  const closeInspector = useCallback(() => {
+    // The focus return is deferred to an effect: while the overlay is still
+    // mounted its background is inert, so focusing now would land nowhere.
+    pendingFocusUid.current = selectedUid;
+    setInspectorOpen(false);
+  }, [selectedUid]);
+
+  // Focus returns to the real current row's button once the drawer has
+  // unmounted and the background is interactive again — even after j/k moved
+  // the selection or the row body (not the button) was clicked.
+  useEffect(() => {
+    if (inspectorOpen) return;
+    const uid = pendingFocusUid.current;
+    if (uid === null) return;
+    pendingFocusUid.current = null;
+    const target = inspectButtonOf(uid) ?? triggerRef.current;
+    triggerRef.current = null;
+    if (target && document.contains(target)) target.focus();
+  }, [inspectorOpen, inspectButtonOf]);
+
+  const openSelected = useCallback(() => {
+    // Resolve a stale selection against the visible rows: fall back to the
+    // first visible row rather than opening nothing.
+    const uid =
+      selectedUid !== null && shown.some((item) => item.uid === selectedUid)
+        ? selectedUid
+        : shown[0]?.uid;
+    if (uid === undefined) return;
+    triggerRef.current = inspectButtonOf(uid);
+    setSelectedUid(uid);
+    setInspectorOpen(true);
+  }, [selectedUid, shown, inspectButtonOf]);
+
+  const moveSelection = useCallback(
+    (direction: 1 | -1) => {
+      if (shown.length === 0) return;
+      const index = selectedUid === null ? -1 : shown.findIndex((item) => item.uid === selectedUid);
+      const next =
+        index === -1
+          ? direction === 1
+            ? 0
+            : shown.length - 1
+          : Math.min(shown.length - 1, Math.max(0, index + direction));
+      const item = shown[next];
+      if (!item) return;
+      setSelectedUid(item.uid);
+      // Keep the focus-return target coherent with the visible selection.
+      if (inspectorOpen) triggerRef.current = inspectButtonOf(item.uid);
+      // Bring the selected row into view without yanking the scroll position.
+      // The programmatic scroll is suppressed from auto-pause (j/k is keyboard
+      // navigation, not the reader scrolling away from the tail).
+      const row = inspectButtonOf(item.uid)?.closest("tr");
+      if (row && typeof row.scrollIntoView === "function") {
+        suppressAutoPause();
+        try {
+          row.scrollIntoView({ block: "nearest" });
+        } catch {
+          // A harness without scrollIntoView loses nothing.
         }
       }
     },
-    [mergeEntries],
+    [shown, selectedUid, inspectorOpen, inspectButtonOf, suppressAutoPause],
   );
 
-  const refresh = useCallback(() => {
-    void fetchFirst("merge");
-  }, [fetchFirst]);
-
-  // The socket only carries the tail: ask it to keep this filter, and stop
-  // asking when the page goes away (no consumer, no traffic).
-  useEffect(() => {
-    if (phase !== "live") return;
-    live.send({
-      type: "logs.watch",
-      exclaveId: filter.exclaveId || null,
-      method: filter.method || null,
-      status: filter.status || null,
-    });
-  }, [phase, filter, live.send]);
-
-  useEffect(() => {
-    return () => {
-      live.send({ type: "logs.unwatch" });
-    };
-  }, [live.send]);
-
-  // Tail rows and the one refusal that concerns this page.
-  useEffect(() => {
-    return live.subscribe((event) => {
-      if (event.type === "logs.entry") {
-        if (!isOpLogEntry(event.entry)) return;
-        if (!matchesFilter(filterRef.current, event.entry)) return;
-        setLogs((current) => mergeEntries(current ?? [], [event.entry]));
-        return;
+  const resumeTail = useCallback(() => {
+    suppressAutoPause();
+    setPaused(false);
+    setAnnouncement("Live tail resumed.");
+    const element = feedRef.current;
+    if (element && typeof element.scrollTo === "function") {
+      try {
+        // Instant, never smooth: no animation frames means no intermediate
+        // scroll events, and prefers-reduced-motion is honored by construction.
+        element.scrollTo({ top: 0, behavior: "auto" });
+      } catch {
+        // Scrolling is a convenience; a harness without it loses nothing.
       }
-      if (event.type === "admin.error" && event.for === "logs.watch") {
-        setError(event.message);
-      }
-    });
-  }, [live.subscribe, mergeEntries]);
-
-  // Any moment off the feed is a moment rows can be missed.
-  useEffect(() => {
-    if (phase !== "live") missedWhileDown.current = true;
-  }, [phase]);
-
-  // The single read/write decision point: runs on mount, on a filter change
-  // (baseline) and on the transition back to live (baseline, healing the
-  // outage). It deliberately does not run on live → degraded: the rows on
-  // screen are still the last honest read.
-  useEffect(() => {
-    filterRef.current = filter;
-
-    const key = `${filter.exclaveId}|${filter.method}|${filter.status}`;
-    const changed = filterKeyRef.current !== key;
-    filterKeyRef.current = key;
-
-    if (changed) {
-      setLogs(null);
-      setHasMore(false);
-      setError(null);
     }
+  }, [setPaused, suppressAutoPause]);
 
-    const rejoined = phase === "live" && missedWhileDown.current;
-    if (!changed && !rejoined) return;
-    if (rejoined) missedWhileDown.current = false;
-    void fetchFirst("baseline");
-  }, [filter, phase, fetchFirst]);
+  const togglePause = useCallback(() => {
+    if (paused) {
+      // The header Resume behaves exactly like the banner Resume: flush the
+      // buffer, return to the newest rows, and suppress auto-pause during the
+      // programmatic scroll so it cannot re-trigger immediately.
+      resumeTail();
+      return;
+    }
+    setPaused(true);
+    setAnnouncement(
+      `Live tail paused. ${bufferedCount} event${bufferedCount === 1 ? "" : "s"} buffered.`,
+    );
+  }, [paused, bufferedCount, setPaused, resumeTail]);
 
-  const loadMore = useCallback(() => {
-    const current = logs;
-    const oldest = current && current.length > 0 ? current[current.length - 1]?.id : undefined;
-    if (paging || !hasMore || oldest === undefined || (current?.length ?? 0) >= MAX_ROWS) return;
+  // Scrolling deep into the feed pauses the tail automatically so rows stop
+  // jumping out from under the reader; resuming is always explicit.
+  const handleFeedScroll = useCallback(() => {
+    const element = feedRef.current;
+    if (!element || paused) return;
+    if (Date.now() < autoPauseSuppressUntil.current) return;
+    if (element.scrollTop > AUTO_PAUSE_SCROLL_PX) {
+      setPaused(true);
+      setAnnouncement("Live tail paused automatically while you scroll.");
+    }
+  }, [paused, setPaused]);
 
-    const sequence = gen.current;
-    const filter = filterRef.current;
-    setPaging(true);
+  // Keyboard: `/` search, `j`/`k` (or arrows) move the selection, Enter/Space
+  // open the inspector, Esc clears a focused search first and else closes the
+  // inspector, `p` pauses the tail, `r` refreshes. Typing in a field, the
+  // category radiogroup, and an open overlay inspector always win over the
+  // row shortcuts.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const typing =
+        target !== null &&
+        target.closest("input, textarea, select, [contenteditable='true']") !== null;
 
-    void listLogs({
-      exclaveId: filter.exclaveId || undefined,
-      method: filter.method || undefined,
-      status: filter.status || undefined,
-      before: oldest,
-      limit: PAGE_LIMIT + 1,
-    })
-      .then((rows) => {
-        // A newer first-page read superseded this page: its rows and its
-        // cursor describe a different (or refreshed) table.
-        if (sequence !== gen.current) return;
-        const valid = rows.filter(isOpLogEntry);
-        if (rows.length > 0 && valid.length === 0) {
-          setError("The log history came back malformed.");
+      if (event.key === "Escape") {
+        // A focused search with text clears first; otherwise the inspector
+        // closes. Inside the overlay the focus trap keeps the search
+        // unreachable, so Esc always closes there.
+        if (typing && target === searchRef.current && filter.q !== "") {
+          changeFilter({ q: "" });
           return;
         }
-        const page = valid.slice(0, PAGE_LIMIT);
-        setLogs((prev) => mergeEntries(prev ?? [], page));
-        setHasMore(rows.length > PAGE_LIMIT);
-      })
-      .catch((readError: unknown) => {
-        if (sequence !== gen.current) return;
-        setError(apiErrorMessage(readError, "Older entries are unavailable."));
-      })
-      .finally(() => {
-        if (sequence === gen.current) setPaging(false);
-      });
-  }, [logs, hasMore, paging, mergeEntries]);
+        if (inspectorOpen) {
+          event.preventDefault();
+          closeInspector();
+        }
+        return;
+      }
+      if (typing) return;
+      // The category radiogroup owns its arrow keys (roving selection).
+      if (target !== null && target.closest("[role='radiogroup']") !== null) return;
+      // An open overlay inspector is modal: only Esc (above) reaches the page.
+      if (inspectorOpen && !docked) return;
+      // A focused control keeps its native Enter/Space activation.
+      const onControl = target !== null && target.closest("button, a") !== null;
 
-  /**
-   * One filter change, however many fields it touches. The synchronous intent
-   * goes into the ref first: an entry of the old filter can arrive in the
-   * window between this handler and the passive-effect flush, and the content
-   * guard must already see the new intent. The table is then cleared — old
-   * rows must not stand under the new label while the read is in flight.
-   */
-  const changeFilter = useCallback((patch: Partial<LogFilter>) => {
-    filterRef.current = { ...filterRef.current, ...patch };
-    setFilter(filterRef.current);
-    setLogs(null);
-    setHasMore(false);
-    setError(null);
-  }, []);
+      switch (event.key) {
+        case "/":
+          event.preventDefault();
+          searchRef.current?.focus();
+          break;
+        case "j":
+        case "ArrowDown":
+          event.preventDefault();
+          moveSelection(1);
+          break;
+        case "k":
+        case "ArrowUp":
+          event.preventDefault();
+          moveSelection(-1);
+          break;
+        case "Enter":
+        case " ":
+          if (!onControl) {
+            event.preventDefault();
+            openSelected();
+          }
+          break;
+        case "p":
+          togglePause();
+          break;
+        case "r":
+          refresh();
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    inspectorOpen,
+    docked,
+    closeInspector,
+    filter.q,
+    changeFilter,
+    moveSelection,
+    openSelected,
+    togglePause,
+    refresh,
+  ]);
 
-  // --- Ops | Sudo tabs ------------------------------------------------------
+  const clearFilters = useCallback(() => {
+    changeFilter({ ...EMPTY_FILTER_STATE });
+  }, [changeFilter]);
 
-  // The header's Refresh belongs to the active tab. The Sudo panel hands
-  // its own refresh here on mount and takes it back (null) on unmount; the
-  // Ops side keeps its own `refresh`.
-  const sudoRefresh = useRef<(() => void) | null>(null);
-  const handleSudoRefresh = useCallback((refresh: (() => void) | null) => {
-    sudoRefresh.current = refresh;
-  }, []);
-
-  /**
-   * The detail dialog's cross-link: back to the Ops tab, filtered to the
-   * exclave the request came from. `method` stays empty so `sudo.request`,
-   * `sudo.status` and `sudo.report` all appear together, chronologically.
-   */
-  const handleViewExclaveOps = useCallback(
-    (exclaveId: string) => {
-      setTab("ops");
-      changeFilter({ exclaveId, method: "", status: "" });
+  const filterToExclave = useCallback(
+    (id: string) => {
+      changeFilter({ exclaveId: id });
     },
     [changeFilter],
   );
 
-  const opsTabRef = useRef<HTMLButtonElement | null>(null);
-  const sudoTabRef = useRef<HTMLButtonElement | null>(null);
+  const hasAnyError = feed.opsError !== null || feed.sudoError !== null;
+  const loaded = items !== null;
+  // Error without data: the banners tell the story; no empty table shell and
+  // no empty state underneath them.
+  const errorWithoutData = hasAnyError && !loaded;
+  const filtersActive = hasActiveFilters(filter);
 
-  /** Arrow keys move the selection — and the focus — between the two tabs. */
-  const handleTabKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLDivElement>) => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-      event.preventDefault();
-      const next: LogTab = tab === "ops" ? "sudo" : "ops";
-      setTab(next);
-      (next === "ops" ? opsTabRef : sudoTabRef).current?.focus();
-    },
-    [tab],
+  let empty: ReactNode = null;
+  if (!hasAnyError && loaded && shown.length === 0) {
+    empty = filtersActive ? (
+      <EmptyState
+        icon="search"
+        title="No matching activity"
+        description={
+          feed.hasMore && !feed.atCap
+            ? "No loaded event matches the current filters. Older pages may hold a match."
+            : "No loaded event matches the current filters. Server-routed filters (exclave, outcome, method) reach older history; category and search only narrow the loaded rows."
+        }
+        action={
+          <>
+            {feed.hasMore && !feed.atCap ? (
+              <Button variant="quiet" size="small" icon="chevron-down" onClick={feed.loadMore}>
+                Load older
+              </Button>
+            ) : null}
+            <Button variant="quiet" size="small" onClick={clearFilters}>
+              Clear filters
+            </Button>
+          </>
+        }
+      />
+    ) : (
+      <EmptyState
+        icon="clock"
+        title="No activity recorded yet"
+        description="When an exclave calls the gateway (secrets.*, sudo.*, update.*), the event shows up here."
+      />
+    );
+  }
+
+  const inspector = (
+    <LogInspectorDrawer
+      item={selectedItem}
+      open={inspectorOpen}
+      docked={docked}
+      exclaveName={selectedItem ? displayExclaveName(selectedItem, namesMap) : ""}
+      onClose={closeInspector}
+      onFilterExclave={filterToExclave}
+    />
   );
 
-  const shown = logs ?? [];
-
-  const columns: Column<OpLogEntry>[] = [
-    {
-      key: "time",
-      header: "Time",
-      render: (entry) => <DateCell at={entry.ts} />,
-    },
-    {
-      key: "exclave",
-      header: "Exclave",
-      render: (entry) => (
-        <IdentityCell
-          icon="terminal"
-          name={entry.exclaveName ?? "deleted exclave"}
-          id={entry.exclaveId}
-        />
-      ),
-    },
-    {
-      key: "method",
-      header: "Method",
-      render: (entry) => (
-        <>
-          <LogKindBadge method={entry.method} />
-          <span className="mono-muted">{entry.method ?? "—"}</span>
-          {entry.opId !== null ? (
-            <span className="mono-muted mono-muted--dim">#{entry.opId}</span>
-          ) : null}
-        </>
-      ),
-    },
-    {
-      key: "key",
-      header: "Key / command",
-      headerTitle: "Secret key for secrets ops; the command for sudo.request",
-      className: "col-key",
-      render: (entry) => <SecretKeyCell entry={entry} />,
-    },
-    {
-      key: "params",
-      header: "Params",
-      className: "col-params",
-      render: (entry) => paramsCell(entry),
-    },
-    {
-      key: "result",
-      header: "Result",
-      render: (entry) => (
-        <span className={`status-pill status-pill--${entry.status}`}>
-          <span className="status-dot" />
-          {entry.status}
-          {entry.errorCode ? ` · ${entry.errorCode}` : null}
-        </span>
-      ),
-    },
-  ];
+  const loadedCount = items?.length ?? 0;
+  // Single-sourced with the loadMore guard inside the hook.
+  const atCap = feed.atCap;
 
   return (
     <div className="page">
       <PageHeader
         eyebrow="Activity"
         title="Logs"
-        description="Recent ops requests and sudo elevation history from exclaves. Ops history is kept for 30 days (up to 1 GB) per exclave; secret values and command output are never stored."
-        actions={
-          <Button
-            variant="quiet"
-            size="small"
-            icon="refresh"
-            onClick={tab === "sudo" ? () => sudoRefresh.current?.() : refresh}
-            disabled={tab === "ops" && loading}
-          >
-            Refresh
-          </Button>
+        description={
+          <>
+            <span className="logs-desc--full">
+              Unified chronological ledger of secret access, sudo elevations, and gateway ops.
+              History is kept for {HISTORY_RETENTION_DAYS} days (up to {HISTORY_RETENTION_GIB} GB)
+              per exclave; secret values and command output are never stored.
+            </span>
+            <span className="logs-desc--short">
+              Secret access, sudo elevations, and gateway ops — one chronological ledger.
+            </span>
+          </>
         }
-      />
-
-      {/* Roving tabindex: only the active tab is in the tab order (arrow keys
-          move focus between tabs), and only it names a panel — an inactive
-          tab's aria-controls would dangle, the Sudo panel not even mounted. */}
-      <div className="logs-tabs" role="tablist" aria-label="Log views" onKeyDown={handleTabKeyDown}>
-        <button
-          type="button"
-          role="tab"
-          id="logs-tab-ops"
-          ref={opsTabRef}
-          aria-selected={tab === "ops"}
-          aria-controls={tab === "ops" ? "logs-panel-ops" : undefined}
-          tabIndex={tab === "ops" ? 0 : -1}
-          className="logs-tab"
-          onClick={() => setTab("ops")}
-        >
-          Ops
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="logs-tab-sudo"
-          ref={sudoTabRef}
-          aria-selected={tab === "sudo"}
-          aria-controls={tab === "sudo" ? "logs-panel-sudo" : undefined}
-          tabIndex={tab === "sudo" ? 0 : -1}
-          className="logs-tab"
-          onClick={() => setTab("sudo")}
-        >
-          Sudo
-        </button>
-      </div>
-
-      {/* Ops stays mounted while Sudo is active — hidden, not unmounted: its
-          loaded rows and its watch subscription survive the tab switch. */}
-      <div
-        role="tabpanel"
-        id="logs-panel-ops"
-        aria-labelledby="logs-tab-ops"
-        hidden={tab !== "ops"}
-      >
-        <Panel>
-          <PanelHead
-            title="Recent ops"
-            count={logs ? `${shown.length}${hasMore ? "+" : ""}` : "—"}
-            status={
+        actions={
+          <div className="logs-head__actions">
+            {paused ? (
+              <span
+                className="status-pill status-pill--warn logs-live-pill"
+                title="The live tail is paused; incoming events wait in the buffer (p resumes)"
+              >
+                <span className="status-dot" />
+                Paused{bufferedCount > 0 ? ` · ${bufferedCount} buffered` : ""}
+              </span>
+            ) : phase === "live" ? (
+              <span
+                className="status-pill status-pill--active status-pill--pulse logs-live-pill"
+                title="The live tail is connected; new events appear as they happen (p pauses)"
+              >
+                <span className="status-dot" />
+                Live
+              </span>
+            ) : (
               <PhasePill
                 phase={phase}
                 connectingTitle="Waiting for the first snapshot from the hub. Rows load over REST meanwhile."
                 offlineTitle="The live tail is down; the table keeps the last read and pages still load over REST."
               />
-            }
-            toolbar
-          >
-            <div className="logs-filters">
-              <SelectWrap
-                iconSize={14}
-                aria-label="Filter by exclave"
-                value={filter.exclaveId}
-                onChange={(event) => changeFilter({ exclaveId: event.target.value })}
-              >
-                <option value="">All exclaves</option>
-                {(exclaves ?? []).map((exclave) => (
-                  <option key={exclave.id} value={exclave.id}>
-                    {exclave.name}
-                  </option>
-                ))}
-              </SelectWrap>
-              <SelectWrap
-                iconSize={14}
-                aria-label="Filter by method"
-                value={filter.method}
-                onChange={(event) => changeFilter({ method: event.target.value })}
-              >
-                <option value="">All methods</option>
-                {OPS_METHOD_NAMES.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </SelectWrap>
-              <SelectWrap
-                iconSize={14}
-                aria-label="Filter by status"
-                value={filter.status}
-                onChange={(event) =>
-                  changeFilter({ status: event.target.value as "" | OpLogStatus })
-                }
-              >
-                <option value="">All statuses</option>
-                <option value="ok">ok</option>
-                <option value="err">err</option>
-              </SelectWrap>
+            )}
+            <Button
+              variant="quiet"
+              size="small"
+              icon={paused ? "play" : "pause"}
+              onClick={togglePause}
+              title={
+                paused
+                  ? "Flush the buffered events and resume the live tail (p)"
+                  : "Hold incoming events in a buffer instead of letting rows jump (p)"
+              }
+            >
+              {paused ? "Resume tail" : "Pause tail"}
+            </Button>
+            <Button
+              variant="quiet"
+              size="small"
+              icon="refresh"
+              onClick={refresh}
+              disabled={feed.loading && !loaded}
+              title="Re-read both history sources (r)"
+            >
+              Refresh
+            </Button>
+          </div>
+        }
+      />
+
+      {/* Pause/resume only: stream errors already announce via role="alert". */}
+      <p className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </p>
+
+      <LogsFilterBar
+        filter={filter}
+        exclaves={exclaves}
+        unknownExclaveId={unknownExclaveId}
+        counts={counts}
+        triageCount={triageCount}
+        onChange={changeFilter}
+        onClear={clearFilters}
+        searchRef={searchRef}
+      />
+
+      {conflict !== null ? (
+        <p className="logs-scope-line logs-scope-line--conflict" role="status">
+          {conflict.message}{" "}
+          <Button variant="quiet" size="small" onClick={() => changeFilter(conflict.fix)}>
+            {conflict.fixLabel}
+          </Button>
+        </p>
+      ) : null}
+      {scopeLine !== null ? <p className="logs-scope-line">{scopeLine}</p> : null}
+
+      <div className="logs-split">
+        <div className="logs-split__feed">
+          <Panel>
+            <PanelHead
+              title="Stream"
+              count={loaded ? `${shown.length}${feed.hasMore ? "+" : ""}` : "—"}
+              toolbar
+            />
+
+            {feed.opsError ? (
+              <PanelError
+                message={`Ops stream: ${feed.opsError}`}
+                onRetry={refresh}
+                stale={loaded && loadedCount > 0}
+              />
+            ) : null}
+            {feed.sudoError ? (
+              <PanelError
+                message={`Sudo stream: ${feed.sudoError}`}
+                onRetry={refresh}
+                stale={loaded && loadedCount > 0}
+              />
+            ) : null}
+
+            {errorWithoutData ? null : (
+              <LogFeed
+                items={shown}
+                loading={feed.loading && shown.length === 0 && !hasAnyError}
+                empty={empty}
+                selectedUid={selectedUid}
+                freshUids={feed.freshUids}
+                paused={paused}
+                bufferedCount={bufferedCount}
+                namesMap={namesMap}
+                feedRef={feedRef}
+                onSelect={selectItem}
+                onResume={resumeTail}
+                onScroll={handleFeedScroll}
+                onFilterExclave={filterToExclave}
+              />
+            )}
+
+            <div className="logs-foot">
+              {feed.hasMore && !atCap ? (
+                <Button
+                  variant="quiet"
+                  size="small"
+                  icon="chevron-down"
+                  loading={feed.paging}
+                  onClick={feed.loadMore}
+                >
+                  {feed.paging ? "Loading…" : "Load older"}
+                </Button>
+              ) : feed.hasMore && atCap ? (
+                <span className="logs-foot__note">
+                  Showing the latest {MAX_UNIFIED_ROWS.toLocaleString("en-US")} events. Narrow
+                  filters to inspect older history.
+                </span>
+              ) : loaded && loadedCount > 0 && !hasAnyError ? (
+                <span className="logs-foot__note">
+                  End of {HISTORY_RETENTION_DAYS}-day history.
+                </span>
+              ) : null}
+              {feed.horizonHidden > 0 ? (
+                <span className="logs-foot__note">
+                  {feed.horizonHidden} older sudo event{feed.horizonHidden === 1 ? "" : "s"} hidden
+                  behind the ops horizon — Load older to reveal.
+                </span>
+              ) : null}
+              {loaded && loadedCount > 0 ? (
+                <span className="logs-foot__count">
+                  Showing {shown.length} of {loadedCount}
+                  {feed.hasMore ? "+" : ""} loaded · cap {MAX_UNIFIED_ROWS.toLocaleString("en-US")}
+                </span>
+              ) : null}
             </div>
-          </PanelHead>
-
-          {error ? <PanelError message={error} onRetry={refresh} stale={shown.length > 0} /> : null}
-
-          <DataTable
-            tableClassName="logs-table"
-            columns={columns}
-            rows={shown}
-            rowKey={(entry) => String(entry.id)}
-            rowClassName={(entry) => {
-              const category = logCategory(entry.method);
-              return category === "secrets"
-                ? "log-row--secrets"
-                : category === "sudo"
-                  ? "log-row--sudo"
-                  : undefined;
-            }}
-            loading={loading && !logs}
-            loadingRows={5}
-            empty={
-              /* With an error the panel above already says what is wrong;
-                 claiming "no ops logged" underneath a failure would be two
-                 stories at once. */
-              !error ? (
-                <EmptyState
-                  icon="clock"
-                  title="No ops logged yet"
-                  description="When an exclave calls the gateway (secrets.* or sudo.*), the request shows up here."
-                />
-              ) : null
-            }
-          />
-
-          {hasMore && shown.length < MAX_ROWS ? (
-            <PanelPadded>
-              <Button
-                variant="quiet"
-                size="small"
-                icon="chevron-down"
-                loading={paging}
-                onClick={loadMore}
-              >
-                {paging ? "Loading…" : "Load older"}
-              </Button>
-            </PanelPadded>
-          ) : null}
-        </Panel>
-      </div>
-
-      {/* Sudo mounts lazily: nothing fetches for it until the tab is active,
-          and unmounting it takes its refresh hand-off (and its dialog) with it. */}
-      {tab === "sudo" ? (
-        <div role="tabpanel" id="logs-panel-sudo" aria-labelledby="logs-tab-sudo">
-          <SudoRequestsPanel
-            onViewExclaveOps={handleViewExclaveOps}
-            onRefreshChange={handleSudoRefresh}
-          />
+          </Panel>
         </div>
-      ) : null}
+        {docked ? inspector : null}
+      </div>
+      {docked ? null : inspector}
     </div>
-  );
-}
-
-/**
- * The compact kind badge that tells the two op families apart at a glance.
- * Non-interactive, and the text sits right next to the method name it
- * describes, so it carries no label or tooltip of its own.
- */
-function LogKindBadge({ method }: { method: string | null }) {
-  const category = logCategory(method);
-  if (category === "secrets") {
-    return (
-      <span className="log-kind log-kind--secrets">
-        <Icon name="key" size={11} />
-        Secret
-      </span>
-    );
-  }
-  if (category === "sudo") {
-    return (
-      <span className="log-kind log-kind--sudo">
-        <Icon name="shield" size={11} />
-        Sudo
-      </span>
-    );
-  }
-  return null;
-}
-
-/**
- * What the op asked for, as its own badge: the secret key for `secrets.*`
- * ops, the command for `sudo.request`. `secrets.get` and `secrets.inject`
- * send `{ key, ... }` in params; `secrets.list` carries no key at all;
- * `sudo.status`/`sudo.report` carry no command.
- */
-function SecretKeyCell({ entry }: { entry: OpLogEntry }) {
-  if (entry.method === "sudo.request") {
-    const command = commandOf(entry);
-    if (command === null) return <span className="mono-muted">—</span>;
-    return (
-      <TokenBadge icon="shield" title={`sudo.request command "${command}"`}>
-        {command}
-      </TokenBadge>
-    );
-  }
-  const secretKey = secretKeyOf(entry);
-  if (secretKey === null) return <span className="mono-muted">—</span>;
-  return (
-    <TokenBadge icon="key" title={`Secret key "${secretKey}"`}>
-      {secretKey}
-    </TokenBadge>
-  );
-}
-
-/**
- * The `key` field of an op's params, or `null` when the params carry none.
- * `params` is stored text and a clipped payload may not parse, so a failed
- * parse falls back to a regex for a *complete* `"key": "…"` pair — the clip
- * only ever cuts the tail, and a key cut mid-string is not a key worth
- * claiming.
- */
-function secretKeyOf(entry: OpLogEntry): string | null {
-  const text = entry.params;
-  if (!text) return null;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (parsed !== null && typeof parsed === "object") {
-      const key = (parsed as Record<string, unknown>).key;
-      return typeof key === "string" && key !== "" ? key : null;
-    }
-    return null;
-  } catch {
-    const match = /"key"\s*:\s*"([^"\\]*)"/.exec(text);
-    return match?.[1] ? match[1] : null;
-  }
-}
-
-/**
- * The `command` field of an op's params, or `null` when the params carry
- * none. Same parsing discipline as `secretKeyOf`: JSON first, and a clipped
- * payload falls back to a regex for a *complete* `"command": "…"` pair — a
- * command cut mid-string is not a command worth claiming.
- */
-function commandOf(entry: OpLogEntry): string | null {
-  const text = entry.params;
-  if (!text) return null;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (parsed !== null && typeof parsed === "object") {
-      const command = (parsed as Record<string, unknown>).command;
-      return typeof command === "string" && command !== "" ? command : null;
-    }
-    return null;
-  } catch {
-    const match = /"command"\s*:\s*"([^"\\]*)"/.exec(text);
-    return match?.[1] ? match[1] : null;
-  }
-}
-
-function paramsCell(entry: OpLogEntry) {
-  const text = entry.params;
-  if (!text) return <span className="mono-muted">—</span>;
-
-  // Pretty-printed when the stored text parses; the summary stays one
-  // compact line. A clipped payload is stored verbatim and may not be valid
-  // JSON, so the parse failure keeps both forms as-is.
-  let summary = text;
-  let body = text;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    summary = JSON.stringify(parsed) ?? text;
-    body = JSON.stringify(parsed, null, 2) ?? text;
-  } catch {
-    // Stored text, not re-parsed: a clipped payload may not be valid JSON.
-  }
-
-  const clipped = summary.length > 90 ? `${summary.slice(0, 90)}…` : summary;
-  return (
-    <details className="params-cell">
-      <summary className="mono-muted" title={text}>
-        {clipped}
-      </summary>
-      {entry.paramsTruncated ? (
-        <p className="params-cell__note">The gateway cut this payload to 4 KiB.</p>
-      ) : null}
-      <pre>{body}</pre>
-    </details>
   );
 }

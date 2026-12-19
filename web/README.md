@@ -8,13 +8,13 @@ server of its own.
 
 The shell routes (`src/shared/routes.ts`) are:
 
-| Route       | Page     | What it does                                                                                                                                                              |
-| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/login`    | Login    | pairing-code sign-in                                                                                                                                                      |
-| `/exclaves` | Exclaves | list, build, download, revoke; the detail dialog shows session history (`GET /api/exclaves/:id/sessions`), live presence and the **sudo gate section**; stat cards on top |
-| `/secrets`  | Secrets  | vault inventory: create/edit/delete secrets, `plain` / `inject` / `rest` modes, bindings to sources; stat cards on top                                                    |
-| `/sources`  | Sources  | external secret sources: kinds, create/edit, probe, sync                                                                                                                  |
-| `/logs`     | Logs     | `Ops \| Sudo` tabs: ops log with filters (`exclaveId`, `method`, `status`) and the sudo request history, live tail over `/ws/admin`                                       |
+| Route       | Page     | What it does                                                                                                                                                                                                                              |
+| ----------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/login`    | Login    | pairing-code sign-in                                                                                                                                                                                                                      |
+| `/exclaves` | Exclaves | list, build, download, revoke; the detail dialog shows session history (`GET /api/exclaves/:id/sessions`), live presence and the **sudo gate section**; stat cards on top                                                                 |
+| `/secrets`  | Secrets  | vault inventory: create/edit/delete secrets, `plain` / `inject` / `rest` modes, bindings to sources; stat cards on top                                                                                                                    |
+| `/sources`  | Sources  | external secret sources: kinds, create/edit, probe, sync                                                                                                                                                                                  |
+| `/logs`     | Logs     | the unified **flight recorder**: one chronological, filterable, live-updating ledger over ops log + sudo request history (lifecycle RPCs fold into one row per request), with an inspector drawer, pause buffer and deep-linkable filters |
 
 Aggregate stats and the session list are also exposed as admin REST
 (`GET /api/stats`, `GET /api/sessions` — see below and `server/README.md`).
@@ -145,15 +145,30 @@ Two surfaces, both driven by the admin REST/WS above (server side:
   installed (bootstrap) is allowed — grants stay fail-closed until the posture
   arrives; non-Linux targets and revoked exclaves get an explicit caption
   instead of a dead toggle. Live `exclave.updated` events keep the section in sync.
-- **The history** — the `Sudo` tab of `/logs`: every `sudo_requests` row via
-  `GET /api/sudo/requests` (newest first, filters by exclave and status,
-  «Load older» over the opaque cursor, a 2 000-row ceiling in the browser).
-  The list carries only `argsCount` + `argsPreview` (F63); opening a row
+- **The history** — `/logs` is one unified chronological feed over both
+  sources: `GET /api/logs` (ops) and `GET /api/sudo/requests` (sudo
+  lifecycle), merged client-side newest-first with a 2 000-row ceiling.
+  Sudo lifecycle RPCs (`sudo.request`/`sudo.status`/`sudo.report`) fold into
+  the single rich row their `sudo_requests` record owns (positive claim by
+  `requestId`, or exclave + command within ±2 s for a keyless request);
+  failed `sudo.request` ops and `sudo.execdDownloadToken` always stay
+  visible. Filters: category pills and instant search refine the loaded rows
+  in place; exclave, method and the outcome routing (pending/denied/revoked/
+  expired skip ops and query sudo `status`; ok/err route ops `status`) ride
+  the REST reads and the `logs.watch` frame. «Load older» pages both sources
+  from their own cursors (200/page); while the ops source still has older
+  pages, sudo rows older than the ops horizon are hidden and counted. The
+  list carries only `argsCount` + `argsPreview` (F63); the inspector drawer
   fetches the full record — including the complete `args` argv — with
-  `GET /api/sudo/requests?requestId=<id>`. Silent first-page refreshes ride the
-  minimal `sudo.resolved {id, status}` admin nudge. The panel mounts lazily;
-  the Ops tab stays mounted underneath, so its loaded rows and live tail
-  survive the switch.
+  `GET /api/sudo/requests?requestId=<id>` (skipped when the row has no args).
+  Live tail: `logs.entry` rows append in place; `sudo.resolved` nudges and
+  live `sudo.request`/`sudo.report` ops trigger a debounced silent sudo
+  re-read so a row mutates in place. **Known server limitation:** the hub
+  broadcasts `sudo.resolved` only on approval (grant mint) — denials,
+  revocations and expiries of a pending row reach the console on the next
+  nudge or manual Refresh. Pausing the tail (button, `p`, or scrolling past
+  ~120px) buffers unique events with an exact count; filters and the
+  inspection deep-link live in the URL (`/logs?family=sudo&inspect=sudo:…`).
 
 ## Build & deploy
 

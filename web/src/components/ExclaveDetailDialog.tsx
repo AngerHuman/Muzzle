@@ -15,7 +15,7 @@ import {
 } from "../shared/types";
 import { Button } from "./Button";
 import { SudoGateSection } from "./SudoGateSection";
-import { DialogShell } from "./Ui";
+import { DialogShell, MetaItem } from "./Ui";
 import { UpdateBadge } from "./UpdateBadge";
 
 interface Props {
@@ -53,15 +53,6 @@ function upsertSession(
   return [session, ...rest]
     .sort((a, b) => Date.parse(b.connectedAt) - Date.parse(a.connectedAt))
     .slice(0, SESSION_CAP);
-}
-
-function MetaItem({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="detail-meta__item">
-      <span className="detail-meta__label">{label}</span>
-      <span className="detail-meta__value">{children}</span>
-    </div>
-  );
 }
 
 /**

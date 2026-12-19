@@ -5,6 +5,8 @@ import type {
   ExclaveSession,
   ExclaveSudoState,
   OpLogEntry,
+  SudoRequestListItem,
+  SudoRequestRecord,
 } from "../src/shared/types";
 
 /**
@@ -102,6 +104,51 @@ export function sudoState(overrides: Partial<ExclaveSudoState> = {}): ExclaveSud
 /** A fetch Response carrying a JSON body. */
 export function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
+}
+
+/**
+ * A complete approved-and-reported sudo record; a test overrides only the
+ * fields it cares about. Shared by the logs page, model and inspector tests
+ * so the fixture cannot drift between them. A record is also a valid list
+ * row (`SudoRequestRecord extends SudoRequestListItem`).
+ */
+export function sudoRequest(overrides: Partial<SudoRequestRecord> = {}): SudoRequestRecord {
+  return {
+    id: "sreq_01",
+    exclaveId: "ex_1",
+    sessionId: "sess-1",
+    hostId: "host-prod-01",
+    callerUid: 1000,
+    profile: "default",
+    command: "systemctl",
+    execPath: "/usr/bin/systemctl",
+    binarySha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    argsCount: 2,
+    argsPreview: "restart nginx",
+    args: ["restart", "nginx"],
+    cwd: "/srv/app",
+    reason: "Reload nginx after cert update",
+    status: "approved",
+    timeoutMs: 30_000,
+    jti: "jti_01",
+    grantExpiresAt: "2026-12-12T10:00:30.000Z",
+    exitCode: 0,
+    signal: null,
+    durationMs: 84,
+    stdoutBytes: 64,
+    stderrBytes: 0,
+    truncated: false,
+    outputSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    createdAt: "2026-12-12T09:59:00.000Z",
+    reportedAt: "2026-12-12T09:59:00.084Z",
+    ...overrides,
+  };
+}
+
+/** Newest first: `createdAt DESC, id DESC` — the order the sudo API pages in. */
+export function byNewestSudo(a: SudoRequestListItem, b: SudoRequestListItem): number {
+  const byTime = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  return byTime !== 0 ? byTime : b.id.localeCompare(a.id);
 }
 
 /** Flushes timers and effects so fetch callbacks and renders settle. */
