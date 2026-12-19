@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.4.1](https://github.com/AngerHuman/Muzzle/compare/v0.4.0...v0.4.1) (2026-12-19)
+
+
+### Features
+
+* **logs:** unify Ops and Sudo into one activity feed ([3bc33b0](https://github.com/AngerHuman/Muzzle/commit/3bc33b05d6b8618ce2d140ebcf89df6d411a06ed))
+* **logs:** unify Ops and Sudo into one activity feed ([6398372](https://github.com/AngerHuman/Muzzle/commit/639837202beffa6db19cb925b749dbd8fb8ba136))
+
 ## [0.4.0](https://github.com/AngerHuman/Muzzle/compare/v0.3.2...v0.4.0) (2026-12-19)
 
 
