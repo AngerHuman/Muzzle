@@ -71,12 +71,12 @@ against the release's `sha256sums.txt`, caches it under `<artifactDir>/execd`,
 and serves it at `GET /api/execd/download` — the token rides **only** the
 `Authorization: Bearer` header, never a URL query — with the `x-execd-sha256`
 header. Tokens are single-use, expire after 10 minutes, and stop working the
-moment the exclave is revoked or its gate is disabled. `download-token.version`
-is the execd's own SemVer (the release tag), and `GET /api/execd/latest`
+moment the exclave is revoked or its gate is disabled. The mint result's
+`version` is the execd's own SemVer (the release tag), and `GET /api/execd/latest`
 exposes it to the console for the soft "update available" badge. Creating a
 release: tag `execd-vX.Y.Z` matching `clients/execd/version.txt` — see
-`docs/versioning.md`. The admin-only `POST /api/execd/download-token` REST route
-still exists for compatibility, but the Console no longer uses it.
+`docs/versioning.md`. There is no admin mint route: the mTLS op is the only
+way a download token comes into existence.
 
 Re-running is idempotent and additive: the same exclave/uid changes nothing, and
 a second exclave appends to `host.json` (keeping `hostId`). Service reload vs.

@@ -259,7 +259,8 @@ function HostSetupBlock({ posture, defaultOpen }: HostSetupProps): ReactElement 
 
 /**
  * The sudo gate section: posture badge, the allow-sudo switch, Revoke & Kill,
- * and the one-command host setup with a minted download token.
+ * and the one-command host setup (secret-free — the installer mints its own
+ * download token over mTLS on the host).
  *
  * Pure view — every side effect goes through `deps`, so the tests render this
  * directly with fakes and no provider. All mutations are server-confirmed:

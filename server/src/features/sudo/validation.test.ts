@@ -5,7 +5,6 @@ import {
   encodeCursor,
   parseBeforeCursor,
   parseRequestsQuery,
-  validateExecdDownloadTokenBody,
   validatePolicyPatch,
   validateRevokeBody,
   validateSudoExecdDownloadTokenParams,
@@ -521,17 +520,5 @@ describe("validateSudoExecdDownloadTokenParams", () => {
     );
     expectSudoError(() => validateSudoExecdDownloadTokenParams({ target: 42 }), "target");
     expectSudoError(() => validateSudoExecdDownloadTokenParams(null), "params");
-  });
-});
-
-describe("validateExecdDownloadTokenBody", () => {
-  test("requires one known build target", () => {
-    expect(validateExecdDownloadTokenBody({ target: "bun-linux-x64" })).toEqual({
-      target: "bun-linux-x64",
-    });
-    expectSudoError(() => validateExecdDownloadTokenBody({}), "target");
-    expectSudoError(() => validateExecdDownloadTokenBody({ target: "" }), "target");
-    expectSudoError(() => validateExecdDownloadTokenBody({ target: "sparc-solaris" }), "target");
-    expectSudoError(() => validateExecdDownloadTokenBody(null), "params");
   });
 });

@@ -11,7 +11,7 @@ import { errorJson, json } from "../../core/http/response";
 import { decodeParam, type Router } from "../../core/http/router";
 import { type Auth, requireAdmin } from "../auth";
 import type { PresenceSource } from "../exclaves";
-import { type ExecdDistribution, type ExecdDownloadTokenResponse } from "./execd-dist";
+import { type ExecdDistribution } from "./execd-dist";
 import {
   getSudoRequestById,
   getSudoRotationStatus,
@@ -25,7 +25,6 @@ import { SudoError, type SudoServiceDeps } from "./types";
 import {
   encodeCursor,
   parseRequestsQuery,
-  validateExecdDownloadTokenBody,
   validatePolicyPatch,
   validateRevokeBody,
 } from "./validation";
@@ -33,9 +32,11 @@ import {
 /**
  * The sudo gate's REST surface: the operator mutations (policy patch, revoke),
  * the read surfaces (audit history, signing keys, rotation status) and the
- * execd distribution pair (`POST /api/execd/download-token` admin-only,
- * `GET /api/execd/download` Bearer-token-only — the token is the credential,
- * and it never travels in a URL).
+ * execd distribution reads (`GET /api/execd/latest` for the console's update
+ * badge, `GET /api/execd/download` Bearer-token-only — the token is the
+ * credential, and it never travels in a URL). The installer mints its
+ * download token over the exclave mTLS channel (`sudo.execdDownloadToken`),
+ * so no admin mint route exists.
  * Every session route is admin-only (`requireAdmin`), and the mutations ride
  * the existing cross-site Origin guard in `MuzzleApp` — the routes themselves
  * add no transport of their own; pushes leave through the service's event port.
@@ -157,28 +158,18 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
     },
   });
 
-  // Execd distribution. The admin token mint stays for compatibility; the
-  // installer mints its own token over the exclave mTLS channel
-  // (`sudo.execdDownloadToken`), so the download itself is authenticated by
-  // the single-use Bearer token alone — the fetching host runs with no admin
-  // cookie. `GET /api/execd/latest` is the additive read for the console's
-  // "update available" badge: the newest public `execd-v*` release.
+  // Execd distribution. The installer mints its download token over the
+  // exclave mTLS channel (`sudo.execdDownloadToken`), so the download itself
+  // is authenticated by the single-use Bearer token alone — the fetching host
+  // runs with no admin cookie. `GET /api/execd/latest` is the additive read
+  // for the console's "update available" badge: the newest public `execd-v*`
+  // release.
   router.add("/api/execd/latest", {
     GET: async (req, ctx) =>
       withSudoErrors(async () => {
         await requireAdmin(req, deps.auth, ctx.ip);
         const latest: ExecdLatestResponse = await deps.execdDist.latestRelease();
         return json(latest);
-      }),
-  });
-
-  router.add("/api/execd/download-token", {
-    POST: (req, ctx) =>
-      withSudoErrors(async () => {
-        await requireAdmin(req, deps.auth, ctx.ip);
-        const { target } = validateExecdDownloadTokenBody(await readJsonObject(req));
-        const token: ExecdDownloadTokenResponse = await deps.execdDist.mintDownloadToken(target);
-        return json(token);
       }),
   });
 

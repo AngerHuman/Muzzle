@@ -155,13 +155,13 @@ wire contract evolves in lockstep with the binary, `probe.version` and
 `muzzle-execd --version` carry the execd's own SemVer, and version skew is the
 operator's call (upgrade the host), not a client-side gate.
 
-| Consumer                                    | How it gets the execd version                                                                                   |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `clients/execd/build.sh`                    | reads `clients/execd/version.txt`, exports `MUZZLE_EXECD_VERSION`, `--env=` inlines it into the compiled binary |
-| `muzzle-execd --version`                    | prints the embedded SemVer — exactly one line                                                                   |
-| `probe` result / posture `executor.version` | the same embedded SemVer                                                                                        |
-| Hub (`server/`)                             | resolves the latest public `execd-v*` release; `download-token.version` is that release's version               |
-| Console                                     | `GET /api/execd/latest`; soft "update available" badge against the attested version                             |
+| Consumer                                    | How it gets the execd version                                                                                                  |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `clients/execd/build.sh`                    | reads `clients/execd/version.txt`, exports `MUZZLE_EXECD_VERSION`, `--env=` inlines it into the compiled binary                |
+| `muzzle-execd --version`                    | prints the embedded SemVer — exactly one line                                                                                  |
+| `probe` result / posture `executor.version` | the same embedded SemVer                                                                                                       |
+| Hub (`server/`)                             | resolves the latest public `execd-v*` release; the `sudo.execdDownloadToken` mint result's `version` is that release's version |
+| Console                                     | `GET /api/execd/latest`; soft "update available" badge against the attested version                                            |
 
 ## execd releases: `execd-v*` tags and public GitHub Releases
 

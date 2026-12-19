@@ -510,7 +510,7 @@ describe("sudo.execdDownloadToken op", () => {
   /** A stub distribution wired into the deps under test. */
   function stubDist(): ExecdDistribution {
     return {
-      async mintDownloadToken(target: string) {
+      async mintDownloadToken(target: string, _opts: { exclaveId: string }) {
         return {
           token: "exd_stub",
           target,

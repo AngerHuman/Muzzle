@@ -1239,11 +1239,11 @@ describe("handleSudoExecdDownloadToken", () => {
   /** A stub distribution: records the mint calls, answers a fixed payload. */
   function stubDist(
     overrides: { mintError?: Error; payload?: Partial<ExecdDownloadTokenResponse> } = {},
-  ): { dist: ExecdDistribution; calls: Array<{ target: string; exclaveId: string | null }> } {
-    const calls: Array<{ target: string; exclaveId: string | null }> = [];
+  ): { dist: ExecdDistribution; calls: Array<{ target: string; exclaveId: string }> } {
+    const calls: Array<{ target: string; exclaveId: string }> = [];
     const dist = {
-      async mintDownloadToken(target: string, opts: { exclaveId?: string | null } = {}) {
-        calls.push({ target, exclaveId: opts.exclaveId ?? null });
+      async mintDownloadToken(target: string, opts: { exclaveId: string }) {
+        calls.push({ target, exclaveId: opts.exclaveId });
         if (overrides.mintError !== undefined) throw overrides.mintError;
         return {
           token: "exd_stub",

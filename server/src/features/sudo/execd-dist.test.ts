@@ -81,6 +81,9 @@ function fixture(github: FakeGithub, overrides: Partial<ExecdDistributionDeps> =
   const dist = new ExecdDistribution({
     config,
     fetchFn: github.fetch,
+    // Every token is exclave-bound now; the default gate answer is "allowed"
+    // unless a test overrides it.
+    isExclaveAllowed: () => true,
     ...overrides,
   });
   return { root, config, dist };
@@ -119,7 +122,12 @@ describe("ExecdDistribution: latest execd-v* release", () => {
       execdGithubRepo: "AngerHuman/Muzzle",
       execdGithubApiBase: "https://api.test",
     } as unknown as ServerConfig;
-    const dist = new ExecdDistribution({ config, fetchFn: flaky, now: () => now });
+    const dist = new ExecdDistribution({
+      config,
+      fetchFn: flaky,
+      now: () => now,
+      isExclaveAllowed: () => true,
+    });
 
     await dist.latestRelease();
     await dist.latestRelease();
@@ -131,7 +139,12 @@ describe("ExecdDistribution: latest execd-v* release", () => {
     expect(await dist.latestRelease()).toEqual({ version: "2.1.0", tag: "execd-v2.1.0" });
 
     // A cold instance with a failing fetch and no cache answers 502.
-    const cold = new ExecdDistribution({ config, fetchFn: flaky, now: () => now });
+    const cold = new ExecdDistribution({
+      config,
+      fetchFn: flaky,
+      now: () => now,
+      isExclaveAllowed: () => true,
+    });
     await expect(cold.latestRelease()).rejects.toBeInstanceOf(HttpError);
   });
 
@@ -219,9 +232,10 @@ describe("ExecdDistribution: download tokens", () => {
     let now = 5_000_000;
     const { dist } = fixture(github, { now: () => now });
 
-    const minted = await dist.mintDownloadToken("bun-linux-x64");
+    const minted = await dist.mintDownloadToken("bun-linux-x64", { exclaveId: "ex_1" });
     expect(minted.version).toBe("2.1.0");
     expect(minted.sha256).toBe(BINARY_SHA);
+    expect(minted.token).toMatch(/^exd_[0-9a-f]{64}$/);
     // Token-free URL: the token rides only the Authorization header.
     expect(minted.url).toBe("/api/execd/download");
     expect(minted.url).not.toContain("token=");
@@ -235,7 +249,7 @@ describe("ExecdDistribution: download tokens", () => {
     expect(dist.validateDownloadToken(minted.token)).toBe(false);
 
     // A fresh token expires after the TTL.
-    const second = await dist.mintDownloadToken("bun-linux-x64");
+    const second = await dist.mintDownloadToken("bun-linux-x64", { exclaveId: "ex_1" });
     now += 10 * 60 * 1000 + 1;
     expect(dist.consumeDownloadToken(second.token)).toBeNull();
   });
@@ -257,25 +271,12 @@ describe("ExecdDistribution: download tokens", () => {
     expect(dist.consumeDownloadToken(second.token)).toBeNull();
   });
 
-  test("an unbound (admin-minted) token is not re-checked against the exclave gate", async () => {
-    const github = fakeGithub();
-    const { dist } = fixture(github, {
-      isExclaveAllowed: () => {
-        throw new Error("must not be asked for an unbound token");
-      },
-    });
-
-    const minted = await dist.mintDownloadToken("bun-linux-x64");
-    expect(dist.validateDownloadToken(minted.token)).toBe(true);
-    expect(dist.consumeDownloadToken(minted.token)?.sha256).toBe(BINARY_SHA);
-  });
-
   test("an unknown target is a 400 before any fetch", async () => {
     const github = fakeGithub();
     const { dist } = fixture(github);
     let caught: unknown;
     try {
-      await dist.mintDownloadToken("sparc-solaris");
+      await dist.mintDownloadToken("sparc-solaris", { exclaveId: "ex_1" });
     } catch (error) {
       caught = error;
     }

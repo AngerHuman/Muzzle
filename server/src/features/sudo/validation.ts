@@ -296,13 +296,6 @@ class SudoExecdDownloadTokenParamsDto extends Validator {
   target?: string;
 }
 
-/** The admin `POST /api/execd/download-token` body: one required build target. */
-class ExecdDownloadTokenBodyDto extends Validator {
-  @IsIn(BUILD_TARGETS, TARGET_MESSAGE)
-  @IsString(TARGET_MESSAGE)
-  target: string;
-}
-
 // --- public API ---------------------------------------------------------------------
 
 /**
@@ -364,11 +357,6 @@ export function validateSudoExecdDownloadTokenParams(
   params: unknown,
 ): SudoExecdDownloadTokenParams {
   return parseSudoDto(SudoExecdDownloadTokenParamsDto, params);
-}
-
-/** Validates the admin `POST /api/execd/download-token` body. */
-export function validateExecdDownloadTokenBody(body: unknown): { target: string } {
-  return parseSudoDto(ExecdDownloadTokenBodyDto, body);
 }
 
 const BEFORE_CURSOR_MESSAGE =
