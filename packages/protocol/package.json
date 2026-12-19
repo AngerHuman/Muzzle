@@ -9,6 +9,7 @@
     "./vocabulary": "./src/vocabulary.ts",
     "./admin": "./src/admin.ts",
     "./sudo": "./src/sudo.ts",
+    "./secrets": "./src/secrets.ts",
     "./execd": "./src/execd.ts",
     "./daemon-unit": "./src/daemon-unit.ts",
     "./host-state": "./src/host-state.ts",

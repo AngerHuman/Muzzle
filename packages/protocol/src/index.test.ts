@@ -28,4 +28,21 @@ describe("@muzzle/protocol barrel", () => {
     expect("FRAME_WELCOME" in protocol).toBe(false);
     expect("WIRE_FRAME_CAP" in protocol).toBe(false);
   });
+
+  test("re-exports the secrets.list wire contract", () => {
+    // Type-level contract (checked by typecheck): the canonical summary shapes
+    // compile against the barrel, markers included.
+    const summary: protocol.SecretSummary = {
+      key: "k",
+      modes: { plain: true, inject: false, rest: false },
+      type: "login",
+      fields: { username: protocol.FIELD_PRESENT, password: protocol.FIELD_EMPTY },
+      uris: [{ uri: "https://host.test/path", match: "host" }],
+      note: "host annotation",
+    };
+    const list: protocol.SecretSummaryList = { secrets: [summary], total: 1, truncated: false };
+    const marker: protocol.FieldMarker = protocol.FIELD_PRESENT;
+    expect(list.secrets[0]?.fields?.username).toBe(marker);
+    expect(protocol.FIELD_MARKERS).toContain(protocol.FIELD_EMPTY);
+  });
 });
