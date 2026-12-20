@@ -131,8 +131,8 @@ describe("rotation gate: /api/exclaves/rotation-status", () => {
         algorithm: "ml-dsa-65",
       });
       const built = await ctx.buildMockExclave("pins-gate");
-      // A "new generation" binary embedding BOTH certificates: the v2 ATTEST
-      // carries their fingerprints as pins (the v1 client sent a `pins` frame).
+      // A "new generation" binary embedding BOTH certificates: the ATTEST
+      // carries their fingerprints as pins.
       const { connection } = await openExclave(ctx, built.credentials, {
         pins: [fingerprintOfPem(certA), fingerprintOfPem(certB.certPem)],
       });

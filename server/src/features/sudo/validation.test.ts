@@ -330,7 +330,7 @@ describe("validateSudoReportParams", () => {
 });
 
 describe("validatePolicyPatch", () => {
-  test("every field is optional; the v1 gate answers named for approve/lease", () => {
+  test("every field is optional; the policy gate answers named for approve/lease", () => {
     expect(validatePolicyPatch({})).toEqual({});
     expect(validatePolicyPatch({ enabled: false })).toEqual({ enabled: false });
     expect(validatePolicyPatch({ enabled: true, policy: "always" })).toEqual({
@@ -341,7 +341,7 @@ describe("validatePolicyPatch", () => {
     expectSudoError(
       () => validatePolicyPatch({ policy: "approve" }),
       "policy_not_supported",
-      /Only policy 'always' is enabled in v1/,
+      /Only policy 'always' is enabled/,
     );
     expectSudoError(() => validatePolicyPatch({ policy: "lease" }), "policy_not_supported");
     expectSudoError(() => validatePolicyPatch({ policy: "zombie" }), "policy");

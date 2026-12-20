@@ -238,7 +238,7 @@ describe("resolveAgentUser", () => {
 });
 
 /**
- * The shapes sudoers accepts and the v1 gate used to miss. Each test drives the
+ * The shapes sudoers accepts and the gate used to miss. Each test drives the
  * real validator against a fixture, so a "not refused" assertion proves the
  * parser did not invent a grant either.
  */

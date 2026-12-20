@@ -278,7 +278,7 @@ export class TcpApi extends Api implements UpdateTransport {
     // Encode once here: the wire bytes prove the op is schema-valid before it
     // ever reaches the tunnel (the tunnel re-encodes on send), and the frame
     // size is measured from them so an oversized op is denied with the
-    // advertised limit — exactly the v1 client's message.
+    // advertised limit.
     let encoded: Uint8Array;
     try {
       encoded = encodeWireMessage(op);

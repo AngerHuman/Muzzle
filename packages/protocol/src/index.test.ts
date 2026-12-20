@@ -22,7 +22,7 @@ describe("@muzzle/protocol barrel", () => {
     expect(protocol.OPS_METHOD_NAMES).toContain("sudo.request");
   });
 
-  test("the v1 frame module is gone: the exclave channel is v2 now", () => {
+  test("the legacy frame module is gone: the exclave channel uses the tunnel wire", () => {
     expect("encodeFrame" in protocol).toBe(false);
     expect("FrameParser" in protocol).toBe(false);
     expect("FRAME_WELCOME" in protocol).toBe(false);

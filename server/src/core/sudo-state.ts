@@ -33,7 +33,7 @@ export interface ExclaveSudoColumns {
 
 /**
  * The one decoder of the `exclaves` sudo columns. Nothing throws: an unknown
- * policy falls back to `always` (the v1 default), `enabled` accepts the DB
+ * policy falls back to `always` (the default), `enabled` accepts the DB
  * `1` or a boolean, and an absent or malformed posture reads as `null` —
  * the fail-closed shape of "no sudo yet". The posture carries the agent uid
  * (`agentUid`) the allow-all gate's setup command is prefilled with; the

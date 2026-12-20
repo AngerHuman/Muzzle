@@ -12,8 +12,6 @@ import {
   type AdminNotifications,
   type AdmitDecision,
   type ExclaveConnection,
-  type ExclaveOpsHandler,
-  type ExclaveTransportEvents,
   isExclaveConnection,
 } from "./ports";
 import { Presence } from "./presence";
@@ -31,7 +29,7 @@ import type { CloseReason } from "./types";
  * lifecycle, admin bus, heartbeat); this file is composition and the thin
  * delegation that keeps the domain's public surface unchanged.
  */
-export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotifications {
+export class Hub implements PresenceSource, AdminNotifications {
   private readonly slots = new SlotRegistry();
   private readonly presence: Presence;
   private readonly adminBus: AdminBus;
@@ -41,18 +39,10 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
   constructor(
     private readonly db: Database,
     config: ServerConfig,
-    ops?: ExclaveOpsHandler,
   ) {
     this.presence = new Presence(db, this.slots);
     this.adminBus = new AdminBus(db, this.presence);
-    this.lifecycle = new SessionLifecycle(
-      db,
-      config,
-      this.slots,
-      this.presence,
-      this.adminBus,
-      ops,
-    );
+    this.lifecycle = new SessionLifecycle(db, config, this.slots, this.presence, this.adminBus);
     this.heartbeatLoop = new Heartbeat(config, this.slots, this.adminBus);
   }
 
@@ -115,14 +105,6 @@ export class Hub implements PresenceSource, ExclaveTransportEvents, AdminNotific
 
   admit(conn: ExclaveConnection): AdmitDecision {
     return this.lifecycle.admit(conn);
-  }
-
-  message(conn: ExclaveConnection, payload: Record<string, unknown>): void {
-    this.lifecycle.message(conn, payload);
-  }
-
-  oversize(conn: ExclaveConnection, bytes: number): void {
-    this.lifecycle.oversize(conn, bytes);
   }
 
   /** Any sign of life keeps the slot (and its session row) fresh. */

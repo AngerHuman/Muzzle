@@ -226,7 +226,7 @@ class MuzzleApp {
     if (url.pathname === "/ws/admin") {
       return runWithRequestContext(requestId, () => this.deps.adminTransport.upgrade(req, server));
     }
-    // Exclave channels moved to the dedicated mTLS TCP port (muzzle-tcp-v1).
+    // Exclave channels moved to the dedicated mTLS TCP port (muzzle-tcp-v2).
     if (url.pathname === "/ws/exclave") {
       return runWithRequestContext(requestId, () =>
         errorJson("Exclave channels use the dedicated TCP port, not WebSocket.", 400),
@@ -272,7 +272,7 @@ function requireBunVersion(): void {
   const ok = major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 5)));
   if (!ok) {
     throw new Error(
-      `Muzzle requires Bun >= 1.4.5 for the exclave mTLS TCP channel (muzzle-tcp-v1); running ${Bun.version}.`,
+      `Muzzle requires Bun >= 1.4.5 for the exclave mTLS TCP channel (muzzle-tcp-v2); running ${Bun.version}.`,
     );
   }
 }
@@ -371,7 +371,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // the exclave, so `update.fetch` needs no id and cannot reach another one.
   const updateOps = createExclaveUpdateOpsHandler(db, config);
   const ops = composeExclaveOps([vaultOps, sudoOps, updateOps], config);
-  hub = new Hub(db, config, ops);
+  hub = new Hub(db, config);
   exclaveTransport = new ExclaveTcpTransport({
     auth,
     db,

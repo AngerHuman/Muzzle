@@ -239,7 +239,7 @@ export interface SecretListQuery {
 const LIST_ENVELOPE_HEADROOM_BYTES = 1024;
 
 /**
- * Value-free listing for Ops v1. `truncated` is honest and covers both
+ * Value-free listing for ops. `truncated` is honest and covers both
  * directions: more rows beyond this page (count or byte budget), not just
  * whether this query happened to fill the page.
  */

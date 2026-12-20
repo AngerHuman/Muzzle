@@ -490,7 +490,7 @@ bun run verify          # check → typecheck → coverage → bench → e2e
   `packages/protocol/src`, and `packages/validator/src` must have an `SF` entry
   in `lcov.info` (excluding `clients/basic/src/index.ts` and
   `packages/validator/src/types.ts`). Percentages are advisory.
-- **Contract matrix** (`server/test/contract.test.ts` + `contract/ops-v1.json`):
+- **Contract matrix** (`server/test/contract.test.ts` + `contract/ops.json`):
   every advertised method has a vector and every error code is covered or
   marked `DEDICATED`.
 - **Bench** (`scripts/contract-bench.ts`) runs 30 black-box HTTP/WS checks.
@@ -510,5 +510,5 @@ bun run verify          # check → typecheck → coverage → bench → e2e
   escape; the build script is trusted (credentials are stripped, no sandbox);
   artifacts download whole without Range support; `API_PORT=0` from env is
   invalid (`8081`), ephemeral ports are programmatic only (tests).
-- **Historical:** the v1 wire was removed; the live contract is
+- **Historical:** the previous wire was removed; the live contract is
   `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.

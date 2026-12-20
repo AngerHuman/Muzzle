@@ -134,8 +134,8 @@ describe("exclave records", () => {
   });
 
   test("the sudo projection degrades a malformed posture instead of throwing", () => {
-    // A posture that fails the runtime guard (here: v1 shape without
-    // agentUid) reads as null, and a foreign policy collapses to `always`.
+    // A posture that fails the runtime guard (here: missing agentUid)
+    // reads as null, and a foreign policy collapses to `always`.
     const record = toExclaveRecord({
       ...ROW,
       sudo_enabled: 1,

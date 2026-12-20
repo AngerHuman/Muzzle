@@ -225,14 +225,14 @@ export interface TcpConnection {
   close(code?: number, reason?: string): void;
 }
 
-/** The v2 `result` frame answering an op (the old v1 `ok` frame). */
+/** The `result` frame answering an op. */
 export interface OkFrame {
   type: MESSAGE_TYPE.RESULT;
   opId: number;
   result: Record<string, unknown>;
 }
 
-/** The v2 `error` frame answering an op (the old v1 `err` frame). */
+/** The `error` frame answering an op. */
 export interface ErrFrame {
   type: MESSAGE_TYPE.ERROR;
   opId: number | null;
@@ -249,7 +249,7 @@ export function isMessage(message: unknown, type: number): boolean {
   );
 }
 
-/** A v1-JSON admin-channel message of the given `type` (the WS admin wire is still v1). */
+/** A JSON admin-channel message of the given `type`. */
 export function isType(message: unknown, type: string): boolean {
   return (
     typeof message === "object" && message !== null && (message as { type?: unknown }).type === type

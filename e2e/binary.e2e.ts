@@ -204,7 +204,7 @@ describe("compiled binary against a separate server process", () => {
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
-        // Phase 3 registers sudo_exec only on Linux (v1 is Linux-only).
+        // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();
       expect(tools.map((tool) => tool.name).sort()).toEqual(expectedTools);
@@ -503,7 +503,7 @@ describe("compiled binary against a separate server process", () => {
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
-        // Phase 3 registers sudo_exec only on Linux (v1 is Linux-only).
+        // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();
       expect(tools.map((tool) => tool.name).sort()).toEqual(expectedTools);

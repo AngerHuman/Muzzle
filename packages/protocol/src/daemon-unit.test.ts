@@ -94,7 +94,7 @@ describe("execdSystemdUnit", () => {
 });
 
 describe("grantKeysJson", () => {
-  test("emits a v1 key list in the given order", () => {
+  test("emits a key list in the given order", () => {
     const json = grantKeysJson([
       { kid: "oldkid", alg: "ed25519", pubPem: "-----BEGIN PUBLIC KEY-----\nold\n" },
       { kid: "newkid", alg: "ml-dsa-65", pubPem: "-----BEGIN PUBLIC KEY-----\nnew\n" },

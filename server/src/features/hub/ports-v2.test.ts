@@ -123,7 +123,7 @@ function makeRig(
   // Composed exactly like the production wiring (app.ts): the rate gate lives
   // in `composeExclaveOps`, not in the vault handler.
   const ops = composeExclaveOps([createVaultOpsHandler(db, config)], config);
-  const hub = new Hub(db, config, ops);
+  const hub = new Hub(db, config);
   // `portDeps` layers optional hooks (or an ops override) on top of the
   // vault handler the domain objects use.
   const ports = createHubPortsV2({ auth, db, hub, config, ops, ...portDeps });
@@ -785,7 +785,7 @@ describe("opsPort.onOp", () => {
     expect(seen[0]).toMatchObject({ opId: 11, deadlineMs: 5_000, idempotencyKey: "idem-11" });
 
     // Without an idempotency key the field stays absent — not `undefined`:
-    // the payload mirrors the v1 wire shape plus the present v2 metadata.
+    // the payload mirrors the op wire shape plus the present metadata.
     await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(12, "secrets.list", {}));
     expect(seen).toHaveLength(2);
     expect(seen[1]).toMatchObject({ opId: 12, deadlineMs: 5_000 });

@@ -11,7 +11,7 @@ import {
 } from "@muzzle/protocol/x509";
 
 /**
- * X.509 helpers for the exclave TCP channel (`muzzle-tcp-v1`). Certificates are
+ * X.509 helpers for the exclave TCP channel (`muzzle-tcp-v2`). Certificates are
  * self-signed, generated in-process (see `x509.ts`); identity is the sha256
  * fingerprint of the DER cert pinned in the exclave binary — no CA/CRL/OCSP.
  * Algorithm (ML-DSA-65 default, Ed25519 rollback) is transport-level only.

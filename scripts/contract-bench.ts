@@ -924,8 +924,7 @@ async function main(): Promise<Metrics> {
     second.send(JSON.stringify(makeAttest()));
     const closed = await secondClose;
     assert(closed.code === 4409, `second close code ${closed.code}`);
-    // The v2 replacement for the v1 welcome's `sessionStaleMs`: the
-    // operator-tuned stale window (2 × the 1000 ms heartbeat pinned by
+    // The operator-tuned stale window (2 × the 1000 ms heartbeat pinned by
     // envFor) rides the conflict close as `retryAfterMs`.
     const retryAfterMs = (closed as { retryAfterMs?: number }).retryAfterMs;
     assert(retryAfterMs === 2_000, `conflict retryAfterMs ${String(retryAfterMs)}`);
@@ -1118,8 +1117,8 @@ async function main(): Promise<Metrics> {
     // header byte carries the one wire revision).
     assert(!("version" in welcome), `welcome still carries version ${String(welcome.version)}`);
     // envFor() pins MUZZLE_SESSION_HEARTBEAT_MS=1000, so the welcome carries
-    // it back as `heartbeatMs`; the v2 limits are the wire-shaped ones (the
-    // v1 `sessionStaleMs` has no welcome field — it rides the 4409 close as
+    // it back as `heartbeatMs`; the limits are the wire-shaped ones (the
+    // `sessionStaleMs` has no welcome field — it rides the 4409 close as
     // `retryAfterMs`, checked in the conflict check).
     assert(welcome.heartbeatMs === 1_000, `welcome.heartbeatMs ${String(welcome.heartbeatMs)}`);
     const expectedLimits = {

@@ -168,7 +168,7 @@ export async function buildArtifact(input: ArtifactBuildInput): Promise<number> 
         serverCert: input.serverCertPem,
         // Additive: present only when MUZZLE_EMBED_SERVER_CERTS is configured.
         ...(serverCerts ? { serverCerts } : {}),
-        protocol: "muzzle-tcp-v1",
+        protocol: "muzzle-tcp-v2",
       },
       generatedAt: new Date().toISOString(),
     };

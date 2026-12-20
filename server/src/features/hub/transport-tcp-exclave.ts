@@ -37,8 +37,7 @@ export interface ExclaveTcpTransportDeps {
   /**
    * The hub domain object. `createHubPortsV2` wraps it — together with
    * `auth`, `db`, `config` and `ops` — into the tunnel's auth/ops/notify
-   * ports. The v1 `ExclaveTransportEvents` surface is fully consumed by the
-   * hub server now, so the adapter holds the domain object, not an events port.
+   * ports.
    */
   hub: Hub;
   /** Server TLS certificate (PEM) and private key (PEM) for the listener. */
@@ -51,8 +50,7 @@ export interface ExclaveTcpTransportDeps {
   maxOpFrameBytes: number;
   /**
    * The operator-tuned stale window, carried as the `retryAfterMs` of the 4409
-   * session-conflict close so a rejected duplicate can pace its retry (the
-   * v1 channel carried the same value in its bye reason).
+   * session-conflict close so a rejected duplicate can pace its retry.
    */
   sessionStaleMs: number;
   /** Global cap on open sockets (pre-auth DoS guard; ML-DSA server flight is ~7-10 KB). */
@@ -61,7 +59,7 @@ export interface ExclaveTcpTransportDeps {
   maxPerIp: number;
   /** Server configuration: the heartbeat interval and the ports-v2 limits. */
   config: ServerConfig;
-  /** The v1 op handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
+  /** The ops handler built in `app.ts`; ports-v2 reuses its `handle()` as-is. */
   ops: ExclaveOpsHandler;
   /**
    * Op methods allowed as the first frame pre-HELLO (the installer's one-shot
@@ -194,10 +192,9 @@ export class ExclaveTcpTransport implements ExclaveEventPort {
   }
 
   /**
-   * Pre-auth gate, run on `open` before the TLS handshake — the same caps as
-   * the v1 `onOpen`. Returning false terminates the socket without it ever
-   * reaching the hub; unlike v1, the refused sockets never complete a
-   * handshake, so the caps also stop a slowloris at the door.
+   * Pre-auth gate, run on `open` before the TLS handshake. Returning false
+   * terminates the socket without it ever reaching the hub; refused sockets
+   * never complete a handshake, so the caps also stop a slowloris at the door.
    */
   private onAccept(peer: { remoteAddress: string }): boolean {
     // The drain window keeps the listener up; a socket accepted in between

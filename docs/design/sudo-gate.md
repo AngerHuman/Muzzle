@@ -7,7 +7,7 @@ the design record of shipped behavior, not a plan. Operations:
 [`docs/ops/sudo-execd.md`](../ops/sudo-execd.md); normative wire/state shapes:
 `packages/protocol/src/{sudo,execd,host-state,daemon-unit}.ts`.
 
-The defining change from v1: **there is no local command policy**.
+The defining change from the earlier policy-era design: **there is no local command policy**.
 `muzzle-execd` does not decide _which_ command may run — it verifies that the
 presented grant was signed by the Hub, bound to this host and this caller uid,
 and that the binary on disk matches the signed hash. Deciding _what_ to run
@@ -465,9 +465,9 @@ between those two lines.**
 Three independent audits (removed from the repo; history lives in git) found
 ~85 discrepancies. For sudo docs, these rules remain mandatory:
 
-1. **Never cite the removed v1 wire docs**; the
+1. **Never cite the removed legacy wire docs**; the
    normative source is `docs/design/muzzle-tunnel.md` + `packages/wire/src/*`.
-2. **Lead with status.** For v2: `Ready.sudoEnabled` is computed from
+2. **Lead with status.** `Ready.sudoEnabled` is computed from
    `sudo_enabled` + elevating posture; `Attest.posture` is stored in `onAttest`
    and feeds `sudo.status`/rotation-status; `Event`/`EventAck` are wired, and
    `onEventAck` remains optional.

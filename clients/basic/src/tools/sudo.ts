@@ -339,10 +339,10 @@ export class SudoExecTool extends Tool {
       if (result.status === "approved") {
         granted = { grant: result.grant, timeoutMs: result.timeoutMs };
       } else {
-        // The TODO `approve` policy: v1 auto-approves, so a pending row is
-        // unreachable today and refuses rather than waits silently.
+        // The TODO `approve` policy: auto-approve is the only open policy, so
+        // a pending row is unreachable today and refuses rather than waits silently.
         throw new Error(
-          `muzzle: sudo_pending: request ${requestId} is awaiting approval (not available in v1)`,
+          `muzzle: sudo_pending: request ${requestId} is awaiting approval (not available yet)`,
         );
       }
     } catch (error) {

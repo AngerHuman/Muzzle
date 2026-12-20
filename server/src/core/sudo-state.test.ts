@@ -55,7 +55,7 @@ describe("parseExclaveSudoState", () => {
     expect(parseExclaveSudoState(columns({ postureJson: "{broken" })).posture).toBeNull();
     // Valid JSON, wrong shape: dropped by the runtime guard.
     expect(parseExclaveSudoState(columns({ postureJson: '{"os":"linux"}' })).posture).toBeNull();
-    // A v1 posture (no agentUid) is not a v2 posture: dropped fail-closed.
+    // A posture without agentUid fails the runtime guard: dropped fail-closed.
     expect(
       parseExclaveSudoState(columns({ postureJson: JSON.stringify({ os: "linux", arch: "x64" }) }))
         .posture,

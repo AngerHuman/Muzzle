@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import type { ServerConfig } from "../../core/config";
 import { currentContext } from "../../core/context";
 import { getExclaveRecord, recordConflict } from "../exclaves";
-import { insertOpLog } from "../logs";
 import {
   closeOpenExclaveSessions,
   closeSession,
@@ -11,15 +10,16 @@ import {
   toSessionRecord,
 } from "../sessions";
 import type { AdminBus } from "./admin-bus";
-import type { AdmitDecision, ExclaveConnection, ExclaveOpsHandler } from "./ports";
+import type { AdmitDecision, ExclaveConnection } from "./ports";
 import type { Presence } from "./presence";
 import type { SlotRegistry } from "./slot-registry";
 import type { CloseReason } from "./types";
 
 /**
- * Session lifecycle: slot arbitration, session rows, the `welcome` frame, and
- * the audit line for every op. Presence events and admin fan-out are delegated
- * to `Presence` and `AdminBus`; this module never inspects sockets.
+ * Session lifecycle: slot arbitration, session rows, and presence events.
+ * Presence events and admin fan-out are delegated to `Presence` and `AdminBus`;
+ * this module never inspects sockets. Op dispatch and audit logging live in
+ * the transport adapter (`ports-v2.ts`).
  */
 export class SessionLifecycle {
   constructor(
@@ -28,7 +28,6 @@ export class SessionLifecycle {
     private readonly slots: SlotRegistry,
     private readonly presence: Presence,
     private readonly adminBus: AdminBus,
-    private readonly ops?: ExclaveOpsHandler,
   ) {}
 
   /**
@@ -50,71 +49,6 @@ export class SessionLifecycle {
 
     this.accept(conn, now);
     return { type: "accept" };
-  }
-
-  /** Routes one validated inbound frame: `ping` is answered, `op` is executed. */
-  message(conn: ExclaveConnection, payload: Record<string, unknown>): void {
-    const connection = this.slots.slotHolder(conn);
-    if (!connection) return;
-
-    const now = Date.now();
-    connection.lastActivity = now;
-    this.presence.touch(connection, now);
-
-    if (payload.type === "ping") {
-      connection.send({
-        type: "pong",
-        ts: typeof payload.ts === "number" ? payload.ts : null,
-        serverTime: new Date(now).toISOString(),
-      });
-      return;
-    }
-
-    if (payload.type === "op" && this.ops) {
-      const startedAt = performance.now();
-      const ts = new Date(now).toISOString();
-      const recordOp = (outcome: {
-        status: "ok" | "err";
-        errorCode: string | null;
-        sourceId?: string;
-      }) => {
-        try {
-          const record = insertOpLog(this.db, {
-            ts,
-            exclaveId: connection.identity.exclaveId,
-            sessionId: connection.sessionId,
-            opId:
-              typeof payload.opId === "number" && Number.isSafeInteger(payload.opId)
-                ? payload.opId
-                : null,
-            method: typeof payload.method === "string" ? payload.method : null,
-            params: payload.params ?? null,
-            status: outcome.status,
-            errorCode: outcome.errorCode,
-            durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-            sourceId: outcome.sourceId ?? null,
-          });
-          this.adminBus.broadcastLogEntry(record);
-        } catch (error) {
-          console.warn("[ops-log] failed to record op:", (error as Error).message);
-        }
-      };
-
-      void this.ops
-        .handle(connection, payload)
-        .then(recordOp)
-        .catch(() => recordOp({ status: "err", errorCode: "server_error" }));
-      return;
-    }
-    // Unknown payload types are ignored (deny-by-default), and the ops path
-    // never closes the socket: only the frozen CloseReason table does that.
-  }
-
-  /** Frame-size errors are protocol frames, so the ops handler builds them. */
-  oversize(conn: ExclaveConnection, bytes: number): void {
-    const connection = this.slots.slotHolder(conn);
-    if (!connection) return;
-    this.ops?.oversize?.(connection, bytes);
   }
 
   /** The socket is gone: free the slot and close the session row. */
@@ -175,8 +109,9 @@ export class SessionLifecycle {
   }
 
   /**
-   * Creates the session row, installs the slot and sends `welcome`. A failure
-   * after the row exists closes the row and fails the connection closed.
+   * Creates the session row and installs the slot. The v2 WELCOME is sent by
+   * the tunnel kernel in `onHello` (ports-v2.ts), not here. A failure after
+   * the row exists closes the row and fails the connection closed.
    */
   private accept(conn: ExclaveConnection, now: number): void {
     const { exclaveId, remoteAddr, userAgent } = conn.identity;
@@ -199,21 +134,6 @@ export class SessionLifecycle {
       conn.sessionId = session.id;
       conn.lastActivity = now;
       this.slots.set(conn);
-
-      const descriptor = this.ops?.describe();
-      conn.send({
-        type: "welcome",
-        sessionId: session.id,
-        exclaveId,
-        serverTime: new Date(now).toISOString(),
-        heartbeatIntervalMs: this.config.heartbeatIntervalMs,
-        ...(descriptor
-          ? {
-              limits: descriptor.limits,
-              capabilities: [...descriptor.capabilities],
-            }
-          : {}),
-      });
 
       const exclaveRecord = getExclaveRecord(this.db, exclaveId, this.presence);
       if (exclaveRecord) {

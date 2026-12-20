@@ -52,7 +52,7 @@ export interface ServerConfig {
   opsFrameBytes: number;
   /** In-flight ops advertised to and accepted from one connection. */
   opsMaxConcurrent: number;
-  /** Dedicated TCP+TLS port for exclave channels (`muzzle-tcp-v1`); 0 = ephemeral. */
+  /** Dedicated TCP+TLS port for exclave channels (`muzzle-tcp-v2`); 0 = ephemeral. */
   exclaveTcpPort: number;
   /** Bind host for the exclave TCP listener. */
   exclaveTcpHost: string;

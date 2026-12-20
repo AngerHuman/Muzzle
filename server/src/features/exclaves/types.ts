@@ -48,7 +48,7 @@ export interface ExclaveRow {
   binary_version: string | null;
   /** Sudo gate toggle; 0 = off (fail-closed default), 1 = operator-enabled. */
   sudo_enabled: number;
-  /** Sudo decision policy; only `always` is open in v1, the CHECK admits all three. */
+  /** Sudo decision policy; only `always` is open, the CHECK admits all three. */
   sudo_policy: string;
   /** JSON array of allowed binaries; `[]` denies everything, `"*"` allows any. */
   sudo_allowed_bins: string;

@@ -1,24 +1,23 @@
 /**
- * v2 hub ports for the server domain layer.
+ * Hub ports for the server domain layer, bridging `@muzzle/tunnel/hub` to the
+ * hub/auth/vault domain objects.
  *
  * The transport adapter (`transport-tcp-exclave.ts`) owns sockets and caps;
- * this module owns the translation between `@muzzle/tunnel/hub` ports and the
- * existing hub/auth/vault domain objects.
+ * this module owns the translation between the tunnel kernel ports and the
+ * domain.
  *
- * Wiring notes (Step 6):
+ * Wiring notes:
  * - Enrollment/renewal stay off: client certificates are baked into the
  *   binaries, so `onEnroll`/`onRenew` are simply not provided and
  *   `resolvePeer` never answers `{ ok: true, exclaveId: null }`.
  * - The domain is reused as-is: `notifyPort.onAdmitted` calls `hub.admit()`,
  *   which creates the session row, installs the slot and broadcasts
- *   `exclave.connected` exactly like the v1 transport did. Ops go through
- *   `deps.ops.handle()` (the v1 handler) with an audit line mirroring
- *   `SessionLifecycle.message` — `hub.message()` is NOT used, because the
- *   bridge connection is installed in the `SlotRegistry` by `admit()` and
- *   `SessionLifecycle.message` would re-run the whole v1 frame routing.
- * - Enroll/drain ports stay unwired: the kernel-plane traffic has no v1
- *   counterpart yet. The event-ack port IS wired (Step 0.3): an `EventAck`
- *   refreshes the live connection's liveness and reaches `deps.onEventAck`.
+ *   `exclave.connected`. Ops go through `deps.ops.handle()` with an audit
+ *   line recorded here in `opsPort.onOp`/`onEphemeralOp` — the single place
+ *   for live ops recording.
+ * - Enroll/drain ports stay unwired: the kernel-plane traffic has no domain
+ *   counterpart yet. The event-ack port IS wired: an `EventAck` refreshes
+ *   the live connection's liveness and reaches `deps.onEventAck`.
  */
 
 import type { Database } from "bun:sqlite";
@@ -61,7 +60,7 @@ export interface HubPortsV2Deps {
   db: Database;
   hub: Hub;
   config: ServerConfig;
-  /** The v1 op handler built in `app.ts`; its `handle()` is reused as-is. */
+  /** The ops handler built in `app.ts`; its `handle()` is reused as-is. */
   ops: ExclaveOpsHandler;
   /**
    * Computes `Ready.sudoEnabled` from persisted state + the attested posture.
@@ -108,7 +107,7 @@ export interface HubPortsV2 {
   slotPolicy: NonNullable<HubServerOptions["slotPolicy"]>;
 }
 
-/** Op error codes a peer may legitimately retry (the v1 table has no such flag). */
+/** Op error codes a peer may legitimately retry. */
 const RETRYABLE_OP_ERRORS: ReadonlySet<string> = new Set([
   "busy",
   "rate_limited",
@@ -122,10 +121,10 @@ const RETRYABLE_OP_ERRORS: ReadonlySet<string> = new Set([
 const READY_TTL_MS = 60 * 60 * 1000;
 
 /**
- * The domain-side connection over a v2 tunnel. The hub domain only ever sees
- * the v1 port surface (`ExclaveConnection`); this object translates the v1
- * JSON frames the ops handler and `SessionLifecycle` emit into v2 wire
- * messages, and maps domain close reasons back onto wire close codes.
+ * The domain-side connection over a tunnel. The hub domain only ever sees
+ * the `ExclaveConnection` port surface; this object translates the JSON
+ * frames the ops handler emits into wire messages, and maps domain close
+ * reasons back onto wire close codes.
  */
 class TunnelExclaveConnection implements ExclaveConnection {
   sessionId = "";
@@ -150,7 +149,7 @@ class TunnelExclaveConnection implements ExclaveConnection {
    * Liveness is the newer of the domain activity and the kernel's own
    * last-inbound frame (any plane, including the kernel ping/pong the domain
    * never sees): a healthy idle tunnel must not look stale to the slot policy
-   * or the heartbeat sweep, exactly like a v1 socket kept fresh by pongs.
+   * or the heartbeat sweep.
    */
   get lastActivity(): number {
     return Math.max(this.domainLastActivity, this.tunnel.lastActivityAt);
@@ -212,8 +211,8 @@ class TunnelExclaveConnection implements ExclaveConnection {
       );
     }
 
-    // v1 frames with no v2 counterpart (`welcome`/`pong` from the domain
-    // handshake): the v2 handshake already answered them, so deny-by-default.
+    // Domain handshake frames (`welcome`/`pong`) have no wire counterpart:
+    // the tunnel handshake already answered them, so deny-by-default.
     return true;
   }
 
@@ -335,9 +334,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       }
 
       // Stamped only after the revoked check: a revoked exclave must not
-      // update last_seen_at (the same rule the v1 transport followed). The
-      // remote address travels with the `PeerIdentity` the kernel hands to
-      // `onAdmitted`/`onConflict`, so no side table is needed here.
+      // update last_seen_at. The remote address travels with the
+      // `PeerIdentity` the kernel hands to `onAdmitted`/`onConflict`, so no
+      // side table is needed here.
       touchExclaveSeen(db, exclave.id);
       return { ok: true, exclaveId: exclave.id };
     },
@@ -374,7 +373,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
     async onAttest(exclaveId: ExclaveId, attest) {
       // Rotation-gate attestation: the binary reports the fingerprints of the
       // server-pin set baked into it. Malformed entries are dropped; a fully
-      // valid set is hashed exactly like the v1 `pins` frame hash was.
+      // valid set is hashed for the rotation gate.
       const pinsHash =
         attest.pins.length > 0 && attest.pins.every((pin) => SHA256_HEX_RE.test(pin))
           ? pinsHashOfFingerprints(attest.pins)
@@ -468,10 +467,10 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       connection.noteOpStart(op.opId);
       const startedAt = performance.now();
       const ts = new Date().toISOString();
-      // The v1 wire form the existing ops handler expects, plus the v2 op
-      // metadata (`deadlineMs`, `idempotencyKey`): the v1 handler ignores both
-      // today, so this is zero behavior change — the fields are here so a
-      // v2-aware handler can consume them without a ports rewrite.
+      // The wire form the ops handler expects, plus the op metadata
+      // (`deadlineMs`, `idempotencyKey`): the handler ignores both today, so
+      // this is zero behavior change — the fields are here so a metadata-aware
+      // handler can consume them without a ports rewrite.
       const payload: Record<string, unknown> = {
         type: "op",
         opId: op.opId,
@@ -482,8 +481,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       };
 
       await appContext.run(connection.identity.ctx, async () => {
-        // Any sign of op life refreshes the slot, exactly like a v1 message
-        // frame does (`SessionLifecycle.message`). No-op when the connection
+        // Any sign of op life refreshes the slot. No-op when the connection
         // holds no slot.
         hub.heartbeat(connection);
 
@@ -586,7 +584,7 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         }
       });
     },
-    // onDrainAck intentionally absent: no v1 counterpart yet.
+    // onDrainAck intentionally absent: no domain counterpart yet.
   };
 
   // ---------------------------------------------------------------------------

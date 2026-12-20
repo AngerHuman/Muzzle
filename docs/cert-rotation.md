@@ -82,10 +82,11 @@ bun -e 'import { pinsHashOfCerts } from "@muzzle/protocol/x509";
   `upgraded=false` means it is online on an **old binary** — redeploy it
   before switching the server. (A `null` `lastPinsHash` means the last
   attestation carried no usable pin set: empty or malformed `ATTEST.pins`.)
-- **Binaries predating the v2 wire cannot satisfy this gate at all — they never
-  connect.** The v1 transport was removed, so a pre-v2 binary fails the frame
-  handshake against a v2 server and never gets to `ATTEST`; such an exclave
-  stays `stale=true` indefinitely. There is no intermediate build that bridges
-  this: v1 → v2 was a hard cutover, and the multi-pin runbook above only works
-  within v2. The gate endpoint and `pinsHashOfCerts` are unaffected by that
-  cutover — they compare pin sets of v2 binaries.
+- **Binaries predating the current wire cannot satisfy this gate at all — they
+  never connect.** The previous transport was removed, so an old binary fails
+  the frame handshake against a current server and never gets to `ATTEST`;
+  such an exclave stays `stale=true` indefinitely. There is no intermediate
+  build that bridges this: the cutover was hard, and the multi-pin runbook
+  above only works within the current wire. The gate endpoint and
+  `pinsHashOfCerts` are unaffected by that cutover — they compare pin sets of
+  current binaries.

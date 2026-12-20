@@ -18,7 +18,7 @@ export type PostureOs = (typeof POSTURE_OSES)[number];
 /**
  * How an exclave decides on a sudo request. `always` auto-approves behind the
  * posture gate; `approve` and `lease` are reserved for the TODO approval flow
- * (the DB CHECK already admits all three, the v1 REST mutations open only
+ * (the DB CHECK already admits all three, the REST mutations open only
  * `always`).
  */
 export const SUDO_POLICIES = ["always", "approve", "lease"] as const;

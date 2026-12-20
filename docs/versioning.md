@@ -136,7 +136,7 @@ shape above (`HELLO` without `min`/`max`, `WELCOME` without `version`) is a
 - A 0.2.0 exclave fails the same way against a pre-0.2.0 Hub.
 
 So **every per-exclave binary is rebuilt and redeployed together with the Hub**,
-exactly like previous breaking wire changes (the v1 → v2 channel, the sudo-gate
+exactly like previous breaking wire changes (the channel cutover, the sudo-gate
 protocol). There is no rolling-compatibility window, no deprecated shim and no
 feature flag for this. The console flags exactly these artifacts: an exclave
 whose attested `binaryVersion` is older than the Hub shows the `outdated` badge

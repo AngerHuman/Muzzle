@@ -41,7 +41,7 @@ import {
  * add no transport of their own; pushes leave through the service's event port.
  *
  * The domain answers `SudoError`; this file owns its HTTP mapping:
- * `not_found` → 404, `sudo_unavailable` → 409, the v1 policy refusal
+ * `not_found` → 404, `sudo_unavailable` → 409, the policy refusal
  * (`bad_request` with `reason: "policy_not_supported"`) → 422, any other
  * `bad_request` → 400 and `server_error` → 500.
  */
@@ -192,7 +192,7 @@ export function registerSudoRoutes(router: Router, deps: SudoRouteDeps): void {
 }
 
 /**
- * The REST status of a domain `SudoError`. `policy_not_supported` (the v1
+ * The REST status of a domain `SudoError`. `policy_not_supported` (the
  * gate on `approve`/`lease`) is the one 422; every other `bad_request` is a
  * 400. Codes the REST surface cannot raise fall back to 400 — a domain error
  * that reaches a route is always a client mistake.
