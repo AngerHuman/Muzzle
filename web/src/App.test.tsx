@@ -228,3 +228,85 @@ describe("App shell", () => {
     expect(document.querySelector(".env-pill")).toBeNull();
   });
 });
+
+describe("App mobile drawer", () => {
+  test("the trigger exposes aria-expanded/aria-controls and the sidebar carries the id", async () => {
+    stubApi();
+    await mount();
+    const trigger = document.querySelector(".topbar__menu");
+    expect(trigger?.getAttribute("aria-expanded")).toBe("false");
+    expect(trigger?.getAttribute("aria-controls")).toBe("app-sidebar");
+    expect(document.getElementById("app-sidebar")).not.toBeNull();
+  });
+
+  test("opening moves focus into the drawer and makes the background inert", async () => {
+    stubApi();
+    await mount();
+    click(".topbar__menu");
+    const sidebar = document.getElementById("app-sidebar");
+    expect(sidebar?.classList.contains("is-open")).toBe(true);
+    expect(document.querySelector(".topbar__menu")?.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".app-main")?.hasAttribute("inert")).toBe(true);
+    const active = document.activeElement;
+    expect(active !== null && sidebar?.contains(active)).toBe(true);
+  });
+
+  test("Escape closes the drawer, releases inert and restores focus to the trigger", async () => {
+    stubApi();
+    await mount();
+    click(".topbar__menu");
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.getElementById("app-sidebar")?.classList.contains("is-open")).toBe(false);
+    expect(document.querySelector(".app-main")?.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(document.querySelector(".topbar__menu"));
+  });
+
+  test("Tab wraps within the drawer while it is open", async () => {
+    stubApi();
+    await mount();
+    click(".topbar__menu");
+    const sidebar = document.getElementById("app-sidebar");
+    if (!sidebar) throw new Error("no sidebar");
+    const focusables = Array.from(
+      sidebar.querySelectorAll<HTMLElement>("a[href], button:not(:disabled)"),
+    );
+    const last = focusables[focusables.length - 1];
+    if (!last) throw new Error("no focusables");
+    act(() => last.focus());
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }),
+      );
+    });
+    // DOM order puts the scrim first, so Tab from the last control wraps to it.
+    expect(document.activeElement).toBe(document.querySelector(".sidebar-scrim"));
+  });
+
+  test("Tab from the scrim backwards wraps to the last drawer control", async () => {
+    stubApi();
+    await mount();
+    click(".topbar__menu");
+    const scrim = document.querySelector<HTMLElement>(".sidebar-scrim");
+    if (!scrim) throw new Error("no scrim");
+    act(() => scrim.focus());
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    const sidebar = document.getElementById("app-sidebar");
+    const focusables = Array.from(
+      sidebar?.querySelectorAll<HTMLElement>("a[href], button:not(:disabled)") ?? [],
+    );
+    expect(document.activeElement).toBe(focusables[focusables.length - 1] ?? null);
+  });
+});

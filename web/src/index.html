@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#08090b" />
     <meta
       name="description"
@@ -11,12 +11,36 @@
     />
     <link rel="icon" type="image/svg+xml" href="./logo.svg" />
     <title>Muzzle · Web Console</title>
-    <style>
-      html {
-        background: #08090b;
-        color-scheme: dark;
-      }
-    </style>
+    <script>
+      // Flash-free theme boot: runs synchronously before first paint and applies
+      // the persisted preference (localStorage "muzzle.theme") exactly like
+      // useTheme() does later. Keep in sync with web/src/hooks/useTheme.ts.
+      (() => {
+        var key = "muzzle.theme";
+        var pref = "system";
+        var saved = null;
+        try {
+          saved = localStorage.getItem(key);
+          if (saved === "light" || saved === "dark" || saved === "system") pref = saved;
+        } catch (_) {}
+        var systemLight = false;
+        try {
+          systemLight =
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-color-scheme: light)").matches;
+        } catch (_) {}
+        var isLight = pref === "light" || (pref === "system" && systemLight);
+        var theme = isLight ? "light" : "dark";
+        var background = isLight ? "#fbfcfd" : "#08090b";
+        var root = document.documentElement;
+        root.dataset.theme = theme;
+        root.dataset.themePref = pref;
+        root.style.colorScheme = theme;
+        root.style.background = background;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", background);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

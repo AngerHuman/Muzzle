@@ -11,6 +11,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar } from "./components/Sidebar";
 import { type Notify, type ToastItem, ToastViewport } from "./components/Toast";
 import { Topbar } from "./components/Topbar";
+import { useTheme } from "./hooks/useTheme";
 import { LogoMark } from "./icons";
 import { ExclavesPage } from "./pages/ExclavesPage";
 import { LoginPage } from "./pages/LoginPage";
@@ -35,9 +36,11 @@ type AuthState =
   | { status: "authenticated"; user: SessionUser };
 
 export function App() {
+  const theme = useTheme();
   const [auth, setAuth] = useState<AuthState>({ status: "checking" });
   const [route, setRoute] = useState<Route>(readRoute);
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastId = useRef(0);
@@ -75,6 +78,62 @@ export function App() {
       timers.clear();
     };
   }, []);
+
+  // Mobile drawer accessibility: while the drawer is open, focus moves into
+  // it, Tab cycles within the drawer + scrim, Escape closes and focus returns
+  // to the menu trigger. The closed drawer is visibility:hidden (CSS), so it
+  // is out of the tab order and the accessibility tree; the main column is
+  // inert while open so the background is unreachable.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const sidebar = document.getElementById("app-sidebar");
+    const focusTarget =
+      sidebar?.querySelector<HTMLElement>(".sidebar__close") ??
+      sidebar?.querySelector<HTMLElement>("a[href], button");
+    focusTarget?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMenuOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const scrim = document.querySelector<HTMLElement>(".sidebar-scrim.is-open");
+      // DOM order: the scrim button precedes the aside, so it is the first
+      // stop and the last drawer control is the wrap point.
+      const focusables = [
+        ...(scrim ? [scrim] : []),
+        ...Array.from(
+          sidebar?.querySelectorAll<HTMLElement>("a[href], button:not(:disabled)") ?? [],
+        ),
+      ];
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      // Restore focus to the trigger when the drawer closes while focus was
+      // inside it (Escape, scrim click, or a hidden focused element).
+      const active = document.activeElement;
+      const insideDrawer =
+        active instanceof HTMLElement &&
+        (active === document.body ||
+          active.closest(".sidebar") !== null ||
+          active.closest(".sidebar-scrim") !== null);
+      if (insideDrawer) menuButtonRef.current?.focus();
+    };
+  }, [menuOpen]);
 
   const navigate = useCallback((next: Route, options?: { replace?: boolean }) => {
     if (window.location.pathname !== next) {
@@ -222,6 +281,7 @@ export function App() {
       <>
         <LoginPage
           version={health?.version ?? null}
+          theme={theme}
           onAuthenticated={(user) => {
             // Switch the route in the same batch as the auth state: otherwise
             // the first authenticated render still has route === "/login",
@@ -245,6 +305,9 @@ export function App() {
   return (
     <AdminLiveProvider>
       <div className="app-shell">
+        <a className="skip-link" href="#main-content">
+          Skip to main content
+        </a>
         <Sidebar
           path={shellRoute}
           user={auth.user}
@@ -257,13 +320,16 @@ export function App() {
           onCloseMenu={() => setMenuOpen(false)}
         />
 
-        <div className="app-main">
+        <div className="app-main" inert={menuOpen ? true : undefined}>
           <Topbar
             title={ROUTE_TITLES[shellRoute]}
             mockApi={mockApi}
+            theme={theme}
+            menuOpen={menuOpen}
             onOpenMenu={() => setMenuOpen(true)}
+            menuButtonRef={menuButtonRef}
           />
-          <main className="app-content">
+          <main className="app-content" id="main-content" tabIndex={-1}>
             {/* Kept inside the shell: a page that fails to render must not
                 take the navigation with it, and following a nav item remounts
                 this subtree, which clears the failure. */}

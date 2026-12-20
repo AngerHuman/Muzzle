@@ -17,6 +17,8 @@ export type IconName =
   | "lock"
   | "logout"
   | "menu"
+  | "monitor"
+  | "moon"
   | "pause"
   | "play"
   | "plus"
@@ -24,6 +26,7 @@ export type IconName =
   | "search"
   | "server"
   | "shield"
+  | "sun"
   | "terminal"
   | "trash"
   | "x";
@@ -72,6 +75,12 @@ const ICONS: Record<
     paths: ["M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4", "M14 8l4 4-4 4", "M18 12H9"],
   },
   menu: { circles: [], paths: ["M4 7h16", "M4 12h16", "M4 17h16"] },
+  monitor: {
+    circles: [],
+    rects: [[3, 4, 18, 12, 2]],
+    paths: ["M12 16v4", "M8 20h8"],
+  },
+  moon: { circles: [], paths: ["M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"] },
   pause: {
     circles: [],
     rects: [
@@ -105,6 +114,19 @@ const ICONS: Record<
     paths: [
       "M12 3 20 6v5.5c0 4.8-3.4 8.2-8 9.5-4.6-1.3-8-4.7-8-9.5V6l8-3Z",
       "m8.8 11.8 2.2 2.2 4.3-4.5",
+    ],
+  },
+  sun: {
+    circles: [[12, 12, 4]],
+    paths: [
+      "M12 2.5v2",
+      "M12 19.5v2",
+      "M4.3 4.3l1.4 1.4",
+      "M18.3 18.3l1.4 1.4",
+      "M2.5 12h2",
+      "M19.5 12h2",
+      "M4.3 19.7l1.4-1.4",
+      "M18.3 5.7l1.4-1.4",
     ],
   },
   terminal: {
@@ -192,10 +214,12 @@ export function LogoMark({ size = 32, className }: { size?: number; className?: 
     >
       <path
         d="M16 2.8 27 9.2v10.2c0 .8-.4 1.5-1.1 1.9l-8.9 5.1c-.6.4-1.4.4-2 0l-8.9-5.1c-.7-.4-1.1-1.1-1.1-1.9V9.2L16 2.8Z"
-        fill="currentColor"
+        fill="var(--logo-bg, currentColor)"
+        stroke="var(--logo-stroke, none)"
+        strokeWidth={1.2}
       />
-      <circle cx="16" cy="12.4" r="2.55" fill="#0a0c07" />
-      <path d="M15.05 13.6h1.9l.9 6.1h-3.7l.9-6.1Z" fill="#0a0c07" />
+      <circle cx="16" cy="12.4" r="2.55" fill="var(--logo-cutout, #0a0c07)" />
+      <path d="M15.05 13.6h1.9l.9 6.1h-3.7l.9-6.1Z" fill="var(--logo-cutout, #0a0c07)" />
     </svg>
   );
 }

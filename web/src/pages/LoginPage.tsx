@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage, apiErrorStatus, redeemPairCode } from "../api";
 import { Button } from "../components/Button";
+import { ThemeToggle } from "../components/ThemeToggle";
+import type { Theme } from "../hooks/useTheme";
 import { Icon, LogoMark } from "../icons";
 import type { SessionUser } from "../shared/types";
 
@@ -35,6 +37,8 @@ interface LoginPageProps {
   onAuthenticated: (user: SessionUser) => void;
   /** Product version from `/api/health`; `null` until the probe answers. */
   version: string | null;
+  /** Theme state from the shell's `useTheme()`, for the corner switcher. */
+  theme: Theme;
 }
 
 /**
@@ -42,14 +46,26 @@ interface LoginPageProps {
  * code printed in the server banner (or by `bun run pair`), typed by hand —
  * so the page teaches the CLI step instead of collecting a secret.
  */
-export function LoginPage({ onAuthenticated, version }: LoginPageProps) {
+export function LoginPage({ onAuthenticated, version, theme }: LoginPageProps) {
   // Only digits are stored; the input renders them grouped as "123 456".
   const [digits, setDigits] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const codeInputRef = useRef<HTMLInputElement>(null);
+  /** Set on a wrong-code 401: the effect below refocuses and selects the
+   *  field so a typo can be corrected in place without retypeing. */
+  const refocusCode = useRef(false);
 
   const canSubmit = digits.length === CODE_DIGITS && !submitting;
   const display = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+
+  useEffect(() => {
+    if (!error || !refocusCode.current) return;
+    refocusCode.current = false;
+    const input = codeInputRef.current;
+    input?.focus();
+    input?.select();
+  }, [error]);
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -67,10 +83,12 @@ export function LoginPage({ onAuthenticated, version }: LoginPageProps) {
       } else if (status === 401) {
         // A wrong guess does NOT spend the issued code (only an exact match
         // consumes it), so a typo can simply be retried within the budget:
-        // the digits stay in the field and get corrected in place.
+        // the digits stay in the field, get selected for immediate
+        // correction, and focus returns to the input.
         setError(
           "Wrong code, or it expired. Check the digits — a fresh code is in the server banner.",
         );
+        refocusCode.current = true;
         return;
       } else {
         setError(apiErrorMessage(cause, "Sign-in failed. Is the server reachable?"));
@@ -145,6 +163,9 @@ export function LoginPage({ onAuthenticated, version }: LoginPageProps) {
       </section>
 
       <section className="login__panel">
+        <div className="login__theme">
+          <ThemeToggle theme={theme} compact />
+        </div>
         <div className="login-card">
           <div className="login-card__mobile-brand">
             <span className="brand__mark">
@@ -167,6 +188,7 @@ export function LoginPage({ onAuthenticated, version }: LoginPageProps) {
             <label className="field">
               <span className="field__label">Pairing code</span>
               <input
+                ref={codeInputRef}
                 className="input input--mono login-form__code"
                 value={display}
                 onChange={(event) =>
@@ -177,11 +199,13 @@ export function LoginPage({ onAuthenticated, version }: LoginPageProps) {
                 autoComplete="one-time-code"
                 disabled={submitting}
                 aria-label="Six-digit pairing code"
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? "login-form-error" : undefined}
               />
             </label>
 
             {error ? (
-              <div className="form-error" role="alert">
+              <div className="form-error" role="alert" id="login-form-error">
                 <Icon name="alert" size={16} />
                 <span>{error}</span>
               </div>

@@ -48,7 +48,7 @@ export function Sidebar({
         tabIndex={menuOpen ? 0 : -1}
         aria-label="Close navigation"
       />
-      <aside className={`sidebar ${menuOpen ? "is-open" : ""}`}>
+      <aside id="app-sidebar" className={`sidebar ${menuOpen ? "is-open" : ""}`}>
         <div className="sidebar__brand">
           <a
             className="brand"
