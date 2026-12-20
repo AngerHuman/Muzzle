@@ -164,7 +164,7 @@ describe("createSudoOpsHandler describe", () => {
 });
 
 describe("sudo.request op", () => {
-  test("mints a verified grant: ok frame, persisted row, admin broadcast", async () => {
+  test("mints a verified grant: ok response, persisted row, admin broadcast", async () => {
     const db = openDatabase(":memory:");
     insertExclave(db, EXCLAVE_ID);
     const { deps, signer, broadcasts } = makeHarness(db);
@@ -396,7 +396,7 @@ describe("sudo.status and sudo.report ops", () => {
     expect(status.grant).not.toBeNull();
     expect(status.reported).toBe(false);
 
-    // The report: an ok frame with `{ reported: true }`, the grant wiped.
+    // The report: an ok response with `{ reported: true }`, the grant wiped.
     const reportPeer = makePeer();
     const reportOutcome = await handler.handle(reportPeer, {
       opId: 10,
@@ -485,7 +485,7 @@ describe("sudo.status and sudo.report ops", () => {
 });
 
 describe("sudo ops error mapping", () => {
-  test("a SudoError becomes an err frame with its code, message and details", async () => {
+  test("a SudoError becomes an error response with its code, message and details", async () => {
     const db = openDatabase(":memory:");
     // No exclave row: the service throws `not_found` (an exclave the hub never
     // admitted), which the handler must map onto the error frame verbatim.
@@ -541,7 +541,7 @@ describe("sudo.execdDownloadToken op", () => {
     return { outcome, peer };
   }
 
-  test("dispatches to the service and answers an ok frame with the mint result", async () => {
+  test("dispatches to the service and answers an ok response with the mint result", async () => {
     const { outcome, peer } = await handleMint({ posture: null }, 3);
 
     expect(outcome).toEqual({ status: "ok", errorCode: null });
@@ -552,7 +552,7 @@ describe("sudo.execdDownloadToken op", () => {
     });
   });
 
-  test("forwards a service refusal as an err frame with the reason", async () => {
+  test("forwards a service refusal as an error response with the reason", async () => {
     const { outcome, peer } = await handleMint({ sudoEnabled: 0 }, 4);
 
     expect(outcome).toEqual({ status: "err", errorCode: "sudo_disabled" });

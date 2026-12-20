@@ -27,7 +27,7 @@ import type { CloseReason } from "./types";
  *
  * Each responsibility lives in its own module (slot registry, presence, session
  * lifecycle, admin bus, heartbeat); this file is composition and the thin
- * delegation that keeps the domain's public surface unchanged.
+ * delegation over them.
  */
 export class Hub implements PresenceSource, AdminNotifications {
   private readonly slots = new SlotRegistry();

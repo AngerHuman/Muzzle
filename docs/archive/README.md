@@ -21,6 +21,7 @@ local paths were removed before publication.
 | [`dynamic-keys.md`](dynamic-keys.md) | Research notes on dynamic key delivery |
 | [`open-source-options.md`](open-source-options.md) | Open-source landscape / alternatives research |
 | [`secretless-binary.md`](secretless-binary.md) | Research notes on secretless binaries |
+| [`spike-fexecve-result.md`](spike-fexecve-result.md) | Historical record of the `fexecve`/`systemd-run` spike |
 
 ## Patches and implementation notes
 

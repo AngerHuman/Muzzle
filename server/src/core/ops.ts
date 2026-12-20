@@ -78,13 +78,6 @@ export interface OpOutcome {
 export interface ExclaveOpsHandler<Peer extends OpsPeer = OpsPeer> {
   describe(): ExclaveOpsDescriptor;
   handle(conn: Peer, payload: Record<string, unknown>): Promise<OpOutcome>;
-  /**
-   * An oversized frame; the handler owns the error code/message. Optional:
-   * `composeExclaveOps` forwards it to the first composed handler only, so
-   * later handlers need not implement it (the composer answers itself when
-   * the first handler has none).
-   */
-  oversize?(conn: Peer, bytes: number): void;
 }
 
 /**
@@ -177,7 +170,6 @@ function sendComposeErr(
  *   per-(exclave, method) window instead, leaving the shared budget (and the
  *   other methods) untouched; malformed and unknown frames still spend the
  *   shared window.
- * - `oversize()` is forwarded to the first handler, which owns the frame cap.
  *
  * The composed handler never rejects; a defect inside a sub-handler becomes a
  * `server_error` frame. `retryable` is not stamped here — the hub's error
@@ -290,18 +282,6 @@ export function composeExclaveOps(
       } catch {
         return sendComposeErr(conn, opId, "server_error");
       }
-    },
-    oversize(conn, bytes) {
-      const [first] = handlers;
-      if (first?.oversize !== undefined) {
-        first.oversize(conn, bytes);
-        return;
-      }
-      sendComposeErr(conn, null, "bad_request", {
-        reason: "too_large",
-        maxBytes: buildOpsLimits(config).maxOpFrameBytes,
-        bytes,
-      });
     },
   };
 }

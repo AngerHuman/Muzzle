@@ -165,9 +165,10 @@ class TunnelExclaveConnection implements ExclaveConnection {
   }
 
   /**
-   * Drops the op's timing entry when it settled WITHOUT an `ok`/`err` frame —
-   * the handler crashed before `send()` ran (`opsPort.onOp`'s catch). The
-   * `ok`/`err` branches of {@link send} consume the entry themselves.
+   * Drops the op's timing entry when it settled WITHOUT a result/error
+   * response — the handler crashed before `send()` ran (`opsPort.onOp`'s
+   * catch). The result/error branches of {@link send} consume the entry
+   * themselves.
    */
   noteOpAbort(opId: number): void {
     this.opStartedAt.delete(opId);
@@ -179,7 +180,7 @@ class TunnelExclaveConnection implements ExclaveConnection {
 
     if (frame.type === "ok") {
       const opId = typeof frame.opId === "number" ? frame.opId : undefined;
-      // An `ok` without a usable op id cannot be addressed on the v2 stream;
+      // An ok without a usable op id cannot be addressed on the tunnel;
       // unreachable in practice (the ops handler validates opId first).
       if (opId === undefined) return true;
       const startedAt = this.opStartedAt.get(opId);
@@ -508,8 +509,8 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         try {
           record(await ops.handle(connection, payload));
         } catch {
-          // The handler crashed before any frame went out: consume the
-          // timing entry the `ok`/`err` frames would have consumed.
+          // The handler crashed before any response went out: consume the
+          // timing entry the result/error responses would have consumed.
           connection.noteOpAbort(op.opId);
           record({ status: "err", errorCode: "server_error" });
         }

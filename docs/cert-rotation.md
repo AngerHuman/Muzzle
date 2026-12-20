@@ -31,9 +31,9 @@ lastSeenAt > MUZZLE_ROTATION_WINDOW_MS` (default 24 h) and, when the query
 carries `?pinsHash=<sha256 hex>`, `upgraded = lastPinsHash === pinsHash`.
 
 There is no separate `pins` frame: the attestation rides in `ATTEST`
-(`packages/wire/src/messages/handshake.ts:167-168`), and the Hub hashes it in
-`onAttest` (`server/src/features/hub/ports-v2.ts:338`, calling
-`pinsHashOfFingerprints` at `:344`). An empty pin set,
+(`packages/wire/src/messages/handshake.ts:166`), and the Hub hashes it in
+`onAttest` (`server/src/features/hub/ports-v2.ts:374`, calling
+`pinsHashOfFingerprints` at `:380`). An empty pin set,
 or a set that is not entirely sha256 hex, is dropped — `lastPinsHash` then
 stays `null` and the gate stays red.
 

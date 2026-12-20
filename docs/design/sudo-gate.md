@@ -15,7 +15,7 @@ belongs on the Hub, where the future risk engine attaches (§7).
 
 **Related decisions:** the multiplexer (`feat/mcp-multiplexer`) is paused. Sudo
 Gate does **not** rely on sharing a session across MCP instances.
-[`docs/design/spike-fexecve-result.md`](./spike-fexecve-result.md) is a
+[`docs/archive/spike-fexecve-result.md`](../archive/spike-fexecve-result.md) is a
 historical record of the spike; the live behavior is described here.
 
 ---
@@ -144,7 +144,7 @@ so a replay of an earlier request cannot ride a posture that has since changed:
   "matches".
 - Every disagreement answers `SudoError("sudo_unavailable", …)` with
   `details.reason = "posture_mismatch"` and `details.field` naming the field
-  (409 over REST, an `err` frame with the same details on the op wire). No
+  (409 over REST, an error response with the same details on the op wire). No
   `sudo_requests` row is written, no `jti` is minted, no `sudo.resolved` event
   is broadcast and the expiry coordinator is not re-armed. The refusal is
   logged as `[sudo] gate refused {exclaveId, reason, command, field}`.
@@ -389,16 +389,16 @@ between those two lines.**
 
 ## 8. What was removed in 2.0.0 (and why)
 
-| Removed                                                                                                     | Why                                                                                                                                              |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `/etc/muzzle/sudo-policy.json`, `clients/execd/src/policy.ts`, profiles, `argv` matchers                    | Allow-all: command policy belongs on the Hub as a future risk engine; a local file gave a false sense of containment and drifted from reality    |
-| `allowedBins` / `allowedBinsCorrupt` (`ExclaveSudoState`, `bin_not_allowed`, `scope_corrupt`)               | Same: no binary allowlist on server or UI                                                                                                        |
-| `profile` in `SudoGrantPayload`, `SudoRequestParams`, `ExecdPrepare*`                                       | Spec is explicit; the Hub signs the exact spec                                                                                                   |
-| `policyHash` in posture                                                                                     | Nothing to hash; posture reports `hostId`, `pinnedGrantKids`, `agentUid`, `version`                                                              |
-| `policy_unavailable`, `policy_denied` error codes                                                           | Replaced by `protocol_mismatch`; there is no policy file to miss or fail                                                                         |
-| `/etc/muzzle/executor.json`, `loadExecutorConfig`, `--config`, `--policy`, `--print-unit`, `--check-config` | All ceilings are compiled in (`EXECD_DEFAULTS`); CLI commands are `run`, `status`, `keys set`, `uninstall` (plus the `--version`/`-v` flag)      |
-| `1.0.0` backward compatibility                                                                              | No dual-protocol shim: older agents receive `protocol_mismatch` (accepted rollout break)                                                         |
-| `fexecve`/`execveat` TOCTOU closure                                                                         | Deferred follow-up: current mitigation is root-owned path chain + `sha256` re-check (see [`spike-fexecve-result.md`](./spike-fexecve-result.md)) |
+| Removed                                                                                                     | Why                                                                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/etc/muzzle/sudo-policy.json`, `clients/execd/src/policy.ts`, profiles, `argv` matchers                    | Allow-all: command policy belongs on the Hub as a future risk engine; a local file gave a false sense of containment and drifted from reality             |
+| `allowedBins` / `allowedBinsCorrupt` (`ExclaveSudoState`, `bin_not_allowed`, `scope_corrupt`)               | Same: no binary allowlist on server or UI                                                                                                                 |
+| `profile` in `SudoGrantPayload`, `SudoRequestParams`, `ExecdPrepare*`                                       | Spec is explicit; the Hub signs the exact spec                                                                                                            |
+| `policyHash` in posture                                                                                     | Nothing to hash; posture reports `hostId`, `pinnedGrantKids`, `agentUid`, `version`                                                                       |
+| `policy_unavailable`, `policy_denied` error codes                                                           | Replaced by `protocol_mismatch`; there is no policy file to miss or fail                                                                                  |
+| `/etc/muzzle/executor.json`, `loadExecutorConfig`, `--config`, `--policy`, `--print-unit`, `--check-config` | All ceilings are compiled in (`EXECD_DEFAULTS`); CLI commands are `run`, `status`, `keys set`, `uninstall` (plus the `--version`/`-v` flag)               |
+| `1.0.0` backward compatibility                                                                              | No dual-protocol shim: older agents receive `protocol_mismatch` (accepted rollout break)                                                                  |
+| `fexecve`/`execveat` TOCTOU closure                                                                         | Deferred follow-up: current mitigation is root-owned path chain + `sha256` re-check (see [`spike-fexecve-result.md`](../archive/spike-fexecve-result.md)) |
 
 ---
 

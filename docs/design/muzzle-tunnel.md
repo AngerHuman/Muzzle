@@ -152,7 +152,7 @@ ErrorMessage.build({ opId: null, code: "auth_failed", message: "denied", retryab
 EventAck.build({ eventId: 42 });
 ```
 
-`Hello.min`/`Hello.max` and `Welcome.version` are the **ops protocol** version, not the wire version. The client declares `min: 1, max: 1` (`clients/basic/src/channel/assemble.ts:47-49`, used at `:178-179`), and the hub replies `version: 1` (`server/src/features/hub/ports-v2.ts:289`, value `EXCLAVE_PROTOCOL_VERSION = 1` in `server/src/features/vault/ops.ts:34`). `0x02` in the header is the **wire format** version (`PROTOCOL_VERSION = 2`, `packages/wire/src/version.ts`): header, type registry, and codec. The versions are independent: the ops version travels in the `Hello`/`Welcome` body, the wire version in byte 4 of the header, and changing the latter breaks frame parsing entirely. Do not read `0x02` as "ops v2".
+There is no ops-protocol version negotiation: `Hello` carries no `min`/`max` and `Welcome` carries no `version` (removed in `0.2.0` — every exclave is rebuilt and redeployed with the Hub, so there is nothing to negotiate). `0x02` in the header is the **wire format** version (`PROTOCOL_VERSION = 2`, `packages/wire/src/version.ts`): header, type registry, and codec. It is the only wire revision; changing it breaks frame parsing entirely.
 
 ### Normative phase and direction matrix (15 domain messages)
 

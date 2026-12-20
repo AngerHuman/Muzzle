@@ -443,8 +443,8 @@ export function pinsOfPem(certPem: string): CertPins {
 
 /**
  * Stable digest of a pinned-cert set: sha256 over the sorted normalized
- * fingerprints, one per line. The client reports it in a `pins` frame after
- * every `welcome`; the rotation gate (`rotation-status?pinsHash=…`) compares it
+ * fingerprints, one per line. The client reports it in `Attest.pins` during
+ * the handshake; the rotation gate (`rotation-status?pinsHash=…`) compares it
  * against the pin set embedded in the newly built binaries, which lets the
  * server tell an upgraded binary from an old one that merely stays online.
  * Order-independent, so `[old, new]` and `[new, old]` hash identically.

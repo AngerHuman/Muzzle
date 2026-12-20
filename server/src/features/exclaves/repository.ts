@@ -151,7 +151,7 @@ export function incrementDownloads(db: Database, id: string): void {
 /**
  * Stamps the last successful mTLS handshake — the liveness input to the
  * rotation gate. When the client also attested its embedded server-pin set
- * (`pins` frame), the hash is recorded too: it proves which binary generation
+ * (`Attest.pins`), the hash is recorded too: it proves which binary generation
  * is running, which `last_seen_at` alone cannot.
  */
 export function touchExclaveSeen(

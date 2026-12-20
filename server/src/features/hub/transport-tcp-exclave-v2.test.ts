@@ -48,7 +48,6 @@ const FAKE_OPS: ExclaveOpsHandler = {
     },
   }),
   handle: async () => ({ status: "ok", errorCode: null }),
-  oversize: () => {},
 };
 
 interface Harness {

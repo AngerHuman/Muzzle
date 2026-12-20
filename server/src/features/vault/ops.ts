@@ -401,12 +401,5 @@ export function createVaultOpsHandler(
         return sendOpErr(conn, opId, "server_error");
       }
     },
-    oversize(conn, bytes) {
-      sendOpErr(conn, null, "bad_request", {
-        reason: "too_large",
-        maxBytes: Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES),
-        bytes,
-      });
-    },
   };
 }

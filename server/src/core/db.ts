@@ -519,7 +519,7 @@ function migrateSecretBindingsTable(db: Database): void {
 /**
  * Adds the rotation-gate columns `exclaves.last_seen_at` (set on every
  * successful mTLS handshake) and `exclaves.last_pins_hash` (set when the
- * client attests its embedded server-pin set in a `pins` frame) to databases
+ * client attests its embedded server-pin set in `Attest.pins`) to databases
  * created before the columns existed. Fresh databases get them from SCHEMA.
  */
 function migrateExclavesRotationColumns(db: Database): void {

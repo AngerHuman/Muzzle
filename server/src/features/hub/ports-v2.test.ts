@@ -772,7 +772,6 @@ describe("opsPort.onOp", () => {
         seen.push(payload);
         return { status: "ok", errorCode: null };
       },
-      oversize: () => {},
     };
     const rig = makeRig({}, { ops: capturing });
     const tunnel = admittedTunnel(rig, "ex_1");

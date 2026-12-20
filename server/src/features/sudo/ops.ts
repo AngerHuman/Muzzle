@@ -160,7 +160,5 @@ export function createSudoOpsHandler(deps: SudoServiceDeps): ExclaveOpsHandler {
         return sendOpErr(conn, opId, "server_error", COMPOSE_ERROR_MESSAGES.server_error);
       }
     },
-    // No `oversize`: `composeExclaveOps` forwards oversize frames to the
-    // first composed handler (the vault one), which owns the frame cap.
   };
 }
