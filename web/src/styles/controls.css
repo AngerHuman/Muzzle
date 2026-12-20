@@ -1,0 +1,238 @@
+/* ── Toolbar / filters ───────────────────────────────────────────── */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 248px;
+  height: 32px;
+  padding-left: 30px;
+  border: 1px solid var(--control-border);
+  border-radius: 9px;
+  background: var(--panel-inset);
+  color: var(--faint);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.search:focus-within {
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 3px var(--focus-glow);
+}
+
+.search > svg {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+}
+
+.search__input {
+  width: 100%;
+  height: 100%;
+  padding: 0 28px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  outline: 0;
+}
+
+.search__input::placeholder {
+  color: var(--faint);
+}
+
+.search__clear {
+  position: absolute;
+  right: 5px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+}
+
+.search__clear:hover {
+  background: var(--ghost-active);
+  color: var(--text);
+}
+
+.filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 3px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--ghost);
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
+}
+
+.filter-chip span {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+}
+
+.filter-chip:hover {
+  background: var(--ghost-hover);
+  color: var(--text-soft);
+}
+
+.filter-chip.is-active {
+  background: var(--ghost-active);
+  color: var(--text);
+  box-shadow: 0 1px 0 var(--ghost-hover) inset;
+}
+
+.filter-chip.is-active span {
+  color: var(--accent-text);
+}
+
+.mode-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: -4px 2px 16px;
+}
+
+.mode-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--faint);
+  font-size: 10px;
+}
+
+.mode-legend__item code {
+  padding: 2px 6px;
+  border: 1px solid var(--accent-border);
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 9px;
+}
+
+/* ── Empty / error / skeleton ────────────────────────────────────── */
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 52px 24px;
+  text-align: center;
+}
+
+.empty-state__icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 15px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--wash);
+  color: var(--muted);
+}
+
+.empty-state h3 {
+  color: var(--text-soft);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.empty-state p {
+  max-width: 340px;
+  margin-top: 5px;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.empty-state__action {
+  margin-top: 16px;
+}
+
+.inline-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--danger-border-soft);
+  border-radius: 11px;
+  background: var(--danger-soft);
+}
+
+.inline-error__icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  flex: none;
+}
+
+.inline-error__copy strong {
+  color: var(--danger-text-strong);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.inline-error__copy p {
+  margin-top: 2px;
+  color: var(--danger-text);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.inline-error .button {
+  margin-left: auto;
+  flex: none;
+}
+
+.skeleton-row td {
+  padding-top: 20px;
+  padding-bottom: 20px;
+}
+
+.skeleton-line {
+  display: block;
+  height: 9px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, var(--wash), var(--ink-08), var(--wash));
+  background-size: 200% 100%;
+  animation: shimmer 1.7s ease infinite;
+}

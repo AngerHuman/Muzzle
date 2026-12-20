@@ -1,0 +1,586 @@
+/* ── Panels & tables ─────────────────────────────────────────────── */
+
+.panel {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel-sheen) var(--surface-tint);
+  box-shadow: var(--shadow-panel);
+}
+
+.panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 60px;
+  padding: 13px 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.panel__head--toolbar {
+  flex-wrap: wrap;
+}
+
+.panel__title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 23px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--ghost-hover);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+}
+
+.panel__padded {
+  padding: 20px;
+}
+
+.table-wrap {
+  /* Anchor absolutely positioned .visually-hidden descendants to this scroll
+     wrapper so they cannot extend the document width on narrow screens. */
+  position: relative;
+  width: 100%;
+  overflow-x: auto;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.data-table thead th {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--hairline);
+  color: var(--faint);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-align: left;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.data-table thead th:first-child {
+  padding-left: 20px;
+}
+
+.data-table thead th:last-child {
+  padding-right: 20px;
+}
+
+.data-table tbody td {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--wash-strong);
+  color: var(--text-soft);
+  vertical-align: middle;
+}
+
+.data-table tbody td:first-child {
+  padding-left: 20px;
+}
+
+.data-table tbody td:last-child {
+  padding-right: 20px;
+}
+
+.data-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.data-table tbody tr {
+  transition: background 140ms ease;
+}
+
+.data-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
+.data-table tbody tr.is-revoked .exclave-cell__name {
+  color: var(--muted);
+}
+
+.data-table tbody tr.is-revoked .exclave-cell__icon {
+  opacity: 0.55;
+}
+
+.th-actions,
+.td-actions {
+  text-align: right;
+  width: 104px;
+}
+
+.th-mode,
+.td-mode {
+  width: 76px;
+  text-align: center;
+}
+
+.td-mode {
+  text-align: center;
+}
+
+.col-scope {
+  min-width: 190px;
+}
+
+.col-updated {
+  width: 104px;
+}
+
+.date-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.date-cell span {
+  color: var(--faint);
+  font-size: 9.5px;
+}
+
+.date-cell--plain {
+  display: inline;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mono-muted {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.exclave-cell {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.exclave-cell__icon,
+.secret-cell__icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--wash);
+  color: var(--muted);
+  flex: none;
+}
+
+.exclave-cell__copy,
+.secret-cell__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.exclave-cell__name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exclave-cell__id {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+}
+
+.target-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.target-cell__code {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.token-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--ghost-raised);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.token-badge svg {
+  color: var(--faint);
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 23px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.status-pill--active {
+  border-color: var(--green-border-soft);
+  background: var(--green-soft);
+  color: var(--green-text);
+}
+
+.status-pill--revoked {
+  border-color: var(--danger-border-soft);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.status-pill--revoked .status-dot {
+  background: var(--danger);
+  box-shadow: none;
+}
+
+.status-pill--ok {
+  border-color: var(--green-border-soft);
+  background: var(--green-soft);
+  color: var(--green-text);
+}
+
+.status-pill--err {
+  border-color: var(--danger-border-soft);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.status-pill--err .status-dot {
+  background: var(--danger);
+  box-shadow: none;
+}
+
+.status-pill--warn {
+  border-color: var(--warn-border-soft);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.status-pill--warn .status-dot {
+  background: var(--warn);
+  box-shadow: none;
+}
+
+/* --- Unified logs feed ------------------------------------------------------
+   The Ops | Sudo tabs are gone: one chronological stream with category pills
+   (a radiogroup, not a tablist — the pills filter a single view). The row
+   rails, inspector drawer and toolbar styles live in styles/logs.css, which is
+   imported after this module. */
+
+/* Secret, sudo and system events are told apart visually: an edge stripe on
+   the row's first cell, plus a compact kind badge next to the subject.
+   Scoped to .logs-table so the stripe selectors outrank the generic
+   .data-table cell rules that precede them. Errors and denials override the
+   family rail with red — triage wins over category. */
+.logs-table .log-row--secrets td:first-child {
+  box-shadow: inset 3px 0 var(--rail-secrets);
+}
+
+.logs-table .log-row--sudo td:first-child {
+  box-shadow: inset 3px 0 var(--rail-sudo);
+}
+
+.logs-table .log-row--system td:first-child {
+  box-shadow: inset 3px 0 var(--rail-system);
+}
+
+.logs-table .log-row--err td:first-child {
+  box-shadow: inset 3px 0 var(--rail-err);
+}
+
+.log-kind {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 7px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.log-kind svg {
+  flex: none;
+}
+
+.log-kind--secrets {
+  border-color: var(--blue-border);
+  background: var(--blue-soft);
+  color: var(--blue-text);
+}
+
+.log-kind--sudo {
+  border-color: var(--violet-border);
+  background: var(--violet-soft);
+  color: var(--violet-text);
+}
+
+.log-kind--system {
+  border-color: var(--line-strong);
+  background: var(--wash);
+  color: var(--muted);
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.download-tally {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.secret-cell {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.secret-cell__icon {
+  border-color: var(--accent-border-faint);
+  background: var(--accent-faint);
+  color: var(--accent-text);
+}
+
+/* Bound rows keep the key glyph; the tile carries the provenance cue — the
+   status-pill language: soft tint, tinted border, colored glyph. Violet is
+   the one hue no status or action owns yet. */
+.secret-cell__icon--bound {
+  border-color: var(--violet-border);
+  background: var(--violet-soft);
+  color: var(--violet-text);
+}
+
+.secret-cell__key {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.secret-cell__value {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.mode-state {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 48px;
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 9.5px;
+  font-weight: 550;
+}
+
+.mode-state--on {
+  border-color: var(--green-border-soft);
+  background: var(--green-soft);
+  color: var(--green-text);
+}
+
+.mode-state--off {
+  background: var(--ghost);
+  color: var(--faint);
+}
+
+.mode-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mode-picker__option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--ghost);
+  color: var(--muted);
+  text-align: left;
+  transition:
+    border-color 150ms ease,
+    background 150ms ease,
+    color 150ms ease;
+}
+
+.mode-picker__option:hover {
+  border-color: var(--line-strong);
+  background: var(--wash);
+}
+
+.mode-picker__option.is-on {
+  border-color: var(--accent-border-strong);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.mode-picker__mark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  color: var(--accent-text);
+  margin-top: 1px;
+}
+
+.mode-picker__option.is-on .mode-picker__mark {
+  border-color: var(--accent-strong);
+  background: var(--accent-mid);
+}
+
+.mode-picker__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mode-picker__copy strong {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.mode-picker__copy span {
+  color: var(--faint);
+  font-size: 9px;
+  line-height: 1.35;
+}
+
+.scope-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ghost-raised);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.scope-chip svg {
+  color: var(--faint);
+}
+
+.scope-chip--bin {
+  border-color: var(--violet-border-soft);
+  background: var(--violet-faint);
+  color: var(--violet-text);
+}
+
+.scope-chip--bin svg {
+  color: var(--violet-text);
+}
+
+.scope-empty {
+  color: var(--faint);
+}
+
+.panel__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 20px;
+  border-top: 1px solid var(--line);
+  color: var(--faint);
+  font-size: 9.5px;
+}
+
+.panel__foot-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}

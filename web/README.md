@@ -88,8 +88,12 @@ when `matchMedia` is unavailable.
   inline `<html>` background for an exact first paint; `useTheme` removes that
   inline style once mounted (CSS `html { background: var(--bg) }` takes over),
   so the `@media print` light tokens always win when printing.
-- **Architecture:** `src/index.css` defines Tier 1 base tokens in `:root`
-  (dark) and `:root[data-theme="light"]`, Tier 2 derived tokens computed once
+- **Architecture:** `src/index.css` is an import-only entry point that pulls in
+  `src/styles/*.css` in cascade order (tokens, primitives, shell, data,
+  controls, dialogs/forms, login, feedback, responsive, form extras, exclaves,
+  Logs, theme, print).
+  `src/styles/tokens.css` defines Tier 1 base tokens in `:root` (dark) and
+  `:root[data-theme="light"]`, Tier 2 derived tokens computed once
   via `color-mix(in oklch, …)` from the Tier 1 values, and one set of component
   rules that only reference tokens. There are no per-component theme overrides,
   no duplicated stylesheets and no `filter: invert()` hacks; `color-scheme` on
@@ -244,7 +248,8 @@ src/
 ├── api.ts                # typed fetch client (cookie-authenticated)
 ├── icons.tsx             # inline icon set and logo
 ├── format.ts             # date / byte / token helpers
-├── index.css             # design system and responsive layout
+├── index.css             # stylesheet entry point (imports src/styles/* in cascade order)
+├── styles/               # design system and responsive layout modules
 ├── shared/               # routes, API types, admin WS live tail
 ├── components/           # shell, dialogs, toasts, table primitives
 ├── pages/                # Login, Exclaves, Secrets, Sources, Logs

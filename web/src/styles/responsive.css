@@ -1,0 +1,413 @@
+/* ── Responsive ──────────────────────────────────────────────────── */
+
+@media (max-width: 1280px) {
+  .col-server {
+    display: none;
+  }
+}
+
+@media (max-width: 1180px) {
+  .stats-grid--four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1080px) {
+  .col-token {
+    display: none;
+  }
+
+  .login__story {
+    padding-right: 40px;
+    padding-left: 40px;
+  }
+
+  .login__features {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 980px) {
+  .login {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .login__story {
+    display: none;
+  }
+
+  .login__panel {
+    min-height: 100vh;
+    padding: 24px;
+  }
+
+  .login-card__mobile-brand {
+    display: flex;
+  }
+
+  .app-content {
+    padding: 30px 26px 48px;
+  }
+
+  .topbar {
+    padding: 0 22px;
+  }
+}
+
+@media (max-width: 860px) {
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 60;
+    height: 100dvh;
+    transform: translateX(-102%);
+    /* visibility:hidden keeps the closed drawer out of the tab order and the
+       accessibility tree; the delayed transition lets the slide-out finish
+       before it hides. */
+    visibility: hidden;
+    transition:
+      transform 240ms cubic-bezier(0.2, 0.7, 0.2, 1),
+      visibility 0s linear 240ms;
+    box-shadow: var(--shadow-drawer);
+  }
+
+  .sidebar.is-open {
+    transform: translateX(0);
+    visibility: visible;
+    transition:
+      transform 240ms cubic-bezier(0.2, 0.7, 0.2, 1),
+      visibility 0s;
+  }
+
+  .sidebar__close {
+    display: inline-flex;
+  }
+
+  .sidebar-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: block;
+    padding: 0;
+    border: 0;
+    background: var(--scrim);
+    opacity: 0;
+    pointer-events: none;
+    backdrop-filter: blur(3px);
+    transition: opacity 200ms ease;
+  }
+
+  .sidebar-scrim.is-open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .topbar__menu {
+    display: inline-flex;
+    margin-left: -6px;
+  }
+
+  .topbar__chat {
+    display: none;
+  }
+
+  .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stats-grid--three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .panel__head--toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .toolbar {
+    justify-content: space-between;
+  }
+
+  .search {
+    flex: 1;
+    width: auto;
+    min-width: 180px;
+  }
+
+  .filter-chips {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+
+  .col-created {
+    display: none;
+  }
+}
+
+@media (min-width: 861px) and (max-width: 1080px) {
+  .secrets-table .col-updated {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .page-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 18px;
+  }
+
+  .page-head__actions {
+    width: 100%;
+  }
+
+  .page-head__actions .button {
+    width: 100%;
+  }
+}
+
+@media (max-width: 740px) {
+  .col-scope {
+    display: none;
+  }
+
+  .secrets-table .col-updated {
+    display: none;
+  }
+
+  .mode-legend {
+    gap: 8px 14px;
+  }
+
+  .mode-legend__item span {
+    display: none;
+  }
+
+  .col-updated {
+    display: none;
+  }
+
+  .panel__foot {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 600px) {
+  .app-content {
+    padding: 22px 16px 40px;
+  }
+
+  .topbar {
+    height: 56px;
+    padding: 0 16px;
+  }
+
+  .env-pill {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 8.5px;
+  }
+
+  .page-head h1 {
+    font-size: 27px;
+  }
+
+  .stats-grid,
+  .stats-grid--three,
+  .stats-grid--four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .stats-grid--three .stat-card:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .stat-card {
+    grid-template-columns: 30px minmax(0, 1fr);
+    column-gap: 10px;
+    min-height: 72px;
+    padding: 13px 14px;
+  }
+
+  .stat-card__icon {
+    width: 30px;
+    height: 30px;
+  }
+
+  .stat-card__body {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+
+  .stat-card__label {
+    max-width: 100%;
+    font-size: 8.5px;
+    letter-spacing: 0.07em;
+    white-space: nowrap;
+  }
+
+  .stat-card__value {
+    margin-left: 0;
+    margin-top: 1px;
+    font-size: 22px;
+  }
+
+  .stat-card__detail {
+    font-size: 9.5px;
+  }
+
+  .stats-grid--three .stat-card:last-child .stat-card__body {
+    flex-direction: row;
+    align-items: baseline;
+  }
+
+  .stats-grid--three .stat-card:last-child .stat-card__value {
+    margin-left: auto;
+  }
+
+  .panel__head {
+    padding: 12px 15px;
+  }
+
+  .panel__title {
+    font-size: 12px;
+  }
+
+  .data-table thead th,
+  .data-table tbody td {
+    padding-right: 11px;
+    padding-left: 11px;
+  }
+
+  .data-table thead th:first-child,
+  .data-table tbody td:first-child {
+    padding-left: 15px;
+  }
+
+  .data-table thead th:last-child,
+  .data-table tbody td:last-child {
+    padding-right: 15px;
+  }
+
+  .th-mode,
+  .td-mode {
+    width: 58px;
+  }
+
+  .mode-state {
+    min-width: 0;
+    padding: 0 6px;
+  }
+
+  .mode-state span:last-child {
+    display: none;
+  }
+
+  .exclaves-table .col-target {
+    display: none;
+  }
+
+  .exclaves-table .th-actions,
+  .exclaves-table .td-actions {
+    width: 68px;
+  }
+
+  .exclaves-table .download-tally {
+    display: none;
+  }
+
+  .secrets-table .secret-cell__value {
+    display: none;
+  }
+
+  .exclave-cell__icon,
+  .secret-cell__icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .login__panel {
+    padding: 16px;
+  }
+
+  .login-card {
+    padding: 24px 20px;
+    border-radius: 16px;
+  }
+
+  .login-card h2 {
+    font-size: 21px;
+  }
+
+  .dialog-backdrop {
+    padding: 0;
+  }
+
+  .dialog {
+    width: 100%;
+    max-height: 100dvh;
+    min-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .dialog__head {
+    padding: 20px 18px 16px;
+  }
+
+  .dialog__body {
+    padding: 18px;
+  }
+
+  .field-row {
+    grid-template-columns: minmax(0, 1fr) 92px;
+  }
+
+  .bound-origin__meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dialog__actions--split {
+    flex-direction: column-reverse;
+  }
+
+  .dialog__actions--split .button {
+    width: 100%;
+  }
+
+  .toast-viewport {
+    right: 16px;
+    bottom: 16px;
+  }
+}
+
+@media (max-width: 370px) {
+  .stats-grid,
+  .stats-grid--three,
+  .stats-grid--four {
+    grid-template-columns: 1fr;
+  }
+
+  .stats-grid--three .stat-card:last-child {
+    grid-column: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}

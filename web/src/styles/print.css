@@ -1,0 +1,98 @@
+/* ============================================================================
+   Print: force light surfaces and hide interactive chrome so audit printouts
+   never waste dark toner. Tier 2 tokens re-derive from these Tier 1 values.
+   ========================================================================== */
+@media print {
+  /* The selector list matches :root[data-theme="light"] specificity so print
+     tokens win in both themes regardless of source order. Every base hue is
+     forced to its light value so a printout is identical whether the screen
+     theme was dark or light (Tier 2 tokens re-derive from these bases). */
+  :root,
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #ffffff;
+    --bg-soft: #ffffff;
+    --panel: #ffffff;
+    --panel-raised: #ffffff;
+    --panel-inset: #f4f6f8;
+    --ink: #000000;
+    --text: #000000;
+    --text-soft: #1f2937;
+    --muted: #374151;
+    --faint: #4b5563;
+    --code-text: #111827;
+    --accent: #bef24b;
+    --accent-bright: #cdf76a;
+    --accent-deep: #6a9a1e;
+    --accent-ink: #0f1705;
+    --accent-text: #3b5e08;
+    --accent-ring: #2b4a05;
+    --green: #0f8a5f;
+    --green-text: #0b6e4b;
+    --danger: #dc2626;
+    --danger-text: #b91c1c;
+    --danger-text-strong: #991b1b;
+    --warn: #b45309;
+    --warn-text: #92400e;
+    --blue: #2563eb;
+    --blue-text: #1d4ed8;
+    --violet: #6d28d9;
+    --violet-text: #5b21b6;
+    --control-border: #7d8694;
+    --surface-tint: #ffffff;
+    --panel-sheen: none;
+    --card-sheen: none;
+    --row-hover: transparent;
+    --shadow-panel: none;
+    --shadow-popover: none;
+    --shadow-dialog: none;
+    --shadow-card: none;
+    --shadow-drawer: none;
+  }
+
+  /* Belt and braces: even if React never mounted and the boot script's inline
+     first-paint styles are still on <html>, print stays white. */
+  html {
+    background: #ffffff !important;
+    color-scheme: light !important;
+  }
+
+  /* Last module in the cascade: at equal specificity these win over the screen
+     rules, so no !important is needed to keep chrome out of printouts. */
+  .sidebar,
+  .topbar,
+  .toast-viewport,
+  .skip-link,
+  .theme-toggle,
+  .login__theme,
+  .logs-head__actions,
+  .logs-toolbar,
+  .logs-paused-banner,
+  .log-row__inspect,
+  .log-exclave__filter {
+    display: none;
+  }
+
+  body::before {
+    display: none;
+  }
+
+  /* Print the whole ledger, not just the visible scrollport: release every
+     scroll container and sticky header, and keep rows unbroken across pages. */
+  .logs-feed,
+  .logs-feed-wrap,
+  .table-wrap,
+  .panel {
+    max-height: none;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .table-wrap.logs-feed .data-table thead th {
+    position: static;
+  }
+
+  .data-table tr {
+    break-inside: avoid;
+  }
+}

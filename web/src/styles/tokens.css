@@ -1,0 +1,385 @@
+@font-face {
+  font-family: "Inter";
+  src: url("../fonts/inter-latin.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../fonts/jetbrains-mono-latin.woff2") format("woff2");
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ============================================================================
+   Tier 1: theme-scoped base tokens. Dark is the default; the light palette
+   lives in :root[data-theme="light"] below. Component rules never use raw
+   colors — only these tokens and the Tier 2 derivatives computed under them.
+   ========================================================================== */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces & elevation */
+  --bg: #08090b;
+  --bg-soft: #0b0d10;
+  --panel: #0e1114;
+  --panel-raised: #12161b;
+  --panel-inset: #101317;
+  --scrim: rgba(3, 4, 5, 0.72);
+  --scrim-soft: rgba(0, 0, 0, 0.45);
+
+  /* Panel base + sheen. The base paints UNDER the sheen gradient: dark keeps
+     a transparent base (pixel-identical to the historical gradient-over-canvas
+     look); light paints white so panels render white on the near-white canvas
+     instead of picking up the darkening ink wash. */
+  --surface-tint: transparent;
+  --panel-sheen: linear-gradient(180deg, var(--ghost), var(--hairline));
+  --card-sheen: linear-gradient(180deg, var(--wash), var(--hairline));
+
+  /* Form-control boundary (WCAG 1.4.11): 40% ink clears 3:1 against panel,
+     canvas, inset and the ghost-raised input fill in dark; light uses a solid
+     slate with the same guarantee. */
+  --control-border: color-mix(in oklch, var(--ink) 40%, transparent);
+
+  /* Mix base for Tier 2: --ink washes move a surface toward the foreground
+     (white in dark, slate in light). */
+  --ink: #ffffff;
+
+  /* Text hierarchy */
+  --text: #eef1f5;
+  --text-soft: #c5cbd4;
+  --muted: #8a929e;
+  --faint: #7c8492; /* AA 4.5:1 on every dark small-text surface incl. ghost washes */
+  --code-text: #c9d2dc;
+
+  /* Brand accent (Muzzle acid lime) */
+  --accent: #c8f75a;
+  --accent-bright: #d8ff7d;
+  --accent-deep: #89c52f;
+  --accent-ink: #0a0c07; /* text/icon on an --accent fill */
+  --accent-text: #c8f75a; /* accent-colored text on --bg / --panel */
+  --accent-ring: #c8f75a; /* focus ring hue */
+
+  /* Semantic status hues */
+  --green: #5ee6a8;
+  --green-text: #7fe4b6;
+  --danger: #ff7272;
+  --danger-text: #ff9b9b;
+  --danger-text-strong: #ffb3b3;
+  --warn: #ffc861;
+  --warn-text: #ffd08a;
+  --blue: #84b6ff;
+  --blue-text: #a6c8f5;
+  --violet: #b7a4ff;
+  --violet-text: #b6acd4;
+
+  /* Logo mark */
+  --logo-bg: var(--accent);
+  --logo-cutout: #0a0c07;
+  --logo-stroke: transparent;
+
+  /* Ambient backdrop glows */
+  --glow-primary: rgba(200, 247, 90, 0.055);
+  --glow-secondary: rgba(132, 182, 255, 0.045);
+
+  /* Elevation shadows */
+  --shadow-panel: 0 24px 60px rgba(0, 0, 0, 0.28);
+  --shadow-popover: 0 20px 50px rgba(0, 0, 0, 0.45);
+  --shadow-dialog: 0 50px 120px rgba(0, 0, 0, 0.65);
+  --shadow-card: 0 36px 90px rgba(0, 0, 0, 0.4);
+  --shadow-drawer: 30px 0 80px rgba(0, 0, 0, 0.45);
+  --shadow-accent: 0 1px 0 rgba(255, 255, 255, 0.24) inset, 0 8px 24px rgba(200, 247, 90, 0.12);
+  --shadow-accent-hover:
+    0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 10px 30px rgba(200, 247, 90, 0.2);
+
+  /* Typography */
+  --font-sans:
+    "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* ==========================================================================
+     Tier 2: derived tokens, computed once from Tier 1 via color-mix(). They
+     re-resolve automatically when the Tier 1 palette swaps under
+     [data-theme="light"], so neither theme hand-maintains alpha literals.
+     Mix percentages match the long-standing dark values, which keeps the
+     dark theme pixel-identical while light derives from the light hues.
+     ========================================================================== */
+
+  /* Neutral washes, lines & scrollbars */
+  --line: color-mix(in oklch, var(--ink) 6.5%, transparent);
+  --line-strong: color-mix(in oklch, var(--ink) 11.5%, transparent);
+  --hairline: color-mix(in oklch, var(--ink) 1%, transparent);
+  --ghost: color-mix(in oklch, var(--ink) 2%, transparent);
+  --ghost-raised: color-mix(in oklch, var(--ink) 2.5%, transparent);
+  --wash: color-mix(in oklch, var(--ink) 3%, transparent);
+  --wash-strong: color-mix(in oklch, var(--ink) 4%, transparent);
+  --ghost-hover: color-mix(in oklch, var(--ink) 5%, transparent);
+  --ghost-active: color-mix(in oklch, var(--ink) 7%, transparent);
+  /* Clickable row hover. Dark keeps the historical 2% ghost; the light
+     palette retunes it (see the light block) because 2% ink is invisible
+     on white. */
+  --row-hover: color-mix(in oklch, var(--ink) 2%, transparent);
+  --ink-08: color-mix(in oklch, var(--ink) 8%, transparent);
+  --ink-18: color-mix(in oklch, var(--ink) 18%, transparent);
+  --ink-22: color-mix(in oklch, var(--ink) 22%, transparent);
+  --scrollbar-thumb: color-mix(in oklch, var(--ink) 10%, transparent);
+  --scrollbar-thumb-hover: var(--ink-18);
+
+  /* Translucent surface glasses */
+  --topbar-bg: color-mix(in oklch, var(--bg) 72%, transparent);
+  --sidebar-bg-top: color-mix(in oklch, var(--panel) 92%, transparent);
+  --sidebar-bg-bottom: color-mix(in oklch, var(--bg) 94%, transparent);
+  --login-card-bg: color-mix(in oklch, var(--panel) 78%, transparent);
+  --login-panel-bg: color-mix(in oklch, var(--bg-soft) 35%, transparent);
+  --toast-bg: color-mix(in oklch, var(--panel-raised) 96%, transparent);
+
+  /* Accent tints */
+  --accent-faint: color-mix(in oklch, var(--accent-text) 5%, transparent);
+  --accent-soft: color-mix(in oklch, var(--accent-text) 9%, transparent);
+  --accent-mid: color-mix(in oklch, var(--accent-text) 14%, transparent);
+  --accent-glow: color-mix(in oklch, var(--accent-text) 16%, transparent);
+  --accent-border-faint: color-mix(in oklch, var(--accent-text) 10%, transparent);
+  --accent-border: color-mix(in oklch, var(--accent-text) 24%, transparent);
+  --accent-border-strong: color-mix(in oklch, var(--accent-text) 34%, transparent);
+  --accent-strong: color-mix(in oklch, var(--accent-text) 50%, transparent);
+  --accent-ink-soft: color-mix(in oklch, var(--accent-ink) 22%, transparent);
+  --selection-bg: color-mix(in oklch, var(--accent) 25%, transparent);
+  --focus-ring: color-mix(in oklch, var(--accent-ring) 60%, transparent);
+  --focus-glow: color-mix(in oklch, var(--accent-ring) 10%, transparent);
+  /* Selected log row: a low-key accent wash in both themes (olive-tinted on
+     white panels, faint lime on dark panels) plus a stronger mix on hover so
+     hovering never erases the selection. */
+  --row-selected: color-mix(in oklch, var(--accent-text) 12%, transparent);
+  --row-selected-hover: color-mix(in oklch, var(--accent-text) 20%, transparent);
+
+  /* Status tints */
+  --green-faint: color-mix(in oklch, var(--green) 5%, transparent);
+  --green-soft: color-mix(in oklch, var(--green) 9%, transparent);
+  --green-border-soft: color-mix(in oklch, var(--green) 17%, transparent);
+  --green-border: color-mix(in oklch, var(--green) 30%, transparent);
+  --danger-soft: color-mix(in oklch, var(--danger) 9%, transparent);
+  --danger-soft-strong: color-mix(in oklch, var(--danger) 16%, transparent);
+  --danger-border-soft: color-mix(in oklch, var(--danger) 20%, transparent);
+  --danger-border-medium: color-mix(in oklch, var(--danger) 28%, transparent);
+  --danger-border: color-mix(in oklch, var(--danger) 35%, transparent);
+  --danger-border-strong: color-mix(in oklch, var(--danger) 45%, transparent);
+  --warn-soft: color-mix(in oklch, var(--warn) 10%, transparent);
+  --warn-border-soft: color-mix(in oklch, var(--warn) 20%, transparent);
+  --warn-border: color-mix(in oklch, var(--warn) 25%, transparent);
+  --warn-border-strong: color-mix(in oklch, var(--warn) 35%, transparent);
+  --blue-soft: color-mix(in oklch, var(--blue) 8%, transparent);
+  --blue-border: color-mix(in oklch, var(--blue) 20%, transparent);
+  --violet-faint: color-mix(in oklch, var(--violet) 5%, transparent);
+  --violet-soft: color-mix(in oklch, var(--violet) 9%, transparent);
+  --violet-border-soft: color-mix(in oklch, var(--violet) 12%, transparent);
+  --violet-border: color-mix(in oklch, var(--violet) 24%, transparent);
+
+  /* The semantic row rails (family color, red on errors) — shared by the
+     desktop first-cell stripe and the mobile full-card stripe. */
+  --rail-secrets: color-mix(in oklch, var(--blue) 50%, transparent);
+  --rail-sudo: color-mix(in oklch, var(--violet) 65%, transparent);
+  --rail-system: color-mix(in oklch, var(--muted) 45%, transparent);
+  --rail-err: color-mix(in oklch, var(--danger) 75%, transparent);
+}
+
+/* Tier 1 light palette. Every Tier 2 token above re-derives from these
+   values; no component rule needs a [data-theme="light"] override. */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Near-white canvas with crisp white elevated panels; recessed insets and
+     soft surfaces step down through --bg-soft / --panel-inset so the layering
+     stays legible without a gray canvas. */
+  --bg: #fbfcfd;
+  --bg-soft: #f4f6f8;
+  --panel: #ffffff;
+  --panel-raised: #ffffff;
+  --panel-inset: #f1f4f7;
+  --scrim: rgba(15, 23, 42, 0.38);
+  --scrim-soft: rgba(15, 23, 42, 0.22);
+
+  /* White panel base under a white sheen: light panels render pure white on
+     the near-white canvas (the ink-wash gradient would otherwise darken them
+     below the canvas). Dark keeps the transparent base + ink sheen above. */
+  --surface-tint: #ffffff;
+  --panel-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.65), rgba(255, 255, 255, 0));
+  --card-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.65), rgba(255, 255, 255, 0));
+
+  /* Solid slate control boundary: >= 3:1 against panel, canvas, inset and the
+     ghost-washed input fill (WCAG 1.4.11). */
+  --control-border: #7d8694;
+
+  --ink: #0f172a;
+
+  /* High-contrast slate text hierarchy */
+  --text: #111827;
+  --text-soft: #374151;
+  --muted: #475569; /* darkened: keeps a clear step above --faint, both >= AA */
+  --faint: #5b6676; /* AA 4.5:1 on every light small-text surface incl. ghost washes */
+  --code-text: #1f2937;
+
+  /* Signature lime for fills, deep olive-lime for text and rings */
+  --accent: #bef24b;
+  --accent-bright: #cdf76a;
+  --accent-deep: #6a9a1e; /* lightened: --accent-ink on it clears 4.5:1 (avatar text) */
+  --accent-ink: #0f1705;
+  --accent-text: #3b5e08;
+  --accent-ring: #2b4a05;
+
+  /* Saturated, accessible semantic hues for light surfaces */
+  --green: #0f8a5f;
+  --green-text: #0b6e4b;
+  --danger: #dc2626;
+  --danger-text: #b91c1c;
+  --danger-text-strong: #991b1b;
+  --warn: #b45309;
+  --warn-text: #92400e;
+  --blue: #2563eb;
+  --blue-text: #1d4ed8;
+  --violet: #6d28d9;
+  --violet-text: #5b21b6;
+
+  --logo-bg: #bef24b;
+  --logo-cutout: #0f1705;
+  --logo-stroke: rgba(59, 94, 8, 0.35);
+
+  --glow-primary: rgba(163, 230, 53, 0.12);
+  --glow-secondary: rgba(37, 99, 235, 0.06);
+
+  --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.09);
+  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --shadow-dialog: 0 24px 64px rgba(15, 23, 42, 0.18), 0 4px 16px rgba(15, 23, 42, 0.08);
+  --shadow-card: 0 12px 40px rgba(15, 23, 42, 0.1), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --shadow-drawer: 30px 0 80px rgba(15, 23, 42, 0.18);
+  --shadow-accent: 0 1px 2px rgba(15, 23, 42, 0.18), 0 6px 16px rgba(106, 154, 30, 0.22);
+  --shadow-accent-hover: 0 2px 4px rgba(15, 23, 42, 0.2), 0 8px 22px rgba(106, 154, 30, 0.28);
+
+  /* Scrollbar thumbs need far more ink on white to stay visible (the Tier 2
+     10% default is ~1.2:1 on white; 50% clears 3:1). Theme-scoped token
+     values, not component overrides; dark keeps the Tier 2 defaults. */
+  --scrollbar-thumb: color-mix(in oklch, var(--ink) 50%, transparent);
+  --scrollbar-thumb-hover: color-mix(in oklch, var(--ink) 70%, transparent);
+
+  /* Clickable row hover: 2% ink (the dark default) is ~1.04:1 on white. */
+  --row-hover: color-mix(in oklch, var(--ink) 6%, transparent);
+
+  /* Text selection: the Tier 2 25% lime wash is ~1.08:1 on white; 45% keeps
+     selected text far above AA while the range stays clearly visible. */
+  --selection-bg: color-mix(in oklch, var(--accent) 45%, transparent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(900px 520px at 85% -10%, var(--glow-primary), transparent 62%),
+    radial-gradient(760px 540px at -10% 105%, var(--glow-secondary), transparent 65%), var(--bg);
+}
+
+::selection {
+  background: var(--selection-bg);
+  color: var(--text);
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  color: var(--code-text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

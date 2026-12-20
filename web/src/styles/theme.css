@@ -1,0 +1,242 @@
+/* ============================================================================
+   Theme switching: skip link, toggle control, transition suppressor
+   ========================================================================== */
+
+.skip-link {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 300;
+  padding: 9px 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: 10px;
+  background: var(--panel-raised);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-popover);
+  transform: translateY(-250%);
+  transition: transform 140ms ease;
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
+}
+
+/* Added to <html> for a frame around a theme flip so the whole tree does not
+   run its color transitions simultaneously. The !important is deliberate: the
+   suppressor must beat every component transition regardless of specificity
+   (same pattern as the global reduced-motion guard above). */
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+}
+
+.theme-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* The live region reuses the shared .visually-hidden utility; anchoring it to
+   the toggle's corner keeps its absolute box inside the viewport so it can
+   never extend the scrollable area on narrow screens. */
+.theme-toggle__live {
+  top: 0;
+  left: 0;
+}
+
+/* Wide viewports: labeled segmented control. The border is the semantic
+   control boundary so the group stays visible on light surfaces. */
+.theme-toggle__group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--ghost);
+}
+
+.theme-toggle__option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
+}
+
+.theme-toggle__option:hover {
+  background: var(--ghost-hover);
+  color: var(--text-soft);
+}
+
+/* Pressed state: strong accent-ring ring + tinted fill, not a 1px 24% border. */
+.theme-toggle__option[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
+}
+
+/* Narrow viewports and the compact (login) variant: labeled menu button that
+   opens a popover of direct choices. Hidden on wide viewports. */
+.theme-toggle__menu {
+  display: none;
+  position: relative;
+}
+
+.theme-toggle__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--ghost);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.theme-toggle__trigger:hover {
+  background: var(--ghost-hover);
+  color: var(--text);
+}
+
+.theme-toggle__trigger[aria-expanded="true"] {
+  border-color: var(--accent-ring);
+  color: var(--text);
+}
+
+.theme-toggle__popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 190px;
+  padding: 4px;
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-popover);
+}
+
+.theme-toggle__menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.theme-toggle__menu-item:hover {
+  background: var(--ghost-hover);
+  color: var(--text);
+}
+
+.theme-toggle__menu-item[aria-checked="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-ring);
+}
+
+.theme-toggle__menu-resolved {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.theme-toggle__menu-item[aria-checked="true"] .theme-toggle__menu-resolved {
+  color: var(--accent-text);
+}
+
+.theme-toggle__menu-check {
+  display: inline-flex;
+  margin-left: auto;
+  color: var(--accent-text);
+}
+
+/* Below 1024px the labeled segmented control no longer fits the topbar
+   next to the breadcrumb and status pills, so the labeled menu takes over.
+   The compact (login) variant always uses the menu. */
+@media (max-width: 1023px) {
+  .theme-toggle__group {
+    display: none;
+  }
+
+  .theme-toggle__menu {
+    display: block;
+  }
+}
+
+.theme-toggle--compact .theme-toggle__group {
+  display: none;
+}
+
+.theme-toggle--compact .theme-toggle__menu {
+  display: block;
+}
+
+/* Coarse pointers get 40px touch targets, matching the logs controls. This
+   block must stay after the base rules so it wins at equal specificity. */
+@media (hover: none), (pointer: coarse) {
+  .theme-toggle__option,
+  .theme-toggle__trigger {
+    height: 40px;
+  }
+
+  .theme-toggle__menu-item {
+    min-height: 40px;
+  }
+}
+
+/* Forced-colors mode: system colors replace the token palette, so the
+   pressed/checked state needs an explicit Highlight marker. */
+@media (forced-colors: active) {
+  .theme-toggle__option[aria-pressed="true"],
+  .theme-toggle__menu-item[aria-checked="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .theme-toggle__menu-check {
+    color: Highlight;
+  }
+}
+
+/* Login: the switcher sits in normal flow above the card (never overlapping
+   it on short viewports). */
+.login__theme {
+  align-self: stretch;
+  display: flex;
+  justify-content: flex-end;
+}
