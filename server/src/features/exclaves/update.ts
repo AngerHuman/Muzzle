@@ -118,16 +118,26 @@ export async function manifestFor(
   };
 }
 
-/** The artifact file the Hub serves, or a 404-shaped error for the ops handler. */
+/**
+ * The artifact file the Hub serves, or a 404-shaped error for the ops handler.
+ * `version`/`sha256` are the release metadata the `update.fetch` audit policy
+ * correlates attempts by; both are null on legacy rows, where the policy
+ * falls back to a path/size snapshot key.
+ */
 export function artifactFileFor(
   db: Database,
   exclaveId: string,
-): { path: string; sizeBytes: number } | undefined {
+): { path: string; sizeBytes: number; version: string | null; sha256: string | null } | undefined {
   const row = getExclaveRow(db, exclaveId);
   if (!row || row.revoked_at || row.artifact_path === null) return undefined;
   const size = fileSize(row.artifact_path);
   if (size === null) return undefined;
-  return { path: row.artifact_path, sizeBytes: size };
+  return {
+    path: row.artifact_path,
+    sizeBytes: size,
+    version: row.artifact_version,
+    sha256: row.artifact_sha256,
+  };
 }
 
 function fileNameForUpdate(row: ExclaveRow): string {

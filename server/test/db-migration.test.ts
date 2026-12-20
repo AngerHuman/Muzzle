@@ -874,3 +874,53 @@ describe("sudo gate schema migration", () => {
     }
   });
 });
+
+describe("legacy update.fetch ops_log purge", () => {
+  const MARKER = "purge_legacy_update_fetch_ops_log";
+
+  function insertOpLogRow(db: Database, opId: number | null, method = "update.fetch"): void {
+    db.query(
+      `INSERT INTO ops_log (ts, exclave_id, session_id, op_id, method, params, status, duration_ms)
+       VALUES ('2026-01-01T00:00:00.000Z', 'cl_abc', NULL, ?, ?, '{}', 'ok', 0)`,
+    ).run(opId, method);
+  }
+
+  function countWhere(db: Database, where: string): number {
+    const row = db.query(`SELECT COUNT(*) AS count FROM ops_log ${where}`).get() as {
+      count: number;
+    };
+    return row.count;
+  }
+
+  test("purges legacy per-chunk rows exactly once; new rows survive every later startup", () => {
+    const path = tempDbPath();
+
+    // Simulate a pre-purge database: accumulated per-chunk rows (op_id set),
+    // one synthetic-shaped row (op_id NULL) and no marker yet.
+    let db = openDatabase(path);
+    insertOpLogRow(db, 1);
+    insertOpLogRow(db, 2);
+    insertOpLogRow(db, null);
+    insertOpLogRow(db, 3, "secrets.list");
+    db.query("DELETE FROM schema_meta WHERE key = ?").run(MARKER);
+    db.close();
+
+    db = openDatabase(path);
+    // Legacy per-chunk rows are gone; the synthetic row and other methods survive.
+    expect(countWhere(db, "WHERE method = 'update.fetch' AND op_id IS NOT NULL")).toBe(0);
+    expect(countWhere(db, "WHERE method = 'update.fetch' AND op_id IS NULL")).toBe(1);
+    expect(countWhere(db, "WHERE method = 'secrets.list'")).toBe(1);
+    expect(db.query("SELECT value FROM schema_meta WHERE key = ?").get(MARKER)).not.toBeNull();
+
+    // Rows written after the purge — synthetic attempt rows (op_id NULL) and
+    // ordinary error rows with an op id — must survive every later startup.
+    insertOpLogRow(db, null);
+    insertOpLogRow(db, 7);
+    db.close();
+
+    db = openDatabase(path);
+    expect(countWhere(db, "")).toBe(4);
+    expect(countWhere(db, "WHERE method = 'update.fetch' AND op_id IS NOT NULL")).toBe(1);
+    db.close();
+  });
+});

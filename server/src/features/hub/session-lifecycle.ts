@@ -28,6 +28,12 @@ export class SessionLifecycle {
     private readonly slots: SlotRegistry,
     private readonly presence: Presence,
     private readonly adminBus: AdminBus,
+    /**
+     * Session-end notification (close, supersede, evict), fired exactly once
+     * per session. Feature-owned audit policies close their in-memory state
+     * through it; the hub's shutdown path notifies separately.
+     */
+    private readonly onSessionEnd?: (exclaveId: string, sessionId: string, reason: string) => void,
   ) {}
 
   /**
@@ -59,6 +65,7 @@ export class SessionLifecycle {
     this.slots.delete(connection.identity.exclaveId);
     this.presence.forget(connection);
     this.finishDisconnection(connection.identity.exclaveId, connection.sessionId, reason);
+    this.onSessionEnd?.(connection.identity.exclaveId, connection.sessionId, reason);
   }
 
   /** Revocation: announce it, then kick the live socket (the close follows). */
@@ -91,6 +98,9 @@ export class SessionLifecycle {
     this.slots.delete(exclaveId);
     this.presence.forget(connection);
     connection.close("revoked");
+    // The late `closed()` no-ops via `slotHolder`, so the session-end
+    // notification fires here, exactly once.
+    this.onSessionEnd?.(exclaveId, connection.sessionId, "revoked");
   }
 
   /** Closes the session row and shows the disconnect to the admin channels. */
@@ -183,5 +193,6 @@ export class SessionLifecycle {
     this.presence.forget(connection);
     connection.close("superseded");
     this.finishDisconnection(connection.identity.exclaveId, connection.sessionId, "superseded");
+    this.onSessionEnd?.(connection.identity.exclaveId, connection.sessionId, "superseded");
   }
 }

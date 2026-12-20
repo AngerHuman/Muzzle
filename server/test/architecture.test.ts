@@ -429,3 +429,25 @@ describe("architecture: server/web contract constants", () => {
     expect(webDigits).toBe(serverDigits);
   });
 });
+
+describe("architecture: neutral ops core", () => {
+  // The audit-policy contract in core/ops.ts and the generic hub code must
+  // stay feature-neutral: no feature method names may leak into them. All
+  // update-specific behavior lives in features/exclaves/update-ops.ts.
+  // core/db.ts is the one deliberate exception: the one-time purge migration
+  // of legacy per-chunk rows must name the method it deletes.
+  test("core/ops.ts and the generic hub files name no update.* methods", () => {
+    const files = [
+      "core/ops.ts",
+      ...listTypeScriptFiles(join(SRC, "features/hub"))
+        .map((file) => relative(SRC, file))
+        .filter((file) => !file.endsWith(".test.ts")),
+    ];
+    const offenders: string[] = [];
+    for (const file of files) {
+      const source = readFileSync(join(SRC, file), "utf8");
+      if (/update\.(check|fetch)/u.test(source)) offenders.push(file);
+    }
+    expect(offenders).toEqual([]);
+  });
+});

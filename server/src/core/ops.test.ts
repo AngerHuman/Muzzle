@@ -6,10 +6,12 @@ import type {
   ExclaveOpsHandler,
   ExclaveOpsLimits,
   MethodRateLimit,
+  OpAuditContext,
+  OpAuditPolicy,
   OpOutcome,
   OpsPeer,
 } from "./ops";
-import { buildOpsLimits, composeExclaveOps, parseOpId } from "./ops";
+import { AuditDedupe, buildOpsLimits, composeExclaveOps, ordinaryAuditRow, parseOpId } from "./ops";
 
 /**
  * `composeExclaveOps`: the capability union, method dispatch to the right
@@ -51,7 +53,11 @@ interface FakeHandler extends ExclaveOpsHandler {
 
 function fakeHandler(
   capabilities: string[],
-  overrides: { limits?: ExclaveOpsLimits; methodRateLimits?: Record<string, MethodRateLimit> } = {},
+  overrides: {
+    limits?: ExclaveOpsLimits;
+    methodRateLimits?: Record<string, MethodRateLimit>;
+    auditPolicies?: Record<string, OpAuditPolicy>;
+  } = {},
 ): FakeHandler {
   const calls: Array<Record<string, unknown>> = [];
   return {
@@ -62,6 +68,9 @@ function fakeHandler(
         limits: overrides.limits ?? DEFAULT_LIMITS,
         ...(overrides.methodRateLimits !== undefined
           ? { methodRateLimits: overrides.methodRateLimits }
+          : {}),
+        ...(overrides.auditPolicies !== undefined
+          ? { auditPolicies: overrides.auditPolicies }
           : {}),
       };
     },
@@ -230,7 +239,10 @@ describe("composeExclaveOps shared rate limit", () => {
       method: "b.two",
       params: {},
     });
-    expect(secondOutcome).toEqual({ status: "err", errorCode: "rate_limited" });
+    expect(secondOutcome).toMatchObject({ status: "err", errorCode: "rate_limited" });
+    // The backoff rides the outcome too, so an audit policy can respect it.
+    expect(secondOutcome.retryAfterMs).toBeGreaterThan(0);
+    expect(secondOutcome.retryAfterMs).toBeLessThanOrEqual(10_000);
     const frame = onlyFrame(second);
     expect(frame.code).toBe("rate_limited");
     const details = frame.details as { retryAfterMs: number };
@@ -281,7 +293,8 @@ describe("composeExclaveOps isolated method rate limit", () => {
       method: "a.iso",
       params: {},
     });
-    expect(limitedOutcome).toEqual({ status: "err", errorCode: "rate_limited" });
+    expect(limitedOutcome).toMatchObject({ status: "err", errorCode: "rate_limited" });
+    expect(limitedOutcome.retryAfterMs).toBeGreaterThan(0);
     const frame = onlyFrame(limited);
     expect(frame.code).toBe("rate_limited");
     const details = frame.details as { retryAfterMs: number };
@@ -396,5 +409,92 @@ describe("buildOpsLimits", () => {
   test("a config below the wire cap advertises its own frame size", () => {
     const config = testConfig({ opsFrameBytes: 4096 });
     expect(buildOpsLimits(config).maxOpFrameBytes).toBe(4096);
+  });
+});
+
+describe("composeExclaveOps audit policies", () => {
+  test("merges auditPolicies first declaration wins, like methodRateLimits", () => {
+    const first: OpAuditPolicy = { onOp: () => [] };
+    const second: OpAuditPolicy = { onOp: () => [] };
+    const composed = composeExclaveOps(
+      [
+        fakeHandler(["a.one"], { auditPolicies: { "a.one": first } }),
+        fakeHandler(["b.two"], { auditPolicies: { "a.one": second, "b.two": second } }),
+      ],
+      testConfig(),
+    );
+    const policies = composed.describe().auditPolicies;
+    expect(policies?.["a.one"]).toBe(first);
+    expect(policies?.["b.two"]).toBe(second);
+  });
+
+  test("a composition without policies advertises no auditPolicies key", () => {
+    const composed = composeExclaveOps([fakeHandler(["a.one"])], testConfig());
+    expect(composed.describe()).not.toHaveProperty("auditPolicies");
+  });
+
+  test("the composer never invokes a policy itself", async () => {
+    let calls = 0;
+    const policy: OpAuditPolicy = {
+      onOp: () => {
+        calls += 1;
+        return [];
+      },
+    };
+    const composed = composeExclaveOps(
+      [fakeHandler(["a.one"], { auditPolicies: { "a.one": policy } })],
+      testConfig(),
+    );
+    const peer = makePeer();
+    const outcome = await composed.handle(peer, { opId: 1, method: "a.one", params: {} });
+    expect(outcome.status).toBe("ok");
+    expect(calls).toBe(0);
+  });
+});
+
+describe("AuditDedupe", () => {
+  test("logs the first success, suppresses an identical repeat, logs a change", () => {
+    const dedupe = new AuditDedupe();
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(false);
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-b")).toBe(true);
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-b")).toBe(false);
+  });
+
+  test("keys are independent and a null fingerprint is a valid value", () => {
+    const dedupe = new AuditDedupe();
+    expect(dedupe.shouldLogSuccess("ex_1", null)).toBe(true);
+    expect(dedupe.shouldLogSuccess("ex_1", null)).toBe(false);
+    expect(dedupe.shouldLogSuccess("ex_2", null)).toBe(true);
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
+  });
+
+  test("an error resets the fingerprint so recovery is logged again", () => {
+    const dedupe = new AuditDedupe();
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
+    dedupe.noteError("ex_1");
+    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
+  });
+});
+
+describe("ordinaryAuditRow", () => {
+  test("carries the opId, the raw params and the outcome, with a non-negative duration", () => {
+    const ctx: OpAuditContext = {
+      exclaveId: "ex_1",
+      sessionId: "sess-1",
+      method: "a.one",
+      opId: 7,
+      params: { offset: 0 },
+      outcome: { status: "err", errorCode: "bad_request" },
+      startedAt: performance.now() - 5,
+    };
+    const row = ordinaryAuditRow(ctx);
+    expect(row).toMatchObject({
+      opId: 7,
+      params: { offset: 0 },
+      status: "err",
+      errorCode: "bad_request",
+    });
+    expect(row.durationMs).toBeGreaterThanOrEqual(0);
   });
 });

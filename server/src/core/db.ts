@@ -647,6 +647,45 @@ function migrateExclavesUpdateColumns(db: Database): void {
   })();
 }
 
+/**
+ * One-time purge of the legacy per-chunk `update.fetch` audit rows: before
+ * attempt-based audit logging, every chunk of every download wrote its own
+ * `ops_log` row (~2229 rows for one ~109 MiB artifact). The purge is guarded
+ * twice so it can never delete new rows on a later startup:
+ *
+ * - a `schema_meta` marker: it runs at most once per database;
+ * - the row shape: legacy rows carry a wire `op_id`, while the new synthetic
+ *   attempt rows have `op_id NULL` (ordinary error rows written before an
+ *   attempt's first chunk keep their `op_id`, but the marker already prevents
+ *   a re-run by the time any exist).
+ */
+const LEGACY_UPDATE_FETCH_PURGE_KEY = "purge_legacy_update_fetch_ops_log";
+
+function purgeLegacyUpdateFetchOpsLog(db: Database): void {
+  const marker = db
+    .query("SELECT value FROM schema_meta WHERE key = ?")
+    .get(LEGACY_UPDATE_FETCH_PURGE_KEY);
+  if (marker) return;
+  // The delete and the marker are one transaction: a crash between them must
+  // not leave a purged database that purges again (or a marked database that
+  // still holds the legacy rows).
+  let deleted = 0;
+  db.transaction(() => {
+    deleted = db
+      .query("DELETE FROM ops_log WHERE method = 'update.fetch' AND op_id IS NOT NULL")
+      .run().changes;
+    db.query("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)").run(
+      LEGACY_UPDATE_FETCH_PURGE_KEY,
+      new Date().toISOString(),
+    );
+  })();
+  if (deleted > 0) {
+    console.log(
+      `[muzzle-server] ops_log: purged ${deleted} legacy per-chunk update.fetch rows (one-time migration)`,
+    );
+  }
+}
+
 export function openDatabase(path: string): Database {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -665,6 +704,9 @@ export function openDatabase(path: string): Database {
   migrateOpsLogTable(db);
   migrateSourceKindsTable(db);
   db.exec(SCHEMA);
+  // After SCHEMA so `schema_meta` and `ops_log` exist on both old and fresh
+  // databases; the marker makes it a no-op on every later startup.
+  purgeLegacyUpdateFetchOpsLog(db);
   migrateSecretsTable(db);
   migrateSecretSourcesTable(db);
   migrateSecretBindingsTable(db);

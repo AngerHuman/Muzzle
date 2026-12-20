@@ -57,10 +57,18 @@ export interface ExclaveOpsDescriptor {
   /**
    * Methods that run on their own per-(exclave, method) sliding window instead
    * of the shared `limits.opsPerWindow` budget — for high-volume methods whose
-   * op count is not a tool-call count (e.g. `update.fetch` chunks). Absent
+   * op count is not a tool-call count (e.g. a chunked file transfer). Absent
    * means every method spends the shared window.
    */
   methodRateLimits?: Record<string, MethodRateLimit>;
+  /**
+   * Feature-owned audit policies keyed by method. The hub's op audit recorder
+   * delegates a method's audit row to its policy when one is declared (the
+   * policy may replace the ordinary row with zero, one or more rows); methods
+   * without a policy record exactly as before. Absent means no method has a
+   * policy. The contract is neutral: no feature method names appear here.
+   */
+  auditPolicies?: Record<string, OpAuditPolicy>;
 }
 
 /** Outcome of dispatching one `op` frame, used for audit logging. */
@@ -69,6 +77,136 @@ export interface OpOutcome {
   errorCode: string | null;
   /** Set when the op touched an external source; absent for local ops. */
   sourceId?: string;
+  /**
+   * Sanitized observation a feature handler attaches for its audit policy
+   * (e.g. manifest or chunk metadata). Never raw payloads, secrets or
+   * response data; the policy contract below is the only consumer.
+   */
+  audit?: unknown;
+  /**
+   * Milliseconds until a rate-limited caller may retry, set by the
+   * composer's rate gate. Policies use it so backoff cannot cut an active
+   * attempt short.
+   */
+  retryAfterMs?: number;
+}
+
+/**
+ * One audit row a policy asks the recorder to persist and broadcast.
+ * Synthetic rows (`opId` null) carry a versioned audit payload in `params`;
+ * ordinary rows carry the raw request params exactly as the wire sent them.
+ */
+export interface OpAuditRow {
+  readonly opId: number | null;
+  readonly params: unknown;
+  readonly status: OpLogStatus;
+  readonly errorCode: string | null;
+  readonly durationMs: number;
+}
+
+/** Everything a policy sees about one settled op. */
+export interface OpAuditContext {
+  readonly exclaveId: string;
+  readonly sessionId: string | null;
+  readonly method: string;
+  readonly opId: number | null;
+  /** The raw request params, exactly as the wire carried them. */
+  readonly params: unknown;
+  readonly outcome: OpOutcome;
+  /** Monotonic op start (`performance.now()`), for duration math. */
+  readonly startedAt: number;
+}
+
+/** Session-end notification: close, supersede, evict or shutdown. */
+export interface OpAuditTeardownContext {
+  readonly exclaveId: string;
+  readonly sessionId: string | null;
+  /** The hub's close reason; policies map it onto their own vocabulary. */
+  readonly reason: string;
+}
+
+/**
+ * The recorder-owned logging callback a bound policy emits rows through, so
+ * rows produced outside an op call (idle timers, teardown) are inserted and
+ * broadcast exactly like op-time rows. Never throws.
+ */
+export interface OpAuditSink {
+  record(entry: {
+    readonly exclaveId: string;
+    readonly sessionId: string | null;
+    readonly method: string;
+    readonly row: OpAuditRow;
+  }): void;
+}
+
+/**
+ * A feature-owned audit policy for one op method, declared through
+ * `ExclaveOpsDescriptor.auditPolicies`. The hub's recorder calls `onOp`
+ * instead of writing the ordinary audit row; a policy throws nowhere — the
+ * recorder catches any throw and falls back to the ordinary row, so a policy
+ * can never break or delay the op response or its wire result.
+ *
+ * The contract is deliberately neutral: it names no feature methods. All
+ * feature-specific behavior (payload shapes, correlation keys, timers) lives
+ * in the feature that declares the policy.
+ */
+export interface OpAuditPolicy {
+  /**
+   * Binds the recorder-owned sink once, at wiring time, so the policy can
+   * emit rows outside an op call (idle timers, teardown finishes). Optional:
+   * a policy that only filters per-op rows never needs it.
+   */
+  bind?(sink: OpAuditSink): void;
+  /**
+   * Called after the op settled, INSTEAD of the ordinary audit row. Returns
+   * the rows to record; an empty array suppresses the row entirely. Rows
+   * share the op's exclaveId/sessionId/method; synthetic rows use `opId`
+   * null and a versioned audit payload.
+   */
+  onOp(ctx: OpAuditContext): OpAuditRow[];
+  /**
+   * Session-end notification (close, supersede, evict, shutdown). The policy
+   * closes any in-memory state it holds for the session and emits finish
+   * rows through the bound sink. Must be idempotent.
+   */
+  onTeardown?(ctx: OpAuditTeardownContext): void;
+}
+
+/** The ordinary audit row for a settled op: opId set, raw request params. */
+export function ordinaryAuditRow(ctx: OpAuditContext): OpAuditRow {
+  return {
+    opId: ctx.opId,
+    params: ctx.params,
+    status: ctx.outcome.status,
+    errorCode: ctx.outcome.errorCode,
+    durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
+  };
+}
+
+/**
+ * Generic in-memory dedupe for policies that suppress repeated identical
+ * successful responses: key -> last successful fingerprint. A `null`
+ * fingerprint is a valid value (e.g. a null manifest), distinct from
+ * "nothing recorded yet". In-memory only: after a restart the map is empty
+ * and one repeated success row is acceptable.
+ */
+export class AuditDedupe {
+  private readonly lastSuccess = new Map<string, string | null>();
+
+  /**
+   * True when this success must be logged — the first for `key`, or a
+   * fingerprint different from the last one recorded — and records it.
+   */
+  shouldLogSuccess(key: string, fingerprint: string | null): boolean {
+    if (this.lastSuccess.has(key) && this.lastSuccess.get(key) === fingerprint) return false;
+    this.lastSuccess.set(key, fingerprint);
+    return true;
+  }
+
+  /** Errors always log and reset the fingerprint, so recovery is logged again. */
+  noteError(key: string): void {
+    this.lastSuccess.delete(key);
+  }
 }
 
 /**
@@ -149,7 +287,17 @@ function sendComposeErr(
   details?: Record<string, unknown>,
 ): OpOutcome {
   sendOpsError(conn, opId, code, COMPOSE_ERROR_MESSAGES[code], details);
-  return { status: "err", errorCode: code };
+  // The rate gate's backoff rides the outcome too, so an audit policy can
+  // keep it from cutting an active attempt short.
+  const retryAfterMs =
+    code === "rate_limited" && typeof details?.retryAfterMs === "number"
+      ? details.retryAfterMs
+      : undefined;
+  return {
+    status: "err",
+    errorCode: code,
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
 }
 
 /**
@@ -171,6 +319,10 @@ function sendComposeErr(
  *   other methods) untouched; malformed and unknown frames still spend the
  *   shared window.
  *
+ * `auditPolicies` merge the same way as `methodRateLimits` — first handler
+ * wins per method — and ride `describe()` out to the hub's audit recorder.
+ * The composer itself never invokes a policy: recording stays the hub's job.
+ *
  * The composed handler never rejects; a defect inside a sub-handler becomes a
  * `server_error` frame. `retryable` is not stamped here — the hub's error
  * matrix owns it.
@@ -186,6 +338,7 @@ export function composeExclaveOps(
   const dispatch = new Map<string, ExclaveOpsHandler>();
   const capabilities: string[] = [];
   const methodRateLimits: Record<string, MethodRateLimit> = {};
+  const auditPolicies: Record<string, OpAuditPolicy> = {};
   for (const handler of handlers) {
     const described = handler.describe();
     for (const capability of described.capabilities) {
@@ -197,6 +350,11 @@ export function composeExclaveOps(
     for (const [method, rule] of Object.entries(described.methodRateLimits ?? {})) {
       if (methodRateLimits[method] === undefined) {
         methodRateLimits[method] = rule;
+      }
+    }
+    for (const [method, policy] of Object.entries(described.auditPolicies ?? {})) {
+      if (auditPolicies[method] === undefined) {
+        auditPolicies[method] = policy;
       }
     }
   }
@@ -246,6 +404,9 @@ export function composeExclaveOps(
       };
       if (Object.keys(methodRateLimits).length > 0) {
         descriptor.methodRateLimits = { ...methodRateLimits };
+      }
+      if (Object.keys(auditPolicies).length > 0) {
+        descriptor.auditPolicies = { ...auditPolicies };
       }
       return descriptor;
     },
