@@ -4,7 +4,7 @@ import { useTestServer } from "./helpers";
 
 /**
  * The sudo REST surface end-to-end through the real server (`startMuzzleServer`
- * via `useTestServer` + `fetch`): the admin guard, the v1 policy gate (422 on
+ * via `useTestServer` + `fetch`): the admin guard, the policy gate (422 on
  * `approve`/`lease`), the posture gate (409), the policy/revoke mutations
  * (including the optional revoke body and the honest `pushed` flag), the
  * audit-history list, the signing-keys read and the rotation-status gate.
@@ -130,7 +130,7 @@ describe("PATCH /api/exclaves/:id/sudo", () => {
     expect(sudoEnabled("ex_route_revoked_open")).toBe(0);
   });
 
-  test("policy approve/lease is 422 until v1 opens them", async () => {
+  test("policy approve/lease is 422 until the flow opens them", async () => {
     insertExclave("ex_route_policy", { enabled: 0 });
     for (const policy of ["approve", "lease"]) {
       const response = await ctx.api("/api/exclaves/ex_route_policy/sudo", {

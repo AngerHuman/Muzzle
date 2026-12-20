@@ -262,7 +262,7 @@ class SudoReportParamsDto extends Validator {
   outputSha256: string | null;
 }
 
-/** The `PATCH /api/exclaves/:id/sudo` body: every field optional, `policy` gated to v1. */
+/** The `PATCH /api/exclaves/:id/sudo` body: every field optional, `policy` gated to `always`. */
 class SudoPolicyPatchDto extends Validator {
   @IsBoolean(ENABLED_MESSAGE)
   @IsOptional()
@@ -325,7 +325,7 @@ export function validateSudoReportParams(params: unknown): SudoReportParams {
   return parseSudoDto(SudoReportParamsDto, params);
 }
 
-/** The v1-gated `PATCH /api/exclaves/:id/sudo` body. */
+/** The validated `PATCH /api/exclaves/:id/sudo` body. */
 export interface ValidatedPolicyPatch {
   enabled?: boolean;
   policy?: SudoPolicy;
@@ -333,13 +333,13 @@ export interface ValidatedPolicyPatch {
 
 /**
  * Validates the policy patch body. The DB CHECK and the wire admit
- * `approve`/`lease`, but v1 opens only the auto-approve gate, so they answer
+ * `approve`/`lease`, but only the auto-approve gate is open, so they answer
  * a named error instead of failing `IsEnum` (the TODO flow opens them).
  */
 export function validatePolicyPatch(body: unknown): ValidatedPolicyPatch {
   const patch = parseSudoDto(SudoPolicyPatchDto, body);
   if (patch.policy !== undefined && patch.policy !== "always") {
-    throw new SudoError("bad_request", "Only policy 'always' is enabled in v1.", {
+    throw new SudoError("bad_request", "Only policy 'always' is enabled.", {
       reason: "policy_not_supported",
     });
   }

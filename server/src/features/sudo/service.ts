@@ -50,7 +50,7 @@ import {
  * through `repository.ts` — and no transport imports: pushes leave through the
  * injected `adminEvents` sink and the `expiry` re-arm hook.
  *
- * v1 opens only the `always` (auto-approve) policy; `approve`/`lease` are the
+ * Only the `always` (auto-approve) policy is open; `approve`/`lease` are the
  * next slice. The operator/policy revoke flow, the `4403` cascade hook and the
  * rotation-status gate are implemented here.
  */
@@ -110,7 +110,7 @@ function requestIdConflict(): SudoError {
 /**
  * Decodes the sudo-gate columns of an `exclaves` row through the shared
  * `core/sudo-state` decoder. Nothing here throws: an unknown policy falls
- * back to `always` (the v1 default), and an absent or malformed posture
+ * back to `always` (the default), and an absent or malformed posture
  * reads as `null` — the fail-closed shape of "no sudo yet".
  */
 export function parseSudoGateState(row: ExclaveSudoRow): SudoGateState {
@@ -222,7 +222,7 @@ function assertPostureMatchesRequest(
  * grant (never a new `jti`), a replay with different params is a
  * `bad_request`, and a replay whose grant has expired, been reported or been
  * wiped is `sudo_expired` — the client mints a fresh request instead. A new
- * request is approved behind the v1 `always` policy: `decision_actor = "auto"`,
+ * request is approved behind the `always` policy: `decision_actor = "auto"`,
  * the grant blob persisted, the row broadcast as `sudo.resolved` and the expiry
  * coordinator re-armed.
  *

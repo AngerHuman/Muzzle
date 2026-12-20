@@ -43,18 +43,6 @@ export type AdmitDecision = { type: "accept" } | { type: "conflict" };
 /** The hub routes op messages to this handler; it never closes sockets. The handler only sees the OpsPeer slice (identity + send). */
 export type ExclaveOpsHandler = CoreExclaveOpsHandler<OpsPeer>;
 
-export interface ExclaveTransportEvents {
-  /** Slot arbitration happens here: one live connection per exclave. */
-  admit(conn: ExclaveConnection): AdmitDecision;
-  message(conn: ExclaveConnection, payload: Record<string, unknown>): void;
-  /** A pre-parse frame over the cap; the ops handler owns the error frame. */
-  oversize(conn: ExclaveConnection, bytes: number): void;
-  /** A liveness signal that is not a domain message (WS pong frames today). */
-  heartbeat(conn: ExclaveConnection, at?: number): void;
-  /** The adapter already mapped the observed close code to a reason. */
-  closed(conn: ExclaveConnection, reason: CloseReason): void;
-}
-
 export interface AdminChannel {
   /**
    * Sends a JSON payload; false ⇒ the frame did not leave whole (socket gone or its

@@ -19,7 +19,7 @@ import {
 } from "./helpers";
 
 /**
- * Admission-order and scope-normalisation hardening for Ops v1:
+ * Admission-order and scope-normalisation hardening for ops:
  * rate gate before validation, fail-closed `allowed_bins`, shared reveal
  * mapping, trim parity with REST and the args/command limits.
  */

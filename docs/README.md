@@ -19,11 +19,7 @@ runbooks, and workspace guides for Muzzle.
 
 Design docs live in `docs/design/` next to `muzzle-tunnel.md`. Operational
 runbooks live in `docs/ops/`, while [`cert-rotation.md`](cert-rotation.md) sits
-at the top level (`docs/cert-rotation.md`), not inside `docs/ops/`. The
-[`design/spike-fexecve-result.md`](design/spike-fexecve-result.md) in
-`docs/design/` is the historical record of the `fexecve`/`systemd-run` spike —
-read it for history; the live behavior is in
-[`design/sudo-gate.md`](design/sudo-gate.md) and the code.
+at the top level (`docs/cert-rotation.md`), not inside `docs/ops/`.
 
 ## Historical / archive
 

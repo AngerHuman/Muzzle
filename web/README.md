@@ -178,7 +178,7 @@ The pages call the real server API (`src/api.ts`):
 | POST           | `/api/sources/:id/probe` · GET `/api/sources/:id/items` | Probe a source / inspect its items                                                                                  |
 | GET            | `/api/stats`                                            | Aggregate stats (admin)                                                                                             |
 | GET            | `/api/sessions?exclaveId=&active=&limit=`               | Session list across exclaves (default limit 100)                                                                    |
-| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?}` (v1 policy only `always`; `409` revoked/non-Linux; bootstrap enable pre-execd allowed)      |
+| PATCH          | `/api/exclaves/:id/sudo`                                | Sudo gate: `{enabled?}` (policy only `always`; `409` revoked/non-Linux; bootstrap enable pre-execd allowed)         |
 | POST           | `/api/exclaves/:id/sudo/revoke`                         | Revoke the gate: `{killInFlight?}` → `{revoked, pushed}`                                                            |
 | GET            | `/api/sudo/requests?exclaveId=&status=&before=&limit=`  | Sudo audit history, newest first (opaque `before` cursor → `nextBefore`; `limit` ≤ 200)                             |
 | GET            | `/api/sudo/requests?requestId=`                         | One full audit record (the only surface with the complete `args` argv; list rows carry `argsCount` + `argsPreview`) |

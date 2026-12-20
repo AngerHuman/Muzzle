@@ -33,8 +33,8 @@ export interface ExclaveRow {
   last_seen_at: string | null;
   /**
    * sha256 over the sorted fingerprints of the server-pin set the connected
-   * binary attested in a `pins` frame; null when the binary predates the
-   * frame (rotation gate upgrade check).
+   * binary attested in `Attest.pins`; null when the binary never attested a
+   * pin set (rotation gate upgrade check).
    */
   last_pins_hash: string | null;
   /** Last non-empty `Attest.posture` accepted from the exclave, serialized; null when never attested. */
@@ -48,7 +48,7 @@ export interface ExclaveRow {
   binary_version: string | null;
   /** Sudo gate toggle; 0 = off (fail-closed default), 1 = operator-enabled. */
   sudo_enabled: number;
-  /** Sudo decision policy; only `always` is open in v1, the CHECK admits all three. */
+  /** Sudo decision policy; only `always` is open, the CHECK admits all three. */
   sudo_policy: string;
   /** JSON array of allowed binaries; `[]` denies everything, `"*"` allows any. */
   sudo_allowed_bins: string;

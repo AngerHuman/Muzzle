@@ -75,7 +75,7 @@ The kernel guarantees exactly three things: **framing**, **atomic write**, and *
 
 The full registry and body schemas live in `@muzzle/wire` (Step 1); the normative phase and direction matrix is below in this document (there is no separate TS table in code). Only what the kernel must know in order to frame and not confuse planes is here.
 
-**The normative source of the contract is this document and `packages/wire/src/*`.** The old `protocol-v1` document described the removed v1 wire (`uint32BE | uint8 type`, `welcome 0x01`, `op 0x02`, frame `pins 0x07`) and is not the transport contract; only its admin WS and REST sections remained alive, and it was removed before publication. Do not cite it when describing the exclave channel.
+**The normative source of the contract is this document and `packages/wire/src/*`.** An earlier protocol document described a since-removed wire format and is not the transport contract; it was removed before publication. Do not cite it when describing the exclave channel.
 
 The fixed header is 10 bytes, big-endian, in **every** frame:
 
@@ -90,7 +90,7 @@ The fixed header is 10 bytes, big-endian, in **every** frame:
 - **`bodyLen` is checked before reading and allocating the body** — first against the global cap, then against per-type `maxBody`. Exceeding it gives `too_large` → 1009, not `1002`: "too large" is semantically different from "corrupt".
 - **No `seq` and no `flags`.** TCP+TLS already provide ordering, integrity, and no duplicates; the magic in every frame catches desynchronization. `seq` was the foundation for ACK/WINDOW/resume, and `flags` carried `ackRequested`/`compression`/`heartbeat`; all those features were cut, so the fields would be dead. The tracker, `bad_seq`, and wrap tests were removed with them.
 - **No `corr` in the header.** `opId`/`eventId` live in the body: the kernel does not interpret message semantics, and correlation stays in one place — with no risk of header-vs-body drift.
-- **The 20-byte layout from the `feat/channel-v2` branch was rejected.** v2 was never deployed (main only had v1), so the v2 contract is defined by this package; `magic`/`version` stay the same.
+- **The 20-byte layout from the `feat/channel-v2` branch was rejected.** That layout was never deployed, so the contract is defined by this package; `magic`/`version` stay the same.
 
 One 8-bit type space, two planes:
 
@@ -152,7 +152,7 @@ ErrorMessage.build({ opId: null, code: "auth_failed", message: "denied", retryab
 EventAck.build({ eventId: 42 });
 ```
 
-`Hello.min`/`Hello.max` and `Welcome.version` are the **ops protocol** version, not the wire version. The client declares `min: 1, max: 1` (`clients/basic/src/channel/assemble.ts:47-49`, used at `:178-179`), and the hub replies `version: 1` (`server/src/features/hub/ports-v2.ts:289`, value `EXCLAVE_PROTOCOL_VERSION = 1` in `server/src/features/vault/ops.ts:34`). `0x02` in the header is the **wire format** version (`PROTOCOL_VERSION = 2`, `packages/wire/src/version.ts`): header, type registry, and codec. The versions are independent: the ops version travels in the `Hello`/`Welcome` body, the wire version in byte 4 of the header, and changing the latter breaks frame parsing entirely. Do not read `0x02` as "ops v2".
+There is no ops-protocol version negotiation: `Hello` carries no `min`/`max` and `Welcome` carries no `version` (removed in `0.2.0` — every exclave is rebuilt and redeployed with the Hub, so there is nothing to negotiate). `0x02` in the header is the **wire format** version (`PROTOCOL_VERSION = 2`, `packages/wire/src/version.ts`): header, type registry, and codec. It is the only wire revision; changing it breaks frame parsing entirely.
 
 ### Normative phase and direction matrix (15 domain messages)
 
@@ -308,7 +308,7 @@ idle → connecting → connected → backoff → connecting → …
 
 ## Adoption plan (Step 6 complete)
 
-**Cutover without dual-mode:** the v1 transport is fully removed — there is no feature flag and no second port; deployment is one atomic cutover of server + clients. `contract-bench` speaks native v2.
+**Cutover without dual-mode:** the previous transport is fully removed — there is no feature flag and no second port; deployment is one atomic cutover of server + clients. `contract-bench` speaks the native wire.
 
 **Removed / absorbed by the kernel:**
 
@@ -348,7 +348,7 @@ the current wiring, not placeholders. For the historical plan and rationale see
 - `op sudo.request` / `sudo.status` / `sudo.report` — present in `OPS_METHOD_NAMES`
   (`packages/protocol/src/vocabulary.ts`). The signed grant travels only in
   `OpResult` (envelope ≤ 16 KiB, frame ≤ 128 KiB), `Event` carries only a nudge;
-  `approve`/`lease` remain TODO and are unavailable in v1.
+  `approve`/`lease` remain TODO and are not yet available.
 
 ## Prior art
 

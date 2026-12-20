@@ -496,7 +496,7 @@ describe("B: real root muzzle-execd + real Hub", () => {
   );
 
   rootTest(
-    "v1 rejects approve/lease policy",
+    "rejects approve/lease policy",
     async () => {
       for (const policy of ["approve", "lease"]) {
         const response = await server.api(`/api/exclaves/${built.exclaveId}/sudo`, {

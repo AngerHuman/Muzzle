@@ -20,7 +20,7 @@ import {
 
 /**
  * PQC mTLS (ML-DSA-65 default since this branch, RFC 9881) over the unchanged
- * `muzzle-tcp-v1` wire. Bun 1.4.5 omits ML-DSA from its default sigalgs, so both
+ * `muzzle-tcp-v2` wire. Bun 1.4.5 omits ML-DSA from its default sigalgs, so both
  * sides pass TLS_SIGALGS_WITH_MLDSA explicitly.
  */
 

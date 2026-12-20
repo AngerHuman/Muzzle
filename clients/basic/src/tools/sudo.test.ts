@@ -464,7 +464,7 @@ describe("SudoExecTool", () => {
     expect(execd.execCalls).toHaveLength(1);
   });
 
-  test("a pending request refuses instead of waiting (not available in v1)", async () => {
+  test("a pending request refuses instead of waiting (not available yet)", async () => {
     const { api, execd, tool } = harness();
     api.requestResult = {
       status: "pending",

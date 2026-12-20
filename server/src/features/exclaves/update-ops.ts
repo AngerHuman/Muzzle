@@ -166,13 +166,5 @@ export function createExclaveUpdateOpsHandler(
         return sendOpErr(conn, opId, "server_error");
       }
     },
-
-    oversize(conn, bytes) {
-      sendOpsError(conn, null, "bad_request", COMPOSE_ERROR_MESSAGES.bad_request, {
-        reason: "too_large",
-        maxBytes: buildOpsLimits(config).maxOpFrameBytes,
-        bytes,
-      });
-    },
   };
 }

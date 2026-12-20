@@ -104,7 +104,7 @@ export interface ExclaveSessionOptions {
    * The attempt deadline: from dialing until the handshake completes
    * (HELLO → WELCOME → ATTEST → READY). A stalled dial or handshake is
    * retried with a diagnostic instead of hanging in `connecting` forever.
-   * Defaults to 15 s (the v1 `welcomeTimeoutMs`).
+   * Defaults to 15 s.
    */
   welcomeTimeoutMs?: number;
   /** Diagnostics sink; defaults to stderr. */

@@ -1,6 +1,6 @@
 import type { ByteSocket } from "./types";
 
-/** Default backlog cap: 2 MiB, matching the v1 client-side socket writer. */
+/** Default backlog cap: 2 MiB. */
 export const DEFAULT_MAX_BACKLOG_BYTES = 2 * 1024 * 1024;
 
 /**

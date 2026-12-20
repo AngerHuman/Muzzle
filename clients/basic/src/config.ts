@@ -36,7 +36,7 @@ export interface Config {
    * than guessing.
    */
   exclaveId: string;
-  /** Exclave mTLS TCP port (muzzle-tcp-v1). */
+  /** Exclave mTLS TCP port (muzzle-tcp-v2). */
   tcpPort: number;
   /** Self-signed client certificate (PEM), embedded at build time. */
   clientCert: string;

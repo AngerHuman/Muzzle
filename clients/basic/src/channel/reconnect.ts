@@ -20,7 +20,7 @@ export function createDefaultBackoff(): () => number {
 export const DEFAULT_STALE_WINDOW_MS = 60_000;
 
 export interface ReconnectPolicyOptions {
-  /** The transient backoff (the v1 `backoff` option). */
+  /** The transient backoff between reconnect attempts. */
   backoff: () => number;
   /** Explicit `4409` wait; wins over everything the server carries. */
   staleDelayMs?: number;
@@ -31,12 +31,12 @@ export interface ReconnectPolicyOptions {
 }
 
 export interface ExclaveReconnectPolicy extends ReconnectPolicy {
-  /** A fresh `welcome` resets the duplicate counter (v1 semantics). */
+  /** A fresh `welcome` resets the duplicate counter. */
   resetDuplicates(): void;
 }
 
 /**
- * The v1 close-code policy as a v2 `ReconnectPolicy` (see `channel/close.ts`):
+ * The close-code policy as a `ReconnectPolicy` (see `channel/close.ts`):
  *
  * - `4401`/`4402`/`4403` — terminal: bad/revoked client certificate or an
  *   untrusted server identity; one stderr line, no retry. A silent `1006`

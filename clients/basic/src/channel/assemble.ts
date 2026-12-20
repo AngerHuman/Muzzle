@@ -118,7 +118,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   const posture = identity.posture ?? {};
   const inventory = identity.inventory;
 
-  // ---- reconnect policy (the v1 close-code semantics) ------------------------
+  // ---- reconnect policy ------------------------------------------------------
 
   const policy = createReconnectPolicy({
     backoff: options.backoff ?? createDefaultBackoff(),
@@ -167,9 +167,9 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
   const welcomeTimeoutMs = options.welcomeTimeoutMs ?? DEFAULT_WELCOME_TIMEOUT_MS;
   const session: TunnelSession = createTunnelSession({
     dialer,
-    // The host-owned attempt deadline covers dial + HELLO..READY — exactly
-    // the window the v1 welcome watchdog covered; a stalled dial or handshake
-    // is retried with a diagnostic instead of hanging in `connecting` forever.
+    // The host-owned attempt deadline covers dial + HELLO..READY; a stalled
+    // dial or handshake is retried with a diagnostic instead of hanging in
+    // `connecting` forever.
     handshakeTimeoutMs: welcomeTimeoutMs,
     heartbeatMs: options.heartbeatMs,
     closeTimeoutMs: options.closeTimeoutMs,
@@ -204,8 +204,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       }
       return Attest.build({
         // The rotation-gate attestation: the fingerprints of the server-pin
-        // set baked into this binary; the hub hashes them like the v1
-        // `pins` frame hash was hashed.
+        // set baked into this binary; the hub hashes them for the rotation gate.
         pins: [...fingerprints],
         posture: attestedPosture,
         binaryVersion,
@@ -216,8 +215,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
       onStateChange(tunnelState: TunnelSessionState): void {
         if (stopRequested) return;
         if (tunnelState === "connecting") {
-          // A fresh attempt: the no-data diagnostics start over (the v1
-          // `receivedAny` reset on every connect).
+          // A fresh attempt: the no-data diagnostics start over.
           sawServerBytes = false;
           setState("connecting");
         } else if (tunnelState === "connected") {
@@ -260,7 +258,7 @@ export function createExclaveSession(options: ExclaveSessionOptions): ExclaveSes
           );
         } else if (info.code === 1006 && info.initiatedBy === "transport") {
           // A dial that never completed the handshake, or a socket that died
-          // before the server spoke: same class as the v1 silent failure.
+          // before the server spoke.
           log(
             `exclave channel: ${host}:${options.tcpPort} produced no server data before ` +
               `closing (${info.reason}) — usually a failed TLS handshake; check the dial ` +

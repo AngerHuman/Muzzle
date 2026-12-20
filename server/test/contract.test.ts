@@ -27,7 +27,7 @@ import {
 } from "./helpers";
 
 /**
- * Executable Ops v1 contract matrix. The vectors in `contract/ops-v1.json` are
+ * Executable ops contract matrix. The vectors in `contract/ops.json` are
  * independent fixtures: they are NOT generated from the dispatch table, the
  * README or the server types, so a divergence is a real failure on one side or
  * the other. This runner only interprets the documented case schema.
@@ -92,7 +92,7 @@ interface ContractVector {
 }
 
 const vectors = JSON.parse(
-  readFileSync(join(import.meta.dir, "contract", "ops-v1.json"), "utf8"),
+  readFileSync(join(import.meta.dir, "contract", "ops.json"), "utf8"),
 ) as ContractVector[];
 
 const ctx = useTestServer({ opsLimit: 2 });
@@ -131,14 +131,14 @@ function assertSubset(actual: unknown, expected: unknown, path: string): void {
 
 /**
  * An unassigned optional-range type: the frame reader skips such a frame by
- * length without decoding it — the v2 counterpart of an ignored v1 frame.
+ * length without decoding it.
  */
 const SKIPPED_EXTENSION_TYPE = 0xee;
 
 /** The OP entry's body cap; an over-cap body is sent raw (the client codec refuses to encode it). */
 const OP_BODY_MAX_BYTES = getMessageEntry(MESSAGE_TYPE.OP)?.maxBody ?? 0;
 
-/** The v2 OP body a vector carries: the `missing` field is simply absent. */
+/** The OP body a vector carries: the `missing` field is simply absent. */
 function opBody(vector: ContractVector, index: number): Record<string, unknown> {
   const { send } = vector;
   const body: Record<string, unknown> = { deadlineMs: TEST_OP_DEADLINE_MS };
@@ -325,7 +325,7 @@ async function runVector(vector: ContractVector): Promise<void> {
   }
 }
 
-describe("Ops v1 contract matrix", () => {
+describe("Ops contract matrix", () => {
   for (const vector of vectors) {
     test(vector.id, async () => {
       await runVector(vector);
@@ -339,7 +339,7 @@ describe("Ops v1 contract matrix", () => {
  * call, so each case seeds a source plus one hand-written binding and asserts
  * the exact `{code, details}` frame the exclave receives.
  */
-describe("Ops v1 imported-failure wire mappings", () => {
+describe("Ops imported-failure wire mappings", () => {
   interface SeedOptions {
     name: string;
     key: string;
@@ -475,7 +475,7 @@ describe("Ops v1 imported-failure wire mappings", () => {
   });
 });
 
-describe("Ops v1 contract completeness", () => {
+describe("Ops contract completeness", () => {
   const DEDICATED = new Set<string>([
     // Reserved for M3 async `secrets.rest`; M2 never answers it.
     "busy",

@@ -174,7 +174,7 @@ function getState() {
       new ListSecretsTool(api),
       new InjectSecretTool(api),
     ];
-    // Linux-only v1: every other platform has no executor socket, so the tool
+    // Linux-only: every other platform has no executor socket, so the tool
     // is absent from `tools/list` entirely and the catalog stays static.
     if (process.platform === "linux") tools.push(new SudoExecTool(api, execd));
     const updater =

@@ -234,7 +234,7 @@ describe("PATCH /api/exclaves/:id/sudo error mapping", () => {
     }
   });
 
-  test("policy_not_supported (approve/lease in v1) is 422, other bad_request is 400", async () => {
+  test("policy_not_supported (approve/lease) is 422, other bad_request is 400", async () => {
     const harness = await makeHarness();
     insertExclave(harness.db, "ex_policy", { enabled: 0 });
 

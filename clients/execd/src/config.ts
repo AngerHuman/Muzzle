@@ -54,8 +54,8 @@ const KID_RE = /^[0-9a-f]{16}$/;
 /**
  * Everything the executor no longer reads from a file. `socketPath`/`jtiDbPath`
  * are the systemd unit's paths (`RuntimeDirectory=muzzle`, `StateDirectory=
- * muzzle-execd`); the limits are the v1 defaults the policy era exported per
- * knob, now one frozen object with no override path on a real host. A test
+ * muzzle-execd`); the limits are the frozen defaults, one object with no
+ * override path on a real host. A test
  * builds an `ExecdRuntimeConfig` literal instead of editing the file.
  */
 export interface ExecdRuntimeConfig {

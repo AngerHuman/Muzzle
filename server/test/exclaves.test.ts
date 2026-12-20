@@ -64,7 +64,7 @@ describe("exclaves API", () => {
     // The manifest names the version a real build would embed, so a mock build
     // never disagrees with the artifact it stands in for.
     expect(artifact.exclave.version).toBe(PRODUCT_VERSION);
-    expect(artifact.runtime.protocol).toBe("muzzle-tcp-v1");
+    expect(artifact.runtime.protocol).toBe("muzzle-tcp-v2");
     expect(artifact.runtime.exclaveTcpPort).toBe(ctx.tcpPort);
     expect(artifact.runtime.clientCert).toBe(built.credentials.clientCert);
     expect(artifact.runtime.clientKey).toBe(built.credentials.clientKey);

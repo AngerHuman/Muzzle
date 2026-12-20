@@ -14,10 +14,10 @@ import { buildOpsLimits, composeExclaveOps, parseOpId } from "./ops";
 /**
  * `composeExclaveOps`: the capability union, method dispatch to the right
  * sub-handler, the shared sliding window (one budget for every composed
- * feature), the frame-admission errors and the `oversize` forwarding. The
- * sub-handlers are fakes — the vault and sudo handlers own their own unit
- * tests. The shared helpers (`parseOpId`, `buildOpsLimits`) that the composer
- * and every feature handler build on are tested here too.
+ * feature), and the frame-admission errors. The sub-handlers are fakes —
+ * the vault and sudo handlers own their own unit tests. The shared helpers
+ * (`parseOpId`, `buildOpsLimits`) that the composer and every feature
+ * handler build on are tested here too.
  */
 
 const DEFAULT_LIMITS = {
@@ -47,7 +47,6 @@ function makePeer(exclaveId = "ex_1"): FakePeer {
 
 interface FakeHandler extends ExclaveOpsHandler {
   calls: Array<Record<string, unknown>>;
-  oversizes: number[];
 }
 
 function fakeHandler(
@@ -55,10 +54,8 @@ function fakeHandler(
   overrides: { limits?: ExclaveOpsLimits; methodRateLimits?: Record<string, MethodRateLimit> } = {},
 ): FakeHandler {
   const calls: Array<Record<string, unknown>> = [];
-  const oversizes: number[] = [];
   return {
     calls,
-    oversizes,
     describe(): ExclaveOpsDescriptor {
       return {
         capabilities,
@@ -72,9 +69,6 @@ function fakeHandler(
       calls.push(payload);
       conn.send({ type: "ok", opId: payload.opId, result: { handled: true } });
       return { status: "ok", errorCode: null };
-    },
-    oversize(_conn, bytes): void {
-      oversizes.push(bytes);
     },
   };
 }
@@ -203,7 +197,6 @@ describe("composeExclaveOps dispatch", () => {
       handle: async () => {
         throw new Error("defect");
       },
-      oversize: () => {},
     };
     const composed = composeExclaveOps([broken], testConfig());
     const peer = makePeer();
@@ -367,34 +360,6 @@ describe("composeExclaveOps isolated method rate limit", () => {
     expect(
       (await composed.handle(makePeer(), { opId: 3, method: "a.iso", params: {} })).status,
     ).toBe("ok");
-  });
-});
-
-describe("composeExclaveOps oversize", () => {
-  test("forwards to the first handler", () => {
-    const vault = fakeHandler(["a.one"]);
-    const sudo = fakeHandler(["b.two"]);
-    const composed = composeExclaveOps([vault, sudo], testConfig());
-    const peer = makePeer();
-
-    composed.oversize?.(peer, 4096);
-
-    expect(vault.oversizes).toEqual([4096]);
-    expect(sudo.oversizes).toEqual([]);
-  });
-
-  test("an empty composition answers the too_large frame itself", () => {
-    const composed = composeExclaveOps([], testConfig());
-    const peer = makePeer();
-
-    composed.oversize?.(peer, 4096);
-
-    expect(onlyFrame(peer)).toMatchObject({
-      type: "err",
-      opId: null,
-      code: "bad_request",
-      details: { reason: "too_large", bytes: 4096 },
-    });
   });
 });
 

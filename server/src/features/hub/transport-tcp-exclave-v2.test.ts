@@ -48,7 +48,6 @@ const FAKE_OPS: ExclaveOpsHandler = {
     },
   }),
   handle: async () => ({ status: "ok", errorCode: null }),
-  oversize: () => {},
 };
 
 interface Harness {
@@ -84,7 +83,7 @@ function makeHarness(
     algorithm: "ed25519",
   });
   const auth = new Auth(db, config);
-  const hub = new Hub(db, config, opsHandler);
+  const hub = new Hub(db, config);
   const transport = new ExclaveTcpTransport({
     auth,
     db,

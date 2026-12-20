@@ -343,7 +343,7 @@ export interface BunDialerOptions {
   /**
    * TLS settings passed to `Bun.connect`. When `pins`/`spkiPins` are set and
    * `rejectUnauthorized` is not explicit, chain/hostname verification is
-   * disabled: the exact certificate is the identity, as in the v1 client.
+   * disabled: the exact certificate is the identity.
    */
   tls?: BunTlsOptions;
   /** Normalized sha256 certificate fingerprints (hex, no colons). */
