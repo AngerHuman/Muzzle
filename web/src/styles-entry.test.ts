@@ -54,7 +54,7 @@ describe("stylesheet entry point", () => {
     expect(chunks.length).toBe(EXPECTED_ORDER.length);
     for (const chunk of chunks) {
       expect(chunk.css.trim().length, chunk.path).toBeGreaterThan(0);
-      expect(chunk.css, `${chunk.path} should not contain @import`).not.toMatch(/@import\s+"/);
+      expect(chunk.css, `${chunk.path} should not contain @import`).not.toMatch(/@import\b/);
     }
     expect(css).toContain(":root {");
     expect(css).toContain("@media print {");
@@ -73,10 +73,17 @@ describe("stylesheet entry point", () => {
 
   test("locate maps concatenated lines back to the source module", async () => {
     const { chunks, locate } = await loadStylesheet();
-    for (const chunk of chunks) {
-      expect(locate(chunk.startLine)).toBe(`${chunk.path}:1`);
+    for (const [index, chunk] of chunks.entries()) {
+      const raw = await Bun.file(new URL(`./${chunk.path}`, import.meta.url)).text();
+      expect(chunk.css).toBe(raw.endsWith("\n") ? raw : `${raw}\n`);
       const moduleLines = chunk.css.split("\n").length - 1;
       expect(chunk.endLine - chunk.startLine + 1).toBe(moduleLines);
+      if (index > 0) {
+        const previous = chunks[index - 1];
+        expect(previous).toBeDefined();
+        expect(chunk.startLine).toBe((previous?.endLine ?? 0) + 1);
+      }
+      expect(locate(chunk.startLine)).toBe(`${chunk.path}:1`);
       expect(locate(chunk.endLine)).toBe(`${chunk.path}:${moduleLines}`);
     }
   });

@@ -90,7 +90,8 @@ when `matchMedia` is unavailable.
   so the `@media print` light tokens always win when printing.
 - **Architecture:** `src/index.css` is an import-only entry point that pulls in
   `src/styles/*.css` in cascade order (tokens, primitives, shell, data,
-  controls, dialogs/forms, login, feedback, responsive, Logs, theme, print).
+  controls, dialogs/forms, login, feedback, responsive, form extras, exclaves,
+  Logs, theme, print).
   `src/styles/tokens.css` defines Tier 1 base tokens in `:root` (dark) and
   `:root[data-theme="light"]`, Tier 2 derived tokens computed once
   via `color-mix(in oklch, …)` from the Tier 1 values, and one set of component
