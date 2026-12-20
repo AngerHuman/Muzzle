@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.5.0](https://github.com/AngerHuman/Muzzle/compare/v0.4.1...v0.5.0) (2026-12-20)
+
+
+### Features
+
+* **web:** polish Hub UI and add a light theme ([b396d43](https://github.com/AngerHuman/Muzzle/commit/b396d439f8f9f0c53df8d4394021e23d0cdade8e))
+* **web:** polish Hub UI and add a light theme ([b6933ce](https://github.com/AngerHuman/Muzzle/commit/b6933ce9eb59655c978c32118cbac23f11a9b0d0))
+
 ## [0.4.1](https://github.com/AngerHuman/Muzzle/compare/v0.4.0...v0.4.1) (2026-12-19)
 
 
