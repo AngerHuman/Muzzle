@@ -57,6 +57,60 @@ is served by the Muzzle process itself, so everything is same-origin. Open the U
 on the same host the cookie was set on — the cookie is host-only, so `127.0.0.1`
 and `localhost` do not share it.
 
+## Themes
+
+The console ships a dark theme, a light theme, and a `system` mode (the
+default) that follows the OS `prefers-color-scheme` live, falling back to dark
+when `matchMedia` is unavailable.
+
+- **Switching:** on wide viewports (≥ 1024px) a labeled segmented System /
+  Light / Dark control sits in the topbar next to the Zero-exposure badge; the
+  System button's tooltip and accessible name include the currently resolved
+  theme. Below 1024px — and always on the login page, where the switcher sits
+  in normal flow above the card — a labeled menu button (current theme icon +
+  label + caret) opens a popover of direct choices with check state; the
+  System row shows the resolved theme, e.g. "System (Dark)". The menu supports
+  ArrowUp/Down/Home/End/Escape, closes on outside clicks, and returns focus to
+  the trigger. There is no global keyboard shortcut: browser/OS-reserved
+  chords are unreliable, and the visible control is the primary path.
+- **Persistence:** the preference is stored in `localStorage` under the key
+  `muzzle.theme` (`"system" | "light" | "dark"`, default `"system"`). All
+  storage access is wrapped in try/catch, so private browsing never breaks the
+  UI. Changes sync across tabs via the `storage` event.
+- **Announcements:** a polite live region announces explicit user selections
+  only; live OS flips and cross-tab syncs apply silently.
+- **Flash-free boot:** a synchronous inline script in `src/index.html`'s
+  `<head>` reads the stored preference before first paint and sets
+  `data-theme`, `data-theme-pref`, `color-scheme` and the meta `theme-color` on
+  `<html>`, so there is no white flash in dark mode or dark flash in light
+  mode. `src/hooks/useTheme.ts` applies exactly the same logic at runtime —
+  keep the two in sync when changing either. The boot script also paints an
+  inline `<html>` background for an exact first paint; `useTheme` removes that
+  inline style once mounted (CSS `html { background: var(--bg) }` takes over),
+  so the `@media print` light tokens always win when printing.
+- **Architecture:** `src/index.css` defines Tier 1 base tokens in `:root`
+  (dark) and `:root[data-theme="light"]`, Tier 2 derived tokens computed once
+  via `color-mix(in oklch, …)` from the Tier 1 values, and one set of component
+  rules that only reference tokens. There are no per-component theme overrides,
+  no duplicated stylesheets and no `filter: invert()` hacks; `color-scheme` on
+  `:root` aligns native selects, scrollbars and form controls with the theme.
+  (Documented exceptions: the light palette retunes a few derived values whose
+  mix percentage is itself theme data — scrollbar thumbs, row hover and text
+  selection — via theme-scoped token values, since the dark defaults are
+  invisible on white.)
+  `src/theme-tokens.test.ts` enforces the contract (zero raw color literals
+  outside the token/print blocks) and asserts WCAG contrast ratios for the
+  critical token pairs in both palettes.
+- **Accessibility:** a skip-to-main-content link, a unified `:focus-visible`
+  ring (single strong indicator on inputs/selects), `aria-pressed` segmented
+  buttons and an `aria-haspopup` menu with `menuitemradio` rows, polite
+  live-region announcements for explicit selections only, a focus-trapped
+  mobile navigation drawer (Escape closes, focus returns to the trigger,
+  background inert), a global `prefers-reduced-motion` guard, a
+  `.theme-switching` transition suppressor during flips, `forced-colors`
+  support for the active theme option, and `@media print` rules that force
+  light surfaces, hide the interactive chrome and print the full ledger.
+
 ## Authentication
 
 The browser cannot sign in with a password. The only entry point is a
@@ -194,7 +248,7 @@ src/
 ├── shared/               # routes, API types, admin WS live tail
 ├── components/           # shell, dialogs, toasts, table primitives
 ├── pages/                # Login, Exclaves, Secrets, Sources, Logs
-├── hooks/                # useAsync, useAction, useConfirmDelete
+├── hooks/                # useAsync, useAction, useConfirmDelete, useTheme
 ├── fonts/                # self-hosted Inter and JetBrains Mono subsets
 └── logo.svg
 ```
