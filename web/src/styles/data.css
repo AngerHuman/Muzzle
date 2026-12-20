@@ -54,6 +54,8 @@
 }
 
 .table-wrap {
+  /* Anchor absolutely positioned .visually-hidden descendants to this scroll
+     wrapper so they cannot extend the document width on narrow screens. */
   position: relative;
   width: 100%;
   overflow-x: auto;

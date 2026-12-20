@@ -67,8 +67,8 @@ describe("stylesheet entry point", () => {
     const open = css.indexOf("{", start);
     const close = css.indexOf("}", open);
     const block = css.slice(open, close);
-    expect(block).toContain("position: relative");
-    expect(block).toContain("overflow-x: auto");
+    expect(block).toMatch(/(?<!\w)position:\s*relative;/);
+    expect(block).toMatch(/(?<!\w)overflow-x:\s*auto;/);
   });
 
   test("locate maps concatenated lines back to the source module", async () => {
