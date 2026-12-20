@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { loadStylesheet } from "../test/styles";
 import { THEME_COLORS } from "./hooks/useTheme";
 
 /**
- * Static contract for the theme system in index.css / index.html:
+ * Static contract for the theme system in styles/ + index.css / index.html:
  *
  * 1. No raw color literals (hex, rgb()/hsl()/oklch() functions, named colors)
  *    in component rules outside the token blocks (:root,
@@ -26,7 +27,7 @@ import { THEME_COLORS } from "./hooks/useTheme";
  *    CSS --bg tokens.
  */
 
-const css = await Bun.file(new URL("./index.css", import.meta.url)).text();
+const { css, locate } = await loadStylesheet();
 const html = await Bun.file(new URL("./index.html", import.meta.url)).text();
 
 /** Returns the brace-matched block that starts at `marker` (a selector line). */
@@ -70,6 +71,7 @@ const NAMED_COLOR =
 
 interface Offender {
   line: number;
+  source: string;
   text: string;
   kind: string;
 }
@@ -101,7 +103,7 @@ function scanRawColors(): Offender[] {
         : NAMED_COLOR.test(scanned)
           ? "named-color"
           : null;
-    if (kind) offenders.push({ line: i + 1, text: line.trim(), kind });
+    if (kind) offenders.push({ line: i + 1, source: locate(i + 1), text: line.trim(), kind });
   }
   return offenders;
 }
@@ -112,7 +114,7 @@ describe("CSS token contract", () => {
     expect(
       offenders,
       `raw color literals outside token blocks:\n${offenders
-        .map((o) => `index.css:${o.line} [${o.kind}] ${o.text}`)
+        .map((o) => `${o.source} [${o.kind}] ${o.text}`)
         .join("\n")}`,
     ).toEqual([]);
   });

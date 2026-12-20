@@ -1,0 +1,35 @@
+/* ── Pairing code form ───────────────────────────────────────────── */
+.login-form__code {
+  font-size: 20px;
+  letter-spacing: 0.35em;
+  /* Compensate the trailing letter-spacing so centered text stays optically centered. */
+  text-indent: 0.35em;
+  text-align: center;
+}
+
+.login-form__submit {
+  justify-content: center;
+}
+
+.type-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--violet-border-soft);
+  border-radius: 6px;
+  background: var(--violet-faint);
+  color: var(--violet-text);
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+
+.input--area {
+  min-height: 72px;
+  padding: 8px 12px;
+  resize: vertical;
+  line-height: 1.5;
+}

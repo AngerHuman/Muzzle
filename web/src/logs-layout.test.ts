@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { loadStylesheet } from "../test/styles";
 
 /**
  * Layout contract for the unified feed table. These invariants are what keep
@@ -12,7 +13,7 @@ import { describe, expect, test } from "bun:test";
  * inspector open) lives in the Chromium harness used during development; this
  * test guards the CSS invariants it depends on.
  */
-const css = await Bun.file(new URL("./index.css", import.meta.url)).text();
+const { css } = await loadStylesheet();
 
 function blockOf(selector: string): string {
   const start = css.indexOf(selector);

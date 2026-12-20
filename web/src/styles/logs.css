@@ -1,0 +1,1132 @@
+/* === Unified Logs page — "the host flight recorder" ==========================
+   One chronological stream over ops + sudo history. Toolbar (category pills
+   as a radiogroup + triage chip + search/dropdowns), the feed table with its
+   3px semantic rails, the pause banner, the footer, and the inspector drawer
+   (docked on wide desktops, overlay sheet below, bottom sheet on phones). */
+
+.logs-head__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* The healthy-live cue: a steady pill that does not change width when the
+   buffered count ticks, so the header controls never jump. */
+.logs-live-pill {
+  min-width: 74px;
+  justify-content: center;
+}
+
+/* The condensed description for narrow screens (the full copy stays on
+   desktop); keeps the first event high on the page. */
+.logs-desc--short {
+  display: none;
+}
+
+/* --- Toolbar ---------------------------------------------------------------- */
+
+.logs-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.logs-toolbar__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.logs-cats {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--ghost);
+}
+
+.logs-cat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.logs-cat:hover {
+  color: var(--text-soft);
+}
+
+.logs-cat[aria-checked="true"] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.logs-cat:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.logs-cat__count {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.logs-cat[aria-checked="true"] .logs-cat__count {
+  color: var(--accent-text);
+}
+
+.logs-triage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.logs-triage:hover {
+  color: var(--text-soft);
+  border-color: var(--line-strong);
+}
+
+.logs-triage[aria-pressed="true"] {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.logs-triage:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.logs-advanced-toggle {
+  display: none;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Advanced filter controls: visible on desktop, collapsible on mobile
+   (the collapse lives in the responsive section below). */
+.logs-advanced {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* A deep-linked exclave the fleet list does not know. */
+.logs-unknown-exclave {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--warn-border);
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 11.5px;
+}
+
+.logs-unknown-exclave code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.logs-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 220px;
+  min-width: 180px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ghost);
+  color: var(--muted);
+}
+
+.logs-search:focus-within {
+  border-color: var(--accent-ring);
+  box-shadow: 0 0 0 3px var(--focus-glow);
+}
+
+.logs-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  outline: none;
+}
+
+.logs-search input::placeholder {
+  color: var(--muted);
+}
+
+.logs-search__clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.logs-search__clear:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+/* The scope line under the filters: what is client-side only, what the cap
+   means, and filter conflicts with their one-click fix. */
+.logs-scope-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+  margin: 6px 2px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.logs-scope-line--conflict {
+  color: var(--warn-text);
+}
+
+.logs-toolbar .select {
+  width: auto;
+  min-width: 140px;
+  height: 32px;
+  font-size: 11px;
+}
+
+/* --- Split layout ------------------------------------------------------------ */
+
+.logs-split {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.logs-split__feed {
+  flex: 1;
+  min-width: 0;
+}
+
+.logs-split__feed .panel {
+  min-width: 0;
+}
+
+/* --- Feed table -------------------------------------------------------------- */
+
+.logs-feed-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* The feed is its own vertical scroller: this is what makes the sticky
+   header real, gives the auto-pause scroll listener a scrollport, and makes
+   the resume scroll-to-top reach the newest rows. */
+.logs-feed {
+  position: relative;
+  max-height: calc(100vh - 260px);
+  min-height: 200px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.table-wrap.logs-feed .data-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+/* The table always fits its container: fixed layout takes the column widths
+   from the header row and ignores content min-widths, so the Outcome and
+   Actions columns can never be clipped by the panel — long subjects and
+   telemetry ellipsize inside the Activity column instead. Desktop only; the
+   mobile card layout (display: block) ignores table-layout. */
+.data-table.logs-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.data-table.logs-table tbody td {
+  overflow: hidden;
+  padding-right: 10px;
+  padding-left: 10px;
+}
+
+.data-table.logs-table tbody td.log-cell--time {
+  padding-right: 8px;
+  padding-left: 12px;
+}
+
+.data-table.logs-table tbody td.log-cell--actions {
+  padding-right: 12px;
+  padding-left: 4px;
+}
+
+.logs-table .log-col--time {
+  width: 100px;
+}
+
+.logs-table .log-col--exclave {
+  width: 176px;
+}
+
+.logs-table .log-col--outcome {
+  width: 140px;
+  text-align: right;
+}
+
+.logs-table .log-col--actions {
+  width: 40px;
+}
+
+.logs-table .log-cell--outcome {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* A long outcome label (an error code, a signal name) ellipsizes inside the
+   pill instead of overflowing the fixed Outcome column; the full label rides
+   the pill's tooltip. */
+.log-cell--outcome .status-pill,
+.inspector__head .status-pill {
+  max-width: 100%;
+}
+
+.status-pill__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.logs-table .log-cell--actions {
+  text-align: right;
+  padding-right: 12px;
+}
+
+.log-time {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.log-exclave {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.log-exclave .exclave-cell {
+  min-width: 0;
+}
+
+.log-exclave__filter {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.log-row:hover .log-exclave__filter,
+.log-exclave:focus-within .log-exclave__filter {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.log-exclave__filter:hover {
+  border-color: var(--line-strong);
+  color: var(--accent-text);
+}
+
+.log-activity__line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.log-activity__subject {
+  flex: 0 1 auto;
+  /* Floor of ~14 characters: the subtitle absorbs the squeeze first, and the
+     subject only ellipsizes once the subtitle is gone. */
+  min-width: min(100%, 14ch);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.log-activity__subtitle {
+  /* Dominant shrink factor: the subtitle yields its width before the subject
+     ever ellipsizes, matching the subject's floor comment above. */
+  flex: 0 100 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.log-telemetry {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.log-row {
+  cursor: pointer;
+}
+
+.data-table tbody tr.log-row--selected {
+  background: var(--row-selected);
+  /* Strong selected indicator: an inset 2px ring in the opaque accent-text
+     hue (>= 3:1 against the panel in both themes). Drawn as a tr box-shadow
+     so the first cell's family/error rail (a td inset shadow) paints on top
+     and stays fully readable in triage. */
+  box-shadow: inset 0 0 0 2px var(--accent-text);
+}
+
+.data-table tbody tr.log-row--selected:hover {
+  background: var(--row-selected-hover);
+}
+
+.log-row__inspect {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+/* Row action buttons sit in overflow:hidden table cells, which clips the
+   global outset focus ring. An inset ring stays fully visible. */
+.log-row__inspect:focus-visible,
+.log-exclave__filter:focus-visible {
+  outline-offset: -2px;
+}
+
+.log-row:hover .log-row__inspect,
+.log-row__inspect:focus-visible {
+  opacity: 1;
+}
+
+.log-row__inspect:hover {
+  border-color: var(--line-strong);
+  color: var(--accent-text);
+}
+
+/* Live arrivals flash once, softly tinted by the family rail color. */
+@keyframes log-arrive {
+  from {
+    background: var(--ghost-active);
+  }
+  to {
+    background: transparent;
+  }
+}
+
+.log-row--arrive {
+  /* Duration matches ROW_FRESH_MS in web/src/shared/limits.ts — the hook
+     keeps the class for exactly as long as the animation runs. */
+  animation: log-arrive 1.5s ease-out;
+}
+
+/* A live state (pending decision, unspent grant) pulses its dot. */
+@keyframes log-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.status-pill--pulse .status-dot {
+  animation: log-pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .log-row--arrive,
+  .status-pill--pulse .status-dot {
+    animation: none;
+  }
+}
+
+/* --- Pause banner ------------------------------------------------------------- */
+
+.logs-paused-banner {
+  display: flex;
+  justify-content: center;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-raised);
+}
+
+.logs-paused-banner__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.logs-paused-banner__button:hover {
+  background: var(--accent-glow);
+}
+
+/* --- Footer ------------------------------------------------------------------- */
+
+.logs-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.logs-foot__note {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.logs-foot__count {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Inspector drawer ---------------------------------------------------------- */
+
+.log-inspector {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow-panel);
+}
+
+.log-inspector--docked {
+  flex: none;
+  width: 360px;
+  /* Clears the 64px sticky topbar instead of hiding under it. */
+  max-height: calc(100vh - 96px);
+  position: sticky;
+  top: 80px;
+}
+
+.inspector-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.inspector-overlay__backdrop {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: var(--scrim-soft);
+  cursor: default;
+}
+
+.log-inspector--overlay {
+  position: relative;
+  width: 420px;
+  max-width: 100vw;
+  height: 100%;
+  border-radius: 12px 0 0 12px;
+  overflow-y: auto;
+}
+
+.inspector__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.inspector__eyebrow {
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+
+.inspector__body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+}
+
+.log-inspector--docked .inspector__body {
+  flex: 1;
+}
+
+.inspector__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.inspector__subject {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.inspector__section {
+  margin-bottom: 16px;
+}
+
+.inspector__heading {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+
+.inspector__notice {
+  margin: 8px 0 0;
+  color: var(--warn-text);
+  font-size: 11px;
+}
+
+/* Detail-fetch failure with its retry, inside the inspector. */
+.inspector__error {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.inspector__error .inspector__notice {
+  margin: 0;
+}
+
+/* The compact outcome line under the inspector header subject. */
+.inspector__subline {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+/* argv tokens as chips: args containing spaces stay visibly separate. */
+.inspector__args {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.arg-chip {
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ghost);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inspector__footnote {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.inspector__params-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.inspector__params {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-inset);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.inspector__actions {
+  display: flex;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.inspector-copyable {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inspector-copyable .mono-muted {
+  overflow-wrap: anywhere;
+}
+
+.copy-button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.copy-button:hover {
+  border-color: var(--line-strong);
+  color: var(--text-soft);
+}
+
+.copy-button--copied {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green-text);
+}
+
+/* Lifecycle stepper: Requested → Decision → Reported. */
+.lifecycle {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.lifecycle__step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 2px 10px;
+  padding: 0 0 14px 0;
+}
+
+.lifecycle__step:last-child {
+  padding-bottom: 0;
+}
+
+.lifecycle__step::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 14px;
+  bottom: 0;
+  width: 1px;
+  background: var(--line-strong);
+}
+
+.lifecycle__step:last-child::before {
+  display: none;
+}
+
+.lifecycle__dot {
+  width: 11px;
+  height: 11px;
+  margin-top: 3px;
+  border: 2px solid var(--faint);
+  border-radius: 50%;
+  background: var(--panel);
+}
+
+.lifecycle__label {
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.lifecycle__time {
+  grid-column: 2;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lifecycle__step--done .lifecycle__dot {
+  border-color: var(--green);
+  background: var(--green);
+}
+
+.lifecycle__step--wait .lifecycle__dot {
+  border-color: var(--warn);
+}
+
+.lifecycle__step--err .lifecycle__dot {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+.lifecycle__step--err .lifecycle__label {
+  color: var(--danger-text);
+}
+
+.lifecycle__step--muted .lifecycle__dot {
+  border-color: var(--faint);
+}
+
+.lifecycle__step--muted .lifecycle__label {
+  color: var(--muted);
+}
+
+/* --- Responsive ---------------------------------------------------------------- */
+
+/* The docked/overlay breakpoint is owned by DOCKED_INSPECTOR_QUERY in
+   web/src/pages/LogsPage.tsx (the page only renders the docked aside when the
+   query matches); below it the drawer overlays because docking next to the
+   sidebar would crush the feed's Activity column. */
+
+@media (max-width: 767px) {
+  /* One compact header row: the generic small-screen rule stacks every
+     page-head action full-width, which orphaned Pause/Refresh into two rows
+     and pushed the first event far down. The logs controls stay inline. */
+  .logs-head__actions {
+    width: auto;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .logs-head__actions .button {
+    width: auto;
+  }
+
+  .logs-desc--full {
+    display: none;
+  }
+
+  .logs-desc--short {
+    display: inline;
+  }
+
+  .logs-advanced-toggle {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+  }
+
+  /* Only the advanced controls collapse; the search stays visible. */
+  .logs-advanced {
+    display: none;
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .logs-advanced--open {
+    display: flex;
+  }
+
+  .logs-cats {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  /* The table becomes stacked cards: time + outcome + inspect on the top
+     row, exclave and activity below. No horizontal scroll at 375px. The
+     selectors outrank the generic .data-table rules (specificity, not
+     order, was the old bug). The thead stays in the accessibility tree —
+     visually hidden, not display:none. */
+  .data-table.logs-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .data-table.logs-table,
+  .data-table.logs-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .data-table.logs-table tbody tr {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 4px 10px;
+    align-items: center;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .data-table.logs-table tbody td {
+    display: block;
+    width: auto;
+    padding: 0;
+    border: 0;
+  }
+
+  .data-table.logs-table tbody td.log-cell--time {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .data-table.logs-table tbody td.log-cell--outcome {
+    grid-column: 2;
+    grid-row: 1;
+    text-align: right;
+  }
+
+  .data-table.logs-table tbody td.log-cell--actions {
+    grid-column: 3;
+    grid-row: 1;
+    padding: 0;
+  }
+
+  .data-table.logs-table tbody td.log-cell--exclave,
+  .data-table.logs-table tbody td.log-cell--activity {
+    grid-column: 1 / -1;
+  }
+
+  /* Skeleton and empty rows are not event cards: keep them out of the card
+     grid so placeholders and the empty state render as simple blocks. */
+  .data-table.logs-table tbody tr.skeleton-row,
+  .data-table.logs-table tbody tr.logs-empty-row {
+    display: block;
+    padding: 8px 14px;
+  }
+
+  .data-table.logs-table tbody tr.skeleton-row td,
+  .data-table.logs-table tbody tr.logs-empty-row td {
+    display: block;
+    padding: 3px 0;
+    border: 0;
+  }
+
+  /* The row is a stacked card here, and the first cell fills only the
+     timestamp grid row — so the semantic rail moves from the first cell onto
+     the row itself, spanning the full card height. The first-cell stripe is
+     neutralized; desktop keeps it (the rules above the media queries). */
+  .data-table.logs-table tbody tr.log-row--secrets {
+    box-shadow: inset 3px 0 var(--rail-secrets);
+  }
+
+  .data-table.logs-table tbody tr.log-row--sudo {
+    box-shadow: inset 3px 0 var(--rail-sudo);
+  }
+
+  .data-table.logs-table tbody tr.log-row--system {
+    box-shadow: inset 3px 0 var(--rail-system);
+  }
+
+  .data-table.logs-table tbody tr.log-row--err {
+    box-shadow: inset 3px 0 var(--rail-err);
+  }
+
+  .data-table.logs-table tbody tr td:first-child {
+    box-shadow: none;
+  }
+
+  /* Touch targets: ~40px, and always visible on coarse pointers. */
+  .log-row__inspect,
+  .log-exclave__filter {
+    width: 40px;
+    height: 40px;
+    opacity: 1;
+  }
+
+  .log-activity__subject,
+  .log-activity__subtitle,
+  .log-telemetry {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .log-inspector--overlay {
+    width: 100%;
+    border-radius: 0;
+  }
+
+  .logs-foot {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+/* Coarse pointers never hover and need real touch targets at every width —
+   tablets included, not just phones. The actions column widens to fit. */
+@media (hover: none), (pointer: coarse) {
+  .log-row__inspect,
+  .log-exclave__filter {
+    width: 40px;
+    height: 40px;
+    opacity: 1;
+  }
+
+  .log-exclave__filter {
+    position: static;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  .logs-table .log-col--exclave {
+    width: 200px;
+  }
+
+  .logs-table .log-col--actions {
+    width: 56px;
+  }
+
+  .logs-table .log-cell--actions {
+    padding-right: 8px;
+  }
+
+  .logs-cat,
+  .logs-triage,
+  .logs-advanced-toggle,
+  .copy-button {
+    min-height: 40px;
+  }
+
+  .logs-search input {
+    min-height: 40px;
+  }
+}
+
+/* Coarse pointers: every remaining icon/row action gets a 40px target and
+   the actions columns widen so destructive delete is not cramped. */
+@media (hover: none), (pointer: coarse) {
+  .icon-button,
+  .icon-button--bordered,
+  .topbar__menu,
+  .sidebar__close,
+  .toast__close {
+    width: 40px;
+    height: 40px;
+  }
+
+  .button--small {
+    min-height: 40px;
+  }
+
+  .row-actions {
+    gap: 12px;
+  }
+}

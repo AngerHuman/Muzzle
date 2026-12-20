@@ -30,8 +30,8 @@ function classes(...parts: Array<string | false | undefined>): string {
 
 /**
  * The one button. Variants and sizes are the `button--*` classes that
- * `index.css` already defines, so a call site stops composing class names and
- * the visual result stays the same.
+ * `styles/primitives.css` already defines, so a call site stops composing
+ * class names and the visual result stays the same.
  */
 export function Button({
   variant = "primary",

@@ -1,0 +1,211 @@
+/* ── Shared primitives ───────────────────────────────────────────── */
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 560;
+  letter-spacing: 0.12em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    transform 140ms ease,
+    box-shadow 160ms ease,
+    opacity 160ms ease;
+}
+
+.button:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.button:disabled {
+  /* Explicit disabled styling instead of whole-element opacity: the label
+     stays readable (--muted on the neutral wash clears AA in both themes)
+     and the control reads as intentionally inert, not broken. */
+  border-color: transparent;
+  background: var(--ghost-active);
+  color: var(--muted);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.button--primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-accent);
+}
+
+.button--primary:hover:not(:disabled) {
+  background: var(--accent-bright);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-accent-hover);
+}
+
+.button--ghost {
+  border-color: var(--line-strong);
+  background: var(--ghost-raised);
+  color: var(--text-soft);
+}
+
+.button--ghost:hover:not(:disabled) {
+  border-color: var(--ink-18);
+  background: var(--ghost-hover);
+  color: var(--text);
+}
+
+.button--quiet {
+  color: var(--muted);
+}
+
+.button--quiet:hover:not(:disabled) {
+  background: var(--ghost-hover);
+  color: var(--text);
+}
+
+.button--danger {
+  border-color: var(--danger-border-medium);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.button--danger:hover:not(:disabled) {
+  border-color: var(--danger-border-strong);
+  background: var(--danger-soft-strong);
+  color: var(--danger-text-strong);
+}
+
+.button--small {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.button .spinner {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
+  border-color: var(--accent-ink-soft);
+  border-top-color: var(--accent-ink);
+}
+
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.icon-button:hover:not(:disabled) {
+  background: var(--ghost-active);
+  color: var(--text);
+}
+
+.icon-button:disabled {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--faint);
+  cursor: not-allowed;
+}
+
+.icon-button--bordered {
+  width: 32px;
+  height: 32px;
+  border-color: var(--line);
+  background: var(--ghost);
+}
+
+.icon-button--bordered:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--ghost-hover);
+}
+
+.icon-button--danger:hover:not(:disabled) {
+  border-color: var(--danger-border-strong);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--ink-22);
+  border-top-color: var(--text-soft);
+  border-radius: 50%;
+  animation: spin 700ms linear infinite;
+  flex: none;
+}
+
+.spinner--small {
+  width: 11px;
+  height: 11px;
+  border-width: 1.5px;
+}
+
+.spinner--tiny {
+  width: 13px;
+  height: 13px;
+  border-width: 1.5px;
+}
+
+.status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-faint);
+  flex: none;
+}
+
+.status-dot--pulse {
+  animation: dot-pulse 2.6s ease-in-out infinite;
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: linear-gradient(145deg, var(--accent), var(--accent-deep));
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex: none;
+}

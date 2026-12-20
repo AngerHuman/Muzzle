@@ -30,7 +30,7 @@ import {
 /**
  * The docked-inspector breakpoint, single-sourced for the page and its
  * tests. The stylesheet cannot import this constant — the matching media
- * queries in web/src/index.css carry a comment pointing here.
+ * queries in web/src/styles/logs.css carry a comment pointing here.
  */
 export const DOCKED_INSPECTOR_QUERY = "(min-width: 1440px)";
 
