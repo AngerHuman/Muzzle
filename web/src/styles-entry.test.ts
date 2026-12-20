@@ -60,6 +60,17 @@ describe("stylesheet entry point", () => {
     expect(css).toContain("@media print {");
   });
 
+  test("table scroll wrappers anchor visually-hidden descendants", async () => {
+    const { css } = await loadStylesheet();
+    const start = css.indexOf(".table-wrap {");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const open = css.indexOf("{", start);
+    const close = css.indexOf("}", open);
+    const block = css.slice(open, close);
+    expect(block).toContain("position: relative");
+    expect(block).toContain("overflow-x: auto");
+  });
+
   test("locate maps concatenated lines back to the source module", async () => {
     const { chunks, locate } = await loadStylesheet();
     for (const chunk of chunks) {
