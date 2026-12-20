@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.5.1](https://github.com/AngerHuman/Muzzle/compare/v0.5.0...v0.5.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **web:** contain visually-hidden table content on mobile ([15df3f2](https://github.com/AngerHuman/Muzzle/commit/15df3f24ddc876f8be1b1d8a8fc636d9d77cf7d7))
+
 ## [0.5.0](https://github.com/AngerHuman/Muzzle/compare/v0.4.1...v0.5.0) (2026-12-20)
 
 
