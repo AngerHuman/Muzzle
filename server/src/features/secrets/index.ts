@@ -35,6 +35,7 @@ export {
   SECRET_TYPES,
   type SecretModes,
   type SecretRecord,
+  type SecretRow,
   type SecretType,
   URI_MATCHES,
   type UriMatch,

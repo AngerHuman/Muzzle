@@ -168,13 +168,23 @@ browser commands exist anywhere on the path. Sessions bind to
 `(exclaveId, hubSessionId)`; a mismatch answers `session_not_found`.
 
 `browser.fill_secret` (POC simplification): the secret is addressed by key
-only. The Hub checks the opt-in list, the session host against the allowlist
-and the secret's own `allowed_domains`, resolves **only** username/password
-from the local vault, and sends just those fields to the navigator. The navigator
+only. The Hub checks, in order and before any provider is touched: the opt-in
+list, the session host against the allowlist, the secret's own
+`allowed_domains`, login secret type, and TOTP/MFA absence (session binding is
+enforced by the ops layer first). It then resolves **only** username/password —
+from the local vault for local secrets, or through the external provider
+(`ProviderRegistry` + reveal single-flight, the same port `secrets.get` uses)
+for provider-bound secrets such as Vaultwarden — and sends just those fields to
+the navigator. Browser mode never grants or consumes the plain/inject/rest
+policy modes to resolve external values. External binding/source/provider
+states fail closed onto the shared op error vocabulary (`not_found`,
+`secret_pending`, `upstream_unavailable/auth/timeout/rate_limited`,
+`rate_limited` for inflight overflow); error messages never carry secret
+values or raw provider payloads. The navigator
 fills login forms generically by `autocomplete`/`type` attributes (or a
 specific snapshot `ref` + `field`). Values never appear in responses,
-snapshots, ops_log, audit rows, or logs; TOTP/MFA material fails as
-`human_required`.
+snapshots, ops_log, audit rows, or logs; TOTP/MFA material (local `totp` field
+or external presence) fails as `human_required`.
 
 ## Verification
 
@@ -186,17 +196,21 @@ snapshots, ops_log, audit rows, or logs; TOTP/MFA material fails as
   no cookie, navigator crash → `session_terminated`), and leak forensics (no
   password/cookie in any op response, snapshot, or service log).
 - Hub-side unit/integration tests (no docker):
-  `bun test server/test/browser-gateway.test.ts server/test/browser-ops.test.ts`
+  `bun test server/test/browser-gateway.test.ts server/test/browser-ops.test.ts server/test/browser-fill.test.ts`
   — gateway auth/policy/data-path, ops flow with in-process gateway + test
-  connector + fake navigator, session binding, fill_secret no-leak, audit
-  suppression, teardown, idle TTL, health loss.
+  connector + fake navigator, session binding, fill_secret no-leak (local and
+  external paths, mock provider registry), audit suppression, teardown, idle
+  TTL, health loss.
 - Wire codec unit tests: `bun test packages/egress` and connector lease-poller
   tests: `bun test clients/egress-connector`.
 
 ## Limitations (POC scope)
 
-- `fill_secret` resolves **local vault** login secrets only; provider-bound
-  (external source) secrets are refused with `secret_unsupported`.
+- `fill_secret` resolves login secrets only (local vault or provider-bound);
+  other secret types are refused with `secret_unsupported`, and TOTP/MFA
+  material with `human_required`. External resolution reuses the vault's
+  provider port, so source health (locked/disabled/missing) surfaces as the
+  same `upstream_*` codes `secrets.get` answers.
 - One browser launch per session (the proxy is a launch-level option);
   fingerprint identity is stable within a session, redrawn across sessions.
 - `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS=1` is set in the e2e overlay because the

@@ -74,7 +74,11 @@ against the egress allowlist before the navigator ever sees the URL.
 `fill-secret` with `ref`+`field` fills that single input with the corresponding
 provided value; otherwise it fills the first visible match of a fixed
 username/password selector list. Only provided values are filled; the response
-lists which of `"username"`/`"password"` were filled — never the values.
+lists which of `"username"`/`"password"` were filled — never the values. The
+values themselves are resolved Hub-side (local vault or an external provider
+such as Vaultwarden — see `docs/design/navigator.md`); the navigator only ever
+receives the two fill fields, and TOTP/MFA material is refused Hub-side as
+`human_required` before any value reaches this API.
 
 ## Env vars
 

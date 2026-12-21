@@ -1,3 +1,4 @@
+export type { BindingView } from "./repository";
 export { registerExternalRoutes } from "./routes";
 export {
   bindingCountsBySource,

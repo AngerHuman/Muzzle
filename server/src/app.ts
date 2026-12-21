@@ -429,7 +429,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     });
     browserService.start();
   }
-  const browserOps = createBrowserOpsHandler(db, config, browserService);
+  const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
   const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps], config);
   hub = new Hub(db, config);
   exclaveTransport = new ExclaveTcpTransport({

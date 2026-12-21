@@ -340,10 +340,18 @@ export type BrowserServiceErrorCode =
   | "session_not_found"
   | "session_terminated"
   | "not_allowed"
+  | "not_found"
   | "secret_not_opted_in"
   | "secret_unsupported"
+  | "secret_pending"
   | "human_required"
-  | "navigator_error";
+  | "navigator_error"
+  | "upstream_unavailable"
+  | "upstream_auth"
+  | "upstream_timeout"
+  | "upstream_rate_limited"
+  | "rate_limited"
+  | "server_error";
 
 export class BrowserServiceError extends Error {
   constructor(

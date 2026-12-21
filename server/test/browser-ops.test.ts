@@ -9,6 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
+import { insertBindingRow } from "../src/features/external/repository";
+import { insertSecretRow } from "../src/features/secrets/repository";
+import { validateSecretCreate } from "../src/features/secrets/validation";
+import { insertSourceRow } from "../src/features/sources/repository";
+import { validateSourceCreate } from "../src/features/sources/validation";
 import {
   type FakeNavigator,
   genBrowserCerts,
@@ -137,6 +142,66 @@ async function createLoginSecret(
     }),
   });
   expect(response.status).toBe(201);
+}
+
+/**
+ * Inserts a provider-bound (external) login secret straight into the test DB:
+ * source row + policy row (no local value payload) + binding row. The app's
+ * real provider registry resolves the source through `loadProviderSlot`.
+ */
+function insertExternalLoginSecret(
+  stack: BrowserStack,
+  key: string,
+  opts: {
+    presence?: Record<string, boolean>;
+    allowedDomains?: string[];
+    breakDriver?: boolean;
+  } = {},
+): void {
+  const db = stack.ctx.instance.db;
+  const source = insertSourceRow(
+    db,
+    validateSourceCreate({
+      name: "vw",
+      kind: "vaultwarden",
+      baseUrl: "https://vault.example.com",
+      config: { email: "ops@example.com", masterPassword: "test-master-password" },
+    }),
+  );
+  if (opts.breakDriver) {
+    // A stored kind no driver claims: loadProviderSlot returns undefined and
+    // the registry answers RegistryError("disabled"). The kind must be
+    // registered in the reference table first (FK), like a restored DB row.
+    db.query("INSERT OR IGNORE INTO source_kinds (kind) VALUES (?)").run("no-such-driver");
+    db.query("UPDATE secret_sources SET kind = ? WHERE id = ?").run("no-such-driver", source.id);
+  }
+  const row = insertSecretRow(
+    db,
+    validateSecretCreate({
+      key,
+      type: "login",
+      data: { type: "login", username: "alice", password: SECRET_PASSWORD },
+    }),
+  );
+  // A pure external secret carries no local value payload.
+  db.query("DELETE FROM secret_values WHERE secret_id = ?").run(row.id);
+  if (opts.allowedDomains && opts.allowedDomains.length > 0) {
+    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+      JSON.stringify(opts.allowedDomains),
+      row.id,
+    );
+  }
+  insertBindingRow(db, {
+    secretId: row.id,
+    sourceId: source.id,
+    externalRef: "item-1",
+    itemType: "login",
+    providerItemType: "login",
+    presenceJson: JSON.stringify(opts.presence ?? { username: true, password: true }),
+    urisJson: "[]",
+    revision: "rev-1",
+    updatedAt: null,
+  });
 }
 
 interface OpenedSession {
@@ -499,6 +564,84 @@ describe("browser.fill_secret", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("bad_request");
+    opened.connector.destroy();
+  });
+});
+
+describe("browser.fill_secret — external (provider-bound) secrets", () => {
+  test("external TOTP presence fails as human_required before any provider call", async () => {
+    const stack = await setupBrowserStack();
+    insertExternalLoginSecret(stack, "poc-login", {
+      presence: { username: true, password: true, totp: true },
+    });
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("human_required");
+    expect(stack.navigator.fillBodies.length).toBe(0);
+    opened.connector.destroy();
+  });
+
+  test("external secret whose source has no driver fails closed upstream_unavailable", async () => {
+    const stack = await setupBrowserStack();
+    insertExternalLoginSecret(stack, "poc-login", { breakDriver: true });
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("upstream_unavailable");
+    // No value material and no raw provider payload in the error frame.
+    expect(JSON.stringify(res)).not.toContain(SECRET_PASSWORD);
+    expect(stack.navigator.fillBodies.length).toBe(0);
+    opened.connector.destroy();
+  });
+
+  test("external secret denied by its allowed_domains → not_allowed", async () => {
+    const stack = await setupBrowserStack();
+    insertExternalLoginSecret(stack, "poc-login", { allowedDomains: ["other.test"] });
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("not_allowed");
+    expect(stack.navigator.fillBodies.length).toBe(0);
+    opened.connector.destroy();
+  });
+
+  test("external secret that is not opted in → secret_not_opted_in", async () => {
+    const stack = await setupBrowserStack();
+    insertExternalLoginSecret(stack, "ext-login");
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "ext-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("secret_not_opted_in");
+    expect(stack.navigator.fillBodies.length).toBe(0);
     opened.connector.destroy();
   });
 });

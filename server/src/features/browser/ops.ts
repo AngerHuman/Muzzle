@@ -44,6 +44,8 @@ import {
   sendOpsError,
   sendOpsOk,
 } from "../../core/ops";
+import type { ProviderRegistry } from "../../core/providers/port";
+import type { SingleFlight } from "../../core/providers/singleflight";
 import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { resolveBrowserFill } from "./fill-policy";
@@ -72,10 +74,16 @@ type BrowserErrorCode =
   | "session_not_found"
   | "session_terminated"
   | "not_allowed"
+  | "not_found"
   | "secret_not_opted_in"
   | "secret_unsupported"
+  | "secret_pending"
   | "human_required"
-  | "navigator_error";
+  | "navigator_error"
+  | "upstream_unavailable"
+  | "upstream_auth"
+  | "upstream_timeout"
+  | "upstream_rate_limited";
 
 const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   ...COMPOSE_ERROR_MESSAGES,
@@ -84,10 +92,16 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   session_terminated:
     "Browser session was terminated (navigator lost); close it and open a new one.",
   not_allowed: "Target is not allowed by the browser egress policy.",
+  not_found: "Secret not found.",
   secret_not_opted_in: "Secret is not opted in for browser fill.",
   secret_unsupported: "Secret cannot be used for browser fill.",
+  secret_pending: "Secret is pending metadata from its external source.",
   human_required: "This step needs a human (MFA/CAPTCHA); out of POC scope.",
   navigator_error: "Navigator request failed.",
+  upstream_unavailable: "External secret source is unavailable.",
+  upstream_auth: "External secret source authentication failed.",
+  upstream_timeout: "External secret source timed out.",
+  upstream_rate_limited: "External secret source rate-limited the request.",
 };
 
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
@@ -287,6 +301,8 @@ export function createBrowserOpsHandler(
   db: Database,
   config: ServerConfig,
   service: BrowserService | null,
+  registry?: ProviderRegistry,
+  flight?: SingleFlight,
 ): ExclaveOpsHandler {
   const readiness = service?.ready();
   const ready = readiness?.ok === true;
@@ -295,7 +311,7 @@ export function createBrowserOpsHandler(
   // assertion because a not-ready feature gets the disabled table instead.
   let METHODS: Record<BrowserMethod, OpsHandlerFn> = buildDisabledMethods(service);
   if (readiness?.ok === true && service !== null) {
-    METHODS = buildMethods(config, service);
+    METHODS = buildMethods(config, service, { registry, flight });
   }
 
   return {
@@ -353,6 +369,7 @@ function buildDisabledMethods(service: BrowserService | null): Record<BrowserMet
 function buildMethods(
   config: ServerConfig,
   service: BrowserService,
+  providers: { registry?: ProviderRegistry; flight?: SingleFlight },
 ): Record<BrowserMethod, OpsHandlerFn> {
   /**
    * Session-op failure mapping: when the navigator is unreachable the session is
@@ -449,7 +466,10 @@ function buildMethods(
       }
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
-      const resolution = resolveBrowserFill(db, config, secretKey, gate.session.currentHost);
+      const resolution = await resolveBrowserFill(db, config, secretKey, gate.session.currentHost, {
+        registry: providers.registry,
+        flight: providers.flight,
+      });
       if (!resolution.ok) {
         return sendErr(ctx.conn, ctx.opId, resolution.error.code, {
           reason: resolution.error.message,
