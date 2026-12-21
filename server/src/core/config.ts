@@ -107,13 +107,13 @@ export interface ServerConfig {
   sudoGrantTtlSec: number;
   /** `timeoutMs` applied when a sudo request does not carry one; clamped like `SUDO_REQUEST_LIMITS`. */
   sudoDefaultTimeoutMs: number;
-  // --- POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
+  // --- POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
   /** Browser feature master switch. Default false: every browser.* op fails closed. */
   browserEnabled: boolean;
-  /** Base URL of the browser-worker control API (e.g. http://browser-worker:9300). */
-  browserWorkerUrl?: string;
-  /** Shared secret authenticating the Hub -> worker control channel. */
-  browserWorkerToken?: string;
+  /** Base URL of the navigator control API (e.g. http://navigator:9300). */
+  navigatorUrl?: string;
+  /** Shared secret authenticating the Hub -> navigator control channel. */
+  navigatorToken?: string;
   /** Domain allowlist enforced on the gateway AND checked Hub-side on navigate. Empty = deny all. */
   browserAllowlist: string[];
   /** Secret keys opted in for browser.fill_secret. Empty = no secret can be filled. */
@@ -126,16 +126,16 @@ export interface ServerConfig {
   browserChannelBind: string;
   /** Port of the mTLS egress channel listener; 0 = ephemeral. */
   browserChannelPort: number;
-  /** Bind address of the per-session CONNECT proxies (must be reachable from the worker only). */
+  /** Bind address of the per-session CONNECT proxies (must be reachable from the navigator only). */
   browserProxyBind: string;
-  /** Host the worker uses to reach the per-session proxy (advertised in the proxy URL). */
+  /** Host the navigator uses to reach the per-session proxy (advertised in the proxy URL). */
   browserProxyAdvertiseHost: string;
   /** Idle browser sessions are closed after this many milliseconds. */
   browserSessionIdleMs: number;
-  /** Worker health-check interval; failures mark the worker's sessions terminated. */
+  /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
   browserHealthMs: number;
   /**
-   * POC-only: pass ignoreHTTPSErrors to worker contexts (self-signed test
+   * POC-only: pass ignoreHTTPSErrors to navigator contexts (self-signed test
    * targets). Default false — production targets must present valid TLS.
    */
   browserIgnoreHTTPSErrors: boolean;
@@ -566,12 +566,12 @@ export function loadConfig(
     sudoDefaultTimeoutMs:
       overrides.sudoDefaultTimeoutMs ??
       clampedInt(env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS, 60_000, DEFAULT_TIMEOUT_ENV),
-    // POC browser worker. Disabled by default; every knob fails closed (empty
+    // POC navigator. Disabled by default; every knob fails closed (empty
     // allowlist / opt-in list denies everything) so a half-configured enable
     // cannot leak egress or secrets.
     browserEnabled: overrides.browserEnabled ?? boolEnv(env.MUZZLE_BROWSER_ENABLED),
-    browserWorkerUrl: overrides.browserWorkerUrl ?? trimmedEnv(env.MUZZLE_BROWSER_WORKER_URL),
-    browserWorkerToken: overrides.browserWorkerToken ?? trimmedEnv(env.MUZZLE_BROWSER_WORKER_TOKEN),
+    navigatorUrl: overrides.navigatorUrl ?? trimmedEnv(env.MUZZLE_NAVIGATOR_URL),
+    navigatorToken: overrides.navigatorToken ?? trimmedEnv(env.MUZZLE_NAVIGATOR_TOKEN),
     browserAllowlist: overrides.browserAllowlist ?? csvEnv(env.MUZZLE_BROWSER_ALLOWLIST),
     browserOptInSecrets: overrides.browserOptInSecrets ?? csvEnv(env.MUZZLE_BROWSER_OPT_IN_SECRETS),
     browserLeaseDir: overrides.browserLeaseDir ?? trimmedEnv(env.MUZZLE_BROWSER_LEASE_DIR),

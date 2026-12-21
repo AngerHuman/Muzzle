@@ -22,9 +22,9 @@ import {
 } from "./features/auth";
 import {
   BrowserService,
-  BrowserWorkerClient,
   createBrowserOpsHandler,
   EgressGateway,
+  NavigatorClient,
 } from "./features/browser";
 import {
   BuildQueue,
@@ -88,7 +88,7 @@ export interface MuzzleServer {
   exclaveTcpPort: number;
   /** The exclave TCP transport; exposes `capRefusals` for tests. */
   exclaveTransport: ExclaveTcpTransport;
-  /** POC browser worker handles; null when the feature is disabled. Exposed for tests. */
+  /** POC navigator handles; null when the feature is disabled. Exposed for tests. */
   browserService: BrowserService | null;
   browserGateway: EgressGateway | null;
   server: Bun.Server<SocketData>;
@@ -183,7 +183,7 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
-  // Browser sessions first: their teardown closes worker contexts and egress
+  // Browser sessions first: their teardown closes navigator contexts and egress
   // channels while the rest of the server is still up.
   await handle.browserService?.stop();
   await handle.browserGateway?.stop();
@@ -386,24 +386,24 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // the exclave, so `update.fetch` needs no id and cannot reach another one.
   const updateOps = createExclaveUpdateOpsHandler(db, config);
 
-  // POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
+  // POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
   // Disabled by default: the handler then advertises no browser.* capability
   // and answers browser_disabled. Enabled but missing its mandatory pieces
-  // (worker URL/token, channel certs) fails startup loudly instead of failing
+  // (navigator URL/token, channel certs) fails startup loudly instead of failing
   // at op time; an empty allowlist stays fail-closed (deny all) with a warning.
   let browserService: BrowserService | null = null;
   let browserGateway: EgressGateway | null = null;
   if (config.browserEnabled) {
-    const workerUrl = config.browserWorkerUrl;
-    const workerToken = config.browserWorkerToken;
+    const navigatorUrl = config.navigatorUrl;
+    const navigatorToken = config.navigatorToken;
     const channelCertsDir = config.browserChannelCertsDir;
     const missing: string[] = [];
-    if (!workerUrl) missing.push("MUZZLE_BROWSER_WORKER_URL");
-    if (!workerToken) missing.push("MUZZLE_BROWSER_WORKER_TOKEN");
+    if (!navigatorUrl) missing.push("MUZZLE_NAVIGATOR_URL");
+    if (!navigatorToken) missing.push("MUZZLE_NAVIGATOR_TOKEN");
     if (!channelCertsDir) missing.push("MUZZLE_BROWSER_CHANNEL_CERTS_DIR");
-    if (missing.length > 0 || !workerUrl || !workerToken || !channelCertsDir) {
+    if (missing.length > 0 || !navigatorUrl || !navigatorToken || !channelCertsDir) {
       throw new Error(
-        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/browser-worker.md)`,
+        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/navigator.md)`,
       );
     }
     if (config.browserAllowlist.length === 0) {
@@ -425,7 +425,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     browserService = new BrowserService({
       config,
       gateway: browserGateway,
-      worker: new BrowserWorkerClient(workerUrl, workerToken),
+      navigator: new NavigatorClient(navigatorUrl, navigatorToken),
     });
     browserService.start();
   }

@@ -4,7 +4,7 @@
 #
 # Every stage copies ALL workspace package.json manifests so Bun can resolve
 # the workspace graph, then installs with --filter so the image links only the
-# workspaces it actually needs. Camoucat/Playwright (@muzzle/browser-worker),
+# workspaces it actually needs. Camoucat/Playwright (@muzzle/navigator),
 # the egress connector, e2e and scripts never enter this image.
 
 # ---- web console build ----------------------------------------------------
@@ -16,7 +16,7 @@ WORKDIR /app
 
 COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
-COPY server/browser-worker/package.json ./server/browser-worker/
+COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY clients/egress-connector/package.json clients/egress-connector/tsconfig.json ./clients/egress-connector/
@@ -69,7 +69,7 @@ COPY version.txt ./version.txt
 # All workspace manifests (same set as the web stage) so Bun resolves the
 # workspace graph; the filtered install below links only the Hub runtime.
 COPY server/package.json server/tsconfig.json ./server/
-COPY server/browser-worker/package.json ./server/browser-worker/
+COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY clients/egress-connector/package.json clients/egress-connector/tsconfig.json ./clients/egress-connector/
@@ -85,7 +85,7 @@ COPY web/package.json ./web/
 # Filtered install: only what the Hub runtime needs — the server, the exclave
 # client tree (clients/basic, which the console compiles into artifacts at
 # runtime) and execd (whose tree the console builds for download tokens).
-# @muzzle/browser-worker (camoucat/playwright), the connector, e2e, scripts
+# @muzzle/navigator (camoucat/playwright), the connector, e2e, scripts
 # and web are NOT installed.
 RUN bun install --frozen-lockfile --production \
     --filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd

@@ -1,5 +1,5 @@
 {
-  "name": "@muzzle/browser-worker",
+  "name": "@muzzle/navigator",
   "license": "MIT",
   "private": true,
   "type": "module",

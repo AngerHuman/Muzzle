@@ -8,7 +8,7 @@
   "packageManager": "bun@1.4.5",
   "workspaces": [
     "server",
-    "server/browser-worker",
+    "navigator",
     "clients/basic",
     "clients/execd",
     "clients/egress-connector",

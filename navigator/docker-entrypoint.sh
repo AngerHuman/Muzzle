@@ -1,11 +1,11 @@
 #!/bin/sh
-# Browser worker entrypoint.
+# Navigator entrypoint.
 #
 # Defense-in-depth against WebRTC/QUIC bypassing the per-session HTTP CONNECT
 # proxy: an HTTP proxy carries no UDP, so block ALL UDP egress at the network
 # level (complements the browser-level block_webrtc: true launch option).
 # This needs cap_add: NET_ADMIN on the compose service. The block is verified
-# after applying: a worker that starts without the UDP block says so loudly
+# after applying: a navigator that starts without the UDP block says so loudly
 # instead of silently running unprotected.
 set -e
 

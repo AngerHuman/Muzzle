@@ -1,9 +1,9 @@
 /**
- * POC browser worker: Hub-side client of the worker control API.
+ * POC navigator: Hub-side client of the navigator control API.
  *
- * The control channel is a plain HTTP API on the worker's internal compose
- * network, authenticated with a per-worker shared secret (Bearer token). The
- * worker port is never published: only the Hub can reach it. Every payload
+ * The control channel is a plain HTTP API on the navigator's internal compose
+ * network, authenticated with a per-navigator shared secret (Bearer token). The
+ * navigator port is never published: only the Hub can reach it. Every payload
  * here is action-only — no raw CDP, no cookies, no evaluate.
  *
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
@@ -11,54 +11,54 @@
  */
 import { isRecord } from "../../core/validation";
 
-export class WorkerError extends Error {
+export class NavigatorError extends Error {
   constructor(
     message: string,
     readonly status: number,
     readonly code: string,
   ) {
     super(message);
-    this.name = "WorkerError";
+    this.name = "NavigatorError";
   }
 }
 
-export interface WorkerSessionOpen {
+export interface NavigatorSessionOpen {
   sessionId: string;
   proxyUrl: string;
   ignoreHTTPSErrors?: boolean;
 }
 
-export interface WorkerNavigateResult {
+export interface NavigatorNavigateResult {
   url: string;
   title: string;
 }
 
-export interface WorkerAct {
+export interface NavigatorAct {
   action: "click" | "fill" | "type" | "press";
   ref?: string;
   text?: string;
   key?: string;
 }
 
-export interface WorkerFillSecret {
+export interface NavigatorFillSecret {
   username?: string;
   password?: string;
   ref?: string;
   field?: "username" | "password";
 }
 
-export interface WorkerScreenshot {
+export interface NavigatorScreenshot {
   imageBase64: string;
   mimeType: string;
 }
 
-export interface WorkerHealth {
+export interface NavigatorHealth {
   ok: boolean;
   sessions: number;
   version: string;
 }
 
-export class BrowserWorkerClient {
+export class NavigatorClient {
   constructor(
     private readonly baseUrl: string,
     private readonly token: string,
@@ -96,33 +96,33 @@ export class BrowserWorkerClient {
         const message =
           typeof record.message === "string"
             ? record.message
-            : `worker answered ${response.status}`;
-        throw new WorkerError(message, response.status, code);
+            : `navigator answered ${response.status}`;
+        throw new NavigatorError(message, response.status, code);
       }
       return parsed as T;
     } catch (error) {
-      if (error instanceof WorkerError) throw error;
+      if (error instanceof NavigatorError) throw error;
       const message = error instanceof Error ? error.message : String(error);
-      throw new WorkerError(`worker unreachable: ${message}`, 0, "unreachable");
+      throw new NavigatorError(`navigator unreachable: ${message}`, 0, "unreachable");
     } finally {
       clearTimeout(timer);
     }
   }
 
   /**
-   * Health probe with a short cap: a stopped worker can blackhole the
+   * Health probe with a short cap: a stopped navigator can blackhole the
    * connection (no RST on an internal network), and the periodic health
    * timer must detect the loss quickly to mark sessions terminated.
    */
-  health(): Promise<WorkerHealth> {
-    return this.call<WorkerHealth>("GET", "/health", undefined, Math.min(this.timeoutMs, 5000));
+  health(): Promise<NavigatorHealth> {
+    return this.call<NavigatorHealth>("GET", "/health", undefined, Math.min(this.timeoutMs, 5000));
   }
 
-  openSession(input: WorkerSessionOpen): Promise<{ ok: boolean; sessionId: string }> {
+  openSession(input: NavigatorSessionOpen): Promise<{ ok: boolean; sessionId: string }> {
     return this.call("POST", "/sessions", input);
   }
 
-  navigate(sessionId: string, url: string): Promise<{ ok: boolean } & WorkerNavigateResult> {
+  navigate(sessionId: string, url: string): Promise<{ ok: boolean } & NavigatorNavigateResult> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/navigate`, { url });
   }
 
@@ -130,18 +130,18 @@ export class BrowserWorkerClient {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {});
   }
 
-  act(sessionId: string, act: WorkerAct): Promise<{ ok: boolean }> {
+  act(sessionId: string, act: NavigatorAct): Promise<{ ok: boolean }> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/act`, act);
   }
 
   fillSecret(
     sessionId: string,
-    fill: WorkerFillSecret,
+    fill: NavigatorFillSecret,
   ): Promise<{ ok: boolean; filled: string[] }> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/fill-secret`, fill);
   }
 
-  screenshot(sessionId: string): Promise<{ ok: boolean } & WorkerScreenshot> {
+  screenshot(sessionId: string): Promise<{ ok: boolean } & NavigatorScreenshot> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/screenshot`, {});
   }
 

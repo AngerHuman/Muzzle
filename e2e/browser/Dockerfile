@@ -12,7 +12,7 @@ WORKDIR /app
 # these services need.
 COPY package.json bun.lock ./
 COPY server/package.json ./server/
-COPY server/browser-worker/package.json ./server/browser-worker/
+COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY clients/egress-connector/package.json ./clients/egress-connector/
@@ -27,7 +27,7 @@ COPY web/package.json ./web/
 
 # Filtered install: only the connector and the e2e workspace (the login target
 # runs from e2e/browser/target and resolves @muzzle/validator through the e2e
-# workspace). Camoucat/Playwright (@muzzle/browser-worker), the Hub and web
+# workspace). Camoucat/Playwright (@muzzle/navigator), the Hub and web
 # stay out of this test image.
 RUN bun install --frozen-lockfile --production \
     --filter @muzzle/connector --filter @muzzle/e2e

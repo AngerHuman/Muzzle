@@ -1,6 +1,6 @@
 /**
  * Exclave-host egress connector — PER-SESSION CHANNEL model, multi-exclave
- * lease-directory variant (browser-worker POC, ticket
+ * lease-directory variant (navigator POC, ticket
  * bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
  *
  * One lightweight unprivileged process serves ONE exclave host (possibly with
@@ -11,7 +11,7 @@
  *
  * Within one session channel, parallel CONNECT streams still share that
  * session's TCP connection (residual within-session HOL — documented in
- * docs/design/browser-worker.md; per-CONNECT channels or stream credits are a
+ * docs/design/navigator.md; per-CONNECT channels or stream credits are a
  * later option).
  *
  * Session leases arrive as a DIRECTORY of JSON files (polled every POLL_MS):

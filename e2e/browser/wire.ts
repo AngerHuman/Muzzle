@@ -1,5 +1,5 @@
 /**
- * Hub API + exclave wire client for the browser-worker e2e suite.
+ * Hub API + exclave wire client for the browser e2e suite.
  *
  * The wire client speaks the exclave mTLS TCP wire protocol (muzzle-tcp-v2) —
  * the same handshake and OP/RESULT contour the compiled exclave client uses —

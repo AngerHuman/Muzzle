@@ -9,7 +9,7 @@ import {
 } from "@muzzle/validator";
 
 /**
- * Control-API request DTOs. Every structured body the worker accepts is
+ * Control-API request DTOs. Every structured body the navigator accepts is
  * validated here (AGENTS.md: no handwritten typeof/regex/length checks).
  *
  * Decorator order is TC39 bottom-up — the decorator closest to the field runs

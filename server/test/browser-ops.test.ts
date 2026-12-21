@@ -1,7 +1,7 @@
 /**
- * POC browser worker ops tests: full in-process stack (real Hub server with
+ * POC browser ops tests: full in-process stack (real Hub server with
  * the browser feature enabled, real egress gateway, test connector, fake
- * worker control API) driven through the real exclave mTLS ops wire path.
+ * navigator control API) driven through the real exclave mTLS ops wire path.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
@@ -10,10 +10,10 @@ import path from "node:path";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
 import {
-  type FakeWorker,
+  type FakeNavigator,
   genBrowserCerts,
   genConnectorCert,
-  startFakeWorker,
+  startFakeNavigator,
   TestConnector,
 } from "./browser-helpers";
 import {
@@ -26,14 +26,14 @@ import {
   type TestContext,
 } from "./helpers";
 
-const WORKER_TOKEN = "test-worker-token";
+const NAVIGATOR_TOKEN = "test-navigator-token";
 const ALLOWLIST = ["login.test", "example.com"];
 const OPT_IN = ["poc-login"];
 const SECRET_PASSWORD = "s3cret-poc-password";
 
 interface BrowserStack {
   ctx: TestContext;
-  worker: FakeWorker;
+  navigator: FakeNavigator;
   dir: string;
   certsDir: string;
   leaseDir: string;
@@ -79,11 +79,11 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
   const certsDir = path.join(dir, "certs");
   const leaseDir = path.join(dir, "leases");
   genBrowserCerts(certsDir, []);
-  const worker = await startFakeWorker(WORKER_TOKEN);
+  const navigator = await startFakeNavigator(NAVIGATOR_TOKEN);
   const ctx = await makeTestServer({
     browserEnabled: true,
-    browserWorkerUrl: worker.url,
-    browserWorkerToken: WORKER_TOKEN,
+    navigatorUrl: navigator.url,
+    navigatorToken: NAVIGATOR_TOKEN,
     browserAllowlist: ALLOWLIST,
     browserOptInSecrets: OPT_IN,
     browserChannelCertsDir: certsDir,
@@ -103,7 +103,7 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
   const { connection, welcome } = await openExclave(ctx, creds);
   const stack: BrowserStack = {
     ctx,
-    worker,
+    navigator,
     dir,
     certsDir,
     leaseDir,
@@ -114,7 +114,7 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
       connection.close();
       await connection.closed.catch(() => {});
       await ctx.cleanup();
-      await worker.stop();
+      await navigator.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -206,7 +206,7 @@ describe("fail-closed defaults", () => {
     const ctx = await makeTestServer();
     stacks.push({
       ctx,
-      worker: null as unknown as FakeWorker,
+      navigator: null as unknown as FakeNavigator,
       dir: "",
       certsDir: "",
       leaseDir: "",
@@ -235,7 +235,7 @@ describe("fail-closed defaults", () => {
     expect(stack.welcome.capabilities.some((c) => c.startsWith("browser."))).toBe(false);
   });
 
-  test("enabled without worker config fails startup loudly", async () => {
+  test("enabled without navigator config fails startup loudly", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-browser-misconf-"));
     const certsDir = path.join(dir, "certs");
     genBrowserCerts(certsDir, []);
@@ -245,18 +245,18 @@ describe("fail-closed defaults", () => {
         browserChannelCertsDir: certsDir,
         browserAllowlist: ALLOWLIST,
       }),
-    ).rejects.toThrow(/MUZZLE_BROWSER_WORKER_URL/);
+    ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 
 describe("browser.open", () => {
-  test("binds the session to exclave + hub session, writes the lease, opens the worker context", async () => {
+  test("binds the session to exclave + hub session, writes the lease, opens the navigator context", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
-    // Worker received exactly one open with the per-session proxy URL.
-    expect(stack.worker.openBodies.length).toBe(1);
-    const openBody = stack.worker.openBodies[0] as Record<string, unknown>;
+    // Navigator received exactly one open with the per-session proxy URL.
+    expect(stack.navigator.openBodies.length).toBe(1);
+    const openBody = stack.navigator.openBodies[0] as Record<string, unknown>;
     expect(openBody.sessionId).toBe(opened.sessionId);
     expect(openBody.proxyUrl).toBe(`http://127.0.0.1:${opened.proxyPort}`);
     // The service registry carries the binding.
@@ -273,10 +273,10 @@ describe("browser.open", () => {
 });
 
 describe("browser.navigate policy", () => {
-  test("https/443 + allowlist are enforced Hub-side before the worker is called", async () => {
+  test("https/443 + allowlist are enforced Hub-side before the navigator is called", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
-    const before = stack.worker.requests.length;
+    const before = stack.navigator.requests.length;
 
     const evil = await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
@@ -299,8 +299,8 @@ describe("browser.navigate policy", () => {
     expect(wrongPort.type).toBe(MESSAGE_TYPE.ERROR);
     expect(wrongPort.code).toBe("not_allowed");
 
-    // No navigate request reached the worker for any refused URL.
-    expect(stack.worker.requests.length).toBe(before);
+    // No navigate request reached the navigator for any refused URL.
+    expect(stack.navigator.requests.length).toBe(before);
 
     const ok = await callOp(stack.conn, "browser.navigate", {
       sessionId: opened.sessionId,
@@ -389,7 +389,7 @@ describe("snapshot and act are action-only", () => {
 });
 
 describe("browser.fill_secret", () => {
-  test("sends only username/password to the worker and never returns values", async () => {
+  test("sends only username/password to the navigator and never returns values", async () => {
     const stack = await setupBrowserStack();
     await createLoginSecret(stack, "poc-login");
     const opened = await openSession(stack);
@@ -416,9 +416,9 @@ describe("browser.fill_secret", () => {
       spy.mockRestore();
     }
 
-    // The worker received exactly the fill fields — never the whole secret.
-    expect(stack.worker.fillBodies.length).toBe(1);
-    const fillBody = stack.worker.fillBodies[0] as Record<string, unknown>;
+    // The navigator received exactly the fill fields — never the whole secret.
+    expect(stack.navigator.fillBodies.length).toBe(1);
+    const fillBody = stack.navigator.fillBodies[0] as Record<string, unknown>;
     expect(Object.keys(fillBody).sort()).toEqual(["password", "username"]);
     expect(fillBody.username).toBe("alice");
     expect(fillBody.password).toBe(SECRET_PASSWORD);
@@ -448,7 +448,7 @@ describe("browser.fill_secret", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("secret_not_opted_in");
-    expect(stack.worker.fillBodies.length).toBe(0);
+    expect(stack.navigator.fillBodies.length).toBe(0);
     opened.connector.destroy();
   });
 
@@ -462,7 +462,7 @@ describe("browser.fill_secret", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("not_allowed");
-    expect(stack.worker.fillBodies.length).toBe(0);
+    expect(stack.navigator.fillBodies.length).toBe(0);
     opened.connector.destroy();
   });
 
@@ -480,7 +480,7 @@ describe("browser.fill_secret", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("human_required");
-    expect(stack.worker.fillBodies.length).toBe(0);
+    expect(stack.navigator.fillBodies.length).toBe(0);
     opened.connector.destroy();
   });
 
@@ -504,12 +504,12 @@ describe("browser.fill_secret", () => {
 });
 
 describe("browser.close and lifecycle", () => {
-  test("close destroys the worker context, the gateway session and the lease", async () => {
+  test("close destroys the navigator context, the gateway session and the lease", async () => {
     const stack = await setupBrowserStack();
     const opened = await openSession(stack);
     const res = await callOp(stack.conn, "browser.close", { sessionId: opened.sessionId });
     expect(res.type).toBe(MESSAGE_TYPE.RESULT);
-    expect(stack.worker.closeCalls).toContain(opened.sessionId);
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
     expect(stack.ctx.instance.browserGateway?.getSession(opened.sessionId)).toBeUndefined();
     const leaseFile = path.join(stack.leaseDir, `${stack.creds.exclaveId}.json`);
     expect(fs.existsSync(leaseFile)).toBe(false);
@@ -524,21 +524,21 @@ describe("browser.close and lifecycle", () => {
     const opened = await openSession(stack);
     stack.conn.close();
     await stack.conn.closed.catch(() => {});
-    // The audit onTeardown hook closes the worker context asynchronously.
+    // The audit onTeardown hook closes the navigator context asynchronously.
     const deadline = Date.now() + 5000;
-    while (!stack.worker.closeCalls.includes(opened.sessionId) && Date.now() < deadline) {
+    while (!stack.navigator.closeCalls.includes(opened.sessionId) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
     }
-    expect(stack.worker.closeCalls).toContain(opened.sessionId);
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
     const rows = opsLogRows(stack, "browser.close");
     expect(rows.some((r) => r.params.includes("hub_session_end"))).toBe(true);
     opened.connector.destroy();
   });
 
-  test("worker health loss marks sessions terminated and revokes egress", async () => {
+  test("navigator health loss marks sessions terminated and revokes egress", async () => {
     const stack = await setupBrowserStack({ browserHealthMs: 150 });
     const opened = await openSession(stack);
-    stack.worker.failHealth = true;
+    stack.navigator.failHealth = true;
     const deadline = Date.now() + 5000;
     let res = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
     while (res.code !== "session_terminated" && Date.now() < deadline) {
@@ -555,10 +555,10 @@ describe("browser.close and lifecycle", () => {
     const stack = await setupBrowserStack({ browserSessionIdleMs: 300 });
     const opened = await openSession(stack);
     const deadline = Date.now() + 5000;
-    while (!stack.worker.closeCalls.includes(opened.sessionId) && Date.now() < deadline) {
+    while (!stack.navigator.closeCalls.includes(opened.sessionId) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
     }
-    expect(stack.worker.closeCalls).toContain(opened.sessionId);
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
     opened.connector.destroy();
   });
 });

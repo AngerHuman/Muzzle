@@ -1,26 +1,26 @@
-# browser-worker (POC) — `server/browser-worker/`
+# Navigator (POC) — `navigator/`
 
-POC browser worker for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
+POC navigator for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
 per-session HTTP CONNECT proxy, controlled by the Hub over a narrow authenticated
-HTTP control API. The worker owns the BrowserContexts/pages; the agent never gets
+HTTP control API. The navigator owns the BrowserContexts/pages; the agent never gets
 raw CDP/Playwright — only the whitelisted actions below.
 
-- **Official Camoucat npm launcher, no Python sidecar**: the worker imports the
+- **Official Camoucat npm launcher, no Python sidecar**: the navigator imports the
   `camoucat` npm package (ESM) directly and runs under **Bun** — the same launcher
   the spike proved 15/15 under Bun 1.4.5 (`camoucat-ts` spike, branch
   `spike/browser-egress`).
 - **Workspace package, isolated image**: this directory is a root workspace
-  (`@muzzle/browser-worker`), so the root `bun install` covers it and root
+  (`@muzzle/navigator`), so the root `bun install` covers it and root
   `bun run typecheck` includes it. Camoucat/Playwright do enter the root dev
   install and `bun.lock`, but every Docker image installs with
-  `bun install --filter`, so they land **only** in the worker image — never in
+  `bun install --filter`, so they land **only** in the navigator image — never in
   the Hub (`server/Dockerfile`) or the e2e connector/target image.
 
 ## Proven versions
 
 | component                | version          | notes                                                                                                   |
 | ------------------------ | ---------------- | ------------------------------------------------------------------------------------------------------- |
-| Bun                      | 1.4.5            | repo engine pin (root `package.json`); worker image `oven/bun:1.4.5`                                    |
+| Bun                      | 1.4.5            | repo engine pin (root `package.json`); navigator image `oven/bun:1.4.5`                                 |
 | `camoucat` (npm)         | 0.5.12           | ESM-only release wrapper; re-exports `camoucore/camoucat`                                               |
 | `camoucore` (npm)        | 0.8.3            | exact pin inside camoucat 0.5.12; the actual launcher                                                   |
 | `playwright-core` (peer) | 1.62.0           | hard peer pin `<1.63` — 1.65.x fails with ERESOLVE                                                      |
@@ -29,11 +29,11 @@ raw CDP/Playwright — only the whitelisted actions below.
 
 ## Control API
 
-Base URL: `http://<worker>:9300` (env `WORKER_PORT`). **Every** request —
+Base URL: `http://<navigator>:9300` (env `NAVIGATOR_PORT`). **Every** request —
 including `/health` — requires the header:
 
 ```
-authorization: Bearer <WORKER_CONTROL_TOKEN>
+authorization: Bearer <NAVIGATOR_CONTROL_TOKEN>
 ```
 
 The token is compared constant-time; it is never logged. Bodies are JSON and are
@@ -55,7 +55,7 @@ at 1 MiB.
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
 `413 {error:"payload_too_large"}`, `422 {error:"bad_request"}` (DTO validation or
-malformed JSON), `500 {error:"worker_error", message:<sanitized>}`.
+malformed JSON), `500 {error:"navigator_error", message:<sanitized>}`.
 
 `act` actions are whitelisted to `click` / `fill` / `type` / `press` on
 `aria-ref=<ref>` locators taken from a previous snapshot — no `evaluate`, no
@@ -69,7 +69,7 @@ the page (the default mode emits no refs at all — verified against
 playwright-core 1.62.0). Refs go stale after navigation or DOM changes; snapshot
 again before acting. The navigate DTO accepts https URLs with an optional
 path/query/fragment (no credentials, no whitespace); the Hub re-checks the host
-against the egress allowlist before the worker ever sees the URL.
+against the egress allowlist before the navigator ever sees the URL.
 
 `fill-secret` with `ref`+`field` fills that single input with the corresponding
 provided value; otherwise it fills the first visible match of a fixed
@@ -78,17 +78,17 @@ lists which of `"username"`/`"password"` were filled — never the values.
 
 ## Env vars
 
-| var                    | required | meaning                                                                                                     |
-| ---------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
-| `WORKER_CONTROL_TOKEN` | **yes**  | bearer token for the control API; worker fails fast at startup if absent/empty                              |
-| `WORKER_PORT`          | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                   |
-| `CAMOUCAT_ENTRY`       | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path |
-| `CAMOUCAT_FPGEN_DATA`  | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                         |
-| `NODE_ENV`             | no       | set to `production` in the image                                                                            |
+| var                       | required | meaning                                                                                                     |
+| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `NAVIGATOR_CONTROL_TOKEN` | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                           |
+| `NAVIGATOR_PORT`          | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                   |
+| `CAMOUCAT_ENTRY`          | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path |
+| `CAMOUCAT_FPGEN_DATA`     | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                         |
+| `NODE_ENV`                | no       | set to `production` in the image                                                                            |
 
 ## Browser cache and fpgen model — pre-provisioning (no internet route)
 
-The worker has **no internet route** at runtime, so neither the browser nor the
+The navigator has **no internet route** at runtime, so neither the browser nor the
 fpgen model can be downloaded on first launch. Both must be staged into the
 container beforehand:
 
@@ -106,7 +106,7 @@ container beforehand:
    fontconfig runtime conf into `<cache>/fontconfig/` at every launch (the file
    hash varies with the container's font set), so a fully read-only cache mount
    makes launches fail intermittently with `EROFS`. Overlay a writable tmpfs on
-   that one subdirectory (as the root `docker-compose.yml` browser-worker service does):
+   that one subdirectory (as the root `docker-compose.yml` navigator service does):
 
    ```yaml
    tmpfs:
@@ -126,7 +126,7 @@ container beforehand:
 ## UDP egress block
 
 `docker-entrypoint.sh` rejects **all UDP egress** (`iptables`/`ip6tables
--A OUTPUT -p udp -j REJECT`) before exec'ing the worker. An HTTP CONNECT proxy
+-A OUTPUT -p udp -j REJECT`) before exec'ing the navigator. An HTTP CONNECT proxy
 carries no UDP, so without this WebRTC/HTTP3 could bypass the proxy. The compose
 service must grant `cap_add: NET_ADMIN`. This complements the browser-level
 `block_webrtc: true` launch option (verified in the spike:
@@ -164,7 +164,7 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
   per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
   must see a consistent identity across sessions.
 - No MFA/CAPTCHA handling; no persistent profiles; single page per session.
-- Duplicate `sessionId` is rejected with a `500 worker_error` ("duplicate
+- Duplicate `sessionId` is rejected with a `500 navigator_error` ("duplicate
   session") — the Hub is expected to use unique ids.
 - The launcher's geoip leak warning is not suppressible; the WebRTC/canvas
   warnings are suppressed via `i_know_what_im_doing: true` (accepted trade-off:
@@ -175,8 +175,8 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
 ```bash
 # local (needs the camoucat browser cache + fpgen model on the host):
 bun install                    # root install covers this workspace
-WORKER_CONTROL_TOKEN=dev-token bun src/main.ts
+NAVIGATOR_CONTROL_TOKEN=dev-token bun src/main.ts
 
 # image (build context is the repo root; filtered install of this workspace only):
-docker build -f server/browser-worker/Dockerfile .
+docker build -f navigator/Dockerfile .
 ```

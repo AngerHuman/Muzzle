@@ -1,11 +1,13 @@
-# Browser worker (POC): Camoucat browser in a separate Hub-side container
+# Navigator (POC): Camoucat browser in a separate Hub-side container
+
+Named after Netscape Navigator, the browser that put the web on the desktop.
 
 Ticket `bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm` — branch
 `poc/browser-worker`. **Proof of concept, not a production feature.**
 
 ## What this proves
 
-A separate `browser-worker` container runs the Camoucat browser (anti-detect
+A separate `navigator` container runs the Camoucat browser (anti-detect
 Firefox via the official npm launcher, driven directly under Bun — no Python
 sidecar, no Node child) behind a per-session HTTP CONNECT proxy, controlled by
 the Hub over a narrow authenticated control API. The agent reaches it only
@@ -17,8 +19,8 @@ agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
                                                               │ browser.* ops
                                                               ▼
 agent-side session bound to (exclaveId, hubSessionId)   Hub in-process gateway
-                                                              │ per-session CONNECT proxy (browser_net)
-worker (browser_net, internal, NO default route) ──CONNECT──► │
+                                                              │ per-session CONNECT proxy (navigator_net)
+navigator (navigator_net, internal, NO default route) ──CONNECT──► │
                                                               │ mTLS mux channel, one per (exclaveId, sessionId)
                                                      connector (channel_net + target_net)
                                                               │ TCP dial
@@ -26,11 +28,11 @@ worker (browser_net, internal, NO default route) ──CONNECT──► │
                                                      target HTTPS site (target_net)
 ```
 
-- The target observes the **connector's** IP (172.30.0.11), never the worker's
+- The target observes the **connector's** IP (172.30.0.11), never the navigator's
   or Hub's — verified in target logs.
 - The connector only ever sees `CONNECT host:port` plus **TLS ciphertext**
   (first bytes `1603…`, verified with DEBUG_HEX logging).
-- The worker has **no default route** (internal network), cannot reach the
+- The navigator has **no default route** (internal network), cannot reach the
   target or the internet directly, and blocks **all UDP egress**
   (iptables/ip6tables OUTPUT REJECT, verified) — complementing
   `block_webrtc: true` in the launcher.
@@ -41,7 +43,7 @@ worker (browser_net, internal, NO default route) ──CONNECT──► │
 ## Layout (real project structure)
 
 ```
-server/browser-worker/          @muzzle/browser-worker workspace package (root
+navigator/                       @muzzle/navigator workspace package (root
                                 bun install covers it; its image installs ONLY
                                 this workspace via `bun install --filter`, so
                                 camoucat/playwright never enter the Hub image)
@@ -57,36 +59,36 @@ packages/egress/                @muzzle/egress workspace package: the shared
                                 gateway<->connector mux wire (frames, MuxChannel,
                                 hostAllowed) used by BOTH the Hub gateway and
                                 the connector
-server/src/features/browser/    Hub side: gateway (in-process), service, worker
+server/src/features/browser/    Hub side: gateway (in-process), service, navigator
                                 client, fill policy, ops handler + audit policy
-docker-compose.yml              owns the optional browser-worker service
-                                (profile "browser") + the internal browser_net;
+docker-compose.yml              owns the optional navigator service
+                                (profile "browser") + the internal navigator_net;
                                 the browser feature stays disabled by default
 e2e/browser.e2e.ts              the compose e2e suite (38 checks)
 e2e/browser/                    suite helpers (stack.ts, wire.ts), the test-only
                                 HTTPS login target, cert generator, test image
                                 Dockerfile and the compose overlay
-docs/design/browser-worker.md   this document
+docs/design/navigator.md          this document
 ```
 
 Compose split: the root `docker-compose.yml` owns the production Hub service
-and the optional `browser-worker` service (profile `browser`, internal
-`browser_net`, no published ports, cache/fpgen mounts, NET_ADMIN + UDP-block
+and the optional `navigator` service (profile `browser`, internal
+`navigator_net`, no published ports, cache/fpgen mounts, NET_ADMIN + UDP-block
 entrypoint). The test-only pieces — egress connector, HTTPS login target, and
 the `channel_net`/`target_net` networks — live in the e2e overlay
 `e2e/browser/compose.override.yml`, which the suite combines with the root
-file. The worker definition exists in exactly one place (the root compose).
+file. The navigator definition exists in exactly one place (the root compose).
 
 ## Reproduce
 
 Prerequisites: Docker + compose, Bun 1.4.5, openssl, and the host Camoucat
 cache at `~/.cache/camoucat` (pinned build `v159.0-beta.48`, ~2.5 GB — mounted
-read-only into the worker; override with `CAMOUCAT_CACHE_DIR`).
+read-only into the navigator; override with `CAMOUCAT_CACHE_DIR`).
 
 ```bash
 cd <repo root>
 export PATH="$HOME/.bun/bin:$PATH"
-bun install --frozen-lockfile                  # all 13 workspaces, incl. the worker (camoucat@0.5.12, playwright-core@1.62.0)
+bun install --frozen-lockfile                  # all 13 workspaces, incl. the navigator (camoucat@0.5.12, playwright-core@1.62.0)
 
 bun run test:e2e:browser                        # prep state, compose up --build, 38 checks, teardown
 ```
@@ -94,7 +96,7 @@ bun run test:e2e:browser                        # prep state, compose up --build
 Image dependency isolation: every Dockerfile copies all workspace manifests but
 installs with `bun install --frozen-lockfile --production --filter <workspace>`
 (Bun 1.4.5), so each image links only its own workspaces — camoucat/playwright
-land only in the worker image (`--filter @muzzle/browser-worker`), never in the
+land only in the navigator image (`--filter @muzzle/navigator`), never in the
 Hub (`server/Dockerfile`: `--filter @muzzle/web` web stage;
 `--filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd`
 runtime) or the e2e connector/target image (`--filter @muzzle/connector
@@ -105,7 +107,7 @@ Notes:
 - Host ports default to 18081/18443 (`MUZZLE_HTTP_PORT` / `MUZZLE_TCP_PORT`)
   so a local dev Hub can keep 8081/8443.
 - The suite pre-provisions the fpgen model into `e2e/.browser-state/fpgen` via
-  a throwaway host-side launch (the worker has no internet route), generates
+  a throwaway host-side launch (the navigator has no internet route), generates
   certs, mints a mock exclave through the Hub build API (`MUZZLE_BUILD_MOCK=1`),
   generates the connector cert (CN = exclave id), creates the `poc-login`
   secret, then drives the real exclave mTLS wire protocol.
@@ -120,7 +122,7 @@ Notes:
 - Manual stack (same combination the suite uses):
 
   ```bash
-  export MUZZLE_WEB_PASSWORD=... MUZZLE_BROWSER_WORKER_TOKEN=... \
+  export MUZZLE_WEB_PASSWORD=... MUZZLE_NAVIGATOR_TOKEN=... \
          BROWSER_E2E_STATE_DIR=$PWD/e2e/.browser-state \
          MUZZLE_HTTP_PORT=18081 MUZZLE_TCP_PORT=18443 \
          CAMOUCAT_FPGEN_DIR=$PWD/e2e/.browser-state/fpgen
@@ -131,27 +133,27 @@ Notes:
 
 ## Versions (proven)
 
-| component              | version                                                |
-| ---------------------- | ------------------------------------------------------ |
-| Bun                    | 1.4.5 (repo engine pin; worker image `oven/bun:1.4.5`) |
-| camoucat (npm)         | 0.5.12 → camoucore 0.8.3, fpgen-js 1.3.0               |
-| playwright-core (peer) | 1.62.0 (`<1.63` hard pin)                              |
-| browser pin            | `v159.0-beta.48` (`daijro/camoucat`, "Official")       |
-| Docker / compose       | 29.10.2 / v5.8.1 (verification host)                   |
+| component              | version                                                   |
+| ---------------------- | --------------------------------------------------------- |
+| Bun                    | 1.4.5 (repo engine pin; navigator image `oven/bun:1.4.5`) |
+| camoucat (npm)         | 0.5.12 → camoucore 0.8.3, fpgen-js 1.3.0                  |
+| playwright-core (peer) | 1.62.0 (`<1.63` hard pin)                                 |
+| browser pin            | `v159.0-beta.48` (`daijro/camoucat`, "Official")          |
+| Docker / compose       | 29.10.2 / v5.8.1 (verification host)                      |
 
 ## Configuration (Hub env, all fail-closed)
 
-| env                                                          | default           | meaning                                                              |
-| ------------------------------------------------------------ | ----------------- | -------------------------------------------------------------------- |
-| `MUZZLE_BROWSER_ENABLED`                                     | false             | master switch; disabled ⇒ no `browser.*` capability is advertised    |
-| `MUZZLE_BROWSER_WORKER_URL` / `..._TOKEN`                    | —                 | worker control API base URL + shared secret (required when enabled)  |
-| `MUZZLE_BROWSER_ALLOWLIST`                                   | empty (deny all)  | CSV domains/wildcards enforced on gateway + connector + Hub navigate |
-| `MUZZLE_BROWSER_OPT_IN_SECRETS`                              | empty (none)      | CSV secret keys allowed for `browser.fill_secret`                    |
-| `MUZZLE_BROWSER_LEASE_DIR`                                   | —                 | directory of per-exclave connector lease files                       |
-| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `..._BIND` / `..._PORT` | — / 127.0.0.1 / 0 | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)   |
-| `MUZZLE_BROWSER_PROXY_BIND` / `..._ADVERTISE_HOST`           | 127.0.0.1         | per-session CONNECT proxy bind + the host workers use                |
-| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS`           | 600000 / 15000    | idle TTL; worker health interval (probes capped at 5 s)              |
-| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                         | false             | **POC-only** knob for self-signed test targets                       |
+| env                                                          | default           | meaning                                                                |
+| ------------------------------------------------------------ | ----------------- | ---------------------------------------------------------------------- |
+| `MUZZLE_BROWSER_ENABLED`                                     | false             | master switch; disabled ⇒ no `browser.*` capability is advertised      |
+| `MUZZLE_NAVIGATOR_URL` / `..._TOKEN`                         | —                 | navigator control API base URL + shared secret (required when enabled) |
+| `MUZZLE_BROWSER_ALLOWLIST`                                   | empty (deny all)  | CSV domains/wildcards enforced on gateway + connector + Hub navigate   |
+| `MUZZLE_BROWSER_OPT_IN_SECRETS`                              | empty (none)      | CSV secret keys allowed for `browser.fill_secret`                      |
+| `MUZZLE_BROWSER_LEASE_DIR`                                   | —                 | directory of per-exclave connector lease files                         |
+| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `..._BIND` / `..._PORT` | — / 127.0.0.1 / 0 | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)     |
+| `MUZZLE_BROWSER_PROXY_BIND` / `..._ADVERTISE_HOST`           | 127.0.0.1         | per-session CONNECT proxy bind + the host the navigator uses           |
+| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS`           | 600000 / 15000    | idle TTL; navigator health interval (probes capped at 5 s)             |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                         | false             | **POC-only** knob for self-signed test targets                         |
 
 ## Agent-facing ops (action-only)
 
@@ -168,7 +170,7 @@ browser commands exist anywhere on the path. Sessions bind to
 `browser.fill_secret` (POC simplification): the secret is addressed by key
 only. The Hub checks the opt-in list, the session host against the allowlist
 and the secret's own `allowed_domains`, resolves **only** username/password
-from the local vault, and sends just those fields to the worker. The worker
+from the local vault, and sends just those fields to the navigator. The navigator
 fills login forms generically by `autocomplete`/`type` attributes (or a
 specific snapshot `ref` + `field`). Values never appear in responses,
 snapshots, ops_log, audit rows, or logs; TOTP/MFA material fails as
@@ -178,15 +180,15 @@ snapshots, ops_log, audit rows, or logs; TOTP/MFA material fails as
 
 - Compose e2e suite: `bun run test:e2e:browser` — 38 checks covering the full
   login flow via the ops wire path, allowlist enforcement (direct + redirect),
-  target-sees-connector-IP proof, TLS-ciphertext proof, worker isolation (no
+  target-sees-connector-IP proof, TLS-ciphertext proof, navigator isolation (no
   default route, no direct target/internet, UDP REJECT), control-channel auth
   (401/200), lifecycle (temp profile cleaned, lease removed, new context has
-  no cookie, worker crash → `session_terminated`), and leak forensics (no
+  no cookie, navigator crash → `session_terminated`), and leak forensics (no
   password/cookie in any op response, snapshot, or service log).
 - Hub-side unit/integration tests (no docker):
   `bun test server/test/browser-gateway.test.ts server/test/browser-ops.test.ts`
   — gateway auth/policy/data-path, ops flow with in-process gateway + test
-  connector + fake worker, session binding, fill_secret no-leak, audit
+  connector + fake navigator, session binding, fill_secret no-leak, audit
   suppression, teardown, idle TTL, health loss.
 - Wire codec unit tests: `bun test packages/egress` and connector lease-poller
   tests: `bun test clients/egress-connector`.
@@ -210,13 +212,13 @@ snapshots, ops_log, audit rows, or logs; TOTP/MFA material fails as
 - Target-server-side sessions persist until site expiry/logout; logout is
   best-effort and out of scope. BrowserContext state is RAM-only; temp profiles
   are removed on close (verified).
-- Anti-detect/anonymity guarantees, Chromium backend, multi-worker scheduling,
+- Anti-detect/anonymity guarantees, Chromium backend, multi-navigator scheduling,
   MFA/CAPTCHA takeover, persistent storageState: explicitly out of scope.
 
 ## Operational notes discovered during verification
 
-- The worker image needs the Firefox runtime libraries (installed in
-  `server/browser-worker/Dockerfile`) and `iptables` (base image has neither).
+- The navigator image needs the Firefox runtime libraries (installed in
+  `navigator/Dockerfile`) and `iptables` (base image has neither).
 - The launcher writes a fontconfig runtime conf into the cache dir at every
   launch (hash varies with the container's font set) — the cache mount is
   read-only, so the compose file overlays a writable tmpfs on

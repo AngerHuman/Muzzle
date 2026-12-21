@@ -6,7 +6,7 @@
  *     outbound authenticated egress channel the exclave-host connector dials,
  *     one channel per (exclaveId, browser session).
  *  2. Per-session HTTP CONNECT proxy listener — the endpoint the browser
- *     worker points its per-session proxy at. Bound to the address the worker
+ *     navigator points its per-session proxy at. Bound to the address the navigator
  *     can reach (hub network only in the POC compose topology).
  *
  * Flow: browser --CONNECT--> gateway --OPEN over mux channel--> connector

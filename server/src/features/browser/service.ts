@@ -1,11 +1,11 @@
 /**
- * POC browser worker: Hub-side browser session service.
+ * POC browser feature: Hub-side browser session service.
  *
  * Owns the browser session registry (bound to the calling exclave AND the
  * Hub tunnel session), drives the egress gateway (per-session CONNECT proxy +
- * connector lease files) and the worker control client, and enforces the
- * fail-closed lifecycle: idle TTL, worker-health loss, Hub session teardown
- * and explicit close all destroy the worker context, the gateway session and
+ * connector lease files) and the navigator control client, and enforces the
+ * fail-closed lifecycle: idle TTL, navigator-health loss, Hub session teardown
+ * and explicit close all destroy the navigator context, the gateway session and
  * the connector lease together.
  *
  * Lifecycle events go to a structured, redacted JSON log (never secret or
@@ -17,7 +17,7 @@ import path from "node:path";
 import { hostAllowed } from "@muzzle/egress";
 import type { ServerConfig } from "../../core/config";
 import { EgressGateway } from "./gateway";
-import { BrowserWorkerClient, WorkerError } from "./worker-client";
+import { NavigatorClient, NavigatorError } from "./navigator-client";
 
 export type BrowserSessionStatus = "active" | "terminated";
 
@@ -39,7 +39,7 @@ export interface BrowserSession {
 export interface BrowserServiceDeps {
   config: ServerConfig;
   gateway: EgressGateway;
-  worker: BrowserWorkerClient;
+  navigator: NavigatorClient;
   /** Structured lifecycle log sink; defaults to console.log. */
   log?: (entry: Record<string, unknown>) => void;
   /** Called after a session opened/closed so the audit hook can emit rows. */
@@ -52,7 +52,7 @@ export class BrowserService {
   private sessions = new Map<string, BrowserSession>();
   private idleTimer: NodeJS.Timeout | null = null;
   private healthTimer: NodeJS.Timeout | null = null;
-  private workerHealthy = true;
+  private navigatorHealthy = true;
   private readonly log: (entry: Record<string, unknown>) => void;
 
   constructor(private readonly deps: BrowserServiceDeps) {
@@ -63,17 +63,17 @@ export class BrowserService {
     return this.deps.config;
   }
 
-  /** The worker control client (used by the ops layer). */
-  get worker(): BrowserWorkerClient {
-    return this.deps.worker;
+  /** The navigator control client (used by the ops layer). */
+  get navigator(): NavigatorClient {
+    return this.deps.navigator;
   }
 
   /** Fail-closed readiness: enabled AND minimally configured. */
   ready(): { ok: true } | { ok: false; reason: string } {
     const c = this.deps.config;
     if (!c.browserEnabled) return { ok: false, reason: "disabled" };
-    if (!c.browserWorkerUrl || !c.browserWorkerToken) {
-      return { ok: false, reason: "worker_not_configured" };
+    if (!c.navigatorUrl || !c.navigatorToken) {
+      return { ok: false, reason: "navigator_not_configured" };
     }
     if (c.browserAllowlist.length === 0) return { ok: false, reason: "allowlist_empty" };
     if (!c.browserChannelCertsDir) return { ok: false, reason: "channel_certs_missing" };
@@ -87,7 +87,7 @@ export class BrowserService {
     );
     this.idleTimer.unref?.();
     this.healthTimer = setInterval(
-      () => void this.checkWorkerHealth(),
+      () => void this.checkNavigatorHealth(),
       this.deps.config.browserHealthMs,
     );
     this.healthTimer.unref?.();
@@ -124,7 +124,7 @@ export class BrowserService {
     if (currentHost !== undefined) session.currentHost = currentHost;
   }
 
-  /** Opens a browser session: gateway proxy + connector lease + worker context. */
+  /** Opens a browser session: gateway proxy + connector lease + navigator context. */
   async open(exclaveId: string, hubSessionId: string): Promise<BrowserSession> {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
@@ -148,15 +148,15 @@ export class BrowserService {
       status: "active",
     };
     try {
-      await this.deps.worker.openSession({
+      await this.deps.navigator.openSession({
         sessionId,
         proxyUrl: `http://${c.browserProxyAdvertiseHost}:${proxyPort}`,
         // POC-only knob for self-signed test targets; default false.
         ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
       });
     } catch (error) {
-      // Worker refused: roll the gateway side back so no lease/proxy leaks.
-      // The underlying message is sanitized by construction (WorkerError), so
+      // Navigator refused: roll the gateway side back so no lease/proxy leaks.
+      // The underlying message is sanitized by construction (NavigatorError), so
       // logging it helps operators without leaking secret material.
       this.log({
         ts: new Date().toISOString(),
@@ -165,7 +165,7 @@ export class BrowserService {
         exclaveId,
         error: error instanceof Error ? error.message : String(error),
       });
-      this.deps.gateway.revokeSession(sessionId, "worker open failed");
+      this.deps.gateway.revokeSession(sessionId, "navigator open failed");
       this.writeLeaseFile(exclaveId);
       throw error;
     }
@@ -176,8 +176,8 @@ export class BrowserService {
   }
 
   /**
-   * Closes a session everywhere: worker context (cookies die with it), gateway
-   * proxy + channel, connector lease. Best-effort on the worker call — the
+   * Closes a session everywhere: navigator context (cookies die with it), gateway
+   * proxy + channel, connector lease. Best-effort on the navigator call — the
    * local teardown always happens.
    */
   async close(sessionId: string, reason: string): Promise<boolean> {
@@ -185,11 +185,11 @@ export class BrowserService {
     if (!session) return false;
     this.sessions.delete(sessionId);
     try {
-      await this.deps.worker.closeSession(sessionId);
+      await this.deps.navigator.closeSession(sessionId);
     } catch (error) {
       this.log({
         ts: new Date().toISOString(),
-        event: "session.close_worker_failed",
+        event: "session.close_navigator_failed",
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -210,7 +210,7 @@ export class BrowserService {
   }
 
   /**
-   * Marks every session terminated after a worker health failure: the worker
+   * Marks every session terminated after a navigator health failure: the navigator
    * (and with it every BrowserContext and cookie) may be gone, so the Hub
    * fails closed — revokes the egress side and refuses further ops on those
    * sessions until they are closed and reopened.
@@ -222,7 +222,7 @@ export class BrowserService {
   }
 
   /**
-   * Marks ONE session terminated (worker loss discovered by an op, not only
+   * Marks ONE session terminated (navigator loss discovered by an op, not only
    * by the health timer): revokes its egress side and refuses further ops
    * until it is closed and reopened. Idempotent.
    */
@@ -236,15 +236,15 @@ export class BrowserService {
     return true;
   }
 
-  private async checkWorkerHealth(): Promise<void> {
+  private async checkNavigatorHealth(): Promise<void> {
     try {
-      await this.deps.worker.health();
-      this.workerHealthy = true;
+      await this.deps.navigator.health();
+      this.navigatorHealthy = true;
     } catch {
-      if (!this.workerHealthy) return;
-      this.workerHealthy = false;
-      this.log({ ts: new Date().toISOString(), event: "worker.unhealthy" });
-      this.markAllTerminated("worker unhealthy");
+      if (!this.navigatorHealthy) return;
+      this.navigatorHealthy = false;
+      this.log({ ts: new Date().toISOString(), event: "navigator.unhealthy" });
+      this.markAllTerminated("navigator unhealthy");
     }
   }
 
@@ -343,7 +343,7 @@ export type BrowserServiceErrorCode =
   | "secret_not_opted_in"
   | "secret_unsupported"
   | "human_required"
-  | "worker_error";
+  | "navigator_error";
 
 export class BrowserServiceError extends Error {
   constructor(
@@ -355,16 +355,16 @@ export class BrowserServiceError extends Error {
   }
 }
 
-/** Maps a worker-client failure onto the feature error vocabulary. */
+/** Maps a navigator-client failure onto the feature error vocabulary. */
 export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof BrowserServiceError) return error;
-  if (error instanceof WorkerError) {
+  if (error instanceof NavigatorError) {
     if (error.code === "unknown_session") {
       return new BrowserServiceError("session_not_found", "Browser session not found.");
     }
-    return new BrowserServiceError("worker_error", "Browser worker request failed.");
+    return new BrowserServiceError("navigator_error", "Navigator request failed.");
   }
-  return new BrowserServiceError("worker_error", "Browser worker request failed.");
+  return new BrowserServiceError("navigator_error", "Navigator request failed.");
 }
 
 /** Domain check shared by navigate and fill_secret (session host vs allowlist). */

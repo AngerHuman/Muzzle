@@ -1,5 +1,5 @@
 /**
- * POC browser worker: fill_secret policy and secret resolution.
+ * POC browser feature: fill_secret policy and secret resolution.
  *
  * The POC simplification (per the ticket): the secret is addressed by its key
  * only. The Hub checks (1) the secret is explicitly opted in for browser fill
@@ -11,7 +11,7 @@
  * secrets and non-login types are refused with a clear error — POC scope.
  * TOTP/MFA material makes the op fail as needing a human.
  *
- * Values returned here travel Hub -> worker only, inside the fill request;
+ * Values returned here travel Hub -> navigator only, inside the fill request;
  * they are never returned to the agent, logged, or audited.
  */
 import type { Database } from "bun:sqlite";

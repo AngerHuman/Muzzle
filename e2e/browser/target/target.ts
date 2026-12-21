@@ -1,10 +1,10 @@
 /**
- * Test-only local HTTPS login target used to validate the browser-worker
+ * Test-only local HTTPS login target used to validate the browser
  * egress path (browser e2e suite).
  *
  * HTTPS ONLY (the plain-HTTP and echo servers of the throwaway spike are
  * dropped — the suite proves the HTTPS/443 path). The site has:
- *  - GET  /          login form (autocomplete attributes let the browser worker
+ *  - GET  /          login form (autocomplete attributes let the navigator
  *                    fill it generically) plus subresources on a disallowed host
  *  - POST /login     form login; sets an HttpOnly session cookie on success
  *  - GET  /private   protected page, requires the session cookie
@@ -13,7 +13,7 @@
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
- * to prove the target observes the CONNECTOR source IP, never the worker one.
+ * to prove the target observes the CONNECTOR source IP, never the navigator one.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";

@@ -114,51 +114,51 @@ SQL outside `repository.ts`, or feature cycles.
 All server environment variables are read by `loadConfig()` (`core/config.ts`).
 An empty string is treated as unset.
 
-| Variable                                                       | Default                                                 | Purpose                                                               |
-| -------------------------------------------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------- |
-| `API_PORT`                                                     | `8081`                                                  | HTTP port; `0` from env is rejected (falls back to `8081`)            |
-| `MUZZLE_WEB_USERNAME`                                          | `operator`                                              | admin username                                                        |
-| `MUZZLE_WEB_PASSWORD`                                          | see below                                               | admin password                                                        |
-| `MUZZLE_SERVER_PASSWORD`                                       | —                                                       | legacy alias for `MUZZLE_WEB_PASSWORD`                                |
-| `MUZZLE_DB_PATH`                                               | `./data/muzzle.db`                                      | SQLite database path                                                  |
-| `MUZZLE_ARTIFACT_DIR`                                          | `./data/artifacts`                                      | output directory for compiled artifacts                               |
-| `MUZZLE_STATIC_DIR`                                            | `web/dist`                                              | SPA static directory; API still runs if absent                        |
-| `MUZZLE_BUILD_SCRIPT`                                          | `<repo>/clients/basic/build.sh`                         | exclave artifact build script                                         |
-| `MUZZLE_EXECD_GITHUB_REPO`                                     | `AngerHuman/Muzzle`                                     | repo whose public `execd-v*` Releases the Hub downloads execd from    |
-| `MUZZLE_EXECD_GITHUB_API_BASE`                                 | `https://api.github.com`                                | GitHub REST API base (Enterprise override)                            |
-| `MUZZLE_BUILD_MOCK`                                            | off                                                     | `1`/`true`/`yes` — write a JSON manifest instead of a compiled binary |
-| `MUZZLE_SEED_DEMO`                                             | off                                                     | seed demo data at startup when the DB is empty                        |
-| `VAULT_SEED_FILE_PATH`                                         | —                                                       | flat JSON secrets seed; imported only when 0 secrets exist            |
-| `MUZZLE_CORS_ORIGIN`                                           | non-prod: `http://localhost:3000,http://localhost:5173` | comma-separated origin allowlist; empty in production                 |
-| `MUZZLE_TLS_CERT_PATH` / `_KEY_PATH`                           | —                                                       | PEM pair for HTTPS/WSS and mTLS listener; self-signed if unset        |
-| `MUZZLE_TLS_CERT_ALG` / `_DAYS`                                | `ml-dsa-65` / `3650`                                    | `ed25519` for rollback; lifetime of generated certs                   |
-| `MUZZLE_EXCLAVE_CERT_ALG`                                      | `ml-dsa-65`                                             | exclave client certificate algorithm                                  |
-| `MUZZLE_ROTATION_WINDOW_MS`                                    | `86400000`                                              | rotation-gate window: unseen longer → stale                           |
-| `MUZZLE_EXCLAVE_TCP_PORT` / `_HOST`                            | `8443` / `0.0.0.0`                                      | mTLS listener; port `0` = ephemeral; legacy `MUZZLE_ENCLAVE_TCP_*`    |
-| `MUZZLE_EXCLAVE_MAX_CONNECTIONS` / `_MAX_PER_IP`               | `256` / `128`                                           | pre-auth socket caps: global and per-IP                               |
-| `MUZZLE_SESSION_HEARTBEAT_MS` / `_TIMEOUT_MS`                  | `30000` / `90000`                                       | ping interval and silence timeout (`4408`); kernel `deadWindowMs`     |
-| `MUZZLE_SESSION_STALE_MS`                                      | `heartbeat × 2`, at least `+1`                          | "alive but stale" window for 4409/4410 and `retryAfterMs` on 4409     |
-| `MUZZLE_OPS_LIMIT` / `_WINDOW_MS`                              | `20` / `10000`                                          | ops per window per exclave                                            |
-| `MUZZLE_OPS_FRAME_BYTES`                                       | `131072`                                                | clamped to 128 KiB wire cap in `welcome.limits.maxBody`               |
-| `MUZZLE_OPS_MAX_CONCURRENT`                                    | `4`                                                     | `welcome.limits.maxInflight`                                          |
-| `MUZZLE_SUDO_SIGNING_{KEY,PUB}_PATH`                           | `<dbDir>/sudo-grant-key.pem` / `sudo-grant-pub.pem`     | Ed25519 grant key pair (`0600`/`0644`); half pair aborts startup      |
-| `MUZZLE_SUDO_SIGNING_{KEY,PUB}_NEXT_PATH`                      | —                                                       | staged rotation pair; set both or neither                             |
-| `MUZZLE_SUDO_SIGNING_ALG`                                      | `ed25519`                                               | grant signature algorithm (`ed25519`/`ml-dsa-65`)                     |
-| `MUZZLE_SUDO_GRANT_TTL_SEC` / `MUZZLE_SUDO_DEFAULT_TIMEOUT_MS` | `60` / `60000`                                          | grant TTL (clamped 5..60) / default command timeout (1 000..600 000)  |
-| `MUZZLE_SOURCE_SYNC_MS`                                        | `60000`                                                 | background external source sync interval                              |
-| `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | ops per source, single-op timeout, subprocess output cap              |
-| `MUZZLE_BROWSER_ENABLED`                                       | off                                                     | POC browser worker master switch; off ⇒ no `browser.*` capability     |
-| `MUZZLE_BROWSER_WORKER_URL` / `_TOKEN`                         | —                                                       | worker control API base URL + shared secret (required when enabled)   |
-| `MUZZLE_BROWSER_ALLOWLIST`                                     | empty (deny all)                                        | CSV domains/wildcards for browser egress (gateway + connector + Hub)  |
-| `MUZZLE_BROWSER_OPT_IN_SECRETS`                                | empty (none)                                            | CSV secret keys allowed for `browser.fill_secret`                     |
-| `MUZZLE_BROWSER_LEASE_DIR`                                     | —                                                       | directory of per-exclave connector lease files                        |
-| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `_BIND` / `_PORT`         | — / `127.0.0.1` / `0`                                   | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)    |
-| `MUZZLE_BROWSER_PROXY_BIND` / `_ADVERTISE_HOST`                | `127.0.0.1`                                             | per-session CONNECT proxy bind + the host workers use                 |
-| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `_HEALTH_MS`                | `600000` / `15000`                                      | idle TTL; worker health interval (probes capped at 5 s)               |
-| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                           | off                                                     | POC-only knob for self-signed test targets                            |
+| Variable                                                       | Default                                                 | Purpose                                                                |
+| -------------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `API_PORT`                                                     | `8081`                                                  | HTTP port; `0` from env is rejected (falls back to `8081`)             |
+| `MUZZLE_WEB_USERNAME`                                          | `operator`                                              | admin username                                                         |
+| `MUZZLE_WEB_PASSWORD`                                          | see below                                               | admin password                                                         |
+| `MUZZLE_SERVER_PASSWORD`                                       | —                                                       | legacy alias for `MUZZLE_WEB_PASSWORD`                                 |
+| `MUZZLE_DB_PATH`                                               | `./data/muzzle.db`                                      | SQLite database path                                                   |
+| `MUZZLE_ARTIFACT_DIR`                                          | `./data/artifacts`                                      | output directory for compiled artifacts                                |
+| `MUZZLE_STATIC_DIR`                                            | `web/dist`                                              | SPA static directory; API still runs if absent                         |
+| `MUZZLE_BUILD_SCRIPT`                                          | `<repo>/clients/basic/build.sh`                         | exclave artifact build script                                          |
+| `MUZZLE_EXECD_GITHUB_REPO`                                     | `AngerHuman/Muzzle`                                     | repo whose public `execd-v*` Releases the Hub downloads execd from     |
+| `MUZZLE_EXECD_GITHUB_API_BASE`                                 | `https://api.github.com`                                | GitHub REST API base (Enterprise override)                             |
+| `MUZZLE_BUILD_MOCK`                                            | off                                                     | `1`/`true`/`yes` — write a JSON manifest instead of a compiled binary  |
+| `MUZZLE_SEED_DEMO`                                             | off                                                     | seed demo data at startup when the DB is empty                         |
+| `VAULT_SEED_FILE_PATH`                                         | —                                                       | flat JSON secrets seed; imported only when 0 secrets exist             |
+| `MUZZLE_CORS_ORIGIN`                                           | non-prod: `http://localhost:3000,http://localhost:5173` | comma-separated origin allowlist; empty in production                  |
+| `MUZZLE_TLS_CERT_PATH` / `_KEY_PATH`                           | —                                                       | PEM pair for HTTPS/WSS and mTLS listener; self-signed if unset         |
+| `MUZZLE_TLS_CERT_ALG` / `_DAYS`                                | `ml-dsa-65` / `3650`                                    | `ed25519` for rollback; lifetime of generated certs                    |
+| `MUZZLE_EXCLAVE_CERT_ALG`                                      | `ml-dsa-65`                                             | exclave client certificate algorithm                                   |
+| `MUZZLE_ROTATION_WINDOW_MS`                                    | `86400000`                                              | rotation-gate window: unseen longer → stale                            |
+| `MUZZLE_EXCLAVE_TCP_PORT` / `_HOST`                            | `8443` / `0.0.0.0`                                      | mTLS listener; port `0` = ephemeral; legacy `MUZZLE_ENCLAVE_TCP_*`     |
+| `MUZZLE_EXCLAVE_MAX_CONNECTIONS` / `_MAX_PER_IP`               | `256` / `128`                                           | pre-auth socket caps: global and per-IP                                |
+| `MUZZLE_SESSION_HEARTBEAT_MS` / `_TIMEOUT_MS`                  | `30000` / `90000`                                       | ping interval and silence timeout (`4408`); kernel `deadWindowMs`      |
+| `MUZZLE_SESSION_STALE_MS`                                      | `heartbeat × 2`, at least `+1`                          | "alive but stale" window for 4409/4410 and `retryAfterMs` on 4409      |
+| `MUZZLE_OPS_LIMIT` / `_WINDOW_MS`                              | `20` / `10000`                                          | ops per window per exclave                                             |
+| `MUZZLE_OPS_FRAME_BYTES`                                       | `131072`                                                | clamped to 128 KiB wire cap in `welcome.limits.maxBody`                |
+| `MUZZLE_OPS_MAX_CONCURRENT`                                    | `4`                                                     | `welcome.limits.maxInflight`                                           |
+| `MUZZLE_SUDO_SIGNING_{KEY,PUB}_PATH`                           | `<dbDir>/sudo-grant-key.pem` / `sudo-grant-pub.pem`     | Ed25519 grant key pair (`0600`/`0644`); half pair aborts startup       |
+| `MUZZLE_SUDO_SIGNING_{KEY,PUB}_NEXT_PATH`                      | —                                                       | staged rotation pair; set both or neither                              |
+| `MUZZLE_SUDO_SIGNING_ALG`                                      | `ed25519`                                               | grant signature algorithm (`ed25519`/`ml-dsa-65`)                      |
+| `MUZZLE_SUDO_GRANT_TTL_SEC` / `MUZZLE_SUDO_DEFAULT_TIMEOUT_MS` | `60` / `60000`                                          | grant TTL (clamped 5..60) / default command timeout (1 000..600 000)   |
+| `MUZZLE_SOURCE_SYNC_MS`                                        | `60000`                                                 | background external source sync interval                               |
+| `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | ops per source, single-op timeout, subprocess output cap               |
+| `MUZZLE_BROWSER_ENABLED`                                       | off                                                     | POC browser feature master switch; off ⇒ no `browser.*` capability     |
+| `MUZZLE_NAVIGATOR_URL` / `_TOKEN`                              | —                                                       | navigator control API base URL + shared secret (required when enabled) |
+| `MUZZLE_BROWSER_ALLOWLIST`                                     | empty (deny all)                                        | CSV domains/wildcards for browser egress (gateway + connector + Hub)   |
+| `MUZZLE_BROWSER_OPT_IN_SECRETS`                                | empty (none)                                            | CSV secret keys allowed for `browser.fill_secret`                      |
+| `MUZZLE_BROWSER_LEASE_DIR`                                     | —                                                       | directory of per-exclave connector lease files                         |
+| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `_BIND` / `_PORT`         | — / `127.0.0.1` / `0`                                   | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)     |
+| `MUZZLE_BROWSER_PROXY_BIND` / `_ADVERTISE_HOST`                | `127.0.0.1`                                             | per-session CONNECT proxy bind + the host the navigator uses           |
+| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `_HEALTH_MS`                | `600000` / `15000`                                      | idle TTL; navigator health interval (probes capped at 5 s)             |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                           | off                                                     | POC-only knob for self-signed test targets                             |
 
-The `MUZZLE_BROWSER_*` set is the browser-worker POC (ticket `bafyrei…`);
-see [docs/design/browser-worker.md](../docs/design/browser-worker.md). All of
+The `MUZZLE_BROWSER_*` set is the browser feature's POC configuration (ticket `bafyrei…`);
+see [docs/design/navigator.md](../docs/design/navigator.md). All of
 it is fail-closed: with `MUZZLE_BROWSER_ENABLED` off (the default) none of the
 rest has any effect.
 
@@ -466,7 +466,7 @@ stages copy all workspace manifests but install with
 `bun install --frozen-lockfile --production --filter …`, so the image links
 only the workspaces it needs (`@muzzle/web` in the web stage;
 `@muzzle/server`, `@muzzle/exclave`, `@muzzle/execd` at runtime) — camoucat/
-playwright (`@muzzle/browser-worker`), the connector, e2e and scripts never
+playwright (`@muzzle/navigator`), the connector, e2e and scripts never
 enter the Hub image. Image env defaults:
 `NODE_ENV=production`, `API_PORT=8081`, `MUZZLE_EXCLAVE_TCP_PORT=8443`,
 `MUZZLE_DB_PATH=/app/data/muzzle.db`,
@@ -486,23 +486,23 @@ MUZZLE_WEB_PASSWORD=change-me docker compose up --build
 Expose HTTPS externally via a reverse proxy or by setting
 `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
 
-**Optional browser worker (POC):** the root `docker-compose.yml` also defines a
-`browser-worker` service behind the `browser` profile (built from
-`server/browser-worker/Dockerfile`, internal `browser_net` only, no published
+**Optional navigator (POC):** the root `docker-compose.yml` also defines a
+`navigator` service behind the `browser` profile (built from
+`navigator/Dockerfile`, internal `navigator_net` only, no published
 ports, Camoucat cache + fpgen mounts, NET_ADMIN UDP-block entrypoint). A plain
 `docker compose up` never starts it and the browser feature stays disabled;
-enabling it needs the profile plus the `MUZZLE_BROWSER_*` env above. The worker
-is the `@muzzle/browser-worker` workspace; its image installs only that
+enabling it needs the profile plus the `MUZZLE_BROWSER_*` env above. The navigator
+is the `@muzzle/navigator` workspace; its image installs only that
 workspace via a filtered root install, so the Hub image never contains
 camoucat/playwright. See
-[docs/design/browser-worker.md](../docs/design/browser-worker.md).
+[docs/design/navigator.md](../docs/design/navigator.md).
 
 ---
 
 ## 13. Tests and verification
 
 There are 13 workspaces, each with `typecheck`: `server`,
-`server/browser-worker`, `clients/basic`, `clients/execd`,
+`navigator`, `clients/basic`, `clients/execd`,
 `clients/egress-connector`, `scripts`, `e2e`, `web`, and
 `packages/{protocol,tunnel,wire,validator,egress}`.
 
@@ -512,7 +512,7 @@ bun run test:coverage   # same, with coverage/lcov.info
 bun run coverage:check  # file-presence manifest check
 bun run bench:server    # external contract bench: 30 checks
 bun run test:e2e        # compiled binary ↔ separate server process
-bun run test:e2e:browser # browser-worker POC compose suite (Docker)
+bun run test:e2e:browser # browser POC compose suite (Docker)
 bun run verify          # check → typecheck → coverage → bench → e2e
 ```
 

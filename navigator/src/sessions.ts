@@ -13,7 +13,7 @@ import type { ActAction, SecretField } from "./dto";
  * - never log page content or input values — log lines carry event names and
  *   session ids only;
  * - every error thrown here is either UnknownSessionError (fixed message) or a
- *   WorkerError whose message is sanitized by construction. Raw
+ *   NavigatorError whose message is sanitized by construction. Raw
  *   Playwright/Camoucat errors can echo input values or page content and must
  *   never reach logs or HTTP responses.
  */
@@ -30,7 +30,7 @@ interface CamoucatLaunchOptions {
 
 type CamoucatLauncher = (options: CamoucatLaunchOptions) => Promise<Browser>;
 
-// ESM-only package: a bare specifier resolves when the worker cwd contains
+// ESM-only package: a bare specifier resolves when the navigator cwd contains
 // node_modules; an absolute path works too (ESM ignores NODE_PATH).
 const { Camoucat } = (await import(CAMOUCAT_ENTRY)) as { Camoucat: CamoucatLauncher };
 
@@ -42,11 +42,11 @@ export class UnknownSessionError extends Error {
   }
 }
 
-/** A worker failure whose message is sanitized by construction — safe to return. */
-export class WorkerError extends Error {
+/** A navigator failure whose message is sanitized by construction — safe to return. */
+export class NavigatorError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "WorkerError";
+    this.name = "NavigatorError";
   }
 }
 
@@ -81,7 +81,7 @@ export interface OpenSessionInput {
 
 export async function openSession(input: OpenSessionInput): Promise<void> {
   if (sessions.has(input.sessionId)) {
-    throw new WorkerError("duplicate session");
+    throw new NavigatorError("duplicate session");
   }
   let browser: Browser;
   try {
@@ -96,7 +96,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     });
   } catch {
     // Launch errors can echo proxy and host details; never surface them raw.
-    throw new WorkerError("browser launch failed");
+    throw new NavigatorError("browser launch failed");
   }
   try {
     const context = await browser.newContext({
@@ -106,7 +106,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
     sessions.set(input.sessionId, { browser, context, page });
   } catch {
     await browser.close().catch(() => {});
-    throw new WorkerError("session setup failed");
+    throw new NavigatorError("session setup failed");
   }
   logLine({ event: "session.open", sessionId: input.sessionId });
 }
@@ -122,9 +122,9 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     await page.goto(url, { timeout: 30000 });
   } catch (err) {
     if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-      throw new WorkerError("navigation blocked by egress policy");
+      throw new NavigatorError("navigation blocked by egress policy");
     }
-    throw new WorkerError("navigation failed");
+    throw new NavigatorError("navigation failed");
   }
   return { url: page.url(), title: await page.title() };
 }
@@ -156,7 +156,7 @@ export async function act(sessionId: string, input: ActInput): Promise<void> {
   switch (input.action) {
     case "click": {
       const ref = input.ref;
-      if (ref === undefined) throw new WorkerError("click requires ref");
+      if (ref === undefined) throw new NavigatorError("click requires ref");
       await runAction("click", () => target(ref).click());
       break;
     }
@@ -164,7 +164,7 @@ export async function act(sessionId: string, input: ActInput): Promise<void> {
       const ref = input.ref;
       const text = input.text;
       if (ref === undefined || text === undefined) {
-        throw new WorkerError("fill requires ref and text");
+        throw new NavigatorError("fill requires ref and text");
       }
       await runAction("fill", () => target(ref).fill(text));
       break;
@@ -173,7 +173,7 @@ export async function act(sessionId: string, input: ActInput): Promise<void> {
       const ref = input.ref;
       const text = input.text;
       if (ref === undefined || text === undefined) {
-        throw new WorkerError("type requires ref and text");
+        throw new NavigatorError("type requires ref and text");
       }
       await runAction("type", () => target(ref).pressSequentially(text));
       break;
@@ -182,7 +182,7 @@ export async function act(sessionId: string, input: ActInput): Promise<void> {
       const ref = input.ref;
       const key = input.key;
       if (ref === undefined || key === undefined) {
-        throw new WorkerError("press requires ref and key");
+        throw new NavigatorError("press requires ref and key");
       }
       await runAction("press", () => target(ref).press(key));
       break;
@@ -194,9 +194,9 @@ async function runAction(action: string, fn: () => Promise<void>): Promise<void>
   try {
     await fn();
   } catch (err) {
-    if (err instanceof WorkerError) throw err;
+    if (err instanceof NavigatorError) throw err;
     // Playwright action errors can echo input values or page content.
-    throw new WorkerError(`action ${action} failed`);
+    throw new NavigatorError(`action ${action} failed`);
   }
 }
 
@@ -243,7 +243,7 @@ export async function fillSecret(
   if (ref !== undefined && field !== undefined) {
     const value = field === "username" ? username : password;
     if (value === undefined) {
-      throw new WorkerError(`no ${field} value provided`);
+      throw new NavigatorError(`no ${field} value provided`);
     }
     await fillLocator(page.locator(`aria-ref=${ref}`), value, field);
     filled.push(field);
@@ -281,7 +281,7 @@ async function fillLocator(locator: Locator, value: string, field: string): Prom
     await locator.fill(value);
   } catch {
     // Playwright fill errors can echo the value — rethrow without it.
-    throw new WorkerError(`fill failed for ${field}`);
+    throw new NavigatorError(`fill failed for ${field}`);
   }
 }
 

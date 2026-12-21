@@ -1,11 +1,11 @@
 /**
- * Stack helpers for the browser-worker e2e suite (e2e/browser.e2e.ts):
+ * Stack helpers for the browser e2e suite (e2e/browser.e2e.ts):
  * state prep (certs, fpgen model), compose bring-up/teardown against the root
  * docker-compose.yml combined with the test-only
  * e2e/browser/compose.override.yml overlay, and health/log probes.
  *
  * Run from the repo root via `bun run test:e2e:browser`. The suite never
- * touches the host Camoucat cache (mounted read-only into the worker) and
+ * touches the host Camoucat cache (mounted read-only into the navigator) and
  * removes e2e/.browser-state unless KEEP_STATE=1. All test-Hub persistent
  * state (muzzle.db, server certs, artifacts) lives in e2e/.browser-state/data
  * — the overlay replaces the root compose's ./data:/app/data bind, so the
@@ -29,7 +29,7 @@ export const HUB_PORT = Number(process.env.MUZZLE_HTTP_PORT ?? 18081);
 export const HUB_TCP_PORT = Number(process.env.MUZZLE_TCP_PORT ?? 18443);
 export const HUB = `http://127.0.0.1:${HUB_PORT}`;
 export const WEB_PASSWORD = process.env.MUZZLE_WEB_PASSWORD ?? "browser-e2e-web-password";
-export const WORKER_TOKEN = process.env.MUZZLE_BROWSER_WORKER_TOKEN ?? "browser-e2e-worker-token";
+export const NAVIGATOR_TOKEN = process.env.MUZZLE_NAVIGATOR_TOKEN ?? "browser-e2e-navigator-token";
 export const TARGET_PASSWORD = "s3cret-poc-password";
 export const TARGET_URL = "https://login.poc.test/";
 export const DISALLOWED_URL = "https://disallowed.example/";
@@ -38,14 +38,13 @@ export const DISALLOWED_URL = "https://disallowed.example/";
 const PROJECT = "muzzle-browser-e2e";
 
 const CAMOUCAT_ENTRY =
-  process.env.CAMOUCAT_ENTRY ??
-  path.join(repoRoot, "server/browser-worker/node_modules/camoucat/index.js");
+  process.env.CAMOUCAT_ENTRY ?? path.join(repoRoot, "navigator/node_modules/camoucat/index.js");
 
 function composeEnv(): NodeJS.ProcessEnv {
   return {
     ...process.env,
     MUZZLE_WEB_PASSWORD: WEB_PASSWORD,
-    MUZZLE_BROWSER_WORKER_TOKEN: WORKER_TOKEN,
+    MUZZLE_NAVIGATOR_TOKEN: NAVIGATOR_TOKEN,
     MUZZLE_HTTP_PORT: String(HUB_PORT),
     MUZZLE_TCP_PORT: String(HUB_TCP_PORT),
     BROWSER_E2E_STATE_DIR: stateDir,
@@ -115,7 +114,7 @@ export function prepState(): void {
 }
 
 /**
- * The worker has no internet route, so the fpgen model must be pre-provisioned.
+ * The navigator has no internet route, so the fpgen model must be pre-provisioned.
  * Fetch it on the host (which has network + the browser cache) straight into
  * e2e/.browser-state/fpgen via a throwaway headless launch.
  */
@@ -125,7 +124,7 @@ export function prepFpgenModel(): void {
   if (!fs.existsSync(CAMOUCAT_ENTRY)) {
     throw new Error(
       `camoucat entry not found at ${CAMOUCAT_ENTRY}; run "bun install" first ` +
-        `(the root workspace install covers @muzzle/browser-worker) or set CAMOUCAT_ENTRY`,
+        `(the root workspace install covers @muzzle/navigator) or set CAMOUCAT_ENTRY`,
     );
   }
   const script = `
@@ -186,22 +185,22 @@ export function removeState(): void {
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
 
-/** Worker control API health as seen from inside the worker container. */
-export function workerHealthStatus(): string {
+/** Navigator control API health as seen from inside the navigator container. */
+export function navigatorHealthStatus(): string {
   return composeExec(
-    "browser-worker",
+    "navigator",
     "bun",
     "-e",
-    `fetch("http://127.0.0.1:9300/health", { headers: { authorization: "Bearer ${WORKER_TOKEN}" } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
+    `fetch("http://127.0.0.1:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
   ).trim();
 }
 
-/** Worker control API health as seen from the Hub container (browser_net). */
-export function hubToWorkerHealthStatus(): string {
+/** Navigator control API health as seen from the Hub container (navigator_net). */
+export function hubToNavigatorHealthStatus(): string {
   return composeExec(
     "muzzle",
     "bun",
     "-e",
-    `fetch("http://browser-worker:9300/health", { headers: { authorization: "Bearer ${WORKER_TOKEN}" } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
+    `fetch("http://navigator:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
   ).trim();
 }

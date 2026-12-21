@@ -17,22 +17,22 @@ import {
   fillSecret,
   killAll,
   logLine,
+  NavigatorError,
   navigate,
   openSession,
   screenshot,
   sessionCount,
   snapshot,
   UnknownSessionError,
-  WorkerError,
 } from "./sessions";
 
 /**
- * Narrow authenticated HTTP control API between the Hub and this worker.
+ * Narrow authenticated HTTP control API between the Hub and this navigator.
  * The agent never talks to this port directly and never gets raw
  * CDP/Playwright — only the whitelisted routes below.
  *
  * Every request (including /health) requires "authorization: Bearer <token>"
- * with token === WORKER_CONTROL_TOKEN. Bodies are validated with the DTOs in
+ * with token === NAVIGATOR_CONTROL_TOKEN. Bodies are validated with the DTOs in
  * ./dto; log lines carry method/path/status only — never bodies, query
  * strings or tokens.
  */
@@ -133,16 +133,16 @@ async function readValidatedBody<T>(req: Request, Dto: ValidatorClass<T>): Promi
     : { ok: false, response: json(422, { error: "bad_request" }) };
 }
 
-function workerErrorResponse(err: unknown): Response {
+function navigatorErrorResponse(err: unknown): Response {
   if (err instanceof UnknownSessionError) {
     return json(404, { error: "unknown_session" });
   }
-  if (err instanceof WorkerError) {
-    // WorkerError messages are sanitized by construction in sessions.ts.
-    return json(500, { error: "worker_error", message: err.message });
+  if (err instanceof NavigatorError) {
+    // NavigatorError messages are sanitized by construction in sessions.ts.
+    return json(500, { error: "navigator_error", message: err.message });
   }
   // Unexpected errors are never echoed: they can embed page content or values.
-  return json(500, { error: "worker_error", message: "internal error" });
+  return json(500, { error: "navigator_error", message: "internal error" });
 }
 
 async function handle(req: Request, url: URL, token: string): Promise<Response> {
@@ -219,7 +219,7 @@ async function handle(req: Request, url: URL, token: string): Promise<Response> 
       }
     }
   } catch (err) {
-    return workerErrorResponse(err);
+    return navigatorErrorResponse(err);
   }
 }
 
@@ -243,7 +243,7 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
         response = await handle(req, url, options.token);
       } catch {
         // Never echo unexpected errors: they can embed page content or values.
-        response = json(500, { error: "worker_error", message: "internal error" });
+        response = json(500, { error: "navigator_error", message: "internal error" });
       }
       // One structured line per request; path only, never query or bodies.
       logLine({

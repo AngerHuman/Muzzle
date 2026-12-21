@@ -5,18 +5,18 @@ runbooks, and workspace guides for Muzzle.
 
 ## Current (live) docs
 
-| Doc                                                    | What it is                                                                                                        |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| [`../README.md`](../README.md)                         | Project overview: quick start, repository map, commands, terminology                                              |
-| [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md)   | **The** wire protocol contract: v2 exclave ↔ Hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`)   |
-| [`design/sudo-gate.md`](design/sudo-gate.md)           | Sudo Gate v2 design: host root executor, signed one-shot grants, gate states, key rotation                        |
-| [`design/self-update.md`](design/self-update.md)       | Self-update: per-exclave artifacts, dual fingerprint, staged activation under the same pid, rollback              |
-| [`design/browser-worker.md`](design/browser-worker.md) | POC: Camoucat browser-worker container, per-session egress gateway/connector, `browser.*` ops (ticket `bafyrei…`) |
-| [`ops/sudo-execd.md`](ops/sudo-execd.md)               | `muzzle-execd` operator runbook: install, `/etc/muzzle` config, signing-key backup, diagnostics                   |
-| [`versioning.md`](versioning.md)                       | The one product SemVer: `version.txt` SSOT, release-please flow, what is _not_ a version                          |
-| [`cert-rotation.md`](cert-rotation.md)                 | Server certificate rotation runbook (multi-pin, rotation gate)                                                    |
-| [`../server/README.md`](../server/README.md)           | Server internals: architecture, config, auth, REST API, WS, SQLite, build                                         |
-| [`../web/README.md`](../web/README.md)                 | Web console: pages, API, auth, dev/build                                                                          |
+| Doc                                                  | What it is                                                                                                      |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| [`../README.md`](../README.md)                       | Project overview: quick start, repository map, commands, terminology                                            |
+| [`design/muzzle-tunnel.md`](design/muzzle-tunnel.md) | **The** wire protocol contract: v2 exclave ↔ Hub tunnel (codec in `packages/wire`, kernel in `packages/tunnel`) |
+| [`design/sudo-gate.md`](design/sudo-gate.md)         | Sudo Gate v2 design: host root executor, signed one-shot grants, gate states, key rotation                      |
+| [`design/self-update.md`](design/self-update.md)     | Self-update: per-exclave artifacts, dual fingerprint, staged activation under the same pid, rollback            |
+| [`design/navigator.md`](design/navigator.md)         | POC: Camoucat navigator container, per-session egress gateway/connector, `browser.*` ops (ticket `bafyrei…`)    |
+| [`ops/sudo-execd.md`](ops/sudo-execd.md)             | `muzzle-execd` operator runbook: install, `/etc/muzzle` config, signing-key backup, diagnostics                 |
+| [`versioning.md`](versioning.md)                     | The one product SemVer: `version.txt` SSOT, release-please flow, what is _not_ a version                        |
+| [`cert-rotation.md`](cert-rotation.md)               | Server certificate rotation runbook (multi-pin, rotation gate)                                                  |
+| [`../server/README.md`](../server/README.md)         | Server internals: architecture, config, auth, REST API, WS, SQLite, build                                       |
+| [`../web/README.md`](../web/README.md)               | Web console: pages, API, auth, dev/build                                                                        |
 
 Design docs live in `docs/design/` next to `muzzle-tunnel.md`. Operational
 runbooks live in `docs/ops/`, while [`cert-rotation.md`](cert-rotation.md) sits

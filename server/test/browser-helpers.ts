@@ -1,7 +1,7 @@
 /**
- * Test helpers for the POC browser worker feature: cert generation (openssl),
+ * Test helpers for the POC browser feature: cert generation (openssl),
  * a minimal in-process test connector speaking the gateway mux protocol, and
- * a fake browser-worker control API server.
+ * a fake navigator control API server.
  *
  * The test connector is deliberately small (no backpressure escape hatch, no
  * reconnect): it proves the wire protocol and the allowlist re-check, which
@@ -270,11 +270,11 @@ export function tunnelHttp(
 }
 
 /**
- * Fake browser-worker control API: same routes and auth as the real worker
- * (server/browser-worker/src/control-api.ts), but scriptable and recording every
+ * Fake navigator control API: same routes and auth as the real navigator
+ * (navigator/src/control-api.ts), but scriptable and recording every
  * request body for assertions. `failHealth` flips /health to 500.
  */
-export interface FakeWorker {
+export interface FakeNavigator {
   url: string;
   port: number;
   requests: Array<{ method: string; path: string; body: unknown }>;
@@ -285,8 +285,8 @@ export interface FakeWorker {
   stop: () => Promise<void>;
 }
 
-export async function startFakeWorker(token: string): Promise<FakeWorker> {
-  const requests: FakeWorker["requests"] = [];
+export async function startFakeNavigator(token: string): Promise<FakeNavigator> {
+  const requests: FakeNavigator["requests"] = [];
   const fillBodies: Array<Record<string, unknown>> = [];
   const openBodies: Array<Record<string, unknown>> = [];
   const closeCalls: string[] = [];

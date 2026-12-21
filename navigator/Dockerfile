@@ -15,22 +15,22 @@ RUN apt-get update \
        libxfixes3 libxrender1 libxi6 libxext6 \
     && rm -rf /var/lib/apt/lists/*
 
-# POC browser worker: Camoucat (anti-detect Firefox) behind a per-session HTTP
+# POC navigator: Camoucat (anti-detect Firefox) behind a per-session HTTP
 # CONNECT proxy, controlled by the Hub over a narrow authenticated HTTP API.
 #
 # Build context is the REPO ROOT, so from the repo root:
-#   docker build -f server/browser-worker/Dockerfile .
-# The worker is a root workspace (@muzzle/browser-worker); this image installs
+#   docker build -f navigator/Dockerfile .
+# The navigator is a root workspace (@muzzle/navigator); this image installs
 # ONLY that workspace (plus its @muzzle/validator dependency) via a filtered
 # root install, so the Hub, web, connector and e2e trees stay out of it.
 
 WORKDIR /app
 
 # All workspace manifests so Bun resolves the workspace graph; the filtered
-# install below links only @muzzle/browser-worker into the image.
+# install below links only @muzzle/navigator into the image.
 COPY package.json bun.lock ./
 COPY server/package.json ./server/
-COPY server/browser-worker/package.json ./server/browser-worker/
+COPY navigator/package.json ./navigator/
 COPY clients/basic/package.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY clients/egress-connector/package.json ./clients/egress-connector/
@@ -44,29 +44,29 @@ COPY e2e/package.json ./e2e/
 COPY web/package.json ./web/
 
 # Filtered install: camoucat + playwright-core land ONLY in this image.
-RUN bun install --frozen-lockfile --production --filter @muzzle/browser-worker
+RUN bun install --frozen-lockfile --production --filter @muzzle/navigator
 
-# Runtime sources: the worker and its one workspace dependency
+# Runtime sources: the navigator and its one workspace dependency
 # (@muzzle/validator, exports ./src/index.ts).
 COPY packages/validator/src ./packages/validator/src
-COPY server/browser-worker/src ./server/browser-worker/src
-COPY server/browser-worker/docker-entrypoint.sh ./server/browser-worker/
-RUN chmod +x ./server/browser-worker/docker-entrypoint.sh
+COPY navigator/src ./navigator/src
+COPY navigator/docker-entrypoint.sh ./navigator/
+RUN chmod +x ./navigator/docker-entrypoint.sh
 
-# NOTE on pre-provisioning (this worker has no internet route at runtime):
+# NOTE on pre-provisioning (this navigator has no internet route at runtime):
 # the Camoucat browser cache (~/.cache/camoucat, ~2.5 GB, pinned build
 # v159.0-beta.48) and the fpgen model (~1.5 MB, CAMOUCAT_FPGEN_DATA or
 # ~/.cache/camoucat/fpgen) are NOT downloaded here. Both must be pre-provisioned
 # via volume mounts, e.g.:
 #   -v ~/.cache/camoucat:/root/.cache/camoucat:ro
 #   -e CAMOUCAT_FPGEN_DATA=/models/fpgen -v /path/to/fpgen-model:/models/fpgen:ro
-# See server/browser-worker/README.md for the exact staging.
+# See navigator/README.md for the exact staging.
 
 ENV NODE_ENV=production
-WORKDIR /app/server/browser-worker
+WORKDIR /app/navigator
 EXPOSE 9300
 
 # The compose service must grant cap_add: NET_ADMIN so the entrypoint can block
 # all UDP egress (defense-in-depth against WebRTC/QUIC bypassing the proxy).
-ENTRYPOINT ["/app/server/browser-worker/docker-entrypoint.sh"]
+ENTRYPOINT ["/app/navigator/docker-entrypoint.sh"]
 CMD ["bun", "src/main.ts"]

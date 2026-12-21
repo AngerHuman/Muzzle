@@ -5,7 +5,7 @@
 #   docker compose -f docker-compose.yml -f e2e/browser/compose.override.yml \
 #     --profile browser up -d --build
 #
-# The browser-worker service itself is defined ONLY in the root
+# The navigator service itself is defined ONLY in the root
 # docker-compose.yml (profile "browser"); this overlay adds the test-only
 # pieces: the egress connector + HTTPS login target services, their
 # channel/target networks, the Hub's browser feature configuration, and the
@@ -13,7 +13,7 @@
 #
 # Required env (the e2e harness exports all of these):
 #   MUZZLE_WEB_PASSWORD            Hub web password
-#   MUZZLE_BROWSER_WORKER_TOKEN    Hub<->worker shared secret
+#   MUZZLE_NAVIGATOR_TOKEN         Hub<->navigator shared secret
 #   BROWSER_E2E_STATE_DIR          absolute path of the e2e state dir
 #                                    (certs, leases, fpgen model)
 #   MUZZLE_HTTP_PORT/MUZZLE_TCP_PORT  published host ports (root compose
@@ -28,19 +28,19 @@ services:
       MUZZLE_BUILD_MOCK: "1"
       # --- browser feature (fail-closed without this overlay) ---
       MUZZLE_BROWSER_ENABLED: "1"
-      MUZZLE_BROWSER_WORKER_URL: "http://browser-worker:9300"
-      MUZZLE_BROWSER_WORKER_TOKEN: "${MUZZLE_BROWSER_WORKER_TOKEN:-muzzle-dev-worker-token}"
+      MUZZLE_NAVIGATOR_URL: "http://navigator:9300"
+      MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-muzzle-dev-navigator-token}"
       MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
       MUZZLE_BROWSER_OPT_IN_SECRETS: "poc-login"
       MUZZLE_BROWSER_LEASE_DIR: "/state/leases"
       MUZZLE_BROWSER_CHANNEL_CERTS_DIR: "/state/certs"
       MUZZLE_BROWSER_CHANNEL_BIND: "${MUZZLE_BROWSER_CHANNEL_IP:-172.29.0.10}"
       MUZZLE_BROWSER_CHANNEL_PORT: "9443"
-      # Bind/advertise the Hub's browser_net address (static in the root
+      # Bind/advertise the Hub's navigator_net address (static in the root
       # compose), not the service name: compose DNS returns ALL of the Hub's
       # addresses and the per-session proxy is bound to one interface only.
-      MUZZLE_BROWSER_PROXY_BIND: "${MUZZLE_BROWSER_HUB_IP:-172.28.0.10}"
-      MUZZLE_BROWSER_PROXY_ADVERTISE_HOST: "${MUZZLE_BROWSER_HUB_IP:-172.28.0.10}"
+      MUZZLE_BROWSER_PROXY_BIND: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
+      MUZZLE_BROWSER_PROXY_ADVERTISE_HOST: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
       MUZZLE_BROWSER_SESSION_IDLE_MS: "600000"
       MUZZLE_BROWSER_HEALTH_MS: "5000"
       # POC-only: the login target presents a cert from the e2e CA, which
@@ -77,7 +77,7 @@ services:
       target_net:
         ipv4_address: "${MUZZLE_BROWSER_CONNECTOR_TARGET_IP:-172.30.0.11}"
     extra_hosts:
-      # The connector resolves the target hostname (the worker never does:
+      # The connector resolves the target hostname (the navigator never does:
       # CONNECT carries the hostname to the proxy).
       - "login.poc.test:${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
     volumes:
@@ -104,14 +104,14 @@ services:
 
 networks:
   # The separate egress channel: Hub gateway mTLS listener <-> connector.
-  # The worker has no route here (it is only on the root compose's internal
-  # browser_net).
+  # The navigator has no route here (it is only on the root compose's internal
+  # navigator_net).
   channel_net:
     ipam:
       config:
         - subnet: "${MUZZLE_BROWSER_CHANNEL_SUBNET:-172.29.0.0/24}"
   # Exclave side: connector + the HTTPS login target. The target sees the
-  # CONNECTOR's IP, never the worker's or Hub's.
+  # CONNECTOR's IP, never the navigator's or Hub's.
   target_net:
     ipam:
       config:

@@ -26,39 +26,39 @@ services:
       # - ./secrets.json:/app/secrets.json:ro
     networks:
       default:
-      # Hub side of the internal browser network (see browser-worker below).
-      browser_net:
-        ipv4_address: "${MUZZLE_BROWSER_HUB_IP:-172.28.0.10}"
+      # Hub side of the internal navigator network (see navigator below).
+      navigator_net:
+        ipv4_address: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
 
-  # Optional POC browser worker (ticket
+  # Optional POC navigator (ticket
   # bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm): the Camoucat
   # browser behind a per-session egress proxy, controlled by the Hub over a
   # narrow authenticated control API and reached by the agent only through the
   # browser.* ops. Starts ONLY with the "browser" profile AND the Hub-side
-  # MUZZLE_BROWSER_* configuration (see docs/design/browser-worker.md) — a
+  # MUZZLE_BROWSER_* configuration (see docs/design/navigator.md) — a
   # plain `docker compose up` never starts it and the browser feature stays
-  # disabled. No published ports: the worker is reachable only from the Hub
-  # over the internal browser_net.
-  browser-worker:
+  # disabled. No published ports: the navigator is reachable only from the Hub
+  # over the internal navigator_net.
+  navigator:
     build:
       context: .
-      dockerfile: server/browser-worker/Dockerfile
+      dockerfile: navigator/Dockerfile
     profiles: ["browser"]
     environment:
-      # Shared secret for the Hub<->worker control channel. Dev default for
+      # Shared secret for the Hub<->navigator control channel. Dev default for
       # local POC use; set a real secret anywhere else. Must match the Hub's
-      # MUZZLE_BROWSER_WORKER_TOKEN.
-      WORKER_CONTROL_TOKEN: "${MUZZLE_BROWSER_WORKER_TOKEN:-muzzle-dev-worker-token}"
-      WORKER_PORT: "9300"
-      # fpgen fingerprint model, pre-provisioned on the host (the worker has
+      # MUZZLE_NAVIGATOR_TOKEN.
+      NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-muzzle-dev-navigator-token}"
+      NAVIGATOR_PORT: "9300"
+      # fpgen fingerprint model, pre-provisioned on the host (the navigator has
       # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
       CAMOUCAT_FPGEN_DATA: "/models/fpgen"
-    # The ONLY network of the worker: internal browser_net => no default
+    # The ONLY network of the navigator: internal navigator_net => no default
     # route: no internet, no connector/target networks. Its only path out is
-    # the Hub's per-session CONNECT proxy on browser_net.
+    # the Hub's per-session CONNECT proxy on navigator_net.
     networks:
-      browser_net:
-        ipv4_address: "${MUZZLE_BROWSER_WORKER_IP:-172.28.0.11}"
+      navigator_net:
+        ipv4_address: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
     cap_add:
       - NET_ADMIN # entrypoint blocks all UDP egress (iptables/ip6tables REJECT)
     volumes:
@@ -77,12 +77,12 @@ services:
       - /root/.cache/camoucat/fontconfig
 
 networks:
-  # Hub-side internal network for the optional browser-worker (profile
-  # "browser"). internal:true => the worker has NO default route. The subnet
+  # Hub-side internal network for the optional navigator (profile
+  # "browser"). internal:true => the navigator has NO default route. The subnet
   # and static IPs are parameterized so a colliding local Docker network can
   # be avoided by overriding the env vars.
-  browser_net:
+  navigator_net:
     internal: true
     ipam:
       config:
-        - subnet: "${MUZZLE_BROWSER_NET_SUBNET:-172.28.0.0/24}"
+        - subnet: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"

@@ -1,6 +1,6 @@
 /**
  * Test-only HTTPS login target process (browser e2e suite compose runs).
- * Serves the login site used to validate the browser-worker egress path.
+ * Serves the login site used to validate the browser egress path.
  *
  * Env (validated with a Validator DTO per AGENTS.md):
  *   TARGET_TLS_KEY / TARGET_TLS_CERT   PEM key/cert file paths (required,

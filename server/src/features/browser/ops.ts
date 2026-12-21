@@ -1,11 +1,11 @@
 /**
- * POC browser worker: agent-facing browser ops on the exclave ops plane.
+ * POC browser feature: agent-facing browser ops on the exclave ops plane.
  *
  * Action-only surface: open / navigate / snapshot / act / fill_secret /
  * screenshot / close. No raw cookies, no CDP, no evaluate, no network
- * interception, no file://, no arbitrary browser commands — the worker API
+ * interception, no file://, no arbitrary browser commands — the navigator API
  * itself only accepts this whitelist, and the Hub re-checks policy
- * (allowlist, opt-in, session binding) before every worker call.
+ * (allowlist, opt-in, session binding) before every navigator call.
  *
  * Fail-closed: while the feature is disabled or misconfigured the handler
  * advertises NO capabilities (the methods do not exist on the wire) and
@@ -47,13 +47,13 @@ import {
 import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { resolveBrowserFill } from "./fill-policy";
+import { NavigatorError } from "./navigator-client";
 import {
   asBrowserServiceError,
   BrowserService,
   type BrowserSession,
   sessionHostAllowed,
 } from "./service";
-import { WorkerError } from "./worker-client";
 
 export const BROWSER_METHODS = [
   "browser.open",
@@ -75,18 +75,19 @@ type BrowserErrorCode =
   | "secret_not_opted_in"
   | "secret_unsupported"
   | "human_required"
-  | "worker_error";
+  | "navigator_error";
 
 const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   ...COMPOSE_ERROR_MESSAGES,
   browser_disabled: "Browser is disabled.",
   session_not_found: "Browser session not found.",
-  session_terminated: "Browser session was terminated (worker lost); close it and open a new one.",
+  session_terminated:
+    "Browser session was terminated (navigator lost); close it and open a new one.",
   not_allowed: "Target is not allowed by the browser egress policy.",
   secret_not_opted_in: "Secret is not opted in for browser fill.",
   secret_unsupported: "Secret cannot be used for browser fill.",
   human_required: "This step needs a human (MFA/CAPTCHA); out of POC scope.",
-  worker_error: "Browser worker request failed.",
+  navigator_error: "Navigator request failed.",
 };
 
 // --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
@@ -354,14 +355,14 @@ function buildMethods(
   service: BrowserService,
 ): Record<BrowserMethod, OpsHandlerFn> {
   /**
-   * Session-op failure mapping: when the worker is unreachable the session is
+   * Session-op failure mapping: when the navigator is unreachable the session is
    * marked terminated immediately (fail closed) and the op answers
-   * session_terminated, so a crashed worker cannot leave sessions looking
+   * session_terminated, so a crashed navigator cannot leave sessions looking
    * alive until the next health-timer beat.
    */
   const failOp = (ctx: OpContext, session: BrowserSession, error: unknown): OpOutcome => {
-    if (error instanceof WorkerError && error.code === "unreachable") {
-      service.markTerminated(session.sessionId, "worker unreachable");
+    if (error instanceof NavigatorError && error.code === "unreachable") {
+      service.markTerminated(session.sessionId, "navigator unreachable");
       return sendErr(ctx.conn, ctx.opId, "session_terminated");
     }
     return sendServiceError(ctx.conn, ctx.opId, error);
@@ -390,13 +391,13 @@ function buildMethods(
       if (!gate.ok) return gate.outcome;
       const target = urlHost(url);
       if (!target) return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "url" });
-      // Hub-side policy check BEFORE the worker ever sees the URL: https/443
+      // Hub-side policy check BEFORE the navigator ever sees the URL: https/443
       // only and the host inside the allowlist. No fallback to another mode.
       if (target.port !== 443 || !sessionHostAllowed(config, target.host)) {
         return sendErr(ctx.conn, ctx.opId, "not_allowed", { host: target.host });
       }
       try {
-        const result = await service.worker.navigate(sessionId, url);
+        const result = await service.navigator.navigate(sessionId, url);
         const finalHost = urlHost(result.url)?.host ?? target.host;
         service.recordNavigation(gate.session, finalHost);
         return sendOk(ctx.conn, ctx.opId, { url: result.url, title: result.title });
@@ -411,9 +412,9 @@ function buildMethods(
       const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
       if (!gate.ok) return gate.outcome;
       try {
-        const result = await service.worker.snapshot(params.value.sessionId);
+        const result = await service.navigator.snapshot(params.value.sessionId);
         service.touch(gate.session);
-        // The worker returns an aria snapshot (roles/names, never input
+        // The navigator returns an aria snapshot (roles/names, never input
         // values); password fields are masked by construction.
         return sendOk(ctx.conn, ctx.opId, { snapshot: result.snapshot });
       } catch (error) {
@@ -431,7 +432,7 @@ function buildMethods(
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
       try {
-        await service.worker.act(sessionId, { action, ref, text, key });
+        await service.navigator.act(sessionId, { action, ref, text, key });
         service.touch(gate.session);
         return sendOk(ctx.conn, ctx.opId, { ok: true });
       } catch (error) {
@@ -455,9 +456,9 @@ function buildMethods(
         });
       }
       try {
-        // Only the fields a fill needs cross to the worker — never the whole
+        // Only the fields a fill needs cross to the navigator — never the whole
         // secret — and the answer carries field names, never values.
-        const result = await service.worker.fillSecret(sessionId, {
+        const result = await service.navigator.fillSecret(sessionId, {
           username: resolution.values.username,
           password: resolution.values.password,
           ref,
@@ -476,7 +477,7 @@ function buildMethods(
       const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
       if (!gate.ok) return gate.outcome;
       try {
-        const result = await service.worker.screenshot(params.value.sessionId);
+        const result = await service.navigator.screenshot(params.value.sessionId);
         service.touch(gate.session);
         // The answer must fit the ops frame budget like any other result.
         const budget = Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES);
@@ -496,7 +497,7 @@ function buildMethods(
       const params = SessionParamsDto.validate(ctx.params);
       if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
       // Close also accepts terminated sessions: tearing down the local state
-      // must stay possible after a worker loss (the worker call is
+      // must stay possible after a navigator loss (the navigator call is
       // best-effort inside service.close).
       const session = service.getForCaller(
         params.value.sessionId,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test-only cert generation for the browser-worker e2e suite egress path.
+# Test-only cert generation for the browser e2e suite egress path.
 #
 # Running the script directly generates the shared PKI into the target dir
 # ($1, default ./e2e/.browser-state/certs), idempotently (existing files are kept):
