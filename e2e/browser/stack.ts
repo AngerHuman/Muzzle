@@ -124,8 +124,8 @@ export function prepFpgenModel(): void {
   fs.mkdirSync(fpgenDir, { recursive: true });
   if (!fs.existsSync(CAMOUCAT_ENTRY)) {
     throw new Error(
-      `camoucat entry not found at ${CAMOUCAT_ENTRY}; run "bun install --cwd server/browser-worker" first ` +
-        `or set CAMOUCAT_ENTRY`,
+      `camoucat entry not found at ${CAMOUCAT_ENTRY}; run "bun install" first ` +
+        `(the root workspace install covers @muzzle/browser-worker) or set CAMOUCAT_ENTRY`,
     );
   }
   const script = `

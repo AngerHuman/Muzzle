@@ -9,15 +9,18 @@ raw CDP/Playwright — only the whitelisted actions below.
   `camoucat` npm package (ESM) directly and runs under **Bun** — the same launcher
   the spike proved 15/15 under Bun 1.4.5 (`camoucat-ts` spike, branch
   `spike/browser-egress`).
-- **Isolated package**: this directory is deliberately **not** a workspace of the
-  root `package.json`. It has its own `package.json`/`bun.lock`/`node_modules` so
-  camoucat never enters the Hub dependency tree or the root `bun.lock`.
+- **Workspace package, isolated image**: this directory is a root workspace
+  (`@muzzle/browser-worker`), so the root `bun install` covers it and root
+  `bun run typecheck` includes it. Camoucat/Playwright do enter the root dev
+  install and `bun.lock`, but every Docker image installs with
+  `bun install --filter`, so they land **only** in the worker image — never in
+  the Hub (`server/Dockerfile`) or the e2e connector/target image.
 
 ## Proven versions
 
 | component                | version          | notes                                                                                                   |
 | ------------------------ | ---------------- | ------------------------------------------------------------------------------------------------------- |
-| Bun                      | 1.4.5            | `engines`: `>=1.4.5 <1.5.0`                                                                             |
+| Bun                      | 1.4.5            | repo engine pin (root `package.json`); worker image `oven/bun:1.4.5`                                    |
 | `camoucat` (npm)         | 0.5.12           | ESM-only release wrapper; re-exports `camoucore/camoucat`                                               |
 | `camoucore` (npm)        | 0.8.3            | exact pin inside camoucat 0.5.12; the actual launcher                                                   |
 | `playwright-core` (peer) | 1.62.0           | hard peer pin `<1.63` — 1.65.x fails with ERESOLVE                                                      |
@@ -171,9 +174,9 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
 
 ```bash
 # local (needs the camoucat browser cache + fpgen model on the host):
-cd server/browser-worker && bun install
+bun install                    # root install covers this workspace
 WORKER_CONTROL_TOKEN=dev-token bun src/main.ts
 
-# image (build context is the repo root):
+# image (build context is the repo root; filtered install of this workspace only):
 docker build -f server/browser-worker/Dockerfile .
 ```

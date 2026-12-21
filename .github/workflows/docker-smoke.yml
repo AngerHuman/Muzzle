@@ -13,7 +13,7 @@ jobs:
       # `docker build` alone is not enough: the runtime stage can be missing
       # source files (protocol package, seed fixtures) and still build green.
       - name: Build runtime image
-        run: docker build -t muzzle-smoke .
+        run: docker build -f server/Dockerfile -t muzzle-smoke .
 
       - name: Boot and probe /api/health
         run: |

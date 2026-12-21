@@ -20,14 +20,35 @@ RUN apt-get update \
 #
 # Build context is the REPO ROOT, so from the repo root:
 #   docker build -f server/browser-worker/Dockerfile .
-# The worker is deliberately NOT a workspace of the root package.json: it
-# installs its own isolated dependency tree so camoucat never enters the Hub
-# dependency tree or the root bun.lock.
+# The worker is a root workspace (@muzzle/browser-worker); this image installs
+# ONLY that workspace (plus its @muzzle/validator dependency) via a filtered
+# root install, so the Hub, web, connector and e2e trees stay out of it.
 
 WORKDIR /app
 
-COPY packages/validator ./packages/validator
-COPY server/browser-worker/package.json server/browser-worker/bun.lock server/browser-worker/tsconfig.json ./server/browser-worker/
+# All workspace manifests so Bun resolves the workspace graph; the filtered
+# install below links only @muzzle/browser-worker into the image.
+COPY package.json bun.lock ./
+COPY server/package.json ./server/
+COPY server/browser-worker/package.json ./server/browser-worker/
+COPY clients/basic/package.json ./clients/basic/
+COPY clients/execd/package.json ./clients/execd/
+COPY clients/egress-connector/package.json ./clients/egress-connector/
+COPY scripts/package.json ./scripts/
+COPY packages/protocol/package.json ./packages/protocol/
+COPY packages/validator/package.json ./packages/validator/
+COPY packages/wire/package.json ./packages/wire/
+COPY packages/tunnel/package.json ./packages/tunnel/
+COPY packages/egress/package.json ./packages/egress/
+COPY e2e/package.json ./e2e/
+COPY web/package.json ./web/
+
+# Filtered install: camoucat + playwright-core land ONLY in this image.
+RUN bun install --frozen-lockfile --production --filter @muzzle/browser-worker
+
+# Runtime sources: the worker and its one workspace dependency
+# (@muzzle/validator, exports ./src/index.ts).
+COPY packages/validator/src ./packages/validator/src
 COPY server/browser-worker/src ./server/browser-worker/src
 COPY server/browser-worker/docker-entrypoint.sh ./server/browser-worker/
 RUN chmod +x ./server/browser-worker/docker-entrypoint.sh
@@ -40,8 +61,6 @@ RUN chmod +x ./server/browser-worker/docker-entrypoint.sh
 #   -v ~/.cache/camoucat:/root/.cache/camoucat:ro
 #   -e CAMOUCAT_FPGEN_DATA=/models/fpgen -v /path/to/fpgen-model:/models/fpgen:ro
 # See server/browser-worker/README.md for the exact staging.
-
-RUN cd server/browser-worker && bun install --production --frozen-lockfile
 
 ENV NODE_ENV=production
 WORKDIR /app/server/browser-worker

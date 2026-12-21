@@ -112,12 +112,13 @@ jobs:
             type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' && steps.version.outputs.release == 'false' }}
             type=sha,enable=${{ steps.version.outputs.release == 'false' }}
 
-      # Multi-stage Dockerfile at the repo root: the web stage builds the
-      # console into web/dist, the runtime stage bundles it into the image.
+      # Multi-stage Hub Dockerfile (server/Dockerfile, build context = repo
+      # root): the web stage builds the console into web/dist, the runtime
+      # stage bundles it into the image with a filtered workspace install.
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
+          file: server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

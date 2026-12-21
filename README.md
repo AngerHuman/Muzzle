@@ -45,28 +45,30 @@ deliberately no Vite proxy. See [`web/README.md`](web/README.md).
 
 ## Repository map
 
-| Path                        | What it is                                                                                                                    |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `server/`                   | Bun HTTP + WS server, SQLite, exclave build/download/revoke                                                                   |
-| `server/browser-worker/`    | POC browser worker (Camoucat) — isolated package, NOT a workspace member; see [design](docs/design/browser-worker.md)         |
-| `clients/basic/`            | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                                      |
-| `clients/execd/`            | `muzzle-execd` — host root executor for the sudo gate (UDS, `SO_PEERCRED`, signed one-shot grants)                            |
-| `clients/egress-connector/` | `@muzzle/connector` — exclave-host egress connector for the browser-worker POC (per-session mTLS channels)                    |
-| `web/`                      | React SPA console (Vite dev server; production bundles served by the server)                                                  |
-| `packages/wire/`            | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                                    |
-| `packages/tunnel/`          | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts                   |
-| `packages/protocol/`        | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                                     |
-| `packages/validator/`       | `@muzzle/validator` — decorator DTO validation, compiled once per class                                                       |
-| `packages/egress/`          | `@muzzle/egress` — shared Hub gateway ↔ connector mux wire for the browser-worker POC                                         |
-| `scripts/`                  | external contract bench, the coverage-manifest gate and the execd smoke scripts                                               |
-| `e2e/`                      | compiled binary ↔ separate server process, the sudo root suite, and the browser-worker compose suite (not part of `bun test`) |
-| `version.txt`               | the one product version (Hub, console, exclaves) — see [versioning](docs/versioning.md)                                       |
+| Path                        | What it is                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `server/`                   | Bun HTTP + WS server, SQLite, exclave build/download/revoke; owns the Hub image (`server/Dockerfile`)                                 |
+| `server/browser-worker/`    | `@muzzle/browser-worker` — POC browser worker (Camoucat); own image via filtered install, see [design](docs/design/browser-worker.md) |
+| `clients/basic/`            | MCP exclave compiled to a single binary artifact (`bun build --compile`)                                                              |
+| `clients/execd/`            | `muzzle-execd` — host root executor for the sudo gate (UDS, `SO_PEERCRED`, signed one-shot grants)                                    |
+| `clients/egress-connector/` | `@muzzle/connector` — exclave-host egress connector for the browser-worker POC (per-session mTLS channels)                            |
+| `web/`                      | React SPA console (Vite dev server; production bundles served by the server)                                                          |
+| `packages/wire/`            | `@muzzle/wire` — v2 wire codec: frames, message registry, close-code table                                                            |
+| `packages/tunnel/`          | `@muzzle/tunnel` — transport kernel (framing, atomic write, keepalive, close) + `/exclave` and `/hub` hosts                           |
+| `packages/protocol/`        | `@muzzle/protocol` — shared vocabulary (enums, bounds, ops), admin contract, x509 helpers                                             |
+| `packages/validator/`       | `@muzzle/validator` — decorator DTO validation, compiled once per class                                                               |
+| `packages/egress/`          | `@muzzle/egress` — shared Hub gateway ↔ connector mux wire for the browser-worker POC                                                 |
+| `scripts/`                  | external contract bench, the coverage-manifest gate and the execd smoke scripts                                                       |
+| `e2e/`                      | compiled binary ↔ separate server process, the sudo root suite, and the browser-worker compose suite (not part of `bun test`)         |
+| `version.txt`               | the one product version (Hub, console, exclaves) — see [versioning](docs/versioning.md)                                               |
 
-Bun workspaces (12): `server`, `clients/basic`, `clients/execd`,
-`clients/egress-connector`, `scripts`, `e2e`, `web`, `packages/protocol`,
-`packages/tunnel`, `packages/wire`, `packages/validator`, `packages/egress`
-(`server/browser-worker` is deliberately not a workspace — it keeps camoucat
-out of the Hub dependency tree).
+Bun workspaces (13): `server`, `server/browser-worker`, `clients/basic`,
+`clients/execd`, `clients/egress-connector`, `scripts`, `e2e`, `web`,
+`packages/protocol`, `packages/tunnel`, `packages/wire`, `packages/validator`,
+`packages/egress`. Every Docker image installs with `bun install --filter`, so
+each image links only its own workspaces — camoucat/playwright (brought in by
+`server/browser-worker`) land only in the worker image, never in the Hub or
+e2e images.
 
 ## Commands
 
@@ -78,7 +80,7 @@ out of the Hub dependency tree).
 | `bun test`                                         | unit + integration suite                                                                                                                                                    |
 | `bun run test:e2e`                                 | compiled binaries ↔ real server; binary suite 15 s/test + 60 s setup, sudo suite 30 s/test + 90 s setup (root-gated; `MUZZLE_E2E_REQUIRE_ROOT=1` fails instead of skipping) |
 | `bun run test:e2e:browser`                         | browser-worker POC compose suite (Hub + worker + connector + login target; needs Docker + the host Camoucat cache) — see [design](docs/design/browser-worker.md)            |
-| `bun run typecheck`                                | all twelve workspaces                                                                                                                                                       |
+| `bun run typecheck`                                | all thirteen workspaces                                                                                                                                                     |
 | `bun run check`                                    | Biome                                                                                                                                                                       |
 | `bun run bench:server`                             | 30-check black-box contract bench + startup/latency/RSS metrics                                                                                                             |
 | `bun run pair`                                     | issue a one-time web console pairing code                                                                                                                                   |

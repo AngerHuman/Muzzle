@@ -1,6 +1,8 @@
 services:
   muzzle:
-    build: .
+    build:
+      context: .
+      dockerfile: server/Dockerfile
     ports:
       # Host ports are parameterized so a local dev Hub can keep 8081/8443
       # while the browser e2e suite uses 18081/18443.

@@ -1,3 +1,12 @@
+# Hub image: multi-stage build (web console + runtime). Build context is the
+# REPO ROOT (the build needs web/, packages/, clients/ and version.txt):
+#   docker build -f server/Dockerfile .
+#
+# Every stage copies ALL workspace package.json manifests so Bun can resolve
+# the workspace graph, then installs with --filter so the image links only the
+# workspaces it actually needs. Camoucat/Playwright (@muzzle/browser-worker),
+# the egress connector, e2e and scripts never enter this image.
+
 # ---- web console build ----------------------------------------------------
 # Bundle the SPA with `bun build`: the dev server (Vite) is a devDependency
 # and never enters the image; only its compiled output does.
@@ -7,6 +16,7 @@ WORKDIR /app
 
 COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
+COPY server/browser-worker/package.json ./server/browser-worker/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY clients/egress-connector/package.json clients/egress-connector/tsconfig.json ./clients/egress-connector/
@@ -19,8 +29,9 @@ COPY packages/egress/package.json packages/egress/tsconfig.json ./packages/egres
 COPY e2e/package.json ./e2e/
 COPY web/package.json web/tsconfig.json ./web/
 
-# Production deps suffice: react/react-dom are runtime deps of the workspace.
-RUN bun install --frozen-lockfile --production
+# Filtered install: only @muzzle/web (+ its workspace deps). Production deps
+# suffice: react/react-dom are runtime deps of the workspace.
+RUN bun install --frozen-lockfile --production --filter @muzzle/web
 
 # web/src imports @muzzle/protocol (workspace, exports ./src/index.ts).
 COPY packages/protocol ./packages/protocol
@@ -55,7 +66,10 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.base.json ./
 # The product version the server reads at startup (SSOT: the repo-root file).
 COPY version.txt ./version.txt
+# All workspace manifests (same set as the web stage) so Bun resolves the
+# workspace graph; the filtered install below links only the Hub runtime.
 COPY server/package.json server/tsconfig.json ./server/
+COPY server/browser-worker/package.json ./server/browser-worker/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
 COPY clients/egress-connector/package.json clients/egress-connector/tsconfig.json ./clients/egress-connector/
@@ -66,8 +80,15 @@ COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
 COPY packages/tunnel/package.json packages/tunnel/tsconfig.json ./packages/tunnel/
 COPY packages/egress/package.json packages/egress/tsconfig.json ./packages/egress/
 COPY e2e/package.json ./e2e/
+COPY web/package.json ./web/
 
-RUN bun install --frozen-lockfile --production
+# Filtered install: only what the Hub runtime needs — the server, the exclave
+# client tree (clients/basic, which the console compiles into artifacts at
+# runtime) and execd (whose tree the console builds for download tokens).
+# @muzzle/browser-worker (camoucat/playwright), the connector, e2e, scripts
+# and web are NOT installed.
+RUN bun install --frozen-lockfile --production \
+    --filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd
 
 COPY server/src ./server/src
 COPY server/fixtures ./server/fixtures

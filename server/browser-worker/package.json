@@ -1,21 +1,15 @@
 {
   "name": "@muzzle/browser-worker",
+  "license": "MIT",
   "private": true,
   "type": "module",
-  "engines": {
-    "bun": ">=1.4.5 <1.5.0"
-  },
   "scripts": {
     "start": "bun src/main.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@muzzle/validator": "file:../../packages/validator",
+    "@muzzle/validator": "workspace:*",
     "camoucat": "0.5.12",
     "playwright-core": "1.62.0"
-  },
-  "devDependencies": {
-    "@types/bun": "1.4.5",
-    "typescript": "^7.0.2"
   }
 }

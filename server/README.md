@@ -458,10 +458,16 @@ using `VITE_API_BASE` (from `MUZZLE_URL`).
 
 ## 12. Docker and deployment
 
-`Dockerfile` is a multi-stage build on `oven/bun:1.4.5`: the `web` stage builds
-the SPA into `web/dist`, and the runtime stage installs production deps and
-copies `server/src`, `clients/basic`, and
-`packages/{protocol,validator,wire,tunnel}`. Image env defaults:
+`server/Dockerfile` is a multi-stage build on `oven/bun:1.4.5` (build context =
+repo root): the `web` stage builds the SPA into `web/dist`, and the runtime
+stage installs production deps and copies `server/src`, `clients/basic`,
+`clients/execd`, and `packages/{protocol,validator,wire,tunnel,egress}`. Both
+stages copy all workspace manifests but install with
+`bun install --frozen-lockfile --production --filter …`, so the image links
+only the workspaces it needs (`@muzzle/web` in the web stage;
+`@muzzle/server`, `@muzzle/exclave`, `@muzzle/execd` at runtime) — camoucat/
+playwright (`@muzzle/browser-worker`), the connector, e2e and scripts never
+enter the Hub image. Image env defaults:
 `NODE_ENV=production`, `API_PORT=8081`, `MUZZLE_EXCLAVE_TCP_PORT=8443`,
 `MUZZLE_DB_PATH=/app/data/muzzle.db`,
 `MUZZLE_ARTIFACT_DIR=/app/data/artifacts`, `MUZZLE_STATIC_DIR=/app/web/dist`;
@@ -485,20 +491,20 @@ Expose HTTPS externally via a reverse proxy or by setting
 `server/browser-worker/Dockerfile`, internal `browser_net` only, no published
 ports, Camoucat cache + fpgen mounts, NET_ADMIN UDP-block entrypoint). A plain
 `docker compose up` never starts it and the browser feature stays disabled;
-enabling it needs the profile plus the `MUZZLE_BROWSER_*` env above. The Hub
-image itself never contains camoucat/playwright — the worker is a separate
-image with its own isolated dependency tree. See
+enabling it needs the profile plus the `MUZZLE_BROWSER_*` env above. The worker
+is the `@muzzle/browser-worker` workspace; its image installs only that
+workspace via a filtered root install, so the Hub image never contains
+camoucat/playwright. See
 [docs/design/browser-worker.md](../docs/design/browser-worker.md).
 
 ---
 
 ## 13. Tests and verification
 
-There are 12 workspaces, each with `typecheck`: `server`, `clients/basic`,
-`clients/execd`, `clients/egress-connector`, `scripts`, `e2e`, `web`, and
-`packages/{protocol,tunnel,wire,validator,egress}`. The POC browser worker
-(`server/browser-worker`) is deliberately not a workspace; typecheck it
-separately with `bun --cwd server/browser-worker typecheck`.
+There are 13 workspaces, each with `typecheck`: `server`,
+`server/browser-worker`, `clients/basic`, `clients/execd`,
+`clients/egress-connector`, `scripts`, `e2e`, `web`, and
+`packages/{protocol,tunnel,wire,validator,egress}`.
 
 ```bash
 bun test                # unit + integration (server/test + src/features/*/*.test.ts + client/execd)

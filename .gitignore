@@ -45,7 +45,5 @@ skills/
 secrets.json
 
 # POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm):
-# the browser e2e suite's runtime state (certs, leases, fpgen model) and the
-# worker's isolated install (not a root workspace member)
+# the browser e2e suite's runtime state (certs, leases, fpgen model, test Hub data)
 e2e/.browser-state/
-server/browser-worker/node_modules/

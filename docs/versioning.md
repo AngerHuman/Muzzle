@@ -94,7 +94,7 @@ the changelog by hand.
 - A `main` push publishes `main` + `sha-*` tags and never moves `latest`; only a
   release produces `X.Y.Z`, `X.Y` and `latest`.
 - `MUZZLE_VERSION` / `MUZZLE_COMMIT` arrive as Docker build args, become the
-  image's OCI labels (`LABEL …version/revision` in the `Dockerfile` for a plain
+  image's OCI labels (`LABEL …version/revision` in `server/Dockerfile` for a plain
   local build, the same keys from the workflow for a release) and reach
   `/api/health` as `version` / `commit` (`dev` outside an image).
 

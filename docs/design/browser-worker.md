@@ -41,12 +41,15 @@ worker (browser_net, internal, NO default route) ──CONNECT──► │
 ## Layout (real project structure)
 
 ```
-server/browser-worker/          isolated worker (NOT a root workspace member;
-                                own package.json + bun.lock so camoucat never
-                                enters the Hub dependency tree or root bun.lock)
+server/browser-worker/          @muzzle/browser-worker workspace package (root
+                                bun install covers it; its image installs ONLY
+                                this workspace via `bun install --filter`, so
+                                camoucat/playwright never enter the Hub image)
   Dockerfile                    oven/bun:1.4.5 + iptables + Firefox runtime libs
   docker-entrypoint.sh          UDP egress REJECT (verified), then exec
   src/{main,control-api,sessions,dto}.ts
+server/Dockerfile               the Hub image (multi-stage web + runtime build,
+                                context = repo root, filtered workspace installs)
 clients/egress-connector/       @muzzle/connector workspace package: the
                                 exclave-host connector (lease-directory poller,
                                 per-session mTLS channels)
@@ -83,11 +86,19 @@ read-only into the worker; override with `CAMOUCAT_CACHE_DIR`).
 ```bash
 cd <repo root>
 export PATH="$HOME/.bun/bin:$PATH"
-bun install --frozen-lockfile                  # repo workspaces
-bun install --cwd server/browser-worker         # isolated worker deps (camoucat@0.5.12, playwright-core@1.62.0)
+bun install --frozen-lockfile                  # all 13 workspaces, incl. the worker (camoucat@0.5.12, playwright-core@1.62.0)
 
 bun run test:e2e:browser                        # prep state, compose up --build, 38 checks, teardown
 ```
+
+Image dependency isolation: every Dockerfile copies all workspace manifests but
+installs with `bun install --frozen-lockfile --production --filter <workspace>`
+(Bun 1.4.5), so each image links only its own workspaces — camoucat/playwright
+land only in the worker image (`--filter @muzzle/browser-worker`), never in the
+Hub (`server/Dockerfile`: `--filter @muzzle/web` web stage;
+`--filter @muzzle/server --filter @muzzle/exclave --filter @muzzle/execd`
+runtime) or the e2e connector/target image (`--filter @muzzle/connector
+--filter @muzzle/e2e`).
 
 Notes:
 
