@@ -144,6 +144,54 @@ so the exact tiling the stage requires is intact), and a rate-limited
 That is what lets artifacts grow towards the 512 MiB `MAX_UPDATE_ARTIFACT_BYTES`
 cap — ~10k chunks — without protocol changes.
 
+### Audit logging
+
+A chunked download is one logical event, not thousands of log rows. One
+feature-owned **audit hook** (`server/src/features/exclaves/update-ops.ts`,
+registered under both method keys) is executed by the hub's shared op audit
+recorder (`server/src/features/hub/ports-v2.ts`) through the neutral
+`OpAuditPolicy` contract in `server/src/core/ops.ts` (`onOp(ctx, emit)` /
+`onTeardown(ctx, emit)`; a throw falls back to the ordinary row). The wire
+protocol is unchanged: no new methods, no attempt id on the wire.
+
+- **`update.fetch` writes two rows per download attempt**, both synthetic
+  (`op_id NULL`, method stays `update.fetch`): `start` on the first successful
+  chunk (`{ v: 1, event: "start", transferId, version, sha256, sizeBytes }`,
+  server-generated `transferId`) and `finish` on eof, terminal error, session
+  close/supersede/evict/shutdown, idle timeout, offset=0 reset or artifact
+  change (`{ v: 1, event: "finish", transferId, status: "served" |
+  "interrupted" | "failed", reason, bytesServed }`). Row status is `ok` only
+  for `served`, else `err` with `error_code = reason`. `served` means the Hub
+  returned the eof response — not that the exclave received, verified or
+  installed the binary; `bytesServed` sums bytes the Hub returned (may exceed
+  `sizeBytes` on retries; not coverage). Later chunks write no rows; errors
+  before the first chunk keep the ordinary error row. Every download starts at
+  offset 0, so only an offset-0 chunk may open a new attempt — a late chunk of
+  a finished attempt (offset > 0) is suppressed, and a chunk completing after
+  its session ended opens nothing (tombstone).
+- **Idle timeout**: no chunk for `UPDATE_FETCH_IDLE_TIMEOUT_MS` (60 s,
+  injectable) finishes the attempt as `interrupted` / `idle_timeout`. One timer
+  per attempt, armed at start; chunks move the deadline without touching the
+  timer, and an early-firing timer re-arms for the remaining interval (stale
+  callbacks cannot finish a rescheduled attempt). A `rate_limited` answer
+  during an active attempt is suppressed and moves the deadline to
+  `max(old, now + retryAfterMs)` — backoff respected, never accumulated.
+  State is in-memory, one active transfer per session, correlated by
+  `(exclaveId, sessionId)` plus the artifact sha256 (legacy artifacts use a
+  path/size snapshot). A Hub restart loses it: the next download starts a new
+  attempt with a new `transferId`; no finish is synthesized for the orphaned
+  start. Graceful shutdown best-effort closes active attempts before the
+  database and admin bus close.
+- **`update.check` keeps ordinary rows** (op id set, raw params) but suppresses
+  a repeated identical successful manifest via a local in-memory map
+  (fingerprint = `[version, sha256, sizeBytes, allowDowngrade]`, `null` for a
+  null manifest). Every error is logged and resets the fingerprint, so the
+  first success after recovery is logged again.
+- **One-time purge**: `openDatabase` (`server/src/core/db.ts`) deletes the
+  legacy per-chunk `update.fetch` rows once per database, atomically with its
+  `schema_meta` marker and only for the legacy row shape (`op_id IS NOT NULL`,
+  which new synthetic rows never have), logging the deleted count.
+
 ### Why not a separate mTLS HTTPS endpoint
 
 A second listener would need its own port, its own TLS configuration and a way
@@ -360,7 +408,18 @@ moving.
   details are unusable); other error codes stay plain `Error`s.
 - `server/src/features/exclaves/update-ops.test.ts` — the isolated
   `update.fetch` window: chunk ops never spend the shared budget, `update.check`
-  still does, and the window is per exclave.
+  still does, and the window is per exclave; plus the audit hook: two rows per
+  attempt (multi-chunk, single-chunk eof, offset=0 reset, artifact change,
+  legacy artifacts), `rate_limited` suppression and clamped backoff, terminal
+  vs pre-first-chunk errors, idle timeout (early-fire re-arm, stale callbacks,
+  late chunks after finish), teardown idempotence with tombstoned late chunks,
+  restart behavior, and the `update.check` dedupe.
+- `server/src/features/hub/ports-v2.test.ts` — the shared audit recorder:
+  hook rows replace the ordinary row, zero rows suppress, a throwing hook
+  falls back, and close/supersede/evict/shutdown each notify exactly once.
+- `server/test/update.test.ts` — the audit logging end to end over the real
+  tunnel: two rows per multi-chunk download, `update.check` suppression, and
+  the session-close finish.
 - `clients/basic/src/update/activation.test.ts` — the marker, the crash-loop
   counter, `.prev` restoration, the exec call and the inherited environment, plus
   `runActivation`'s orderings: a call during the drain postpones the attempt; a
@@ -377,7 +436,9 @@ moving.
   tunnel, revoked refusal, dual fingerprint (promotion, grace, expiry), the admin
   routes and the rollback consent.
 - `server/test/db-migration.test.ts` — the self-update columns land on an older
-  database, idempotently.
+  database, idempotently; the one-time purge of legacy per-chunk `update.fetch`
+  rows deletes exactly those rows and never touches new synthetic rows on a
+  later startup.
 - `web/src/pages/ExclavesPage.test.tsx`,
   `web/src/components/ExclaveDetailDialog.test.tsx` — the three badges, the
   fleet button, the per-exclave button and the rollback confirmation.

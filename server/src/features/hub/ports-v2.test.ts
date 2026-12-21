@@ -25,6 +25,7 @@ import { MESSAGE_TYPE } from "@muzzle/tunnel";
 import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
+import type { OpAuditPolicy, OpAuditTeardownContext, OpOutcome } from "../../core/ops";
 import { composeExclaveOps } from "../../core/ops";
 import { PRODUCT_VERSION } from "../../core/version";
 import { Auth } from "../auth";
@@ -1011,5 +1012,247 @@ describe("connection.ping", () => {
     expect(synced).not.toBeNull();
     await Bun.sleep(120);
     expect(rig.hub.getPresence("ex_1").lastSeenAt).toBe(synced);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OpAuditRecorder: shared recording + feature-owned audit policies
+// ---------------------------------------------------------------------------
+
+describe("op audit recorder", () => {
+  /** Admits a tunnel through the notify port so the slot/session exist. */
+  function admittedTunnel(rig: Rig, exclaveId: string): FakeTunnel {
+    seedExclave(rig.db, exclaveId, FP_A);
+    const tunnel = new FakeTunnel();
+    rig.ports.notifyPort.onAdmitted?.(exclaveId, tunnel, makeReady(), makePeer());
+    return tunnel;
+  }
+
+  /** An ops handler whose single method carries a caller-supplied audit policy. */
+  function policyOps(
+    policy: OpAuditPolicy,
+    outcome: OpOutcome = { status: "ok", errorCode: null },
+  ): ExclaveOpsHandler {
+    return {
+      describe: () => ({
+        capabilities: ["test.op"],
+        limits: {
+          maxOpFrameBytes: 131_072,
+          maxConcurrentOps: 4,
+          opsPerWindow: 20,
+          windowMs: 10_000,
+          sessionStaleMs: 60_000,
+        },
+        auditPolicies: { "test.op": policy },
+      }),
+      handle: async (conn, payload) => {
+        conn.send({ type: "ok", opId: payload.opId, result: { handled: true } });
+        return outcome;
+      },
+    };
+  }
+
+  interface FullOpLogRow {
+    op_id: number | null;
+    session_id: string | null;
+    method: string | null;
+    params: string | null;
+    status: string;
+    error_code: string | null;
+    duration_ms: number;
+  }
+
+  function fullRows(db: Database): FullOpLogRow[] {
+    return db
+      .query(
+        "SELECT op_id, session_id, method, params, status, error_code, duration_ms FROM ops_log ORDER BY id",
+      )
+      .all() as FullOpLogRow[];
+  }
+
+  const startRow = {
+    opId: null,
+    params: { v: 1, event: "start" },
+    status: "ok",
+    errorCode: null,
+    durationMs: 0,
+  } as const;
+
+  test("a policy's rows replace the ordinary row and are broadcast", async () => {
+    const policy: OpAuditPolicy = { onOp: () => [startRow] };
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const channel = new FakeAdminChannel();
+    rig.hub.subscribe(channel);
+    rig.hub.request(channel, { type: "logs.watch" });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", { a: 1 }));
+
+    const rows = fullRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ op_id: null, method: "test.op", status: "ok" });
+    expect(JSON.parse(rows[0]?.params ?? "null")).toEqual({ v: 1, event: "start" });
+    expect(rows[0]?.session_id).not.toBeNull();
+
+    const events = channel.ofType("logs.entry");
+    expect(events).toHaveLength(1);
+    // The wire result is unaffected by the policy.
+    expect(tunnel.results()).toHaveLength(1);
+  });
+
+  test("zero rows from a policy suppress the audit row entirely", async () => {
+    const policy: OpAuditPolicy = { onOp: () => [] };
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const channel = new FakeAdminChannel();
+    rig.hub.subscribe(channel);
+    rig.hub.request(channel, { type: "logs.watch" });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", {}));
+
+    expect(fullRows(rig.db)).toHaveLength(0);
+    expect(channel.ofType("logs.entry")).toHaveLength(0);
+    expect(tunnel.results()).toHaveLength(1);
+  });
+
+  test("a throwing policy falls back to the ordinary row and never breaks the op", async () => {
+    const policy: OpAuditPolicy = {
+      onOp: () => {
+        throw new Error("boom");
+      },
+    };
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", { a: 1 }));
+
+    const rows = fullRows(rig.db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      op_id: 1,
+      method: "test.op",
+      status: "ok",
+      error_code: null,
+    });
+    expect(JSON.parse(rows[0]?.params ?? "null")).toEqual({ a: 1 });
+    expect(tunnel.results()).toHaveLength(1);
+  });
+
+  /** A hook that returns a start row per op and emits a finish row on teardown. */
+  function teardownPolicy(): { policy: OpAuditPolicy; teardowns: OpAuditTeardownContext[] } {
+    const teardowns: OpAuditTeardownContext[] = [];
+    const policy: OpAuditPolicy = {
+      onOp: () => [startRow],
+      onTeardown: (ctx, emit) => {
+        teardowns.push(ctx);
+        emit("test.op", {
+          opId: null,
+          params: { v: 1, event: "finish" },
+          status: "err",
+          errorCode: ctx.reason,
+          durationMs: 5,
+        });
+      },
+    };
+    return { policy, teardowns };
+  }
+
+  test("session close notifies the policy once; a duplicate close adds nothing", async () => {
+    const { policy, teardowns } = teardownPolicy();
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", {}));
+    expect(fullRows(rig.db)).toHaveLength(1);
+
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
+      code: 1000,
+      reason: "exclave_closed",
+      initiatedBy: "peer",
+    });
+
+    expect(teardowns).toHaveLength(1);
+    expect(teardowns[0]).toMatchObject({ exclaveId: "ex_1", reason: "exclave_closed" });
+    expect(typeof teardowns[0]?.sessionId).toBe("string");
+    const rows = fullRows(rig.db);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({
+      op_id: null,
+      status: "err",
+      error_code: "exclave_closed",
+    });
+    expect(rows[1]?.session_id).toBe(rows[0]?.session_id);
+
+    // A duplicate close is a no-op, not a double finish.
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
+      code: 1000,
+      reason: "exclave_closed",
+      initiatedBy: "peer",
+    });
+    expect(teardowns).toHaveLength(1);
+    expect(fullRows(rig.db)).toHaveLength(2);
+  });
+
+  test("supersede notifies once; the displaced tunnel's late close does not double-fire", async () => {
+    const { policy, teardowns } = teardownPolicy();
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", {}));
+
+    // A stale slot is displaced by the newcomer.
+    rig.hub.ageConnectionsForTest(rig.config.sessionStaleMs + 1_000);
+    tunnel.lastActivityAt = Date.now() - rig.config.sessionStaleMs - 1_000;
+    rig.ports.notifyPort.onAdmitted?.("ex_1", new FakeTunnel(), makeReady(), makePeer("10.0.0.2"));
+
+    expect(teardowns).toHaveLength(1);
+    expect(teardowns[0]?.reason).toBe("superseded");
+    expect(fullRows(rig.db)).toHaveLength(2);
+
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
+      code: 4410,
+      reason: "superseded",
+      initiatedBy: "local",
+    });
+    expect(teardowns).toHaveLength(1);
+    expect(fullRows(rig.db)).toHaveLength(2);
+  });
+
+  test("evict notifies once; the kicked tunnel's late close does not double-fire", async () => {
+    const { policy, teardowns } = teardownPolicy();
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", {}));
+
+    rig.hub.evictExclave("ex_1");
+    expect(teardowns).toHaveLength(1);
+    expect(teardowns[0]?.reason).toBe("revoked");
+    expect(fullRows(rig.db)).toHaveLength(2);
+
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
+      code: 4403,
+      reason: "revoked",
+      initiatedBy: "local",
+    });
+    expect(teardowns).toHaveLength(1);
+    expect(fullRows(rig.db)).toHaveLength(2);
+  });
+
+  test("graceful shutdown persists finish rows before the admin bus closes", async () => {
+    const { policy, teardowns } = teardownPolicy();
+    const rig = makeRig({}, { ops: policyOps(policy) });
+    const channel = new FakeAdminChannel();
+    rig.hub.subscribe(channel);
+    rig.hub.request(channel, { type: "logs.watch" });
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", {}));
+
+    rig.hub.shutdown();
+
+    expect(teardowns).toHaveLength(1);
+    expect(teardowns[0]?.reason).toBe("server_shutdown");
+    const rows = fullRows(rig.db);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ op_id: null, error_code: "server_shutdown" });
+    // Both rows were broadcast while the bus was still open.
+    expect(channel.ofType("logs.entry")).toHaveLength(2);
   });
 });

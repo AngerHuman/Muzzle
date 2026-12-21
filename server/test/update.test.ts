@@ -20,6 +20,7 @@ import {
   sendOp,
   trackConnection,
   useTestServer,
+  waitFor,
 } from "./helpers";
 
 /**
@@ -435,5 +436,153 @@ describe("deleting an exclave with a release on disk", () => {
 
     expect(existsSync(superseding)).toBe(false);
     expect(existsSync(installed ?? "")).toBe(false);
+  });
+});
+
+describe("update audit logging", () => {
+  interface AuditRow {
+    op_id: number | null;
+    params: string | null;
+    status: string;
+    error_code: string | null;
+    duration_ms: number;
+  }
+
+  function auditRows(exclaveId: string, method: string): AuditRow[] {
+    return ctx.instance.db
+      .query(
+        `SELECT op_id, params, status, error_code, duration_ms FROM ops_log
+         WHERE exclave_id = ? AND method = ? ORDER BY id`,
+      )
+      .all(exclaveId, method) as AuditRow[];
+  }
+
+  /** Seeds a multi-chunk artifact on a freshly built exclave. */
+  async function seedBigArtifact(
+    chunks = 3,
+  ): Promise<{ built: Awaited<ReturnType<typeof ctx.buildMockExclave>>; size: number }> {
+    const built = await ctx.buildMockExclave();
+    const row = getExclaveRow(ctx.instance.db, built.exclave.id);
+    if (!row?.artifact_path) throw new Error("mock artifact missing");
+    const size = MAX_UPDATE_CHUNK_BYTES * (chunks - 1) + 4096;
+    const bytes = new Uint8Array(size);
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = index % 251;
+    const path = join(ctx.instance.config.artifactDir, `update-audit-${built.exclave.id}.bin`);
+    mkdirSync(ctx.instance.config.artifactDir, { recursive: true });
+    writeFileSync(path, bytes);
+    writeArtifactRelease(ctx.instance.db, built.exclave.id, {
+      path,
+      version: PRODUCT_VERSION,
+      sha256: sha256(bytes),
+      sizeBytes: size,
+      certFingerprint: row.cert_fingerprint ?? "",
+    });
+    return { built, size };
+  }
+
+  test("a multi-chunk download writes exactly two rows: start + finish", async () => {
+    const { built, size } = await seedBigArtifact();
+    const { connection } = await openExclave(ctx, built.credentials);
+
+    let offset = 0;
+    for (let opId = 1; ; opId += 1) {
+      const chunk = await fetchChunk(connection, opId, offset, MAX_UPDATE_CHUNK_BYTES);
+      offset += Buffer.from(chunk.dataBase64, "base64").byteLength;
+      if (chunk.eof) break;
+    }
+
+    const rows = auditRows(built.exclave.id, "update.fetch");
+    expect(rows).toHaveLength(2);
+    const [start, finish] = rows;
+    expect(start?.op_id).toBeNull();
+    expect(start?.status).toBe("ok");
+    expect(start?.error_code).toBeNull();
+    const startParams = JSON.parse(start?.params ?? "{}") as Record<string, unknown>;
+    expect(startParams).toMatchObject({
+      v: 1,
+      event: "start",
+      version: PRODUCT_VERSION,
+      sizeBytes: size,
+    });
+    expect(typeof startParams.transferId).toBe("string");
+
+    expect(finish?.op_id).toBeNull();
+    expect(finish?.status).toBe("ok");
+    const finishParams = JSON.parse(finish?.params ?? "{}") as Record<string, unknown>;
+    expect(finishParams).toMatchObject({
+      v: 1,
+      event: "finish",
+      transferId: startParams.transferId,
+      status: "served",
+      reason: "eof",
+      bytesServed: size,
+    });
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("a repeated identical update.check is suppressed; a changed manifest is logged", async () => {
+    const { built } = await seedBigArtifact(1);
+    const { connection } = await openExclave(ctx, built.credentials);
+
+    await checkManifest(connection, 1);
+    await checkManifest(connection, 2);
+    await checkManifest(connection, 3);
+
+    // First success logged; the two identical repeats suppressed.
+    let rows = auditRows(built.exclave.id, "update.check");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.op_id).toBe(1);
+
+    // A changed manifest is a new fingerprint and is logged.
+    const row = getExclaveRow(ctx.instance.db, built.exclave.id);
+    if (!row?.artifact_path) throw new Error("mock artifact missing");
+    writeArtifactRelease(ctx.instance.db, built.exclave.id, {
+      path: row.artifact_path,
+      version: "0.0.0-next",
+      sha256: row.artifact_sha256 ?? "",
+      sizeBytes: row.artifact_size,
+      certFingerprint: row.cert_fingerprint ?? "",
+    });
+    await checkManifest(connection, 4);
+    rows = auditRows(built.exclave.id, "update.check");
+    expect(rows).toHaveLength(2);
+    expect(rows[1]?.op_id).toBe(4);
+
+    connection.close();
+    await connection.closed;
+  });
+
+  test("closing the session mid-download finishes the attempt exactly once", async () => {
+    const { built } = await seedBigArtifact();
+    const { connection } = await openExclave(ctx, built.credentials);
+
+    // One chunk only — the download is still active when the session ends.
+    const chunk = await fetchChunk(connection, 1, 0, MAX_UPDATE_CHUNK_BYTES);
+    expect(chunk.eof).toBe(false);
+    const served = Buffer.from(chunk.dataBase64, "base64").byteLength;
+
+    connection.close();
+    await connection.closed;
+
+    // The server-side close lands asynchronously; poll for the finish row.
+    await waitFor(() => auditRows(built.exclave.id, "update.fetch").length === 2);
+    const rows = auditRows(built.exclave.id, "update.fetch");
+    expect(rows).toHaveLength(2);
+    const finish = rows[1];
+    expect(finish?.op_id).toBeNull();
+    expect(finish?.status).toBe("err");
+    expect(finish?.error_code).toBe("exclave_closed");
+    const finishParams = JSON.parse(finish?.params ?? "{}") as Record<string, unknown>;
+    expect(finishParams).toMatchObject({
+      v: 1,
+      event: "finish",
+      status: "interrupted",
+      reason: "exclave_closed",
+      bytesServed: served,
+    });
+    const startParams = JSON.parse(rows[0]?.params ?? "{}") as Record<string, unknown>;
+    expect(finishParams.transferId).toBe(startParams.transferId);
   });
 });

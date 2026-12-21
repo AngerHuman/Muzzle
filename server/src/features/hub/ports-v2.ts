@@ -12,9 +12,10 @@
  *   `resolvePeer` never answers `{ ok: true, exclaveId: null }`.
  * - The domain is reused as-is: `notifyPort.onAdmitted` calls `hub.admit()`,
  *   which creates the session row, installs the slot and broadcasts
- *   `exclave.connected`. Ops go through `deps.ops.handle()` with an audit
- *   line recorded here in `opsPort.onOp`/`onEphemeralOp` — the single place
- *   for live ops recording.
+ *   `exclave.connected`. Ops go through `deps.ops.handle()` with the audit
+ *   row recorded by the shared `OpAuditRecorder` below — the single place
+ *   for live ops recording, delegating to feature-owned audit policies when
+ *   the composed descriptor declares one for the method.
  * - Enroll/drain ports stay unwired: the kernel-plane traffic has no domain
  *   counterpart yet. The event-ack port IS wired: an `EventAck` refreshes
  *   the live connection's liveness and reaches `deps.onEventAck`.
@@ -37,7 +38,15 @@ import { ErrorMessage, OP_FRAME_MAX_BYTES, OpResult, Ready, Welcome } from "@muz
 import type { ServerConfig } from "../../core/config";
 import type { AppContext } from "../../core/context";
 import { appContext, newRequestId } from "../../core/context";
-import type { OpOutcome } from "../../core/ops";
+import type {
+  ExclaveOpsDescriptor,
+  OpAuditContext,
+  OpAuditEmit,
+  OpAuditPolicy,
+  OpAuditRow,
+  OpOutcome,
+} from "../../core/ops";
+import { ordinaryAuditRow } from "../../core/ops";
 import type { Auth } from "../auth";
 import {
   getExclaveRecord,
@@ -236,8 +245,129 @@ class TunnelExclaveConnection implements ExclaveConnection {
   }
 }
 
+/**
+ * The single place every op audit row is inserted and broadcast — shared by
+ * `onOp` and `onEphemeralOp` and by feature-owned audit hooks, which the
+ * recorder delegates to when the composed descriptor declares one for the
+ * op's method. Neutral: it names no feature methods. A hook replaces the
+ * ordinary row with the rows its `onOp` returns (zero suppresses); a throw
+ * falls back to the ordinary row and never breaks the op response. Rows a
+ * hook emits outside an op call (timers, teardown) go through the same path
+ * via the `emit` handed to every hook call.
+ */
+class OpAuditRecorder {
+  private readonly policies: Readonly<Record<string, OpAuditPolicy>>;
+
+  constructor(
+    private readonly db: Database,
+    private readonly hub: Hub,
+    descriptor: ExclaveOpsDescriptor,
+  ) {
+    this.policies = descriptor.auditPolicies ?? {};
+  }
+
+  /** The one insert + broadcast every audit row goes through; never throws. */
+  private insert(entry: {
+    ts: string;
+    exclaveId: string;
+    sessionId: string | null;
+    method: string;
+    row: OpAuditRow;
+    sourceId?: string | null;
+  }): void {
+    try {
+      const record = insertOpLog(this.db, {
+        ts: entry.ts,
+        exclaveId: entry.exclaveId,
+        sessionId: entry.sessionId,
+        opId: entry.row.opId,
+        method: entry.method,
+        params: entry.row.params,
+        status: entry.row.status,
+        errorCode: entry.row.errorCode,
+        durationMs: entry.row.durationMs,
+        sourceId: entry.sourceId ?? null,
+      });
+      this.hub.broadcastLogEntry(record);
+    } catch (error) {
+      console.warn("[ops-log] failed to record op:", (error as Error).message);
+    }
+  }
+
+  /**
+   * Records one settled op. Methods with no hook record exactly as before; a
+   * method with a hook records the rows the hook returns instead.
+   */
+  recordOp(ctx: OpAuditContext, ts: string): void {
+    const policy = this.policies[ctx.method];
+    let rows: OpAuditRow[];
+    if (policy === undefined) {
+      rows = [ordinaryAuditRow(ctx)];
+    } else {
+      // Rows the hook emits later (its timers) land in this op's session.
+      const emit: OpAuditEmit = (method, row) =>
+        this.insert({
+          ts: new Date().toISOString(),
+          exclaveId: ctx.exclaveId,
+          sessionId: ctx.sessionId,
+          method,
+          row,
+          sourceId: ctx.outcome.sourceId,
+        });
+      try {
+        rows = policy.onOp(ctx, emit);
+      } catch (error) {
+        console.warn(
+          `[ops-log] audit hook for ${ctx.method} threw; recording the ordinary row:`,
+          (error as Error).message,
+        );
+        rows = [ordinaryAuditRow(ctx)];
+      }
+    }
+    for (const row of rows) {
+      this.insert({
+        ts,
+        exclaveId: ctx.exclaveId,
+        sessionId: ctx.sessionId,
+        method: ctx.method,
+        row,
+        sourceId: ctx.outcome.sourceId,
+      });
+    }
+  }
+
+  /**
+   * Session-end notification (close, supersede, evict, shutdown). One hook
+   * object may be registered under several method keys; each distinct hook is
+   * notified once. A throwing hook never breaks teardown.
+   */
+  notifySessionEnd(exclaveId: string, sessionId: string | null, reason: string): void {
+    const emit: OpAuditEmit = (method, row) =>
+      this.insert({ ts: new Date().toISOString(), exclaveId, sessionId, method, row });
+    const seen = new Set<OpAuditPolicy>();
+    for (const policy of Object.values(this.policies)) {
+      if (policy.onTeardown === undefined || seen.has(policy)) continue;
+      seen.add(policy);
+      try {
+        policy.onTeardown({ exclaveId, sessionId, reason }, emit);
+      } catch (error) {
+        console.warn("[ops-log] audit hook threw on session end:", (error as Error).message);
+      }
+    }
+  }
+}
+
 export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   const { config, db, hub, ops } = deps;
+
+  // The shared audit recorder: one insert + broadcast path for every op row,
+  // delegating to feature-owned hooks the composed descriptor declares.
+  const recorder = new OpAuditRecorder(db, hub, ops.describe());
+  // Feature-owned hooks learn about session ends through the hub's common
+  // teardown paths (close, supersede, evict, shutdown) — exactly once each.
+  hub.setSessionEndHandler((exclaveId, sessionId, reason) => {
+    recorder.notifySessionEnd(exclaveId, sessionId, reason);
+  });
 
   // The welcome must not advertise more than the wire carries: `Op`'s body
   // cap is a codec constant (`OP_FRAME_MAX_BYTES`); an operator-raised
@@ -486,34 +616,27 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
         // holds no slot.
         hub.heartbeat(connection);
 
-        const record = (outcome: OpOutcome): void => {
-          try {
-            const entry = insertOpLog(db, {
-              ts,
-              exclaveId,
-              sessionId: connection.sessionId,
-              opId: op.opId,
-              method: op.method,
-              params: op.params,
-              status: outcome.status,
-              errorCode: outcome.errorCode,
-              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-              sourceId: outcome.sourceId ?? null,
-            });
-            hub.broadcastLogEntry(entry);
-          } catch (error) {
-            console.warn("[ops-log] failed to record op:", (error as Error).message);
-          }
-        };
-
+        let outcome: OpOutcome;
         try {
-          record(await ops.handle(connection, payload));
+          outcome = await ops.handle(connection, payload);
         } catch {
           // The handler crashed before any response went out: consume the
           // timing entry the result/error responses would have consumed.
           connection.noteOpAbort(op.opId);
-          record({ status: "err", errorCode: "server_error" });
+          outcome = { status: "err", errorCode: "server_error" };
         }
+        recorder.recordOp(
+          {
+            exclaveId,
+            sessionId: connection.sessionId,
+            method: op.method,
+            opId: op.opId,
+            params: op.params,
+            outcome,
+            startedAt,
+          },
+          ts,
+        );
       });
     },
 
@@ -549,28 +672,9 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
       };
 
       await appContext.run(connection.identity.ctx, async () => {
-        const record = (outcome: OpOutcome): void => {
-          try {
-            const entry = insertOpLog(db, {
-              ts,
-              exclaveId,
-              sessionId: null,
-              opId: op.opId,
-              method: op.method,
-              params: op.params,
-              status: outcome.status,
-              errorCode: outcome.errorCode,
-              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-              sourceId: outcome.sourceId ?? null,
-            });
-            hub.broadcastLogEntry(entry);
-          } catch (error) {
-            console.warn("[ops-log] failed to record op:", (error as Error).message);
-          }
-        };
-
+        let outcome: OpOutcome;
         try {
-          record(await ops.handle(connection, payload));
+          outcome = await ops.handle(connection, payload);
         } catch {
           connection.noteOpAbort(op.opId);
           // The peer is blocked on this one answer: answer the crash with a
@@ -581,8 +685,20 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
             code: "server_error",
             message: "Internal server error.",
           });
-          record({ status: "err", errorCode: "server_error" });
+          outcome = { status: "err", errorCode: "server_error" };
         }
+        recorder.recordOp(
+          {
+            exclaveId,
+            sessionId: null,
+            method: op.method,
+            opId: op.opId,
+            params: op.params,
+            outcome,
+            startedAt,
+          },
+          ts,
+        );
       });
     },
     // onDrainAck intentionally absent: no domain counterpart yet.

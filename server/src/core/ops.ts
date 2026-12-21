@@ -57,10 +57,17 @@ export interface ExclaveOpsDescriptor {
   /**
    * Methods that run on their own per-(exclave, method) sliding window instead
    * of the shared `limits.opsPerWindow` budget — for high-volume methods whose
-   * op count is not a tool-call count (e.g. `update.fetch` chunks). Absent
+   * op count is not a tool-call count (e.g. a chunked file transfer). Absent
    * means every method spends the shared window.
    */
   methodRateLimits?: Record<string, MethodRateLimit>;
+  /**
+   * Feature-owned audit hooks keyed by method. The hub's recorder delegates a
+   * method's audit row to its hook when one is declared (the hook may replace
+   * the ordinary row with zero, one or more rows); methods without a hook
+   * record exactly as before. Neutral: no feature method names here.
+   */
+  auditPolicies?: Record<string, OpAuditPolicy>;
 }
 
 /** Outcome of dispatching one `op` frame, used for audit logging. */
@@ -69,6 +76,92 @@ export interface OpOutcome {
   errorCode: string | null;
   /** Set when the op touched an external source; absent for local ops. */
   sourceId?: string;
+  /**
+   * Sanitized observation a feature handler attaches for its audit hook
+   * (e.g. manifest or chunk metadata). Never raw payloads, secrets or
+   * response data.
+   */
+  audit?: unknown;
+  /** Milliseconds until a rate-limited caller may retry, set by the rate gate. */
+  retryAfterMs?: number;
+}
+
+/**
+ * One audit row a hook asks the recorder to persist and broadcast. Synthetic
+ * rows (`opId` null) carry a versioned audit payload in `params`; ordinary
+ * rows carry the raw request params exactly as the wire sent them.
+ */
+export interface OpAuditRow {
+  readonly opId: number | null;
+  readonly params: unknown;
+  readonly status: OpLogStatus;
+  readonly errorCode: string | null;
+  readonly durationMs: number;
+}
+
+/** Everything a hook sees about one settled op. */
+export interface OpAuditContext {
+  readonly exclaveId: string;
+  readonly sessionId: string | null;
+  readonly method: string;
+  readonly opId: number | null;
+  /** The raw request params, exactly as the wire carried them. */
+  readonly params: unknown;
+  readonly outcome: OpOutcome;
+  /** Monotonic op start (`performance.now()`), for duration math. */
+  readonly startedAt: number;
+}
+
+/** Session-end notification: close, supersede, evict or shutdown. */
+export interface OpAuditTeardownContext {
+  readonly exclaveId: string;
+  readonly sessionId: string | null;
+  /** The hub's close reason; hooks map it onto their own vocabulary. */
+  readonly reason: string;
+}
+
+/**
+ * Records one audit row outside the rows an op call returns (idle timers,
+ * teardown finishes), through the recorder's shared insert+broadcast path.
+ * `method` is feature-owned knowledge. Never throws.
+ */
+export type OpAuditEmit = (method: string, row: OpAuditRow) => void;
+
+/**
+ * A feature-owned audit hook, declared through
+ * `ExclaveOpsDescriptor.auditPolicies`. The recorder calls `onOp` instead of
+ * writing the ordinary audit row and catches any throw, falling back to the
+ * ordinary row — a hook can never break or delay the op response. Neutral: no
+ * feature method names here; all feature behavior (payload shapes, correlation
+ * keys, timers) lives in the declaring feature. One hook object may be
+ * registered under several method keys; its `onTeardown` is notified once.
+ */
+export interface OpAuditPolicy {
+  /**
+   * Called after the op settled, INSTEAD of the ordinary audit row. Returns
+   * the rows to record (empty suppresses); they share the op's
+   * exclaveId/sessionId/method, synthetic rows use `opId` null and a
+   * versioned payload. `emit` records rows produced outside this call
+   * (timers) through the same insert+broadcast path.
+   */
+  onOp(ctx: OpAuditContext, emit: OpAuditEmit): OpAuditRow[];
+  /**
+   * Session-end notification (close, supersede, evict, shutdown). Closes the
+   * hook's in-memory state for the session and emits finish rows through
+   * `emit`. Must be idempotent.
+   */
+  onTeardown?(ctx: OpAuditTeardownContext, emit: OpAuditEmit): void;
+}
+
+/** The ordinary audit row for a settled op: opId set, raw request params. */
+export function ordinaryAuditRow(ctx: OpAuditContext): OpAuditRow {
+  return {
+    opId: ctx.opId,
+    params: ctx.params,
+    status: ctx.outcome.status,
+    errorCode: ctx.outcome.errorCode,
+    durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
+  };
 }
 
 /**
@@ -149,7 +242,17 @@ function sendComposeErr(
   details?: Record<string, unknown>,
 ): OpOutcome {
   sendOpsError(conn, opId, code, COMPOSE_ERROR_MESSAGES[code], details);
-  return { status: "err", errorCode: code };
+  // The rate gate's backoff rides the outcome too, so an audit policy can
+  // keep it from cutting an active attempt short.
+  const retryAfterMs =
+    code === "rate_limited" && typeof details?.retryAfterMs === "number"
+      ? details.retryAfterMs
+      : undefined;
+  return {
+    status: "err",
+    errorCode: code,
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
 }
 
 /**
@@ -171,6 +274,10 @@ function sendComposeErr(
  *   other methods) untouched; malformed and unknown frames still spend the
  *   shared window.
  *
+ * `auditPolicies` merge the same way as `methodRateLimits` — first handler
+ * wins per method — and ride `describe()` out to the hub's audit recorder.
+ * The composer itself never invokes a policy: recording stays the hub's job.
+ *
  * The composed handler never rejects; a defect inside a sub-handler becomes a
  * `server_error` frame. `retryable` is not stamped here — the hub's error
  * matrix owns it.
@@ -186,6 +293,7 @@ export function composeExclaveOps(
   const dispatch = new Map<string, ExclaveOpsHandler>();
   const capabilities: string[] = [];
   const methodRateLimits: Record<string, MethodRateLimit> = {};
+  const auditPolicies: Record<string, OpAuditPolicy> = {};
   for (const handler of handlers) {
     const described = handler.describe();
     for (const capability of described.capabilities) {
@@ -197,6 +305,11 @@ export function composeExclaveOps(
     for (const [method, rule] of Object.entries(described.methodRateLimits ?? {})) {
       if (methodRateLimits[method] === undefined) {
         methodRateLimits[method] = rule;
+      }
+    }
+    for (const [method, policy] of Object.entries(described.auditPolicies ?? {})) {
+      if (auditPolicies[method] === undefined) {
+        auditPolicies[method] = policy;
       }
     }
   }
@@ -246,6 +359,9 @@ export function composeExclaveOps(
       };
       if (Object.keys(methodRateLimits).length > 0) {
         descriptor.methodRateLimits = { ...methodRateLimits };
+      }
+      if (Object.keys(auditPolicies).length > 0) {
+        descriptor.auditPolicies = { ...auditPolicies };
       }
       return descriptor;
     },

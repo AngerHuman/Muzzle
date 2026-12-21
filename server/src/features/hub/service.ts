@@ -20,6 +20,15 @@ import { SlotRegistry } from "./slot-registry";
 import type { CloseReason } from "./types";
 
 /**
+ * Session-end notification: fired exactly once per session when it ends —
+ * close, supersede, evict or shutdown. Feature-owned audit hooks use this
+ * seam to close their in-memory state; the reason is the hub's `CloseReason`
+ * vocabulary (an open string here so the domain stays decoupled from any
+ * one feature's payload shapes).
+ */
+export type SessionEndHandler = (exclaveId: string, sessionId: string, reason: string) => void;
+
+/**
  * The hub domain: slot arbitration (one live connection per exclave), session
  * rows, presence and admin events. Transport mechanics — sockets, auth, WS
  * close codes — live in the adapters that drive it; this class only sees the
@@ -35,6 +44,7 @@ export class Hub implements PresenceSource, AdminNotifications {
   private readonly adminBus: AdminBus;
   private readonly lifecycle: SessionLifecycle;
   private readonly heartbeatLoop: Heartbeat;
+  private sessionEndHandler: SessionEndHandler | null = null;
 
   constructor(
     private readonly db: Database,
@@ -42,8 +52,33 @@ export class Hub implements PresenceSource, AdminNotifications {
   ) {
     this.presence = new Presence(db, this.slots);
     this.adminBus = new AdminBus(db, this.presence);
-    this.lifecycle = new SessionLifecycle(db, config, this.slots, this.presence, this.adminBus);
+    this.lifecycle = new SessionLifecycle(
+      db,
+      config,
+      this.slots,
+      this.presence,
+      this.adminBus,
+      (exclaveId, sessionId, reason) => this.emitSessionEnd(exclaveId, sessionId, reason),
+    );
     this.heartbeatLoop = new Heartbeat(config, this.slots, this.adminBus);
+  }
+
+  /**
+   * Feature seam: sets the one session-end handler (close, supersede, evict,
+   * shutdown — exactly once per session), wired by the ports adapter to its
+   * audit recorder. A throwing handler is warned about and never breaks
+   * teardown.
+   */
+  setSessionEndHandler(handler: SessionEndHandler | null): void {
+    this.sessionEndHandler = handler;
+  }
+
+  private emitSessionEnd(exclaveId: string, sessionId: string, reason: string): void {
+    try {
+      this.sessionEndHandler?.(exclaveId, sessionId, reason);
+    } catch (error) {
+      console.warn("[muzzle-server] session-end handler threw:", (error as Error).message);
+    }
   }
 
   /** Presence is derived from the slot map: the slot is either held or free. */
@@ -99,6 +134,13 @@ export class Hub implements PresenceSource, AdminNotifications {
     this.presence.clear();
     for (const connection of exclaves) {
       connection.close("server_shutdown");
+    }
+    // Best-effort finish rows for feature-owned in-memory state (e.g. active
+    // download attempts) land here, while the database and the admin bus are
+    // still open; a late `closed()` no-ops via the cleared slots, so each
+    // session is notified exactly once.
+    for (const connection of exclaves) {
+      this.emitSessionEnd(connection.identity.exclaveId, connection.sessionId, "server_shutdown");
     }
     this.adminBus.shutdown();
   }
