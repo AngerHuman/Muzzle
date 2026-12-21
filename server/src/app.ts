@@ -21,6 +21,12 @@ import {
   registerAuthRoutes,
 } from "./features/auth";
 import {
+  BrowserService,
+  BrowserWorkerClient,
+  createBrowserOpsHandler,
+  EgressGateway,
+} from "./features/browser";
+import {
   BuildQueue,
   createExclaveUpdateOpsHandler,
   registerExclaveRoutes,
@@ -82,6 +88,9 @@ export interface MuzzleServer {
   exclaveTcpPort: number;
   /** The exclave TCP transport; exposes `capRefusals` for tests. */
   exclaveTransport: ExclaveTcpTransport;
+  /** POC browser worker handles; null when the feature is disabled. Exposed for tests. */
+  browserService: BrowserService | null;
+  browserGateway: EgressGateway | null;
   server: Bun.Server<SocketData>;
   stop(): Promise<void>;
 }
@@ -149,6 +158,8 @@ interface ServerHandle {
   stopLogPrune: () => void;
   stopSudoExpiry: () => void;
   stopSources: () => void;
+  browserService: BrowserService | null;
+  browserGateway: EgressGateway | null;
 }
 
 /**
@@ -172,6 +183,10 @@ async function stopMuzzleServer(handle: ServerHandle, flag: { stopped: boolean }
   handle.stopPairingBanner();
   handle.stopLogPrune();
   handle.stopSources();
+  // Browser sessions first: their teardown closes worker contexts and egress
+  // channels while the rest of the server is still up.
+  await handle.browserService?.stop();
+  await handle.browserGateway?.stop();
   await handle.exclaveTransport.shutdown();
   // The expiry coordinator stops after the transport drain, not before: sudo
   // ops still draining can arm it, and a timer armed here would fire into
@@ -370,7 +385,52 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
   // Self-update rides the same ops plane: the mTLS certificate already names
   // the exclave, so `update.fetch` needs no id and cannot reach another one.
   const updateOps = createExclaveUpdateOpsHandler(db, config);
-  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps], config);
+
+  // POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
+  // Disabled by default: the handler then advertises no browser.* capability
+  // and answers browser_disabled. Enabled but missing its mandatory pieces
+  // (worker URL/token, channel certs) fails startup loudly instead of failing
+  // at op time; an empty allowlist stays fail-closed (deny all) with a warning.
+  let browserService: BrowserService | null = null;
+  let browserGateway: EgressGateway | null = null;
+  if (config.browserEnabled) {
+    const workerUrl = config.browserWorkerUrl;
+    const workerToken = config.browserWorkerToken;
+    const channelCertsDir = config.browserChannelCertsDir;
+    const missing: string[] = [];
+    if (!workerUrl) missing.push("MUZZLE_BROWSER_WORKER_URL");
+    if (!workerToken) missing.push("MUZZLE_BROWSER_WORKER_TOKEN");
+    if (!channelCertsDir) missing.push("MUZZLE_BROWSER_CHANNEL_CERTS_DIR");
+    if (missing.length > 0 || !workerUrl || !workerToken || !channelCertsDir) {
+      throw new Error(
+        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/poc-browser-worker.md)`,
+      );
+    }
+    if (config.browserAllowlist.length === 0) {
+      console.warn(
+        "[muzzle-server] MUZZLE_BROWSER_ENABLED=1 with an empty MUZZLE_BROWSER_ALLOWLIST: " +
+          "browser egress denies every host until the allowlist is set.",
+      );
+    }
+    browserGateway = new EgressGateway({
+      certsDir: channelCertsDir,
+      channelHost: config.browserChannelBind,
+      channelPort: config.browserChannelPort,
+      proxyHost: config.browserProxyBind,
+    });
+    const channelPort = await browserGateway.start();
+    console.log(
+      `[muzzle-server] browser egress channel listener on ${config.browserChannelBind}:${channelPort}`,
+    );
+    browserService = new BrowserService({
+      config,
+      gateway: browserGateway,
+      worker: new BrowserWorkerClient(workerUrl, workerToken),
+    });
+    browserService.start();
+  }
+  const browserOps = createBrowserOpsHandler(db, config, browserService);
+  const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps], config);
   hub = new Hub(db, config);
   exclaveTransport = new ExclaveTcpTransport({
     auth,
@@ -576,6 +636,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     serverCertificate,
     exclaveTcpPort,
     exclaveTransport,
+    browserService,
+    browserGateway,
     server,
     stop: () =>
       stopMuzzleServer(
@@ -591,6 +653,8 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
             sourceSync.stop();
             providers.dispose();
           },
+          browserService,
+          browserGateway,
         },
         stopFlag,
       ),

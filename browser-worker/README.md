@@ -1,0 +1,179 @@
+# browser-worker (POC)
+
+POC browser worker for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
+per-session HTTP CONNECT proxy, controlled by the Hub over a narrow authenticated
+HTTP control API. The worker owns the BrowserContexts/pages; the agent never gets
+raw CDP/Playwright — only the whitelisted actions below.
+
+- **Official Camoucat npm launcher, no Python sidecar**: the worker imports the
+  `camoucat` npm package (ESM) directly and runs under **Bun** — the same launcher
+  the spike proved 15/15 under Bun 1.4.5 (`camoucat-ts` spike, branch
+  `spike/browser-egress`).
+- **Isolated package**: this directory is deliberately **not** a workspace of the
+  root `package.json`. It has its own `package.json`/`bun.lock`/`node_modules` so
+  camoucat never enters the Hub dependency tree or the root `bun.lock`.
+
+## Proven versions
+
+| component                | version          | notes                                                                                                   |
+| ------------------------ | ---------------- | ------------------------------------------------------------------------------------------------------- |
+| Bun                      | 1.4.5            | `engines`: `>=1.4.5 <1.5.0`                                                                             |
+| `camoucat` (npm)         | 0.5.12           | ESM-only release wrapper; re-exports `camoucore/camoucat`                                               |
+| `camoucore` (npm)        | 0.8.3            | exact pin inside camoucat 0.5.12; the actual launcher                                                   |
+| `playwright-core` (peer) | 1.62.0           | hard peer pin `<1.63` — 1.65.x fails with ERESOLVE                                                      |
+| `fpgen-js`               | 1.3.0            | fingerprint model reader (transitive via camoucore)                                                     |
+| browser pin              | `v159.0-beta.48` | `camoucat/camoucat_pin/browser-pin.json`; shares the `~/.cache/camoucat` cache with the Python launcher |
+
+## Control API
+
+Base URL: `http://<worker>:9300` (env `WORKER_PORT`). **Every** request —
+including `/health` — requires the header:
+
+```
+authorization: Bearer <WORKER_CONTROL_TOKEN>
+```
+
+The token is compared constant-time; it is never logged. Bodies are JSON and are
+validated with `@muzzle/validator` DTOs (`src/dto.ts`); request bodies are capped
+at 1 MiB.
+
+| method | path                        | body                                                       | response                                             |
+| ------ | --------------------------- | ---------------------------------------------------------- | ---------------------------------------------------- |
+| GET    | `/health`                   | —                                                          | `200 {ok:true, sessions:<count>, version:"poc-0.1"}` |
+| POST   | `/sessions`                 | `OpenSessionDto {sessionId, proxyUrl, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                           |
+| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)           | `200 {ok:true, url, title}`                          |
+| POST   | `/sessions/:id/snapshot`    | empty object                                               | `200 {ok:true, snapshot}` (aria snapshot)            |
+| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                       | `200 {ok:true}`                                      |
+| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?}`       | `200 {ok:true, filled:[...]}`                        |
+| POST   | `/sessions/:id/screenshot`  | empty object                                               | `200 {ok:true, imageBase64, mimeType:"image/png"}`   |
+| POST   | `/sessions/:id/close`       | empty object                                               | `200 {ok:true}`                                      |
+| POST   | `/admin/kill`               | empty object                                               | `200 {ok:true}` (closes every session)               |
+
+Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
+path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
+`413 {error:"payload_too_large"}`, `422 {error:"bad_request"}` (DTO validation or
+malformed JSON), `500 {error:"worker_error", message:<sanitized>}`.
+
+`act` actions are whitelisted to `click` / `fill` / `type` / `press` on
+`aria-ref=<ref>` locators taken from a previous snapshot — no `evaluate`, no
+arbitrary selectors, no `file://`, no navigation. `fill`/`type` require
+`ref`+`text`, `press` requires `ref`+`key`, `click` requires `ref`.
+
+The snapshot is taken with Playwright's `ariaSnapshot({ mode: "ai" })`, which is
+**required**: it emits `[ref=eN]` markers for interactable elements, and the
+`aria-ref` selector engine resolves those refs against the last snapshot taken on
+the page (the default mode emits no refs at all — verified against
+playwright-core 1.62.0). Refs go stale after navigation or DOM changes; snapshot
+again before acting. The navigate DTO accepts https URLs with an optional
+path/query/fragment (no credentials, no whitespace); the Hub re-checks the host
+against the egress allowlist before the worker ever sees the URL.
+
+`fill-secret` with `ref`+`field` fills that single input with the corresponding
+provided value; otherwise it fills the first visible match of a fixed
+username/password selector list. Only provided values are filled; the response
+lists which of `"username"`/`"password"` were filled — never the values.
+
+## Env vars
+
+| var                    | required | meaning                                                                                                     |
+| ---------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `WORKER_CONTROL_TOKEN` | **yes**  | bearer token for the control API; worker fails fast at startup if absent/empty                              |
+| `WORKER_PORT`          | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                   |
+| `CAMOUCAT_ENTRY`       | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path |
+| `CAMOUCAT_FPGEN_DATA`  | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                         |
+| `NODE_ENV`             | no       | set to `production` in the image                                                                            |
+
+## Browser cache and fpgen model — pre-provisioning (no internet route)
+
+The worker has **no internet route** at runtime, so neither the browser nor the
+fpgen model can be downloaded on first launch. Both must be staged into the
+container beforehand:
+
+1. **Browser cache** (~2.5 GB, pinned build `v159.0-beta.48`): bind-mount the host
+   cache read-only at the default location:
+
+   ```
+   -v ~/.cache/camoucat:/root/.cache/camoucat:ro
+   ```
+
+   The launcher locates the browser under `~/.cache/camoucat` (XDG-aware); the
+   TS and Python launchers share this one cache dir.
+
+   **Read-only caveat (found during POC verification):** the launcher writes a
+   fontconfig runtime conf into `<cache>/fontconfig/` at every launch (the file
+   hash varies with the container's font set), so a fully read-only cache mount
+   makes launches fail intermittently with `EROFS`. Overlay a writable tmpfs on
+   that one subdirectory (as `poc/docker-compose.yml` does):
+
+   ```yaml
+   tmpfs:
+     - /root/.cache/camoucat/fontconfig
+   ```
+2. **fpgen model** (~1.5 MB): set `CAMOUCAT_FPGEN_DATA` to a pre-populated model
+   dir and mount it, e.g.:
+
+   ```
+   -e CAMOUCAT_FPGEN_DATA=/models/fpgen -v /path/to/fpgen-model:/models/fpgen:ro
+   ```
+
+   (`~/.cache/camoucat/fpgen` inside the mounted cache works too. Note:
+   `FPGEN_DATA_DIR` is ignored through the camoucore launcher — use
+   `CAMOUCAT_FPGEN_DATA`.)
+
+## UDP egress block
+
+`docker-entrypoint.sh` rejects **all UDP egress** (`iptables`/`ip6tables
+-A OUTPUT -p udp -j REJECT`) before exec'ing the worker. An HTTP CONNECT proxy
+carries no UDP, so without this WebRTC/HTTP3 could bypass the proxy. The compose
+service must grant `cap_add: NET_ADMIN`. This complements the browser-level
+`block_webrtc: true` launch option (verified in the spike:
+`RTCPeerConnection` becomes `undefined`).
+
+## Security notes
+
+- **Secret values never appear in logs, errors or responses.** Every fill goes
+  through a wrapper that rethrows a sanitized error (`fill failed for <field>`)
+  because Playwright fill errors can echo the value. Log lines carry event names,
+  session ids, method/path/status only — never bodies, page content or tokens.
+- **Aria snapshots carry roles and accessible names, never input values** — the
+  snapshot route is safe to return to the agent. Snapshots use
+  `ariaSnapshot({ mode: "ai" })` so interactable elements carry `[ref=eN]`
+  markers for the `act`/`fill-secret` ref flow.
+- **One browser launch per session**: the proxy is a launch-level option, not a
+  per-context one, so a session's egress path and identity are fixed for its
+  lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo
+  services through the proxy and fail on the egress allowlist.
+- **RAM-only contexts**; the temp Playwright profile dir is removed on
+  `browser.close()` (verified in the spike). `close`/`kill`/`SIGTERM` all tear
+  sessions down.
+- Firefox proxy-refusal (`NS_ERROR_PROXY_FORBIDDEN`, i.e. an egress-allowlist
+  denial) is mapped to the sanitized error `"navigation blocked by egress
+  policy"`.
+- The control token comparison is handwritten constant-time
+  (`crypto.timingSafeEqual` on equal-length buffers) — a documented AGENTS.md
+  exception: byte-level credential comparison is not DTO-shaped input.
+
+## Limitations (POC only)
+
+- `ignoreHTTPSErrors` exists as a per-session flag for self-signed test targets;
+  production targets should use strict public-CA TLS.
+- Identity is stable **within** a session (one launch per session) but redrawn
+  per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
+  must see a consistent identity across sessions.
+- No MFA/CAPTCHA handling; no persistent profiles; single page per session.
+- Duplicate `sessionId` is rejected with a `500 worker_error` ("duplicate
+  session") — the Hub is expected to use unique ids.
+- The launcher's geoip leak warning is not suppressible; the WebRTC/canvas
+  warnings are suppressed via `i_know_what_im_doing: true` (accepted trade-off:
+  HTTP proxy ⇒ no UDP ⇒ WebRTC/HTTP3 look like a UDP-dropping firewall).
+
+## Run
+
+```bash
+# local (needs the camoucat browser cache + fpgen model on the host):
+cd browser-worker && bun install
+WORKER_CONTROL_TOKEN=dev-token bun src/main.ts
+
+# image (build context is the repo root):
+docker build -f browser-worker/Dockerfile .
+```

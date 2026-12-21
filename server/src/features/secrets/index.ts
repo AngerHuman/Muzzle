@@ -30,6 +30,7 @@ export {
   isProviderFieldName,
   isSafeFieldName,
   type LoginUri,
+  parseStoredData,
   SECRET_FIELD_NAMES,
   SECRET_TYPES,
   type SecretModes,

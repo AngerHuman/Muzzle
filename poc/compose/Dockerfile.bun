@@ -1,0 +1,11 @@
+# POC image for the egress connector and target services.
+# Build context is the REPO ROOT: the connector and target import
+# @muzzle/validator via a RELATIVE path (../../packages/validator/src/index.ts)
+# so no dependency install step is needed inside the image.
+FROM oven/bun:1.4.5
+WORKDIR /app
+COPY packages/validator ./packages/validator
+COPY poc/connector ./poc/connector
+COPY poc/target ./poc/target
+# No CMD: services override the command, e.g.
+#   "bun poc/connector/main.ts"  /  "bun poc/target/main.ts"

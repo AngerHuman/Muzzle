@@ -1,0 +1,198 @@
+# POC: Camoucat browser-worker in the Hub compose
+
+Ticket `bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm` — branch
+`poc/browser-worker`. **Proof of concept, not a production feature.** All
+changes are uncommitted for review.
+
+## What this proves
+
+A separate `browser-worker` container runs the Camoucat browser (anti-detect
+Firefox via the official npm launcher, driven directly under Bun — no Python
+sidecar, no Node child) behind a per-session HTTP CONNECT proxy, controlled by
+the Hub over a narrow authenticated control API. The agent reaches it only
+through the existing agent→Hub ops contour (`browser.*` ops on the exclave
+mTLS TCP wire plane). The egress path is real and verified end-to-end:
+
+```
+agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
+                                                              │ browser.* ops
+                                                              ▼
+agent-side session bound to (exclaveId, hubSessionId)   Hub in-process gateway
+                                                              │ per-session CONNECT proxy (hub_net)
+worker (hub_net, internal, NO default route) ──CONNECT──► │
+                                                              │ mTLS mux channel, one per (exclaveId, sessionId)
+                                                     connector (channel_net + target_net)
+                                                              │ TCP dial
+                                                              ▼
+                                                     target HTTPS site (target_net)
+```
+
+- The target observes the **connector's** IP (172.30.0.11), never the worker's
+  or Hub's — verified in target logs.
+- The connector only ever sees `CONNECT host:port` plus **TLS ciphertext**
+  (first bytes `1603…`, verified with DEBUG_HEX logging).
+- The worker has **no default route** (internal network), cannot reach the
+  target or the internet directly, and blocks **all UDP egress**
+  (iptables/ip6tables OUTPUT REJECT, verified) — complementing
+  `block_webrtc: true` in the launcher.
+- HTTPS/443 only; domain allowlist enforced on the gateway, re-checked on the
+  connector, and pre-checked Hub-side on every navigate. No open proxy
+  (non-CONNECT → 405, disallowed host → 403, no channel → 502).
+
+## Verified results (2026-12-21, this host)
+
+`bun poc/verify.ts` → **38/38 checks passed** (exit 0). Highlights:
+
+| check                             | result                                                                                                                                                                   |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Full login flow via ops wire path | open (1.7s) → navigate → snapshot (aria refs) → fill_secret `["username","password"]` → click → "Logged in as alice" + cookie-present on the protected page              |
+| Allowlist                         | direct navigation to disallowed host refused Hub-side (`not_allowed`); redirect to disallowed host blocked at the proxy                                                  |
+| IP proof                          | target logs show only peer 172.30.0.11 (connector)                                                                                                                       |
+| Ciphertext proof                  | connector `first-bytes-hex=16030107…`                                                                                                                                    |
+| Worker isolation                  | no default route; direct target/internet fetches BLOCKED; UDP REJECT on iptables + ip6tables                                                                             |
+| Control channel                   | 401 without token, 200 with the shared secret                                                                                                                            |
+| Lifecycle                         | temp profile present during session, removed after close; lease file removed; new context has no cookie ("authentication required"); worker crash → `session_terminated` |
+| Leak checks                       | no password or cookie value in any op response, snapshot, or hub/worker/connector/target log                                                                             |
+
+Unit/integration tests (no docker): `bun test server/test/browser-*.test.ts` →
+30/30 pass (gateway auth/policy/data-path, ops flow with in-process
+gateway+connector+fake worker, session binding, fill_secret no-leak, audit
+suppression, teardown, idle TTL, health loss). Full repo suite: 2594 pass,
+0 fail; `bun run check` and `bun run typecheck` clean.
+
+## Layout
+
+```
+browser-worker/            isolated worker (NOT a workspace member; own package.json + bun.lock)
+  Dockerfile               oven/bun:1.4.5 + iptables + Firefox runtime libs
+  docker-entrypoint.sh     UDP egress REJECT (verified), then exec
+  src/{main,control-api,sessions,dto}.ts
+poc/
+  docker-compose.yml       the POC Hub compose: muzzle + browser-worker + connector + target,
+                           4 networks, profile "browser"
+  verify.ts                host driver: prep, up, wire client, 38 checks, teardown
+  connector/               exclave-host connector (lease-directory poller, per-session mTLS channels)
+  target/                  HTTPS login target (login.poc.test:443)
+  certs/gen-certs.sh       CA + gateway + target certs; gen_connector_cert helper
+  compose/Dockerfile.bun   shared minimal image for connector + target
+server/src/features/browser/   Hub side: gateway (in-process), service, worker client,
+                               fill policy, ops handler + audit policy
+```
+
+The POC stack lives in `poc/docker-compose.yml` rather than the root
+`docker-compose.yml` on purpose: the root file is the single-network
+production deployment, and the POC's four-network isolation topology (the
+worker must have no route to anything but the Hub) cannot be expressed as an
+additive overlay on it. The POC file builds the same Hub image from the root
+`Dockerfile` and gates every POC service behind the `browser` profile.
+
+## Reproduce
+
+Prerequisites: Docker + compose, Bun 1.4.5, openssl, and the host Camoucat
+cache at `~/.cache/camoucat` (pinned build `v159.0-beta.48`, ~2.5 GB — mounted
+read-only into the worker; override with `CAMOUCAT_CACHE_DIR`).
+
+```bash
+cd <repo root>
+export PATH="$HOME/.bun/bin:$PATH"
+bun install --frozen-lockfile          # repo workspaces
+bun install --cwd browser-worker       # isolated worker deps (camoucat@0.5.12, playwright-core@1.62.0)
+
+bun poc/verify.ts                      # prep state, compose up --build, 38 checks, teardown
+```
+
+Notes:
+
+- Host ports default to 18081/18443 (`POC_HUB_PORT` / `POC_HUB_TCP_PORT`) so a
+  local dev Hub can keep 8081/8443.
+- `poc/verify.ts` pre-provisions the fpgen model into `./poc/state/fpgen` via a
+  throwaway host-side launch (the worker has no internet route), generates
+  certs, mints a mock exclave through the Hub build API (`MUZZLE_BUILD_MOCK=1`),
+  generates the connector cert (CN = exclave id), creates the `poc-login`
+  secret, then drives the real exclave mTLS wire protocol.
+- Teardown is automatic (`compose down -v`, `./poc/state` removed unless
+  `KEEP_STATE=1`). No background processes are left behind.
+- Manual stack: `docker compose -f poc/docker-compose.yml --profile browser up -d --build`.
+
+## Versions (proven)
+
+| component              | version                                                |
+| ---------------------- | ------------------------------------------------------ |
+| Bun                    | 1.4.5 (repo engine pin; worker image `oven/bun:1.4.5`) |
+| camoucat (npm)         | 0.5.12 → camoucore 0.8.3, fpgen-js 1.3.0               |
+| playwright-core (peer) | 1.62.0 (`<1.63` hard pin)                              |
+| browser pin            | `v159.0-beta.48` (`daijro/camoucat`, "Official")       |
+| Docker / compose       | 29.10.2 / v5.8.1 (verification host)                   |
+
+## Configuration (Hub env, all fail-closed)
+
+| env                                                          | default           | meaning                                                              |
+| ------------------------------------------------------------ | ----------------- | -------------------------------------------------------------------- |
+| `MUZZLE_BROWSER_ENABLED`                                     | false             | master switch; disabled ⇒ no `browser.*` capability is advertised    |
+| `MUZZLE_BROWSER_WORKER_URL` / `..._TOKEN`                    | —                 | worker control API base URL + shared secret (required when enabled)  |
+| `MUZZLE_BROWSER_ALLOWLIST`                                   | empty (deny all)  | CSV domains/wildcards enforced on gateway + connector + Hub navigate |
+| `MUZZLE_BROWSER_OPT_IN_SECRETS`                              | empty (none)      | CSV secret keys allowed for `browser.fill_secret`                    |
+| `MUZZLE_BROWSER_LEASE_DIR`                                   | —                 | directory of per-exclave connector lease files                       |
+| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `..._BIND` / `..._PORT` | — / 127.0.0.1 / 0 | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)   |
+| `MUZZLE_BROWSER_PROXY_BIND` / `..._ADVERTISE_HOST`           | 127.0.0.1         | per-session CONNECT proxy bind + the host workers use                |
+| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS`           | 600000 / 15000    | idle TTL; worker health interval (probes capped at 5 s)              |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                         | false             | **POC-only** knob for self-signed test targets                       |
+
+## Agent-facing ops (action-only)
+
+`browser.open` → `{sessionId}` · `browser.navigate {sessionId, url}` ·
+`browser.snapshot {sessionId}` → aria snapshot with `eN` refs ·
+`browser.act {sessionId, action: click|fill|type|press, ref, text?, key?}` ·
+`browser.fill_secret {sessionId, secretKey, ref?, field?}` ·
+`browser.screenshot {sessionId}` · `browser.close {sessionId}`.
+
+No raw cookies, CDP, evaluate, network interception, `file://`, or arbitrary
+browser commands exist anywhere on the path. Sessions bind to
+`(exclaveId, hubSessionId)`; a mismatch answers `session_not_found`.
+
+`browser.fill_secret` (POC simplification): the secret is addressed by key
+only. The Hub checks the opt-in list, the session host against the allowlist
+and the secret's own `allowed_domains`, resolves **only** username/password
+from the local vault, and sends just those fields to the worker. The worker
+fills login forms generically by `autocomplete`/`type` attributes (or a
+specific snapshot `ref` + `field`). Values never appear in responses,
+snapshots, ops_log, audit rows, or logs; TOTP/MFA material fails as
+`human_required`.
+
+## Limitations (POC scope)
+
+- `fill_secret` resolves **local vault** login secrets only; provider-bound
+  (external source) secrets are refused with `secret_unsupported`.
+- One browser launch per session (the proxy is a launch-level option);
+  fingerprint identity is stable within a session, redrawn across sessions.
+- `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS=1` is set in the POC compose because the
+  test target presents a POC-CA cert Firefox does not trust; production targets
+  must present valid TLS and leave it false.
+- Connector leases are delivered via a polled directory on a shared volume
+  (single-host compose). A production exclave host would receive leases over
+  the authenticated channel instead.
+- Within-session head-of-line blocking under backpressure is accepted
+  (PAUSE_MAX_MS escape hatch); production needs per-stream flow-control credits.
+- The demo driver speaks the ops wire protocol directly (same path the exclave
+  client uses); MCP tool wrappers in `clients/basic` are out of POC scope.
+- Target-server-side sessions persist until site expiry/logout; logout is
+  best-effort and out of scope. BrowserContext state is RAM-only; temp profiles
+  are removed on close (verified).
+- Anti-detect/anonymity guarantees, Chromium backend, multi-worker scheduling,
+  MFA/CAPTCHA takeover, persistent storageState: explicitly out of scope.
+
+## Operational notes discovered during verification
+
+- The worker image needs the Firefox runtime libraries (installed in
+  `browser-worker/Dockerfile`) and `iptables` (base image has neither).
+- The launcher writes a fontconfig runtime conf into the cache dir at every
+  launch (hash varies with the container's font set) — the cache mount is
+  read-only, so the compose file overlays a writable tmpfs on
+  `/root/.cache/camoucat/fontconfig`. Without it, launches fail intermittently
+  with EROFS.
+- Advertise the proxy by its bind IP, not the compose service name: DNS returns
+  all of the Hub's addresses and the proxy is bound to one interface only.
+- Firefox bypasses HTTP proxies for localhost hostnames — the target uses
+  `login.poc.test`, resolved only on the connector side (`extra_hosts`).
+- Camoucat `geoip` must be explicit (`false`); auto-geoip CONNECTs to ip-echo
+  services through the proxy and fails on the allowlist.

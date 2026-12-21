@@ -1,0 +1,373 @@
+/**
+ * POC browser worker: Hub-side browser session service.
+ *
+ * Owns the browser session registry (bound to the calling exclave AND the
+ * Hub tunnel session), drives the egress gateway (per-session CONNECT proxy +
+ * connector lease files) and the worker control client, and enforces the
+ * fail-closed lifecycle: idle TTL, worker-health loss, Hub session teardown
+ * and explicit close all destroy the worker context, the gateway session and
+ * the connector lease together.
+ *
+ * Lifecycle events go to a structured, redacted JSON log (never secret or
+ * cookie values); op-driven events additionally land in the ops audit log
+ * through the audit policy in ops.ts.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { ServerConfig } from "../../core/config";
+import { hostAllowed } from "./frames";
+import { EgressGateway } from "./gateway";
+import { BrowserWorkerClient, WorkerError } from "./worker-client";
+
+export type BrowserSessionStatus = "active" | "terminated";
+
+export interface BrowserSession {
+  sessionId: string;
+  exclaveId: string;
+  /** The Hub tunnel session the browser session is bound to. */
+  hubSessionId: string;
+  proxyPort: number;
+  /** Connector channel token (never leaves the Hub except into the lease file). */
+  token: string;
+  /** Host of the last completed navigation (redirect target included). */
+  currentHost: string | null;
+  createdAt: number;
+  lastActivity: number;
+  status: BrowserSessionStatus;
+}
+
+export interface BrowserServiceDeps {
+  config: ServerConfig;
+  gateway: EgressGateway;
+  worker: BrowserWorkerClient;
+  /** Structured lifecycle log sink; defaults to console.log. */
+  log?: (entry: Record<string, unknown>) => void;
+  /** Called after a session opened/closed so the audit hook can emit rows. */
+  onLifecycle?: (event: string, session: BrowserSession, detail?: Record<string, unknown>) => void;
+}
+
+const LEASE_VERSION = 1;
+
+export class BrowserService {
+  private sessions = new Map<string, BrowserSession>();
+  private idleTimer: NodeJS.Timeout | null = null;
+  private healthTimer: NodeJS.Timeout | null = null;
+  private workerHealthy = true;
+  private readonly log: (entry: Record<string, unknown>) => void;
+
+  constructor(private readonly deps: BrowserServiceDeps) {
+    this.log = deps.log ?? ((entry) => console.log(JSON.stringify(entry)));
+  }
+
+  get config(): ServerConfig {
+    return this.deps.config;
+  }
+
+  /** The worker control client (used by the ops layer). */
+  get worker(): BrowserWorkerClient {
+    return this.deps.worker;
+  }
+
+  /** Fail-closed readiness: enabled AND minimally configured. */
+  ready(): { ok: true } | { ok: false; reason: string } {
+    const c = this.deps.config;
+    if (!c.browserEnabled) return { ok: false, reason: "disabled" };
+    if (!c.browserWorkerUrl || !c.browserWorkerToken) {
+      return { ok: false, reason: "worker_not_configured" };
+    }
+    if (c.browserAllowlist.length === 0) return { ok: false, reason: "allowlist_empty" };
+    if (!c.browserChannelCertsDir) return { ok: false, reason: "channel_certs_missing" };
+    return { ok: true };
+  }
+
+  start(): void {
+    this.idleTimer = setInterval(
+      () => this.sweepIdle(),
+      Math.min(this.deps.config.browserSessionIdleMs, 30_000),
+    );
+    this.idleTimer.unref?.();
+    this.healthTimer = setInterval(
+      () => void this.checkWorkerHealth(),
+      this.deps.config.browserHealthMs,
+    );
+    this.healthTimer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    if (this.healthTimer) clearInterval(this.healthTimer);
+    this.idleTimer = null;
+    this.healthTimer = null;
+    for (const id of [...this.sessions.keys()]) {
+      await this.close(id, "service shutdown");
+    }
+  }
+
+  listSessions(): BrowserSession[] {
+    return [...this.sessions.values()];
+  }
+
+  /**
+   * Looks up a session AND verifies the caller binding: the session belongs to
+   * this exclave and this Hub tunnel session. A mismatch answers not-found so
+   * existence does not leak across exclaves or tunnels.
+   */
+  getForCaller(sessionId: string, exclaveId: string, hubSessionId: string): BrowserSession | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    if (session.exclaveId !== exclaveId || session.hubSessionId !== hubSessionId) return null;
+    return session;
+  }
+
+  touch(session: BrowserSession, currentHost?: string): void {
+    session.lastActivity = Date.now();
+    if (currentHost !== undefined) session.currentHost = currentHost;
+  }
+
+  /** Opens a browser session: gateway proxy + connector lease + worker context. */
+  async open(exclaveId: string, hubSessionId: string): Promise<BrowserSession> {
+    const ready = this.ready();
+    if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
+    const c = this.deps.config;
+    const sessionId = `bs_${crypto.randomUUID()}`;
+    const { proxyPort, token } = await this.deps.gateway.registerSession({
+      sessionId,
+      exclaveId,
+      allowlist: c.browserAllowlist,
+      allowedPorts: [443],
+    });
+    const session: BrowserSession = {
+      sessionId,
+      exclaveId,
+      hubSessionId,
+      proxyPort,
+      token,
+      currentHost: null,
+      createdAt: Date.now(),
+      lastActivity: Date.now(),
+      status: "active",
+    };
+    try {
+      await this.deps.worker.openSession({
+        sessionId,
+        proxyUrl: `http://${c.browserProxyAdvertiseHost}:${proxyPort}`,
+        // POC-only knob for self-signed test targets; default false.
+        ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
+      });
+    } catch (error) {
+      // Worker refused: roll the gateway side back so no lease/proxy leaks.
+      // The underlying message is sanitized by construction (WorkerError), so
+      // logging it helps operators without leaking secret material.
+      this.log({
+        ts: new Date().toISOString(),
+        event: "session.open_failed",
+        sessionId,
+        exclaveId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.deps.gateway.revokeSession(sessionId, "worker open failed");
+      this.writeLeaseFile(exclaveId);
+      throw error;
+    }
+    this.sessions.set(sessionId, session);
+    this.writeLeaseFile(exclaveId);
+    this.emit("session.open", session, { proxyPort });
+    return session;
+  }
+
+  /**
+   * Closes a session everywhere: worker context (cookies die with it), gateway
+   * proxy + channel, connector lease. Best-effort on the worker call — the
+   * local teardown always happens.
+   */
+  async close(sessionId: string, reason: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    this.sessions.delete(sessionId);
+    try {
+      await this.deps.worker.closeSession(sessionId);
+    } catch (error) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "session.close_worker_failed",
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    this.deps.gateway.revokeSession(sessionId, reason);
+    this.writeLeaseFile(session.exclaveId);
+    this.emit("session.close", session, { reason });
+    return true;
+  }
+
+  /** Destroys every session bound to one Hub tunnel session (close/evict/shutdown). */
+  async teardownHubSession(exclaveId: string, hubSessionId: string, reason: string): Promise<void> {
+    for (const session of [...this.sessions.values()]) {
+      if (session.exclaveId === exclaveId && session.hubSessionId === hubSessionId) {
+        await this.close(session.sessionId, reason);
+      }
+    }
+  }
+
+  /**
+   * Marks every session terminated after a worker health failure: the worker
+   * (and with it every BrowserContext and cookie) may be gone, so the Hub
+   * fails closed — revokes the egress side and refuses further ops on those
+   * sessions until they are closed and reopened.
+   */
+  private markAllTerminated(reason: string): void {
+    for (const session of [...this.sessions.values()]) {
+      this.markTerminated(session.sessionId, reason);
+    }
+  }
+
+  /**
+   * Marks ONE session terminated (worker loss discovered by an op, not only
+   * by the health timer): revokes its egress side and refuses further ops
+   * until it is closed and reopened. Idempotent.
+   */
+  markTerminated(sessionId: string, reason: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.status === "terminated") return false;
+    session.status = "terminated";
+    this.deps.gateway.revokeSession(sessionId, reason);
+    this.writeLeaseFile(session.exclaveId);
+    this.emit("session.terminated", session, { reason });
+    return true;
+  }
+
+  private async checkWorkerHealth(): Promise<void> {
+    try {
+      await this.deps.worker.health();
+      this.workerHealthy = true;
+    } catch {
+      if (!this.workerHealthy) return;
+      this.workerHealthy = false;
+      this.log({ ts: new Date().toISOString(), event: "worker.unhealthy" });
+      this.markAllTerminated("worker unhealthy");
+    }
+  }
+
+  private sweepIdle(): void {
+    const now = Date.now();
+    const idleMs = this.deps.config.browserSessionIdleMs;
+    for (const session of [...this.sessions.values()]) {
+      if (now - session.lastActivity > idleMs) {
+        void this.close(session.sessionId, "idle timeout");
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Connector lease files
+  // -------------------------------------------------------------------------
+
+  /**
+   * Rewrites the lease file of one exclave from the live session registry.
+   * Atomic (tmp + rename) so the polling connector never reads a partial
+   * file. With no live sessions the file is removed.
+   */
+  private writeLeaseFile(exclaveId: string): void {
+    const dir = this.deps.config.browserLeaseDir;
+    if (!dir) return;
+    const file = path.join(dir, `${exclaveId}.json`);
+    const sessions = [...this.sessions.values()].filter(
+      (s) => s.exclaveId === exclaveId && s.status === "active",
+    );
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      if (sessions.length === 0) {
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      const payload = {
+        version: LEASE_VERSION,
+        exclaveId,
+        sessions: sessions.map((s) => ({
+          sessionId: s.sessionId,
+          token: s.token,
+          allowlist: this.deps.config.browserAllowlist,
+          allowedPorts: [443],
+        })),
+      };
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload));
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "lease.write_failed",
+        exclaveId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Lifecycle log
+  // -------------------------------------------------------------------------
+
+  private emit(event: string, session: BrowserSession, detail?: Record<string, unknown>): void {
+    // Redacted by construction: no URLs with credentials, no page content,
+    // no secret or cookie values ever reach this log.
+    this.log({
+      ts: new Date().toISOString(),
+      event,
+      sessionId: session.sessionId,
+      exclaveId: session.exclaveId,
+      hubSessionId: session.hubSessionId,
+      host: session.currentHost,
+      ...detail,
+    });
+    this.deps.onLifecycle?.(event, session, detail);
+  }
+
+  /** Records a navigation host on the session (called by the ops layer). */
+  recordNavigation(session: BrowserSession, host: string): void {
+    this.touch(session, host);
+    this.emit("session.navigate", session, { host });
+  }
+
+  recordFillSecret(session: BrowserSession, secretKey: string, filled: string[]): void {
+    this.touch(session);
+    // The secret KEY is not a value; filled lists field names only.
+    this.emit("session.fill_secret", session, { secretKey, filled });
+  }
+}
+
+export type BrowserServiceErrorCode =
+  | "browser_disabled"
+  | "session_not_found"
+  | "session_terminated"
+  | "not_allowed"
+  | "secret_not_opted_in"
+  | "secret_unsupported"
+  | "human_required"
+  | "worker_error";
+
+export class BrowserServiceError extends Error {
+  constructor(
+    readonly code: BrowserServiceErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BrowserServiceError";
+  }
+}
+
+/** Maps a worker-client failure onto the feature error vocabulary. */
+export function asBrowserServiceError(error: unknown): BrowserServiceError {
+  if (error instanceof BrowserServiceError) return error;
+  if (error instanceof WorkerError) {
+    if (error.code === "unknown_session") {
+      return new BrowserServiceError("session_not_found", "Browser session not found.");
+    }
+    return new BrowserServiceError("worker_error", "Browser worker request failed.");
+  }
+  return new BrowserServiceError("worker_error", "Browser worker request failed.");
+}
+
+/** Domain check shared by navigate and fill_secret (session host vs allowlist). */
+export function sessionHostAllowed(config: ServerConfig, host: string): boolean {
+  return hostAllowed(config.browserAllowlist, host);
+}

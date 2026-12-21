@@ -20,3 +20,13 @@ services:
     volumes:
       - ./data:/app/data
       # - ./secrets.json:/app/secrets.json:ro
+
+# --- POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
+# The POC adds a separate browser-worker container (Camoucat browser behind a
+# per-session egress proxy) controlled by the Hub through browser.* ops.
+# It lives in poc/docker-compose.yml (profile "browser") together with the
+# egress connector and a login target: the POC needs a four-network isolation
+# topology (the worker must have NO route except to the Hub) that cannot be
+# expressed as an additive overlay on this single-network production file.
+# See poc/README.md for the architecture, reproduce commands and results:
+#   bun poc/verify.ts

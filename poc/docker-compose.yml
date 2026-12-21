@@ -1,0 +1,186 @@
+# POC: Camoucat browser-worker in the Hub compose (ticket
+# bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
+#
+# Four networks play separate machines (single-host compose, like the spike):
+#
+#   poc_pub      172.27.0.0/24  driver/agent side: the Hub publishes its API
+#                               and exclave TCP ports (host ports parameterized:
+#                               POC_HUB_PORT / POC_HUB_TCP_PORT, defaults
+#                               18081 / 18443 so a local dev Hub can keep
+#                               8081/8443)
+#   hub_net      172.28.0.0/24  INTERNAL: Hub (172.28.0.10) + browser-worker
+#                               (172.28.0.11). internal:true => the worker has
+#                               NO default route: no internet, no channel_net,
+#                               no target_net. Its only path out is the Hub's
+#                               per-session CONNECT proxy on hub_net.
+#   channel_net  172.29.0.0/24  the separate egress channel: Hub gateway mTLS
+#                               listener (172.29.0.10:9443) <-> connector
+#                               (172.29.0.11). The worker has no route here.
+#   target_net   172.30.0.0/24  exclave side: connector (172.30.0.11) + the
+#                               HTTPS login target (172.30.0.12:443,
+#                               login.poc.test). The target sees the
+#                               CONNECTOR's IP, never the worker's or Hub's.
+#
+# Traffic path for a tunneled request:
+#   worker --CONNECT--> Hub gateway proxy (172.28.0.10, hub_net)
+#   Hub gateway --mTLS mux channel--> connector (channel_net)
+#   connector --TCP dial--> target (target_net)
+#
+# The worker also blocks ALL UDP egress (iptables/ip6tables OUTPUT REJECT via
+# the entrypoint, NET_ADMIN) — the network-level WebRTC/QUIC mitigation,
+# complementing block_webrtc:true in the launcher.
+#
+# Run:    docker compose -f poc/docker-compose.yml --profile browser up -d --build
+# Driver: bun poc/verify.ts   (brings the stack up itself, runs the checks,
+#                               tears everything down)
+# State:  ./poc/state (certs, leases, fpgen model) — created by poc/verify.ts
+#         or poc/certs/gen-certs.sh; gitignored.
+
+name: muzzle-browser-poc
+
+networks:
+  poc_pub:
+    ipam:
+      config:
+        - subnet: 172.27.0.0/24
+  hub_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  channel_net:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+  target_net:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  poc-data:
+
+services:
+  muzzle:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    profiles: ["browser"]
+    ports:
+      # Host ports are parameterized: 8081/8443 may be taken by a local dev
+      # Hub. The driver (poc/verify.ts) reads POC_HUB_PORT/POC_HUB_TCP_PORT.
+      - "${POC_HUB_PORT:-18081}:8081"
+      - "${POC_HUB_TCP_PORT:-18443}:8443"
+    environment:
+      API_PORT: "8081"
+      MUZZLE_EXCLAVE_TCP_PORT: "8443"
+      MUZZLE_DB_PATH: "/app/data/muzzle.db"
+      MUZZLE_ARTIFACT_DIR: "/app/data/artifacts"
+      MUZZLE_STATIC_DIR: "/app/web/dist"
+      MUZZLE_WEB_PASSWORD: "${MUZZLE_WEB_PASSWORD:-poc-web-password}"
+      # The verify driver mints its exclave identity through the build API;
+      # mock builds return the JSON credential block without compiling.
+      MUZZLE_BUILD_MOCK: "1"
+      # --- POC browser worker ---
+      MUZZLE_BROWSER_ENABLED: "1"
+      MUZZLE_BROWSER_WORKER_URL: "http://browser-worker:9300"
+      MUZZLE_BROWSER_WORKER_TOKEN: "${POC_WORKER_TOKEN:-poc-worker-token}"
+      MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
+      MUZZLE_BROWSER_OPT_IN_SECRETS: "poc-login"
+      MUZZLE_BROWSER_LEASE_DIR: "/state/leases"
+      MUZZLE_BROWSER_CHANNEL_CERTS_DIR: "/state/certs"
+      MUZZLE_BROWSER_CHANNEL_BIND: "172.29.0.10"
+      MUZZLE_BROWSER_CHANNEL_PORT: "9443"
+      MUZZLE_BROWSER_PROXY_BIND: "172.28.0.10"
+      # Advertise the hub_net IP, not the service name: compose DNS returns
+      # ALL of the Hub's addresses (poc_pub/hub_net/channel_net) and the
+      # per-session proxy is bound to the hub_net one only.
+      MUZZLE_BROWSER_PROXY_ADVERTISE_HOST: "172.28.0.10"
+      MUZZLE_BROWSER_SESSION_IDLE_MS: "600000"
+      MUZZLE_BROWSER_HEALTH_MS: "5000"
+      # POC-only: the login target presents a cert from the POC CA, which
+      # Firefox does not trust; production targets must present valid TLS.
+      MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1"
+    networks:
+      poc_pub:
+        ipv4_address: 172.27.0.10
+      hub_net:
+        ipv4_address: 172.28.0.10
+      channel_net:
+        ipv4_address: 172.29.0.10
+    volumes:
+      - poc-data:/app/data
+      - ./state:/state
+
+  browser-worker:
+    build:
+      context: ..
+      dockerfile: browser-worker/Dockerfile
+    profiles: ["browser"]
+    environment:
+      WORKER_CONTROL_TOKEN: "${POC_WORKER_TOKEN:-poc-worker-token}"
+      WORKER_PORT: "9300"
+      # fpgen model pre-provisioned by poc/verify.ts into ./state/fpgen.
+      CAMOUCAT_FPGEN_DATA: "/state/fpgen"
+    # The ONLY network of the worker: internal hub_net => no default route.
+    networks:
+      hub_net:
+        ipv4_address: 172.28.0.11
+    cap_add:
+      - NET_ADMIN # entrypoint blocks all UDP egress (iptables/ip6tables REJECT)
+    volumes:
+      - ./state:/state
+      # Camoucat browser cache (pinned build v159.0-beta.48, ~2.5 GB),
+      # pre-provisioned read-only from the host. Override with
+      # CAMOUCAT_CACHE_DIR if the cache lives elsewhere.
+      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/root/.cache/camoucat:ro
+      # The launcher writes a fontconfig runtime conf into the cache dir at
+      # every launch (the hash varies with the container's font set), so that
+      # one subdirectory must be writable; a tmpfs overlay keeps the host
+      # cache read-only while letting launches succeed.
+    tmpfs:
+      - /root/.cache/camoucat/fontconfig
+
+  connector:
+    build:
+      context: ..
+      dockerfile: poc/compose/Dockerfile.bun
+    command: bun poc/connector/main.ts
+    profiles: ["browser"]
+    environment:
+      GW_HOST: "172.29.0.10"
+      GW_PORT: "9443"
+      CERTS_DIR: "/state/certs"
+      LEASE_DIR: "/state/leases"
+      DEBUG_HEX: "1"
+      POLL_MS: "300"
+    networks:
+      channel_net:
+        ipv4_address: 172.29.0.11
+      target_net:
+        ipv4_address: 172.30.0.11
+    extra_hosts:
+      # The connector resolves the target hostname (the worker never does:
+      # CONNECT carries the hostname to the proxy).
+      - "login.poc.test:172.30.0.12"
+    volumes:
+      - ./state:/state
+    depends_on:
+      - muzzle
+
+  target:
+    build:
+      context: ..
+      dockerfile: poc/compose/Dockerfile.bun
+    command: bun poc/target/main.ts
+    profiles: ["browser"]
+    environment:
+      TARGET_TLS_KEY: "/state/certs/target.key"
+      TARGET_TLS_CERT: "/state/certs/target.crt"
+      HTTPS_PORT: "443"
+      TARGET_PASSWORD: "s3cret-poc-password"
+    networks:
+      target_net:
+        ipv4_address: 172.30.0.12
+    volumes:
+      - ./state:/state

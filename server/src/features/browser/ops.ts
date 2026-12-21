@@ -1,0 +1,511 @@
+/**
+ * POC browser worker: agent-facing browser ops on the exclave ops plane.
+ *
+ * Action-only surface: open / navigate / snapshot / act / fill_secret /
+ * screenshot / close. No raw cookies, no CDP, no evaluate, no network
+ * interception, no file://, no arbitrary browser commands — the worker API
+ * itself only accepts this whitelist, and the Hub re-checks policy
+ * (allowlist, opt-in, session binding) before every worker call.
+ *
+ * Fail-closed: while the feature is disabled or misconfigured the handler
+ * advertises NO capabilities (the methods do not exist on the wire) and
+ * answers browser_disabled if called directly.
+ *
+ * Audit: one shared policy object suppresses the per-action spam
+ * (browser.act / browser.snapshot record no rows) and tears down the
+ * sessions bound to a Hub tunnel session when that tunnel ends.
+ */
+import type { Database } from "bun:sqlite";
+import {
+  IsIn,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  Transform,
+  Validator,
+} from "@muzzle/validator";
+import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
+import type { ServerConfig } from "../../core/config";
+import type {
+  ExclaveOpsDescriptor,
+  ExclaveOpsHandler,
+  OpAuditContext,
+  OpAuditPolicy,
+  OpAuditRow,
+  OpOutcome,
+  OpsPeer,
+} from "../../core/ops";
+import {
+  buildOpsLimits,
+  COMPOSE_ERROR_MESSAGES,
+  ordinaryAuditRow,
+  parseOpId,
+  sendOpsError,
+  sendOpsOk,
+} from "../../core/ops";
+import { isRecord } from "../../core/validation";
+import { parseSecretKey } from "../secrets";
+import { resolveBrowserFill } from "./fill-policy";
+import {
+  asBrowserServiceError,
+  BrowserService,
+  type BrowserSession,
+  sessionHostAllowed,
+} from "./service";
+import { WorkerError } from "./worker-client";
+
+export const BROWSER_METHODS = [
+  "browser.open",
+  "browser.navigate",
+  "browser.snapshot",
+  "browser.act",
+  "browser.fill_secret",
+  "browser.screenshot",
+  "browser.close",
+] as const;
+export type BrowserMethod = (typeof BROWSER_METHODS)[number];
+
+type BrowserErrorCode =
+  | keyof typeof COMPOSE_ERROR_MESSAGES
+  | "browser_disabled"
+  | "session_not_found"
+  | "session_terminated"
+  | "not_allowed"
+  | "secret_not_opted_in"
+  | "secret_unsupported"
+  | "human_required"
+  | "worker_error";
+
+const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
+  ...COMPOSE_ERROR_MESSAGES,
+  browser_disabled: "Browser is disabled.",
+  session_not_found: "Browser session not found.",
+  session_terminated: "Browser session was terminated (worker lost); close it and open a new one.",
+  not_allowed: "Target is not allowed by the browser egress policy.",
+  secret_not_opted_in: "Secret is not opted in for browser fill.",
+  secret_unsupported: "Secret cannot be used for browser fill.",
+  human_required: "This step needs a human (MFA/CAPTCHA); out of POC scope.",
+  worker_error: "Browser worker request failed.",
+};
+
+// --- params DTOs (AGENTS.md: structured op input goes through Validator) -----
+
+const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const REF_RE = /^e[0-9]+$/;
+// https://host[:port][/path][?query][#frag] — no credentials, no whitespace.
+const HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:[/?#][^\s]*)?$/;
+
+class SessionParamsDto extends Validator {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+}
+
+class NavigateParamsDto extends Validator {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  @Matches(HTTPS_URL_RE)
+  @MaxLength(2048)
+  @IsString()
+  url: string;
+}
+
+class ActParamsDto extends Validator {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  @IsIn(["click", "fill", "type", "press"])
+  @IsString()
+  action: "click" | "fill" | "type" | "press";
+
+  // Decorator order is bottom-up: @IsOptional sits closest to the field so an
+  // absent value short-circuits before the type/constraint checks run.
+  @Matches(REF_RE)
+  @IsString()
+  @IsOptional()
+  ref?: string;
+
+  @MaxLength(4096)
+  @IsString()
+  @IsOptional()
+  text?: string;
+
+  @MaxLength(64)
+  @IsString()
+  @IsOptional()
+  key?: string;
+}
+
+class FillSecretParamsDto extends Validator {
+  @Matches(SESSION_ID_RE)
+  @IsString()
+  sessionId: string;
+
+  @IsString()
+  @Transform(parseSecretKey)
+  secretKey: string;
+
+  @Matches(REF_RE)
+  @IsString()
+  @IsOptional()
+  ref?: string;
+
+  @IsIn(["username", "password"])
+  @IsString()
+  @IsOptional()
+  field?: "username" | "password";
+}
+
+/** action/companion requirements are domain logic on top of the DTO shapes. */
+function actCompanionsOk(action: string, ref?: string, text?: string, key?: string): boolean {
+  switch (action) {
+    case "click":
+      return ref !== undefined;
+    case "fill":
+    case "type":
+      return ref !== undefined && text !== undefined;
+    case "press":
+      return ref !== undefined && key !== undefined;
+    default:
+      return false;
+  }
+}
+
+interface OpContext {
+  conn: OpsPeer;
+  opId: number;
+  params: Record<string, unknown>;
+}
+
+type OpsHandlerFn = (db: Database, ctx: OpContext) => Promise<OpOutcome>;
+
+function sendOk(conn: OpsPeer, opId: number, result: unknown): OpOutcome {
+  sendOpsOk(conn, opId, result);
+  return { status: "ok", errorCode: null };
+}
+
+function sendErr(
+  conn: OpsPeer,
+  opId: number | null,
+  code: BrowserErrorCode,
+  details?: Record<string, unknown>,
+): OpOutcome {
+  sendOpsError(conn, opId, code, CODE_MESSAGES[code], details);
+  return { status: "err", errorCode: code };
+}
+
+function sendServiceError(conn: OpsPeer, opId: number, error: unknown): OpOutcome {
+  const mapped = asBrowserServiceError(error);
+  return sendErr(conn, opId, mapped.code, { reason: mapped.message });
+}
+
+type SessionGate = { ok: true; session: BrowserSession } | { ok: false; outcome: OpOutcome };
+
+/**
+ * The session binding gate every session-scoped op runs: the session must
+ * exist, belong to this exclave AND this Hub tunnel session, and be active.
+ * A binding mismatch answers not-found so existence does not leak across
+ * exclaves or tunnels.
+ */
+function requireSession(
+  service: BrowserService,
+  conn: OpsPeer,
+  opId: number,
+  sessionId: string,
+): SessionGate {
+  const session = service.getForCaller(sessionId, conn.identity.exclaveId, conn.sessionId ?? "");
+  if (!session) {
+    return { ok: false, outcome: sendErr(conn, opId, "session_not_found") };
+  }
+  if (session.status !== "active") {
+    return { ok: false, outcome: sendErr(conn, opId, "session_terminated") };
+  }
+  return { ok: true, session };
+}
+
+/** Host (and port) of an already-DTO-validated https URL. */
+function urlHost(url: string): { host: string; port: number } | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
+      return null;
+    }
+    return { host: parsed.hostname, port: parsed.port === "" ? 443 : Number(parsed.port) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The one audit policy object shared by every browser.* method:
+ * - browser.act / browser.snapshot record NO row (no per-click spam);
+ * - the lifecycle ops (open, navigate, fill_secret, screenshot, close) record
+ *   the ordinary row — their params carry sessionId/secretKey/url only,
+ *   never secret or cookie values;
+ * - onTeardown destroys the browser sessions bound to the ending Hub tunnel
+ *   session and emits one synthetic browser.close row per destroyed session.
+ */
+class BrowserAuditPolicy implements OpAuditPolicy {
+  constructor(private readonly service: BrowserService | null) {}
+
+  onOp(ctx: OpAuditContext): OpAuditRow[] {
+    if (ctx.method === "browser.act" || ctx.method === "browser.snapshot") {
+      return [];
+    }
+    return [ordinaryAuditRow(ctx)];
+  }
+
+  onTeardown(
+    ctx: { exclaveId: string; sessionId: string | null; reason: string },
+    emit: (method: string, row: OpAuditRow) => void,
+  ): void {
+    if (this.service === null || ctx.sessionId === null) return;
+    const service = this.service;
+    const bound = service
+      .listSessions()
+      .filter((s) => s.exclaveId === ctx.exclaveId && s.hubSessionId === ctx.sessionId);
+    if (bound.length === 0) return;
+    void service.teardownHubSession(ctx.exclaveId, ctx.sessionId, ctx.reason).catch(() => {});
+    for (const session of bound) {
+      emit("browser.close", {
+        opId: null,
+        params: { sessionId: session.sessionId, trigger: "hub_session_end", reason: ctx.reason },
+        status: "ok",
+        errorCode: null,
+        durationMs: 0,
+      });
+    }
+  }
+}
+
+export function createBrowserOpsHandler(
+  db: Database,
+  config: ServerConfig,
+  service: BrowserService | null,
+): ExclaveOpsHandler {
+  const readiness = service?.ready();
+  const ready = readiness?.ok === true;
+  const auditPolicy = new BrowserAuditPolicy(service);
+  // Narrowed once here: the method tables below never need a non-null
+  // assertion because a not-ready feature gets the disabled table instead.
+  let METHODS: Record<BrowserMethod, OpsHandlerFn> = buildDisabledMethods(service);
+  if (readiness?.ok === true && service !== null) {
+    METHODS = buildMethods(config, service);
+  }
+
+  return {
+    describe(): ExclaveOpsDescriptor {
+      const descriptor: ExclaveOpsDescriptor = {
+        // Fail-closed advertisement: a disabled/misconfigured browser feature
+        // puts no browser.* method on the wire at all.
+        capabilities: ready ? [...BROWSER_METHODS] : [],
+        limits: buildOpsLimits(config),
+      };
+      if (ready) {
+        descriptor.auditPolicies = Object.fromEntries(
+          BROWSER_METHODS.map((method) => [method, auditPolicy]),
+        );
+      }
+      return descriptor;
+    },
+    async handle(conn, payload): Promise<OpOutcome> {
+      const opId = parseOpId(payload.opId);
+      try {
+        const method = payload.method;
+        const params = payload.params;
+        if (opId === null || typeof method !== "string" || !isRecord(params)) {
+          return sendErr(conn, opId, "bad_request");
+        }
+        if (!Object.hasOwn(METHODS, method)) {
+          return sendErr(conn, opId, "unknown_op");
+        }
+        return await METHODS[method as BrowserMethod](db, { conn, opId, params });
+      } catch {
+        return sendErr(conn, opId, "server_error");
+      }
+    },
+  };
+}
+
+/** Every method answers browser_disabled while the feature is not ready. */
+function buildDisabledMethods(service: BrowserService | null): Record<BrowserMethod, OpsHandlerFn> {
+  const disabled: OpsHandlerFn = async (_db, ctx) => {
+    const ready = service?.ready();
+    const reason = ready && !ready.ok ? ready.reason : "disabled";
+    return sendErr(ctx.conn, ctx.opId, "browser_disabled", { reason });
+  };
+  return {
+    "browser.open": disabled,
+    "browser.navigate": disabled,
+    "browser.snapshot": disabled,
+    "browser.act": disabled,
+    "browser.fill_secret": disabled,
+    "browser.screenshot": disabled,
+    "browser.close": disabled,
+  };
+}
+
+function buildMethods(
+  config: ServerConfig,
+  service: BrowserService,
+): Record<BrowserMethod, OpsHandlerFn> {
+  /**
+   * Session-op failure mapping: when the worker is unreachable the session is
+   * marked terminated immediately (fail closed) and the op answers
+   * session_terminated, so a crashed worker cannot leave sessions looking
+   * alive until the next health-timer beat.
+   */
+  const failOp = (ctx: OpContext, session: BrowserSession, error: unknown): OpOutcome => {
+    if (error instanceof WorkerError && error.code === "unreachable") {
+      service.markTerminated(session.sessionId, "worker unreachable");
+      return sendErr(ctx.conn, ctx.opId, "session_terminated");
+    }
+    return sendServiceError(ctx.conn, ctx.opId, error);
+  };
+
+  return {
+    "browser.open": async (_db, ctx) => {
+      // Browser sessions bind to a live Hub tunnel session; the ephemeral
+      // pre-HELLO path has none.
+      if (!ctx.conn.sessionId) {
+        return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "no_hub_session" });
+      }
+      try {
+        const session = await service.open(ctx.conn.identity.exclaveId, ctx.conn.sessionId);
+        return sendOk(ctx.conn, ctx.opId, { sessionId: session.sessionId });
+      } catch (error) {
+        return sendServiceError(ctx.conn, ctx.opId, error);
+      }
+    },
+
+    "browser.navigate": async (_db, ctx) => {
+      const params = NavigateParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      const { sessionId, url } = params.value;
+      const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
+      if (!gate.ok) return gate.outcome;
+      const target = urlHost(url);
+      if (!target) return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "url" });
+      // Hub-side policy check BEFORE the worker ever sees the URL: https/443
+      // only and the host inside the allowlist. No fallback to another mode.
+      if (target.port !== 443 || !sessionHostAllowed(config, target.host)) {
+        return sendErr(ctx.conn, ctx.opId, "not_allowed", { host: target.host });
+      }
+      try {
+        const result = await service.worker.navigate(sessionId, url);
+        const finalHost = urlHost(result.url)?.host ?? target.host;
+        service.recordNavigation(gate.session, finalHost);
+        return sendOk(ctx.conn, ctx.opId, { url: result.url, title: result.title });
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.snapshot": async (_db, ctx) => {
+      const params = SessionParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
+      if (!gate.ok) return gate.outcome;
+      try {
+        const result = await service.worker.snapshot(params.value.sessionId);
+        service.touch(gate.session);
+        // The worker returns an aria snapshot (roles/names, never input
+        // values); password fields are masked by construction.
+        return sendOk(ctx.conn, ctx.opId, { snapshot: result.snapshot });
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.act": async (_db, ctx) => {
+      const params = ActParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      const { sessionId, action, ref, text, key } = params.value;
+      if (!actCompanionsOk(action, ref, text, key)) {
+        return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "action_companions" });
+      }
+      const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
+      if (!gate.ok) return gate.outcome;
+      try {
+        await service.worker.act(sessionId, { action, ref, text, key });
+        service.touch(gate.session);
+        return sendOk(ctx.conn, ctx.opId, { ok: true });
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.fill_secret": async (db, ctx) => {
+      const params = FillSecretParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      const { sessionId, secretKey, ref, field } = params.value;
+      if (ref !== undefined && field === undefined) {
+        return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "field_required_with_ref" });
+      }
+      const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
+      if (!gate.ok) return gate.outcome;
+      const resolution = resolveBrowserFill(db, config, secretKey, gate.session.currentHost);
+      if (!resolution.ok) {
+        return sendErr(ctx.conn, ctx.opId, resolution.error.code, {
+          reason: resolution.error.message,
+        });
+      }
+      try {
+        // Only the fields a fill needs cross to the worker — never the whole
+        // secret — and the answer carries field names, never values.
+        const result = await service.worker.fillSecret(sessionId, {
+          username: resolution.values.username,
+          password: resolution.values.password,
+          ref,
+          field,
+        });
+        service.recordFillSecret(gate.session, secretKey, result.filled);
+        return sendOk(ctx.conn, ctx.opId, { filled: result.filled });
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.screenshot": async (_db, ctx) => {
+      const params = SessionParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
+      if (!gate.ok) return gate.outcome;
+      try {
+        const result = await service.worker.screenshot(params.value.sessionId);
+        service.touch(gate.session);
+        // The answer must fit the ops frame budget like any other result.
+        const budget = Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES);
+        if (result.imageBase64.length + 256 > budget) {
+          return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "too_large" });
+        }
+        return sendOk(ctx.conn, ctx.opId, {
+          imageBase64: result.imageBase64,
+          mimeType: result.mimeType,
+        });
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+    },
+
+    "browser.close": async (_db, ctx) => {
+      const params = SessionParamsDto.validate(ctx.params);
+      if (!params.ok) return sendErr(ctx.conn, ctx.opId, "bad_request");
+      // Close also accepts terminated sessions: tearing down the local state
+      // must stay possible after a worker loss (the worker call is
+      // best-effort inside service.close).
+      const session = service.getForCaller(
+        params.value.sessionId,
+        ctx.conn.identity.exclaveId,
+        ctx.conn.sessionId ?? "",
+      );
+      if (!session) return sendErr(ctx.conn, ctx.opId, "session_not_found");
+      await service.close(params.value.sessionId, "closed by agent");
+      return sendOk(ctx.conn, ctx.opId, { ok: true });
+    },
+  };
+}

@@ -1,0 +1,126 @@
+/**
+ * POC: local HTTPS login target used to validate the browser-worker egress path.
+ *
+ * HTTPS ONLY (the plain-HTTP and echo servers of the throwaway spike are
+ * dropped — the POC proves the HTTPS/443 path). The site has:
+ *  - GET  /          login form (autocomplete attributes let the browser worker
+ *                    fill it generically) plus subresources on a disallowed host
+ *  - POST /login     form login; sets an HttpOnly session cookie on success
+ *  - GET  /private   protected page, requires the session cookie
+ *  - GET  /redirect  302 to a disallowed host (proves redirect blocking)
+ *  - GET  /echo-peer plain-text peer address (proves which IP the target sees)
+ *
+ * Every request is logged to stdout as one JSON line
+ * {ts, server:"https", method, url, peer} — the verify driver greps these lines
+ * to prove the target observes the CONNECTOR source IP, never the worker one.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import type http from "node:http";
+import https from "node:https";
+import type net from "node:net";
+
+export const TEST_USER = "alice";
+export const DEFAULT_TARGET_PASSWORD = "s3cret-poc-password";
+export const DISALLOWED_HOST = "disallowed.example";
+
+export interface TargetOptions {
+  host?: string; // bind address (default 0.0.0.0)
+  httpsPort?: number; // default 443
+  password?: string; // default DEFAULT_TARGET_PASSWORD
+  tlsKeyPath: string; // PEM file paths (mounted from the state dir)
+  tlsCertPath: string;
+  log?: (m: string) => void;
+}
+
+export interface TargetHandle {
+  httpsPort: number;
+  stop: () => Promise<void>;
+}
+
+export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
+  const host = opts.host ?? "0.0.0.0";
+  const password = opts.password ?? DEFAULT_TARGET_PASSWORD;
+  const log = opts.log ?? ((m: string) => console.log(m));
+
+  // One JSON line per request — greppable proof of the observed peer address.
+  const record = (req: http.IncomingMessage) => {
+    const line = {
+      ts: new Date().toISOString(),
+      server: "https",
+      method: req.method ?? "",
+      url: req.url ?? "",
+      peer: `${req.socket.remoteAddress ?? "?"}:${req.socket.remotePort ?? "?"}`,
+    };
+    console.log(JSON.stringify(line));
+  };
+
+  const loginPage = `<!doctype html><html><body>
+<h1>POC login</h1>
+<form method="POST" action="/login">
+<input id="user" name="user" autocomplete="username" />
+<input id="pass" name="pass" type="password" autocomplete="current-password" />
+<button id="submit" type="submit">Log in</button>
+</form>
+<img src="https://${DISALLOWED_HOST}/pixel.png" />
+<script src="https://${DISALLOWED_HOST}/x.js"></script>
+</body></html>`;
+
+  const httpsServer = https.createServer(
+    {
+      key: fs.readFileSync(opts.tlsKeyPath),
+      cert: fs.readFileSync(opts.tlsCertPath),
+    },
+    (req, res) => {
+      record(req);
+      if (req.method === "GET" && req.url === "/") {
+        res.setHeader("content-type", "text/html");
+        res.end(loginPage);
+      } else if (req.method === "POST" && req.url === "/login") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const params = new URLSearchParams(body);
+          if (params.get("user") === TEST_USER && params.get("pass") === password) {
+            const cookie = `session=${crypto.randomBytes(16).toString("hex")}`;
+            res.setHeader("set-cookie", `${cookie}; HttpOnly; Path=/`);
+            res.writeHead(302, { location: "/private" });
+            res.end();
+          } else {
+            res.writeHead(401);
+            res.end("bad credentials");
+          }
+        });
+      } else if (req.method === "GET" && req.url === "/private") {
+        const cookie = req.headers.cookie ?? "";
+        if (!cookie.includes("session=")) {
+          res.writeHead(401);
+          res.end("authentication required");
+          return;
+        }
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<html><body><h1>Private</h1><p>Logged in as ${TEST_USER}</p>` +
+            "<p>cookie-present: true</p></body></html>",
+        );
+      } else if (req.method === "GET" && req.url === "/redirect") {
+        res.writeHead(302, { location: `https://${DISALLOWED_HOST}/` });
+        res.end();
+      } else if (req.method === "GET" && req.url === "/echo-peer") {
+        res.setHeader("content-type", "text/plain");
+        res.end(`${req.socket.remoteAddress ?? "?"}:${req.socket.remotePort ?? "?"}\n`);
+      } else {
+        res.writeHead(404);
+        res.end("nope");
+      }
+    },
+  );
+  await new Promise<void>((res) => httpsServer.listen(opts.httpsPort ?? 443, host, res));
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+
+  log(`target https up on ${host}:${httpsPort}`);
+  return {
+    httpsPort,
+    stop: () => new Promise<void>((res) => httpsServer.close(() => res())),
+  };
+}

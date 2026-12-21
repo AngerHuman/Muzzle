@@ -107,6 +107,38 @@ export interface ServerConfig {
   sudoGrantTtlSec: number;
   /** `timeoutMs` applied when a sudo request does not carry one; clamped like `SUDO_REQUEST_LIMITS`. */
   sudoDefaultTimeoutMs: number;
+  // --- POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
+  /** Browser feature master switch. Default false: every browser.* op fails closed. */
+  browserEnabled: boolean;
+  /** Base URL of the browser-worker control API (e.g. http://browser-worker:9300). */
+  browserWorkerUrl?: string;
+  /** Shared secret authenticating the Hub -> worker control channel. */
+  browserWorkerToken?: string;
+  /** Domain allowlist enforced on the gateway AND checked Hub-side on navigate. Empty = deny all. */
+  browserAllowlist: string[];
+  /** Secret keys opted in for browser.fill_secret. Empty = no secret can be filled. */
+  browserOptInSecrets: string[];
+  /** Directory the Hub writes per-exclave connector lease files into (connector polls it). */
+  browserLeaseDir?: string;
+  /** Directory with gateway.key/gateway.crt/ca.crt for the mTLS egress channel listener. */
+  browserChannelCertsDir?: string;
+  /** Bind address of the mTLS egress channel listener (channel network only). */
+  browserChannelBind: string;
+  /** Port of the mTLS egress channel listener; 0 = ephemeral. */
+  browserChannelPort: number;
+  /** Bind address of the per-session CONNECT proxies (must be reachable from the worker only). */
+  browserProxyBind: string;
+  /** Host the worker uses to reach the per-session proxy (advertised in the proxy URL). */
+  browserProxyAdvertiseHost: string;
+  /** Idle browser sessions are closed after this many milliseconds. */
+  browserSessionIdleMs: number;
+  /** Worker health-check interval; failures mark the worker's sessions terminated. */
+  browserHealthMs: number;
+  /**
+   * POC-only: pass ignoreHTTPSErrors to worker contexts (self-signed test
+   * targets). Default false — production targets must present valid TLS.
+   */
+  browserIgnoreHTTPSErrors: boolean;
 }
 
 export type ConfigOverrides = Partial<ServerConfig>;
@@ -353,6 +385,18 @@ function trimmedEnv(raw: string | undefined): string | undefined {
   return result.ok ? result.value.value : undefined;
 }
 
+/**
+ * CSV env list (allowlist, opt-in keys). A CSV split is a documented
+ * domain exception (same class as the CORS origin list): it is not a
+ * field-shape validation. Entries are trimmed; blanks dropped.
+ */
+function csvEnv(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 // --- documented domain exceptions (AGENTS.md): not DTO shapes ----------------
 // boolEnv is a truthy-set parser, renamedEnv is a deprecation fallback chain,
 // resolvePassword is credential resolution with side conditions, and the CORS
@@ -522,5 +566,30 @@ export function loadConfig(
     sudoDefaultTimeoutMs:
       overrides.sudoDefaultTimeoutMs ??
       clampedInt(env.MUZZLE_SUDO_DEFAULT_TIMEOUT_MS, 60_000, DEFAULT_TIMEOUT_ENV),
+    // POC browser worker. Disabled by default; every knob fails closed (empty
+    // allowlist / opt-in list denies everything) so a half-configured enable
+    // cannot leak egress or secrets.
+    browserEnabled: overrides.browserEnabled ?? boolEnv(env.MUZZLE_BROWSER_ENABLED),
+    browserWorkerUrl: overrides.browserWorkerUrl ?? trimmedEnv(env.MUZZLE_BROWSER_WORKER_URL),
+    browserWorkerToken: overrides.browserWorkerToken ?? trimmedEnv(env.MUZZLE_BROWSER_WORKER_TOKEN),
+    browserAllowlist: overrides.browserAllowlist ?? csvEnv(env.MUZZLE_BROWSER_ALLOWLIST),
+    browserOptInSecrets: overrides.browserOptInSecrets ?? csvEnv(env.MUZZLE_BROWSER_OPT_IN_SECRETS),
+    browserLeaseDir: overrides.browserLeaseDir ?? trimmedEnv(env.MUZZLE_BROWSER_LEASE_DIR),
+    browserChannelCertsDir:
+      overrides.browserChannelCertsDir ?? trimmedEnv(env.MUZZLE_BROWSER_CHANNEL_CERTS_DIR),
+    browserChannelBind:
+      overrides.browserChannelBind ?? (trimmedEnv(env.MUZZLE_BROWSER_CHANNEL_BIND) || "127.0.0.1"),
+    browserChannelPort:
+      overrides.browserChannelPort ?? nonNegativeInt(env.MUZZLE_BROWSER_CHANNEL_PORT, 0),
+    browserProxyBind:
+      overrides.browserProxyBind ?? (trimmedEnv(env.MUZZLE_BROWSER_PROXY_BIND) || "127.0.0.1"),
+    browserProxyAdvertiseHost:
+      overrides.browserProxyAdvertiseHost ??
+      (trimmedEnv(env.MUZZLE_BROWSER_PROXY_ADVERTISE_HOST) || "127.0.0.1"),
+    browserSessionIdleMs:
+      overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
+    browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),
+    browserIgnoreHTTPSErrors:
+      overrides.browserIgnoreHTTPSErrors ?? boolEnv(env.MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS),
   };
 }

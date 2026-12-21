@@ -43,3 +43,8 @@ skills/
 
 # local secrets
 secrets.json
+
+# POC browser worker (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm):
+# runtime state (certs, leases, fpgen model) and the worker's isolated install
+poc/state/
+browser-worker/node_modules/
