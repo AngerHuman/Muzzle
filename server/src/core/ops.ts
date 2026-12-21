@@ -62,11 +62,10 @@ export interface ExclaveOpsDescriptor {
    */
   methodRateLimits?: Record<string, MethodRateLimit>;
   /**
-   * Feature-owned audit policies keyed by method. The hub's op audit recorder
-   * delegates a method's audit row to its policy when one is declared (the
-   * policy may replace the ordinary row with zero, one or more rows); methods
-   * without a policy record exactly as before. Absent means no method has a
-   * policy. The contract is neutral: no feature method names appear here.
+   * Feature-owned audit hooks keyed by method. The hub's recorder delegates a
+   * method's audit row to its hook when one is declared (the hook may replace
+   * the ordinary row with zero, one or more rows); methods without a hook
+   * record exactly as before. Neutral: no feature method names here.
    */
   auditPolicies?: Record<string, OpAuditPolicy>;
 }
@@ -78,23 +77,19 @@ export interface OpOutcome {
   /** Set when the op touched an external source; absent for local ops. */
   sourceId?: string;
   /**
-   * Sanitized observation a feature handler attaches for its audit policy
+   * Sanitized observation a feature handler attaches for its audit hook
    * (e.g. manifest or chunk metadata). Never raw payloads, secrets or
-   * response data; the policy contract below is the only consumer.
+   * response data.
    */
   audit?: unknown;
-  /**
-   * Milliseconds until a rate-limited caller may retry, set by the
-   * composer's rate gate. Policies use it so backoff cannot cut an active
-   * attempt short.
-   */
+  /** Milliseconds until a rate-limited caller may retry, set by the rate gate. */
   retryAfterMs?: number;
 }
 
 /**
- * One audit row a policy asks the recorder to persist and broadcast.
- * Synthetic rows (`opId` null) carry a versioned audit payload in `params`;
- * ordinary rows carry the raw request params exactly as the wire sent them.
+ * One audit row a hook asks the recorder to persist and broadcast. Synthetic
+ * rows (`opId` null) carry a versioned audit payload in `params`; ordinary
+ * rows carry the raw request params exactly as the wire sent them.
  */
 export interface OpAuditRow {
   readonly opId: number | null;
@@ -104,7 +99,7 @@ export interface OpAuditRow {
   readonly durationMs: number;
 }
 
-/** Everything a policy sees about one settled op. */
+/** Everything a hook sees about one settled op. */
 export interface OpAuditContext {
   readonly exclaveId: string;
   readonly sessionId: string | null;
@@ -121,55 +116,41 @@ export interface OpAuditContext {
 export interface OpAuditTeardownContext {
   readonly exclaveId: string;
   readonly sessionId: string | null;
-  /** The hub's close reason; policies map it onto their own vocabulary. */
+  /** The hub's close reason; hooks map it onto their own vocabulary. */
   readonly reason: string;
 }
 
 /**
- * The recorder-owned logging callback a bound policy emits rows through, so
- * rows produced outside an op call (idle timers, teardown) are inserted and
- * broadcast exactly like op-time rows. Never throws.
+ * Records one audit row outside the rows an op call returns (idle timers,
+ * teardown finishes), through the recorder's shared insert+broadcast path.
+ * `method` is feature-owned knowledge. Never throws.
  */
-export interface OpAuditSink {
-  record(entry: {
-    readonly exclaveId: string;
-    readonly sessionId: string | null;
-    readonly method: string;
-    readonly row: OpAuditRow;
-  }): void;
-}
+export type OpAuditEmit = (method: string, row: OpAuditRow) => void;
 
 /**
- * A feature-owned audit policy for one op method, declared through
- * `ExclaveOpsDescriptor.auditPolicies`. The hub's recorder calls `onOp`
- * instead of writing the ordinary audit row; a policy throws nowhere — the
- * recorder catches any throw and falls back to the ordinary row, so a policy
- * can never break or delay the op response or its wire result.
- *
- * The contract is deliberately neutral: it names no feature methods. All
- * feature-specific behavior (payload shapes, correlation keys, timers) lives
- * in the feature that declares the policy.
+ * A feature-owned audit hook, declared through
+ * `ExclaveOpsDescriptor.auditPolicies`. The recorder calls `onOp` instead of
+ * writing the ordinary audit row and catches any throw, falling back to the
+ * ordinary row — a hook can never break or delay the op response. Neutral: no
+ * feature method names here; all feature behavior (payload shapes, correlation
+ * keys, timers) lives in the declaring feature. One hook object may be
+ * registered under several method keys; its `onTeardown` is notified once.
  */
 export interface OpAuditPolicy {
   /**
-   * Binds the recorder-owned sink once, at wiring time, so the policy can
-   * emit rows outside an op call (idle timers, teardown finishes). Optional:
-   * a policy that only filters per-op rows never needs it.
-   */
-  bind?(sink: OpAuditSink): void;
-  /**
    * Called after the op settled, INSTEAD of the ordinary audit row. Returns
-   * the rows to record; an empty array suppresses the row entirely. Rows
-   * share the op's exclaveId/sessionId/method; synthetic rows use `opId`
-   * null and a versioned audit payload.
+   * the rows to record (empty suppresses); they share the op's
+   * exclaveId/sessionId/method, synthetic rows use `opId` null and a
+   * versioned payload. `emit` records rows produced outside this call
+   * (timers) through the same insert+broadcast path.
    */
-  onOp(ctx: OpAuditContext): OpAuditRow[];
+  onOp(ctx: OpAuditContext, emit: OpAuditEmit): OpAuditRow[];
   /**
-   * Session-end notification (close, supersede, evict, shutdown). The policy
-   * closes any in-memory state it holds for the session and emits finish
-   * rows through the bound sink. Must be idempotent.
+   * Session-end notification (close, supersede, evict, shutdown). Closes the
+   * hook's in-memory state for the session and emits finish rows through
+   * `emit`. Must be idempotent.
    */
-  onTeardown?(ctx: OpAuditTeardownContext): void;
+  onTeardown?(ctx: OpAuditTeardownContext, emit: OpAuditEmit): void;
 }
 
 /** The ordinary audit row for a settled op: opId set, raw request params. */
@@ -181,32 +162,6 @@ export function ordinaryAuditRow(ctx: OpAuditContext): OpAuditRow {
     errorCode: ctx.outcome.errorCode,
     durationMs: Math.max(0, Math.round(performance.now() - ctx.startedAt)),
   };
-}
-
-/**
- * Generic in-memory dedupe for policies that suppress repeated identical
- * successful responses: key -> last successful fingerprint. A `null`
- * fingerprint is a valid value (e.g. a null manifest), distinct from
- * "nothing recorded yet". In-memory only: after a restart the map is empty
- * and one repeated success row is acceptable.
- */
-export class AuditDedupe {
-  private readonly lastSuccess = new Map<string, string | null>();
-
-  /**
-   * True when this success must be logged — the first for `key`, or a
-   * fingerprint different from the last one recorded — and records it.
-   */
-  shouldLogSuccess(key: string, fingerprint: string | null): boolean {
-    if (this.lastSuccess.has(key) && this.lastSuccess.get(key) === fingerprint) return false;
-    this.lastSuccess.set(key, fingerprint);
-    return true;
-  }
-
-  /** Errors always log and reset the fingerprint, so recovery is logged again. */
-  noteError(key: string): void {
-    this.lastSuccess.delete(key);
-  }
 }
 
 /**

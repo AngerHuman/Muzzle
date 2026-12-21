@@ -1,34 +1,29 @@
 /**
  * The `update.*` ops (`docs/design/self-update.md`).
  *
- * The artifact is fetched over the existing mTLS ops plane rather than a new
- * HTTP endpoint: the certificate that opened the tunnel already names the
- * exclave, so `update.fetch` takes an offset and a length and nothing else —
- * there is no id parameter to tamper with, and an exclave can only ever read
- * the artifact built for its own certificate.
- *
- * The transfer is chunked and pull-based: the exclave asks for the next 48 KiB
- * only after it has written the previous one, so backpressure is the caller's
- * natural pace and the Hub never buffers a whole binary per request.
+ * The artifact is fetched over the existing mTLS ops plane: the certificate
+ * that opened the tunnel already names the exclave, so `update.fetch` takes
+ * an offset and a length and nothing else — an exclave can only ever read the
+ * artifact built for its own certificate. The transfer is chunked and
+ * pull-based (48 KiB per op), so backpressure is the caller's natural pace.
  *
  * One artifact is thousands of chunk ops, so `update.fetch` runs on its own
- * per-exclave rate window (`UPDATE_FETCH_OPS_PER_WINDOW`) instead of spending
- * the shared tool-ops budget; `update.check` stays on the shared window.
+ * per-exclave rate window (`UPDATE_FETCH_OPS_PER_WINDOW`); `update.check`
+ * stays on the shared window.
  *
- * Audit policy (this module owns it; the hub's recorder only executes it):
- * a chunked download is one logical event, not thousands of rows.
- * `update.fetch` writes two rows per download attempt — a `start` row on the
- * first successful chunk and a `finish` row on eof, terminal error, session
- * teardown or idle timeout — both synthetic (`opId` null) with a versioned
- * audit payload. `update.check` keeps ordinary rows but suppresses a repeated
- * identical successful manifest via the generic `AuditDedupe` helper. All
- * state is in-memory: a Hub restart loses it, and the next download simply
- * starts a new attempt with a new `transferId` (an orphan `start` row is
- * accepted; no finish is synthesized on startup).
+ * Audit (owned here; the hub's recorder only executes the hook): a chunked
+ * download is one logical event, not thousands of rows. `update.fetch` writes
+ * two rows per attempt — `start` on the first successful chunk, `finish` on
+ * eof, terminal error, session teardown or idle timeout — both synthetic
+ * (`opId` null) with a versioned `{ v: 1, ... }` payload. `update.check`
+ * keeps ordinary rows but suppresses a repeated identical successful
+ * manifest. All state is in-memory: a Hub restart loses it and the next
+ * download starts a new attempt with a new `transferId` (an orphan `start`
+ * is accepted; no finish is synthesized on startup).
  *
  * A revoked exclave never gets here (the handshake answers 4403), and every
- * answer re-reads the row: a fleet rollback mid-download changes what the next
- * chunk describes, never leaks bytes across exclaves.
+ * answer re-reads the row: a fleet rollback mid-download changes what the
+ * next chunk describes, never leaks bytes across exclaves.
  */
 
 import type { Database } from "bun:sqlite";
@@ -41,15 +36,14 @@ import {
 import { IsInt, Max, Min, Validator } from "@muzzle/validator";
 import type { ServerConfig } from "../../core/config";
 import {
-  AuditDedupe,
   buildOpsLimits,
   COMPOSE_ERROR_MESSAGES,
   type ExclaveOpsDescriptor,
   type ExclaveOpsHandler,
   type OpAuditContext,
+  type OpAuditEmit,
   type OpAuditPolicy,
   type OpAuditRow,
-  type OpAuditSink,
   type OpAuditTeardownContext,
   type OpOutcome,
   type OpsPeer,
@@ -109,17 +103,15 @@ export const UPDATE_OPS_METHODS = ["update.check", "update.fetch"] as const;
 export const UPDATE_FETCH_OPS_PER_WINDOW = 4096;
 
 /**
- * Default idle window for an active `update.fetch` attempt: a minute without
- * a chunk means the downloader is gone, and the attempt is finished as
- * `idle_timeout`. Well above the default 10 s rate window and any single
- * chunk round-trip; a `rate_limited` answer extends the deadline by its
- * `retryAfterMs`, so backoff never cuts an attempt short.
+ * Idle window for an active `update.fetch` attempt: a minute without a chunk
+ * means the downloader is gone (`idle_timeout`). A `rate_limited` answer moves
+ * the deadline to at least `now + retryAfterMs`, so backoff never cuts an
+ * attempt short.
  */
 export const UPDATE_FETCH_IDLE_TIMEOUT_MS = 60_000;
 
-/** Injectable seams for the `update.fetch` audit policy (tests drive the idle timeout). */
-export interface UpdateFetchAuditOptions {
-  /** Idle window without a chunk before an active attempt is finished; see {@link UPDATE_FETCH_IDLE_TIMEOUT_MS}. */
+/** Injectable seams for the update audit hook (tests drive the idle timeout). */
+export interface UpdateAuditOptions {
   idleTimeoutMs?: number;
   /** Monotonic clock; defaults to `performance.now()`. */
   now?: () => number;
@@ -129,59 +121,30 @@ export interface UpdateFetchAuditOptions {
 }
 
 /**
- * The sanitized observation a successful `update.fetch` attaches to its
- * outcome for the audit policy: chunk metadata only, never `dataBase64`.
+ * The sanitized observations the handler attaches to successful outcomes.
+ * Classes, not plain objects: the audit hook narrows with `instanceof` — one
+ * typed path, and a malformed or foreign observation falls back to the
+ * ordinary row. Chunk metadata only, never `dataBase64` or secrets.
  */
-interface FetchChunkObservation {
-  readonly offset: number;
-  readonly eof: boolean;
-  /** Bytes this response carried (retries can overlap earlier chunks). */
-  readonly chunkBytes: number;
-  readonly sizeBytes: number;
-  readonly version: string | null;
-  readonly sha256: string | null;
-  /** Legacy correlation snapshot for artifacts with no sha256. */
-  readonly path: string;
+export class FetchChunkObservation {
+  constructor(
+    readonly offset: number,
+    readonly eof: boolean,
+    /** Bytes this response carried (retries can overlap earlier chunks). */
+    readonly chunkBytes: number,
+    readonly sizeBytes: number,
+    readonly version: string | null,
+    readonly sha256: string | null,
+    /** Legacy correlation snapshot for artifacts with no sha256. */
+    readonly path: string,
+  ) {}
 }
 
-/** The sanitized observation a successful `update.check` attaches to its outcome. */
-interface CheckObservation {
-  readonly manifest: UpdateManifest | null;
+export class CheckObservation {
+  constructor(readonly manifest: UpdateManifest | null) {}
 }
 
-/**
- * Shape guards for the feature-internal observations above. Exception to the
- * DTO rule: these are in-memory objects this module's own handler builds and
- * its own policy reads (typed at both ends), not wire or config input — the
- * same handwritten narrowing `ports-v2`'s frame translation uses.
- */
-function asFetchChunkObservation(audit: unknown): FetchChunkObservation | null {
-  if (!isRecord(audit)) return null;
-  if (typeof audit.offset !== "number" || typeof audit.eof !== "boolean") return null;
-  if (typeof audit.chunkBytes !== "number" || typeof audit.sizeBytes !== "number") return null;
-  if (typeof audit.path !== "string") return null;
-  if (audit.version !== null && typeof audit.version !== "string") return null;
-  if (audit.sha256 !== null && typeof audit.sha256 !== "string") return null;
-  return audit as unknown as FetchChunkObservation;
-}
-
-function asCheckObservation(audit: unknown): CheckObservation | null {
-  if (!isRecord(audit)) return null;
-  const manifest = audit.manifest;
-  if (manifest === null) return { manifest: null };
-  if (!isRecord(manifest)) return null;
-  if (typeof manifest.version !== "string" || typeof manifest.sha256 !== "string") return null;
-  if (typeof manifest.sizeBytes !== "number" || typeof manifest.allowDowngrade !== "boolean") {
-    return null;
-  }
-  return { manifest: manifest as unknown as UpdateManifest };
-}
-
-/**
- * Correlation key of one session (one active transfer per session; the
- * updater is sequential). JSON encoding keeps key boundaries unambiguous and
- * distinguishes a null session id (ephemeral op) from an empty one.
- */
+/** Correlation key of one session; JSON keeps boundaries unambiguous and null distinct from "". */
 function sessionKeyOf(exclaveId: string, sessionId: string | null): string {
   return JSON.stringify([exclaveId, sessionId]);
 }
@@ -200,126 +163,122 @@ interface ActiveFetchAttempt {
   readonly sizeBytes: number;
   /** Monotonic start; the finish row's `durationMs` base. */
   readonly startedAt: number;
-  /** Sum of bytes the Hub returned; may exceed `sizeBytes` on retries — not coverage. */
+  /** Bytes the Hub returned; may exceed `sizeBytes` on retries — not coverage. */
   bytesServed: number;
-  /** Monotonic deadline the idle timer is scheduled against. */
+  /** Monotonic idle deadline; chunks move it without touching the timer. */
   idleDeadlineAt: number;
   idleTimer: unknown;
+  /** Bumped on every (re)arm and on finish; stale callbacks check it. */
+  timerGeneration: number;
   finished: boolean;
+  /** The recorder's emit, captured at the creating op; timer rows use it. */
+  readonly emit: OpAuditEmit;
 }
 
 /**
- * The `update.fetch` audit policy: two rows per download attempt instead of
- * one per chunk. `start` on the first successful chunk (server-generated
- * `transferId`), `finish` on eof (`served`), terminal error (`failed`),
- * offset=0 reset or artifact change (`interrupted`), session teardown
- * (`interrupted`, the hub's close reason) or idle timeout (`interrupted`,
- * `idle_timeout`). `served` means the Hub returned the eof response — not
- * that the exclave received, verified or installed the binary.
+ * The update audit hook, one object registered under both method keys.
  *
- * In-memory correlation: one active attempt per (exclaveId, sessionId) — the
- * updater is sequential — keyed by the artifact sha256 (a legacy path/size
- * snapshot when the artifact carries none, never `undefined` as a map key).
- * Errors without a sha (e.g. `rate_limited`) resolve through the same session
- * key. A `rate_limited` answer during an active transfer is suppressed
- * entirely and extends the idle deadline by its `retryAfterMs`.
+ * `update.fetch`: two rows per download attempt — `start` on the first
+ * successful chunk (server-generated `transferId`), `finish` on eof
+ * (`served`), terminal error (`failed`), offset=0 reset or artifact change
+ * (`interrupted`), session teardown (the hub's close reason) or idle timeout
+ * (`idle_timeout`). `served` means the Hub returned the eof response, not
+ * that the exclave received, verified or installed the binary. Every download
+ * starts at offset 0, so only an offset-0 chunk may open a new attempt: a
+ * late chunk of a finished attempt (offset > 0) is suppressed. One active
+ * attempt per session, correlated by the artifact sha256 (a legacy path/size
+ * snapshot when it carries none). A `rate_limited` answer during an active
+ * attempt is suppressed and moves the idle deadline to at least
+ * `now + retryAfterMs`.
+ *
+ * `update.check`: ordinary rows, but a repeated identical successful manifest
+ * is suppressed; every error is logged and resets the fingerprint, so the
+ * first success after recovery is logged again.
  */
-class UpdateFetchAuditPolicy implements OpAuditPolicy {
-  /** One active transfer per session. */
-  private readonly active = new Map<string, ActiveFetchAttempt>();
+function createUpdateAudit(options: UpdateAuditOptions = {}): OpAuditPolicy {
+  const idleTimeoutMs = options.idleTimeoutMs ?? UPDATE_FETCH_IDLE_TIMEOUT_MS;
+  const now = options.now ?? (() => performance.now());
+  const setTimer =
+    options.setTimer ?? ((callback: () => void, ms: number) => setTimeout(callback, ms));
+  const clearTimer =
+    options.clearTimer ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+
+  /** One active transfer per session (the updater is sequential). */
+  const active = new Map<string, ActiveFetchAttempt>();
   /**
-   * Tombstoned sessions: a chunk that completes after its session ended must
-   * not open a new attempt. Capped FIFO — a late chunk arriving after this
-   * many further session ends is vanishingly unlikely, and the worst case is
-   * one spurious start that the idle timeout finishes.
+   * Tombstoned sessions: a chunk completing after its session ended opens
+   * nothing. Capped FIFO — the worst case after eviction is one spurious
+   * start that the idle timeout finishes.
    */
-  private readonly dead = new Set<string>();
-  private static readonly DEAD_CAP = 4096;
-  private sink: OpAuditSink | null = null;
-  private readonly now: () => number;
-  private readonly setTimer: (callback: () => void, ms: number) => unknown;
-  private readonly clearTimer: (handle: unknown) => void;
-  private readonly idleTimeoutMs: number;
+  const dead = new Set<string>();
+  const DEAD_CAP = 4096;
+  /** `update.check` dedupe: exclaveId -> last successful manifest fingerprint. */
+  const lastCheckSuccess = new Map<string, string | null>();
 
-  constructor(options: UpdateFetchAuditOptions = {}) {
-    this.idleTimeoutMs = options.idleTimeoutMs ?? UPDATE_FETCH_IDLE_TIMEOUT_MS;
-    this.now = options.now ?? (() => performance.now());
-    this.setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
-    this.clearTimer =
-      options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-  }
-
-  bind(sink: OpAuditSink): void {
-    this.sink = sink;
-  }
-
-  onOp(ctx: OpAuditContext): OpAuditRow[] {
+  function onFetch(ctx: OpAuditContext, emit: OpAuditEmit): OpAuditRow[] {
     const key = sessionKeyOf(ctx.exclaveId, ctx.sessionId);
     // A late in-flight chunk for a dead generation: ignore, never reopen.
-    if (this.dead.has(key)) return [];
+    if (dead.has(key)) return [];
 
     const outcome = ctx.outcome;
     if (outcome.status === "ok") {
-      const observation = asFetchChunkObservation(outcome.audit);
+      const observation = outcome.audit;
       // Defensive: a success without its observation records ordinarily.
-      if (observation === null) return [ordinaryAuditRow(ctx)];
-      return this.onChunk(ctx, key, observation);
+      if (!(observation instanceof FetchChunkObservation)) return [ordinaryAuditRow(ctx)];
+      return onChunk(ctx, key, observation, emit);
     }
 
-    const attempt = this.active.get(key);
+    const attempt = active.get(key);
     if (outcome.errorCode === "rate_limited" && attempt !== undefined) {
-      // Suppress the row, keep the attempt, and extend the idle deadline by
-      // the backoff so a rate-limited retry cannot cut the transfer short.
-      this.extendIdleDeadline(attempt, outcome.retryAfterMs ?? 0);
+      // Suppressed entirely; the backoff must not cut the attempt short, but
+      // neither may it accumulate blindly: the deadline moves to at least
+      // now + retryAfterMs, never earlier than it already was.
+      attempt.idleDeadlineAt = Math.max(
+        attempt.idleDeadlineAt,
+        now() + Math.max(0, outcome.retryAfterMs ?? 0),
+      );
       return [];
     }
     if (attempt !== undefined) {
-      // Terminal error mid-transfer: one finish row, and no ordinary row for
-      // the failed chunk (no double rows).
-      const row = this.finishAttempt(attempt, "failed", outcome.errorCode ?? "error");
+      // Terminal error mid-transfer: one finish row, no ordinary row for the
+      // failed chunk (no double rows).
+      const row = finishAttempt(attempt, "failed", outcome.errorCode ?? "error");
       return row === null ? [] : [row];
     }
     // Before the first successful chunk: the ordinary error row, nothing invented.
     return [ordinaryAuditRow(ctx)];
   }
 
-  onTeardown(ctx: OpAuditTeardownContext): void {
-    const key = sessionKeyOf(ctx.exclaveId, ctx.sessionId);
-    this.dead.add(key);
-    if (this.dead.size > UpdateFetchAuditPolicy.DEAD_CAP) {
-      const oldest = this.dead.values().next().value;
-      if (oldest !== undefined) this.dead.delete(oldest);
-    }
-    const attempt = this.active.get(key);
-    if (attempt === undefined) return;
-    const row = this.finishAttempt(attempt, "interrupted", ctx.reason);
-    if (row !== null) this.emit(attempt, row);
-  }
-
-  private onChunk(
+  function onChunk(
     ctx: OpAuditContext,
     key: string,
     observation: FetchChunkObservation,
+    emit: OpAuditEmit,
   ): OpAuditRow[] {
     const rows: OpAuditRow[] = [];
     // Legacy artifacts carry no sha256: the path/size snapshot is the
     // correlation key (never undefined as a map key).
     const artifactKey = observation.sha256 ?? `legacy:${observation.path}:${observation.sizeBytes}`;
-    let attempt = this.active.get(key);
+    let attempt = active.get(key);
 
     if (attempt !== undefined && attempt.artifactKey !== artifactKey) {
-      const row = this.finishAttempt(attempt, "interrupted", "artifact_changed");
+      const row = finishAttempt(attempt, "interrupted", "artifact_changed");
       if (row !== null) rows.push(row);
       attempt = undefined;
     }
     if (attempt !== undefined && observation.offset === 0) {
       // The client restarted the download: close the previous attempt first.
-      const row = this.finishAttempt(attempt, "interrupted", "retry_offset_zero");
+      const row = finishAttempt(attempt, "interrupted", "retry_offset_zero");
       if (row !== null) rows.push(row);
       attempt = undefined;
     }
     if (attempt === undefined) {
-      attempt = this.startAttempt(ctx, key, observation, artifactKey);
+      // Every download starts at offset 0, so only a first chunk may open a
+      // new attempt; a late chunk of a finished attempt (offset > 0) is
+      // suppressed instead of starting a spurious one.
+      if (observation.offset !== 0) return rows;
+      attempt = startAttempt(ctx, key, observation, artifactKey, emit);
       rows.push({
         opId: null,
         params: {
@@ -332,26 +291,28 @@ class UpdateFetchAuditPolicy implements OpAuditPolicy {
         },
         status: "ok",
         errorCode: null,
-        durationMs: Math.max(0, Math.round(this.now() - ctx.startedAt)),
+        durationMs: Math.max(0, Math.round(now() - ctx.startedAt)),
       });
     }
 
-    // Subsequent successful chunks produce no rows; bytes accumulate.
+    // Subsequent successful chunks produce no rows; bytes accumulate and the
+    // idle deadline moves — the armed timer re-checks it when it fires.
     attempt.bytesServed += observation.chunkBytes;
-    this.noteChunkActivity(attempt);
+    attempt.idleDeadlineAt = now() + idleTimeoutMs;
 
     if (observation.eof) {
-      const row = this.finishAttempt(attempt, "served", "eof");
+      const row = finishAttempt(attempt, "served", "eof");
       if (row !== null) rows.push(row);
     }
     return rows;
   }
 
-  private startAttempt(
+  function startAttempt(
     ctx: OpAuditContext,
     key: string,
     observation: FetchChunkObservation,
     artifactKey: string,
+    emit: OpAuditEmit,
   ): ActiveFetchAttempt {
     const attempt: ActiveFetchAttempt = {
       transferId: crypto.randomUUID(),
@@ -361,31 +322,36 @@ class UpdateFetchAuditPolicy implements OpAuditPolicy {
       version: observation.version,
       sha256: observation.sha256,
       sizeBytes: observation.sizeBytes,
-      startedAt: this.now(),
+      startedAt: now(),
       bytesServed: 0,
-      idleDeadlineAt: 0,
+      idleDeadlineAt: now() + idleTimeoutMs,
       idleTimer: undefined,
+      timerGeneration: 0,
       finished: false,
+      emit,
     };
-    this.active.set(key, attempt);
-    // The idle timer is scheduled by the caller (onChunk) once the chunk's
-    // bytes are accounted, exactly once per attempt.
+    active.set(key, attempt);
+    armIdleTimer(attempt);
     return attempt;
   }
 
   /**
-   * Closes an attempt and builds its finish row. Idempotent: a second call
-   * on the same attempt returns null (teardown after eof, a double close).
+   * Closes an attempt and builds its finish row. Idempotent: a second call on
+   * the same attempt returns null (teardown after eof, a double close).
    */
-  private finishAttempt(
+  function finishAttempt(
     attempt: ActiveFetchAttempt,
     status: FetchFinishStatus,
     reason: string,
   ): OpAuditRow | null {
     if (attempt.finished) return null;
     attempt.finished = true;
-    this.clearIdleTimer(attempt);
-    this.active.delete(sessionKeyOf(attempt.exclaveId, attempt.sessionId));
+    attempt.timerGeneration += 1; // invalidate any queued timer callback
+    if (attempt.idleTimer !== undefined) {
+      clearTimer(attempt.idleTimer);
+      attempt.idleTimer = undefined;
+    }
+    active.delete(sessionKeyOf(attempt.exclaveId, attempt.sessionId));
     return {
       opId: null,
       params: {
@@ -398,73 +364,46 @@ class UpdateFetchAuditPolicy implements OpAuditPolicy {
       },
       status: status === "served" ? "ok" : "err",
       errorCode: status === "served" ? null : reason,
-      durationMs: Math.max(0, Math.round(this.now() - attempt.startedAt)),
+      durationMs: Math.max(0, Math.round(now() - attempt.startedAt)),
     };
   }
 
-  /** A successful chunk moved the idle deadline to now + the idle window. */
-  private noteChunkActivity(attempt: ActiveFetchAttempt): void {
-    attempt.idleDeadlineAt = this.now() + this.idleTimeoutMs;
-    this.scheduleIdleTimer(attempt);
+  /**
+   * One timer per attempt, armed at start and re-armed only from its own
+   * callback: chunks move `idleDeadlineAt` without touching the timer, so a
+   * ~2229-chunk download does not churn setTimeout per chunk. When the timer
+   * fires early (activity moved the deadline out) it re-arms for the
+   * remaining interval; a stale callback (finished attempt, superseded
+   * generation, replaced attempt) does nothing.
+   */
+  function armIdleTimer(attempt: ActiveFetchAttempt): void {
+    const generation = ++attempt.timerGeneration;
+    const delay = Math.max(1, Math.round(attempt.idleDeadlineAt - now()));
+    attempt.idleTimer = setTimer(() => onIdleTimer(attempt, generation), delay);
   }
 
-  /** `rate_limited` backoff extends the deadline so it cannot cut the attempt. */
-  private extendIdleDeadline(attempt: ActiveFetchAttempt, retryAfterMs: number): void {
-    attempt.idleDeadlineAt += Math.max(0, retryAfterMs);
-    this.scheduleIdleTimer(attempt);
-  }
-
-  private scheduleIdleTimer(attempt: ActiveFetchAttempt): void {
-    this.clearIdleTimer(attempt);
-    const delay = Math.max(1, Math.round(attempt.idleDeadlineAt - this.now()));
-    attempt.idleTimer = this.setTimer(() => this.onIdleTimeout(attempt), delay);
-  }
-
-  private clearIdleTimer(attempt: ActiveFetchAttempt): void {
-    if (attempt.idleTimer !== undefined) {
-      this.clearTimer(attempt.idleTimer);
-      attempt.idleTimer = undefined;
+  function onIdleTimer(attempt: ActiveFetchAttempt, generation: number): void {
+    if (attempt.finished || generation !== attempt.timerGeneration) return;
+    if (active.get(sessionKeyOf(attempt.exclaveId, attempt.sessionId)) !== attempt) return;
+    const remaining = attempt.idleDeadlineAt - now();
+    if (remaining > 0) {
+      armIdleTimer(attempt);
+      return;
     }
+    const row = finishAttempt(attempt, "interrupted", "idle_timeout");
+    if (row !== null) attempt.emit("update.fetch", row);
   }
 
-  private onIdleTimeout(attempt: ActiveFetchAttempt): void {
-    // A stale timer (the attempt moved on or already finished): nothing to do.
-    if (attempt.finished) return;
-    if (this.active.get(sessionKeyOf(attempt.exclaveId, attempt.sessionId)) !== attempt) return;
-    const row = this.finishAttempt(attempt, "interrupted", "idle_timeout");
-    if (row !== null) this.emit(attempt, row);
-  }
-
-  /** Emits a row outside an op call through the recorder-owned sink. */
-  private emit(attempt: ActiveFetchAttempt, row: OpAuditRow): void {
-    this.sink?.record({
-      exclaveId: attempt.exclaveId,
-      sessionId: attempt.sessionId,
-      method: "update.fetch",
-      row,
-    });
-  }
-}
-
-/**
- * The `update.check` summary policy: suppress a repeated identical successful
- * manifest (same fingerprint); log when the fingerprint changes. Every error
- * is logged and resets the fingerprint, so the first success after recovery is
- * logged again. Rows stay ordinary (opId set, raw request params), and the
- * dedupe map is in-memory — after a Hub restart one repeated success row is
- * acceptable.
- */
-class UpdateCheckAuditPolicy implements OpAuditPolicy {
-  private readonly dedupe = new AuditDedupe();
-
-  onOp(ctx: OpAuditContext): OpAuditRow[] {
+  function onCheck(ctx: OpAuditContext): OpAuditRow[] {
     if (ctx.outcome.status !== "ok") {
-      this.dedupe.noteError(ctx.exclaveId);
+      // Every error is logged and resets the fingerprint, so the first success
+      // after recovery is logged again.
+      lastCheckSuccess.delete(ctx.exclaveId);
       return [ordinaryAuditRow(ctx)];
     }
-    const observation = asCheckObservation(ctx.outcome.audit);
+    const observation = ctx.outcome.audit;
     // Defensive: a success without its observation records ordinarily.
-    if (observation === null) return [ordinaryAuditRow(ctx)];
+    if (!(observation instanceof CheckObservation)) return [ordinaryAuditRow(ctx)];
     const manifest = observation.manifest;
     const fingerprint =
       manifest === null
@@ -475,8 +414,35 @@ class UpdateCheckAuditPolicy implements OpAuditPolicy {
             manifest.sizeBytes,
             manifest.allowDowngrade,
           ]);
-    return this.dedupe.shouldLogSuccess(ctx.exclaveId, fingerprint) ? [ordinaryAuditRow(ctx)] : [];
+    // Suppress a repeated identical success; log the first or a changed one.
+    // In-memory only: after a Hub restart one repeated success row is acceptable.
+    if (
+      lastCheckSuccess.has(ctx.exclaveId) &&
+      lastCheckSuccess.get(ctx.exclaveId) === fingerprint
+    ) {
+      return [];
+    }
+    lastCheckSuccess.set(ctx.exclaveId, fingerprint);
+    return [ordinaryAuditRow(ctx)];
   }
+
+  return {
+    onOp(ctx, emit) {
+      return ctx.method === "update.check" ? onCheck(ctx) : onFetch(ctx, emit);
+    },
+    onTeardown(ctx: OpAuditTeardownContext, emit: OpAuditEmit) {
+      const key = sessionKeyOf(ctx.exclaveId, ctx.sessionId);
+      dead.add(key);
+      if (dead.size > DEAD_CAP) {
+        const oldest = dead.values().next().value;
+        if (oldest !== undefined) dead.delete(oldest);
+      }
+      const attempt = active.get(key);
+      if (attempt === undefined) return;
+      const row = finishAttempt(attempt, "interrupted", ctx.reason);
+      if (row !== null) emit("update.fetch", row);
+    },
+  };
 }
 
 function describe(config: ServerConfig): ExclaveOpsDescriptor {
@@ -511,20 +477,19 @@ async function readChunk(
 export function createExclaveUpdateOpsHandler(
   db: Database,
   config: ServerConfig,
-  auditOptions: UpdateFetchAuditOptions = {},
+  auditOptions: UpdateAuditOptions = {},
 ): ExclaveOpsHandler {
-  // One policy instance per handler: `describe()` hands the same objects to
-  // the composer (and through it to the hub's audit recorder), so the
-  // in-memory attempt state is shared, never recreated per call.
-  const fetchPolicy = new UpdateFetchAuditPolicy(auditOptions);
-  const checkPolicy = new UpdateCheckAuditPolicy();
+  // One audit object per handler, registered under both method keys:
+  // `describe()` hands the same object to the composer (and through it to the
+  // hub's audit recorder), so the in-memory state is shared, never recreated.
+  const audit = createUpdateAudit(auditOptions);
 
   return {
     describe: () => ({
       ...describe(config),
       auditPolicies: {
-        "update.fetch": fetchPolicy,
-        "update.check": checkPolicy,
+        "update.fetch": audit,
+        "update.check": audit,
       },
     }),
 
@@ -543,8 +508,7 @@ export function createExclaveUpdateOpsHandler(
 
         if (method === "update.check") {
           const manifest: UpdateManifest | null = await manifestFor({ db }, exclaveId);
-          const observation: CheckObservation = { manifest };
-          return sendOpOk(conn, opId, { manifest }, observation);
+          return sendOpOk(conn, opId, { manifest }, new CheckObservation(manifest));
         }
 
         if (method !== "update.fetch") return sendOpErr(conn, opId, "unknown_op");
@@ -567,16 +531,20 @@ export function createExclaveUpdateOpsHandler(
           parsed.value.offset,
           parsed.value.length,
         );
-        const observation: FetchChunkObservation = {
-          offset: parsed.value.offset,
-          eof: chunk.eof,
-          chunkBytes,
-          sizeBytes: artifact.sizeBytes,
-          version: artifact.version,
-          sha256: artifact.sha256,
-          path: artifact.path,
-        };
-        return sendOpOk(conn, opId, chunk, observation);
+        return sendOpOk(
+          conn,
+          opId,
+          chunk,
+          new FetchChunkObservation(
+            parsed.value.offset,
+            chunk.eof,
+            chunkBytes,
+            artifact.sizeBytes,
+            artifact.version,
+            artifact.sha256,
+            artifact.path,
+          ),
+        );
       } catch {
         return sendOpErr(conn, opId, "server_error");
       }

@@ -11,7 +11,7 @@ import type {
   OpOutcome,
   OpsPeer,
 } from "./ops";
-import { AuditDedupe, buildOpsLimits, composeExclaveOps, ordinaryAuditRow, parseOpId } from "./ops";
+import { buildOpsLimits, composeExclaveOps, ordinaryAuditRow, parseOpId } from "./ops";
 
 /**
  * `composeExclaveOps`: the capability union, method dispatch to the right
@@ -449,31 +449,6 @@ describe("composeExclaveOps audit policies", () => {
     const outcome = await composed.handle(peer, { opId: 1, method: "a.one", params: {} });
     expect(outcome.status).toBe("ok");
     expect(calls).toBe(0);
-  });
-});
-
-describe("AuditDedupe", () => {
-  test("logs the first success, suppresses an identical repeat, logs a change", () => {
-    const dedupe = new AuditDedupe();
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(false);
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-b")).toBe(true);
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-b")).toBe(false);
-  });
-
-  test("keys are independent and a null fingerprint is a valid value", () => {
-    const dedupe = new AuditDedupe();
-    expect(dedupe.shouldLogSuccess("ex_1", null)).toBe(true);
-    expect(dedupe.shouldLogSuccess("ex_1", null)).toBe(false);
-    expect(dedupe.shouldLogSuccess("ex_2", null)).toBe(true);
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
-  });
-
-  test("an error resets the fingerprint so recovery is logged again", () => {
-    const dedupe = new AuditDedupe();
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
-    dedupe.noteError("ex_1");
-    expect(dedupe.shouldLogSuccess("ex_1", "fp-a")).toBe(true);
   });
 });
 

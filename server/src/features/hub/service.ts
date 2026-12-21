@@ -21,12 +21,12 @@ import type { CloseReason } from "./types";
 
 /**
  * Session-end notification: fired exactly once per session when it ends —
- * close, supersede, evict or shutdown. Feature-owned audit policies use this
+ * close, supersede, evict or shutdown. Feature-owned audit hooks use this
  * seam to close their in-memory state; the reason is the hub's `CloseReason`
  * vocabulary (an open string here so the domain stays decoupled from any
  * one feature's payload shapes).
  */
-export type SessionEndListener = (exclaveId: string, sessionId: string, reason: string) => void;
+export type SessionEndHandler = (exclaveId: string, sessionId: string, reason: string) => void;
 
 /**
  * The hub domain: slot arbitration (one live connection per exclave), session
@@ -44,7 +44,7 @@ export class Hub implements PresenceSource, AdminNotifications {
   private readonly adminBus: AdminBus;
   private readonly lifecycle: SessionLifecycle;
   private readonly heartbeatLoop: Heartbeat;
-  private readonly sessionEndListeners = new Set<SessionEndListener>();
+  private sessionEndHandler: SessionEndHandler | null = null;
 
   constructor(
     private readonly db: Database,
@@ -64,21 +64,20 @@ export class Hub implements PresenceSource, AdminNotifications {
   }
 
   /**
-   * Feature seam: registers a session-end listener (close, supersede, evict,
-   * shutdown — exactly once per session). A throwing listener is warned about
-   * and never breaks teardown.
+   * Feature seam: sets the one session-end handler (close, supersede, evict,
+   * shutdown — exactly once per session), wired by the ports adapter to its
+   * audit recorder. A throwing handler is warned about and never breaks
+   * teardown.
    */
-  addSessionEndListener(listener: SessionEndListener): void {
-    this.sessionEndListeners.add(listener);
+  setSessionEndHandler(handler: SessionEndHandler | null): void {
+    this.sessionEndHandler = handler;
   }
 
   private emitSessionEnd(exclaveId: string, sessionId: string, reason: string): void {
-    for (const listener of this.sessionEndListeners) {
-      try {
-        listener(exclaveId, sessionId, reason);
-      } catch (error) {
-        console.warn("[muzzle-server] session-end listener threw:", (error as Error).message);
-      }
+    try {
+      this.sessionEndHandler?.(exclaveId, sessionId, reason);
+    } catch (error) {
+      console.warn("[muzzle-server] session-end handler threw:", (error as Error).message);
     }
   }
 

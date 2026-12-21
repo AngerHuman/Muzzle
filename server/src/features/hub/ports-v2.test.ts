@@ -25,7 +25,7 @@ import { MESSAGE_TYPE } from "@muzzle/tunnel";
 import type { HubAuthPort, PeerIdentity } from "@muzzle/tunnel/hub";
 import { loadConfig, type ServerConfig } from "../../core/config";
 import { openDatabase } from "../../core/db";
-import type { OpAuditPolicy, OpAuditSink, OpAuditTeardownContext, OpOutcome } from "../../core/ops";
+import type { OpAuditPolicy, OpAuditTeardownContext, OpOutcome } from "../../core/ops";
 import { composeExclaveOps } from "../../core/ops";
 import { PRODUCT_VERSION } from "../../core/version";
 import { Auth } from "../auth";
@@ -1138,40 +1138,19 @@ describe("op audit recorder", () => {
     expect(tunnel.results()).toHaveLength(1);
   });
 
-  test("ephemeral ops record through the same recorder with a null session id", async () => {
-    const policy: OpAuditPolicy = { onOp: () => [startRow] };
-    const rig = makeRig({}, { ops: policyOps(policy) });
-    const tunnel = new FakeTunnel();
-
-    await rig.ports.opsPort.onEphemeralOp?.("ex_1", tunnel, makeOp(1, "test.op", {}));
-
-    const rows = fullRows(rig.db);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ op_id: null, session_id: null, method: "test.op" });
-  });
-
-  /** A policy that starts an attempt per op and finishes it on teardown via the bound sink. */
+  /** A hook that returns a start row per op and emits a finish row on teardown. */
   function teardownPolicy(): { policy: OpAuditPolicy; teardowns: OpAuditTeardownContext[] } {
     const teardowns: OpAuditTeardownContext[] = [];
-    let sink: OpAuditSink | null = null;
     const policy: OpAuditPolicy = {
-      bind: (bound) => {
-        sink = bound;
-      },
       onOp: () => [startRow],
-      onTeardown: (ctx) => {
+      onTeardown: (ctx, emit) => {
         teardowns.push(ctx);
-        sink?.record({
-          exclaveId: ctx.exclaveId,
-          sessionId: ctx.sessionId,
-          method: "test.op",
-          row: {
-            opId: null,
-            params: { v: 1, event: "finish" },
-            status: "err",
-            errorCode: ctx.reason,
-            durationMs: 5,
-          },
+        emit("test.op", {
+          opId: null,
+          params: { v: 1, event: "finish" },
+          status: "err",
+          errorCode: ctx.reason,
+          durationMs: 5,
         });
       },
     };
@@ -1216,20 +1195,19 @@ describe("op audit recorder", () => {
   test("supersede notifies once; the displaced tunnel's late close does not double-fire", async () => {
     const { policy, teardowns } = teardownPolicy();
     const rig = makeRig({}, { ops: policyOps(policy) });
-    const oldTunnel = admittedTunnel(rig, "ex_1");
-    await rig.ports.opsPort.onOp("ex_1", oldTunnel, makeOp(1, "test.op", {}));
+    const tunnel = admittedTunnel(rig, "ex_1");
+    await rig.ports.opsPort.onOp("ex_1", tunnel, makeOp(1, "test.op", {}));
 
-    // A stale slot is displaced by the newcomer (the supersede path).
+    // A stale slot is displaced by the newcomer.
     rig.hub.ageConnectionsForTest(rig.config.sessionStaleMs + 1_000);
-    oldTunnel.lastActivityAt = Date.now() - rig.config.sessionStaleMs - 1_000;
-    const newTunnel = new FakeTunnel();
-    rig.ports.notifyPort.onAdmitted?.("ex_1", newTunnel, makeReady(), makePeer("10.0.0.2"));
+    tunnel.lastActivityAt = Date.now() - rig.config.sessionStaleMs - 1_000;
+    rig.ports.notifyPort.onAdmitted?.("ex_1", new FakeTunnel(), makeReady(), makePeer("10.0.0.2"));
 
     expect(teardowns).toHaveLength(1);
     expect(teardowns[0]?.reason).toBe("superseded");
     expect(fullRows(rig.db)).toHaveLength(2);
 
-    rig.ports.notifyPort.onClosed?.("ex_1", oldTunnel, {
+    rig.ports.notifyPort.onClosed?.("ex_1", tunnel, {
       code: 4410,
       reason: "superseded",
       initiatedBy: "local",

@@ -41,9 +41,9 @@ import { appContext, newRequestId } from "../../core/context";
 import type {
   ExclaveOpsDescriptor,
   OpAuditContext,
+  OpAuditEmit,
   OpAuditPolicy,
   OpAuditRow,
-  OpAuditSink,
   OpOutcome,
 } from "../../core/ops";
 import { ordinaryAuditRow } from "../../core/ops";
@@ -247,15 +247,13 @@ class TunnelExclaveConnection implements ExclaveConnection {
 
 /**
  * The single place every op audit row is inserted and broadcast — shared by
- * `onOp` and `onEphemeralOp` (previously duplicated) and by feature-owned
- * audit policies, which the recorder delegates to when the composed
- * descriptor declares one for the op's method.
- *
- * Neutral by construction: it names no feature methods. A policy replaces
- * the ordinary row with the rows its `onOp` returns (zero rows suppress);
- * a policy that throws falls back to the ordinary row and never breaks or
- * delays the op response. Rows a bound policy emits outside an op call
- * (idle timers, teardown finishes) go through the same insert + broadcast.
+ * `onOp` and `onEphemeralOp` and by feature-owned audit hooks, which the
+ * recorder delegates to when the composed descriptor declares one for the
+ * op's method. Neutral: it names no feature methods. A hook replaces the
+ * ordinary row with the rows its `onOp` returns (zero suppresses); a throw
+ * falls back to the ordinary row and never breaks the op response. Rows a
+ * hook emits outside an op call (timers, teardown) go through the same path
+ * via the `emit` handed to every hook call.
  */
 class OpAuditRecorder {
   private readonly policies: Readonly<Record<string, OpAuditPolicy>>;
@@ -266,26 +264,6 @@ class OpAuditRecorder {
     descriptor: ExclaveOpsDescriptor,
   ) {
     this.policies = descriptor.auditPolicies ?? {};
-    const sink: OpAuditSink = {
-      record: (entry) =>
-        this.insert({
-          ts: new Date().toISOString(),
-          exclaveId: entry.exclaveId,
-          sessionId: entry.sessionId,
-          method: entry.method,
-          row: entry.row,
-        }),
-    };
-    for (const [method, policy] of Object.entries(this.policies)) {
-      try {
-        policy.bind?.(sink);
-      } catch (error) {
-        console.warn(
-          `[ops-log] audit policy for ${method} failed to bind:`,
-          (error as Error).message,
-        );
-      }
-    }
   }
 
   /** The one insert + broadcast every audit row goes through; never throws. */
@@ -317,31 +295,34 @@ class OpAuditRecorder {
   }
 
   /**
-   * Records one settled op. Methods with no policy record exactly as before;
-   * a method with a policy records the rows the policy returns instead.
+   * Records one settled op. Methods with no hook record exactly as before; a
+   * method with a hook records the rows the hook returns instead.
    */
   recordOp(ctx: OpAuditContext, ts: string): void {
     const policy = this.policies[ctx.method];
-    if (policy === undefined) {
-      this.insert({
-        ts,
-        exclaveId: ctx.exclaveId,
-        sessionId: ctx.sessionId,
-        method: ctx.method,
-        row: ordinaryAuditRow(ctx),
-        sourceId: ctx.outcome.sourceId,
-      });
-      return;
-    }
     let rows: OpAuditRow[];
-    try {
-      rows = policy.onOp(ctx);
-    } catch (error) {
-      console.warn(
-        `[ops-log] audit policy for ${ctx.method} threw; recording the ordinary row:`,
-        (error as Error).message,
-      );
+    if (policy === undefined) {
       rows = [ordinaryAuditRow(ctx)];
+    } else {
+      // Rows the hook emits later (its timers) land in this op's session.
+      const emit: OpAuditEmit = (method, row) =>
+        this.insert({
+          ts: new Date().toISOString(),
+          exclaveId: ctx.exclaveId,
+          sessionId: ctx.sessionId,
+          method,
+          row,
+          sourceId: ctx.outcome.sourceId,
+        });
+      try {
+        rows = policy.onOp(ctx, emit);
+      } catch (error) {
+        console.warn(
+          `[ops-log] audit hook for ${ctx.method} threw; recording the ordinary row:`,
+          (error as Error).message,
+        );
+        rows = [ordinaryAuditRow(ctx)];
+      }
     }
     for (const row of rows) {
       this.insert({
@@ -356,19 +337,21 @@ class OpAuditRecorder {
   }
 
   /**
-   * Session-end fan-out (close, supersede, evict, shutdown). A throwing
-   * policy is warned about and never breaks teardown.
+   * Session-end notification (close, supersede, evict, shutdown). One hook
+   * object may be registered under several method keys; each distinct hook is
+   * notified once. A throwing hook never breaks teardown.
    */
   notifySessionEnd(exclaveId: string, sessionId: string | null, reason: string): void {
-    for (const [method, policy] of Object.entries(this.policies)) {
-      if (policy.onTeardown === undefined) continue;
+    const emit: OpAuditEmit = (method, row) =>
+      this.insert({ ts: new Date().toISOString(), exclaveId, sessionId, method, row });
+    const seen = new Set<OpAuditPolicy>();
+    for (const policy of Object.values(this.policies)) {
+      if (policy.onTeardown === undefined || seen.has(policy)) continue;
+      seen.add(policy);
       try {
-        policy.onTeardown({ exclaveId, sessionId, reason });
+        policy.onTeardown({ exclaveId, sessionId, reason }, emit);
       } catch (error) {
-        console.warn(
-          `[ops-log] audit policy for ${method} threw on session end:`,
-          (error as Error).message,
-        );
+        console.warn("[ops-log] audit hook threw on session end:", (error as Error).message);
       }
     }
   }
@@ -378,11 +361,11 @@ export function createHubPortsV2(deps: HubPortsV2Deps): HubPortsV2 {
   const { config, db, hub, ops } = deps;
 
   // The shared audit recorder: one insert + broadcast path for every op row,
-  // delegating to feature-owned policies the composed descriptor declares.
+  // delegating to feature-owned hooks the composed descriptor declares.
   const recorder = new OpAuditRecorder(db, hub, ops.describe());
-  // Feature-owned policies learn about session ends through the hub's common
+  // Feature-owned hooks learn about session ends through the hub's common
   // teardown paths (close, supersede, evict, shutdown) — exactly once each.
-  hub.addSessionEndListener((exclaveId, sessionId, reason) => {
+  hub.setSessionEndHandler((exclaveId, sessionId, reason) => {
     recorder.notifySessionEnd(exclaveId, sessionId, reason);
   });
 
