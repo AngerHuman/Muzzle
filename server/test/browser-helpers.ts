@@ -5,15 +5,16 @@
  *
  * The test connector is deliberately small (no backpressure escape hatch, no
  * reconnect): it proves the wire protocol and the allowlist re-check, which
- * is what the Hub-side tests need. The full connector lives in poc/connector
- * and is exercised by the compose verification (poc/verify.ts).
+ * is what the Hub-side tests need. The full connector lives in
+ * clients/egress-connector and is exercised by the compose e2e suite
+ * (e2e/browser.e2e.ts).
  */
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "../src/features/browser/frames";
+import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "@muzzle/egress";
 
 /** Generates CA + gateway + per-exclave connector certs into `dir` (openssl). */
 export function genBrowserCerts(dir: string, exclaveIds: string[]): void {
@@ -270,7 +271,7 @@ export function tunnelHttp(
 
 /**
  * Fake browser-worker control API: same routes and auth as the real worker
- * (browser-worker/src/control-api.ts), but scriptable and recording every
+ * (server/browser-worker/src/control-api.ts), but scriptable and recording every
  * request body for assertions. `failHealth` flips /health to 500.
  */
 export interface FakeWorker {

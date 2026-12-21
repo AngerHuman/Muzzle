@@ -7,6 +7,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@muzzle/protocol": "workspace:*"
+    "@muzzle/protocol": "workspace:*",
+    "@muzzle/validator": "workspace:*",
+    "@muzzle/wire": "workspace:*"
   }
 }

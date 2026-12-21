@@ -23,8 +23,8 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
+import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "@muzzle/egress";
 import { isRecord } from "../../core/validation";
-import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "./frames";
 
 /** The HELLO wire shape the connector must present on stream 0. */
 interface HelloFrame {

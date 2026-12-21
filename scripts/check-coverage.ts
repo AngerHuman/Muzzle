@@ -4,13 +4,15 @@
  *
  * lcov records are only produced for modules the test run loaded, so the gate
  * asserts something stronger and more stable than a number: every product file
- * under `server/src/**`, `clients/basic/src/**`, `packages/protocol/src/**` and
- * `packages/validator/src/**` has an `SF` record. Files
- * that exist but were never loaded (dead code, missing tests) fail the gate by
- * name. Percentages are printed as advisory output only.
+ * under `server/src/**`, `clients/basic/src/**`, `clients/execd/src/**`,
+ * `clients/egress-connector/src/**`, `packages/protocol/src/**`,
+ * `packages/validator/src/**` and `packages/egress/src/**` has an `SF` record.
+ * Files that exist but were never loaded (dead code, missing tests) fail the
+ * gate by name. Percentages are printed as advisory output only.
  *
- * `clients/basic/src/index.ts` is the single e2e-only exemption: it is executed
- * exclusively as a spawned compiled binary, which `bun test` cannot instrument.
+ * `clients/basic/src/index.ts` and `clients/egress-connector/src/main.ts` are
+ * the e2e-only exemptions: they are executed exclusively as spawned processes
+ * (compiled binary / compose service), which `bun test` cannot instrument.
  * (`clients/execd/src/index.ts` is not exempt: its test imports it, so lcov
  * records it.) Type-only modules are exempt the same way: nothing loads them at
  * runtime, so lcov never gets a record for them.
@@ -33,10 +35,12 @@ const PRODUCT_ROOTS = [
   "server/src",
   "clients/basic/src",
   "clients/execd/src",
+  "clients/egress-connector/src",
   "packages/protocol/src",
   "packages/validator/src",
+  "packages/egress/src",
 ] as const;
-const E2E_ONLY = new Set(["clients/basic/src/index.ts"]);
+const E2E_ONLY = new Set(["clients/basic/src/index.ts", "clients/egress-connector/src/main.ts"]);
 /**
  * Interfaces and type aliases only: the re-export is `export type { … }`, so
  * the module is erased at compile time and no test can ever load it.
@@ -150,7 +154,7 @@ function main(): void {
 
   console.log(`coverage manifest: ${product.length} product files present in lcov`);
   console.log(
-    `e2e-only exemption: ${[...E2E_ONLY].join(", ")} (spawned binary; not instrumentable by bun test)`,
+    `e2e-only exemption: ${[...E2E_ONLY].join(", ")} (spawned process; not instrumentable by bun test)`,
   );
   console.log(
     `type-only exemption: ${[...TYPES_ONLY].join(", ")} (erased at compile time; never loaded)`,

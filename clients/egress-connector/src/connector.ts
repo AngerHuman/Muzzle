@@ -1,6 +1,7 @@
 /**
- * POC: exclave-host egress connector — PER-SESSION CHANNEL model, multi-exclave
- * lease-directory variant.
+ * Exclave-host egress connector — PER-SESSION CHANNEL model, multi-exclave
+ * lease-directory variant (browser-worker POC, ticket
+ * bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
  *
  * One lightweight unprivileged process serves ONE exclave host (possibly with
  * several exclave identities). For every browser session lease it opens a
@@ -9,8 +10,9 @@
  * a congested or revoked session channel cannot affect any other session.
  *
  * Within one session channel, parallel CONNECT streams still share that
- * session's TCP connection (residual within-session HOL — documented in the
- * POC README; per-CONNECT channels or stream credits are a later option).
+ * session's TCP connection (residual within-session HOL — documented in
+ * docs/design/browser-worker.md; per-CONNECT channels or stream credits are a
+ * later option).
  *
  * Session leases arrive as a DIRECTORY of JSON files (polled every POLL_MS):
  * the Hub control plane drops one file per exclave into LEASE_DIR, shaped
@@ -31,17 +33,15 @@
  * PAUSE_MAX_MS is the MVP escape hatch so a wedged stream cannot deadlock the
  * session channel forever.
  *
- * Import note: @muzzle/validator is imported via a RELATIVE path
- * (../../packages/validator/src/index.ts) instead of the workspace alias so
- * these standalone services need no install step inside the POC Docker image
- * (build context = repo root, see poc/compose/Dockerfile.bun).
+ * The mux wire (frames, MuxChannel, hostAllowed) is shared with the Hub
+ * gateway through @muzzle/egress.
  */
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { IsArrayOf, IsString, Validator } from "../../packages/validator/src/index.ts";
-import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "./frames.ts";
+import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "@muzzle/egress";
+import { IsArrayOf, IsString, Validator } from "@muzzle/validator";
 
 // ---------------------------------------------------------------------------
 // Lease file DTOs (structured input validation per AGENTS.md)
@@ -195,7 +195,7 @@ class SessionChannel {
   private onFrame(ch: MuxChannel, f: Frame): void {
     switch (f.type) {
       case FT.HELLO_OK: {
-        const ok = parseJson(f.payload);
+        const ok = parseJson(f.payload) as { proxyPort?: number };
         const setupMs = performance.now() - this.dialStart;
         this.reconnectDelay = 1000;
         this.log(
@@ -208,7 +208,7 @@ class SessionChannel {
       case FT.HELLO_ERR: {
         let reason = "unknown";
         try {
-          reason = parseJson(f.payload).reason;
+          reason = (parseJson(f.payload) as { reason?: string }).reason ?? "unknown";
         } catch {}
         this.log(`HELLO rejected: ${reason} — session channel closed`);
         this.revoked = true;
@@ -307,7 +307,7 @@ class SessionChannel {
       case FT.REVOKE: {
         let reason = "revoked";
         try {
-          reason = parseJson(f.payload).reason;
+          reason = (parseJson(f.payload) as { reason?: string }).reason ?? "revoked";
         } catch {}
         this.log(`REVOKE received: ${reason} — tearing down this session channel only`);
         this.revoked = true;

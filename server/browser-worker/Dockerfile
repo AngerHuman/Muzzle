@@ -19,7 +19,7 @@ RUN apt-get update \
 # CONNECT proxy, controlled by the Hub over a narrow authenticated HTTP API.
 #
 # Build context is the REPO ROOT, so from the repo root:
-#   docker build -f browser-worker/Dockerfile .
+#   docker build -f server/browser-worker/Dockerfile .
 # The worker is deliberately NOT a workspace of the root package.json: it
 # installs its own isolated dependency tree so camoucat never enters the Hub
 # dependency tree or the root bun.lock.
@@ -27,10 +27,10 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY packages/validator ./packages/validator
-COPY browser-worker/package.json browser-worker/bun.lock browser-worker/tsconfig.json ./browser-worker/
-COPY browser-worker/src ./browser-worker/src
-COPY browser-worker/docker-entrypoint.sh ./browser-worker/
-RUN chmod +x ./browser-worker/docker-entrypoint.sh
+COPY server/browser-worker/package.json server/browser-worker/bun.lock server/browser-worker/tsconfig.json ./server/browser-worker/
+COPY server/browser-worker/src ./server/browser-worker/src
+COPY server/browser-worker/docker-entrypoint.sh ./server/browser-worker/
+RUN chmod +x ./server/browser-worker/docker-entrypoint.sh
 
 # NOTE on pre-provisioning (this worker has no internet route at runtime):
 # the Camoucat browser cache (~/.cache/camoucat, ~2.5 GB, pinned build
@@ -39,15 +39,15 @@ RUN chmod +x ./browser-worker/docker-entrypoint.sh
 # via volume mounts, e.g.:
 #   -v ~/.cache/camoucat:/root/.cache/camoucat:ro
 #   -e CAMOUCAT_FPGEN_DATA=/models/fpgen -v /path/to/fpgen-model:/models/fpgen:ro
-# See browser-worker/README.md for the exact staging.
+# See server/browser-worker/README.md for the exact staging.
 
-RUN cd browser-worker && bun install --production --frozen-lockfile
+RUN cd server/browser-worker && bun install --production --frozen-lockfile
 
 ENV NODE_ENV=production
-WORKDIR /app/browser-worker
+WORKDIR /app/server/browser-worker
 EXPOSE 9300
 
 # The compose service must grant cap_add: NET_ADMIN so the entrypoint can block
 # all UDP egress (defense-in-depth against WebRTC/QUIC bypassing the proxy).
-ENTRYPOINT ["/app/browser-worker/docker-entrypoint.sh"]
+ENTRYPOINT ["/app/server/browser-worker/docker-entrypoint.sh"]
 CMD ["bun", "src/main.ts"]

@@ -1,4 +1,4 @@
-# browser-worker (POC)
+# browser-worker (POC) — `server/browser-worker/`
 
 POC browser worker for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
 per-session HTTP CONNECT proxy, controlled by the Hub over a narrow authenticated
@@ -103,7 +103,7 @@ container beforehand:
    fontconfig runtime conf into `<cache>/fontconfig/` at every launch (the file
    hash varies with the container's font set), so a fully read-only cache mount
    makes launches fail intermittently with `EROFS`. Overlay a writable tmpfs on
-   that one subdirectory (as `poc/docker-compose.yml` does):
+   that one subdirectory (as the root `docker-compose.yml` browser-worker service does):
 
    ```yaml
    tmpfs:
@@ -171,9 +171,9 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
 
 ```bash
 # local (needs the camoucat browser cache + fpgen model on the host):
-cd browser-worker && bun install
+cd server/browser-worker && bun install
 WORKER_CONTROL_TOKEN=dev-token bun src/main.ts
 
 # image (build context is the repo root):
-docker build -f browser-worker/Dockerfile .
+docker build -f server/browser-worker/Dockerfile .
 ```

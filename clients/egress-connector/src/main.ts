@@ -1,5 +1,5 @@
 /**
- * POC: standalone exclave-side connector process (compose runs).
+ * Standalone exclave-side connector process (compose / host runs).
  * One process per exclave host; opens one dedicated mTLS channel per session
  * lease found in the lease directory.
  *
@@ -23,8 +23,8 @@ import {
   Max,
   Min,
   Validator,
-} from "../../packages/validator/src/index.ts";
-import { startLeasePoller } from "./connector.ts";
+} from "@muzzle/validator";
+import { startLeasePoller } from "./connector";
 
 class ConnectorEnvDto extends Validator {
   @IsNotEmpty()

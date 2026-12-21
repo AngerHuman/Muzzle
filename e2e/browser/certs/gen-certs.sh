@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# POC cert generation for the browser-worker egress path.
+# Test-only cert generation for the browser-worker e2e suite egress path.
 #
 # Running the script directly generates the shared PKI into the target dir
-# ($1, default ./poc/state/certs), idempotently (existing files are kept):
+# ($1, default ./e2e/.browser-state/certs), idempotently (existing files are kept):
 #   ca.key / ca.crt                   POC root CA
 #   gateway.key / gateway.crt         CN=gateway, SAN DNS:localhost,IP:127.0.0.1
 #                                     (signed by the CA; the connector dials with
@@ -10,7 +10,7 @@
 #   target.key / target.crt           CN=login.poc.test, SAN DNS:login.poc.test
 #                                     (signed by the CA)
 #
-# Connector identities are NOT generated here: the verify driver calls
+# Connector identities are NOT generated here: the e2e suite calls
 #   gen_connector_cert <certs-dir> <exclaveId>
 # per run (e.g. by sourcing this script), which creates
 # connector-<exclaveId>.key / connector-<exclaveId>.crt with CN=<exclaveId>
@@ -41,7 +41,7 @@ gen_connector_cert() {
 }
 
 main() {
-  local dir="${1:-./poc/state/certs}"
+  local dir="${1:-./e2e/.browser-state/certs}"
   mkdir -p "$dir"
 
   if [[ ! -f "$dir/ca.crt" ]]; then

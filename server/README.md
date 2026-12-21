@@ -147,6 +147,20 @@ An empty string is treated as unset.
 | `MUZZLE_SUDO_GRANT_TTL_SEC` / `MUZZLE_SUDO_DEFAULT_TIMEOUT_MS` | `60` / `60000`                                          | grant TTL (clamped 5..60) / default command timeout (1 000..600 000)  |
 | `MUZZLE_SOURCE_SYNC_MS`                                        | `60000`                                                 | background external source sync interval                              |
 | `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | ops per source, single-op timeout, subprocess output cap              |
+| `MUZZLE_BROWSER_ENABLED`                                       | off                                                     | POC browser worker master switch; off ⇒ no `browser.*` capability     |
+| `MUZZLE_BROWSER_WORKER_URL` / `_TOKEN`                         | —                                                       | worker control API base URL + shared secret (required when enabled)   |
+| `MUZZLE_BROWSER_ALLOWLIST`                                     | empty (deny all)                                        | CSV domains/wildcards for browser egress (gateway + connector + Hub)  |
+| `MUZZLE_BROWSER_OPT_IN_SECRETS`                                | empty (none)                                            | CSV secret keys allowed for `browser.fill_secret`                     |
+| `MUZZLE_BROWSER_LEASE_DIR`                                     | —                                                       | directory of per-exclave connector lease files                        |
+| `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `_BIND` / `_PORT`         | — / `127.0.0.1` / `0`                                   | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)    |
+| `MUZZLE_BROWSER_PROXY_BIND` / `_ADVERTISE_HOST`                | `127.0.0.1`                                             | per-session CONNECT proxy bind + the host workers use                 |
+| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `_HEALTH_MS`                | `600000` / `15000`                                      | idle TTL; worker health interval (probes capped at 5 s)               |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                           | off                                                     | POC-only knob for self-signed test targets                            |
+
+The `MUZZLE_BROWSER_*` set is the browser-worker POC (ticket `bafyrei…`);
+see [docs/design/browser-worker.md](../docs/design/browser-worker.md). All of
+it is fail-closed: with `MUZZLE_BROWSER_ENABLED` off (the default) none of the
+rest has any effect.
 
 Password resolution order: `MUZZLE_WEB_PASSWORD` (or `MUZZLE_SERVER_PASSWORD`) →
 `muzzle` in demo mode (`NODE_ENV` not `production`) → random password printed in
@@ -466,13 +480,25 @@ MUZZLE_WEB_PASSWORD=change-me docker compose up --build
 Expose HTTPS externally via a reverse proxy or by setting
 `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
 
+**Optional browser worker (POC):** the root `docker-compose.yml` also defines a
+`browser-worker` service behind the `browser` profile (built from
+`server/browser-worker/Dockerfile`, internal `browser_net` only, no published
+ports, Camoucat cache + fpgen mounts, NET_ADMIN UDP-block entrypoint). A plain
+`docker compose up` never starts it and the browser feature stays disabled;
+enabling it needs the profile plus the `MUZZLE_BROWSER_*` env above. The Hub
+image itself never contains camoucat/playwright — the worker is a separate
+image with its own isolated dependency tree. See
+[docs/design/browser-worker.md](../docs/design/browser-worker.md).
+
 ---
 
 ## 13. Tests and verification
 
-There are 10 workspaces, each with `typecheck`: `server`, `clients/basic`,
-`clients/execd`, `scripts`, `e2e`, `web`, and
-`packages/{protocol,tunnel,wire,validator}`.
+There are 12 workspaces, each with `typecheck`: `server`, `clients/basic`,
+`clients/execd`, `clients/egress-connector`, `scripts`, `e2e`, `web`, and
+`packages/{protocol,tunnel,wire,validator,egress}`. The POC browser worker
+(`server/browser-worker`) is deliberately not a workspace; typecheck it
+separately with `bun --cwd server/browser-worker typecheck`.
 
 ```bash
 bun test                # unit + integration (server/test + src/features/*/*.test.ts + client/execd)
@@ -480,6 +506,7 @@ bun run test:coverage   # same, with coverage/lcov.info
 bun run coverage:check  # file-presence manifest check
 bun run bench:server    # external contract bench: 30 checks
 bun run test:e2e        # compiled binary ↔ separate server process
+bun run test:e2e:browser # browser-worker POC compose suite (Docker)
 bun run verify          # check → typecheck → coverage → bench → e2e
 ```
 
@@ -487,8 +514,10 @@ bun run verify          # check → typecheck → coverage → bench → e2e
   (`useTestServer` in `server/test/helpers.ts`).
 - **Coverage manifest** (`scripts/check-coverage.ts`): every file under
   `server/src`, `clients/basic/src`, `clients/execd/src`,
-  `packages/protocol/src`, and `packages/validator/src` must have an `SF` entry
-  in `lcov.info` (excluding `clients/basic/src/index.ts` and
+  `clients/egress-connector/src`, `packages/protocol/src`,
+  `packages/validator/src`, and `packages/egress/src` must have an `SF` entry
+  in `lcov.info` (excluding the e2e-only `clients/basic/src/index.ts` and
+  `clients/egress-connector/src/main.ts`, and the type-only
   `packages/validator/src/types.ts`). Percentages are advisory.
 - **Contract matrix** (`server/test/contract.test.ts` + `contract/ops.json`):
   every advertised method has a vector and every error code is covered or

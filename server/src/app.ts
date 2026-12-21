@@ -403,7 +403,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     if (!channelCertsDir) missing.push("MUZZLE_BROWSER_CHANNEL_CERTS_DIR");
     if (missing.length > 0 || !workerUrl || !workerToken || !channelCertsDir) {
       throw new Error(
-        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/poc-browser-worker.md)`,
+        `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/browser-worker.md)`,
       );
     }
     if (config.browserAllowlist.length === 0) {

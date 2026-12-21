@@ -10,13 +10,15 @@
     "server",
     "clients/basic",
     "clients/execd",
+    "clients/egress-connector",
     "scripts",
     "e2e",
     "web",
     "packages/protocol",
     "packages/tunnel",
     "packages/wire",
-    "packages/validator"
+    "packages/validator",
+    "packages/egress"
   ],
   "scripts": {
     "dev:server": "bun --watch server/src/index.ts",
@@ -37,6 +39,7 @@
     "test:coverage": "bun test --coverage --coverage-reporter=lcov --coverage-dir=coverage",
     "coverage:check": "bun scripts/check-coverage.ts coverage/lcov.info",
     "test:e2e": "bun test ./e2e/binary.e2e.ts ./e2e/sudo.e2e.ts",
+    "test:e2e:browser": "bun test --timeout 900000 ./e2e/browser.e2e.ts",
     "verify": "bun run check && bun run typecheck && bun run test:coverage && bun run coverage:check && bun run bench:server && bun run test:e2e"
   },
   "devDependencies": {

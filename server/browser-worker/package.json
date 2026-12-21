@@ -1,5 +1,5 @@
 {
-  "name": "@muzzle-poc/browser-worker",
+  "name": "@muzzle/browser-worker",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@muzzle/validator": "file:../packages/validator",
+    "@muzzle/validator": "file:../../packages/validator",
     "camoucat": "0.5.12",
     "playwright-core": "1.62.0"
   },

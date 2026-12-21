@@ -1,0 +1,118 @@
+# Test-only overlay for the browser e2e suite (e2e/browser.e2e.ts, root script
+# `bun run test:e2e:browser`). Combine with the ROOT compose file, always
+# first -f, run from the repo root:
+#
+#   docker compose -f docker-compose.yml -f e2e/browser/compose.override.yml \
+#     --profile browser up -d --build
+#
+# The browser-worker service itself is defined ONLY in the root
+# docker-compose.yml (profile "browser"); this overlay adds the test-only
+# pieces: the egress connector + HTTPS login target services, their
+# channel/target networks, the Hub's browser feature configuration, and the
+# shared state volume.
+#
+# Required env (the e2e harness exports all of these):
+#   MUZZLE_WEB_PASSWORD            Hub web password
+#   MUZZLE_BROWSER_WORKER_TOKEN    Hub<->worker shared secret
+#   BROWSER_E2E_STATE_DIR          absolute path of the e2e state dir
+#                                    (certs, leases, fpgen model)
+#   MUZZLE_HTTP_PORT/MUZZLE_TCP_PORT  published host ports (root compose
+#                                    defaults 8081/8443; the suite uses
+#                                    18081/18443 so a dev Hub can keep theirs)
+
+services:
+  muzzle:
+    environment:
+      # The e2e driver mints its exclave identity through the build API;
+      # mock builds return the JSON credential block without compiling.
+      MUZZLE_BUILD_MOCK: "1"
+      # --- browser feature (fail-closed without this overlay) ---
+      MUZZLE_BROWSER_ENABLED: "1"
+      MUZZLE_BROWSER_WORKER_URL: "http://browser-worker:9300"
+      MUZZLE_BROWSER_WORKER_TOKEN: "${MUZZLE_BROWSER_WORKER_TOKEN:-muzzle-dev-worker-token}"
+      MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
+      MUZZLE_BROWSER_OPT_IN_SECRETS: "poc-login"
+      MUZZLE_BROWSER_LEASE_DIR: "/state/leases"
+      MUZZLE_BROWSER_CHANNEL_CERTS_DIR: "/state/certs"
+      MUZZLE_BROWSER_CHANNEL_BIND: "${MUZZLE_BROWSER_CHANNEL_IP:-172.29.0.10}"
+      MUZZLE_BROWSER_CHANNEL_PORT: "9443"
+      # Bind/advertise the Hub's browser_net address (static in the root
+      # compose), not the service name: compose DNS returns ALL of the Hub's
+      # addresses and the per-session proxy is bound to one interface only.
+      MUZZLE_BROWSER_PROXY_BIND: "${MUZZLE_BROWSER_HUB_IP:-172.28.0.10}"
+      MUZZLE_BROWSER_PROXY_ADVERTISE_HOST: "${MUZZLE_BROWSER_HUB_IP:-172.28.0.10}"
+      MUZZLE_BROWSER_SESSION_IDLE_MS: "600000"
+      MUZZLE_BROWSER_HEALTH_MS: "5000"
+      # POC-only: the login target presents a cert from the e2e CA, which
+      # Firefox does not trust; production targets must present valid TLS.
+      MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1"
+    networks:
+      channel_net:
+        ipv4_address: "${MUZZLE_BROWSER_CHANNEL_IP:-172.29.0.10}"
+    volumes:
+      # Isolate the test Hub's persistent state (muzzle.db, server certs,
+      # artifacts) inside the e2e state dir. Compose merges volumes by
+      # container target, so this REPLACES the root compose's ./data:/app/data
+      # bind: a test run never reads or writes the repo ./data, and every run
+      # starts from the fresh state dir prepState() creates.
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/data:/app/data
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}:/state
+
+  connector:
+    build:
+      context: .
+      dockerfile: e2e/browser/Dockerfile
+    command: bun clients/egress-connector/src/main.ts
+    profiles: ["browser"]
+    environment:
+      GW_HOST: "${MUZZLE_BROWSER_CHANNEL_IP:-172.29.0.10}"
+      GW_PORT: "9443"
+      CERTS_DIR: "/state/certs"
+      LEASE_DIR: "/state/leases"
+      DEBUG_HEX: "1"
+      POLL_MS: "300"
+    networks:
+      channel_net:
+        ipv4_address: "${MUZZLE_BROWSER_CONNECTOR_IP:-172.29.0.11}"
+      target_net:
+        ipv4_address: "${MUZZLE_BROWSER_CONNECTOR_TARGET_IP:-172.30.0.11}"
+    extra_hosts:
+      # The connector resolves the target hostname (the worker never does:
+      # CONNECT carries the hostname to the proxy).
+      - "login.poc.test:${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
+    volumes:
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}:/state
+    depends_on:
+      - muzzle
+
+  target:
+    build:
+      context: .
+      dockerfile: e2e/browser/Dockerfile
+    command: bun e2e/browser/target/main.ts
+    profiles: ["browser"]
+    environment:
+      TARGET_TLS_KEY: "/state/certs/target.key"
+      TARGET_TLS_CERT: "/state/certs/target.crt"
+      HTTPS_PORT: "443"
+      TARGET_PASSWORD: "s3cret-poc-password"
+    networks:
+      target_net:
+        ipv4_address: "${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
+    volumes:
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}:/state
+
+networks:
+  # The separate egress channel: Hub gateway mTLS listener <-> connector.
+  # The worker has no route here (it is only on the root compose's internal
+  # browser_net).
+  channel_net:
+    ipam:
+      config:
+        - subnet: "${MUZZLE_BROWSER_CHANNEL_SUBNET:-172.29.0.0/24}"
+  # Exclave side: connector + the HTTPS login target. The target sees the
+  # CONNECTOR's IP, never the worker's or Hub's.
+  target_net:
+    ipam:
+      config:
+        - subnet: "${MUZZLE_BROWSER_TARGET_SUBNET:-172.30.0.0/24}"

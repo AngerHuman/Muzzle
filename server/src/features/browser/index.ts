@@ -1,5 +1,5 @@
+export { hostAllowed } from "@muzzle/egress";
 export { type BrowserFillValues, type FillResolution, resolveBrowserFill } from "./fill-policy";
-export { hostAllowed } from "./frames";
 export { EgressGateway, type GatewayOptions, type SessionConfig } from "./gateway";
 export {
   BROWSER_METHODS,

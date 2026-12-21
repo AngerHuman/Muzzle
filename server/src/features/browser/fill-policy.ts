@@ -15,10 +15,10 @@
  * they are never returned to the agent, logged, or audited.
  */
 import type { Database } from "bun:sqlite";
+import { hostAllowed } from "@muzzle/egress";
 import type { ServerConfig } from "../../core/config";
 import { getBindingView } from "../external";
 import { getSecretRowByKey, parseStoredData } from "../secrets";
-import { hostAllowed } from "./frames";
 import { BrowserServiceError } from "./service";
 
 export interface BrowserFillValues {

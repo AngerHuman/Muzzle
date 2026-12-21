@@ -1,8 +1,9 @@
 /**
- * POC: local HTTPS login target used to validate the browser-worker egress path.
+ * Test-only local HTTPS login target used to validate the browser-worker
+ * egress path (browser e2e suite).
  *
  * HTTPS ONLY (the plain-HTTP and echo servers of the throwaway spike are
- * dropped — the POC proves the HTTPS/443 path). The site has:
+ * dropped — the suite proves the HTTPS/443 path). The site has:
  *  - GET  /          login form (autocomplete attributes let the browser worker
  *                    fill it generically) plus subresources on a disallowed host
  *  - POST /login     form login; sets an HttpOnly session cookie on success
@@ -11,7 +12,7 @@
  *  - GET  /echo-peer plain-text peer address (proves which IP the target sees)
  *
  * Every request is logged to stdout as one JSON line
- * {ts, server:"https", method, url, peer} — the verify driver greps these lines
+ * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
  * to prove the target observes the CONNECTOR source IP, never the worker one.
  */
 import crypto from "node:crypto";

@@ -9,11 +9,13 @@ COPY package.json bun.lock tsconfig.base.json ./
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
+COPY clients/egress-connector/package.json clients/egress-connector/tsconfig.json ./clients/egress-connector/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
 COPY packages/tunnel/package.json packages/tunnel/tsconfig.json ./packages/tunnel/
+COPY packages/egress/package.json packages/egress/tsconfig.json ./packages/egress/
 COPY e2e/package.json ./e2e/
 COPY web/package.json web/tsconfig.json ./web/
 
@@ -56,11 +58,13 @@ COPY version.txt ./version.txt
 COPY server/package.json server/tsconfig.json ./server/
 COPY clients/basic/package.json clients/basic/tsconfig.json ./clients/basic/
 COPY clients/execd/package.json ./clients/execd/
+COPY clients/egress-connector/package.json clients/egress-connector/tsconfig.json ./clients/egress-connector/
 COPY scripts/package.json ./scripts/
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/validator/package.json packages/validator/tsconfig.json ./packages/validator/
 COPY packages/wire/package.json packages/wire/tsconfig.json ./packages/wire/
 COPY packages/tunnel/package.json packages/tunnel/tsconfig.json ./packages/tunnel/
+COPY packages/egress/package.json packages/egress/tsconfig.json ./packages/egress/
 COPY e2e/package.json ./e2e/
 
 RUN bun install --frozen-lockfile --production
@@ -78,6 +82,9 @@ COPY packages/validator ./packages/validator
 # exclave build.
 COPY packages/wire ./packages/wire
 COPY packages/tunnel ./packages/tunnel
+# The browser egress gateway (server/src/features/browser) imports the shared
+# gateway<->connector mux wire at runtime.
+COPY packages/egress ./packages/egress
 COPY --from=web /app/web/dist ./web/dist
 
 ENV NODE_ENV=production

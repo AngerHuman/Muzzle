@@ -1,6 +1,6 @@
 /**
- * POC: standalone target container process (compose runs).
- * Serves the HTTPS login site used to validate the browser-worker egress path.
+ * Test-only HTTPS login target process (browser e2e suite compose runs).
+ * Serves the login site used to validate the browser-worker egress path.
  *
  * Env (validated with a Validator DTO per AGENTS.md):
  *   TARGET_TLS_KEY / TARGET_TLS_CERT   PEM key/cert file paths (required,
@@ -17,8 +17,8 @@ import {
   Max,
   Min,
   Validator,
-} from "../../packages/validator/src/index.ts";
-import { DEFAULT_TARGET_PASSWORD, startTarget } from "./target.ts";
+} from "@muzzle/validator";
+import { DEFAULT_TARGET_PASSWORD, startTarget } from "./target";
 
 class TargetEnvDto extends Validator {
   @IsNotEmpty()

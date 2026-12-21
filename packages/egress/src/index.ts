@@ -1,18 +1,16 @@
 /**
- * POC documentation — egress channel mux framing (browser-worker egress path).
+ * Browser egress: shared wire for the Hub gateway <-> exclave-host connector
+ * mux channel (used by `server/src/features/browser` and
+ * `clients/egress-connector`).
  *
- * One authenticated mTLS/TCP channel carries many logical streams between the
- * Hub-side gateway and one exclave-host connector session.
- * Frame layout (big-endian): u8 type | u32 streamId | u32 length | payload.
- * Stream 0 is the control plane (HELLO, PING/PONG, REVOKE).
+ * One authenticated mTLS/TCP channel per (exclaveId, browser session) carries
+ * many logical streams. Frame layout (big-endian): u8 type | u32 streamId |
+ * u32 length | payload. Stream 0 is the control plane (HELLO, PING/PONG,
+ * REVOKE). Within one session channel, parallel CONNECT streams share that
+ * session's TCP connection (residual within-session HOL, accepted for the
+ * POC; per-stream flow-control credits are a production item).
  *
- * The wire protocol is FIXED: the gateway is an independent implementation
- * (direct port of the proven spike gateway), so FT.* type values, the frame
- * layout and every JSON payload shape below are a compatibility contract.
- *
- * This is deliberately minimal — production would want flow control per stream
- * (see POC README "risks"); here we rely on TCP backpressure of the single
- * channel plus the connector-side PAUSE_MAX_MS escape hatch.
+ * Ported from the browser-egress spike; the wire layout is unchanged.
  */
 import { EventEmitter } from "node:events";
 import type { Socket } from "node:net";
@@ -58,13 +56,20 @@ export function jsonPayload(v: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(v));
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: wire JSON payload — shape is fixed by the protocol contract and narrowed at each use site
-export function parseJson(payload: Uint8Array): any {
+/**
+ * Handwritten JSON decode of a frame payload: low-level wire framing in
+ * dependency-free protocol code — documented AGENTS.md exception. Returns
+ * unknown; callers narrow the wire shape they expect.
+ */
+export function parseJson(payload: Uint8Array): unknown {
   return JSON.parse(new TextDecoder().decode(payload));
 }
 
-// Handwritten parsing (AGENTS.md documented exception): low-level wire framing
-// in dependency-free protocol code — byte-exact cursor work, not a DTO shape.
+/**
+ * Handwritten byte-cursor frame decoding: low-level wire framing in
+ * dependency-free protocol code — documented AGENTS.md exception (not a
+ * DTO-shaped input).
+ */
 export class FrameReader {
   private buf: Uint8Array = new Uint8Array(0);
 
@@ -80,9 +85,12 @@ export class FrameReader {
       const len = dv.getUint32(5);
       if (len > MAX_FRAME) throw new Error("frame length cap exceeded");
       if (this.buf.length < 9 + len) break;
+      const type = this.buf[0];
+      const streamId = dv.getUint32(1);
+      if (type === undefined) break; // length >= 9 guarantees it; keeps the index typed
       frames.push({
-        type: this.buf[0],
-        streamId: dv.getUint32(1),
+        type,
+        streamId,
         payload: this.buf.subarray(9, 9 + len),
       });
       this.buf = this.buf.subarray(9 + len);

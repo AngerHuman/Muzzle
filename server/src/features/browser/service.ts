@@ -14,8 +14,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { hostAllowed } from "@muzzle/egress";
 import type { ServerConfig } from "../../core/config";
-import { hostAllowed } from "./frames";
 import { EgressGateway } from "./gateway";
 import { BrowserWorkerClient, WorkerError } from "./worker-client";
 
