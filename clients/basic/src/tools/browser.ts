@@ -30,7 +30,8 @@ import {
   MaxLength,
   Validator,
 } from "@muzzle/validator";
-import type { BrowserAction } from "../api";
+import type { BrowserAction, BrowserScreenshotResult } from "../api";
+import { MCP_CONTENT_KEY } from "../mcp";
 import { Tool } from ".";
 
 // --- shared DTO shapes (mirror the Hub's op param DTOs) -------------------------
@@ -326,15 +327,17 @@ export class BrowserFillSecretTool extends Tool {
 }
 
 /**
- * `browser_screenshot` — a base64-encoded image of the current page plus its
- * MIME type. The Hub bounds the result to the ops frame budget; the client
- * allows a longer deadline for the transfer. No browser internals are exposed.
+ * `browser_screenshot` — a screenshot of the current page as a native MCP
+ * `image` content block (not JSON text). The navigator compresses adaptively
+ * (JPEG quality ladder + downscale) to fit the Hub's ops frame budget; if even
+ * the minimum quality cannot fit, the Hub answers `screenshot_too_large`.
  */
 export class BrowserScreenshotTool extends Tool {
   name = "browser_screenshot";
   description =
-    "Capture a screenshot of the current page. Returns {imageBase64, mimeType} — " +
-    "decode the base64 and write it to a file to view. Size is bounded by the Hub's ops frame limit.";
+    "Capture a screenshot of the current page. Returns a native MCP image content block " +
+    "(JPEG, adaptively compressed to fit the Hub's ops frame limit). " +
+    "If the page is too complex even at minimum quality, the call fails with screenshot_too_large.";
   inputSchema = {
     type: "object",
     properties: {
@@ -346,7 +349,20 @@ export class BrowserScreenshotTool extends Tool {
   async execute(input: unknown) {
     const validated = SessionIdDto.validate(input);
     if (!validated.ok) throw firstIssue(validated);
-    return await this.api.browserScreenshot(validated.value.sessionId);
+    const result: BrowserScreenshotResult = await this.api.browserScreenshot(
+      validated.value.sessionId,
+    );
+    // Return native MCP image content — the handler picks up $mcpContent and
+    // sends it as an image block instead of JSON text.
+    return {
+      [MCP_CONTENT_KEY]: [
+        {
+          type: "image",
+          data: result.imageBase64,
+          mimeType: result.mimeType,
+        },
+      ],
+    };
   }
 }
 

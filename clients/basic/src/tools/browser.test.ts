@@ -390,7 +390,7 @@ describe("browser_fill_secret", () => {
       ],
       ["muzzle: not_found: Secret not found.", "not_found"],
       [
-        "muzzle: human_required: This step needs a human (MFA/CAPTCHA); out of POC scope.",
+        "muzzle: human_required: This step needs a human (MFA/CAPTCHA); out of current scope.",
         "human_required",
       ],
       [
@@ -418,11 +418,16 @@ describe("browser_fill_secret", () => {
 });
 
 describe("browser_screenshot", () => {
-  test("returns imageBase64 + mimeType", async () => {
+  test("returns native MCP image content block", async () => {
     const api = new MockBrowserApi();
     const tool = new BrowserScreenshotTool(api);
-    const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserScreenshotResult;
-    expect(result).toEqual({ imageBase64: "aGVsbG8=", mimeType: "image/png" });
+    const result = (await tool.execute({ sessionId: "sess-1" })) as {
+      $mcpContent: { type: string; data: string; mimeType: string }[];
+    };
+    expect(result.$mcpContent).toHaveLength(1);
+    expect(result.$mcpContent[0]?.type).toBe("image");
+    expect(result.$mcpContent[0]?.data).toBe("aGVsbG8=");
+    expect(result.$mcpContent[0]?.mimeType).toBe("image/png");
     expect(api.calls).toEqual([{ method: "browserScreenshot", args: ["sess-1"] }]);
   });
 

@@ -1,6 +1,6 @@
-# Navigator (POC) — `navigator/`
+# Navigator — `navigator/`
 
-POC navigator for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
+Navigator for Muzzle: runs the **Camoucat** anti-detect Firefox behind a
 per-session HTTP CONNECT proxy, controlled by the Hub over a narrow authenticated
 HTTP control API. The navigator owns the BrowserContexts/pages; the agent never gets
 raw CDP/Playwright — only the whitelisted actions below.
@@ -40,17 +40,17 @@ The token is compared constant-time; it is never logged. Bodies are JSON and are
 validated with `@muzzle/validator` DTOs (`src/dto.ts`); request bodies are capped
 at 1 MiB.
 
-| method | path                        | body                                                       | response                                             |
-| ------ | --------------------------- | ---------------------------------------------------------- | ---------------------------------------------------- |
-| GET    | `/health`                   | —                                                          | `200 {ok:true, sessions:<count>, version:"poc-0.1"}` |
-| POST   | `/sessions`                 | `OpenSessionDto {sessionId, proxyUrl, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                           |
-| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)           | `200 {ok:true, url, title}`                          |
-| POST   | `/sessions/:id/snapshot`    | empty object                                               | `200 {ok:true, snapshot}` (aria snapshot)            |
-| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                       | `200 {ok:true}`                                      |
-| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?}`       | `200 {ok:true, filled:[...]}`                        |
-| POST   | `/sessions/:id/screenshot`  | empty object                                               | `200 {ok:true, imageBase64, mimeType:"image/png"}`   |
-| POST   | `/sessions/:id/close`       | empty object                                               | `200 {ok:true}`                                      |
-| POST   | `/admin/kill`               | empty object                                               | `200 {ok:true}` (closes every session)               |
+| method | path                        | body                                                       | response                                           |
+| ------ | --------------------------- | ---------------------------------------------------------- | -------------------------------------------------- |
+| GET    | `/health`                   | —                                                          | `200 {ok:true, sessions:<count>, version:"0.1.0"}` |
+| POST   | `/sessions`                 | `OpenSessionDto {sessionId, proxyUrl, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                         |
+| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)           | `200 {ok:true, url, title}`                        |
+| POST   | `/sessions/:id/snapshot`    | empty object                                               | `200 {ok:true, snapshot}` (aria snapshot)          |
+| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                       | `200 {ok:true}`                                    |
+| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?}`       | `200 {ok:true, filled:[...]}`                      |
+| POST   | `/sessions/:id/screenshot`  | empty object                                               | `200 {ok:true, imageBase64, mimeType:"image/png"}` |
+| POST   | `/sessions/:id/close`       | empty object                                               | `200 {ok:true}`                                    |
+| POST   | `/admin/kill`               | empty object                                               | `200 {ok:true}` (closes every session)             |
 
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
@@ -106,7 +106,7 @@ container beforehand:
    The launcher locates the browser under `~/.cache/camoucat` (XDG-aware); the
    TS and Python launchers share this one cache dir.
 
-   **Read-only caveat (found during POC verification):** the launcher writes a
+   **Read-only caveat (found during verification):** the launcher writes a
    fontconfig runtime conf into `<cache>/fontconfig/` at every launch (the file
    hash varies with the container's font set), so a fully read-only cache mount
    makes launches fail intermittently with `EROFS`. Overlay a writable tmpfs on
@@ -160,7 +160,7 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
   (`crypto.timingSafeEqual` on equal-length buffers) — a documented AGENTS.md
   exception: byte-level credential comparison is not DTO-shaped input.
 
-## Limitations (POC only)
+## Limitations (current scope)
 
 - `ignoreHTTPSErrors` exists as a per-session flag for self-signed test targets;
   production targets should use strict public-CA TLS.

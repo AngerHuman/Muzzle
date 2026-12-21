@@ -121,6 +121,43 @@ interface QueuedToolCall {
 }
 
 /**
+ * An MCP content block as returned in tools/call results. Tools that need
+ * native content (e.g. image blocks for screenshots) return
+ * `{ $mcpContent: McpContentBlock[] }` from execute(); everything else is
+ * serialized as JSON text.
+ */
+export interface McpContentBlock {
+  type: "text" | "image";
+  text?: string;
+  data?: string;
+  mimeType?: string;
+}
+
+/** The well-known key a tool result uses to carry native MCP content blocks. */
+export const MCP_CONTENT_KEY = "$mcpContent";
+
+/**
+ * Resolves a tool's return value into MCP content blocks. A result object
+ * with a `$mcpContent` array is used directly (native content); anything else
+ * is JSON-serialized as a single text block — the historical behavior.
+ */
+function resolveContent(result: unknown): McpContentBlock[] {
+  if (
+    typeof result === "object" &&
+    result !== null &&
+    !Array.isArray(result) &&
+    MCP_CONTENT_KEY in result
+  ) {
+    const blocks = (result as Record<string, unknown>)[MCP_CONTENT_KEY];
+    if (Array.isArray(blocks)) {
+      return blocks as McpContentBlock[];
+    }
+  }
+  const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+  return [{ type: "text", text }];
+}
+
+/**
  * Dispatches MCP JSON-RPC requests for both protocol revisions:
  *
  * - `2026-07-28` (modern, stateless): `server/discover` replaces the
@@ -197,10 +234,14 @@ export function createMcpHandler(deps: {
     const { id, tool, args, controller, modern } = params;
     try {
       const result = await tool.execute(args, controller?.signal);
-      const text = typeof result === "string" ? result : JSON.stringify(result, null, 2);
       // Per the MCP spec a cancelled request must not send a result.
       if (controller?.signal.aborted) return undefined;
-      return { id, result: formatResult({ content: [{ type: "text", text }] }, modern) };
+
+      // Tools can return native MCP content blocks (e.g. image content for
+      // screenshots) by returning { $mcpContent: [...] }. Everything else is
+      // serialized as JSON text, exactly as before.
+      const content = resolveContent(result);
+      return { id, result: formatResult({ content }, modern) };
     } catch (error) {
       if (controller?.signal.aborted) return undefined;
       // Every id-bearing request gets an answer: a thrown string must not

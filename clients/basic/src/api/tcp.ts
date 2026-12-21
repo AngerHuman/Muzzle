@@ -61,8 +61,15 @@ export interface TcpApiOptions {
 /** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
 const UPDATE_FETCH_TIMEOUT_MS = 30_000;
 
+/**
+ * Deadline for browser ops that drive the navigator: launches, navigations
+ * and fills can take 30s+ on the navigator side (browser launch, page load,
+ * provider reveal). The flat 10s default would cut them off mid-flight.
+ */
+const BROWSER_OP_TIMEOUT_MS = 35_000;
+
 /** Deadline for a screenshot: the image can approach the ops frame budget. */
-const BROWSER_SCREENSHOT_TIMEOUT_MS = 30_000;
+const BROWSER_SCREENSHOT_TIMEOUT_MS = 60_000;
 
 export class TcpApi extends Api implements UpdateTransport {
   private nextOpId = 1;
@@ -161,17 +168,26 @@ export class TcpApi extends Api implements UpdateTransport {
   // --- browser (navigator) ops ---------------------------------------------------
 
   async browserOpen(): Promise<BrowserOpenResult> {
-    const result = await this.request("browser.open", {});
+    // Browser launch can take many seconds on the navigator side.
+    const result = await this.request("browser.open", {}, { timeoutMs: BROWSER_OP_TIMEOUT_MS });
     return readBrowserOpenResult(result);
   }
 
   async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
-    const result = await this.request("browser.navigate", { sessionId, url });
+    const result = await this.request(
+      "browser.navigate",
+      { sessionId, url },
+      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+    );
     return readBrowserNavigateResult(result);
   }
 
   async browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult> {
-    const result = await this.request("browser.snapshot", { sessionId });
+    const result = await this.request(
+      "browser.snapshot",
+      { sessionId },
+      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+    );
     return readBrowserSnapshotResult(result);
   }
 
@@ -180,7 +196,9 @@ export class TcpApi extends Api implements UpdateTransport {
     if (params.ref !== undefined) opParams.ref = params.ref;
     if (params.text !== undefined) opParams.text = params.text;
     if (params.key !== undefined) opParams.key = params.key;
-    const result = await this.request("browser.act", opParams);
+    const result = await this.request("browser.act", opParams, {
+      timeoutMs: BROWSER_OP_TIMEOUT_MS,
+    });
     return readBrowserActResult(result);
   }
 
@@ -193,7 +211,10 @@ export class TcpApi extends Api implements UpdateTransport {
     const params: Record<string, unknown> = { sessionId, secretKey };
     if (ref !== undefined) params.ref = ref;
     if (field !== undefined) params.field = field;
-    const result = await this.request("browser.fill_secret", params);
+    // Fill can block on an external provider reveal; allow the longer deadline.
+    const result = await this.request("browser.fill_secret", params, {
+      timeoutMs: BROWSER_OP_TIMEOUT_MS,
+    });
     return readBrowserFillSecretResult(result);
   }
 
@@ -209,7 +230,11 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
-    const result = await this.request("browser.close", { sessionId });
+    const result = await this.request(
+      "browser.close",
+      { sessionId },
+      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+    );
     return readBrowserCloseResult(result);
   }
 
@@ -317,10 +342,13 @@ export class TcpApi extends Api implements UpdateTransport {
       return Promise.reject(new ApiTransportError(`muzzle: exclave session down (state=${state})`));
     }
 
-    // The catalog is static; the advertised capabilities gate each call. An
-    // empty list means a welcome that already passed the protocol gate.
+    // The catalog is static; the advertised capabilities gate each call.
+    // Fail-closed: the method must be IN the advertised list. An empty list
+    // (a Hub that advertises no ops, or a pre-WELCOME state) denies every
+    // call — the Hub answers unknown_op anyway, so a local deny is strictly
+    // better (no round-trip, no ambiguity).
     const capabilities = this.session.capabilities();
-    if (capabilities.length > 0 && !capabilities.includes(method)) {
+    if (!capabilities.includes(method)) {
       return Promise.reject(new Error(`muzzle: server does not support ${method}`));
     }
 

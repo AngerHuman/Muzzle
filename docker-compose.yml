@@ -30,7 +30,7 @@ services:
       navigator_net:
         ipv4_address: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
 
-  # Optional POC navigator (ticket
+  # Optional navigator (ticket
   # bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm): the Camoucat
   # browser behind a per-session egress proxy, controlled by the Hub over a
   # narrow authenticated control API and reached by the agent only through the
@@ -45,10 +45,11 @@ services:
       dockerfile: navigator/Dockerfile
     profiles: ["browser"]
     environment:
-      # Shared secret for the Hub<->navigator control channel. Dev default for
-      # local POC use; set a real secret anywhere else. Must match the Hub's
-      # MUZZLE_NAVIGATOR_TOKEN.
-      NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-muzzle-dev-navigator-token}"
+      # Shared secret for the Hub<->navigator control channel. NO default:
+      # the navigator refuses to start with an empty token (fail-closed).
+      # Set MUZZLE_NAVIGATOR_TOKEN in .env or the shell — production MUST set
+      # a real secret. Must match the Hub's MUZZLE_NAVIGATOR_TOKEN.
+      NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-}"
       NAVIGATOR_PORT: "9300"
       # fpgen fingerprint model, pre-provisioned on the host (the navigator has
       # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
@@ -63,18 +64,27 @@ services:
       - NET_ADMIN # entrypoint blocks all UDP egress (iptables/ip6tables REJECT)
     volumes:
       # Camoucat browser cache (pinned build v159.0-beta.48, ~2.5 GB),
-      # pre-provisioned read-only from the host. Override with
-      # CAMOUCAT_CACHE_DIR if the cache lives elsewhere.
-      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/root/.cache/camoucat:ro
+      # pre-provisioned from the host. Override with CAMOUCAT_CACHE_DIR if
+      # the cache lives elsewhere. Mounted at the bun user's home (UID 1000,
+      # same as the typical host user; the entrypoint drops root after the
+      # UDP block). Mounted RW: the browser writes fontconfig cache, crash
+      # reports and lock files into the cache tree at launch — a :ro mount
+      # fails for the non-root bun user (root could bypass :ro via
+      # CAP_DAC_OVERRIDE, so :ro was never a strong boundary anyway).
+      # The fontconfig subdirectory is overlaid with a tmpfs (below) so the
+      # per-launch fontconfig conf does not persist to the host cache.
+      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/home/bun/.cache/camoucat
       # fpgen model dir (see CAMOUCAT_FPGEN_DATA above); pre-provision it
-      # before starting the profile or launches fail.
-      - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen:ro
+      # before starting the profile or launches fail. Mounted RW because the
+      # Camoucat launcher creates a transient .install.lock file at startup.
+      - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen
     # The launcher writes a fontconfig runtime conf into the cache dir at
     # every launch (the hash varies with the container's font set), so that
     # one subdirectory must be writable; a tmpfs overlay keeps the host
-    # cache read-only while letting launches succeed.
+    # cache clean while letting launches succeed. The entrypoint chowns it
+    # to the bun user before dropping root.
     tmpfs:
-      - /root/.cache/camoucat/fontconfig
+      - /home/bun/.cache/camoucat/fontconfig
 
 networks:
   # Hub-side internal network for the optional navigator (profile

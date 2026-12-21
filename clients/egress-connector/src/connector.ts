@@ -1,6 +1,6 @@
 /**
  * Exclave-host egress connector — PER-SESSION CHANNEL model, multi-exclave
- * lease-directory variant (navigator POC, ticket
+ * lease-directory variant (navigator, ticket
  * bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm).
  *
  * One lightweight unprivileged process serves ONE exclave host (possibly with
@@ -36,16 +36,20 @@
  * The mux wire (frames, MuxChannel, hostAllowed) is shared with the Hub
  * gateway through @muzzle/egress.
  */
+import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "@muzzle/egress";
-import { IsArrayOf, IsString, Validator } from "@muzzle/validator";
+import { IsArrayOf, IsString, Matches, Validator } from "@muzzle/validator";
 
 // ---------------------------------------------------------------------------
 // Lease file DTOs (structured input validation per AGENTS.md)
 // ---------------------------------------------------------------------------
+
+/** Exclave id shape: also the cert file name component — no path traversal. */
+const EXCLAVE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export class SessionSpecDto extends Validator {
   @IsString()
@@ -62,6 +66,10 @@ export class SessionSpecDto extends Validator {
 }
 
 export class LeaseFileDto extends Validator {
+  @Matches(
+    EXCLAVE_ID_RE,
+    "exclaveId must be 1-64 chars of letters, numbers, dots, dashes or underscores",
+  )
   @IsString()
   exclaveId!: string;
 
@@ -82,6 +90,19 @@ export interface ConnectorOptions {
   gwPort: number;
   certsDir: string;
   debugHex?: boolean;
+  /**
+   * TLS SNI servername for the gateway channel. Defaults to "localhost" (the
+   * e2e/single-host default where the gateway cert is issued for localhost).
+   * Production deployments with a real DNS name for the Hub set GW_SERVERNAME.
+   */
+  gwServername?: string;
+  /**
+   * Test-only opt-in (ALLOW_PRIVATE_TARGETS=1): allow dialing private,
+   * loopback, link-local and other non-public IP ranges. Default false —
+   * the connector denies them (DNS rebinding / SSRF protection). The e2e
+   * overlay sets this because login.poc.test resolves to a private address.
+   */
+  allowPrivateTargets?: boolean;
   /** MVP escape hatch: max time a channel stays paused on target backpressure
    *  before resuming anyway (userspace buffering). Production should replace
    *  this with per-stream flow-control credits. Default 15000ms. */
@@ -95,6 +116,101 @@ interface StreamMeta {
   up: number;
   down: number;
   hexLogged: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// DNS rebinding / SSRF protection: deny non-public target IPs by default
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns true when the IP address is a public, globally-routable address.
+ * Denies loopback, link-local, RFC1918, ULA, multicast, unspecified and
+ * other reserved ranges (IPv4 + IPv6). Used to prevent DNS rebinding: the
+ * connector resolves the target hostname and refuses to dial a non-public
+ * result unless allowPrivateTargets is set (test-only).
+ */
+export function isPublicIp(ip: string): boolean {
+  // IPv6
+  if (ip.includes(":")) {
+    const lower = ip.toLowerCase();
+    // Unspecified :: / loopback ::1
+    if (lower === "::" || lower === "::1") return false;
+    // IPv4-mapped IPv6 (::ffff:x.x.x.x) — check the embedded IPv4
+    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped?.[1] !== undefined) return isPublicIp(mapped[1]);
+    // Link-local fe80::/10
+    if (/^fe[89ab]/.test(lower)) return false;
+    // ULA fc00::/7
+    if (/^f[cd]/.test(lower)) return false;
+    // Multicast ff00::/8
+    if (/^ff/.test(lower)) return false;
+    // Documentation 2001:db8::/32
+    if (lower.startsWith("2001:db8:")) return false;
+    // Discard 100::/64
+    if (lower.startsWith("100:")) return false;
+    return true;
+  }
+
+  // IPv4
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map(Number);
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  // 0.0.0.0/8 (unspecified, "this" network)
+  if (a === 0) return false;
+  // 10.0.0.0/8 (RFC1918)
+  if (a === 10) return false;
+  // 100.64.0.0/10 (CGNAT)
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  // 127.0.0.0/8 (loopback)
+  if (a === 127) return false;
+  // 169.254.0.0/16 (link-local)
+  if (a === 169 && b === 254) return false;
+  // 172.16.0.0/12 (RFC1918)
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && octets[2] === 0) return false;
+  // 192.0.2.0/24 (TEST-NET-1 documentation)
+  if (a === 192 && b === 0 && octets[2] === 2) return false;
+  // 192.168.0.0/16 (RFC1918)
+  if (a === 192 && b === 168) return false;
+  // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  // 198.51.100.0/24 (TEST-NET-2 documentation)
+  if (a === 198 && b === 51 && octets[2] === 100) return false;
+  // 203.0.113.0/24 (TEST-NET-3 documentation)
+  if (a === 203 && b === 0 && octets[2] === 113) return false;
+  // 224.0.0.0/4 (multicast)
+  if (a >= 224 && a <= 239) return false;
+  // 240.0.0.0/4 (reserved)
+  if (a >= 240) return false;
+  return true;
+}
+
+/**
+ * Resolve a hostname to its addresses and return the first public one, or
+ * null when none is public (or resolution fails). When allowPrivateTargets
+ * is set, the first resolved address is returned regardless.
+ */
+async function resolveTargetHost(
+  host: string,
+  allowPrivateTargets: boolean,
+): Promise<string | null> {
+  // Already an IP literal: validate directly.
+  if (net.isIP(host) !== 0) {
+    if (allowPrivateTargets || isPublicIp(host)) return host;
+    return null;
+  }
+  try {
+    const addresses = await dns.promises.lookup(host, { all: true });
+    for (const { address } of addresses) {
+      if (allowPrivateTargets || isPublicIp(address)) return address;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 class SessionChannel {
@@ -145,7 +261,7 @@ class SessionChannel {
         key,
         cert,
         ca,
-        servername: "localhost",
+        servername: this.opts.gwServername ?? "localhost",
         minVersion: "TLSv1.3",
       },
       () => {
@@ -335,8 +451,29 @@ class SessionChannel {
       ch.sendJson(FT.OPEN_ERR, streamId, { reason: "port not allowed" });
       return;
     }
-    this.log(`OPEN id=${streamId} CONNECT ${host}:${port} — dialing from exclave host`);
-    const sock = net.connect({ host, port });
+    // DNS rebinding / SSRF protection: resolve the hostname and deny
+    // non-public IPs (loopback, RFC1918, link-local, ULA, ...) unless the
+    // test-only allowPrivateTargets opt-in is set. Dial the validated IP,
+    // not the hostname, so a rebinding between check and dial is impossible.
+    void this.dialTarget(ch, streamId, host, port);
+  }
+
+  private async dialTarget(
+    ch: MuxChannel,
+    streamId: number,
+    host: string,
+    port: number,
+  ): Promise<void> {
+    const ip = await resolveTargetHost(host, this.opts.allowPrivateTargets === true);
+    if (ip === null) {
+      this.log(
+        `DENY OPEN id=${streamId} CONNECT ${host}:${port} — resolved address is not public (DNS rebinding/SSRF protection)`,
+      );
+      ch.sendJson(FT.OPEN_ERR, streamId, { reason: "target address not allowed" });
+      return;
+    }
+    this.log(`OPEN id=${streamId} CONNECT ${host}:${port} -> ${ip} — dialing from exclave host`);
+    const sock = net.connect({ host: ip, port });
     const m: StreamMeta = { host, port, up: 0, down: 0, hexLogged: false };
     this.meta.set(streamId, m);
     sock.once("connect", () => {

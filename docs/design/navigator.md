@@ -1,9 +1,10 @@
-# Navigator (POC): Camoucat browser in a separate Hub-side container
+# Navigator: Camoucat browser in a separate Hub-side container
 
 Named after Netscape Navigator, the browser that put the web on the desktop.
 
 Ticket `bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm` — branch
-`poc/browser-worker`. **Proof of concept, not a production feature.**
+`navigator`. **Experimental browser runtime entering production pilot** — the
+architecture is proven end-to-end; remaining limitations are listed below.
 
 ## What this proves
 
@@ -153,7 +154,56 @@ Notes:
 | `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `..._BIND` / `..._PORT` | — / 127.0.0.1 / 0 | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)     |
 | `MUZZLE_BROWSER_PROXY_BIND` / `..._ADVERTISE_HOST`           | 127.0.0.1         | per-session CONNECT proxy bind + the host the navigator uses           |
 | `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS`           | 600000 / 15000    | idle TTL; navigator health interval (probes capped at 5 s)             |
-| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                         | false             | **POC-only** knob for self-signed test targets                         |
+| `MUZZLE_BROWSER_MAX_SESSIONS`                                | 16                | global cap on concurrent browser sessions (rate_limited beyond)        |
+| `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`                    | 4                 | per-exclave cap on concurrent browser sessions                         |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                         | false             | **Test-only** knob for self-signed test targets                        |
+
+## Security hardening (PR #37 review findings)
+
+- **TOCTOU host policy** (fill_secret): the Hub fetches the live page URL from
+  the navigator at fill time — the cached `currentHost` is never trusted.
+  HTTPS/443 + allowlist + secret `allowed_domains` are re-checked against the
+  live host before any secret material is resolved. The navigator independently
+  re-checks the live URL host immediately before filling.
+- **Password target type**: the navigator verifies the target element is
+  `<input type="password">` before filling a password field, and rejects
+  password inputs for username fills.
+- **Field minimization**: targeted fills (`ref`+`field` or just `field`) send
+  only that field's value to the navigator, never both username+password.
+- **`parseAllowedDomains` fail-closed**: corrupt JSON/non-array/invalid entries
+  deny (`not_allowed`); only empty/`[]`/whitespace means unconfigured.
+- **CSPRNG session tokens**: gateway session tokens use `crypto.randomBytes(32)`
+  (hex) and are compared with `timingSafeEqual` — no `Math.random()`/`Date.now()`.
+- **No hardcoded compose token**: `MUZZLE_NAVIGATOR_TOKEN` has no default; the
+  navigator refuses to start with an empty token.
+- **Navigator privilege drop**: the entrypoint exits non-zero if the UDP egress
+  block cannot be applied/verified, then drops root via `su-exec` to a
+  dedicated `navigator` user before starting the browser.
+- **Session caps**: configurable global (`MUZZLE_BROWSER_MAX_SESSIONS`,
+  default 16) and per-exclave (`..._PER_EXCLAVE`, default 4) limits; beyond
+  the cap, `browser.open` fails with `rate_limited`.
+- **Stale lease cleanup**: the Hub removes all lease files on startup (the
+  registry is in-memory; any on-disk file is from a previous lifetime).
+- **`markTerminated` best-effort close**: when a session is marked terminated,
+  the Hub best-effort closes the navigator context so cookies do not outlive
+  termination.
+- **Duplicate openSession race guard**: the navigator tracks in-flight opens
+  per sessionId; a concurrent duplicate is refused instead of leaking a browser.
+- **Connector DNS rebinding/SSRF protection**: the connector resolves the
+  target hostname and denies loopback/link-local/RFC1918/ULA/multicast/
+  unspecified/private ranges (IPv4+IPv6) by default, then dials the validated
+  IP. `ALLOW_PRIVATE_TARGETS=1` is a test-only opt-in (used by the e2e overlay).
+- **Lease file path traversal fix**: `LeaseFileDto.exclaveId` requires
+  `^[A-Za-z0-9._-]{1,64}$` — no `/` or `..` in cert file name components.
+- **Configurable TLS servername**: `GW_SERVERNAME` env (default `localhost`)
+  for the connector's gateway mTLS channel.
+- **Client timeout alignment**: browser ops use a 35 s client deadline
+  (screenshot 60 s) instead of the flat 10 s default.
+- **Capability check fail-closed**: `TcpApi` requires the method to be IN the
+  advertised capabilities list — an empty list denies every call.
+- **MuxChannel drain listener leak fix**: `onDrain` uses `once` semantics.
+- **Content-Length byte accuracy**: gateway HTTP error responses use
+  `Buffer.byteLength` for multi-byte safety.
 
 ## Agent-facing ops (action-only)
 
@@ -167,15 +217,27 @@ No raw cookies, CDP, evaluate, network interception, `file://`, or arbitrary
 browser commands exist anywhere on the path. Sessions bind to
 `(exclaveId, hubSessionId)`; a mismatch answers `session_not_found`.
 
-`browser.fill_secret` (POC simplification): the secret is addressed by key
-only. The Hub checks, in order and before any provider is touched: the opt-in
-list, the session host against the allowlist, the secret's own
-`allowed_domains`, login secret type, and TOTP/MFA absence (session binding is
+`browser.fill_secret`: the secret is addressed by key
+only. **TOCTOU protection**: the Hub does NOT trust the cached `currentHost` —
+at fill time it fetches the LIVE page URL from the navigator (new `url`
+control route), requires HTTPS/443, and validates the live host against the
+allowlist AND the secret's `allowed_domains` before resolving any secret
+material. The expected live host is passed to the navigator, which
+independently re-checks `new URL(page.url())` immediately before filling and
+fails closed on mismatch/non-HTTPS/unparseable. The Hub checks, in order and
+before any provider is touched: the opt-in
+list, the live session host against the allowlist, the secret's own
+`allowed_domains` (corrupt JSON denies — fail-closed, never allow-all), login
+secret type, and TOTP/MFA absence (session binding is
 enforced by the ops layer first). It then resolves **only** username/password —
 from the local vault for local secrets, or through the external provider
 (`ProviderRegistry` + reveal single-flight, the same port `secrets.get` uses)
-for provider-bound secrets such as Vaultwarden — and sends just those fields to
-the navigator. Browser mode never grants or consumes the plain/inject/rest
+for provider-bound secrets such as Vaultwarden. **Field minimization**: when
+`ref`+`field` (or just `field`) targets a single field, the Hub sends ONLY that
+field's value to the navigator — never both. The navigator verifies the target
+element type immediately before filling: password values go only into
+`<input type="password">`, username values never into password inputs.
+Browser mode never grants or consumes the plain/inject/rest
 policy modes to resolve external values. External binding/source/provider
 states fail closed onto the shared op error vocabulary (`not_found`,
 `secret_pending`, `upstream_unavailable/auth/timeout/rate_limited`,
@@ -192,15 +254,15 @@ MCP agents call the same seven ops through tools in `clients/basic/src/tools/bro
 registered in the exclave client's static tool catalog. Each tool wraps exactly
 one op over the same mTLS ops plane — there is no side channel to the navigator:
 
-| Tool                  | Args                                     | Returns                        |
-| --------------------- | ---------------------------------------- | ------------------------------ |
-| `browser_open`        | `{}`                                     | `{sessionId}`                  |
-| `browser_navigate`    | `{sessionId, url}`                       | `{url, title}`                 |
-| `browser_snapshot`    | `{sessionId}`                            | `{snapshot}` (aria, `eN` refs) |
-| `browser_act`         | `{sessionId, action, ref?, text?, key?}` | `{ok}`                         |
-| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`   | `{filled: [field names]}`      |
-| `browser_screenshot`  | `{sessionId}`                            | `{imageBase64, mimeType}`      |
-| `browser_close`       | `{sessionId}`                            | `{ok: true}`                   |
+| Tool                  | Args                                     | Returns                          |
+| --------------------- | ---------------------------------------- | -------------------------------- |
+| `browser_open`        | `{}`                                     | `{sessionId}`                    |
+| `browser_navigate`    | `{sessionId, url}`                       | `{url, title}`                   |
+| `browser_snapshot`    | `{sessionId}`                            | `{snapshot}` (aria, `eN` refs)   |
+| `browser_act`         | `{sessionId, action, ref?, text?, key?}` | `{ok}`                           |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`   | `{filled: [field names]}`        |
+| `browser_screenshot`  | `{sessionId}`                            | MCP `image` content block (JPEG) |
+| `browser_close`       | `{sessionId}`                            | `{ok: true}`                     |
 
 - **Listing is static, calls are fail-closed.** The tools always appear in
   `tools/list` (same pattern as the secrets tools). A Hub that did not
@@ -221,9 +283,13 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
   `human_required`, `upstream_unavailable/auth/timeout/rate_limited`,
   `rate_limited`, `navigator_error`, `bad_request`). No secret values or
   provider payloads appear in any error.
-- **Screenshots** return `{imageBase64, mimeType}` as JSON text content (the
-  MCP handler wraps all tool results as text). The Hub bounds the image to the
-  ops frame budget; the client allows a 30 s deadline for the transfer.
+- **Screenshots** return a native MCP `image` content block (not JSON text).
+  The navigator compresses adaptively — JPEG quality ladder (80→60→40→20) then
+  viewport downscale — until the base64 result fits the ops frame budget
+  (~96 KiB base64 target). If even the minimum quality cannot fit, the Hub
+  answers `screenshot_too_large`. The client allows a 60 s deadline for the
+  transfer. Tools opt into native content by returning `{ $mcpContent: [...] }`
+  from `execute()`; all other tools keep their JSON text results unchanged.
 - **No tools exist** for cookies, storage, CDP, evaluate, network interception,
   `file://`, arbitrary selectors, or downloads — the action-only whitelist is
   the entire surface. `browser_fill_secret` returns field names only, never
@@ -248,7 +314,7 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 - Wire codec unit tests: `bun test packages/egress` and connector lease-poller
   tests: `bun test clients/egress-connector`.
 
-## Limitations (POC scope)
+## Limitations (current scope)
 
 - `fill_secret` resolves login secrets only (local vault or provider-bound);
   other secret types are refused with `secret_unsupported`, and TOTP/MFA
@@ -273,6 +339,24 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
   are removed on close (verified).
 - Anti-detect/anonymity guarantees, Chromium backend, multi-navigator scheduling,
   MFA/CAPTCHA takeover, persistent storageState: explicitly out of scope.
+
+## Follow-ups (explicitly NOT in this change)
+
+- Per-session CONNECT proxy auth (the proxy port is unguessable + internal
+  network only, but no per-request credential).
+- mTLS/HTTPS for the Hub→navigator control channel (currently plain HTTP +
+  Bearer token on the internal compose network).
+- Capability-gated MCP `tools/list` (tools are statically listed; calls are
+  fail-closed at the API layer).
+- MCP `isError: true` convention for expected tool errors (currently JSON-RPC
+  error responses).
+- Aggregated audit of `browser.act`/`browser.snapshot` (currently suppressed
+  to avoid per-click spam).
+- Full `deadlineMs` cancellation propagation from client to Hub to navigator.
+- Full proxy/UDP/WebRTC/SOCKS5/MASQUE support.
+- MFA/CAPTCHA human takeover flow.
+- Persistent encrypted `storageState`.
+- Popup/OAuth tab handling.
 
 ## Operational notes discovered during verification
 

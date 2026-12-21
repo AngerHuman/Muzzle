@@ -3,7 +3,13 @@ import { execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Connector, type LeaseSession, readLeaseDirectory, startLeasePoller } from "./connector";
+import {
+  Connector,
+  isPublicIp,
+  type LeaseSession,
+  readLeaseDirectory,
+  startLeasePoller,
+} from "./connector";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "muzzle-connector-test-"));
 const leaseDir = path.join(tmpRoot, "leases");
@@ -94,6 +100,23 @@ describe("readLeaseDirectory", () => {
     expect(second?.some((l) => l.exclaveId === "e2")).toBe(false);
     expect(logs.filter((m) => m.includes("no cert connector-e2"))).toHaveLength(1);
   });
+
+  test("rejects exclaveId with path traversal characters (D2)", () => {
+    const logs: string[] = [];
+    // Path traversal attempts in the exclaveId — used as a cert file name
+    // component, so "../" or "/" must be rejected by the DTO.
+    writeLease("evil.json", lease("../etc", "s1"));
+    writeLease("evil2.json", lease("a/b", "s1"));
+    writeLease("evil3.json", lease("a".repeat(65), "s1"));
+    const res = readLeaseDirectory(leaseDir, certsDir, (m) => logs.push(m), new Set());
+    // None of the traversal leases are accepted.
+    expect(res?.some((l) => l.exclaveId.includes("/") || l.exclaveId.includes(".."))).toBe(false);
+    expect(logs.some((m) => m.includes("invalid lease file"))).toBe(true);
+    // Clean up.
+    fs.rmSync(path.join(leaseDir, "evil.json"), { force: true });
+    fs.rmSync(path.join(leaseDir, "evil2.json"), { force: true });
+    fs.rmSync(path.join(leaseDir, "evil3.json"), { force: true });
+  });
 });
 
 describe("Connector sync", () => {
@@ -155,5 +178,72 @@ describe("startLeasePoller", () => {
     }
     expect(poller.connector.activeSessions).toEqual([]);
     fs.rmSync(path.join(leaseDir, "e1.json"), { force: true });
+  });
+});
+
+describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
+  test("accepts public IPv4 addresses", () => {
+    expect(isPublicIp("8.8.8.8")).toBe(true);
+    expect(isPublicIp("1.1.1.1")).toBe(true);
+    expect(isPublicIp("93.184.216.34")).toBe(true);
+  });
+
+  test("denies loopback IPv4", () => {
+    expect(isPublicIp("127.0.0.1")).toBe(false);
+    expect(isPublicIp("127.1.2.3")).toBe(false);
+  });
+
+  test("denies RFC1918 private IPv4", () => {
+    expect(isPublicIp("10.0.0.1")).toBe(false);
+    expect(isPublicIp("10.255.255.255")).toBe(false);
+    expect(isPublicIp("172.16.0.1")).toBe(false);
+    expect(isPublicIp("172.31.255.255")).toBe(false);
+    expect(isPublicIp("192.168.0.1")).toBe(false);
+    expect(isPublicIp("192.168.255.255")).toBe(false);
+  });
+
+  test("denies link-local, CGNAT, multicast, reserved IPv4", () => {
+    expect(isPublicIp("169.254.0.1")).toBe(false); // link-local
+    expect(isPublicIp("100.64.0.1")).toBe(false); // CGNAT
+    expect(isPublicIp("100.127.255.255")).toBe(false); // CGNAT
+    expect(isPublicIp("224.0.0.1")).toBe(false); // multicast
+    expect(isPublicIp("240.0.0.1")).toBe(false); // reserved
+    expect(isPublicIp("0.0.0.0")).toBe(false); // unspecified
+  });
+
+  test("denies documentation/test IPv4 ranges", () => {
+    expect(isPublicIp("192.0.2.1")).toBe(false); // TEST-NET-1
+    expect(isPublicIp("198.51.100.1")).toBe(false); // TEST-NET-2
+    expect(isPublicIp("203.0.113.1")).toBe(false); // TEST-NET-3
+  });
+
+  test("accepts public IPv6 addresses", () => {
+    expect(isPublicIp("2001:4860:4860::8888")).toBe(true);
+    expect(isPublicIp("2606:4700:4700::1111")).toBe(true);
+  });
+
+  test("denies loopback, link-local, ULA, multicast IPv6", () => {
+    expect(isPublicIp("::1")).toBe(false); // loopback
+    expect(isPublicIp("::")).toBe(false); // unspecified
+    expect(isPublicIp("fe80::1")).toBe(false); // link-local
+    expect(isPublicIp("fc00::1")).toBe(false); // ULA
+    expect(isPublicIp("fd00::1")).toBe(false); // ULA
+    expect(isPublicIp("ff02::1")).toBe(false); // multicast
+  });
+
+  test("denies IPv4-mapped IPv6 with private embedded IPv4", () => {
+    expect(isPublicIp("::ffff:127.0.0.1")).toBe(false);
+    expect(isPublicIp("::ffff:192.168.1.1")).toBe(false);
+    expect(isPublicIp("::ffff:10.0.0.1")).toBe(false);
+  });
+
+  test("accepts IPv4-mapped IPv6 with public embedded IPv4", () => {
+    expect(isPublicIp("::ffff:8.8.8.8")).toBe(true);
+  });
+
+  test("denies malformed IPs", () => {
+    expect(isPublicIp("not-an-ip")).toBe(false);
+    expect(isPublicIp("256.1.1.1")).toBe(false);
+    expect(isPublicIp("1.2.3")).toBe(false);
   });
 });

@@ -8,7 +8,7 @@
  * u32 length | payload. Stream 0 is the control plane (HELLO, PING/PONG,
  * REVOKE). Within one session channel, parallel CONNECT streams share that
  * session's TCP connection (residual within-session HOL, accepted for the
- * POC; per-stream flow-control credits are a production item).
+ * current scope; per-stream flow-control credits are a production item).
  *
  * Ported from the browser-egress spike; the wire layout is unchanged.
  */
@@ -141,8 +141,14 @@ export class MuxChannel extends EventEmitter {
     this.socket.resume();
   }
 
+  /**
+   * Backpressure drain hook. Uses `once` semantics: the callback fires at most
+   * once per registration, so a long-lived stream that repeatedly pauses and
+   * resumes cannot accumulate drain listeners on the socket (Node warns at 11
+   * and leaks memory beyond that).
+   */
   onDrain(cb: () => void): void {
-    this.socket.on("drain", cb);
+    this.socket.once("drain", cb);
   }
 
   /** Peer address of the channel socket, for tests/admin introspection. */

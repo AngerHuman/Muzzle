@@ -349,6 +349,67 @@ describe("resolveBrowserFill — policy order (provider never called on deny)", 
     const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
     expect(res.ok).toBe(true);
   });
+
+  test("corrupt allowed_domains JSON denies (fail-closed), provider untouched", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "ext-login");
+    // Corrupt JSON: not parseable at all.
+    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+      "{not valid json",
+      secretId,
+    );
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
+  });
+
+  test("non-array allowed_domains denies (fail-closed)", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "ext-login");
+    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+      '{"domains": ["login.test"]}',
+      secretId,
+    );
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
+  });
+
+  test("array with only non-string entries denies (fail-closed)", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "ext-login");
+    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run(
+      "[123, null, true]",
+      secretId,
+    );
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe("not_allowed");
+    expect(mock.calls).toHaveLength(0);
+  });
+
+  test("empty string allowed_domains means unconfigured (no restriction)", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "ext-login");
+    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run("", secretId);
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
+    expect(res.ok).toBe(true);
+  });
+
+  test("empty array allowed_domains means unconfigured (no restriction)", async () => {
+    const db = createTestDb();
+    const { secretId } = insertExternalLogin(db, "ext-login");
+    db.query("UPDATE secrets SET allowed_domains = ? WHERE id = ?").run("[]", secretId);
+    const mock = mockProvider(() => okReveal({ username: "alice", password: EXTERNAL_PASSWORD }));
+    const res = await resolve(db, "ext-login", { registry: mockRegistry(mock) });
+    expect(res.ok).toBe(true);
+  });
 });
 
 describe("resolveBrowserFill — external success path", () => {

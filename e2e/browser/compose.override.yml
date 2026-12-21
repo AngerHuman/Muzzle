@@ -29,7 +29,8 @@ services:
       # --- browser feature (fail-closed without this overlay) ---
       MUZZLE_BROWSER_ENABLED: "1"
       MUZZLE_NAVIGATOR_URL: "http://navigator:9300"
-      MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-muzzle-dev-navigator-token}"
+      # No default: the e2e harness exports MUZZLE_NAVIGATOR_TOKEN.
+      MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:?set MUZZLE_NAVIGATOR_TOKEN (the e2e harness exports it)}"
       MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
       MUZZLE_BROWSER_OPT_IN_SECRETS: "poc-login"
       MUZZLE_BROWSER_LEASE_DIR: "/state/leases"
@@ -43,7 +44,7 @@ services:
       MUZZLE_BROWSER_PROXY_ADVERTISE_HOST: "${MUZZLE_NAVIGATOR_HUB_IP:-172.28.0.10}"
       MUZZLE_BROWSER_SESSION_IDLE_MS: "600000"
       MUZZLE_BROWSER_HEALTH_MS: "5000"
-      # POC-only: the login target presents a cert from the e2e CA, which
+      # Test-only: the login target presents a cert from the e2e CA, which
       # Firefox does not trust; production targets must present valid TLS.
       MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS: "1"
     networks:
@@ -71,6 +72,10 @@ services:
       LEASE_DIR: "/state/leases"
       DEBUG_HEX: "1"
       POLL_MS: "300"
+      # Test-only: login.poc.test resolves to a private address (172.30.0.12).
+      # Production connectors must NOT set this — the default denies private
+      #/loopback/link-local targets (DNS rebinding/SSRF protection).
+      ALLOW_PRIVATE_TARGETS: "1"
     networks:
       channel_net:
         ipv4_address: "${MUZZLE_BROWSER_CONNECTOR_IP:-172.29.0.11}"

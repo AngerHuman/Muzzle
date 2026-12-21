@@ -1,5 +1,5 @@
 /**
- * POC browser egress: Hub-side gateway.
+ * Browser egress: Hub-side gateway.
  *
  * Two listeners:
  *  1. mTLS channel listener (TLS 1.3, client cert required) — the separate
@@ -7,18 +7,19 @@
  *     one channel per (exclaveId, browser session).
  *  2. Per-session HTTP CONNECT proxy listener — the endpoint the browser
  *     navigator points its per-session proxy at. Bound to the address the navigator
- *     can reach (hub network only in the POC compose topology).
+ *     can reach (hub network only in the compose topology).
  *
  * Flow: browser --CONNECT--> gateway --OPEN over mux channel--> connector
  * --TCP dial--> target site. TLS to the target is end-to-end between browser
  * and target; gateway/connector only ever see CONNECT host:port + ciphertext
- * (HTTPS/443 only in this POC).
+ * (HTTPS/443 only in the current scope).
  *
  * Safety enforced here: only CONNECT method, per-session allowlist + port
  * policy, no open proxy (dedicated bind address + per-session ephemeral port +
  * token-and-cert-bound channel). The connector re-checks the allowlist
  * independently. Ported from the browser-egress spike.
  */
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -146,7 +147,8 @@ export class EgressGateway {
 
   /** Hub control plane registers a session; returns the per-session proxy port. */
   async registerSession(cfg: SessionConfig): Promise<{ proxyPort: number; token: string }> {
-    const token = cfg.token ?? Math.random().toString(36).slice(2) + Date.now().toString(36);
+    // CSPRNG token: 32 random bytes as hex. Never Math.random()/Date.now().
+    const token = cfg.token ?? randomBytes(32).toString("hex");
     const session: Session = {
       cfg: { ...cfg, token, allowedPorts: cfg.allowedPorts ?? [443] },
       channel: null,
@@ -260,7 +262,16 @@ export class EgressGateway {
         if (hello.exclaveId !== s.cfg.exclaveId) return fail("exclaveId mismatch");
         if (peerCn !== hello.exclaveId)
           return fail(`cert CN ${peerCn} != exclaveId ${hello.exclaveId}`);
-        if (hello.token !== s.cfg.token) return fail("bad session token");
+        // Constant-time token comparison (same pattern as the navigator
+        // control API): a timing side channel on the token must not exist.
+        const presentedToken = Buffer.from(hello.token, "utf8");
+        const expectedToken = Buffer.from(s.cfg.token, "utf8");
+        if (
+          presentedToken.length !== expectedToken.length ||
+          !timingSafeEqual(presentedToken, expectedToken)
+        ) {
+          return fail("bad session token");
+        }
         authed = true;
         session = s;
         if (s.channel) {
@@ -344,7 +355,7 @@ export class EgressGateway {
           `stream OPEN_ERR session=${session.cfg.sessionId} id=${f.streamId} CONNECT ${p.host}:${p.port} reason="${reason}"`,
         );
         p.browserSocket.end(
-          `HTTP/1.1 502 Bad Gateway\r\nContent-Length: ${reason.length + 1}\r\n\r\n${reason}\n`,
+          `HTTP/1.1 502 Bad Gateway\r\nContent-Length: ${Buffer.byteLength(reason, "utf8") + 1}\r\n\r\n${reason}\n`,
         );
         return;
       }
@@ -422,7 +433,9 @@ export class EgressGateway {
     const m = /^([^:]+):(\d+)$/.exec(target);
     const deny = (code: number, text: string, why: string): void => {
       this.log(`DENY CONNECT ${target} session=${session.cfg.sessionId} — ${why}`);
-      socket.end(`HTTP/1.1 ${code} ${text}\r\nContent-Length: ${why.length + 1}\r\n\r\n${why}\n`);
+      socket.end(
+        `HTTP/1.1 ${code} ${text}\r\nContent-Length: ${Buffer.byteLength(why, "utf8") + 1}\r\n\r\n${why}\n`,
+      );
     };
     const host = m?.[1];
     const portRaw = m?.[2];

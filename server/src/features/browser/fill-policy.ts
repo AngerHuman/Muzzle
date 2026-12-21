@@ -1,5 +1,5 @@
 /**
- * POC browser feature: fill_secret policy and secret resolution.
+ * Browser feature: fill_secret policy and secret resolution.
  *
  * The secret is addressed by its key only. Every policy check runs FIRST and
  * fail-closed, before any provider is touched: (1) explicit opt-in
@@ -82,8 +82,9 @@ export async function resolveBrowserFill(
   if (!row) return fail("secret_unsupported", "Secret not found.");
 
   // The secret's own domain policy (when configured) must cover the host too.
+  // Corrupt policy JSON denies (fail-closed), it never becomes allow-all.
   const allowedDomains = parseAllowedDomains(row.allowed_domains);
-  if (allowedDomains.length > 0 && !hostAllowed(allowedDomains, sessionHost)) {
+  if (allowedDomains.configured && !hostAllowed(allowedDomains.domains, sessionHost)) {
     return fail("not_allowed", "Secret domain policy does not cover the session host.");
   }
 
@@ -94,7 +95,7 @@ export async function resolveBrowserFill(
   return resolveLocalFill(row, fail);
 }
 
-/** Local value store path — the pre-existing POC behavior, unchanged. */
+/** Local value store path — the pre-existing behavior, unchanged. */
 function resolveLocalFill(row: SecretRow, fail: Fail): FillResolution {
   const { data, corrupt } = parseStoredData(row);
   if (corrupt) return fail("secret_unsupported", "Secret data is unreadable.");
@@ -104,7 +105,7 @@ function resolveLocalFill(row: SecretRow, fail: Fail): FillResolution {
   if (typeof data.totp === "string" && data.totp !== "") {
     return fail(
       "human_required",
-      "This secret carries TOTP/MFA material; human takeover is out of POC scope.",
+      "This secret carries TOTP/MFA material; human takeover is out of current scope.",
     );
   }
   if (typeof data.password !== "string" || data.password === "") {
@@ -154,7 +155,7 @@ async function resolveExternalFill(
   if (binding.presence.totp === true) {
     return fail(
       "human_required",
-      "This secret carries TOTP/MFA material; human takeover is out of POC scope.",
+      "This secret carries TOTP/MFA material; human takeover is out of current scope.",
     );
   }
   // The item must be able to serve a password; username is optional.
@@ -257,15 +258,32 @@ function mapProviderError(code: ProviderError): BrowserServiceErrorCode {
 
 /**
  * The stored allowed_domains JSON list. Handwritten parse of an
- * operator-configured policy blob (domain logic, not a wire DTO shape) —
- * fail-closed: unreadable content denies everything.
+ * operator-configured policy blob (domain logic, not a wire DTO shape).
+ *
+ * Fail-closed semantics: "unconfigured" (empty string, whitespace, "[]")
+ * means NO domain restriction — the Hub allowlist is the only gate.
+ * "Corrupt" (invalid JSON, non-array, or entries that are not non-empty
+ * strings) means the policy blob is unreadable and must DENY, not silently
+ * become "no restriction" (which would be allow-all).
  */
-function parseAllowedDomains(raw: string): string[] {
+function parseAllowedDomains(raw: string): { configured: boolean; domains: string[] } {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed === "[]") return { configured: false, domains: [] };
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+    parsed = JSON.parse(trimmed);
   } catch {
-    return [];
+    // Corrupt JSON: deny. Returning "configured with an impossible domain"
+    // makes every hostAllowed check fail.
+    return { configured: true, domains: ["\0corrupt\0"] };
   }
+  if (!Array.isArray(parsed)) return { configured: true, domains: ["\0corrupt\0"] };
+  const domains = parsed.filter(
+    (entry): entry is string => typeof entry === "string" && entry.trim() !== "",
+  );
+  // An array that had entries but none survived filtering is also corrupt.
+  if (parsed.length > 0 && domains.length === 0) {
+    return { configured: true, domains: ["\0corrupt\0"] };
+  }
+  return { configured: domains.length > 0, domains };
 }

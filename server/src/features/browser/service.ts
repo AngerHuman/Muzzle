@@ -1,5 +1,5 @@
 /**
- * POC browser feature: Hub-side browser session service.
+ * Browser feature: Hub-side browser session service.
  *
  * Owns the browser session registry (bound to the calling exclave AND the
  * Hub tunnel session), drives the egress gateway (per-session CONNECT proxy +
@@ -81,6 +81,10 @@ export class BrowserService {
   }
 
   start(): void {
+    // Clean stale connector lease files from a previous Hub run: the lease
+    // directory is shared state, and a file left behind by a crashed Hub would
+    // make the connector dial channels for sessions that no longer exist.
+    this.cleanStaleLeases();
     this.idleTimer = setInterval(
       () => this.sweepIdle(),
       Math.min(this.deps.config.browserSessionIdleMs, 30_000),
@@ -91,6 +95,27 @@ export class BrowserService {
       this.deps.config.browserHealthMs,
     );
     this.healthTimer.unref?.();
+  }
+
+  /**
+   * Removes every lease file in the lease directory at startup. The Hub's
+   * session registry is in-memory only, so any file on disk belongs to a
+   * previous process lifetime and is stale by definition.
+   */
+  private cleanStaleLeases(): void {
+    const dir = this.deps.config.browserLeaseDir;
+    if (!dir) return;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith(".json")) {
+          fs.rmSync(path.join(dir, entry.name), { force: true });
+        }
+      }
+      this.log({ ts: new Date().toISOString(), event: "lease.stale_cleaned" });
+    } catch {
+      // A missing/unreadable directory is not fatal — writeLeaseFile creates
+      // it on first use.
+    }
   }
 
   async stop(): Promise<void> {
@@ -119,7 +144,7 @@ export class BrowserService {
     return session;
   }
 
-  touch(session: BrowserSession, currentHost?: string): void {
+  touch(session: BrowserSession, currentHost?: string | null): void {
     session.lastActivity = Date.now();
     if (currentHost !== undefined) session.currentHost = currentHost;
   }
@@ -129,6 +154,24 @@ export class BrowserService {
     const ready = this.ready();
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
+
+    // Session caps: fail closed with rate_limited when the global or
+    // per-exclave limit is reached. Counts only active sessions.
+    const active = [...this.sessions.values()].filter((s) => s.status === "active");
+    if (active.length >= c.browserMaxSessions) {
+      throw new BrowserServiceError(
+        "rate_limited",
+        `Global browser session limit reached (${c.browserMaxSessions}).`,
+      );
+    }
+    const exclaveActive = active.filter((s) => s.exclaveId === exclaveId).length;
+    if (exclaveActive >= c.browserMaxSessionsPerExclave) {
+      throw new BrowserServiceError(
+        "rate_limited",
+        `Per-exclave browser session limit reached (${c.browserMaxSessionsPerExclave}).`,
+      );
+    }
+
     const sessionId = `bs_${crypto.randomUUID()}`;
     const { proxyPort, token } = await this.deps.gateway.registerSession({
       sessionId,
@@ -151,7 +194,7 @@ export class BrowserService {
       await this.deps.navigator.openSession({
         sessionId,
         proxyUrl: `http://${c.browserProxyAdvertiseHost}:${proxyPort}`,
-        // POC-only knob for self-signed test targets; default false.
+        // Test-only knob for self-signed test targets; default false.
         ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
       });
     } catch (error) {
@@ -223,14 +266,21 @@ export class BrowserService {
 
   /**
    * Marks ONE session terminated (navigator loss discovered by an op, not only
-   * by the health timer): revokes its egress side and refuses further ops
-   * until it is closed and reopened. Idempotent.
+   * by the health timer): revokes its egress side, best-effort closes the
+   * navigator context (so cookies do not outlive termination when the
+   * navigator is still alive), and refuses further ops until the session is
+   * closed and reopened. Idempotent.
    */
   markTerminated(sessionId: string, reason: string): boolean {
     const session = this.sessions.get(sessionId);
     if (!session || session.status === "terminated") return false;
     session.status = "terminated";
     this.deps.gateway.revokeSession(sessionId, reason);
+    // Best-effort navigator close: when the navigator is still reachable
+    // (e.g. a single op discovered the loss before the health timer), close
+    // the context so cookies do not outlive the termination. When the
+    // navigator is already gone, this is a no-op.
+    void this.deps.navigator.closeSession(sessionId).catch(() => {});
     this.writeLeaseFile(session.exclaveId);
     this.emit("session.terminated", session, { reason });
     return true;

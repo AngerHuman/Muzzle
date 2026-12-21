@@ -1,5 +1,5 @@
 /**
- * POC navigator: Hub-side client of the navigator control API.
+ * Navigator: Hub-side client of the navigator control API.
  *
  * The control channel is a plain HTTP API on the navigator's internal compose
  * network, authenticated with a per-navigator shared secret (Bearer token). The
@@ -45,6 +45,12 @@ export interface NavigatorFillSecret {
   password?: string;
   ref?: string;
   field?: "username" | "password";
+  /**
+   * The host the Hub validated against the allowlist and the secret's
+   * allowed_domains at fill time. The navigator re-checks the live page URL
+   * against this host immediately before filling (TOCTOU protection).
+   */
+  expectedHost?: string;
 }
 
 export interface NavigatorScreenshot {
@@ -128,6 +134,15 @@ export class NavigatorClient {
 
   snapshot(sessionId: string): Promise<{ ok: boolean; snapshot: string }> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/snapshot`, {});
+  }
+
+  /**
+   * The live page URL of a session. Used by the Hub to re-validate the host
+   * policy at fill time (TOCTOU protection): the cached currentHost is NOT
+   * trusted — the live URL is fetched fresh from the navigator.
+   */
+  getCurrentUrl(sessionId: string): Promise<{ ok: boolean; url: string }> {
+    return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/url`, {});
   }
 
   act(sessionId: string, act: NavigatorAct): Promise<{ ok: boolean }> {

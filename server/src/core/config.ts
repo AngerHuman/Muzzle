@@ -134,6 +134,10 @@ export interface ServerConfig {
   browserSessionIdleMs: number;
   /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
   browserHealthMs: number;
+  /** Global cap on concurrent browser sessions across all exclaves. */
+  browserMaxSessions: number;
+  /** Per-exclave cap on concurrent browser sessions. */
+  browserMaxSessionsPerExclave: number;
   /**
    * POC-only: pass ignoreHTTPSErrors to navigator contexts (self-signed test
    * targets). Default false — production targets must present valid TLS.
@@ -589,6 +593,11 @@ export function loadConfig(
     browserSessionIdleMs:
       overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
     browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),
+    browserMaxSessions:
+      overrides.browserMaxSessions ?? positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, 16),
+    browserMaxSessionsPerExclave:
+      overrides.browserMaxSessionsPerExclave ??
+      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 4),
     browserIgnoreHTTPSErrors:
       overrides.browserIgnoreHTTPSErrors ?? boolEnv(env.MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS),
   };

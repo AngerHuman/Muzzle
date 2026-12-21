@@ -15,6 +15,7 @@ import {
   act,
   closeSession,
   fillSecret,
+  getCurrentUrl,
   killAll,
   logLine,
   NavigatorError,
@@ -46,7 +47,8 @@ type SessionRouteName =
   | "act"
   | "fillSecret"
   | "screenshot"
-  | "closeSession";
+  | "closeSession"
+  | "getUrl";
 type RouteName = GlobalRouteName | SessionRouteName;
 
 type MatchedRoute =
@@ -62,6 +64,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   fillSecret: "POST",
   screenshot: "POST",
   closeSession: "POST",
+  getUrl: "POST",
   killAll: "POST",
 };
 
@@ -72,6 +75,7 @@ const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
   "fill-secret": "fillSecret",
   screenshot: "screenshot",
   close: "closeSession",
+  url: "getUrl",
 };
 
 function matchRoute(pathname: string): MatchedRoute | null {
@@ -168,7 +172,7 @@ async function handle(req: Request, url: URL, token: string): Promise<Response> 
   try {
     switch (route.name) {
       case "health":
-        return json(200, { ok: true, sessions: sessionCount(), version: "poc-0.1" });
+        return json(200, { ok: true, sessions: sessionCount(), version: "0.1.0" });
       case "openSession": {
         const body = await readValidatedBody(req, OpenSessionDto);
         if (!body.ok) return body.response;
@@ -202,8 +206,18 @@ async function handle(req: Request, url: URL, token: string): Promise<Response> 
       case "screenshot": {
         const body = await readValidatedBody(req, ScreenshotDto);
         if (!body.ok) return body.response;
-        const imageBase64 = await screenshot(route.sessionId);
-        return json(200, { ok: true, imageBase64, mimeType: "image/png" });
+        const result = await screenshot(route.sessionId);
+        return json(200, {
+          ok: true,
+          imageBase64: result.imageBase64,
+          mimeType: result.mimeType,
+        });
+      }
+      case "getUrl": {
+        const body = await readValidatedBody(req, SnapshotDto);
+        if (!body.ok) return body.response;
+        const url = getCurrentUrl(route.sessionId);
+        return json(200, { ok: true, url });
       }
       case "closeSession": {
         const body = await readValidatedBody(req, CloseDto);

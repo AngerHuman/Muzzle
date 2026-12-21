@@ -282,6 +282,8 @@ export interface FakeNavigator {
   openBodies: Array<Record<string, unknown>>;
   closeCalls: string[];
   failHealth: boolean;
+  /** Per-session live URL, set by navigate and returned by the url route. */
+  sessionUrls: Map<string, string>;
   stop: () => Promise<void>;
 }
 
@@ -292,6 +294,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const closeCalls: string[] = [];
   const state = { failHealth: false };
   const sessions = new Set<string>();
+  const sessionUrls = new Map<string, string>();
 
   const server = Bun.serve({
     port: 0,
@@ -318,23 +321,34 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
       if (url.pathname === "/sessions" && req.method === "POST") {
         const b = body as Record<string, unknown>;
         openBodies.push(b);
-        sessions.add(String(b.sessionId));
+        const sid = String(b.sessionId);
+        sessions.add(sid);
+        sessionUrls.set(sid, "about:blank");
         return Response.json({ ok: true, sessionId: b.sessionId }, { status: 201 });
       }
-      const m = /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|close)$/.exec(
-        url.pathname,
-      );
+      const m =
+        /^\/sessions\/([^/]+)\/(navigate|snapshot|act|fill-secret|screenshot|close|url)$/.exec(
+          url.pathname,
+        );
       if (m) {
         const [, sessionId, action] = m;
         if (sessionId === undefined || action === undefined || !sessions.has(sessionId)) {
           return Response.json({ error: "unknown_session" }, { status: 404 });
         }
         switch (action) {
-          case "navigate":
+          case "navigate": {
+            const targetUrl = (body as { url?: string })?.url ?? "";
+            sessionUrls.set(sessionId, targetUrl);
             return Response.json({
               ok: true,
-              url: (body as { url?: string })?.url ?? "",
+              url: targetUrl,
               title: "Fake Title",
+            });
+          }
+          case "url":
+            return Response.json({
+              ok: true,
+              url: sessionUrls.get(sessionId) ?? "about:blank",
             });
           case "snapshot":
             return Response.json({
@@ -355,11 +369,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
             return Response.json({
               ok: true,
               imageBase64: Buffer.from("fake-png").toString("base64"),
-              mimeType: "image/png",
+              mimeType: "image/jpeg",
             });
           case "close":
             closeCalls.push(sessionId);
             sessions.delete(sessionId);
+            sessionUrls.delete(sessionId);
             return Response.json({ ok: true });
         }
       }
@@ -374,6 +389,7 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     fillBodies,
     openBodies,
     closeCalls,
+    sessionUrls,
     get failHealth() {
       return state.failHealth;
     },

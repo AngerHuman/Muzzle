@@ -147,7 +147,7 @@ An empty string is treated as unset.
 | `MUZZLE_SUDO_GRANT_TTL_SEC` / `MUZZLE_SUDO_DEFAULT_TIMEOUT_MS` | `60` / `60000`                                          | grant TTL (clamped 5..60) / default command timeout (1 000..600 000)   |
 | `MUZZLE_SOURCE_SYNC_MS`                                        | `60000`                                                 | background external source sync interval                               |
 | `MUZZLE_SOURCE_MAX_CONCURRENT` / `_TIMEOUT_MS` / `_OUTPUT_CAP` | `4` / `15000` / `4194304`                               | ops per source, single-op timeout, subprocess output cap               |
-| `MUZZLE_BROWSER_ENABLED`                                       | off                                                     | POC browser feature master switch; off ⇒ no `browser.*` capability     |
+| `MUZZLE_BROWSER_ENABLED`                                       | off                                                     | browser feature master switch; off ⇒ no `browser.*` capability         |
 | `MUZZLE_NAVIGATOR_URL` / `_TOKEN`                              | —                                                       | navigator control API base URL + shared secret (required when enabled) |
 | `MUZZLE_BROWSER_ALLOWLIST`                                     | empty (deny all)                                        | CSV domains/wildcards for browser egress (gateway + connector + Hub)   |
 | `MUZZLE_BROWSER_OPT_IN_SECRETS`                                | empty (none)                                            | CSV secret keys allowed for `browser.fill_secret`                      |
@@ -155,9 +155,9 @@ An empty string is treated as unset.
 | `MUZZLE_BROWSER_CHANNEL_CERTS_DIR` / `_BIND` / `_PORT`         | — / `127.0.0.1` / `0`                                   | mTLS egress channel listener (certs: `gateway.key/.crt`, `ca.crt`)     |
 | `MUZZLE_BROWSER_PROXY_BIND` / `_ADVERTISE_HOST`                | `127.0.0.1`                                             | per-session CONNECT proxy bind + the host the navigator uses           |
 | `MUZZLE_BROWSER_SESSION_IDLE_MS` / `_HEALTH_MS`                | `600000` / `15000`                                      | idle TTL; navigator health interval (probes capped at 5 s)             |
-| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                           | off                                                     | POC-only knob for self-signed test targets                             |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`                           | off                                                     | test-only knob for self-signed test targets                            |
 
-The `MUZZLE_BROWSER_*` set is the browser feature's POC configuration (ticket `bafyrei…`);
+The `MUZZLE_BROWSER_*` set is the browser feature's configuration (ticket `bafyrei…`);
 see [docs/design/navigator.md](../docs/design/navigator.md). All of
 it is fail-closed: with `MUZZLE_BROWSER_ENABLED` off (the default) none of the
 rest has any effect.
@@ -486,7 +486,7 @@ MUZZLE_WEB_PASSWORD=change-me docker compose up --build
 Expose HTTPS externally via a reverse proxy or by setting
 `MUZZLE_TLS_CERT_PATH`/`MUZZLE_TLS_KEY_PATH`.
 
-**Optional navigator (POC):** the root `docker-compose.yml` also defines a
+**Optional navigator:** the root `docker-compose.yml` also defines a
 `navigator` service behind the `browser` profile (built from
 `navigator/Dockerfile`, internal `navigator_net` only, no published
 ports, Camoucat cache + fpgen mounts, NET_ADMIN UDP-block entrypoint). A plain
@@ -512,7 +512,7 @@ bun run test:coverage   # same, with coverage/lcov.info
 bun run coverage:check  # file-presence manifest check
 bun run bench:server    # external contract bench: 30 checks
 bun run test:e2e        # compiled binary ↔ separate server process
-bun run test:e2e:browser # browser POC compose suite (Docker)
+bun run test:e2e:browser # browser compose suite (Docker)
 bun run verify          # check → typecheck → coverage → bench → e2e
 ```
 

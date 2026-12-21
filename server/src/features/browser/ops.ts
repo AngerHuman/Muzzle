@@ -1,5 +1,5 @@
 /**
- * POC browser feature: agent-facing browser ops on the exclave ops plane.
+ * Browser feature: agent-facing browser ops on the exclave ops plane.
  *
  * Action-only surface: open / navigate / snapshot / act / fill_secret /
  * screenshot / close. No raw cookies, no CDP, no evaluate, no network
@@ -25,7 +25,6 @@ import {
   Transform,
   Validator,
 } from "@muzzle/validator";
-import { OP_FRAME_MAX_BYTES } from "@muzzle/wire";
 import type { ServerConfig } from "../../core/config";
 import type {
   ExclaveOpsDescriptor,
@@ -49,7 +48,7 @@ import type { SingleFlight } from "../../core/providers/singleflight";
 import { isRecord } from "../../core/validation";
 import { parseSecretKey } from "../secrets";
 import { resolveBrowserFill } from "./fill-policy";
-import { NavigatorError } from "./navigator-client";
+import { NavigatorError, type NavigatorFillSecret } from "./navigator-client";
 import {
   asBrowserServiceError,
   BrowserService,
@@ -80,6 +79,7 @@ type BrowserErrorCode =
   | "secret_pending"
   | "human_required"
   | "navigator_error"
+  | "screenshot_too_large"
   | "upstream_unavailable"
   | "upstream_auth"
   | "upstream_timeout"
@@ -96,8 +96,9 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   secret_not_opted_in: "Secret is not opted in for browser fill.",
   secret_unsupported: "Secret cannot be used for browser fill.",
   secret_pending: "Secret is pending metadata from its external source.",
-  human_required: "This step needs a human (MFA/CAPTCHA); out of POC scope.",
+  human_required: "This step needs a human (MFA/CAPTCHA); out of current scope.",
   navigator_error: "Navigator request failed.",
+  screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
@@ -415,8 +416,17 @@ function buildMethods(
       }
       try {
         const result = await service.navigator.navigate(sessionId, url);
-        const finalHost = urlHost(result.url)?.host ?? target.host;
-        service.recordNavigation(gate.session, finalHost);
+        // The final URL after redirects must also be HTTPS and parseable.
+        // Fail-closed: a non-HTTPS or unparseable final URL CLEARS the cached
+        // host (no `?? target.host` fallback that would fail open).
+        const finalTarget = urlHost(result.url);
+        if (finalTarget?.port !== 443) {
+          service.touch(gate.session, null);
+          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
+            reason: "final_url_not_https",
+          });
+        }
+        service.recordNavigation(gate.session, finalTarget.host);
         return sendOk(ctx.conn, ctx.opId, { url: result.url, title: result.title });
       } catch (error) {
         return failOp(ctx, gate.session, error);
@@ -466,7 +476,32 @@ function buildMethods(
       }
       const gate = requireSession(service, ctx.conn, ctx.opId, sessionId);
       if (!gate.ok) return gate.outcome;
-      const resolution = await resolveBrowserFill(db, config, secretKey, gate.session.currentHost, {
+
+      // TOCTOU protection: do NOT trust the cached session.currentHost.
+      // Fetch the LIVE page URL from the navigator and re-validate the host
+      // against the allowlist before resolving any secret material. A
+      // client-side redirect or history manipulation between the last
+      // navigate and this fill must not bypass the policy.
+      let liveHost: string;
+      try {
+        const liveUrlResult = await service.navigator.getCurrentUrl(sessionId);
+        const liveTarget = urlHost(liveUrlResult.url);
+        if (liveTarget?.port !== 443) {
+          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
+            reason: "live_url_not_https",
+          });
+        }
+        if (!sessionHostAllowed(config, liveTarget.host)) {
+          return sendErr(ctx.conn, ctx.opId, "not_allowed", { host: liveTarget.host });
+        }
+        liveHost = liveTarget.host;
+        // Update the cached host to the live value for audit accuracy.
+        service.touch(gate.session, liveHost);
+      } catch (error) {
+        return failOp(ctx, gate.session, error);
+      }
+
+      const resolution = await resolveBrowserFill(db, config, secretKey, liveHost, {
         registry: providers.registry,
         flight: providers.flight,
       });
@@ -476,14 +511,28 @@ function buildMethods(
         });
       }
       try {
-        // Only the fields a fill needs cross to the navigator — never the whole
-        // secret — and the answer carries field names, never values.
-        const result = await service.navigator.fillSecret(sessionId, {
-          username: resolution.values.username,
-          password: resolution.values.password,
-          ref,
-          field,
-        });
+        // Field minimization: when ref+field (or just field) targets a single
+        // field, send ONLY that field's value to the navigator — never both
+        // username+password. Generic fill (no ref, no field) sends both.
+        // The answer carries field names, never values.
+        const fillRequest: NavigatorFillSecret = { ref, field, expectedHost: liveHost };
+        if (field === "username") {
+          if (resolution.values.username === undefined) {
+            return sendErr(ctx.conn, ctx.opId, "secret_unsupported", {
+              reason: "no_username",
+            });
+          }
+          fillRequest.username = resolution.values.username;
+        } else if (field === "password") {
+          fillRequest.password = resolution.values.password;
+        } else {
+          // Generic fill: both fields (whichever exist).
+          if (resolution.values.username !== undefined) {
+            fillRequest.username = resolution.values.username;
+          }
+          fillRequest.password = resolution.values.password;
+        }
+        const result = await service.navigator.fillSecret(sessionId, fillRequest);
         service.recordFillSecret(gate.session, secretKey, result.filled);
         return sendOk(ctx.conn, ctx.opId, { filled: result.filled });
       } catch (error) {
@@ -497,18 +546,20 @@ function buildMethods(
       const gate = requireSession(service, ctx.conn, ctx.opId, params.value.sessionId);
       if (!gate.ok) return gate.outcome;
       try {
+        // The navigator compresses adaptively (JPEG quality ladder + downscale)
+        // to fit the ops frame budget. If even the minimum quality cannot fit,
+        // it throws NavigatorError("screenshot too large") — map that to the
+        // dedicated screenshot_too_large code.
         const result = await service.navigator.screenshot(params.value.sessionId);
         service.touch(gate.session);
-        // The answer must fit the ops frame budget like any other result.
-        const budget = Math.min(config.opsFrameBytes, OP_FRAME_MAX_BYTES);
-        if (result.imageBase64.length + 256 > budget) {
-          return sendErr(ctx.conn, ctx.opId, "bad_request", { reason: "too_large" });
-        }
         return sendOk(ctx.conn, ctx.opId, {
           imageBase64: result.imageBase64,
           mimeType: result.mimeType,
         });
       } catch (error) {
+        if (error instanceof NavigatorError && error.message.includes("screenshot too large")) {
+          return sendErr(ctx.conn, ctx.opId, "screenshot_too_large");
+        }
         return failOp(ctx, gate.session, error);
       }
     },

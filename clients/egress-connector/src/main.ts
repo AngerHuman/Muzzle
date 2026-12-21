@@ -5,6 +5,8 @@
  *
  * Env (validated with a Validator DTO per AGENTS.md):
  *   GW_HOST, GW_PORT   gateway channel endpoint (required)
+ *   GW_SERVERNAME      TLS SNI servername for the gateway channel (default
+ *                      "localhost"; set to the Hub's DNS name in production)
  *   CERTS_DIR          cert directory: ca.crt + connector-<exclaveId>.key/.crt (required)
  *   LEASE_DIR          lease directory polled every POLL_MS; one *.json file per
  *                      exclave: {exclaveId, sessions: [{sessionId, token,
@@ -12,6 +14,8 @@
  *   POLL_MS            lease poll interval (default 500)
  *   DEBUG_HEX=1        log first 32 bytes of first DATA per stream (ciphertext proof)
  *   PAUSE_MAX_MS       backpressure pause escape hatch (default 15000)
+ *   ALLOW_PRIVATE_TARGETS=1  test-only: allow dialing private/loopback IPs
+ *                      (default deny; used by the e2e overlay for login.poc.test)
  */
 import {
   CoerceNumber,
@@ -36,6 +40,10 @@ class ConnectorEnvDto extends Validator {
   @IsInt()
   @CoerceNumber()
   GW_PORT!: number;
+
+  @IsString()
+  @IsOptional()
+  GW_SERVERNAME?: string;
 
   @IsNotEmpty()
   @IsString()
@@ -62,6 +70,10 @@ class ConnectorEnvDto extends Validator {
   @CoerceNumber()
   @IsOptional()
   PAUSE_MAX_MS?: number;
+
+  @IsIn(["0", "1"])
+  @IsOptional()
+  ALLOW_PRIVATE_TARGETS?: string;
 }
 
 const parsed = ConnectorEnvDto.validate(process.env);
@@ -76,11 +88,13 @@ const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 const { stop } = startLeasePoller({
   gwHost: env.GW_HOST,
   gwPort: env.GW_PORT,
+  gwServername: env.GW_SERVERNAME,
   certsDir: env.CERTS_DIR,
   leaseDir: env.LEASE_DIR,
   pollMs: env.POLL_MS ?? 500,
   debugHex: env.DEBUG_HEX === "1",
   pauseMaxMs: env.PAUSE_MAX_MS,
+  allowPrivateTargets: env.ALLOW_PRIVATE_TARGETS === "1",
   log,
 });
 

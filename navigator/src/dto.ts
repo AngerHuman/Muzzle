@@ -95,6 +95,15 @@ export class FillSecretDto extends Validator {
   @IsString()
   @IsOptional()
   field?: SecretField;
+
+  /**
+   * The host the Hub validated at fill time. The navigator re-checks the live
+   * page URL against this host immediately before filling (TOCTOU protection).
+   */
+  @MaxLength(255)
+  @IsString()
+  @IsOptional()
+  expectedHost?: string;
 }
 
 /** Path-segment DTO for /sessions/:id/* routes (structured input, not a body). */

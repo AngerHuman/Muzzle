@@ -335,6 +335,28 @@ describe("browser.open", () => {
     ).not.toBeNull();
     opened.connector.destroy();
   });
+
+  test("session caps: global and per-exclave limits fail closed with rate_limited", async () => {
+    // Global cap of 1: the second open must be refused.
+    const stack = await setupBrowserStack({ browserMaxSessions: 1 });
+    const first = await openSession(stack);
+    const second = await callOp(stack.conn, "browser.open", {});
+    expect(second.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(second.code).toBe("rate_limited");
+    first.connector.destroy();
+  });
+
+  test("session caps: per-exclave limit fails closed with rate_limited", async () => {
+    const stack = await setupBrowserStack({
+      browserMaxSessions: 10,
+      browserMaxSessionsPerExclave: 1,
+    });
+    const first = await openSession(stack);
+    const second = await callOp(stack.conn, "browser.open", {});
+    expect(second.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(second.code).toBe("rate_limited");
+    first.connector.destroy();
+  });
 });
 
 describe("browser.navigate policy", () => {
@@ -481,12 +503,14 @@ describe("browser.fill_secret", () => {
       spy.mockRestore();
     }
 
-    // The navigator received exactly the fill fields — never the whole secret.
+    // The navigator received exactly the fill fields + the TOCTOU expectedHost
+    // — never the whole secret.
     expect(stack.navigator.fillBodies.length).toBe(1);
     const fillBody = stack.navigator.fillBodies[0] as Record<string, unknown>;
-    expect(Object.keys(fillBody).sort()).toEqual(["password", "username"]);
+    expect(Object.keys(fillBody).sort()).toEqual(["expectedHost", "password", "username"]);
     expect(fillBody.username).toBe("alice");
     expect(fillBody.password).toBe(SECRET_PASSWORD);
+    expect(fillBody.expectedHost).toBe("login.test");
 
     // No secret value in the ops audit log or the lifecycle log.
     const rows = opsLogRows(stack, "browser.%");
@@ -564,6 +588,50 @@ describe("browser.fill_secret", () => {
     });
     expect(res.type).toBe(MESSAGE_TYPE.ERROR);
     expect(res.code).toBe("bad_request");
+    opened.connector.destroy();
+  });
+
+  test("TOCTOU: fill_secret uses the LIVE page URL, not the cached host", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+    // Navigate to an allowlisted host.
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // Simulate a client-side redirect to a NON-allowlisted host: the fake
+    // navigator's live URL changes without a Hub-mediated navigate.
+    stack.navigator.sessionUrls.set(opened.sessionId, "https://evil.test/phish");
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    // The Hub fetched the live URL, saw the non-allowlisted host, and denied
+    // BEFORE resolving any secret material or calling the navigator fill.
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("not_allowed");
+    expect(stack.navigator.fillBodies.length).toBe(0);
+    opened.connector.destroy();
+  });
+
+  test("TOCTOU: fill_secret denies when the live URL is non-HTTPS", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+    await callOp(stack.conn, "browser.navigate", {
+      sessionId: opened.sessionId,
+      url: "https://login.test/",
+    });
+    // Simulate a downgrade to plain HTTP (e.g. via client-side redirect).
+    stack.navigator.sessionUrls.set(opened.sessionId, "http://login.test/");
+    const res = await callOp(stack.conn, "browser.fill_secret", {
+      sessionId: opened.sessionId,
+      secretKey: "poc-login",
+    });
+    expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(res.code).toBe("not_allowed");
+    expect(stack.navigator.fillBodies.length).toBe(0);
     opened.connector.destroy();
   });
 });
@@ -746,7 +814,7 @@ describe("browser.screenshot", () => {
     const opened = await openSession(stack);
     const res = await callOp(stack.conn, "browser.screenshot", { sessionId: opened.sessionId });
     expect(res.type).toBe(MESSAGE_TYPE.RESULT);
-    expect(res.result.mimeType).toBe("image/png");
+    expect(res.result.mimeType).toBe("image/jpeg");
     expect(typeof res.result.imageBase64).toBe("string");
     opened.connector.destroy();
   });
