@@ -84,6 +84,30 @@ class MockApi extends Api {
     return { values, sensitiveFields: sensitive.filter((field) => field in values) };
   }
 
+  // The secrets-only tools never call the browser ops; the stubs exist so
+  // MockApi stays a valid `Api`.
+  async browserOpen(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserNavigate(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserSnapshot(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserAct(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserFillSecret(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserScreenshot(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  async browserClose(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+
   // The secrets-only tools never call the sudo gate; the stubs exist so
   // MockApi stays a valid `Api`.
   sudoRequest(): Promise<SudoRequestResult> {

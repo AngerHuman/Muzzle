@@ -1,0 +1,733 @@
+import { describe, expect, test } from "bun:test";
+import {
+  Api,
+  type BrowserActParams,
+  type BrowserActResult,
+  type BrowserCloseResult,
+  type BrowserFillSecretResult,
+  type BrowserNavigateResult,
+  type BrowserOpenResult,
+  type BrowserScreenshotResult,
+  type BrowserSnapshotResult,
+  type InjectResult,
+  type SecretSummaryList,
+} from "../api";
+import { createMcpHandler, type McpResponse } from "../mcp";
+import {
+  BrowserActTool,
+  BrowserCloseTool,
+  BrowserFillSecretTool,
+  BrowserNavigateTool,
+  BrowserOpenTool,
+  BrowserScreenshotTool,
+  BrowserSnapshotTool,
+} from "./browser";
+
+/** A recording mock: every browser method logs its args and returns a canned result. */
+class MockBrowserApi extends Api {
+  readonly calls: { method: string; args: unknown[] }[] = [];
+  /** When set, every browser method throws this instead of returning. */
+  browserError?: Error;
+
+  constructor() {
+    super({
+      baseUrl: "http://mock",
+      tcpPort: 8443,
+      clientCert: "mock-cert",
+      clientKey: "mock-key",
+      serverCert: "mock-server-cert",
+      serverCerts: ["mock-server-cert"],
+      exclaveId: "ex_test",
+      execdSocketPath: "/run/muzzle/exec.sock",
+      execdVersionAllowed: "*",
+      version: "0.2.0",
+    });
+  }
+
+  private record(method: string, args: unknown[]): void {
+    this.calls.push({ method, args });
+    if (this.browserError !== undefined) throw this.browserError;
+  }
+
+  async browserOpen(): Promise<BrowserOpenResult> {
+    this.record("browserOpen", []);
+    return { sessionId: "sess-abc-123" };
+  }
+
+  async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
+    this.record("browserNavigate", [sessionId, url]);
+    return { url, title: "Login page" };
+  }
+
+  async browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult> {
+    this.record("browserSnapshot", [sessionId]);
+    return {
+      snapshot:
+        '- textbox "Username" [ref=e3]\n- textbox "Password" [ref=e4]\n- button "Sign in" [ref=e5]',
+    };
+  }
+
+  async browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult> {
+    this.record("browserAct", [sessionId, params]);
+    return { ok: true };
+  }
+
+  async browserFillSecret(
+    sessionId: string,
+    secretKey: string,
+    ref?: string,
+    field?: string,
+  ): Promise<BrowserFillSecretResult> {
+    this.record("browserFillSecret", [sessionId, secretKey, ref, field]);
+    return { filled: ["username", "password"] };
+  }
+
+  async browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult> {
+    this.record("browserScreenshot", [sessionId]);
+    return { imageBase64: "aGVsbG8=", mimeType: "image/png" };
+  }
+
+  async browserClose(sessionId: string): Promise<BrowserCloseResult> {
+    this.record("browserClose", [sessionId]);
+    return { ok: true };
+  }
+
+  // --- unused Api members (stubs so MockBrowserApi stays a valid Api) -----
+
+  async get(): Promise<string> {
+    throw new Error("muzzle: not wired");
+  }
+  async list(): Promise<SecretSummaryList> {
+    throw new Error("muzzle: not wired");
+  }
+  async getForInject(): Promise<InjectResult> {
+    throw new Error("muzzle: not wired");
+  }
+  sudoRequest(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  sudoStatus(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  sudoReport(): Promise<never> {
+    throw new Error("muzzle: not wired");
+  }
+  onSudoRevoke(): () => void {
+    throw new Error("muzzle: not wired");
+  }
+  sudoEnabled(): boolean {
+    return false;
+  }
+  waitForReady(): Promise<boolean> {
+    return Promise.resolve(true);
+  }
+}
+
+describe("browser_open", () => {
+  test("returns the sessionId from the Hub", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserOpenTool(api);
+    const result = (await tool.execute({})) as BrowserOpenResult;
+    expect(result.sessionId).toBe("sess-abc-123");
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [] }]);
+  });
+
+  test("surfaces Hub errors verbatim (browser_disabled, navigator_error, ...)", async () => {
+    const api = new MockBrowserApi();
+    api.browserError = new Error("muzzle: browser_disabled: Browser is disabled.");
+    const tool = new BrowserOpenTool(api);
+    await expect(tool.execute({})).rejects.toThrow(
+      "muzzle: browser_disabled: Browser is disabled.",
+    );
+  });
+});
+
+describe("browser_navigate", () => {
+  test("passes sessionId and url through, returns url+title", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      url: "https://example.com/login",
+    })) as BrowserNavigateResult;
+    expect(result).toEqual({ url: "https://example.com/login", title: "Login page" });
+    expect(api.calls).toEqual([
+      { method: "browserNavigate", args: ["sess-1", "https://example.com/login"] },
+    ]);
+  });
+
+  test("rejects a non-https URL before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await expect(tool.execute({ sessionId: "sess-1", url: "http://example.com/" })).rejects.toThrow(
+      "url must be an https:// URL",
+    );
+    await expect(tool.execute({ sessionId: "sess-1", url: "file:///etc/passwd" })).rejects.toThrow(
+      "url must be an https:// URL",
+    );
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://user:pass@example.com/" }),
+    ).rejects.toThrow("url must be an https:// URL");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects a malformed sessionId before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await expect(
+      tool.execute({ sessionId: "bad session!", url: "https://example.com/" }),
+    ).rejects.toThrow("sessionId must be 1-64 chars");
+    await expect(tool.execute({ sessionId: 42, url: "https://example.com/" })).rejects.toThrow(
+      "sessionId must be 1-64 chars",
+    );
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects a missing url", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserNavigateTool(api);
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow();
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces not_allowed from the Hub", async () => {
+    const api = new MockBrowserApi();
+    api.browserError = new Error(
+      "muzzle: not_allowed: Target is not allowed by the browser egress policy.",
+    );
+    const tool = new BrowserNavigateTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", url: "https://evil.example.com/" }),
+    ).rejects.toThrow("not_allowed");
+  });
+});
+
+describe("browser_snapshot", () => {
+  test("returns the aria snapshot", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserSnapshotTool(api);
+    const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserSnapshotResult;
+    expect(result.snapshot).toContain("ref=e3");
+    expect(api.calls).toEqual([{ method: "browserSnapshot", args: ["sess-1"] }]);
+  });
+
+  test("rejects a missing sessionId before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserSnapshotTool(api);
+    await expect(tool.execute({})).rejects.toThrow("sessionId");
+    await expect(tool.execute("not-an-object")).rejects.toThrow("arguments must be an object");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces session_not_found and session_terminated", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserSnapshotTool(api);
+    api.browserError = new Error("muzzle: session_not_found: Browser session not found.");
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_not_found");
+    api.browserError = new Error(
+      "muzzle: session_terminated: Browser session was terminated (navigator lost); close it and open a new one.",
+    );
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_terminated");
+  });
+});
+
+describe("browser_act", () => {
+  test("click passes action+ref", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      action: "click",
+      ref: "e5",
+    })) as BrowserActResult;
+    expect(result.ok).toBe(true);
+    expect(api.calls).toEqual([
+      {
+        method: "browserAct",
+        args: ["sess-1", { action: "click", ref: "e5", text: undefined, key: undefined }],
+      },
+    ]);
+  });
+
+  test("fill passes action+ref+text", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({ sessionId: "sess-1", action: "fill", ref: "e3", text: "alice" });
+    expect(api.calls[0]?.args[1]).toEqual({
+      action: "fill",
+      ref: "e3",
+      text: "alice",
+      key: undefined,
+    });
+  });
+
+  test("press passes action+ref+key", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await tool.execute({ sessionId: "sess-1", action: "press", ref: "e4", key: "Enter" });
+    expect(api.calls[0]?.args[1]).toEqual({
+      action: "press",
+      ref: "e4",
+      text: undefined,
+      key: "Enter",
+    });
+  });
+
+  test("rejects an unknown action before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "evaluate", ref: "e1" }),
+    ).rejects.toThrow("action must be one of");
+    await expect(tool.execute({ sessionId: "sess-1", action: "hover", ref: "e1" })).rejects.toThrow(
+      "action must be one of",
+    );
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects missing companion fields per action", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    // click without ref
+    await expect(tool.execute({ sessionId: "sess-1", action: "click" })).rejects.toThrow(
+      "click needs ref",
+    );
+    // fill without text
+    await expect(tool.execute({ sessionId: "sess-1", action: "fill", ref: "e3" })).rejects.toThrow(
+      "fill/type need ref+text",
+    );
+    // press without key
+    await expect(tool.execute({ sessionId: "sess-1", action: "press", ref: "e3" })).rejects.toThrow(
+      "press needs ref+key",
+    );
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects a malformed ref", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserActTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "#btn-submit" }),
+    ).rejects.toThrow("ref must look like e12");
+    await expect(
+      tool.execute({ sessionId: "sess-1", action: "click", ref: "xpath://button" }),
+    ).rejects.toThrow("ref must look like e12");
+    expect(api.calls).toEqual([]);
+  });
+});
+
+describe("browser_fill_secret", () => {
+  test("passes sessionId+secretKey, returns filled field names only", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    const result = (await tool.execute({
+      sessionId: "sess-1",
+      secretKey: "site-login",
+    })) as BrowserFillSecretResult;
+    expect(result).toEqual({ filled: ["username", "password"] });
+    expect(api.calls).toEqual([
+      { method: "browserFillSecret", args: ["sess-1", "site-login", undefined, undefined] },
+    ]);
+    // No secret values anywhere in the result.
+    expect(JSON.stringify(result)).not.toContain("password-value");
+    expect(JSON.stringify(result)).not.toContain("alice@example.com");
+  });
+
+  test("passes ref+field for a targeted fill", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    await tool.execute({
+      sessionId: "sess-1",
+      secretKey: "site-login",
+      ref: "e4",
+      field: "password",
+    });
+    expect(api.calls[0]?.args).toEqual(["sess-1", "site-login", "e4", "password"]);
+  });
+
+  test("rejects ref without field", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", secretKey: "site-login", ref: "e4" }),
+    ).rejects.toThrow("field is required when ref is given");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects a malformed secretKey before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    await expect(tool.execute({ sessionId: "sess-1", secretKey: "bad key!" })).rejects.toThrow(
+      "secretKey must be",
+    );
+    await expect(tool.execute({ sessionId: "sess-1", secretKey: "x".repeat(129) })).rejects.toThrow(
+      "secretKey must be",
+    );
+    expect(api.calls).toEqual([]);
+  });
+
+  test("rejects an invalid field value", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    await expect(
+      tool.execute({ sessionId: "sess-1", secretKey: "k", ref: "e1", field: "totp" }),
+    ).rejects.toThrow("field must be username or password");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces the full Hub error vocabulary without leaking values", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    const cases: [string, string][] = [
+      [
+        "muzzle: secret_not_opted_in: Secret is not opted in for browser fill.",
+        "secret_not_opted_in",
+      ],
+      ["muzzle: secret_unsupported: Secret cannot be used for browser fill.", "secret_unsupported"],
+      [
+        "muzzle: secret_pending: Secret is pending metadata from its external source.",
+        "secret_pending",
+      ],
+      ["muzzle: not_found: Secret not found.", "not_found"],
+      [
+        "muzzle: human_required: This step needs a human (MFA/CAPTCHA); out of POC scope.",
+        "human_required",
+      ],
+      [
+        "muzzle: upstream_unavailable: External secret source is unavailable.",
+        "upstream_unavailable",
+      ],
+      ["muzzle: upstream_auth: External secret source authentication failed.", "upstream_auth"],
+      ["muzzle: upstream_timeout: External secret source timed out.", "upstream_timeout"],
+      [
+        "muzzle: upstream_rate_limited: External secret source rate-limited the request.",
+        "upstream_rate_limited",
+      ],
+      ["muzzle: rate_limited: Too many requests.", "rate_limited"],
+      ["muzzle: navigator_error: Navigator request failed.", "navigator_error"],
+    ];
+    for (const [message, code] of cases) {
+      api.browserError = new Error(message);
+      await expect(tool.execute({ sessionId: "sess-1", secretKey: "site-login" })).rejects.toThrow(
+        code,
+      );
+      // The error message must not contain secret values.
+      expect(message).not.toContain("password-value");
+    }
+  });
+});
+
+describe("browser_screenshot", () => {
+  test("returns imageBase64 + mimeType", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserScreenshotTool(api);
+    const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserScreenshotResult;
+    expect(result).toEqual({ imageBase64: "aGVsbG8=", mimeType: "image/png" });
+    expect(api.calls).toEqual([{ method: "browserScreenshot", args: ["sess-1"] }]);
+  });
+
+  test("rejects a missing sessionId", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserScreenshotTool(api);
+    await expect(tool.execute({})).rejects.toThrow("sessionId");
+    expect(api.calls).toEqual([]);
+  });
+});
+
+describe("browser_close", () => {
+  test("returns ok:true", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserCloseTool(api);
+    const result = (await tool.execute({ sessionId: "sess-1" })) as BrowserCloseResult;
+    expect(result).toEqual({ ok: true });
+    expect(api.calls).toEqual([{ method: "browserClose", args: ["sess-1"] }]);
+  });
+
+  test("rejects a malformed sessionId before any Hub call", async () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserCloseTool(api);
+    await expect(tool.execute({ sessionId: "" })).rejects.toThrow("sessionId");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("surfaces session_not_found", async () => {
+    const api = new MockBrowserApi();
+    api.browserError = new Error("muzzle: session_not_found: Browser session not found.");
+    const tool = new BrowserCloseTool(api);
+    await expect(tool.execute({ sessionId: "sess-1" })).rejects.toThrow("session_not_found");
+  });
+});
+
+describe("tool metadata", () => {
+  test("all seven tools have distinct names and non-empty descriptions", () => {
+    const api = new MockBrowserApi();
+    const tools = [
+      new BrowserOpenTool(api),
+      new BrowserNavigateTool(api),
+      new BrowserSnapshotTool(api),
+      new BrowserActTool(api),
+      new BrowserFillSecretTool(api),
+      new BrowserScreenshotTool(api),
+      new BrowserCloseTool(api),
+    ];
+    const names = tools.map((t) => t.name);
+    expect(names).toEqual([
+      "browser_open",
+      "browser_navigate",
+      "browser_snapshot",
+      "browser_act",
+      "browser_fill_secret",
+      "browser_screenshot",
+      "browser_close",
+    ]);
+    expect(new Set(names).size).toBe(7);
+    for (const tool of tools) {
+      expect(tool.description.length).toBeGreaterThan(20);
+      expect(tool.inputSchema).toBeDefined();
+    }
+  });
+
+  test("no tool schema exposes cookies, CDP, evaluate or arbitrary selectors", () => {
+    const api = new MockBrowserApi();
+    const tools = [
+      new BrowserOpenTool(api),
+      new BrowserNavigateTool(api),
+      new BrowserSnapshotTool(api),
+      new BrowserActTool(api),
+      new BrowserFillSecretTool(api),
+      new BrowserScreenshotTool(api),
+      new BrowserCloseTool(api),
+    ];
+    // Schema property names and enum values must not offer banned capabilities.
+    // (Descriptions legitimately mention what is NOT exposed, as warnings.)
+    const banned = ["cookie", "cdp", "evaluate", "selector", "storageState", "download"];
+    for (const tool of tools) {
+      const schemaStr = JSON.stringify(tool.inputSchema).toLowerCase();
+      for (const word of banned) {
+        expect(schemaStr).not.toContain(word.toLowerCase());
+      }
+      // The only string enum is action (click/fill/type/press) and field
+      // (username/password) — no arbitrary command vocabulary.
+      const schema = tool.inputSchema as {
+        properties?: Record<string, { enum?: string[] }>;
+      };
+      for (const prop of Object.values(schema.properties ?? {})) {
+        if (prop.enum !== undefined) {
+          for (const value of prop.enum) {
+            expect(["click", "fill", "type", "press", "username", "password"]).toContain(value);
+          }
+        }
+      }
+    }
+  });
+
+  test("fill_secret description warns about human_required for MFA", () => {
+    const api = new MockBrowserApi();
+    const tool = new BrowserFillSecretTool(api);
+    expect(tool.description).toContain("human_required");
+  });
+
+  test("open/close descriptions warn about closing sessions", () => {
+    const api = new MockBrowserApi();
+    expect(new BrowserOpenTool(api).description).toContain("browser_close");
+    expect(new BrowserCloseTool(api).description).toContain("Close");
+  });
+});
+
+// --- MCP-level: tools/list + tools/call through the real handler -----------------
+
+function allBrowserTools(api: Api) {
+  return [
+    new BrowserOpenTool(api),
+    new BrowserNavigateTool(api),
+    new BrowserSnapshotTool(api),
+    new BrowserActTool(api),
+    new BrowserFillSecretTool(api),
+    new BrowserScreenshotTool(api),
+    new BrowserCloseTool(api),
+  ];
+}
+
+function makeMcpHandler(api: Api) {
+  return createMcpHandler({
+    tools: allBrowserTools(api),
+    log: () => {},
+    version: "0.2.0",
+  });
+}
+
+function resultOf(response: McpResponse | undefined): Record<string, unknown> {
+  if (!response || !("result" in response)) throw new Error("expected a result response");
+  return response.result;
+}
+
+function errorOf(response: McpResponse | undefined): { code: number; message: string } {
+  if (!response || !("error" in response)) throw new Error("expected an error response");
+  return response.error;
+}
+
+describe("MCP tools/list", () => {
+  test("lists all seven browser tools with action-only schemas", async () => {
+    const handler = makeMcpHandler(new MockBrowserApi());
+    // Legacy handshake first.
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    const list = await handler.handle({ id: 2, method: "tools/list", params: {} });
+    const tools = JSON.parse(JSON.stringify(resultOf(list).tools)) as {
+      name: string;
+      description: string;
+      inputSchema: Record<string, unknown>;
+    }[];
+
+    expect(tools.map((t) => t.name)).toEqual([
+      "browser_open",
+      "browser_navigate",
+      "browser_snapshot",
+      "browser_act",
+      "browser_fill_secret",
+      "browser_screenshot",
+      "browser_close",
+    ]);
+
+    // browser_act schema: action enum is the whitelist, no free-form command.
+    const byName = (name: string) => {
+      const tool = tools.find((t) => t.name === name);
+      if (!tool) throw new Error(`missing tool ${name}`);
+      return tool;
+    };
+    const act = byName("browser_act");
+    const actProps = act.inputSchema.properties as Record<string, { enum?: string[] }>;
+    expect(actProps?.action?.enum).toEqual(["click", "fill", "type", "press"]);
+    expect((act.inputSchema.required as string[]).sort()).toEqual(["action", "sessionId"]);
+
+    // browser_fill_secret schema: field enum is username/password only.
+    const fill = byName("browser_fill_secret");
+    const fillProps = fill.inputSchema.properties as Record<string, { enum?: string[] }>;
+    expect(fillProps?.field?.enum).toEqual(["username", "password"]);
+    expect((fill.inputSchema.required as string[]).sort()).toEqual(["secretKey", "sessionId"]);
+
+    // browser_navigate requires sessionId+url.
+    const nav = byName("browser_navigate");
+    expect((nav.inputSchema.required as string[]).sort()).toEqual(["sessionId", "url"]);
+
+    // browser_open takes no required args.
+    const open = byName("browser_open");
+    expect(open.inputSchema.required).toBeUndefined();
+  });
+});
+
+describe("MCP tools/call", () => {
+  test("routes browser_open through the tool to the Api", async () => {
+    const api = new MockBrowserApi();
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "browser_open", arguments: {} },
+    });
+    const content = resultOf(call).content as { type: string; text: string }[];
+    expect(content[0]?.type).toBe("text");
+    const parsed = JSON.parse(content[0]?.text ?? "{}") as BrowserOpenResult;
+    expect(parsed.sessionId).toBe("sess-abc-123");
+    expect(api.calls).toEqual([{ method: "browserOpen", args: [] }]);
+  });
+
+  test("routes browser_fill_secret and returns only field names", async () => {
+    const api = new MockBrowserApi();
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "browser_fill_secret",
+        arguments: { sessionId: "sess-1", secretKey: "site-login" },
+      },
+    });
+    const content = resultOf(call).content as { type: string; text: string }[];
+    const parsed = JSON.parse(content[0]?.text ?? "{}") as BrowserFillSecretResult;
+    expect(parsed).toEqual({ filled: ["username", "password"] });
+    // Field NAMES are returned (that is the contract); secret VALUES are not.
+    // The mock never had values, so the response text is exactly the field list.
+    expect(content[0]?.text).not.toContain("alice@");
+    expect(content[0]?.text).not.toContain("secret-value");
+    expect(content[0]?.text).not.toContain("hunter2");
+  });
+
+  test("a DTO rejection answers a JSON-RPC error and never calls the Api", async () => {
+    const api = new MockBrowserApi();
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "browser_navigate",
+        arguments: { sessionId: "sess-1", url: "http://insecure.example.com/" },
+      },
+    });
+    const error = errorOf(call);
+    expect(error.code).toBe(-32000);
+    expect(error.message).toContain("https");
+    expect(api.calls).toEqual([]);
+  });
+
+  test("a Hub error surfaces as a JSON-RPC error with the Hub's code", async () => {
+    const api = new MockBrowserApi();
+    api.browserError = new Error("muzzle: browser_disabled: Browser is disabled.");
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "browser_open", arguments: {} },
+    });
+    const error = errorOf(call);
+    expect(error.code).toBe(-32000);
+    expect(error.message).toContain("browser_disabled");
+  });
+
+  test("an unknown browser tool name is rejected", async () => {
+    const handler = makeMcpHandler(new MockBrowserApi());
+    await handler.handle({ id: 1, method: "initialize", params: {} });
+    await handler.handle({ method: "notifications/initialized" });
+
+    const call = await handler.handle({
+      id: 2,
+      method: "tools/call",
+      params: { name: "browser_evaluate", arguments: {} },
+    });
+    expect(errorOf(call).message).toContain("not found");
+  });
+
+  test("modern protocol (server/discover) lists and calls browser tools", async () => {
+    const api = new MockBrowserApi();
+    const handler = makeMcpHandler(api);
+    await handler.handle({ id: 1, method: "server/discover", params: {} });
+
+    const list = await handler.handle({ id: 2, method: "tools/list", params: {} });
+    expect(resultOf(list).resultType).toBe("complete");
+    const tools = JSON.parse(JSON.stringify(resultOf(list).tools)) as { name: string }[];
+    expect(tools).toHaveLength(7);
+
+    const call = await handler.handle({
+      id: 3,
+      method: "tools/call",
+      params: { name: "browser_snapshot", arguments: { sessionId: "sess-1" } },
+    });
+    expect(resultOf(call).resultType).toBe("complete");
+    const content = resultOf(call).content as { type: string; text: string }[];
+    const parsed = JSON.parse(content[0]?.text ?? "{}") as BrowserSnapshotResult;
+    expect(parsed.snapshot).toContain("ref=e3");
+  });
+});

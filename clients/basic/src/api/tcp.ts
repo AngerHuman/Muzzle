@@ -18,6 +18,14 @@ import {
   ApiRateLimitedError,
   ApiTransportError,
   assertValidField,
+  type BrowserActParams,
+  type BrowserActResult,
+  type BrowserCloseResult,
+  type BrowserFillSecretResult,
+  type BrowserNavigateResult,
+  type BrowserOpenResult,
+  type BrowserScreenshotResult,
+  type BrowserSnapshotResult,
   type InjectResult,
   type SecretListPaging,
   type SecretSummary,
@@ -52,6 +60,9 @@ export interface TcpApiOptions {
 
 /** Deadline for one artifact chunk: generous, because it moves 48 KiB over the tunnel. */
 const UPDATE_FETCH_TIMEOUT_MS = 30_000;
+
+/** Deadline for a screenshot: the image can approach the ops frame budget. */
+const BROWSER_SCREENSHOT_TIMEOUT_MS = 30_000;
 
 export class TcpApi extends Api implements UpdateTransport {
   private nextOpId = 1;
@@ -145,6 +156,61 @@ export class TcpApi extends Api implements UpdateTransport {
     if (args !== undefined) params.args = args;
     const result = await this.request("secrets.inject", params);
     return readInjectResult(result, env);
+  }
+
+  // --- browser (navigator) ops ---------------------------------------------------
+
+  async browserOpen(): Promise<BrowserOpenResult> {
+    const result = await this.request("browser.open", {});
+    return readBrowserOpenResult(result);
+  }
+
+  async browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult> {
+    const result = await this.request("browser.navigate", { sessionId, url });
+    return readBrowserNavigateResult(result);
+  }
+
+  async browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult> {
+    const result = await this.request("browser.snapshot", { sessionId });
+    return readBrowserSnapshotResult(result);
+  }
+
+  async browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult> {
+    const opParams: Record<string, unknown> = { sessionId, action: params.action };
+    if (params.ref !== undefined) opParams.ref = params.ref;
+    if (params.text !== undefined) opParams.text = params.text;
+    if (params.key !== undefined) opParams.key = params.key;
+    const result = await this.request("browser.act", opParams);
+    return readBrowserActResult(result);
+  }
+
+  async browserFillSecret(
+    sessionId: string,
+    secretKey: string,
+    ref?: string,
+    field?: string,
+  ): Promise<BrowserFillSecretResult> {
+    const params: Record<string, unknown> = { sessionId, secretKey };
+    if (ref !== undefined) params.ref = ref;
+    if (field !== undefined) params.field = field;
+    const result = await this.request("browser.fill_secret", params);
+    return readBrowserFillSecretResult(result);
+  }
+
+  async browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult> {
+    // Screenshots can approach the ops frame budget; allow a longer deadline
+    // than the flat default so a large capture is not cut off mid-transfer.
+    const result = await this.request(
+      "browser.screenshot",
+      { sessionId },
+      { timeoutMs: BROWSER_SCREENSHOT_TIMEOUT_MS },
+    );
+    return readBrowserScreenshotResult(result);
+  }
+
+  async browserClose(sessionId: string): Promise<BrowserCloseResult> {
+    const result = await this.request("browser.close", { sessionId });
+    return readBrowserCloseResult(result);
   }
 
   // --- sudo gate ----------------------------------------------------------------
@@ -457,6 +523,60 @@ function readRetryAfterMs(details: unknown): number {
     }
   }
   return DEFAULT_RETRY_AFTER_MS;
+}
+
+// --- browser result guards ------------------------------------------------------
+// Wire-answer parsing stays hand-written like the rest of this file's answer
+// guards (AGENTS.md documented exception: low-level wire framing).
+
+function readBrowserOpenResult(result: Record<string, unknown>): BrowserOpenResult {
+  if (typeof result.sessionId !== "string" || result.sessionId === "") {
+    throw new Error("muzzle: browser.open returned a malformed result");
+  }
+  return { sessionId: result.sessionId };
+}
+
+function readBrowserNavigateResult(result: Record<string, unknown>): BrowserNavigateResult {
+  if (typeof result.url !== "string" || typeof result.title !== "string") {
+    throw new Error("muzzle: browser.navigate returned a malformed result");
+  }
+  return { url: result.url, title: result.title };
+}
+
+function readBrowserSnapshotResult(result: Record<string, unknown>): BrowserSnapshotResult {
+  if (typeof result.snapshot !== "string") {
+    throw new Error("muzzle: browser.snapshot returned a malformed result");
+  }
+  return { snapshot: result.snapshot };
+}
+
+function readBrowserActResult(result: Record<string, unknown>): BrowserActResult {
+  if (typeof result.ok !== "boolean") {
+    throw new Error("muzzle: browser.act returned a malformed result");
+  }
+  return { ok: result.ok };
+}
+
+function readBrowserFillSecretResult(result: Record<string, unknown>): BrowserFillSecretResult {
+  const filled = result.filled;
+  if (!Array.isArray(filled) || !filled.every((f) => typeof f === "string")) {
+    throw new Error("muzzle: browser.fill_secret returned a malformed result");
+  }
+  return { filled: [...new Set<string>(filled)] };
+}
+
+function readBrowserScreenshotResult(result: Record<string, unknown>): BrowserScreenshotResult {
+  if (typeof result.imageBase64 !== "string" || typeof result.mimeType !== "string") {
+    throw new Error("muzzle: browser.screenshot returned a malformed result");
+  }
+  return { imageBase64: result.imageBase64, mimeType: result.mimeType };
+}
+
+function readBrowserCloseResult(result: Record<string, unknown>): BrowserCloseResult {
+  if (typeof result.ok !== "boolean") {
+    throw new Error("muzzle: browser.close returned a malformed result");
+  }
+  return { ok: result.ok };
 }
 
 function isSecretSummary(value: unknown): value is SecretSummary {

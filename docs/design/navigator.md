@@ -186,6 +186,50 @@ specific snapshot `ref` + `field`). Values never appear in responses,
 snapshots, ops_log, audit rows, or logs; TOTP/MFA material (local `totp` field
 or external presence) fails as `human_required`.
 
+## MCP tools (clients/basic)
+
+MCP agents call the same seven ops through tools in `clients/basic/src/tools/browser.ts`,
+registered in the exclave client's static tool catalog. Each tool wraps exactly
+one op over the same mTLS ops plane — there is no side channel to the navigator:
+
+| Tool                  | Args                                     | Returns                        |
+| --------------------- | ---------------------------------------- | ------------------------------ |
+| `browser_open`        | `{}`                                     | `{sessionId}`                  |
+| `browser_navigate`    | `{sessionId, url}`                       | `{url, title}`                 |
+| `browser_snapshot`    | `{sessionId}`                            | `{snapshot}` (aria, `eN` refs) |
+| `browser_act`         | `{sessionId, action, ref?, text?, key?}` | `{ok}`                         |
+| `browser_fill_secret` | `{sessionId, secretKey, ref?, field?}`   | `{filled: [field names]}`      |
+| `browser_screenshot`  | `{sessionId}`                            | `{imageBase64, mimeType}`      |
+| `browser_close`       | `{sessionId}`                            | `{ok: true}`                   |
+
+- **Listing is static, calls are fail-closed.** The tools always appear in
+  `tools/list` (same pattern as the secrets tools). A Hub that did not
+  advertise the `browser.*` capabilities rejects the call locally before any
+  round-trip; a disabled feature answers `browser_disabled`. There is no
+  capability-negotiated listing because the MCP handler answers `tools/list`
+  before the tunnel handshake completes.
+- **Input validation** uses `@muzzle/validator` DTOs (AGENTS.md) mirroring the
+  Hub's op param DTOs: sessionId shape, https-only URL, action enum
+  (`click|fill|type|press`), ref shape (`eN`), secretKey shape, field enum
+  (`username|password`). Bad input returns a tool error and never reaches the
+  Hub. Companion-field rules (click needs ref; fill/type need ref+text; press
+  needs ref+key; ref needs field) are enforced client-side identically to the
+  Hub.
+- **Errors** preserve the Hub's codes verbatim in the tool error message
+  (`browser_disabled`, `session_not_found`, `session_terminated`, `not_allowed`,
+  `secret_not_opted_in`, `secret_unsupported`, `secret_pending`, `not_found`,
+  `human_required`, `upstream_unavailable/auth/timeout/rate_limited`,
+  `rate_limited`, `navigator_error`, `bad_request`). No secret values or
+  provider payloads appear in any error.
+- **Screenshots** return `{imageBase64, mimeType}` as JSON text content (the
+  MCP handler wraps all tool results as text). The Hub bounds the image to the
+  ops frame budget; the client allows a 30 s deadline for the transfer.
+- **No tools exist** for cookies, storage, CDP, evaluate, network interception,
+  `file://`, arbitrary selectors, or downloads — the action-only whitelist is
+  the entire surface. `browser_fill_secret` returns field names only, never
+  values; descriptions warn the agent to close sessions and that MFA/CAPTCHA
+  returns `human_required`.
+
 ## Verification
 
 - Compose e2e suite: `bun run test:e2e:browser` — 38 checks covering the full
@@ -222,7 +266,8 @@ or external presence) fails as `human_required`.
 - Within-session head-of-line blocking under backpressure is accepted
   (PAUSE_MAX_MS escape hatch); production needs per-stream flow-control credits.
 - The e2e driver speaks the ops wire protocol directly (same path the exclave
-  client uses); MCP tool wrappers in `clients/basic` are out of POC scope.
+  client uses). MCP agents reach the same ops through the seven `browser_*`
+  tools in `clients/basic` (see below).
 - Target-server-side sessions persist until site expiry/logout; logout is
   best-effort and out of scope. BrowserContext state is RAM-only; temp profiles
   are removed on close (verified).

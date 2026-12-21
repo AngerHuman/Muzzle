@@ -52,6 +52,51 @@ export interface SecretListPaging {
   offset?: number;
 }
 
+// --- browser (navigator) ops ---------------------------------------------------
+
+/** The action-only whitelist the Hub accepts on `browser.act`. */
+export type BrowserAction = "click" | "fill" | "type" | "press";
+
+/** `browser.act` params; companion fields are per-action (see the Hub DTO). */
+export interface BrowserActParams {
+  action: BrowserAction;
+  ref?: string;
+  text?: string;
+  key?: string;
+}
+
+export interface BrowserOpenResult {
+  sessionId: string;
+}
+
+export interface BrowserNavigateResult {
+  url: string;
+  title: string;
+}
+
+export interface BrowserSnapshotResult {
+  /** Aria snapshot with `eN` refs; password values are masked by construction. */
+  snapshot: string;
+}
+
+export interface BrowserActResult {
+  ok: boolean;
+}
+
+export interface BrowserFillSecretResult {
+  /** Field names that were filled — never values. */
+  filled: string[];
+}
+
+export interface BrowserScreenshotResult {
+  imageBase64: string;
+  mimeType: string;
+}
+
+export interface BrowserCloseResult {
+  ok: boolean;
+}
+
 /**
  * A transport-level failure (session down, op timeout, send failure, session
  * lost). `SudoExecTool` recovers only these through `sudo.status`; verdict
@@ -115,6 +160,45 @@ export abstract class Api {
     command: string,
     args?: string[],
   ): Promise<InjectResult>;
+
+  // --- browser (navigator) ops -------------------------------------------------
+  //
+  // Action-only surface over the same mTLS ops plane as the secrets ops. The
+  // Hub owns the session lifecycle, the egress policy and the secret
+  // resolution; the client never talks to the navigator directly. Fail-closed:
+  // a Hub that did not advertise the browser.* capabilities rejects the call
+  // locally (`server does not support …`), and a disabled feature answers
+  // `browser_disabled`.
+
+  /** `browser.open`: launch a session bound to this exclave + Hub tunnel. */
+  abstract browserOpen(): Promise<BrowserOpenResult>;
+
+  /** `browser.navigate`: HTTPS + allowlist enforced Hub-side before the call. */
+  abstract browserNavigate(sessionId: string, url: string): Promise<BrowserNavigateResult>;
+
+  /** `browser.snapshot`: aria snapshot with `eN` refs, password values masked. */
+  abstract browserSnapshot(sessionId: string): Promise<BrowserSnapshotResult>;
+
+  /** `browser.act`: one whitelisted action (click/fill/type/press) by ref. */
+  abstract browserAct(sessionId: string, params: BrowserActParams): Promise<BrowserActResult>;
+
+  /**
+   * `browser.fill_secret`: the Hub resolves the secret (local vault or
+   * external provider) and sends only the needed fields to the navigator.
+   * Returns field names only — never values.
+   */
+  abstract browserFillSecret(
+    sessionId: string,
+    secretKey: string,
+    ref?: string,
+    field?: string,
+  ): Promise<BrowserFillSecretResult>;
+
+  /** `browser.screenshot`: base64 image + MIME type, bounded by the ops frame. */
+  abstract browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult>;
+
+  /** `browser.close`: destroy the context; also accepts terminated sessions. */
+  abstract browserClose(sessionId: string): Promise<BrowserCloseResult>;
 
   // --- sudo gate (Phase 3) ---------------------------------------------------
 
