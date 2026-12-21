@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.6.0](https://github.com/AngerHuman/Muzzle/compare/v0.5.1...v0.6.0) (2026-12-21)
+
+
+### Features
+
+* coalesce update.fetch audit into start/finish rows ([fc0879f](https://github.com/AngerHuman/Muzzle/commit/fc0879fe53c55ebe33127ccaf8596a6c86dad78c))
+* coalesce update.fetch audit into start/finish rows ([32ee7fe](https://github.com/AngerHuman/Muzzle/commit/32ee7fe7bd8559900519ee7203d32060f4ceedd9))
+
 ## [0.5.1](https://github.com/AngerHuman/Muzzle/compare/v0.5.0...v0.5.1) (2026-12-20)
 
 
