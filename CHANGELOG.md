@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## [0.7.0](https://github.com/AngerHuman/Muzzle/compare/v0.6.0...v0.7.0) (2026-12-22)
+
+
+### Features
+
+* add Hub-side Navigator browser runtime and MCP browser tools ([09db866](https://github.com/AngerHuman/Muzzle/commit/09db8668aeea07caee4c7531c2aaca65a86bc98b))
+* add MCP tools for browser operations ([84950c6](https://github.com/AngerHuman/Muzzle/commit/84950c64f6231f6a6a53fca20ee37ba6f43a0feb))
+* add POC Camoucat browser-worker in Hub compose ([1a7fa44](https://github.com/AngerHuman/Muzzle/commit/1a7fa44925766c7055b72466997fa6761b477c10))
+* support external provider secrets in browser.fill_secret ([e2e6c17](https://github.com/AngerHuman/Muzzle/commit/e2e6c1783c94f213596e12da5ae058292b30d526))
+
+
+### Bug Fixes
+
+* close navigator final-review blockers ([8d4b29f](https://github.com/AngerHuman/Muzzle/commit/8d4b29fdbe71803b44fbe96c464bd8b535d6d2b3))
+* close navigator review blockers ([6a899b1](https://github.com/AngerHuman/Muzzle/commit/6a899b1b18e0fd40f1a4cfbfe2475a83ef47e8fe))
+* final review nits and CI smoke/e2e expectations ([01907a6](https://github.com/AngerHuman/Muzzle/commit/01907a6006fbc0a22af9fbff00d17343b4053928))
+* harden navigator browser runtime and fill_secret policy ([7d4ce73](https://github.com/AngerHuman/Muzzle/commit/7d4ce73d444978938a44f2c565be523819392978))
+* harden navigator isolation and session lifecycle ([1e0a915](https://github.com/AngerHuman/Muzzle/commit/1e0a9159629a76f1fbfe5401a0d71ae7f36da62e))
+* harden navigator per-stream TLS egress ([f09e90d](https://github.com/AngerHuman/Muzzle/commit/f09e90da02e51b00ff1b5b8a68d5397c358b300f))
+
 ## [0.6.0](https://github.com/AngerHuman/Muzzle/compare/v0.5.1...v0.6.0) (2026-12-21)
 
 
