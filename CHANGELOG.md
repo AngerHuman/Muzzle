@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.7.3](https://github.com/AngerHuman/Muzzle/compare/v0.7.2...v0.7.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* launch navigator browser headed on a per-session virtual display ([864245a](https://github.com/AngerHuman/Muzzle/commit/864245a8dd9aeea31aba1e5bc59eb8baede8b849))
+* launch navigator browser headed on a per-session virtual display ([2707f3a](https://github.com/AngerHuman/Muzzle/commit/2707f3afcc28a8f7ed073843ba72b087a438d199))
+
 ## [0.7.2](https://github.com/AngerHuman/Muzzle/compare/v0.7.1...v0.7.2) (2026-12-22)
 
 
