@@ -5,8 +5,11 @@
  * Seven tools wrap the seven Hub ops one-to-one. The Hub owns the session
  * lifecycle, the egress policy (HTTPS/443 + allowlist) and the secret
  * resolution (local vault or external provider); the navigator only ever
- * receives the fields a fill needs. Nothing here talks to the navigator
- * directly — every call rides the same mTLS ops plane as the secrets tools.
+ * receives the fields a fill needs. The tools themselves ride the same mTLS
+ * ops plane as the secrets tools — the only client->navigator traffic in the
+ * whole client is the egress DATA path: after `browser.open` the EgressManager
+ * dials the navigator ingress (:9444) directly with the grant (per-stream
+ * TLS, READY pool); no control op ever goes there.
  *
  * Fail-closed listing: the tools are always present in `tools/list` (the
  * catalog is static, like `sudo_exec` on Linux). A Hub that did not advertise
@@ -161,7 +164,7 @@ function firstIssue(result: { ok: boolean; issues?: { message: string }[] }): Er
 export class BrowserOpenTool extends Tool {
   name = "browser_open";
   description =
-    "Open a browser session on the Hub's navigator (isolated container, egress via the Hub gateway). " +
+    "Open a browser session on the Hub's navigator (isolated container; browser traffic egresses through THIS exclave over per-stream TLS to the navigator ingress — never through the Hub). " +
     "Returns {sessionId} used by all other browser_* tools. " +
     "Close the session with browser_close when done — sessions hold cookies in RAM until closed.";
   inputSchema = {

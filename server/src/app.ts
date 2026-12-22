@@ -392,13 +392,22 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     if (!navigatorUrl) missing.push("MUZZLE_NAVIGATOR_URL");
     if (!navigatorToken) missing.push("MUZZLE_NAVIGATOR_TOKEN");
     if (!config.browserEgressIngressHost) missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_HOST");
-    if (!config.browserEgressIngressSpkiPin) {
-      missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN");
+    if (config.browserEgressIngressSpkiPins.length === 0) {
+      missing.push("MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS");
     }
     if (missing.length > 0 || !navigatorUrl || !navigatorToken) {
       throw new Error(
         `MUZZLE_BROWSER_ENABLED=1 requires ${missing.join(", ")} (see docs/design/navigator.md)`,
       );
+    }
+    // R4: fail startup loudly on malformed pins — a bad pin would otherwise
+    // only surface as a fatal pin mismatch on every exclave dial.
+    for (const pin of config.browserEgressIngressSpkiPins) {
+      if (!/^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(pin)) {
+        throw new Error(
+          `MUZZLE_BROWSER_ENABLED=1 requires well-formed SPKI pins (sha256/<base64>), got: ${pin}`,
+        );
+      }
     }
     if (config.browserAllowlist.length === 0) {
       console.warn(
@@ -418,6 +427,33 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     );
   }
   const browserOps = createBrowserOpsHandler(db, config, browserService, providers, revealFlight);
+  // R4: forced termination of browser sessions on browser-relevant policy or
+  // credential changes (secret/source/binding edits, exclave revoke/delete/
+  // credential rotation). No-op when the browser feature is disabled.
+  // Failures are logged, never thrown into the request path — the policy
+  // change itself already landed; terminateForPolicyChange always tears down
+  // the Hub-side registry entry (fail-closed locally), and the navigator
+  // close inside it is best-effort.
+  const terminateBrowserSessions = async (
+    scope: { exclaveId?: string },
+    reason: string,
+  ): Promise<void> => {
+    if (!browserService) return;
+    try {
+      const closed = await browserService.terminateForPolicyChange(scope, reason);
+      if (closed > 0) {
+        console.log(
+          `[muzzle-server] browser policy change (${reason}): terminated ${closed} session(s)` +
+            (scope.exclaveId ? ` for exclave ${scope.exclaveId}` : " (global scope)"),
+        );
+      }
+    } catch (error) {
+      console.warn(
+        `[muzzle-server] browser session termination failed (${reason}): ` +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  };
   const ops = composeExclaveOps([vaultOps, sudoOps, updateOps, browserOps], config);
   hub = new Hub(db, config);
   exclaveTransport = new ExclaveTcpTransport({
@@ -449,6 +485,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     auth,
     events: hub,
     enrichRecords: (ids) => provenanceForSecrets(db, ids),
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerSourceRoutes(router, {
     db,
@@ -462,6 +499,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     onProbeOk: async (sourceId) => {
       await syncSourcePresence(db, createSourceDirectory(db), sourceId, providers);
     },
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerExternalRoutes(router, {
     db,
@@ -469,6 +507,7 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     events: hub,
     registry: providers,
     sources: createSourceDirectory(db),
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
   registerSessionRoutes(router, { db, auth });
   registerLogRoutes(router, { db, auth });
@@ -564,6 +603,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     // The 4403 cascade: a soft revoke closes the sudo gate and scrubs the
     // exclave's grants. Injected here — exclaves never imports sudo.
     onRevoked: (id) => onExclaveRevoked(sudoDeps, id),
+    // R4: revoke/delete/credential-rotation terminate the exclave's browser
+    // sessions (the route names the scope; fleet updates use global scope).
+    onBrowserPolicyChanged: terminateBrowserSessions,
   });
 
   // Execd distribution downloads the public `execd-v*` release from GitHub

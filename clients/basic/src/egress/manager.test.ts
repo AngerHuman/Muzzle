@@ -16,7 +16,7 @@ import { join } from "node:path";
 import tls from "node:tls";
 import type { EgressGrant } from "@muzzle/protocol/egress-policy";
 import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
-import { EgressManager } from "./manager";
+import { defaultDialIngress, EgressManager } from "./manager";
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -266,7 +266,7 @@ beforeAll(async () => {
     hubBootId: HUB_BOOT_ID,
     ingressHost: "127.0.0.1",
     ingressPort: ctx.ingress.port,
-    ingressSpkiPin: pin,
+    ingressSpkiPins: [pin],
     allowlist: ["example.com"],
     allowedPorts: [ctx.targetPort],
   };
@@ -304,7 +304,7 @@ describe.skipIf(!hasOpenssl)("EgressManager pool", () => {
 
   test("an ingress SPKI pin mismatch is fatal (no retries)", async () => {
     const manager = makeManager({
-      grant: { ...ctx.grant, sessionId: "bs_pin", ingressSpkiPin: ctx.otherPin },
+      grant: { ...ctx.grant, sessionId: "bs_pin", ingressSpkiPins: [ctx.otherPin] },
     });
     manager.start();
     expect(await manager.waitReady(5_000)).toBe(false);
@@ -313,6 +313,38 @@ describe.skipIf(!hasOpenssl)("EgressManager pool", () => {
     await new Promise((r) => setTimeout(r, 1_200));
     // No reconnect storm: the conn count does not grow back.
     expect(ctx.ingress.conns.size).toBeLessThanOrEqual(connsBefore + 1);
+  });
+
+  test("accepts the presented cert pin as the first entry (current pin)", async () => {
+    const currentPin = ctx.grant.ingressSpkiPins[0];
+    if (currentPin === undefined) throw new Error("test grant must carry a pin");
+    const manager = makeManager({
+      grant: {
+        ...ctx.grant,
+        sessionId: "bs_pin_current",
+        ingressSpkiPins: [currentPin, ctx.otherPin],
+      },
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("test done");
+  });
+
+  test("accepts the presented cert pin as a later entry (next pin during rotation)", async () => {
+    const currentPin = ctx.grant.ingressSpkiPins[0];
+    if (currentPin === undefined) throw new Error("test grant must carry a pin");
+    const manager = makeManager({
+      grant: {
+        ...ctx.grant,
+        sessionId: "bs_pin_next",
+        ingressSpkiPins: [ctx.otherPin, currentPin],
+      },
+    });
+    manager.start();
+    expect(await manager.waitReady(5_000)).toBe(true);
+    expect(manager.isStopped).toBe(false);
+    manager.stop("test done");
   });
 
   test("a HELLO ERR answer stops the pool without infinite retries", async () => {
@@ -407,5 +439,72 @@ describe.skipIf(!hasOpenssl)("EgressManager OPEN serving", () => {
       ctx.ingress.helloHandler = () => "READY";
     }
     expect(await manager.waitReady(100)).toBe(false);
+  });
+});
+
+describe.skipIf(!hasOpenssl)("EgressManager R3 hardening", () => {
+  test("ERR pool_full is nonfatal: the pool survives and recovers when the cap frees", async () => {
+    ctx.ingress.helloHandler = () => "ERR pool_full";
+    const manager = makeManager({ grant: { ...ctx.grant, sessionId: "bs_poolfull" } });
+    try {
+      manager.start();
+      // Every HELLO is refused with pool_full: the manager must NOT stop.
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(manager.isStopped).toBe(false);
+      expect(manager.readyCount).toBe(0);
+      // When the navigator-side cap frees, the backoff refill recovers.
+      ctx.ingress.helloHandler = () => "READY";
+      expect(await manager.waitReady(10_000)).toBe(true);
+      expect(manager.isStopped).toBe(false);
+    } finally {
+      ctx.ingress.helloHandler = () => "READY";
+      manager.stop("test done");
+    }
+  }, 20_000);
+
+  test("other HELLO ERR codes remain fatal", async () => {
+    ctx.ingress.helloHandler = () => "ERR revoked";
+    try {
+      const manager = makeManager({ grant: { ...ctx.grant, sessionId: "bs_fatal" } });
+      manager.start();
+      expect(await manager.waitReady(5_000)).toBe(false);
+      expect(manager.isStopped).toBe(true);
+    } finally {
+      ctx.ingress.helloHandler = () => "READY";
+    }
+  });
+
+  test("defaultDialIngress bounds a blackholed TLS handshake with the dial timeout", async () => {
+    // A TCP server that accepts and never answers the TLS ClientHello:
+    // secureConnect never fires, so only the dial timeout can unblock.
+    const held: net.Socket[] = [];
+    const blackhole = net.createServer((sock) => {
+      held.push(sock);
+      sock.on("error", () => {});
+      // Hold the socket open without reading or writing.
+    });
+    await new Promise<void>((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
+    const address = blackhole.address();
+    const blackholePort = typeof address === "object" && address !== null ? address.port : 0;
+    try {
+      const grant: EgressGrant = {
+        ...ctx.grant,
+        sessionId: "bs_blackhole",
+        ingressHost: "127.0.0.1",
+        ingressPort: blackholePort,
+      };
+      const started = Date.now();
+      await expect(defaultDialIngress(grant, 300)).rejects.toThrow(/timed out/);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      // Destroy the held server-side sockets so close() cannot hang on them.
+      for (const sock of held) sock.destroy();
+      await new Promise<void>((resolve) => blackhole.close(() => resolve()));
+    }
+  });
+
+  test("MAX_POOL_SIZE is aligned with the navigator READY cap (8)", async () => {
+    const { MAX_POOL_SIZE } = await import("./manager");
+    expect(MAX_POOL_SIZE).toBe(8);
   });
 });

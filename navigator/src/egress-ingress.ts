@@ -13,8 +13,10 @@
  * - HELLO must present the exact sessionId/exclaveId, the timing-safe
  *   per-session token, the registered grant expiry (still in the future) and
  *   the current Hub boot id; anything else gets ERR <code> and a close.
- * - a revoked session kills its whole pool and every active stream, and
- *   re-HELLOs are answered ERR revoked;
+ * - a revoked session kills its whole pool and every active stream, is
+ *   removed from the session map with its token material scrubbed, and
+ *   re-HELLOs are answered ERR revoked while a TTL tombstone (id only, no
+ *   token) remembers the revocation;
  * - pre-auth connections are capped globally and must complete HELLO within
  *   helloTimeoutMs;
  * - a stale READY socket (killed by NAT, detected when OPEN is answered with
@@ -45,6 +47,12 @@ export const MAX_PRE_AUTH_CONNS_GLOBAL = 64;
 export const MAX_STALE_RETRIES = 2;
 /** TCP keepalive probe interval for ingress sockets (idle streams survive). */
 export const KEEPALIVE_MS = 30_000;
+/**
+ * How long a revoked session id is remembered (tombstone) so re-HELLOs are
+ * answered ERR revoked instead of wrong_session. Only the id string is
+ * retained — never the token or grant material.
+ */
+export const REVOKED_TOMBSTONE_MS = 10 * 60_000;
 
 export interface IngressSessionConfig {
   sessionId: string;
@@ -68,6 +76,8 @@ export interface EgressIngressOptions {
   maxReadyPerSession?: number;
   maxActiveStreamsPerSession?: number;
   maxPreAuthConnsGlobal?: number;
+  /** Revoked-session tombstone TTL ms. Default 10 min. */
+  revokedTombstoneMs?: number;
   /** Structured log sink; event names + ids only, never tokens. */
   log?: (fields: Record<string, unknown>) => void;
 }
@@ -106,6 +116,12 @@ function tokenOk(presented: string, expected: string): boolean {
 
 export class EgressIngress {
   private readonly sessions = new Map<string, SessionState>();
+  /**
+   * Revoked session ids (id → revokedAt ms). Retained so re-HELLOs are
+   * answered ERR revoked after the session entry (and its token) is gone;
+   * expired lazily. Bounded by the TTL × revoke rate.
+   */
+  private readonly revokedTombstones = new Map<string, number>();
   private server: tls.Server | null = null;
   private boundPort = 0;
   private preAuthConns = 0;
@@ -116,6 +132,7 @@ export class EgressIngress {
   private readonly maxReadyPerSession: number;
   private readonly maxActiveStreamsPerSession: number;
   private readonly maxPreAuthConnsGlobal: number;
+  private readonly revokedTombstoneMs: number;
   private readonly log: (fields: Record<string, unknown>) => void;
 
   constructor(private readonly opts: EgressIngressOptions) {
@@ -125,6 +142,7 @@ export class EgressIngress {
     this.maxActiveStreamsPerSession =
       opts.maxActiveStreamsPerSession ?? MAX_ACTIVE_STREAMS_PER_SESSION;
     this.maxPreAuthConnsGlobal = opts.maxPreAuthConnsGlobal ?? MAX_PRE_AUTH_CONNS_GLOBAL;
+    this.revokedTombstoneMs = opts.revokedTombstoneMs ?? REVOKED_TOMBSTONE_MS;
     this.log = opts.log ?? (() => {});
   }
 
@@ -163,8 +181,13 @@ export class EgressIngress {
     if (this.sessions.has(cfg.sessionId)) {
       throw new Error(`duplicate session id: ${cfg.sessionId}`);
     }
+    this.sweepTombstones();
+    // A fresh registration supersedes any tombstone of the same id.
+    this.revokedTombstones.delete(cfg.sessionId);
     this.sessions.set(cfg.sessionId, {
-      cfg,
+      // Copy the config: revokeSession scrubs the token material of the
+      // stored copy without mutating the caller's object.
+      cfg: { ...cfg },
       revoked: false,
       readyPool: [],
       activeStreams: new Set(),
@@ -174,8 +197,9 @@ export class EgressIngress {
   }
 
   /**
-   * Revoke: kill the session's READY pool and every active stream; further
-   * HELLOs are answered ERR revoked. Idempotent.
+   * Revoke: kill the session's READY pool and every active stream, scrub the
+   * token material, remove the session from the map and remember the id in a
+   * TTL tombstone so further HELLOs are answered ERR revoked. Idempotent.
    */
   revokeSession(sessionId: string, reason: string): boolean {
     const session = this.sessions.get(sessionId);
@@ -191,7 +215,28 @@ export class EgressIngress {
     }
     session.activeStreams.clear();
     this.notifyWaiters(session);
+    // R3: drop the entry so session/token retention cannot grow unbounded.
+    // In-flight openStream callers hold their own reference and observe
+    // session.revoked; new lookups miss the map and hit the tombstone.
+    session.cfg.token = "";
+    session.cfg.hubBootId = "";
+    this.sessions.delete(sessionId);
+    this.revokedTombstones.set(sessionId, Date.now());
+    this.sweepTombstones();
     return true;
+  }
+
+  /** Remove tombstones older than the TTL (lazy, bounded retention). */
+  private sweepTombstones(): void {
+    const cutoff = Date.now() - this.revokedTombstoneMs;
+    for (const [id, at] of this.revokedTombstones) {
+      if (at < cutoff) this.revokedTombstones.delete(id);
+    }
+  }
+
+  /** Live session entries held in the map (tests + health introspection). */
+  get trackedSessionCount(): number {
+    return this.sessions.size;
   }
 
   /** Live READY pool size of a session (tests + health introspection). */
@@ -213,6 +258,7 @@ export class EgressIngress {
     for (const sessionId of [...this.sessions.keys()]) {
       this.revokeSession(sessionId, "ingress shutdown");
     }
+    this.revokedTombstones.clear();
     // Pre-auth connections belong to no session yet; destroy every live
     // socket so server.close() cannot hang on them.
     for (const sock of [...this.allConns]) {
@@ -281,6 +327,7 @@ export class EgressIngress {
   // ---------------------------------------------------------------------------
 
   private onConnection(sock: tls.TLSSocket): void {
+    this.sweepTombstones();
     if (this.preAuthConns >= this.maxPreAuthConnsGlobal) {
       this.log({ event: "egress.ingress.pre_auth_cap" });
       sock.destroy();
@@ -328,7 +375,19 @@ export class EgressIngress {
             return;
           }
           const found = this.sessions.get(hello.sessionId);
-          if (found === undefined || hello.exclaveId !== found.cfg.exclaveId) {
+          if (found === undefined) {
+            // R3: the session entry is gone — either it never existed or it
+            // was revoked (tombstone). Answer ERR revoked for a tombstoned
+            // id so a revoked token is never accepted and the revocation
+            // stays observable until the tombstone expires.
+            if (this.revokedTombstones.has(hello.sessionId)) {
+              fail("revoked");
+            } else {
+              fail("wrong_session");
+            }
+            return;
+          }
+          if (hello.exclaveId !== found.cfg.exclaveId) {
             fail("wrong_session");
             return;
           }

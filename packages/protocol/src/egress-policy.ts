@@ -339,8 +339,15 @@ export interface EgressGrant {
   /** Host the exclave dials for the navigator egress ingress (TLS). */
   ingressHost: string;
   ingressPort: number;
-  /** RFC 7469 SPKI pin (`sha256/<base64>`) of the ingress TLS certificate. */
-  ingressSpkiPin: string;
+  /**
+   * Accepted RFC 7469 SPKI pins (`sha256/<base64>`) of the ingress TLS
+   * certificate — a non-empty list so certificate rotation is zero-downtime:
+   * the Hub configures current+next pins, the navigator swaps its cert, and
+   * the old pin is dropped once every grant carries the new one. The exclave
+   * accepts the handshake when the presented certificate's pin is ANY entry
+   * of this list (chain validation is off — the pin list IS the identity).
+   */
+  ingressSpkiPins: string[];
   /** Domain allowlist enforced on both the navigator proxy and the dialer. */
   allowlist: string[];
   allowedPorts: number[];

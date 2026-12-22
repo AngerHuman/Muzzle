@@ -9,7 +9,10 @@
  *   ONE non-public/special answer (rebinding, split-horizon DNS, mixed
  *   answers) denies the whole dial, unlike the retired connector which
  *   accepted the first public answer;
- * - dial ONLY the validated IP, never the hostname (rebinding-safe);
+ * - dial ONLY the validated IPs, never the hostname (rebinding-safe), trying
+ *   each validated address in order until one connects (R3: a dual-stack
+ *   host whose first answer is unreachable falls back to the next validated
+ *   address instead of failing);
  * - IP literals are validated directly, no DNS involved.
  *
  * `allowPrivateTargets` is an explicit TEST-ONLY knob (the e2e harness sets
@@ -73,7 +76,7 @@ export function checkHostPort(opts: PolicyDialerOptions, host: string, port: num
 /**
  * Full gate + dial: re-check allowlist/port, resolve ALL A/AAAA answers
  * fresh, deny when any answer is non-public/special (DNS rebinding / SSRF),
- * then dial only the validated IP. Returns the connected socket.
+ * then dial only the validated IPs. Returns the connected socket.
  */
 export async function dialTarget(
   opts: PolicyDialerOptions,
@@ -113,8 +116,23 @@ export async function dialTarget(
       }
     }
   }
-  // Dial only a validated IP, never the hostname (rebinding-safe).
-  return dialIp(opts, answers[0] as string, port);
+  // R3: dial only validated IPs, never the hostname (rebinding-safe). Try
+  // each validated address in order — a dual-stack host whose first answer
+  // (e.g. an unreachable IPv6) fails over to the next validated address
+  // instead of denying the whole dial. Every answer was validated above, so
+  // the fallback cannot widen the target set.
+  let lastError: PolicyError | null = null;
+  for (const address of answers) {
+    try {
+      return await dialIp(opts, address, port);
+    } catch (err) {
+      lastError =
+        err instanceof PolicyError
+          ? err
+          : new PolicyError("dial_failed", `dial ${address}:${port} failed`);
+    }
+  }
+  throw lastError ?? new PolicyError("dial_failed", `dial ${host}:${port} failed`);
 }
 
 function dialIp(opts: PolicyDialerOptions, ip: string, port: number): Promise<net.Socket> {

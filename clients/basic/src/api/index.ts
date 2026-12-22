@@ -165,7 +165,9 @@ export abstract class Api {
   //
   // Action-only surface over the same mTLS ops plane as the secrets ops. The
   // Hub owns the session lifecycle, the egress policy and the secret
-  // resolution; the client never talks to the navigator directly. Fail-closed:
+  // resolution; no control op ever leaves this plane. (The egress DATA path is
+  // separate: after browserOpen the EgressManager dials the navigator ingress
+  // directly with the grant — per-stream TLS, READY pool.) Fail-closed:
   // a Hub that did not advertise the browser.* capabilities rejects the call
   // locally (`server does not support …`), and a disabled feature answers
   // `browser_disabled`.

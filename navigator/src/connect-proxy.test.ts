@@ -58,8 +58,13 @@ interface RawResponse {
 
 /** Send a raw request to the proxy and resolve with the status + head. */
 function rawRequest(request: string): Promise<RawResponse> {
+  return rawRequestTo(proxy.port, request);
+}
+
+/** Send a raw request to a specific proxy port and resolve with status + head. */
+function rawRequestTo(port: number, request: string): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
-    const sock = net.connect({ host: "127.0.0.1", port: proxy.port });
+    const sock = net.connect({ host: "127.0.0.1", port });
     let buf = Buffer.alloc(0);
     const timer = setTimeout(() => {
       sock.destroy();
@@ -198,5 +203,99 @@ describe("connect-proxy pipe", () => {
     sock.end(); // FIN towards the tunnel; the pipe must not error
     await new Promise((resolve) => setTimeout(resolve, 100));
     sock.destroy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R3: open timeout — timer cleanup and late-stream destroy
+// ---------------------------------------------------------------------------
+
+describe("connect-proxy open timeout (R3)", () => {
+  test("a timed-out open answers 502 and destroys the late-resolving stream", async () => {
+    // Tracking echo server: records every connection and its close.
+    const connections: net.Socket[] = [];
+    const closed: net.Socket[] = [];
+    const trackServer = net.createServer((sock) => {
+      connections.push(sock);
+      sock.on("close", () => closed.push(sock));
+      sock.on("data", (chunk) => sock.write(chunk));
+      sock.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => trackServer.listen(0, "127.0.0.1", resolve));
+    const address = trackServer.address();
+    const trackPort = typeof address === "object" && address !== null ? address.port : 0;
+
+    // openStream resolves only AFTER the proxy's 50ms open timeout.
+    const proxySlow = await serveConnectProxy({
+      username: USERNAME,
+      password: PASSWORD,
+      allowlist: ["example.com"],
+      allowedPorts: [443],
+      openStream: (_host, _port) =>
+        new Promise((resolve) => {
+          setTimeout(() => {
+            const sock = net.connect({ host: "127.0.0.1", port: trackPort });
+            sock.once("connect", () => resolve(sock));
+            sock.once("error", () => resolve(sock));
+          }, 150);
+        }),
+      openTimeoutMs: 50,
+    });
+
+    try {
+      const res = await rawRequestTo(proxySlow.port, connectRequest("example.com:443", AUTH));
+      expect(res.status).toBe(502);
+      res.socket.destroy();
+
+      // Wait past the late resolution: the stream must have been opened and
+      // then DESTROYED by the proxy (no leak into active streams).
+      await new Promise((r) => setTimeout(r, 400));
+      expect(connections.length).toBe(1);
+      expect(closed.length).toBe(1);
+      expect(connections[0]?.destroyed).toBe(true);
+    } finally {
+      await proxySlow.stop();
+      for (const sock of connections) sock.destroy();
+      await new Promise<void>((resolve) => trackServer.close(() => resolve()));
+    }
+  });
+
+  test("a successful open is unaffected by the (cleared) timeout timer", async () => {
+    const proxyFast = await serveConnectProxy({
+      username: USERNAME,
+      password: PASSWORD,
+      allowlist: ["example.com"],
+      allowedPorts: [443],
+      openStream: (_host, _port) =>
+        new Promise((resolve, reject) => {
+          const sock = net.connect({ host: "127.0.0.1", port: echoPort });
+          sock.once("connect", () => resolve(sock));
+          sock.once("error", reject);
+        }),
+      openTimeoutMs: 100,
+    });
+    try {
+      const res = await rawRequestTo(proxyFast.port, connectRequest("example.com:443", AUTH));
+      expect(res.status).toBe(200);
+      // Wait past the open timeout: the cleared timer must not disturb the
+      // established pipe.
+      await new Promise((r) => setTimeout(r, 250));
+      const echoed = new Promise<string>((resolve, reject) => {
+        let buf = Buffer.alloc(0);
+        const timer = setTimeout(() => reject(new Error("echo timed out")), 3_000);
+        res.socket.on("data", (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (buf.length >= 4) {
+            clearTimeout(timer);
+            resolve(buf.toString("utf8"));
+          }
+        });
+      });
+      res.socket.write("ping");
+      expect(await echoed).toBe("ping");
+      res.socket.destroy();
+    } finally {
+      await proxyFast.stop();
+    }
   });
 });

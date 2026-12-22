@@ -58,9 +58,14 @@ const PROJECT = "muzzle-browser-e2e";
 const CAMOUCAT_ENTRY =
   process.env.CAMOUCAT_ENTRY ?? path.join(repoRoot, "navigator/node_modules/camoucat/index.js");
 
-/** The ingress SPKI pin computed by gen-certs.sh (pin of navigator.crt). */
-export function ingressSpkiPin(): string {
-  return fs.readFileSync(path.join(certsDir, "ingress.spki.pin"), "utf8").trim();
+/**
+ * The accepted ingress SPKI pins computed by gen-certs.sh (pin of
+ * navigator.crt). The e2e stack serves one certificate, so the list has one
+ * entry; the grant/config model is a list (R4) to allow current+next pins
+ * during rotation.
+ */
+export function ingressSpkiPins(): string[] {
+  return [fs.readFileSync(path.join(certsDir, "ingress.spki.pin"), "utf8").trim()];
 }
 
 function composeEnv(): NodeJS.ProcessEnv {
@@ -72,7 +77,7 @@ function composeEnv(): NodeJS.ProcessEnv {
     MUZZLE_TCP_PORT: String(HUB_TCP_PORT),
     BROWSER_E2E_STATE_DIR: stateDir,
     BROWSER_E2E_TARGET_CERT_DIR: targetCertDir,
-    BROWSER_E2E_INGRESS_SPKI_PIN: ingressSpkiPin(),
+    BROWSER_E2E_INGRESS_SPKI_PINS: ingressSpkiPins().join(","),
     CAMOUCAT_FPGEN_DIR: fpgenDir,
     // Keep the e2e published ingress port away from a dev deployment's 9444.
     MUZZLE_NAVIGATOR_EGRESS_INGRESS_PUBLISHED_PORT: "19444",

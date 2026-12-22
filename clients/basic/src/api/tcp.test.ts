@@ -806,7 +806,7 @@ describe("TcpApi browser egress", () => {
     hubBootId: "123e4567-e89b-42d3-a456-426614174000",
     ingressHost: "navigator.example",
     ingressPort: 9444,
-    ingressSpkiPin: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
+    ingressSpkiPins: ["sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
     allowlist: ["example.com"],
     allowedPorts: [443],
   };
@@ -948,5 +948,66 @@ describe("TcpApi browser egress", () => {
 
     api.stopAllEgress("exit");
     expect(manager.stoppedWith).toBe("exit");
+  });
+
+  describe("browserOpen grant pin-list validation (R4)", () => {
+    function apiWithGrant(grant: Record<string, unknown>) {
+      const session = browserSession();
+      const manager = new FakeManager(true);
+      const api = new TcpApi(CONFIG, session, {
+        egress: { createManager: () => manager, readyTimeoutMs: 1_000 },
+      });
+      return { session, manager, api, grant };
+    }
+
+    async function openWithGrant(grant: Record<string, unknown>) {
+      const { session, manager, api } = apiWithGrant(grant);
+      const pending = api.browserOpen();
+      const op = session.lastOp();
+      session.emitAnswer(
+        OpResult.build({
+          opId: op.opId,
+          durationMs: 1,
+          result: { sessionId: GRANT.sessionId, grant },
+        }),
+      );
+      return { pending, manager };
+    }
+
+    test("accepts a multi-pin grant (current+next during rotation)", async () => {
+      const { pending, manager } = await openWithGrant({
+        ...GRANT,
+        ingressSpkiPins: [
+          "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
+          "sha256/NDVUZW5kLXBpbi1mb3Itcm90YXRpb24tdGVzdA==",
+        ],
+      });
+      await expect(pending).resolves.toEqual({ sessionId: GRANT.sessionId });
+      expect(manager.started).toBe(true);
+    });
+
+    test("rejects an empty pin list (fail closed)", async () => {
+      const { pending, manager } = await openWithGrant({ ...GRANT, ingressSpkiPins: [] });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("rejects a pin without the sha256/ prefix (fail closed)", async () => {
+      const { pending, manager } = await openWithGrant({
+        ...GRANT,
+        ingressSpkiPins: ["abcdefghijklmnopqrstuvwxyz0123456789ABCDE="],
+      });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
+
+    test("rejects a non-array pins field (fail closed)", async () => {
+      const { pending, manager } = await openWithGrant({
+        ...GRANT,
+        ingressSpkiPins: "sha256/abcdefghijklmnopqrstuvwxyz0123456789ABCDE=",
+      });
+      await expect(pending).rejects.toThrow("malformed result");
+      expect(manager.started).toBe(false);
+    });
   });
 });

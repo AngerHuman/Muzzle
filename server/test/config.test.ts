@@ -459,4 +459,63 @@ describe("configuration", () => {
     expect(override.sudoGrantTtlSec).toBe(10);
     expect(override.sudoDefaultTimeoutMs).toBe(7_500);
   });
+
+  test("browser egress ingress SPKI pins: plural CSV, singular alias, precedence", () => {
+    // Unset -> empty list (app.ts refuses to start without at least one pin).
+    expect(loadConfig({}, {}).browserEgressIngressSpkiPins).toEqual([]);
+
+    // Plural var takes a comma-separated list (whitespace trimmed).
+    expect(
+      loadConfig(
+        {},
+        { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=, sha256/BBB= ,sha256/CCC=" },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA=", "sha256/BBB=", "sha256/CCC="]);
+
+    // Singular var is a backwards-compatible single-pin alias.
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/AAA=" })
+        .browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA="]);
+
+    // Plural wins when both are set; a blank plural falls back to the singular.
+    expect(
+      loadConfig(
+        {},
+        {
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=,sha256/BBB=",
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/CCC=",
+        },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/AAA=", "sha256/BBB="]);
+    expect(
+      loadConfig(
+        {},
+        {
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "   ",
+          MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/CCC=",
+        },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/CCC="]);
+
+    // Explicit overrides beat the env.
+    expect(
+      loadConfig(
+        { browserEgressIngressSpkiPins: ["sha256/OVR="] },
+        { MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/AAA=" },
+      ).browserEgressIngressSpkiPins,
+    ).toEqual(["sha256/OVR="]);
+  });
+
+  test("browser session caps: one session per exclave by default, global cap fits mem_limit", () => {
+    const defaults = loadConfig({}, {});
+    expect(defaults.browserMaxSessions).toBe(2);
+    expect(defaults.browserMaxSessionsPerExclave).toBe(1);
+    expect(
+      loadConfig({}, { MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE: "3" }).browserMaxSessionsPerExclave,
+    ).toBe(3);
+    expect(loadConfig({ browserMaxSessionsPerExclave: 5 }, {}).browserMaxSessionsPerExclave).toBe(
+      5,
+    );
+  });
 });

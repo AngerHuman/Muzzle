@@ -284,8 +284,12 @@ class BrowserAuditPolicy implements OpAuditPolicy {
     const bound = service
       .listSessions()
       .filter((s) => s.exclaveId === ctx.exclaveId && s.hubSessionId === ctx.sessionId);
-    if (bound.length === 0) return;
+    // R3: ALWAYS run the teardown, even when no session is registered yet —
+    // teardownHubSession also cancels IN-FLIGHT opens for this Hub session
+    // (listSessions excludes them, so gating on bound.length made that
+    // cancellation dead code and orphaned mid-open sessions).
     void service.teardownHubSession(ctx.exclaveId, ctx.sessionId, ctx.reason).catch(() => {});
+    // `bound` is used only for the synthetic audit rows.
     for (const session of bound) {
       emit("browser.close", {
         opId: null,

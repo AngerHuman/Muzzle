@@ -7,9 +7,9 @@
  * (exclave) host — NAT-friendly: nothing inbound is ever required. Each
  * connection authenticates with the Hub grant (per-session token compared
  * timing-safe inside TLS, grant expiry, Hub boot id) AND pins the ingress
- * certificate's SPKI (the pin travels in the grant; chain validation is
- * deliberately off — the pin IS the server identity, same pattern as the
- * muzzle-tcp-v2 dialer).
+ * certificate's SPKI against the grant's accepted-pin list (current+next
+ * during rotation; chain validation is deliberately off — the pin list IS
+ * the server identity, same pattern as the muzzle-tcp-v2 dialer).
  *
  * Pool bookkeeping (a connection is counted in exactly one bucket from dial
  * start to close, so refill can never overshoot):
@@ -22,8 +22,11 @@
  * Failure semantics:
  * - network loss (dial failure, dropped connection) → exponential backoff
  *   refill (500ms → cap 5s, with jitter) — bounded reconnect storm;
- * - any HELLO ERR answer (auth, wrong_session, grant_expired,
- *   boot_id_mismatch, revoked, pool_full, bad_hello) or an ingress SPKI pin
+ * - ERR pool_full → NONfatal: the excess socket is closed and the refill
+ *   backs off (the navigator's READY cap is transient state, not an auth
+ *   failure);
+ * - any other HELLO ERR answer (auth, wrong_session, grant_expired,
+ *   boot_id_mismatch, revoked, bad_hello) or an ingress SPKI pin
  *   mismatch → FATAL: the pool stops without infinite retries. The Hub
  *   issues a fresh grant on the next browser.open.
  *
@@ -51,7 +54,13 @@ import { LineReader, parseEgressOpen } from "./protocol";
 
 export const DEFAULT_POOL_SIZE = 4;
 export const MIN_POOL_SIZE = 1;
-export const MAX_POOL_SIZE = 16;
+/**
+ * Hard cap on the configured pool size. Aligned with the navigator's
+ * MAX_READY_PER_SESSION (8): a larger client pool would hit ERR pool_full on
+ * every excess HELLO. pool_full itself is treated as nonfatal (backoff
+ * retry) so a transient navigator-side full pool cannot kill live egress.
+ */
+export const MAX_POOL_SIZE = 8;
 /** Target dial timeout (bounds a blackholed address). */
 export const DIAL_TIMEOUT_MS = 10_000;
 /** Default deadline for the first READY after browser.open (fail-closed). */
@@ -94,8 +103,15 @@ interface ConnState {
   counted: Counted;
 }
 
-/** Default ingress dial: TLS with the grant's SPKI pin as the identity. */
-async function defaultDialIngress(grant: EgressGrant): Promise<tls.TLSSocket> {
+/**
+ * Default ingress dial: TLS with the grant's SPKI pin as the identity.
+ * Exported for tests. `timeoutMs` bounds the whole connect + TLS handshake:
+ * a blackholed ingress must not hang the pool's pending count forever.
+ */
+export async function defaultDialIngress(
+  grant: EgressGrant,
+  timeoutMs: number = DIAL_TIMEOUT_MS,
+): Promise<tls.TLSSocket> {
   // net.connect first: allowHalfOpen is a net option, not part of
   // tls.ConnectionOptions — then wrap the raw socket in TLS.
   const rawSock = net.connect({
@@ -113,15 +129,32 @@ async function defaultDialIngress(grant: EgressGrant): Promise<tls.TLSSocket> {
   });
   sock.setKeepAlive(true, KEEPALIVE_MS);
   await new Promise<void>((resolve, reject) => {
-    sock.once("secureConnect", resolve);
-    sock.once("error", reject);
+    // R3: real connect+handshake timeout (DIAL_TIMEOUT_MS was previously
+    // declared but never applied — a blackholed ingress hung pendingCount).
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(new Error(`ingress dial timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    sock.once("secureConnect", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    sock.once("error", (err) => {
+      clearTimeout(timer);
+      sock.destroy();
+      reject(err);
+    });
   });
   const detailed = sock.getPeerCertificate(true);
   const certRaw = detailed?.raw;
   let pinOk = false;
   if (certRaw !== undefined && certRaw !== null && certRaw.length > 0) {
     try {
-      pinOk = spkiPinOfCertificate(new X509Certificate(certRaw)) === grant.ingressSpkiPin;
+      // R4: the grant carries an accepted-pin LIST (current+next during
+      // rotation); the handshake is accepted when the presented certificate's
+      // pin is any entry. Chain validation stays off — the pin list IS the
+      // server identity.
+      pinOk = grant.ingressSpkiPins.includes(spkiPinOfCertificate(new X509Certificate(certRaw)));
     } catch {
       pinOk = false;
     }
@@ -136,6 +169,7 @@ async function defaultDialIngress(grant: EgressGrant): Promise<tls.TLSSocket> {
 export class EgressManager {
   private readonly grant: EgressGrant;
   private readonly poolSize: number;
+  private readonly dialTimeoutMs: number;
   private readonly dialerOpts: PolicyDialerOptions;
   private readonly log: (fields: Record<string, unknown>) => void;
   private readonly dialIngress: (grant: EgressGrant) => Promise<tls.TLSSocket>;
@@ -152,17 +186,19 @@ export class EgressManager {
   constructor(opts: EgressManagerOptions) {
     this.grant = opts.grant;
     this.poolSize = opts.poolSize ?? DEFAULT_POOL_SIZE;
+    this.dialTimeoutMs = opts.dialTimeoutMs ?? DIAL_TIMEOUT_MS;
     this.dialerOpts = {
       allowlist: opts.grant.allowlist,
       allowedPorts: opts.grant.allowedPorts,
       ...(opts.allowPrivateTargets !== undefined
         ? { allowPrivateTargets: opts.allowPrivateTargets }
         : {}),
-      ...(opts.dialTimeoutMs !== undefined ? { dialTimeoutMs: opts.dialTimeoutMs } : {}),
+      dialTimeoutMs: this.dialTimeoutMs,
       ...(opts.resolveAll !== undefined ? { resolveAll: opts.resolveAll } : {}),
     };
     this.log = opts.log ?? (() => {});
-    this.dialIngress = opts.dialIngress ?? defaultDialIngress;
+    this.dialIngress =
+      opts.dialIngress ?? ((grant: EgressGrant) => defaultDialIngress(grant, this.dialTimeoutMs));
   }
 
   /** Begin filling the pool. Idempotent. */
@@ -378,6 +414,15 @@ export class EgressManager {
               sessionId: this.grant.sessionId,
               code,
             });
+            if (code === "pool_full") {
+              // R3: NONFATAL. The navigator's READY pool is full (cap
+              // mismatch or stale navigator-side connections). Drop this
+              // socket — the close handler does the pending-count
+              // bookkeeping and schedules a backoff refill — instead of
+              // stopping live session egress.
+              sock.destroy();
+              return;
+            }
             // Auth/session/revoke/boot-id/grant errors are fatal: stop the
             // pool without infinite retries. The Hub mints a fresh grant on
             // the next browser.open.

@@ -162,7 +162,7 @@ Notes:
   ```bash
   export MUZZLE_WEB_PASSWORD=... MUZZLE_NAVIGATOR_TOKEN=... \
          BROWSER_E2E_STATE_DIR=$PWD/e2e/.browser-state \
-         BROWSER_E2E_INGRESS_SPKI_PIN=$(cat e2e/.browser-state/certs/ingress.spki.pin) \
+         BROWSER_E2E_INGRESS_SPKI_PINS=$(cat e2e/.browser-state/certs/ingress.spki.pin) \
          MUZZLE_HTTP_PORT=18081 MUZZLE_TCP_PORT=18443 \
          CAMOUCAT_FPGEN_DIR=$PWD/e2e/.browser-state/fpgen
   bash e2e/browser/certs/gen-certs.sh e2e/.browser-state/certs
@@ -182,22 +182,22 @@ Notes:
 
 ## Configuration (Hub env, all fail-closed)
 
-| env                                                | default          | meaning                                                                                                     |
-| -------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------- |
-| `MUZZLE_BROWSER_ENABLED`                           | false            | master switch; disabled ⇒ no `browser.*` capability is advertised                                           |
-| `MUZZLE_NAVIGATOR_URL` / `..._TOKEN`               | —                | navigator control API base URL + shared secret (required when enabled)                                      |
-| `MUZZLE_NAVIGATOR_CA_CERT`                         | —                | P1-20: CA cert path for the HTTPS control channel (Hub pins the CA)                                         |
-| `MUZZLE_BROWSER_ALLOWLIST`                         | empty (deny all) | CSV domains/wildcards enforced on the navigator proxy + exclave dialer + Hub navigate                       |
-| `MUZZLE_BROWSER_OPT_IN_SECRETS`                    | empty (none)     | CSV secret keys allowed for `browser.fill_secret`                                                           |
-| `MUZZLE_BROWSER_EGRESS_INGRESS_HOST`               | —                | host the EXCLAVE dials for the navigator ingress (required when enabled; must be resolvable by the exclave) |
-| `MUZZLE_BROWSER_EGRESS_INGRESS_PORT`               | 9444             | navigator egress ingress port                                                                               |
-| `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN`           | —                | RFC 7469 SPKI pin (`sha256/<base64>`) of the ingress TLS certificate (required when enabled)                |
-| `MUZZLE_BROWSER_GRANT_TTL_MS`                      | 3600000          | egress grant lifetime (MVP ~1h; active revoke on close/idle/teardown)                                       |
-| `MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS`             | 30000            | deadline for the navigator openSession call at browser.open                                                 |
-| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS` | 600000 / 15000   | idle TTL; navigator health interval (probes capped at 5 s)                                                  |
-| `MUZZLE_BROWSER_MAX_SESSIONS`                      | 16               | global cap on concurrent browser sessions (rate_limited beyond)                                             |
-| `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`          | 4                | per-exclave cap on concurrent browser sessions                                                              |
-| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`               | false            | **Test-only** knob for self-signed test targets                                                             |
+| env                                                | default          | meaning                                                                                                                                                                                                                    |
+| -------------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MUZZLE_BROWSER_ENABLED`                           | false            | master switch; disabled ⇒ no `browser.*` capability is advertised                                                                                                                                                          |
+| `MUZZLE_NAVIGATOR_URL` / `..._TOKEN`               | —                | navigator control API base URL + shared secret (required when enabled)                                                                                                                                                     |
+| `MUZZLE_NAVIGATOR_CA_CERT`                         | —                | P1-20: CA cert path for the HTTPS control channel (Hub pins the CA)                                                                                                                                                        |
+| `MUZZLE_BROWSER_ALLOWLIST`                         | empty (deny all) | CSV domains/wildcards enforced on the navigator proxy + exclave dialer + Hub navigate                                                                                                                                      |
+| `MUZZLE_BROWSER_OPT_IN_SECRETS`                    | empty (none)     | CSV secret keys allowed for `browser.fill_secret`                                                                                                                                                                          |
+| `MUZZLE_BROWSER_EGRESS_INGRESS_HOST`               | —                | host the EXCLAVE dials for the navigator ingress (required when enabled; must be resolvable by the exclave)                                                                                                                |
+| `MUZZLE_BROWSER_EGRESS_INGRESS_PORT`               | 9444             | navigator egress ingress port                                                                                                                                                                                              |
+| `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS`          | —                | comma-separated list of accepted RFC 7469 SPKI pins (`sha256/<base64>`) of the ingress TLS certificate — current + next during rotation (required when enabled; the singular `..._SPKI_PIN` is kept as a single-pin alias) |
+| `MUZZLE_BROWSER_GRANT_TTL_MS`                      | 3600000          | egress grant lifetime (MVP ~1h; active revoke on close/idle/teardown)                                                                                                                                                      |
+| `MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS`             | 150000           | deadline for the navigator openSession call at browser.open                                                                                                                                                                |
+| `MUZZLE_BROWSER_SESSION_IDLE_MS` / `..._HEALTH_MS` | 600000 / 15000   | idle TTL; navigator health interval (probes capped at 5 s)                                                                                                                                                                 |
+| `MUZZLE_BROWSER_MAX_SESSIONS`                      | 2                | global cap on concurrent browser sessions (rate_limited beyond)                                                                                                                                                            |
+| `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`          | 1                | per-exclave cap on concurrent browser sessions (one session per exclave by default)                                                                                                                                        |
+| `MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS`               | false            | **Test-only** knob for self-signed test targets                                                                                                                                                                            |
 
 Exclave-side env (clients/basic): `MUZZLE_EGRESS_POOL_SIZE` (READY pool target,
 1..16, default 4), `MUZZLE_EGRESS_READY_TIMEOUT_MS` (first-READY deadline,
@@ -214,7 +214,8 @@ never runs plaintext).
 
 `browser.open` returns — inside the **internal op result only** — a grant:
 `{sessionId, exclaveId, token (256-bit CSPRNG hex), grantExpiresAt, hubBootId,
-ingressHost, ingressPort, ingressSpkiPin, allowlist, allowedPorts:[443]}`.
+ingressHost, ingressPort, ingressSpkiPins (list of accepted pins),
+allowlist, allowedPorts:[443]}`.
 The exclave client's `TcpApi` consumes it, starts the `EgressManager`, waits
 for the first READY (fail-closed) and returns only `{sessionId}` to the MCP
 tool. The token never appears in MCP responses, audit rows or logs.
@@ -237,6 +238,48 @@ tool. The token never appears in MCP responses, audit rows or logs.
   expiry (MVP: TTL ~1h + active revoke; refresh is deliberately not built).
 - **Exclave exit/self-update**: `TcpApi.stopAllEgress()` stops every manager
   (session terminal/closed state changes, stdin close, self-update exec).
+
+## Session model and forced termination (R4)
+
+One browser session per exclave by default: `MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE`
+defaults to **1** and the global cap `MUZZLE_BROWSER_MAX_SESSIONS` to **2**,
+sized against the compose navigator `mem_limit: 6g` (worst-case budget 2 GB
+per Camoucat+Firefox session x 2 + 2 GB headroom) so the defaults cannot
+OOM-kill the navigator and every session at once.
+
+Because a live session holds page state (cookies, filled credentials) that
+was resolved under the policy and credentials in effect at open time, any
+Hub-side change to browser-relevant policy or credentials **force-terminates
+the affected sessions** (`BrowserService.terminateForPolicyChange`): the
+Hub closes the session (navigator context destroyed, ingress pool revoked,
+`session.close` lifecycle event with the reason) and cancels any in-flight
+`browser.open` in scope, so an open that is mid-flight when the change
+lands cannot register a session under the stale policy. The routes await
+the termination inside the request path; the teardown is fail-closed — the
+local registry entry is always removed even when the navigator close
+fails (best-effort navigator call, logged).
+
+What triggers forced termination:
+
+| change                                                                                 | scope                                | trigger                                                  |
+| -------------------------------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------- |
+| `POST/PATCH/DELETE /api/secrets` (value, policy, `allowed_domains`)                    | global (secrets are not per-exclave) | `onBrowserPolicyChanged` in `features/secrets/routes.ts` |
+| `POST/PATCH/DELETE /api/sources` (external provider config)                            | global                               | `features/sources/routes.ts`                             |
+| `POST /api/secrets/:id/unbind`, `DELETE /api/bindings/:secretId`                       | global                               | `features/external/routes.ts`                            |
+| `POST /api/exclaves/:id/revoke`                                                        | that exclave                         | `features/exclaves/routes.ts`                            |
+| `DELETE /api/exclaves/:id`                                                             | that exclave                         | `features/exclaves/routes.ts`                            |
+| `POST /api/exclaves/:id/update` / `:id/rollback` (mints/reinstates client credentials) | that exclave                         | `features/exclaves/routes.ts`                            |
+| `POST /api/exclaves/update-all` (fleet credential rotation)                            | global                               | `features/exclaves/routes.ts`                            |
+
+Deliberately NOT triggers: `POST /api/sources/:id/sync`, the probe reconcile
+and the periodic presence pass — `browser.fill_secret` re-resolves the live
+secret value and re-checks `allowed_domains` against the live page URL at
+fill time and fails closed (`secret_pending`) while an import is stale, so
+a running session never acts on stale credential material. Static env
+configuration (`MUZZLE_BROWSER_ALLOWLIST`, `..._OPT_IN_SECRETS`, the SPKI
+pin list) is read at Hub startup: changing it requires a Hub restart, which
+mints a new `hubBootId` and invalidates every outstanding grant at the next
+HELLO — the static-config invalidation path, no hook needed.
 
 ## Security hardening (review findings, old and new)
 
@@ -263,16 +306,35 @@ tool. The token never appears in MCP responses, audit rows or logs.
   browser. After the drop, CapEff/CapPrm/CapInh/CapAmb are all 0 and
   NoNewPrivs is 1.
 - **Egress lockdown (fail-closed)**: OUTPUT policy DROP; only loopback and
-  replies on the inbound service ports (source-port match, no conntrack
-  dependency) are allowed; all UDP rejected. Every rule verified after
-  application.
-- **SPKI-pinned ingress**: the exclave verifies the ingress certificate's
-  RFC 7469 SPKI pin (from the grant) after the TLS handshake; chain validation
-  is off — the pin IS the server identity. The ingress must not be
-  TLS-terminated at a load balancer. A pin mismatch is fatal (no retries).
+  replies on the inbound service ports are allowed; all UDP rejected. The
+  reply rules are SYN-guarded (`--sport 9300/9444 ! --syn`, no conntrack
+  dependency): a fresh outbound SYN never matches them, so a compromised
+  browser cannot bind the service source ports and initiate direct TCP
+  egress (R3 — the old unguarded source-port match allowed exactly that).
+  The listeners bind IPv4 only, so ip6tables carries NO source-port rules
+  and every outbound IPv6 packet dies on the default policy. Every rule is
+  verified after application, including a negative check that ip6tables has
+  no `--sport` rules.
+- **SPKI-pinned ingress (multi-pin)**: the exclave verifies the ingress
+  certificate's RFC 7469 SPKI pin is IN the grant's accepted-pin list
+  (`ingressSpkiPins`) after the TLS handshake; chain validation is off — the
+  pin IS the server identity. The ingress must not be TLS-terminated at a
+  load balancer. A pin mismatch is fatal (no retries). Because the grant
+  carries a LIST, the next pin can be staged before the certificate swap
+  (current + next), so rotation has no window in which a legitimately
+  presented certificate is rejected; both sides still read their TLS
+  material at startup, so each changing step is a (session-affecting)
+  restart — the exact runbook lives in `navigator/README.md`
+  ("SPKI pin rotation runbook", R4).
 - **Session caps**: configurable global (`MUZZLE_BROWSER_MAX_SESSIONS`,
-  default 16) and per-exclave (`..._PER_EXCLAVE`, default 4) limits; beyond
-  the cap, `browser.open` fails with `rate_limited`.
+  default 2) and per-exclave (`..._PER_EXCLAVE`, default 1 — one browser
+  session per exclave) limits; beyond the cap, `browser.open` fails with
+  `rate_limited`. The defaults are sized so they cannot OOM the compose
+  navigator `mem_limit: 6g`: worst-case budget 2 GB per Camoucat+Firefox
+  session x the global cap 2 + 2 GB runtime headroom (R3/R4 — the previous
+  16/4 defaults could OOM-kill the navigator and every session at once).
+  Operators raising the caps MUST raise `mem_limit` accordingly (~2 GB per
+  session + headroom).
 - **`markTerminated` best-effort close**: when a session is marked terminated,
   the Hub best-effort closes the navigator context so cookies do not outlive
   termination (the close also revokes the ingress pool).
@@ -301,7 +363,7 @@ tool. The token never appears in MCP responses, audit rows or logs.
   to the TLS port is rejected at the handshake layer. The Bearer token
   remains as a second auth factor.
 - **Container hardening** (P0-13): `shm_size: 1gb` (Firefox breaks with the
-  64m default), `mem_limit: 4g`, `pids_limit: 512` on the navigator service.
+  64m default), `mem_limit: 6g`, `pids_limit: 512` on the navigator service.
   The entrypoint drops all capabilities via setpriv
   (`--inh-caps=-all --bounding-set=-all --no-new-privs`).
 - **Read-only cache/fpgen mounts** (P0-2): the Camoucat cache and fpgen
@@ -310,7 +372,15 @@ tool. The token never appears in MCP responses, audit rows or logs.
   by uid 1000.
 - **Bounded timeouts** (P1-19): Camoucat launch (120s), aria snapshot (30s),
   screenshot (60s per attempt), navigate (30s), ingress HELLO (5s), OPEN
-  negotiation (10s), target dial (10s) all have bounded timeouts. Idle READY
+  negotiation (10s), target dial (10s), ingress dial + TLS handshake (10s,
+  R3 — previously declared but not applied) all have bounded timeouts. The
+  Hub's browser.open wait (`MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS`, default
+  150s) and the exclave client's browser.open op timeout (180s) are aligned
+  ABOVE the 120s launch timeout (R3): a shorter wait would abandon an open
+  the navigator still completes, orphaning a browser session — on any open
+  failure/timeout the Hub now best-effort closes the navigator session,
+  and the navigator cancels an in-flight open on close instead of
+  answering unknown_session. Idle READY
   connections and active streams are NEVER killed by a timer (TCP keepalive
   ~30 s handles dead peers). Maximum snapshot size is 1 MiB. `killAll` cancels
   in-flight opens. The control API enforces the 1 MiB body limit while
@@ -363,7 +433,9 @@ or external presence) fails as `human_required`.
 
 MCP agents call the same seven ops through tools in `clients/basic/src/tools/browser.ts`,
 registered in the exclave client's static tool catalog. Each tool wraps exactly
-one op over the same mTLS ops plane — there is no side channel to the navigator:
+one op over the same mTLS ops plane — no control traffic reaches the navigator
+outside the Hub's own control API (the only client->navigator traffic is the
+granted per-stream TLS egress data path dialed by the EgressManager):
 
 | Tool                  | Args                                     | Returns                          |
 | --------------------- | ---------------------------------------- | -------------------------------- |
@@ -401,6 +473,21 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
   answers `screenshot_too_large`. The client allows a 60 s deadline for the
   transfer. Tools opt into native content by returning `{ $mcpContent: [...] }`
   from `execute()`; all other tools keep their JSON text results unchanged.
+  **Exposure limitation (accepted risk, tracked separately)**: aria snapshots
+  redact form values, but a screenshot shows the page as rendered — an agent
+  can click a "Show password" toggle and then screenshot, revealing a filled
+  password visually. This is inherent to any screenshot capability; treat
+  `browser_screenshot` results as sensitive and scope the tool accordingly
+  (operational mitigation, not technical). Blocking logic is tracked in a
+  separate ticket (Anytype
+  `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`, "Navigator:
+  block screenshot disclosure of revealed passwords"); screenshot behavior is
+  unchanged until that ticket lands.
+- **Proxy-refusal mapping** (R3): a Firefox `NS_ERROR_PROXY_FORBIDDEN`
+  navigation failure (egress-allowlist denial at the per-session proxy) is
+  answered by the navigator with the structured code `not_allowed`, which the
+  Hub maps onto its own `not_allowed` op error instead of the generic
+  `navigator_error`.
 - **No tools exist** for cookies, storage, CDP, evaluate, network interception,
   `file://`, arbitrary selectors, or downloads — the action-only whitelist is
   the entire surface. `browser_fill_secret` returns field names only, never
@@ -466,6 +553,15 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
   are removed on close (verified).
 - Anti-detect/anonymity guarantees, Chromium backend, multi-navigator scheduling,
   MFA/CAPTCHA takeover, persistent storageState: explicitly out of scope.
+- **Snapshot redaction covers value-carrying roles only** (textbox, searchbox,
+  spinbutton, combobox, listbox, slider `: value` suffixes). Editable text
+  rendered under other roles — a contenteditable div renders as
+  `- generic [ref=eN]: text`, byte-identical in shape to static leaf text —
+  is NOT redacted by the string-level parser. Multiline values inside
+  value-carrying controls are covered (the pinned renderer escapes newlines
+  inline). Known limitation, tracked in a separate ticket (Anytype
+  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`, "Navigator:
+  snapshot redaction for multiline and contenteditable values").
 
 ## Follow-ups (explicitly NOT in this change)
 

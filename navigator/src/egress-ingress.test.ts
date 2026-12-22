@@ -442,3 +442,89 @@ function readLineRaw(sock: tls.TLSSocket, expected: string, timeoutMs = 3_000): 
     sock.on("data", onData);
   });
 }
+
+describe.skipIf(!hasOpenssl)("revoke cleanup and tombstones (R3)", () => {
+  /** Dial a dedicated ingress instance (not the shared ctx one). */
+  function dialTo(port: number): Promise<tls.TLSSocket> {
+    return new Promise((resolve, reject) => {
+      const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+      sock.once("secureConnect", () => resolve(sock));
+      sock.once("error", reject);
+    });
+  }
+
+  function makeIngress(revokedTombstoneMs: number): EgressIngress {
+    return new EgressIngress({
+      host: "127.0.0.1",
+      port: 0,
+      tlsKeyPath: join(ctx.dir, "ingress.key"),
+      tlsCertPath: join(ctx.dir, "ingress.crt"),
+      helloTimeoutMs: 2_000,
+      revokedTombstoneMs,
+    });
+  }
+
+  test("revoke removes the map entry; re-HELLO is still ERR revoked via the tombstone", async () => {
+    const ingress = makeIngress(60_000);
+    const port = await ingress.start();
+    try {
+      ingress.registerSession(sessionConfig({ sessionId: "bs_tomb" }));
+      expect(ingress.trackedSessionCount).toBe(1);
+      expect(ingress.revokeSession("bs_tomb", "test")).toBe(true);
+      // R3: the session entry (and its token material) is gone from the map.
+      expect(ingress.trackedSessionCount).toBe(0);
+      // The revoked token cannot be accepted: the tombstone answers ERR revoked.
+      const sock = await dialTo(port);
+      const linePromise = readLine(sock);
+      sock.write(helloLine({ sessionId: "bs_tomb" }));
+      expect(await linePromise).toBe("ERR revoked");
+      sock.destroy();
+      // Idempotent: revoking an already-removed session is a no-op.
+      expect(ingress.revokeSession("bs_tomb", "again")).toBe(false);
+    } finally {
+      await ingress.stop();
+    }
+  });
+
+  test("the tombstone expires and the id falls back to ERR wrong_session", async () => {
+    const ingress = makeIngress(60);
+    const port = await ingress.start();
+    try {
+      ingress.registerSession(sessionConfig({ sessionId: "bs_tomb2" }));
+      ingress.revokeSession("bs_tomb2", "test");
+      await new Promise((r) => setTimeout(r, 150));
+      // A new connection sweeps expired tombstones before the HELLO check.
+      const sock = await dialTo(port);
+      const linePromise = readLine(sock);
+      sock.write(helloLine({ sessionId: "bs_tomb2" }));
+      expect(await linePromise).toBe("ERR wrong_session");
+      sock.destroy();
+    } finally {
+      await ingress.stop();
+    }
+  });
+
+  test("re-registering a revoked id supersedes the tombstone", async () => {
+    const ingress = makeIngress(60_000);
+    const port = await ingress.start();
+    try {
+      ingress.registerSession(sessionConfig({ sessionId: "bs_rereg", token: "d".repeat(64) }));
+      ingress.revokeSession("bs_rereg", "test");
+      ingress.registerSession(sessionConfig({ sessionId: "bs_rereg", token: "e".repeat(64) }));
+      expect(ingress.trackedSessionCount).toBe(1);
+      // The NEW token authenticates; the revoked one does not.
+      const good = await dialTo(port);
+      const goodLine = readLine(good);
+      good.write(helloLine({ sessionId: "bs_rereg", token: "e".repeat(64) }));
+      expect(await goodLine).toBe("READY");
+      good.destroy();
+      const bad = await dialTo(port);
+      const badLine = readLine(bad);
+      bad.write(helloLine({ sessionId: "bs_rereg", token: "d".repeat(64) }));
+      expect(await badLine).toBe("ERR auth");
+      bad.destroy();
+    } finally {
+      await ingress.stop();
+    }
+  });
+});

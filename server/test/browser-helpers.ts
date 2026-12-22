@@ -18,6 +18,23 @@ export interface FakeNavigator {
   openBodies: Array<Record<string, unknown>>;
   closeCalls: string[];
   failHealth: boolean;
+  /**
+   * When set, POST /sessions waits on this promise before answering (the
+   * session is already registered in the fake). Tests use it to hold an
+   * open in flight while a teardown/timeout fires.
+   */
+  openGate: Promise<void> | null;
+  /**
+   * When set, the navigate route answers 500 {error: <code>} instead of
+   * succeeding (structured navigator error-code mapping tests).
+   */
+  failNavigateCode: string | null;
+  /**
+   * When set, the close route answers 500 without recording the call
+   * (fail-closed teardown tests: the local teardown must not depend on the
+   * navigator close succeeding).
+   */
+  failClose: boolean;
   /** Per-session live URL, set by navigate and returned by the url route. */
   sessionUrls: Map<string, string>;
   stop: () => Promise<void>;
@@ -28,7 +45,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
   const fillBodies: Array<Record<string, unknown>> = [];
   const openBodies: Array<Record<string, unknown>> = [];
   const closeCalls: string[] = [];
-  const state = { failHealth: false };
+  const state = {
+    failHealth: false,
+    openGate: null as Promise<void> | null,
+    failNavigateCode: null as string | null,
+    failClose: false,
+  };
   const sessions = new Set<string>();
   const sessionUrls = new Map<string, string>();
 
@@ -60,6 +82,10 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         const sid = String(b.sessionId);
         sessions.add(sid);
         sessionUrls.set(sid, "about:blank");
+        // R3 test seam: hold the open response while the session is already
+        // registered, so tests can fire a teardown/timeout mid-open.
+        const gate = state.openGate;
+        if (gate !== null) await gate;
         return Response.json({ ok: true, sessionId: b.sessionId }, { status: 201 });
       }
       const m =
@@ -73,6 +99,12 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         }
         switch (action) {
           case "navigate": {
+            if (state.failNavigateCode !== null) {
+              return Response.json(
+                { error: state.failNavigateCode, message: "navigation blocked by egress policy" },
+                { status: 500 },
+              );
+            }
             const targetUrl = (body as { url?: string })?.url ?? "";
             sessionUrls.set(sessionId, targetUrl);
             return Response.json({
@@ -104,10 +136,11 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
           case "screenshot":
             return Response.json({
               ok: true,
-              imageBase64: Buffer.from("fake-png").toString("base64"),
+              imageBase64: Buffer.from("fake-jpeg").toString("base64"),
               mimeType: "image/jpeg",
             });
           case "close":
+            if (state.failClose) return Response.json({ error: "down" }, { status: 500 });
             closeCalls.push(sessionId);
             sessions.delete(sessionId);
             sessionUrls.delete(sessionId);
@@ -131,6 +164,24 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
     },
     set failHealth(v: boolean) {
       state.failHealth = v;
+    },
+    get openGate() {
+      return state.openGate;
+    },
+    set openGate(v: Promise<void> | null) {
+      state.openGate = v;
+    },
+    get failNavigateCode() {
+      return state.failNavigateCode;
+    },
+    set failNavigateCode(v: string | null) {
+      state.failNavigateCode = v;
+    },
+    get failClose() {
+      return state.failClose;
+    },
+    set failClose(v: boolean) {
+      state.failClose = v;
     },
     stop: async () => {
       await server.stop(true);

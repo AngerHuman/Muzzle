@@ -133,3 +133,16 @@ jobs:
             MUZZLE_COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Navigator image (browser profile) — build verification only (R3).
+      # The navigator is deployed through the compose "browser" profile, not
+      # as a versioned GHCR artifact, so this builds but does not push.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: navigator/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: muzzle-navigator-ci:build-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

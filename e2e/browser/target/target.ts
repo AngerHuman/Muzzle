@@ -13,7 +13,8 @@
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
- * to prove the target observes the CONNECTOR source IP, never the navigator one.
+ * to prove the target observes the exclave agent's source IP (the egress data
+ * path exits from the exclave host), never the navigator's.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";

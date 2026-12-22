@@ -145,14 +145,39 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
       }
 
       void (async () => {
+        // R3: one settled race with an explicit timer. The timer is cleared
+        // on BOTH success and failure (the old Promise.race leaked it), and
+        // a stream that resolves AFTER the timeout fired is destroyed
+        // instead of leaking into the session's active streams.
         let stream: Duplex;
         try {
-          stream = await Promise.race([
-            opts.openStream(host, port),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error("open stream timed out")), openTimeoutMs),
-            ),
-          ]);
+          stream = await new Promise<Duplex>((resolve, reject) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              reject(new Error("open stream timed out"));
+            }, openTimeoutMs);
+            opts.openStream(host, port).then(
+              (opened) => {
+                if (settled) {
+                  // Late resolution after the timeout already answered 502:
+                  // destroy the stream so it cannot leak.
+                  opened.destroy();
+                  return;
+                }
+                settled = true;
+                clearTimeout(timer);
+                resolve(opened);
+              },
+              (err: unknown) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(err instanceof Error ? err : new Error(String(err)));
+              },
+            );
+          });
         } catch (err) {
           log({
             event: "egress.proxy.open_failed",

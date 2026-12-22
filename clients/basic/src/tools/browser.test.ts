@@ -84,7 +84,7 @@ class MockBrowserApi extends Api {
 
   async browserScreenshot(sessionId: string): Promise<BrowserScreenshotResult> {
     this.record("browserScreenshot", [sessionId]);
-    return { imageBase64: "aGVsbG8=", mimeType: "image/png" };
+    return { imageBase64: "aGVsbG8=", mimeType: "image/jpeg" };
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
@@ -427,7 +427,7 @@ describe("browser_screenshot", () => {
     expect(result.$mcpContent).toHaveLength(1);
     expect(result.$mcpContent[0]?.type).toBe("image");
     expect(result.$mcpContent[0]?.data).toBe("aGVsbG8=");
-    expect(result.$mcpContent[0]?.mimeType).toBe("image/png");
+    expect(result.$mcpContent[0]?.mimeType).toBe("image/jpeg");
     expect(api.calls).toEqual([{ method: "browserScreenshot", args: ["sess-1"] }]);
   });
 

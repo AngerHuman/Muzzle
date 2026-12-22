@@ -14,6 +14,10 @@
  * live page) are exercised by the compose e2e suite (e2e/browser.e2e.ts).
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EgressIngress } from "./egress-ingress";
 import {
   act,
   closeSession,
@@ -30,12 +34,15 @@ import {
   SCREENSHOT_TIMEOUT_MS,
   SNAPSHOT_TIMEOUT_MS,
   sessionCount,
+  setEgressIngress,
   snapshot,
   UnknownSessionError,
 } from "./sessions";
 
 // ---------------------------------------------------------------------------
-// redactSnapshotValues — real parser (PRIMARY defense, no known bypasses)
+// redactSnapshotValues — real parser (PRIMARY defense for value-carrying
+// roles; editable text under other roles is a known limitation, see the
+// navigator README "Limitations" and ticket bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4)
 // ---------------------------------------------------------------------------
 
 describe("redactSnapshotValues", () => {
@@ -356,5 +363,82 @@ describe("openSession without egress ingress", () => {
       }),
     ).rejects.toThrow("egress ingress not configured");
     expect(sessionCount()).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R3: closeSession cancels an in-flight open (orphan prevention)
+// ---------------------------------------------------------------------------
+
+const hasOpenssl = Bun.which("openssl") !== null;
+
+describe.skipIf(!hasOpenssl)("closeSession during an in-flight open (R3)", () => {
+  test("a close that arrives mid-open cancels the open before the browser launch", async () => {
+    // Real egress ingress on loopback with throwaway openssl certs. The open
+    // is cancelled in the same tick it starts (while the loopback proxy is
+    // still binding), so the pre-launch cancellation check fires and the
+    // Camoucat launch is never reached — deterministic, no browser involved.
+    const dir = mkdtempSync(join(tmpdir(), "muzzle-navigator-sessions-"));
+    const run = (args: string[]): void => {
+      const result = Bun.spawnSync({
+        cmd: ["openssl", ...args],
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (result.exitCode !== 0) {
+        throw new Error(`openssl ${args.join(" ")} failed: ${result.stderr.toString()}`);
+      }
+    };
+    run([
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      "ingress.key",
+      "-out",
+      "ingress.crt",
+      "-days",
+      "1",
+      "-nodes",
+      "-subj",
+      "/CN=localhost",
+    ]);
+    const ingress = new EgressIngress({
+      host: "127.0.0.1",
+      port: 0,
+      tlsKeyPath: join(dir, "ingress.key"),
+      tlsCertPath: join(dir, "ingress.crt"),
+    });
+    await ingress.start();
+    setEgressIngress(ingress);
+    try {
+      const input = {
+        sessionId: "bs_inflight_cancel",
+        exclaveId: "ex_1",
+        token: "a".repeat(64),
+        grantExpiresAt: Date.now() + 60_000,
+        hubBootId: "123e4567-e89b-42d3-a456-426614174000",
+        allowlist: ["example.com"],
+        allowedPorts: [443],
+      };
+      const openPromise = openSession(input);
+      // Same tick: the in-flight registration is already visible, so the
+      // close cancels the open instead of answering unknown_session.
+      await closeSession(input.sessionId);
+      await expect(openPromise).rejects.toThrow("session cancelled during open");
+      expect(sessionCount()).toBe(0);
+      // The ingress registration was torn down with the failed open.
+      expect(ingress.readyCount(input.sessionId)).toBe(0);
+    } finally {
+      setEgressIngress(null);
+      await ingress.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("closeSession still answers unknown_session when nothing is in flight", async () => {
+    await expect(closeSession("bs_never_opened")).rejects.toBeInstanceOf(UnknownSessionError);
   });
 });

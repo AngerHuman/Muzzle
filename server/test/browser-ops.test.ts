@@ -12,6 +12,8 @@ import path from "node:path";
 import type { EgressGrant } from "@muzzle/protocol/egress-policy";
 import { MESSAGE_TYPE } from "@muzzle/wire";
 import type { ServerConfig } from "../src/core/config";
+import { NavigatorError } from "../src/features/browser/navigator-client";
+import { asBrowserServiceError } from "../src/features/browser/service";
 import { insertBindingRow } from "../src/features/external/repository";
 import { insertSecretRow } from "../src/features/secrets/repository";
 import { validateSecretCreate } from "../src/features/secrets/validation";
@@ -34,7 +36,7 @@ const OPT_IN = ["poc-login"];
 const SECRET_PASSWORD = "s3cret-poc-password";
 const INGRESS_HOST = "navigator.test";
 const INGRESS_PORT = 9444;
-const INGRESS_SPKI_PIN = "sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw==";
+const INGRESS_SPKI_PINS = ["sha256/dGVzdC1pbmdyZXNzLXNwa2ktcGluLWZvci10ZXN0cw=="];
 
 interface BrowserStack {
   ctx: TestContext;
@@ -90,7 +92,7 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
     browserOptInSecrets: OPT_IN,
     browserEgressIngressHost: INGRESS_HOST,
     browserEgressIngressPort: INGRESS_PORT,
-    browserEgressIngressSpkiPin: INGRESS_SPKI_PIN,
+    browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
     browserSessionIdleMs: 600_000,
     browserHealthMs: 60_000,
     ...overrides,
@@ -217,7 +219,7 @@ async function openSession(stack: BrowserStack): Promise<OpenedSession> {
   expect(grant.hubBootId).toBe(stack.ctx.instance.browserService?.bootId ?? "");
   expect(grant.ingressHost).toBe(INGRESS_HOST);
   expect(grant.ingressPort).toBe(INGRESS_PORT);
-  expect(grant.ingressSpkiPin).toBe(INGRESS_SPKI_PIN);
+  expect(grant.ingressSpkiPins).toEqual(INGRESS_SPKI_PINS);
   expect(grant.allowlist).toEqual(ALLOWLIST);
   expect(grant.allowedPorts).toEqual([443]);
   // The navigator received the matching egress registration (same token,
@@ -291,7 +293,7 @@ describe("fail-closed defaults", () => {
         browserEnabled: true,
         browserAllowlist: ALLOWLIST,
         browserEgressIngressHost: INGRESS_HOST,
-        browserEgressIngressSpkiPin: INGRESS_SPKI_PIN,
+        browserEgressIngressSpkiPins: INGRESS_SPKI_PINS,
       }),
     ).rejects.toThrow(/MUZZLE_NAVIGATOR_URL/);
   });
@@ -338,7 +340,7 @@ describe("browser.open", () => {
   test("session caps: global and per-exclave limits fail closed with rate_limited", async () => {
     // Global cap of 1: the second open must be refused.
     const stack = await setupBrowserStack({ browserMaxSessions: 1 });
-    const first = await openSession(stack);
+    await openSession(stack);
     const second = await callOp(stack.conn, "browser.open", {});
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
@@ -349,7 +351,7 @@ describe("browser.open", () => {
       browserMaxSessions: 10,
       browserMaxSessionsPerExclave: 1,
     });
-    const first = await openSession(stack);
+    await openSession(stack);
     const second = await callOp(stack.conn, "browser.open", {});
     expect(second.type).toBe(MESSAGE_TYPE.ERROR);
     expect(second.code).toBe("rate_limited");
@@ -796,5 +798,279 @@ describe("browser.screenshot", () => {
     expect(res.type).toBe(MESSAGE_TYPE.RESULT);
     expect(res.result.mimeType).toBe("image/jpeg");
     expect(typeof res.result.imageBase64).toBe("string");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R3: in-flight open teardown, open-timeout rollback, error-code mapping
+// ---------------------------------------------------------------------------
+
+async function waitForCondition(
+  fn: () => boolean,
+  timeoutMs: number,
+  label: string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (fn()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+describe("in-flight open lifecycle (R3)", () => {
+  test("ending the Hub session mid-open cancels the open and closes the navigator session", async () => {
+    const stack = await setupBrowserStack();
+    // Hold the fake navigator's open response: the open stays in flight.
+    let release!: () => void;
+    stack.navigator.openGate = new Promise<void>((r) => {
+      release = r;
+    });
+    try {
+      const opId = opIdCounter++;
+      sendOp(stack.conn, opId, "browser.open", {});
+      await waitForCondition(() => stack.navigator.openBodies.length === 1, 5000, "open request");
+      const sessionId = (stack.navigator.openBodies[0] as Record<string, unknown>)
+        .sessionId as string;
+
+      // End the Hub tunnel session while browser.open is still in flight.
+      // The audit onTeardown must run teardownHubSession even though
+      // listSessions() is empty (the open has not registered yet).
+      stack.conn.close();
+      await stack.conn.closed.catch(() => {});
+      release();
+
+      // The cancelled open best-effort closes the navigator session, so no
+      // orphan browser context outlives the Hub session.
+      await waitForCondition(
+        () => stack.navigator.closeCalls.includes(sessionId),
+        5000,
+        "navigator close of the cancelled open",
+      );
+      expect(stack.ctx.instance.browserService?.listSessions() ?? []).toHaveLength(0);
+    } finally {
+      stack.navigator.openGate = null;
+      release();
+    }
+  });
+
+  test("a Hub-side open timeout best-effort closes the navigator session (no orphan)", async () => {
+    // Hub open wait (300ms) shorter than the held navigator open: the Hub
+    // times out, and the rollback must close the navigator session even
+    // though the navigator may still complete the launch later.
+    const stack = await setupBrowserStack({ browserOpenReadyTimeoutMs: 300 });
+    let release!: () => void;
+    stack.navigator.openGate = new Promise<void>((r) => {
+      release = r;
+    });
+    try {
+      const res = await callOp(stack.conn, "browser.open", {});
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      await waitForCondition(() => stack.navigator.openBodies.length === 1, 5000, "open request");
+      const sessionId = (stack.navigator.openBodies[0] as Record<string, unknown>)
+        .sessionId as string;
+      await waitForCondition(
+        () => stack.navigator.closeCalls.includes(sessionId),
+        5000,
+        "best-effort close after open timeout",
+      );
+      expect(stack.ctx.instance.browserService?.listSessions() ?? []).toHaveLength(0);
+    } finally {
+      stack.navigator.openGate = null;
+      release();
+    }
+  });
+});
+
+describe("navigator error-code mapping (R3)", () => {
+  test("a navigator not_allowed answer maps to the structured not_allowed op error", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failNavigateCode = "not_allowed";
+    try {
+      const res = await callOp(stack.conn, "browser.navigate", {
+        sessionId: opened.sessionId,
+        url: "https://login.test/",
+      });
+      expect(res.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(res.code).toBe("not_allowed");
+    } finally {
+      stack.navigator.failNavigateCode = null;
+    }
+  });
+
+  test("asBrowserServiceError maps structured codes and defaults to navigator_error", () => {
+    const notAllowed = asBrowserServiceError(
+      new NavigatorError("navigation blocked by egress policy", 500, "not_allowed"),
+    );
+    expect(notAllowed.code).toBe("not_allowed");
+    const unknown = asBrowserServiceError(new NavigatorError("boom", 500, "some_code"));
+    expect(unknown.code).toBe("navigator_error");
+    const unknownSession = asBrowserServiceError(
+      new NavigatorError("unknown session", 404, "unknown_session"),
+    );
+    expect(unknownSession.code).toBe("session_not_found");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R4: forced termination on browser-relevant policy/credential changes
+// ---------------------------------------------------------------------------
+
+/** browser.open on an arbitrary connection; returns just the sessionId. */
+async function openSessionRaw(conn: TcpConnection): Promise<string> {
+  const res = await callOp(conn, "browser.open", {});
+  expect(res.type).toBe(MESSAGE_TYPE.RESULT);
+  return res.result.sessionId as string;
+}
+
+/** Reads the id of a secret row straight from the test DB. */
+function secretId(stack: BrowserStack, key: string): string {
+  const row = stack.ctx.instance.db.query("SELECT id FROM secrets WHERE key = ?").get(key) as {
+    id: string;
+  };
+  return row.id;
+}
+
+describe("forced termination on policy/credential changes (R4)", () => {
+  test("a secret policy update via REST force-terminates all browser sessions (global scope)", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    const opened = await openSession(stack);
+
+    const response = await stack.ctx.api(`/api/secrets/${secretId(stack, "poc-login")}`, {
+      method: "PATCH",
+      body: JSON.stringify({ allowedDomains: ["login.test"] }),
+    });
+    expect(response.status).toBe(200);
+
+    // The route awaited the termination inside the request path and the
+    // tunnel is still up — only the policy hook can have closed the session.
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
+    expect(stack.ctx.instance.browserService?.listSessions() ?? []).toHaveLength(0);
+    const after = await callOp(stack.conn, "browser.snapshot", { sessionId: opened.sessionId });
+    expect(after.type).toBe(MESSAGE_TYPE.ERROR);
+    expect(after.code).toBe("session_not_found");
+  });
+
+  test("a global policy change cancels an in-flight open (no orphan session)", async () => {
+    const stack = await setupBrowserStack();
+    await createLoginSecret(stack, "poc-login");
+    let release!: () => void;
+    stack.navigator.openGate = new Promise<void>((r) => {
+      release = r;
+    });
+    try {
+      const opId = opIdCounter++;
+      sendOp(stack.conn, opId, "browser.open", {});
+      await waitForCondition(() => stack.navigator.openBodies.length === 1, 5000, "open request");
+      const sessionId = (stack.navigator.openBodies[0] as Record<string, unknown>)
+        .sessionId as string;
+
+      // Global policy change while the open is in flight; the tunnel stays up.
+      const response = await stack.ctx.api(`/api/secrets/${secretId(stack, "poc-login")}`, {
+        method: "PATCH",
+        body: JSON.stringify({ allowedDomains: ["login.test"] }),
+      });
+      expect(response.status).toBe(200);
+      release();
+
+      // The cancelled open answers session_terminated and best-effort closes
+      // the navigator session, so no orphan browser context outlives it.
+      const frame = (await opResponse(stack.conn, opId, 8000)) as Record<string, unknown>;
+      expect(frame.type).toBe(MESSAGE_TYPE.ERROR);
+      expect(frame.code).toBe("session_terminated");
+      await waitForCondition(
+        () => stack.navigator.closeCalls.includes(sessionId),
+        5000,
+        "navigator close of the cancelled open",
+      );
+      expect(stack.ctx.instance.browserService?.listSessions() ?? []).toHaveLength(0);
+    } finally {
+      stack.navigator.openGate = null;
+      release();
+    }
+  });
+
+  test("termination is scoped per exclave; a global change closes the rest", async () => {
+    const stack = await setupBrowserStack();
+    const openedA = await openSession(stack);
+    const built2 = await stack.ctx.buildMockExclave();
+    const { connection: conn2 } = await openExclave(stack.ctx, built2.credentials);
+    try {
+      const sessionB = await openSessionRaw(conn2);
+      const service = stack.ctx.instance.browserService;
+      if (!service) throw new Error("browser service missing");
+
+      // Exclave-scoped termination for B closes only B's session.
+      const closed = await service.terminateForPolicyChange(
+        { exclaveId: built2.credentials.exclaveId },
+        "test scope",
+      );
+      expect(closed).toBe(1);
+      expect(stack.navigator.closeCalls).toContain(sessionB);
+      expect(stack.navigator.closeCalls).not.toContain(openedA.sessionId);
+      expect(service.listSessions().map((s) => s.sessionId)).toEqual([openedA.sessionId]);
+
+      // A's session still works.
+      const snap = await callOp(stack.conn, "browser.snapshot", { sessionId: openedA.sessionId });
+      expect(snap.type).toBe(MESSAGE_TYPE.RESULT);
+
+      // Global scope closes the remaining session.
+      const closedAll = await service.terminateForPolicyChange({}, "test global");
+      expect(closedAll).toBe(1);
+      expect(service.listSessions()).toHaveLength(0);
+    } finally {
+      conn2.close();
+      await conn2.closed.catch(() => {});
+    }
+  });
+
+  test("revoking an exclave via REST force-terminates its browser sessions", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+
+    const response = await stack.ctx.api(`/api/exclaves/${stack.creds.exclaveId}/revoke`, {
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+    expect(stack.navigator.closeCalls).toContain(opened.sessionId);
+    expect(stack.ctx.instance.browserService?.listSessions() ?? []).toHaveLength(0);
+  });
+
+  test("revoking a DIFFERENT exclave leaves this exclave's session running", async () => {
+    const stack = await setupBrowserStack();
+    const openedA = await openSession(stack);
+    const built2 = await stack.ctx.buildMockExclave();
+    const { connection: conn2 } = await openExclave(stack.ctx, built2.credentials);
+    try {
+      await openSessionRaw(conn2);
+      const response = await stack.ctx.api(`/api/exclaves/${built2.credentials.exclaveId}/revoke`, {
+        method: "POST",
+      });
+      expect(response.status).toBe(200);
+      // The revoke is exclave-scoped: A's session survives and still works.
+      expect(stack.navigator.closeCalls).not.toContain(openedA.sessionId);
+      const snap = await callOp(stack.conn, "browser.snapshot", { sessionId: openedA.sessionId });
+      expect(snap.type).toBe(MESSAGE_TYPE.RESULT);
+    } finally {
+      conn2.close();
+      await conn2.closed.catch(() => {});
+    }
+  });
+
+  test("termination is fail-closed when the navigator close fails", async () => {
+    const stack = await setupBrowserStack();
+    const opened = await openSession(stack);
+    stack.navigator.failClose = true;
+    const service = stack.ctx.instance.browserService;
+    if (!service) throw new Error("browser service missing");
+
+    // Must not throw; the local registry entry is always torn down even
+    // though the navigator close failed (no closeCall recorded).
+    const closed = await service.terminateForPolicyChange({}, "test navigator down");
+    expect(closed).toBe(1);
+    expect(service.listSessions()).toHaveLength(0);
+    expect(stack.navigator.closeCalls).not.toContain(opened.sessionId);
   });
 });

@@ -131,22 +131,47 @@ export interface ServerConfig {
   /** Port of the navigator egress ingress. Default 9444. */
   browserEgressIngressPort: number;
   /**
-   * RFC 7469 SPKI pin (`sha256/<base64>`) of the navigator ingress TLS
-   * certificate. Delivered in the grant; the exclave pins it (the ingress
-   * must not be TLS-terminated at a load balancer). Required when enabled.
+   * Accepted RFC 7469 SPKI pins (`sha256/<base64>`) of the navigator ingress
+   * TLS certificate — a list so rotation is zero-downtime (current+next pins
+   * during the swap; see the rotation runbook in navigator/README.md).
+   * Delivered in the grant; the exclave accepts a handshake when the
+   * presented pin is any entry (the ingress must not be TLS-terminated at a
+   * load balancer). Required (non-empty) when the feature is enabled.
+   *
+   * Env: `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS` (comma-separated list).
+   * Backwards-compatible alias: the singular
+   * `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN` (single pin) is still accepted
+   * when the plural var is unset.
    */
-  browserEgressIngressSpkiPin?: string;
+  browserEgressIngressSpkiPins: string[];
   /** Lifetime of a browser egress grant (MVP ~1h; active revoke on close). */
   browserGrantTtlMs: number;
-  /** Deadline the Hub allows for the navigator openSession call at browser.open. */
+  /**
+   * Deadline the Hub allows for the navigator openSession call at
+   * browser.open. MUST exceed the navigator's browser launch timeout
+   * (120 s) plus context setup — a shorter Hub wait abandons an open the
+   * navigator still completes (orphan session). Default 150 s.
+   */
   browserOpenReadyTimeoutMs: number;
   /** Idle browser sessions are closed after this many milliseconds. */
   browserSessionIdleMs: number;
   /** Navigator health-check interval; failures mark the navigator's sessions terminated. */
   browserHealthMs: number;
-  /** Global cap on concurrent browser sessions across all exclaves. */
+  /**
+   * Global cap on concurrent browser sessions across all exclaves. Default 2:
+   * sized to fit the compose navigator mem_limit (6 g) at the documented
+   * worst-case budget of 2 GB per Camoucat+Firefox session plus 2 GB runtime
+   * headroom. Operators raising this cap MUST raise the navigator mem_limit
+   * accordingly (~2 GB per session + headroom) or the container OOM-kills
+   * every session.
+   */
   browserMaxSessions: number;
-  /** Per-exclave cap on concurrent browser sessions. */
+  /**
+   * Per-exclave cap on concurrent browser sessions. Default 1: one browser
+   * session per exclave. Hub policy or credential updates for an exclave
+   * force-terminate its active session (see terminateForPolicyChange), so a
+   * single session per exclave keeps the invalidation surface minimal.
+   */
   browserMaxSessionsPerExclave: number;
   /**
    * POC-only: pass ignoreHTTPSErrors to navigator contexts (self-signed test
@@ -411,6 +436,18 @@ function csvEnv(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Accepted ingress SPKI pins (R4): the plural env var takes a comma-separated
+ * list; the singular var is a backwards-compatible single-pin alias used only
+ * when the plural is unset. Format validation (sha256/ prefix) happens at
+ * startup in app.ts, which fails loudly on malformed pins.
+ */
+function spkiPinsEnv(plural: string | undefined, singular: string | undefined): string[] {
+  if (plural !== undefined && plural.trim() !== "") return csvEnv(plural);
+  const single = trimmedEnv(singular);
+  return single === undefined ? [] : [single];
+}
+
 // --- documented domain exceptions (AGENTS.md): not DTO shapes ----------------
 // boolEnv is a truthy-set parser, renamedEnv is a deprecation fallback chain,
 // resolvePassword is credential resolution with side conditions, and the CORS
@@ -597,22 +634,30 @@ export function loadConfig(
     browserEgressIngressPort:
       overrides.browserEgressIngressPort ??
       positiveInt(env.MUZZLE_BROWSER_EGRESS_INGRESS_PORT, 9444),
-    browserEgressIngressSpkiPin:
-      overrides.browserEgressIngressSpkiPin ??
-      trimmedEnv(env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN),
+    browserEgressIngressSpkiPins:
+      overrides.browserEgressIngressSpkiPins ??
+      // R4: accepted-pin list for zero-downtime ingress cert rotation. The
+      // plural var takes a comma-separated list; the singular var is kept as
+      // a backwards-compatible single-pin alias when the plural is unset.
+      spkiPinsEnv(
+        env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS,
+        env.MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN,
+      ),
     browserGrantTtlMs:
       overrides.browserGrantTtlMs ?? positiveInt(env.MUZZLE_BROWSER_GRANT_TTL_MS, 3_600_000),
     browserOpenReadyTimeoutMs:
       overrides.browserOpenReadyTimeoutMs ??
-      positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 30_000),
+      // R3: must stay above the navigator launch timeout (120 s) + setup —
+      // see the field doc. 150 s default.
+      positiveInt(env.MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS, 150_000),
     browserSessionIdleMs:
       overrides.browserSessionIdleMs ?? positiveInt(env.MUZZLE_BROWSER_SESSION_IDLE_MS, 600_000),
     browserHealthMs: overrides.browserHealthMs ?? positiveInt(env.MUZZLE_BROWSER_HEALTH_MS, 15_000),
     browserMaxSessions:
-      overrides.browserMaxSessions ?? positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, 16),
+      overrides.browserMaxSessions ?? positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS, 2),
     browserMaxSessionsPerExclave:
       overrides.browserMaxSessionsPerExclave ??
-      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 4),
+      positiveInt(env.MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE, 1),
     browserIgnoreHTTPSErrors:
       overrides.browserIgnoreHTTPSErrors ?? boolEnv(env.MUZZLE_BROWSER_IGNORE_HTTPS_ERRORS),
   };

@@ -9,10 +9,11 @@
  * (:9444) with the grant; the Hub never proxies browser traffic.
  *
  * Fail-closed lifecycle: idle TTL, navigator-health loss, Hub session
- * teardown and explicit close all destroy the navigator context (which
- * revokes the ingress session and its READY pool navigator-side) together.
- * A Hub restart mints a new hubBootId, invalidating every outstanding grant
- * at the next HELLO.
+ * teardown, explicit close and forced termination on browser-relevant
+ * policy/credential changes (terminateForPolicyChange) all destroy the
+ * navigator context (which revokes the ingress session and its READY pool
+ * navigator-side) together. A Hub restart mints a new hubBootId, invalidating
+ * every outstanding grant at the next HELLO.
  *
  * Lifecycle events go to a structured, redacted JSON log (never secret or
  * cookie values, never grant tokens); op-driven events additionally land in
@@ -107,7 +108,7 @@ export class BrowserService {
     }
     if (c.browserAllowlist.length === 0) return { ok: false, reason: "allowlist_empty" };
     if (!c.browserEgressIngressHost) return { ok: false, reason: "egress_ingress_host_missing" };
-    if (!c.browserEgressIngressSpkiPin) {
+    if (c.browserEgressIngressSpkiPins.length === 0) {
       return { ok: false, reason: "egress_ingress_spki_pin_missing" };
     }
     // P1-20 fail-closed: the control channel carries secret values
@@ -232,6 +233,14 @@ export class BrowserService {
       }
     };
 
+    // R3: set once the navigator openSession call has been attempted. On ANY
+    // subsequent failure (including a Hub-side timeout of the open wait) the
+    // navigator may still complete the launch and register an orphan session,
+    // so the catch below best-effort closes the navigator session — the
+    // navigator cancels an in-flight open on close instead of answering
+    // unknown_session.
+    let navigatorOpenAttempted = false;
+
     try {
       // Per-session 256-bit egress token (CSPRNG hex). Never logged, never in
       // MCP responses or audit rows — it travels only inside this grant and
@@ -255,11 +264,14 @@ export class BrowserService {
         hubBootId: this.hubBootId,
         ingressHost: c.browserEgressIngressHost as string,
         ingressPort: c.browserEgressIngressPort,
-        ingressSpkiPin: c.browserEgressIngressSpkiPin as string,
+        // R4: accepted-pin list (current+next during rotation); the exclave
+        // accepts the handshake when the presented pin is any entry.
+        ingressSpkiPins: [...c.browserEgressIngressSpkiPins],
         allowlist: [...c.browserAllowlist],
         allowedPorts: [...EGRESS_ALLOWED_PORTS],
       };
       try {
+        navigatorOpenAttempted = true;
         await this.deps.navigator.openSession(
           {
             sessionId,
@@ -275,8 +287,9 @@ export class BrowserService {
           c.browserOpenReadyTimeoutMs,
         );
       } catch (error) {
-        // Navigator refused: no local state was registered yet, so there is
-        // nothing to roll back beyond the reservation released below.
+        // Navigator refused or the Hub-side wait timed out: no local state
+        // was registered yet. The navigator side may still complete a late
+        // launch — the outer catch best-effort closes the navigator session.
         this.log({
           ts: new Date().toISOString(),
           event: "session.open_failed",
@@ -295,8 +308,13 @@ export class BrowserService {
       this.emit("session.open", session);
       return { session, grant };
     } catch (error) {
-      // R2: if cancelled mid-open, clean up any navigator state created.
-      if (inFlight.cancelled) {
+      // R3: on ANY failure after the navigator open was attempted (timeout,
+      // refusal, cancellation), best-effort close the navigator session so a
+      // late-completing launch cannot register an orphan browser/proxy/ingress
+      // session. The navigator cancels an in-flight open on close; a close for
+      // a session that never registered answers unknown_session and is
+      // absorbed here. Best-effort: the local rollback always happens.
+      if (navigatorOpenAttempted) {
         void this.deps.navigator.closeSession(sessionId).catch(() => {});
       }
       releaseReservation();
@@ -326,6 +344,41 @@ export class BrowserService {
     }
     this.emit("session.close", session, { reason });
     return true;
+  }
+
+  /**
+   * R4: forced termination on browser-relevant policy or credential changes.
+   * Closes every session in scope (ALL sessions when scope.exclaveId is
+   * absent) and cancels in-flight opens in scope, so no browser session kept
+   * running under stale policy or credentials after the change landed.
+   * Fail-closed: close() always tears down the local registry entry; the
+   * navigator close is best-effort. Returns the number of sessions closed.
+   */
+  async terminateForPolicyChange(scope: { exclaveId?: string }, reason: string): Promise<number> {
+    const inScope = (exclaveId: string): boolean =>
+      scope.exclaveId === undefined || exclaveId === scope.exclaveId;
+    // Cancel in-flight opens in scope first — an open that is mid-await when
+    // the policy changes must not register a session under the stale policy.
+    for (const [sessionId, inFlight] of [...this.inFlightOpens.entries()]) {
+      if (inScope(inFlight.exclaveId)) {
+        inFlight.cancelled = true;
+        this.log({
+          ts: new Date().toISOString(),
+          event: "session.open_cancelled",
+          sessionId,
+          exclaveId: inFlight.exclaveId,
+          hubSessionId: inFlight.hubSessionId,
+          reason,
+        });
+      }
+    }
+    let closed = 0;
+    for (const session of [...this.sessions.values()]) {
+      if (inScope(session.exclaveId) && (await this.close(session.sessionId, reason))) {
+        closed++;
+      }
+    }
+    return closed;
   }
 
   /** Destroys every session bound to one Hub tunnel session (close/evict/shutdown). */
@@ -472,6 +525,15 @@ export function asBrowserServiceError(error: unknown): BrowserServiceError {
   if (error instanceof NavigatorError) {
     if (error.code === "unknown_session") {
       return new BrowserServiceError("session_not_found", "Browser session not found.");
+    }
+    // R3: structured code mapping — the navigator answers not_allowed for an
+    // egress-policy-blocked navigation (Firefox NS_ERROR_PROXY_FORBIDDEN), so
+    // the agent gets the policy error instead of a generic navigator_error.
+    if (error.code === "not_allowed") {
+      return new BrowserServiceError(
+        "not_allowed",
+        "Target is not allowed by the browser egress policy.",
+      );
     }
     return new BrowserServiceError("navigator_error", "Navigator request failed.");
   }

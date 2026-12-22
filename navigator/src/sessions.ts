@@ -233,6 +233,15 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         log: (fields) => logLine({ ...fields, sessionId: input.sessionId }),
       });
 
+      // R3: cancellation check BEFORE the (up to 120s) launch — a close that
+      // arrived while the proxy was starting (the Hub best-effort closes on
+      // any open failure/timeout) tears down here instead of launching a
+      // browser that could only be torn down afterwards.
+      if (inFlight.cancelled) {
+        tearDownEgress();
+        throw new NavigatorError("session cancelled during open");
+      }
+
       // geoip is explicitly false: auto-geoip would CONNECT to ip-echo services
       // through the proxy and fail on the egress allowlist.
       // P1-19: bounded launch timeout — a wedged Camoucat launch must not
@@ -260,12 +269,13 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       throw new NavigatorError("browser launch failed");
     }
 
-    // P1-19: check cancellation after the launch completes. If killAll fired
-    // during the (up to 120s) launch, tear down instead of registering.
+    // P1-19: check cancellation after the launch completes. If killAll (or a
+    // Hub-driven close) fired during the (up to 120s) launch, tear down
+    // instead of registering.
     if (inFlight.cancelled) {
       tearDownEgress();
       await browser.close().catch(() => {});
-      throw new NavigatorError("session cancelled by killAll");
+      throw new NavigatorError("session cancelled during open");
     }
 
     try {
@@ -278,7 +288,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         tearDownEgress();
         await context.close().catch(() => {});
         await browser.close().catch(() => {});
-        throw new NavigatorError("session cancelled by killAll");
+        throw new NavigatorError("session cancelled during open");
       }
       sessions.set(input.sessionId, { browser, context, page, proxy: proxy as ConnectProxyHandle });
       proxy = null; // ownership moved into the session record
@@ -311,7 +321,9 @@ export async function navigate(sessionId: string, url: string): Promise<Navigate
     await page.goto(url, { timeout: NAVIGATE_TIMEOUT_MS });
   } catch (err) {
     if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-      throw new NavigatorError("navigation blocked by egress policy");
+      // Structured code (R3): the Hub maps "not_allowed" onto its own
+      // not_allowed error instead of the generic navigator_error.
+      throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
     }
     throw new NavigatorError("navigation failed");
   }
@@ -748,9 +760,9 @@ export interface ScreenshotResult {
 /**
  * Screenshot with adaptive JPEG compression: starts at quality 80 and steps
  * down (then downscales) until the base64 result fits the ops frame budget.
- * PNG screenshots of real pages routinely exceed the 128 KiB wire cap; JPEG
- * at moderate quality is 5-10x smaller and visually adequate for agent
- * consumption. Returns the smallest attempt that fits, or throws if even the
+ * Uncompressed screenshots of real pages routinely exceed the 128 KiB wire
+ * cap; JPEG at moderate quality is 5-10x smaller and visually adequate for
+ * agent consumption (screenshots are always served as image/jpeg). Returns the smallest attempt that fits, or throws if even the
  * lowest quality cannot fit (the Hub maps this to screenshot_too_large).
  */
 export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
@@ -805,7 +817,20 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
 
 export async function closeSession(sessionId: string): Promise<void> {
   const session = sessions.get(sessionId);
-  if (session === undefined) throw new UnknownSessionError();
+  if (session === undefined) {
+    // R3: a close that arrives while the open is still in flight (the Hub
+    // best-effort closes on any open failure/timeout) CANCELS the in-flight
+    // open instead of failing — the open checks its cancellation token
+    // after every await and tears down instead of registering an orphan
+    // session, proxy or ingress registration.
+    const inFlight = inFlightOpens.get(sessionId);
+    if (inFlight !== undefined) {
+      inFlight.cancelled = true;
+      logLine({ event: "session.open_cancelled", sessionId });
+      return;
+    }
+    throw new UnknownSessionError();
+  }
   sessions.delete(sessionId);
   // Egress teardown first: stop the loopback proxy and revoke the ingress
   // session (kills its READY pool and active streams) so no tunnel outlives
@@ -830,7 +855,7 @@ export async function killAll(): Promise<void> {
     await closeSession(sessionId).catch(() => {});
   }
   // Wait for in-flight opens to settle. Cancelled opens reject with
-  // NavigatorError("session cancelled by killAll") after tearing down;
+  // NavigatorError("session cancelled during open") after tearing down;
   // allSettled absorbs those rejections.
   await Promise.allSettled([...inFlightOpens.values()].map((f) => f.promise));
 }

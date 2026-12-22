@@ -88,6 +88,15 @@ const UPDATE_FETCH_TIMEOUT_MS = 30_000;
  */
 const BROWSER_OP_TIMEOUT_MS = 35_000;
 
+/**
+ * Deadline for browser.open specifically (R3): the Hub allows the navigator
+ * openSession call up to MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS (default 150 s,
+ * itself aligned above the navigator's 120 s launch timeout), so the client
+ * wait must exceed it — a shorter client timeout would abandon an open the
+ * Hub still completes.
+ */
+const BROWSER_OPEN_OP_TIMEOUT_MS = 180_000;
+
 /** Deadline for a screenshot: the image can approach the ops frame budget. */
 const BROWSER_SCREENSHOT_TIMEOUT_MS = 60_000;
 
@@ -212,8 +221,13 @@ export class TcpApi extends Api implements UpdateTransport {
   // --- browser (navigator) ops ---------------------------------------------------
 
   async browserOpen(): Promise<BrowserOpenResult> {
-    // Browser launch can take many seconds on the navigator side.
-    const result = await this.request("browser.open", {}, { timeoutMs: BROWSER_OP_TIMEOUT_MS });
+    // Browser launch can take many seconds on the navigator side; the open
+    // wait is aligned above the Hub's open timeout (R3).
+    const result = await this.request(
+      "browser.open",
+      {},
+      { timeoutMs: BROWSER_OPEN_OP_TIMEOUT_MS },
+    );
     const { sessionId, grant } = readBrowserOpenResult(result);
 
     // The grant arrives ONLY inside this internal op result — never in MCP
@@ -667,8 +681,11 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
     !Number.isInteger(grant.ingressPort) ||
     grant.ingressPort < 1 ||
     grant.ingressPort > 65535 ||
-    typeof grant.ingressSpkiPin !== "string" ||
-    !grant.ingressSpkiPin.startsWith("sha256/") ||
+    !Array.isArray(grant.ingressSpkiPins) ||
+    grant.ingressSpkiPins.length === 0 ||
+    !grant.ingressSpkiPins.every(
+      (p) => typeof p === "string" && p.startsWith("sha256/") && p.length > "sha256/".length,
+    ) ||
     !Array.isArray(grant.allowlist) ||
     !grant.allowlist.every((h) => typeof h === "string") ||
     !Array.isArray(grant.allowedPorts) ||
@@ -686,7 +703,7 @@ function readBrowserOpenResult(result: Record<string, unknown>): {
       hubBootId: grant.hubBootId,
       ingressHost: grant.ingressHost,
       ingressPort: grant.ingressPort,
-      ingressSpkiPin: grant.ingressSpkiPin,
+      ingressSpkiPins: [...grant.ingressSpkiPins],
       allowlist: [...grant.allowlist],
       allowedPorts: [...grant.allowedPorts],
     },

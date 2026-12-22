@@ -23,6 +23,15 @@ export interface ExternalRouteDeps {
   registry: ProviderRegistry;
   /** Injected by the composition root; the feature never imports the owner. */
   sources: SourceDirectory;
+  /**
+   * R4: called after a browser-relevant credential change (unbinding an
+   * external secret removes the value browser.fill_secret would resolve).
+   * Bindings are global, so the scope is global ({}); the composition root
+   * force-terminates affected browser sessions. Deliberately NOT wired to
+   * /api/sources/:id/sync: fill_secret re-resolves the live value at fill
+   * time and fails closed (secret_pending) while an import is stale.
+   */
+  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
 }
 
 export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps): void {
@@ -61,6 +70,7 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
       const secretId = decodeParam(ctx.params.id);
       const result = unbindSecret(deps.db, secretId);
       deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
+      await deps.onBrowserPolicyChanged?.({}, "external secret unbound");
       return json({ secretId: result.secretId });
     },
   });
@@ -71,6 +81,7 @@ export function registerExternalRoutes(router: Router, deps: ExternalRouteDeps):
       const secretId = decodeParam(ctx.params.secretId);
       const result = unbindSecret(deps.db, secretId);
       deps.events.broadcast({ type: "secret.deleted", secret: result.secret });
+      await deps.onBrowserPolicyChanged?.({}, "external secret unbound");
       return json({ secretId: result.secretId });
     },
   });

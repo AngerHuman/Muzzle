@@ -26,6 +26,13 @@ export interface SecretRouteDeps {
   events: SecretEvents;
   /** Optional provenance enricher injected by composition root (vault read-model). */
   enrichRecords?: (ids: string[]) => Map<string, Record<string, unknown>>;
+  /**
+   * R4: called after a browser-relevant credential/policy change (secret
+   * create/update/delete — fill_secret resolves live secret values and
+   * allowed_domains policy). Secrets are global, so the scope is global
+   * ({}); the composition root force-terminates affected browser sessions.
+   */
+  onBrowserPolicyChanged?: (scope: { exclaveId?: string }, reason: string) => void | Promise<void>;
 }
 
 export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): void {
@@ -47,6 +54,7 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       const input = validateSecretCreate(await readJsonObject(req));
       const record = createSecret(deps.db, input);
       deps.events.broadcast({ type: "secret.created", secret: record });
+      await deps.onBrowserPolicyChanged?.({}, "secret created");
       return json(record, 201);
     },
   });
@@ -78,12 +86,14 @@ export function registerSecretRoutes(router: Router, deps: SecretRouteDeps): voi
       const extra = deps.enrichRecords?.([record.id]).get(record.id);
       const enriched = extra ? { ...record, ...extra } : record;
       deps.events.broadcast({ type: "secret.updated", secret: enriched });
+      await deps.onBrowserPolicyChanged?.({}, "secret updated");
       return json(enriched);
     },
     DELETE: async (req, ctx) => {
       await requireAdmin(req, deps.auth, ctx.ip);
       const record = deleteSecret(deps.db, decodeParam(ctx.params.id));
       deps.events.broadcast({ type: "secret.deleted", secret: record });
+      await deps.onBrowserPolicyChanged?.({}, "secret deleted");
       return empty(204);
     },
   });

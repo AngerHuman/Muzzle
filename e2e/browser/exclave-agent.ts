@@ -25,7 +25,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { EgressGrant } from "@muzzle/protocol/egress-policy";
-import { IsArrayOf, IsInt, IsString, Matches, Max, Min, Validator } from "@muzzle/validator";
+import {
+  ArrayMinSize,
+  Custom,
+  IsArrayOf,
+  IsInt,
+  IsString,
+  Matches,
+  Max,
+  Min,
+  Validator,
+} from "@muzzle/validator";
 import { EgressManager, egressOptionsFromEnv } from "../../clients/basic/src/egress/manager";
 
 const STATE_DIR = process.env.BROWSER_E2E_STATE_DIR ?? "/state";
@@ -61,9 +71,17 @@ class GrantFileDto extends Validator {
   @IsInt()
   ingressPort!: number;
 
-  @Matches(/^sha256\//)
-  @IsString()
-  ingressSpkiPin!: string;
+  // R4: accepted-pin list (current+next during rotation); the manager
+  // accepts the handshake when the presented pin is any entry.
+  @Custom((value: unknown) =>
+    Array.isArray(value) &&
+    value.every((p) => typeof p === "string" && /^sha256\/[A-Za-z0-9+/]+={0,2}$/.test(p))
+      ? true
+      : "ingressSpkiPins must be a list of sha256/<base64> pins",
+  )
+  @ArrayMinSize(1)
+  @IsArrayOf("string")
+  ingressSpkiPins!: string[];
 
   @IsArrayOf("string")
   allowlist!: string[];

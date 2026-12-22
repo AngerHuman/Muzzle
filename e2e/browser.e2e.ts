@@ -50,7 +50,7 @@ import {
   HUB,
   HUB_PORT,
   hubToNavigatorHealthStatus,
-  ingressSpkiPin,
+  ingressSpkiPins,
   navigatorHealthStatus,
   navigatorProxyPort,
   prepFpgenModel,
@@ -115,7 +115,8 @@ async function openSession(): Promise<{ sessionId: string; grantToken: string }>
   expect(grant?.exclaveId).toBe(ctx.exclaveId);
   expect(String(grant?.token)).toMatch(/^[0-9a-f]{64}$/);
   expect(grant?.ingressPort).toBe(9444);
-  expect(grant?.ingressSpkiPin).toBe(ingressSpkiPin());
+  // R4: the grant carries the accepted-pin LIST (one entry in this stack).
+  expect(JSON.stringify(grant?.ingressSpkiPins)).toBe(JSON.stringify(ingressSpkiPins()));
   expect(JSON.stringify(grant?.allowedPorts)).toBe("[443]");
   expect(JSON.stringify(grant?.allowlist)).toBe('["login.poc.test"]');
   const grantToken = String(grant?.token);
@@ -188,7 +189,9 @@ test("state: certs generated (CA, navigator, target, ingress SPKI pin)", () => {
   ]) {
     expect(fs.existsSync(path.join(certsDir, f))).toBe(true);
   }
-  expect(ingressSpkiPin()).toMatch(/^sha256\//);
+  for (const pin of ingressSpkiPins()) {
+    expect(pin).toMatch(/^sha256\//);
+  }
 });
 
 test("state: fpgen model pre-provisioned into e2e/.browser-state/fpgen", () => {
@@ -433,11 +436,52 @@ test("isolation: navigator OUTPUT policy is default-drop with only the allowed r
   const out = composeExec("navigator", "sh", "-c", "iptables -S OUTPUT; ip6tables -S OUTPUT");
   expect(out).toContain("-P OUTPUT DROP");
   expect(out).toContain("-A OUTPUT -o lo -j ACCEPT");
-  // iptables-nft normalizes the listing ("-m tcp" module match, explicit
-  // --reject-with), so match tolerantly instead of byte-exact strings.
-  expect(out).toMatch(/-A OUTPUT -p tcp (?:-m tcp )?--sport 9300 -j ACCEPT/);
-  expect(out).toMatch(/-A OUTPUT -p tcp (?:-m tcp )?--sport 9444 -j ACCEPT/);
+  // R3: the reply rules are SYN-guarded so a fresh outbound SYN can never
+  // match them (the old unguarded --sport rules allowed any outbound TCP
+  // bound to the service ports). iptables-nft normalizes "! --syn" in
+  // listings to "! --tcp-flags FIN,SYN,RST,ACK SYN" — match both forms.
+  const synGuard = String.raw`! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
+  expect(out).toMatch(
+    new RegExp(`-A OUTPUT -p tcp (?:-m tcp )?--sport 9300 ${synGuard} -j ACCEPT`),
+  );
+  expect(out).toMatch(
+    new RegExp(`-A OUTPUT -p tcp (?:-m tcp )?--sport 9444 ${synGuard} -j ACCEPT`),
+  );
   expect((out.match(/-A OUTPUT -p udp -j REJECT/g) ?? []).length).toBeGreaterThanOrEqual(2);
+});
+
+test("isolation: ip6tables carries NO source-port rules (IPv6 egress bypass closed)", () => {
+  // R3: the listeners bind IPv4 (0.0.0.0) only, so ip6tables must have no
+  // --sport rules at all — the old rules let a compromised browser bind
+  // [::]:9300/[::]:9444 and initiate direct IPv6 TCP egress.
+  const out = composeExec("navigator", "sh", "-c", "ip6tables -S OUTPUT");
+  expect(out).toContain("-P OUTPUT DROP");
+  expect(out).not.toContain("--sport");
+});
+
+test("isolation: the sport reply rules are SYN-guarded at the kernel rule level", () => {
+  // R3: ask the kernel directly. The exact rule a fresh outbound SYN would
+  // match (--sport + --syn) must NOT exist, while the reply rule (! --syn)
+  // must. Together with the verified default-drop policy this proves an
+  // outbound SYN bound to the service ports is dropped. (An in-container
+  // end-to-end bind to 9300/9444 is impossible — the listeners hold those
+  // ports — so the kernel rule check is the precise verification.)
+  for (const port of [9300, 9444]) {
+    const synRule = composeExec(
+      "navigator",
+      "sh",
+      "-c",
+      `iptables -C OUTPUT -p tcp --sport ${port} --syn -j ACCEPT 2>/dev/null && echo SYN_RULE_PRESENT || echo SYN_RULE_ABSENT`,
+    );
+    expect(synRule.trim()).toBe("SYN_RULE_ABSENT");
+    const replyRule = composeExec(
+      "navigator",
+      "sh",
+      "-c",
+      `iptables -C OUTPUT -p tcp --sport ${port} ! --syn -j ACCEPT 2>/dev/null && echo REPLY_RULE_PRESENT || echo REPLY_RULE_MISSING`,
+    );
+    expect(replyRule.trim()).toBe("REPLY_RULE_PRESENT");
+  }
 });
 
 test("isolation: navigator cannot reach the target directly", () => {

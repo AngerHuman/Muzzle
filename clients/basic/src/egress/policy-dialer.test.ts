@@ -168,3 +168,58 @@ describe("dialTarget dialing (test-only private knob)", () => {
     await expectDeny(dialTarget(opts, "example.com", 1), "dial_failed");
   });
 });
+
+describe("dialTarget address fallback (R3)", () => {
+  let server: net.Server;
+  let port: number;
+
+  beforeAll(async () => {
+    server = net.createServer((sock) => {
+      sock.on("data", (chunk) => sock.write(chunk));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    port = typeof address === "object" && address !== null ? address.port : 0;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  test("falls back to the next validated address when the first is unreachable", async () => {
+    // First answer refuses the connection (nothing listens on 127.0.0.2),
+    // second answer is the live echo server. The dial must succeed via the
+    // fallback instead of failing on answers[0].
+    const opts: PolicyDialerOptions = {
+      allowlist: ["example.com"],
+      allowedPorts: [port],
+      allowPrivateTargets: true, // test-only knob, explicit
+      resolveAll: async () => ["127.0.0.2", "127.0.0.1"],
+      dialTimeoutMs: 1_000,
+    };
+    const sock = await dialTarget(opts, "example.com", port);
+    expect(sock.remoteAddress).toBe("127.0.0.1");
+    sock.destroy();
+  });
+
+  test("all validated addresses unreachable answers dial_failed", async () => {
+    const opts: PolicyDialerOptions = {
+      allowlist: ["example.com"],
+      allowedPorts: [port],
+      allowPrivateTargets: true,
+      resolveAll: async () => ["127.0.0.2", "127.0.0.3"],
+      dialTimeoutMs: 1_000,
+    };
+    await expectDeny(dialTarget(opts, "example.com", port), "dial_failed");
+  });
+
+  test("the STRICT all-public rule still applies before any fallback dial", async () => {
+    // One non-public answer among public ones denies the whole dial — the
+    // fallback must never widen the validated target set.
+    const mixed = async (): Promise<string[]> => ["93.184.216.34", "127.0.0.1"];
+    await expectDeny(
+      dialTarget({ ...BASE, resolveAll: mixed, dialTimeoutMs: 500 }, "example.com", 443),
+      "dns_denied",
+    );
+  });
+});

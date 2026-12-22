@@ -15,9 +15,10 @@
 #   ingress.spki.pin                  "sha256/<base64>" SPKI pin of
 #                                     navigator.crt — the value the e2e
 #                                     harness passes to the Hub as
-#                                     MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN
-#                                     (the exclave agent pins it on every
-#                                     ingress TLS connection).
+#                                     MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS
+#                                     (a one-element list; the exclave agent
+#                                     accepts the presented cert when its pin
+#                                     is in the grant's ingressSpkiPins list).
 #   target.key / target.crt           CN=login.poc.test, SAN DNS:login.poc.test
 #                                     (signed by the CA)
 #
@@ -45,7 +46,9 @@ main() {
   fi
 
   # RFC 7469 SPKI pin of the navigator certificate (survives cert reissue
-  # with the same key). This is the grant's ingressSpkiPin in the e2e stack.
+  # with the same key). The e2e stack passes it to the Hub as a one-element
+  # ingressSpkiPins list; rotation adds the next cert's pin to the list
+  # before the cert swap (see docs/design/navigator.md).
   if [[ ! -f "$dir/ingress.spki.pin" ]]; then
     local pin
     pin="$(openssl x509 -in "$dir/navigator.crt" -pubkey -noout \

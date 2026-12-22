@@ -8,9 +8,18 @@
 # The navigator itself must NEVER initiate an outbound connection: the
 # browser's traffic leaves through the exclave, not from this host. The
 # OUTPUT chain therefore default-drops everything except loopback and
-# replies on the two inbound service ports (recognized by source port), and
-# rejects all UDP outright (defense-in-depth against WebRTC/QUIC bypassing
-# the per-session HTTP CONNECT proxy, which carries no UDP).
+# replies on the two inbound service ports, and rejects all UDP outright
+# (defense-in-depth against WebRTC/QUIC bypassing the per-session HTTP
+# CONNECT proxy, which carries no UDP).
+#
+# Reply rules are SYN-guarded (`! --syn`): iptables' `--syn` matches only a
+# bare SYN (SYN set, ACK/RST/FIN unset), so `! --syn` accepts the SYN-ACK
+# and every later packet of an INBOUND connection while dropping an
+# outbound SYN — a compromised browser can no longer bind [::]:9300 /
+# 0.0.0.0:9444 and initiate direct TCP egress through the source-port
+# match. The listeners bind IPv4 (0.0.0.0) only, so ip6tables gets NO
+# source-port rules at all: any IPv6 outbound TCP is dropped by the
+# default policy.
 #
 # This needs cap_add: NET_ADMIN on the compose service.
 #
@@ -27,51 +36,76 @@ if ! command -v iptables >/dev/null 2>&1; then
   exit 1
 fi
 
+# apply_rules <iptables|ip6tables> <ipv4|ipv6>
+# Default-drop policy first: anything not explicitly allowed below dies.
 apply_rules() {
-  # $1 = iptables variant (iptables / ip6tables)
-  # Default-drop policy first: anything not explicitly allowed below dies.
   if ! "$1" -P OUTPUT DROP 2>/dev/null; then
     echo "FATAL: $1 OUTPUT DROP policy failed (grant cap_add NET_ADMIN)" >&2
     exit 1
   fi
   # Loopback: the per-session CONNECT proxy and the browser talk on lo.
   "$1" -A OUTPUT -o lo -j ACCEPT
-  # Replies to the inbound control/ingress connections, recognized by their
-  # source port (no conntrack dependency — proven in the egress spike's
-  # compose demo): outbound TCP may only ever carry the source ports of the
-  # two inbound listeners.
-  "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" -j ACCEPT
-  "$1" -A OUTPUT -p tcp --sport "$INGRESS_PORT" -j ACCEPT
+  if [ "$2" = "ipv4" ]; then
+    # Replies to the inbound control/ingress connections, recognized by
+    # their source port AND guarded with ! --syn so only packets of an
+    # already-initiated INBOUND connection match (the SYN-ACK and everything
+    # after it carry ACK; a fresh outbound SYN does not). No conntrack
+    # dependency — proven in the egress spike's compose demo.
+    "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" ! --syn -j ACCEPT
+    "$1" -A OUTPUT -p tcp --sport "$INGRESS_PORT" ! --syn -j ACCEPT
+  fi
+  # IPv6: the listeners bind 0.0.0.0 (IPv4) only, so there are NO
+  # source-port reply rules on ip6tables — every outbound IPv6 TCP packet
+  # (including a SYN from an attacker-bound [::]:9300/[::]:9444) dies on
+  # the default-drop policy.
   # Explicit UDP reject on top of the drop policy (WebRTC/QUIC).
   "$1" -A OUTPUT -p udp -j REJECT
 }
 
-apply_rules iptables
-apply_rules ip6tables
+apply_rules iptables ipv4
+apply_rules ip6tables ipv6
 
 # Verify the rules are actually in place; fail closed otherwise.
+# verify_rules <iptables|ip6tables> <ipv4|ipv6>
 verify_rules() {
-  # $1 = iptables variant
   if ! "$1" -S OUTPUT 2>/dev/null | grep -q -- "-P OUTPUT DROP"; then
     echo "FATAL: $1 OUTPUT DROP policy could not be verified" >&2
     exit 1
   fi
   # Rule specs WITHOUT the "-A OUTPUT" prefix: "-C OUTPUT" already names the
   # chain, and passing "-A" together with "-C" is rejected by iptables.
-  for rule in \
-    "-o lo -j ACCEPT" \
-    "-p tcp --sport $CONTROL_PORT -j ACCEPT" \
-    "-p tcp --sport $INGRESS_PORT -j ACCEPT" \
-    "-p udp -j REJECT"; do
-    if ! "$1" -C OUTPUT $rule 2>/dev/null; then
-      echo "FATAL: $1 rule could not be verified: $rule" >&2
+  if [ "$2" = "ipv4" ]; then
+    for rule in \
+      "-o lo -j ACCEPT" \
+      "-p tcp --sport $CONTROL_PORT ! --syn -j ACCEPT" \
+      "-p tcp --sport $INGRESS_PORT ! --syn -j ACCEPT" \
+      "-p udp -j REJECT"; do
+      if ! "$1" -C OUTPUT $rule 2>/dev/null; then
+        echo "FATAL: $1 rule could not be verified: $rule" >&2
+        exit 1
+      fi
+    done
+  else
+    for rule in \
+      "-o lo -j ACCEPT" \
+      "-p udp -j REJECT"; do
+      if ! "$1" -C OUTPUT $rule 2>/dev/null; then
+        echo "FATAL: $1 rule could not be verified: $rule" >&2
+        exit 1
+      fi
+    done
+    # Fail-closed negative check: ip6tables must carry NO source-port based
+    # rules at all (the listeners are IPv4-only; any sport match would
+    # re-open the IPv6 egress bypass).
+    if "$1" -S OUTPUT 2>/dev/null | grep -q -- "--sport"; then
+      echo "FATAL: $1 OUTPUT must not contain source-port rules (IPv6 egress bypass)" >&2
       exit 1
     fi
-  done
+  fi
 }
 
-verify_rules iptables
-verify_rules ip6tables
+verify_rules iptables ipv4
+verify_rules ip6tables ipv6
 
 # Fix ownership of the tmpfs overlays: Docker mounts tmpfs as root:root by
 # default, but the browser (running as bun, uid 1000) must write its

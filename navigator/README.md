@@ -50,17 +50,18 @@ handshake layer. Production MUST set both. The Hub pins the CA via
 `MUZZLE_NAVIGATOR_CA_CERT`. Providing only one of key/cert fails closed at
 startup.
 
-| method | path                        | body                                                                                                                   | response                                           |
-| ------ | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| GET    | `/health`                   | —                                                                                                                      | `200 {ok:true, sessions:<count>, version:"0.1.0"}` |
-| POST   | `/sessions`                 | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, allowlist, allowedPorts, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                         |
-| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)                                                                       | `200 {ok:true, url, title}`                        |
-| POST   | `/sessions/:id/snapshot`    | empty object                                                                                                           | `200 {ok:true, snapshot}` (aria snapshot)          |
-| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                                                                                   | `200 {ok:true}`                                    |
-| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?}`                                                                   | `200 {ok:true, filled:[...]}`                      |
-| POST   | `/sessions/:id/screenshot`  | empty object                                                                                                           | `200 {ok:true, imageBase64, mimeType:"image/png"}` |
-| POST   | `/sessions/:id/close`       | empty object                                                                                                           | `200 {ok:true}`                                    |
-| POST   | `/admin/kill`               | empty object                                                                                                           | `200 {ok:true}` (closes every session)             |
+| method | path                        | body                                                                                                                   | response                                            |
+| ------ | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| GET    | `/health`                   | —                                                                                                                      | `200 {ok:true, sessions:<count>, version:"0.1.0"}`  |
+| POST   | `/sessions`                 | `OpenSessionDto {sessionId, exclaveId, token, grantExpiresAt, hubBootId, allowlist, allowedPorts, ignoreHTTPSErrors?}` | `201 {ok:true, sessionId}`                          |
+| POST   | `/sessions/:id/navigate`    | `NavigateDto {url}` (https, optional path/query)                                                                       | `200 {ok:true, url, title}`                         |
+| POST   | `/sessions/:id/snapshot`    | empty object                                                                                                           | `200 {ok:true, snapshot}` (aria snapshot)           |
+| POST   | `/sessions/:id/act`         | `ActDto {action, ref?, text?, key?}`                                                                                   | `200 {ok:true}`                                     |
+| POST   | `/sessions/:id/fill-secret` | `FillSecretDto {username?, password?, ref?, field?, expectedHost}` — `expectedHost` is REQUIRED (TOCTOU re-check)      | `200 {ok:true, filled:[...]}`                       |
+| POST   | `/sessions/:id/screenshot`  | empty object                                                                                                           | `200 {ok:true, imageBase64, mimeType:"image/jpeg"}` |
+| POST   | `/sessions/:id/url`         | empty object                                                                                                           | `200 {ok:true, url}` (live page URL, TOCTOU)        |
+| POST   | `/sessions/:id/close`       | empty object                                                                                                           | `200 {ok:true}`                                     |
+| POST   | `/admin/kill`               | empty object                                                                                                           | `200 {ok:true}` (closes every session)              |
 
 Error shapes: `401 {error:"unauthorized"}`, `404 {error:"not_found"}` (unknown
 path), `404 {error:"unknown_session"}`, `405 {error:"method_not_allowed"}`,
@@ -165,12 +166,18 @@ then the proxy answers 502.
 `docker-entrypoint.sh` applies a **fail-closed egress lockdown** before
 exec'ing the navigator: the OUTPUT chain default-drops everything
 (`-P OUTPUT DROP`) except loopback and replies on the two inbound service
-ports (recognized by source port `--sport 9300`/`--sport 9444`, no conntrack
-dependency), and rejects all UDP outright. The navigator initiates NO
-outbound connection — the browser's traffic leaves through the exclave, not
-from this host. Every rule is verified after application; any failure exits
-non-zero. The compose service must grant `cap_add: NET_ADMIN`. This
-complements the browser-level `block_webrtc: true` launch option.
+ports. The reply rules are **SYN-guarded** (`--sport 9300/9444 ! --syn`): a
+fresh outbound SYN never matches them, so a compromised browser can no
+longer bind the service source ports and initiate direct TCP egress (the
+old unguarded source-port match allowed exactly that). The listeners bind
+IPv4 (`0.0.0.0`) only, so **ip6tables carries no source-port rules at
+all** — every outbound IPv6 packet dies on the default policy. All UDP is
+rejected outright. The navigator initiates NO outbound connection — the
+browser's traffic leaves through the exclave, not from this host. Every
+rule is verified after application (including a negative check that
+ip6tables has no `--sport` rules); any failure exits non-zero. The compose
+service must grant `cap_add: NET_ADMIN`. This complements the
+browser-level `block_webrtc: true` launch option.
 
 ## Security notes
 
@@ -181,8 +188,20 @@ complements the browser-level `block_webrtc: true` launch option.
 - **Aria snapshots are redacted before returning** — raw Playwright aria
   snapshots include form control values as `: value` suffixes; the navigator
   strips these (P0-1) so a post-fill pre-submit snapshot cannot leak secrets.
-  Snapshots use `ariaSnapshot({ mode: "ai" })` so interactable elements carry
-  `[ref=eN]` markers for the `act`/`fill-secret` ref flow.
+  The redactor is a strict line parser over the value-carrying roles
+  (textbox, searchbox, spinbutton, combobox, listbox, slider): everything
+  after the `: ` delimiter that follows the metadata markers is replaced
+  with `[REDACTED]`. Static text, headings and structure are preserved.
+  Snapshots use `ariaSnapshot({ mode: "ai" })` so interactable elements
+  carry `[ref=eN]` markers for the `act`/`fill-secret` ref flow.
+  **Known limitation**: editable text rendered under NON-value-carrying
+  roles is not redacted — in the pinned renderer a contenteditable div
+  renders as `- generic [ref=eN]: text`, byte-identical in shape to static
+  leaf text, so string-level rules cannot tell them apart. (Multiline values
+  inside value-carrying controls are covered: the pinned renderer escapes
+  newlines inline, keeping them on the redacted line.) Tracked in a separate
+  ticket (Anytype `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`,
+  "Navigator: snapshot redaction for multiline and contenteditable values").
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo
@@ -190,16 +209,68 @@ complements the browser-level `block_webrtc: true` launch option.
 - **The egress token never appears in logs**: HELLO rejections log event names
   and error codes only; the per-session token is compared timing-safe inside
   the TLS tunnel and is never written to stdout.
-- **The exclave pins the ingress SPKI**: the grant carries the RFC 7469 SPKI
-  pin of the ingress certificate; the exclave verifies it after the TLS
-  handshake (chain validation is off — the pin IS the identity). The ingress
-  must therefore never be TLS-terminated at a load balancer.
+- **The exclave pins the ingress SPKI**: the grant carries a LIST of accepted
+  RFC 7469 SPKI pins (`ingressSpkiPins`) of the ingress certificate; the
+  exclave verifies the presented certificate's pin is in the list after the
+  TLS handshake (chain validation is off — the pin IS the identity). The
+  ingress must therefore never be TLS-terminated at a load balancer.
+
+### SPKI pin rotation runbook (multi-pin)
+
+Grants carry a LIST of accepted pins (`ingressSpkiPins`), so the next pin can
+be staged BEFORE the certificate swap: at no point is a legitimately
+presented certificate rejected. The failure mode stays fail-closed: a pin
+mismatch stops the exclave's egress manager without retries, so no traffic
+ever flows to an unpinned ingress.
+
+Both sides read their TLS material at startup — the Hub reads the pin list
+from the env, the navigator loads the ingress key/cert into its TLS listener
+— so each changing step is a restart, and both restarts are
+session-affecting (a Hub restart drops the in-memory session registry; a
+navigator restart destroys every browser context). Plan the rotation as a
+maintenance operation; the multi-pin list removes the pin-mismatch outage,
+not the restarts.
+
+1. Generate the new ingress identity on the navigator host and compute the
+   new pin:
+
+   ```
+   openssl req -x509 -newkey rsa:2048 -keyout navigator-new.key \
+     -out navigator-new.crt -days 365 -nodes -subj /CN=navigator
+   openssl x509 -in navigator-new.crt -pubkey -noout \
+     | openssl pkey -pubin -outform DER \
+     | openssl dgst -sha256 -binary | openssl base64   # prefix: sha256/
+   ```
+2. Set `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS` on the Hub to
+   `"<current-pin>,<new-pin>"` (comma-separated) and restart the Hub. New
+   grants now accept BOTH pins.
+3. Install the new key/cert as `NAVIGATOR_EGRESS_TLS_KEY`/`_CERT` on the
+   navigator and restart it. Reconnecting exclaves present the new cert,
+   whose pin is already in every outstanding grant's list — accepted
+   immediately, no mismatch window.
+4. Once every exclave has reconnected against the new cert, set
+   `MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS` to `"<new-pin>"` alone and
+   restart the Hub. Old-pin clients now fail closed.
+5. Verify with a fresh `browser.open` + `browser.navigate` after each step;
+   agents re-open sessions after each restart.
+
 - **RAM-only contexts**; the temp Playwright profile dir is removed on
   `browser.close()` (verified in the spike). `close`/`kill`/`SIGTERM` all tear
   sessions down.
 - Firefox proxy-refusal (`NS_ERROR_PROXY_FORBIDDEN`, i.e. an egress-allowlist
   denial) is mapped to the sanitized error `"navigation blocked by egress
-  policy"`.
+  policy"` with the structured code `not_allowed`, which the Hub maps onto
+  its own `not_allowed` op error (R3).
+- **Screenshot exposure limitation (accepted risk, tracked separately)**:
+  snapshots redact form values, but a SCREENSHOT shows the page as rendered.
+  An agent can click a "Show password" toggle (act click) and then screenshot
+  — revealing the filled password visually. This is inherent to any screenshot
+  capability; treat browser_screenshot results as sensitive, and do not use
+  the browser tools on pages where password-reveal controls must stay hidden
+  from the agent. Blocking logic for this disclosure is tracked in a separate
+  ticket (Anytype `bafyreiatux7irhvxoqaww643lbqd33pxqcjspxkwtej6cuxea5j6bo6gba`,
+  "Navigator: block screenshot disclosure of revealed passwords"); screenshot
+  behavior is unchanged until that ticket lands.
 - The control token comparison is handwritten constant-time
   (`crypto.timingSafeEqual` on equal-length buffers) — a documented AGENTS.md
   exception: byte-level credential comparison is not DTO-shaped input.
@@ -208,6 +279,12 @@ complements the browser-level `block_webrtc: true` launch option.
 
 - `ignoreHTTPSErrors` exists as a per-session flag for self-signed test targets;
   production targets should use strict public-CA TLS.
+- Snapshot redaction covers form-control values on value-carrying roles
+  only; contenteditable text (rendered as `generic`/`text` lines) and other
+  editable content outside those roles is NOT redacted — known limitation,
+  tracked in Anytype ticket
+  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`
+  ("Navigator: snapshot redaction for multiline and contenteditable values").
 - Identity is stable **within** a session (one launch per session) but redrawn
   per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
   must see a consistent identity across sessions.
@@ -217,13 +294,29 @@ complements the browser-level `block_webrtc: true` launch option.
 - The launcher's geoip leak warning is not suppressible; the WebRTC/canvas
   warnings are suppressed via `i_know_what_im_doing: true` (accepted trade-off:
   HTTP proxy ⇒ no UDP ⇒ WebRTC/HTTP3 look like a UDP-dropping firewall).
+- Session model (Hub side): one browser session per exclave by default
+  (`MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE=1`, global cap 2 against the
+  compose `mem_limit: 6g`). Hub policy or credential changes — secret /
+  external-source / binding edits (global scope), exclave revoke, delete,
+  update or rollback (exclave scope), fleet update (global) — force-terminate
+  the affected sessions so none keeps running under stale policy or
+  credentials; in-flight opens in scope are cancelled too. The exact trigger
+  table lives in `docs/design/navigator.md` ("Session model and forced
+  termination").
 
 ## Run
 
 ```bash
 # local (needs the camoucat browser cache + fpgen model on the host):
 bun install                    # root install covers this workspace
-NAVIGATOR_CONTROL_TOKEN=dev-token bun src/main.ts
+# Dev-only plaintext (the navigator refuses to start without TLS key/cert
+# unless this opt-in is set — never use it in production):
+NAVIGATOR_CONTROL_TOKEN=dev-token NAVIGATOR_ALLOW_INSECURE_HTTP=1 bun src/main.ts
+# Local WITH TLS (production-shaped): generate a throwaway pair first —
+openssl req -x509 -newkey rsa:2048 -keyout /tmp/nav.key -out /tmp/nav.crt \
+  -days 1 -nodes -subj /CN=localhost
+NAVIGATOR_CONTROL_TOKEN=dev-token \
+  NAVIGATOR_TLS_KEY=/tmp/nav.key NAVIGATOR_TLS_CERT=/tmp/nav.crt bun src/main.ts
 
 # image (build context is the repo root; filtered install of this workspace only):
 docker build -f navigator/Dockerfile .

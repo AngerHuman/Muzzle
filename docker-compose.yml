@@ -31,8 +31,10 @@ services:
       #   MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator.example.com"
       #     (the host EXCLAVES dial for the navigator egress ingress :9444 —
       #      must be resolvable by the exclave, not by the Hub)
-      #   MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN: "sha256/..."
-      #     (SPKI pin of the navigator ingress TLS certificate; compute with
+      #   MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "sha256/...,sha256/..."
+      #     (comma-separated list of accepted SPKI pins of the navigator
+      #      ingress TLS certificate — current + next during rotation;
+      #      compute each with
       #      openssl x509 -pubkey -noout | openssl pkey -pubin -outform DER |
       #      openssl dgst -sha256 -binary | openssl base64)
       # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod)
@@ -87,8 +89,9 @@ services:
       # Egress ingress (:9444): the dedicated TLS listener the exclave dials
       # out to. TLS key/cert default to the control-channel identity; set
       # NAVIGATOR_EGRESS_TLS_KEY/CERT for a separate identity (the Hub's
-      # MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PIN must match whichever cert is
-      # served here).
+      # MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS list must contain the pin of
+      # whichever cert is served here — include current + next during
+      # rotation).
       NAVIGATOR_EGRESS_INGRESS_PORT: "9444"
       NAVIGATOR_EGRESS_INGRESS_HOST: "0.0.0.0"
       # P1-20: TLS for the Hub<->navigator control channel (carries secrets).
@@ -117,12 +120,18 @@ services:
       - NET_ADMIN # entrypoint applies the egress lockdown (iptables/ip6tables)
     # P0-13 container hardening:
     # - shm_size 1gb: Firefox's default 64m /dev/shm causes tab crashes.
-    # - mem_limit 4g: bounds the browser's memory; a runaway page cannot
-    #   exhaust the host. Camoucat+Fiorfox typically uses 1-2 GB per session.
+    # - mem_limit 6g: bounds the browser's memory; a runaway page cannot
+    #   exhaust the host. Budget: 2 GB worst case per Camoucat+Firefox
+    #   session (1-1.5 GB typical) x the Hub's global session cap (default
+    #   2, MUZZLE_BROWSER_MAX_SESSIONS) + 2 GB runtime headroom = 6 g, so
+    #   the defaults cannot OOM. The per-exclave cap defaults to 1
+    #   (MUZZLE_BROWSER_MAX_SESSIONS_PER_EXCLAVE). If you raise the caps,
+    #   raise mem_limit accordingly (~2 GB per session + headroom) or the
+    #   kernel OOM-kills the navigator and ALL sessions at once.
     # - pids_limit 512: bounds process count (Firefox spawns many processes);
     #   prevents fork bombs from a compromised page.
     shm_size: "1gb"
-    mem_limit: "4g"
+    mem_limit: "6g"
     pids_limit: 512
     volumes:
       # P1-20: TLS certs for the HTTPS control channel. Operator-provisioned:
