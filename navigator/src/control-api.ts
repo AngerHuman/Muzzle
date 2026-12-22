@@ -277,6 +277,14 @@ export interface ControlApiOptions {
   port: number;
   token: string;
   /**
+   * R4: bind address. The control API must be reachable ONLY from the
+   * navigator_net side (the Hub) — never from egress_net peers. Compose pins
+   * this to the navigator's static navigator_net address; the default is
+   * loopback (local development), so an unconfigured bind can never expose
+   * the control channel on a shared network.
+   */
+  hostname?: string;
+  /**
    * P1-20: TLS key/cert for the control channel. When both are provided, the
    * API serves HTTPS only — plaintext HTTP is rejected. When absent, the API
    * serves plain HTTP (development only; production MUST set these).
@@ -305,7 +313,7 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
       : undefined;
   return Bun.serve({
     port: options.port,
-    hostname: "0.0.0.0",
+    hostname: options.hostname ?? "127.0.0.1",
     ...(tls !== undefined ? { tls } : {}),
     async fetch(req) {
       const started = performance.now();

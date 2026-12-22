@@ -17,11 +17,30 @@
 # and every later packet of an INBOUND connection while dropping an
 # outbound SYN — a compromised browser can no longer bind [::]:9300 /
 # 0.0.0.0:9444 and initiate direct TCP egress through the source-port
-# match. The listeners bind IPv4 (0.0.0.0) only, so ip6tables gets NO
-# source-port rules at all: any IPv6 outbound TCP is dropped by the
-# default policy.
+# match. The listeners bind IPv4 only, so ip6tables gets NO source-port
+# rules at all: any IPv6 outbound TCP is dropped by the default policy.
 #
-# This needs cap_add: NET_ADMIN on the compose service.
+# R4 control-channel isolation: the control API binds ONLY to
+# NAVIGATOR_CONTROL_HOST (compose pins the navigator_net static address;
+# default loopback), so egress_net peers have no listener to reach. When
+# NAVIGATOR_CONTROL_SOURCE_CIDR is set (compose: the navigator_net subnet),
+# the control port is additionally firewalled on INPUT (only that CIDR may
+# connect) and its OUTPUT reply rule is destination-scoped to the same CIDR.
+#
+# R4 browser/supervisor isolation: before dropping root this script
+#   - copies the TLS key/cert material into a root:bun 0640 tmpfs dir and
+#     re-points the env at the copies, so the browser uid cannot read them;
+#   - prepares /opt/browser-runtime with the camoucat-bin WRAPPER that
+#     setpriv-drops the browser child to the dedicated `browser` uid
+#     (1001) with all capabilities cleared — the supervisor keeps only
+#     ambient CAP_SETUID/CAP_SETGID so the wrapper can perform the drop
+#     (NoNewPrivs is set, so the browser can never regain privileges via
+#     setuid binaries or file capabilities).
+#
+# This needs the compose cap_add set (NET_ADMIN for the lockdown, DAC_OVERRIDE
+# to read operator-mounted 0600 TLS keys, CHOWN for tmpfs ownership, SETUID/
+# SETGID for the drop) on top of cap_drop: ALL — every one of them is dropped
+# before the supervisor starts (see the setpriv block below).
 #
 # FAIL-CLOSED: if any rule cannot be applied or verified, the entrypoint
 # exits non-zero. A navigator running without the egress lockdown is worse
@@ -30,6 +49,10 @@ set -e
 
 CONTROL_PORT="${NAVIGATOR_PORT:-9300}"
 INGRESS_PORT="${NAVIGATOR_EGRESS_INGRESS_PORT:-9444}"
+CONTROL_CIDR="${NAVIGATOR_CONTROL_SOURCE_CIDR:-}"
+SECURE_TLS_DIR=/run/navigator-tls-secure
+BROWSER_RUNTIME_DIR=/opt/browser-runtime
+BROWSER_HOME=/home/browser
 
 if ! command -v iptables >/dev/null 2>&1; then
   echo "FATAL: iptables is not installed; cannot apply the egress lockdown" >&2
@@ -51,13 +74,27 @@ apply_rules() {
     # already-initiated INBOUND connection match (the SYN-ACK and everything
     # after it carry ACK; a fresh outbound SYN does not). No conntrack
     # dependency — proven in the egress spike's compose demo.
-    "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" ! --syn -j ACCEPT
+    # R4: when CONTROL_CIDR is set, control replies are additionally
+    # destination-scoped to the control network.
+    if [ -n "$CONTROL_CIDR" ]; then
+      "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" ! --syn -d "$CONTROL_CIDR" -j ACCEPT
+    else
+      "$1" -A OUTPUT -p tcp --sport "$CONTROL_PORT" ! --syn -j ACCEPT
+    fi
     "$1" -A OUTPUT -p tcp --sport "$INGRESS_PORT" ! --syn -j ACCEPT
+    # R4: INPUT scoping for the control port — only the control network may
+    # open connections to it (the bind address already limits exposure;
+    # this is defense in depth). The ingress port stays reachable from
+    # anywhere: exclave hosts live outside compose.
+    if [ -n "$CONTROL_CIDR" ]; then
+      "$1" -A INPUT -p tcp --dport "$CONTROL_PORT" -s "$CONTROL_CIDR" -j ACCEPT
+      "$1" -A INPUT -p tcp --dport "$CONTROL_PORT" -j DROP
+    fi
   fi
-  # IPv6: the listeners bind 0.0.0.0 (IPv4) only, so there are NO
-  # source-port reply rules on ip6tables — every outbound IPv6 TCP packet
-  # (including a SYN from an attacker-bound [::]:9300/[::]:9444) dies on
-  # the default-drop policy.
+  # IPv6: the listeners bind IPv4 only, so there are NO source-port reply
+  # rules on ip6tables — every outbound IPv6 TCP packet (including a SYN
+  # from an attacker-bound [::]:9300/[::]:9444) dies on the default-drop
+  # policy.
   # Explicit UDP reject on top of the drop policy (WebRTC/QUIC).
   "$1" -A OUTPUT -p udp -j REJECT
 }
@@ -75,9 +112,14 @@ verify_rules() {
   # Rule specs WITHOUT the "-A OUTPUT" prefix: "-C OUTPUT" already names the
   # chain, and passing "-A" together with "-C" is rejected by iptables.
   if [ "$2" = "ipv4" ]; then
+    if [ -n "$CONTROL_CIDR" ]; then
+      CONTROL_REPLY_RULE="-p tcp --sport $CONTROL_PORT ! --syn -d $CONTROL_CIDR -j ACCEPT"
+    else
+      CONTROL_REPLY_RULE="-p tcp --sport $CONTROL_PORT ! --syn -j ACCEPT"
+    fi
     for rule in \
       "-o lo -j ACCEPT" \
-      "-p tcp --sport $CONTROL_PORT ! --syn -j ACCEPT" \
+      "$CONTROL_REPLY_RULE" \
       "-p tcp --sport $INGRESS_PORT ! --syn -j ACCEPT" \
       "-p udp -j REJECT"; do
       if ! "$1" -C OUTPUT $rule 2>/dev/null; then
@@ -85,6 +127,16 @@ verify_rules() {
         exit 1
       fi
     done
+    if [ -n "$CONTROL_CIDR" ]; then
+      for rule in \
+        "-p tcp --dport $CONTROL_PORT -s $CONTROL_CIDR -j ACCEPT" \
+        "-p tcp --dport $CONTROL_PORT -j DROP"; do
+        if ! "$1" -C INPUT $rule 2>/dev/null; then
+          echo "FATAL: $1 INPUT rule could not be verified: $rule" >&2
+          exit 1
+        fi
+      done
+    fi
   else
     for rule in \
       "-o lo -j ACCEPT" \
@@ -107,6 +159,78 @@ verify_rules() {
 verify_rules iptables ipv4
 verify_rules ip6tables ipv6
 
+# --- R4: TLS material readable only by the supervisor -----------------------
+# Copy the configured key/cert files into a root-owned tmpfs with root:bun
+# 0640 (key) / 0644 (cert) permissions and re-point the env at the copies.
+# The browser child runs as the dedicated browser uid (1001), which is not in
+# the bun group — it can no longer read the key material even when the
+# operator's host-mounted files are world-readable. Fail closed when a
+# configured file is missing or unreadable.
+secure_tls_copy() {
+  # $1 = env var name, $2 = target file name, $3 = mode
+  eval "src=\${$1:-}"
+  if [ -z "$src" ]; then
+    return 0
+  fi
+  if [ ! -r "$src" ]; then
+    echo "FATAL: $1 is set but '$src' is not readable" >&2
+    exit 1
+  fi
+  cp "$src" "$SECURE_TLS_DIR/$2"
+  chown root:bun "$SECURE_TLS_DIR/$2"
+  chmod "$3" "$SECURE_TLS_DIR/$2"
+  eval "export $1=\"$SECURE_TLS_DIR/$2\""
+}
+
+if [ "$(id -u)" = "0" ]; then
+  mkdir -p "$SECURE_TLS_DIR"
+  chmod 0755 "$SECURE_TLS_DIR"
+  secure_tls_copy NAVIGATOR_TLS_KEY control.key 0640
+  secure_tls_copy NAVIGATOR_TLS_CERT control.crt 0644
+  secure_tls_copy NAVIGATOR_EGRESS_TLS_KEY egress.key 0640
+  secure_tls_copy NAVIGATOR_EGRESS_TLS_CERT egress.crt 0644
+fi
+
+# --- R4: browser runtime dir (uid-split wrapper) ----------------------------
+# The Camoucat launcher reads fonts/ and version.json BESIDE the executable,
+# so the wrapper lives in a prepared dir that symlinks those from the real
+# build. The wrapper itself setpriv-drops the child to the browser uid before
+# exec'ing the real binary (path baked in below). Fail closed when the
+# pre-provisioned browser cache is missing.
+if [ "$(id -u)" = "0" ]; then
+  real_bin=$(find /home/bun/.cache/camoucat/browsers -type f -name camoucat-bin 2>/dev/null | head -n 1)
+  if [ -z "$real_bin" ]; then
+    echo "FATAL: no camoucat-bin found in the browser cache (mount CAMOUCAT_CACHE_DIR)" >&2
+    exit 1
+  fi
+  real_dir=$(dirname "$real_bin")
+  # NOTE: /home/bun is chmod 0711 in the IMAGE (Dockerfile) so the browser
+  # uid (1001) can traverse it to exec the real binary and read sibling
+  # files — the compose rootfs is read-only, so this cannot be fixed here.
+  mkdir -p "$BROWSER_RUNTIME_DIR"
+  sed "s|@REAL_BIN@|$real_bin|g" /app/navigator/browser-launcher.sh \
+    > "$BROWSER_RUNTIME_DIR/camoucat-bin"
+  chmod 0755 "$BROWSER_RUNTIME_DIR/camoucat-bin"
+  # The launcher and Firefox read files BESIDE the executable (addons/,
+  # application.ini, defaults/, fonts/, version.json, shared libraries) —
+  # symlink every build-dir entry except the binary itself (the wrapper takes
+  # that name) so the runtime dir mirrors the real build directory.
+  for entry in "$real_dir"/*; do
+    name=$(basename "$entry")
+    if [ "$name" != "camoucat-bin" ]; then
+      ln -sfn "$entry" "$BROWSER_RUNTIME_DIR/$name"
+    fi
+  done
+  # The launcher (running as the supervisor uid) must not have to create the
+  # browser profile dir inside the browser home: pre-create it owned by the
+  # browser uid so the cross-uid launch works.
+  mkdir -p "$BROWSER_HOME/.camoucat"
+  chown -R 1001:1001 "$BROWSER_HOME"
+  # Point the navigator at the wrapper and the browser home.
+  export NAVIGATOR_BROWSER_EXECUTABLE_PATH="$BROWSER_RUNTIME_DIR/camoucat-bin"
+  export NAVIGATOR_BROWSER_HOME="$BROWSER_HOME"
+fi
+
 # Fix ownership of the tmpfs overlays: Docker mounts tmpfs as root:root by
 # default, but the browser (running as bun, uid 1000) must write its
 # fontconfig cache and temp profiles there. Do this while still root, before
@@ -117,31 +241,47 @@ if [ "$(id -u)" = "0" ]; then
   chmod 1777 /tmp 2>/dev/null || true
 fi
 
-# Drop root: run the navigator as the non-root `bun` user (UID 1000, shipped
-# in the base image — same as the typical host user, so bind-mounted host
-# directories stay readable). NET_ADMIN is only needed for the iptables
-# commands above; the browser and control API need no privileges.
+# Drop root: run the navigator supervisor as the non-root `bun` user (UID
+# 1000, shipped in the base image — same as the typical host user, so
+# bind-mounted host directories stay readable).
 #
-# P0-13 hardening: setpriv drops ALL capabilities (inheritable, bounding,
-# ambient), clears supplementary groups, and sets no_new_privs so the process
-# cannot gain privileges via setuid binaries or file capabilities. After this
-# exec, CapEff/CapPrm/CapInh/CapAmb are all 0 and NoNewPrivs is 1.
+# R4: the supervisor keeps ONLY ambient CAP_SETUID/CAP_SETGID/CAP_DAC_OVERRIDE
+# (inherits nothing else: the exec'd bun binary carries no file capabilities,
+# so its permitted set is exactly the ambient set). SETUID/SETGID let the
+# browser wrapper setpriv-drop the browser child to uid 1001. DAC_OVERRIDE
+# lets the supervisor's Playwright driver delete the browser profile dir at
+# close: Firefox force-sets umask 077, so the profile subdirs it creates are
+# 0700 owned by the browser uid and a cap-less supervisor could not remove
+# them (leftover profiles hold session cookies — cross-session contamination
+# within one exclave). The wrapper clears inheritable+ambient before exec'ing
+# the real browser binary, so the browser itself still runs with
+# CapEff/CapPrm/CapInh/CapAmb all 0 (verified). NoNewPrivs is set, so neither
+# process can gain privileges via setuid binaries or file capabilities (this
+# also makes a bounding-set drop redundant — it would need CAP_SETPCAP, which
+# we deliberately do not grant). Residual risk — a compromised SUPERVISOR can
+# setuid and bypass file perms (e.g. read browser profile files) — is accepted
+# and documented: the supervisor already sees all page content through the
+# control ops (snapshot/screenshot/fill_secret); its attack surface is the
+# token-authenticated control API on an isolated network, not the browser.
 #
 # setpriv syntax (util-linux >= 2.33, always present on Debian bookworm/
 # trixie):
-#   --reuid=bun --regid=bun   drop to the bun user/group
+#   --reuid=bun --regid=bun   drop to the bun user/group (needs CAP_SETUID/
+#                             CAP_SETGID, granted to the entrypoint root phase)
 #   --clear-groups            drop all supplementary groups (incl. root group)
-#   --inh-caps=-all           empty the inheritable capability set
-#   --bounding-set=-all       drop all bounding capabilities (irreversible)
+#   --inh-caps=+setuid,+setgid,+dac_override   keep only these inheritable
+#   --ambient-caps=+setuid,+setgid,+dac_override  raise them ambient so they
+#                             survive the exec into the navigator process and
+#                             reach the browser wrapper (which clears them
+#                             before the browser exec)
 #   --no-new-privs            set the no_new_privs bit (one-way)
-#   --reset-env               scrub LD_PRELOAD etc. (defense in depth)
 if [ "$(id -u)" = "0" ]; then
   exec setpriv \
     --reuid=bun \
     --regid=bun \
     --clear-groups \
-    --inh-caps=-all \
-    --bounding-set=-all \
+    --inh-caps=+setuid,+setgid,+dac_override \
+    --ambient-caps=+setuid,+setgid,+dac_override \
     --no-new-privs \
     "$@"
 fi

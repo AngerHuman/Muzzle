@@ -60,12 +60,18 @@ const CAMOUCAT_ENTRY =
 
 /**
  * The accepted ingress SPKI pins computed by gen-certs.sh (pin of
- * navigator.crt). The e2e stack serves one certificate, so the list has one
- * entry; the grant/config model is a list (R4) to allow current+next pins
- * during rotation.
+ * navigator.crt) PLUS a second, well-formed non-matching pin. The list flows
+ * end-to-end (compose env -> Hub config -> grant -> exclave agent
+ * verification), proving the plural ingressSpkiPins[] model accepts
+ * current+next lists exactly the way rotation stages them (round-4). The
+ * dummy pin never matches the served certificate, so pin verification still
+ * genuinely checks the real pin.
  */
 export function ingressSpkiPins(): string[] {
-  return [fs.readFileSync(path.join(certsDir, "ingress.spki.pin"), "utf8").trim()];
+  const current = fs.readFileSync(path.join(certsDir, "ingress.spki.pin"), "utf8").trim();
+  // sha256/ + base64 of 32 zero bytes — well-formed, never matches a real cert.
+  const next = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  return [current, next];
 }
 
 function composeEnv(): NodeJS.ProcessEnv {
@@ -252,13 +258,19 @@ export function removeState(): void {
   fs.rmSync(stateDir, { recursive: true, force: true });
 }
 
-/** Navigator control API health as seen from inside the navigator container. */
+/**
+ * Navigator control API health as seen from inside the navigator container.
+ * R4: the control API binds ONLY the navigator_net address (not loopback),
+ * so the check targets that address — the hairpin connection's source is the
+ * same navigator_net IP, which the entrypoint's INPUT scoping accepts.
+ */
 export function navigatorHealthStatus(): string {
+  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
   return composeExec(
     "navigator",
     "bun",
     "-e",
-    `fetch("https://127.0.0.1:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" }, tls: { rejectUnauthorized: false } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
+    `fetch("https://${navigatorIp}:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" }, tls: { rejectUnauthorized: false } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
   ).trim();
 }
 

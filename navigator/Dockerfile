@@ -19,14 +19,20 @@ RUN apt-get update \
 
 # The base image ships a `bun` user (UID/GID 1000) — the typical host user ID.
 # The entrypoint applies the egress lockdown as root (NET_ADMIN), then drops
-# to the `bun` user via setpriv with all capabilities removed and
-# no_new_privs set.
-# Using the existing user means bind-mounted host directories (Camoucat cache,
-# fpgen model) stay readable after the drop, since the host user is also
-# typically UID 1000.
-# The browser, control API and temp profiles all run unprivileged as `bun`
-# with zero capabilities (CapEff/CapPrm/CapInh/CapAmb = 0, NoNewPrivs = 1).
-RUN chown -R bun:bun /home/bun 2>/dev/null || true
+# to the `bun` user via setpriv. R4: the supervisor keeps ONLY ambient
+# CAP_SETUID/CAP_SETGID (everything else dropped, NoNewPrivs set) so the
+# browser wrapper can setpriv-drop the browser child to the dedicated
+# `browser` user (UID 1001) created here. The browser therefore runs as a
+# different uid than the supervisor/control API/ingress: it cannot read the
+# supervisor's environment or the TLS key material (root:bun 0640 copies),
+# and /app stays root-owned (read-only rootfs in compose) so neither
+# process can modify the code.
+# Using the existing `bun` user for the supervisor means bind-mounted host
+# directories (Camoucat cache, fpgen model) stay readable after the drop,
+# since the host user is also typically UID 1000.
+RUN useradd --system --uid 1001 --home-dir /home/browser --shell /usr/sbin/nologin browser \
+    && mkdir -p /home/browser \
+    && chown -R bun:bun /home/bun 2>/dev/null || true
 
 # POC navigator: Camoucat (anti-detect Firefox) behind a per-session loopback
 # HTTP CONNECT proxy whose upstream is the egress ingress (:9444) the exclave
@@ -61,12 +67,31 @@ RUN bun install --frozen-lockfile --production --filter @muzzle/navigator
 
 # Runtime sources: the navigator and its workspace dependencies
 # (@muzzle/validator and @muzzle/protocol, exports point at ./src).
+# /app stays ROOT-owned: with the compose read_only rootfs neither the
+# supervisor nor the browser can modify the code at runtime.
 COPY packages/validator/src ./packages/validator/src
 COPY packages/protocol/src ./packages/protocol/src
 COPY navigator/src ./navigator/src
 COPY navigator/docker-entrypoint.sh ./navigator/
-RUN chmod +x ./navigator/docker-entrypoint.sh \
-    && chown -R bun:bun /app/navigator /app/packages
+COPY navigator/browser-launcher.sh ./navigator/
+# BuildKit COPY preserves host file permissions — normalize so a restrictive
+# host umask (e.g. 0600 files) cannot lock the non-root supervisor out of the
+# code it must read. /app stays root-owned (read-only for everyone at runtime).
+RUN chmod -R a+rX /app \
+    && chmod +x ./navigator/docker-entrypoint.sh ./navigator/browser-launcher.sh
+
+# R4: the base image ships /home/bun as 0700. The uid-split wrapper
+# setpriv-drops the browser child to uid 1001, which must then exec the real
+# browser binary and read its sibling files (addons/, libs/) via the REAL
+# path under /home/bun/.cache/camoucat (the read-only cache bind mount).
+# Open the home dir to traverse-only (0711: no listing for group/other) at
+# build time — the compose rootfs is read-only, so this cannot be done at
+# container start. (Kept in a late layer so source changes do not invalidate
+# the install cache.) Nothing secret lives under /home/bun: TLS material is
+# in /run/navigator-tls(-secure) (root:bun 0640) and the control token is
+# env-only. Operators bind-mounting a cache with restrictive perms must keep
+# it world-traversable (o+x) for the browser uid.
+RUN chmod 0711 /home/bun
 
 # NOTE on pre-provisioning (this navigator has no internet route at runtime):
 # the Camoucat browser cache (~2.5 GB, pinned build v159.0-beta.48) and the
@@ -84,10 +109,14 @@ ENV HOME=/home/bun
 WORKDIR /app/navigator
 EXPOSE 9300 9444
 
-# The compose service must grant cap_add: NET_ADMIN so the entrypoint can
-# apply the egress lockdown (OUTPUT default-drop + UDP reject).
-# The entrypoint then drops to the bun user via setpriv with all capabilities
-# removed (--inh-caps=-all --bounding-set=-all --no-new-privs), so the browser
-# and control API run with zero capabilities and no_new_privs set.
+# The compose service grants the entrypoint root phase a minimal cap set on
+# top of cap_drop: ALL (NET_ADMIN for the lockdown, DAC_OVERRIDE to read
+# operator-mounted 0600 TLS keys, CHOWN for tmpfs ownership, SETUID/SETGID for
+# the drop). The entrypoint then drops to the bun supervisor via setpriv,
+# keeping only ambient CAP_SETUID/CAP_SETGID (for the browser uid-split
+# wrapper) + CAP_DAC_OVERRIDE (so the supervisor's Playwright driver can
+# delete the browser-uid-owned profile tree at close — Firefox umask 077);
+# the wrapper clears all caps before the browser exec, so the browser child
+# itself runs as uid 1001 with zero capabilities and NoNewPrivs.
 ENTRYPOINT ["/app/navigator/docker-entrypoint.sh"]
 CMD ["bun", "src/main.ts"]

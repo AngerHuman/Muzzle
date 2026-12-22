@@ -208,7 +208,11 @@ off — skips the public-IP rule; the e2e agent sets it because
 Navigator-side env: `NAVIGATOR_EGRESS_INGRESS_HOST`/`_PORT` (bind, default
 `0.0.0.0:9444`), `NAVIGATOR_EGRESS_TLS_KEY`/`_CERT` (ingress identity,
 fallback: the control-channel key/cert — one pair is REQUIRED, the data path
-never runs plaintext).
+never runs plaintext), `NAVIGATOR_CONTROL_HOST` (R4: control bind address,
+default loopback; compose pins the navigator_net static IP),
+`NAVIGATOR_CONTROL_SOURCE_CIDR` (R4: control-port INPUT/OUTPUT firewall
+scope), `NAVIGATOR_BROWSER_EXECUTABLE_PATH`/`NAVIGATOR_BROWSER_HOME` (R4:
+uid-split wrapper + browser home, exported by the entrypoint).
 
 ## The grant and its lifecycle
 
@@ -299,12 +303,22 @@ HELLO — the static-config invalidation path, no hook needed.
   (hex) and are compared with `timingSafeEqual` — no `Math.random()`/`Date.now()`.
 - **No hardcoded compose token**: `MUZZLE_NAVIGATOR_TOKEN` has no default; the
   navigator refuses to start with an empty token.
-- **Navigator privilege drop**: the entrypoint exits non-zero if the egress
-  lockdown cannot be applied/verified, then drops root via `setpriv` to the
-  `bun` user (uid 1000) with all capabilities removed
-  (`--inh-caps=-all --bounding-set=-all --no-new-privs`) before starting the
-  browser. After the drop, CapEff/CapPrm/CapInh/CapAmb are all 0 and
-  NoNewPrivs is 1.
+- **Navigator privilege drop + browser uid split (R4)**: the entrypoint exits
+  non-zero if the egress lockdown cannot be applied/verified, then drops root
+  via `setpriv` to the `bun` supervisor (uid 1000). The supervisor keeps ONLY
+  ambient CAP_SETUID/CAP_SETGID (so the browser wrapper can drop the child to
+  the dedicated `browser` uid (1001)) plus CAP_DAC_OVERRIDE (so Playwright,
+  running in the supervisor process, can delete the browser-uid-owned profile
+  tree at close — Firefox force-sets umask 077, making its profile subdirs
+  0700; without the cap, cleanup fails and leftover profiles hold session
+  cookies). Everything else is dropped and NoNewPrivs is set; the wrapper
+  clears inheritable+ambient before exec'ing the real
+  binary, so the browser runs with CapEff/CapPrm/CapInh/CapAmb all 0 and
+  NoNewPrivs 1 (verified in the e2e). Residual risk, accepted and documented:
+  a compromised SUPERVISOR could setuid and bypass file permissions (e.g.
+  read browser profile files) — it already sees all page content through the
+  control ops; its attack surface is the
+  token-authenticated control API on an isolated network, not the browser.
 - **Egress lockdown (fail-closed)**: OUTPUT policy DROP; only loopback and
   replies on the inbound service ports are allowed; all UDP rejected. The
   reply rules are SYN-guarded (`--sport 9300/9444 ! --syn`, no conntrack
@@ -362,18 +376,58 @@ HELLO — the static-config invalidation path, no hook needed.
   them). The Hub pins the CA via `MUZZLE_NAVIGATOR_CA_CERT`. Plaintext HTTP
   to the TLS port is rejected at the handshake layer. The Bearer token
   remains as a second auth factor.
-- **Container hardening** (P0-13): `shm_size: 1gb` (Firefox breaks with the
-  64m default), `mem_limit: 6g`, `pids_limit: 512` on the navigator service.
-  The entrypoint drops all capabilities via setpriv
-  (`--inh-caps=-all --bounding-set=-all --no-new-privs`).
+- **Control API bind isolation (R4)**: the control API binds ONLY
+  `NAVIGATOR_CONTROL_HOST` (compose pins the navigator_net static address;
+  default loopback) — egress_net peers have no listener to reach. When
+  `NAVIGATOR_CONTROL_SOURCE_CIDR` is set (compose: the navigator_net subnet),
+  the entrypoint additionally firewalls the control port on INPUT (only that
+  CIDR may connect) and destination-scopes its OUTPUT reply rule. The e2e
+  proves an egress_net container cannot reach :9300 while the Hub can.
+- **Browser/supervisor trust split (R4)**: the browser child runs as the
+  dedicated `browser` uid (1001) via the setpriv wrapper
+  (`NAVIGATOR_BROWSER_EXECUTABLE_PATH`, prepared by the entrypoint in
+  /opt/browser-runtime with fonts/version.json symlinks beside it). Its
+  environment is scrubbed to an allowlist (HOME/PATH/TMPDIR/LANG/LC_ALL/TZ —
+  no control token, no TLS paths), the TLS key material is copied to
+  root:bun 0640 tmpfs files readable only by the supervisor, /app is
+  root-owned under a read-only rootfs, and compose sets `cap_drop: ALL`,
+  `security_opt: no-new-privileges` and `read_only: true` with tmpfs overlays
+  for /tmp, the fontconfig cache, the browser home, the wrapper runtime dir
+  and the secure TLS dir. The e2e verifies: browser uid 1001 with zero
+  capabilities, browser uid cannot read the key or /proc/1/environ, and the
+  browser child env carries no control token.
+- **Per-session operation serialization (R4)**: every page operation
+  (navigate/snapshot/act/fill_secret/screenshot) runs under a per-session
+  lock; closeSession marks the session closed and removes it from the
+  registry FIRST (queued ops abort), waits briefly for in-flight ops
+  (bounded), then tears down in kill order — ingress revoke first (kills the
+  READY pool and active streams), then bounded proxy/context/browser closes
+  so an active CONNECT tunnel cannot deadlock shutdown. Operation backstop
+  timeouts taint the session (remove + async teardown) so a late-completing
+  Playwright call cannot mutate a session the caller already saw fail; a
+  browser launch completing after the launch timeout is closed on resolve.
+- **Fill_secret atomic re-check (R4)**: under the session lock, the live-URL
+  host check runs again IMMEDIATELY before each injection (after the
+  target-type check), so no navigator operation can navigate between
+  validation and fill, and a page-initiated navigation fails the second
+  check closed.
+- **Container hardening** (P0-13/R4): `shm_size: 1gb` (Firefox breaks with the
+  64m default), `mem_limit: 6g`, `pids_limit: 512`, `cap_drop: ALL` (only
+  NET_ADMIN survives for the entrypoint), `security_opt: no-new-privileges`,
+  `read_only: true` on the navigator service.
 - **Read-only cache/fpgen mounts** (P0-2): the Camoucat cache and fpgen
   model are mounted `:ro` (kernel-enforced EROFS). Writable runtime paths
-  (fontconfig cache, temp profiles) are provided via tmpfs overlays owned
-  by uid 1000.
-- **Bounded timeouts** (P1-19): Camoucat launch (120s), aria snapshot (30s),
-  screenshot (60s per attempt), navigate (30s), ingress HELLO (5s), OPEN
-  negotiation (10s), target dial (10s), ingress dial + TLS handshake (10s,
-  R3 — previously declared but not applied) all have bounded timeouts. The
+  (fontconfig cache, temp profiles, browser home, wrapper runtime dir, secure
+  TLS copies) are provided via tmpfs overlays (R4: rootfs is read-only).
+- **Bounded timeouts** (P1-19/R4): Camoucat launch (120s), aria snapshot (30s),
+  screenshot (60s per attempt), navigate (30s), act actions (30s), fill_secret
+  (30s), ingress HELLO (5s), OPEN negotiation (10s), target dial (10s),
+  ingress dial + TLS handshake (10s, R3 — previously declared but not
+  applied), closeSession teardown steps (proxy 10s / context 10s / browser
+  15s, R4) all have bounded timeouts. R4: each page operation also carries a
+  backstop above its native Playwright timeout that TAINTS the session
+  (remove + async teardown) when wedged, so a late completion cannot mutate
+  a live session. The
   Hub's browser.open wait (`MUZZLE_BROWSER_OPEN_READY_TIMEOUT_MS`, default
   150s) and the exclave client's browser.open op timeout (180s) are aligned
   ABOVE the 120s launch timeout (R3): a shorter wait would abandon an open
@@ -553,15 +607,21 @@ granted per-stream TLS egress data path dialed by the EgressManager):
   are removed on close (verified).
 - Anti-detect/anonymity guarantees, Chromium backend, multi-navigator scheduling,
   MFA/CAPTCHA takeover, persistent storageState: explicitly out of scope.
-- **Snapshot redaction covers value-carrying roles only** (textbox, searchbox,
-  spinbutton, combobox, listbox, slider `: value` suffixes). Editable text
-  rendered under other roles — a contenteditable div renders as
-  `- generic [ref=eN]: text`, byte-identical in shape to static leaf text —
-  is NOT redacted by the string-level parser. Multiline values inside
-  value-carrying controls are covered (the pinned renderer escapes newlines
-  inline). Known limitation, tracked in a separate ticket (Anytype
+- **Snapshot redaction is fail-closed (R4)**: value-carrying roles
+  (textbox, searchbox, spinbutton, combobox, listbox, slider) have their
+  `: value` suffixes redacted; malformed value-carrying lines are redacted
+  wholesale; YAML block-scalar headers (`: |`, `: >`) redact the header AND
+  the indented scalar content; bare-colon value-carrying parents redact their
+  indented subtree (multiline rendering shape). Contenteditable text renders
+  byte-identically to static text (`- generic [ref=eN]: text`), so no string
+  rule can distinguish it — when the page carries non-empty editable content
+  the navigator REFUSES the snapshot with the structured error
+  `snapshot_unredactable` (mapped through the Hub to the op error of the same
+  name) instead of risking a leak. Full contenteditable redaction coverage is
+  tracked in a separate ticket (Anytype
   `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`, "Navigator:
-  snapshot redaction for multiline and contenteditable values").
+  snapshot redaction for multiline and contenteditable values"); until it
+  lands, pages with rich-text editors cannot be snapshotted (fail-closed).
 
 ## Follow-ups (explicitly NOT in this change)
 

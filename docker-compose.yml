@@ -94,6 +94,12 @@ services:
       # rotation).
       NAVIGATOR_EGRESS_INGRESS_PORT: "9444"
       NAVIGATOR_EGRESS_INGRESS_HOST: "0.0.0.0"
+      # R4 control-channel isolation: the control API binds ONLY this address
+      # (the navigator's static navigator_net IP) — egress_net peers have no
+      # listener to reach. The entrypoint additionally firewalls the control
+      # port on INPUT to this subnet and destination-scopes its reply rule.
+      NAVIGATOR_CONTROL_HOST: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
+      NAVIGATOR_CONTROL_SOURCE_CIDR: "${MUZZLE_NAVIGATOR_NET_SUBNET:-172.28.0.0/24}"
       # P1-20: TLS for the Hub<->navigator control channel (carries secrets).
       # The navigator REFUSES to start without both key+cert unless
       # NAVIGATOR_ALLOW_INSECURE_HTTP=1 is set (dev-only). Production MUST
@@ -117,8 +123,23 @@ services:
         ipv4_address: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
       egress_net:
     cap_add:
-      - NET_ADMIN # entrypoint applies the egress lockdown (iptables/ip6tables)
-    # P0-13 container hardening:
+      # Entrypoint root phase only (all dropped before the supervisor starts;
+      # NoNewPrivs prevents any regain via setuid/file capabilities):
+      - NET_ADMIN # iptables/ip6tables egress lockdown
+      - DAC_OVERRIDE # read operator-provided TLS keys mounted 0600 (host uid);
+        # ALSO kept by the supervisor (ambient) so Playwright can delete the
+        # browser-uid-owned profile tree at close (Firefox umask 077 makes
+        # its subdirs 0700) — the wrapper clears all caps before the browser
+        # exec, so the browser itself keeps none
+      - CHOWN # prepare tmpfs ownership (browser home, secure TLS dir)
+      - SETUID # setpriv drop to the bun supervisor
+      - SETGID # setpriv drop to the bun supervisor
+    cap_drop:
+      - ALL # everything else is dropped for the container root phase
+    security_opt:
+      - no-new-privileges:true # no setuid/file-capability privilege gain, anywhere
+    read_only: true # rootfs read-only; writable paths are the tmpfs mounts below
+    # P0-13/R4 container hardening:
     # - shm_size 1gb: Firefox's default 64m /dev/shm causes tab crashes.
     # - mem_limit 6g: bounds the browser's memory; a runaway page cannot
     #   exhaust the host. Budget: 2 GB worst case per Camoucat+Firefox
@@ -130,6 +151,12 @@ services:
     #   kernel OOM-kills the navigator and ALL sessions at once.
     # - pids_limit 512: bounds process count (Firefox spawns many processes);
     #   prevents fork bombs from a compromised page.
+    # - R4 read_only + cap_drop ALL + no-new-privileges: the supervisor runs
+    #   as uid 1000 (bun) with only ambient CAP_SETUID/CAP_SETGID (for the
+    #   browser uid-split wrapper) + CAP_DAC_OVERRIDE (so Playwright can
+    #   delete the browser-uid-owned profile tree at close — Firefox umask
+    #   077 makes its subdirs 0700); the browser child runs as uid 1001 with
+    #   zero capabilities. /app is root-owned and read-only for both.
     shm_size: "1gb"
     mem_limit: "6g"
     pids_limit: 512
@@ -156,15 +183,29 @@ services:
       # — the model files are immutable inputs; the launcher's transient
       # lock file is handled by the tmpfs overlay below.
       - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen:ro
-    # Writable runtime paths via tmpfs (container-local, lost on restart):
+    # Writable runtime paths via tmpfs (container-local, lost on restart;
+    # required because the rootfs is read-only):
     # - fontconfig: the launcher writes a runtime conf here at every launch
     #   (the hash varies with the container's font set). Without a writable
     #   overlay, launches fail with EROFS on the :ro cache mount.
-    # - The entrypoint chowns these to the bun user (uid 1000) before
-    #   dropping root.
+    # - /tmp: Playwright temp profiles, crash dumps (world-writable).
+    # - R4 /home/browser: the browser uid's (1001) home — profile probe dir
+    #   and any browser-local state; owned by the browser uid, not the
+    #   supervisor, so the supervisor cannot read browser-state files either.
+    # - R4 /opt/browser-runtime: the uid-split wrapper + symlinks the
+    #   entrypoint prepares at start (root-owned).
+    # - R4 /run/navigator-tls-secure: root:bun 0640 copies of the TLS key
+    #   material, readable only by the supervisor.
+    # The entrypoint chowns/prepares these while still root, before dropping
+    # privileges (the compose uid/gid settings are the primary mechanism).
     tmpfs:
       - /home/bun/.cache/camoucat/fontconfig:uid=1000,gid=1000,mode=0755,size=64m
       - /tmp:uid=1000,gid=1000,mode=1777,size=512m
+      - /home/browser:uid=1001,gid=1001,mode=0755,size=256m
+      # exec: Docker mounts tmpfs noexec by default — the uid-split wrapper
+      # must be executable from here (root-owned dir, root-owned script only).
+      - /opt/browser-runtime:exec,mode=0755,size=16m
+      - /run/navigator-tls-secure:mode=0755,size=1m
 
 networks:
   # Hub-side internal network for the optional navigator (profile

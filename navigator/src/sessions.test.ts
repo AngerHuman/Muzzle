@@ -20,7 +20,9 @@ import { join } from "node:path";
 import { EgressIngress } from "./egress-ingress";
 import {
   act,
+  buildBrowserEnv,
   closeSession,
+  configureBrowserLaunch,
   fillSecret,
   getCurrentUrl,
   killAll,
@@ -188,12 +190,72 @@ describe("redactSnapshotValues", () => {
     expect(redactSnapshotValues("")).toBe("");
   });
 
-  test("malformed lines are left unchanged (fail-open on parse, not fail-closed on redaction)", () => {
-    // Unterminated quote — parser cannot determine structure, leaves line as-is.
-    // This is safe because the line is malformed and unlikely to carry a real value.
+  test("R4: malformed value-carrying lines are redacted wholesale (fail-closed)", () => {
+    // Unterminated quote — the parser cannot determine the structure, so the
+    // line is redacted wholesale instead of being returned unchanged (the old
+    // behavior returned it as-is, which could leak a value on a malformed line).
     const input = '- textbox "Unterminated [ref=e1]: secret';
     const out = redactSnapshotValues(input);
-    expect(out).toBe(input);
+    expect(out).not.toContain("secret");
+    expect(out).toContain("[REDACTED]");
+  });
+
+  test("R4: malformed non-value-carrying lines are left unchanged", () => {
+    // Static-text roles carry no form values; the contenteditable guard in
+    // snapshot() covers the indistinguishable case, so the parser leaves
+    // malformed static lines alone.
+    const input = '- generic "Unterminated [ref=e1]: static text';
+    expect(redactSnapshotValues(input)).toBe(input);
+  });
+
+  test("R4: block-scalar header value redacts the header and the indented content", () => {
+    const input = [
+      '- textbox "Notes" [ref=e1]: |',
+      "  secret line one",
+      "  secret line two",
+      '- heading "After" [ref=e2]',
+    ].join("\n");
+    const out = redactSnapshotValues(input);
+    expect(out).not.toContain("secret line one");
+    expect(out).not.toContain("secret line two");
+    expect(out).toContain("[REDACTED]");
+    // The dedented line after the scalar survives.
+    expect(out).toContain('- heading "After" [ref=e2]');
+  });
+
+  test("R4: folded block scalar (>) is redacted the same way", () => {
+    const input = ["- textbox [ref=e1]: >-", "  folded secret", "- text: static"].join("\n");
+    const out = redactSnapshotValues(input);
+    expect(out).not.toContain("folded secret");
+    expect(out).toContain("- text: static");
+  });
+
+  test("R4: bare-colon value-carrying parent redacts its indented subtree", () => {
+    // Multiline rendering shape: the value lives on the child lines.
+    const input = [
+      '- textbox "Notes" [ref=e1]:',
+      '  - text: "secret line one"',
+      '  - text: "secret line two"',
+      '- heading "After" [ref=e2]',
+    ].join("\n");
+    const out = redactSnapshotValues(input);
+    expect(out).not.toContain("secret line one");
+    expect(out).not.toContain("secret line two");
+    expect(out).toContain('- heading "After" [ref=e2]');
+  });
+
+  test("R4: bare-colon static parent keeps its subtree (no value semantics)", () => {
+    const input = ["- generic:", '  - text: "static child"'].join("\n");
+    expect(redactSnapshotValues(input)).toBe(input);
+  });
+
+  test("R4: multiline inline-escaped value is redacted on one line", () => {
+    // The pinned renderer escapes newlines inline — the value stays on the
+    // redacted line.
+    const input = '- textbox "Notes" [ref=e1]: line1\\nline2 SECRET';
+    const out = redactSnapshotValues(input);
+    expect(out).not.toContain("SECRET");
+    expect(out).toContain("[REDACTED]");
   });
 });
 
@@ -440,5 +502,45 @@ describe.skipIf(!hasOpenssl)("closeSession during an in-flight open (R3)", () =>
 
   test("closeSession still answers unknown_session when nothing is in flight", async () => {
     await expect(closeSession("bs_never_opened")).rejects.toBeInstanceOf(UnknownSessionError);
+  });
+});
+
+describe("R4 browser child env scrub (buildBrowserEnv)", () => {
+  const ORIGINAL_ENV = { ...process.env };
+
+  test("only the allowlist survives; supervisor secrets never reach the child", () => {
+    process.env.NAVIGATOR_CONTROL_TOKEN = "super-secret-token";
+    process.env.NAVIGATOR_TLS_KEY = "/run/navigator-tls-secure/control.key";
+    process.env.NAVIGATOR_EGRESS_TLS_KEY = "/run/navigator-tls-secure/egress.key";
+    process.env.AWS_SECRET_ACCESS_KEY = "cloud-secret";
+    process.env.HOME = "/home/bun";
+    process.env.PATH = "/usr/bin";
+    try {
+      const env = buildBrowserEnv();
+      // Every key must be from the allowlist (the ambient test env may
+      // carry extra allowlist vars like LANG/TMPDIR — subset, not equality).
+      const allowlist = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"];
+      for (const key of Object.keys(env)) {
+        expect(allowlist).toContain(key);
+      }
+      expect(env.HOME).toBe("/home/bun");
+      expect(env.PATH).toBe("/usr/bin");
+      expect(JSON.stringify(env)).not.toContain("super-secret-token");
+      expect(JSON.stringify(env)).not.toContain("control.key");
+      expect(JSON.stringify(env)).not.toContain("cloud-secret");
+    } finally {
+      process.env = { ...ORIGINAL_ENV };
+    }
+  });
+
+  test("configureBrowserLaunch home override replaces HOME", () => {
+    process.env.HOME = "/home/bun";
+    try {
+      configureBrowserLaunch({ home: "/home/browser" });
+      expect(buildBrowserEnv().HOME).toBe("/home/browser");
+    } finally {
+      configureBrowserLaunch({});
+      process.env = { ...ORIGINAL_ENV };
+    }
   });
 });

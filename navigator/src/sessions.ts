@@ -41,22 +41,42 @@ export const SNAPSHOT_TIMEOUT_MS = 30_000;
 export const SCREENSHOT_TIMEOUT_MS = 60_000;
 /** Max navigation timeout (matches the Playwright goto timeout). */
 export const NAVIGATE_TIMEOUT_MS = 30_000;
+/** Max time for one act action (click/fill/type/press). */
+export const ACT_TIMEOUT_MS = 30_000;
+/** Max time for one fill_secret operation (all fields). */
+export const FILL_TIMEOUT_MS = 30_000;
 /** Max aria snapshot bytes the control API will return. */
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024; // 1 MiB
+/** R4: bounded waits inside closeSession/killAll teardown. */
+export const PROXY_STOP_TIMEOUT_MS = 10_000;
+export const CONTEXT_CLOSE_TIMEOUT_MS = 10_000;
+export const BROWSER_CLOSE_TIMEOUT_MS = 15_000;
+/** R4: how long closeSession waits for in-flight ops before tearing down anyway. */
+export const CLOSE_LOCK_WAIT_MS = 5_000;
+/**
+ * R4: backstop margin above a Playwright-native timeout. The native timeout
+ * aborts the operation inside Playwright; the backstop only fires when the
+ * operation is wedged beyond it, and then taints the session (fail-closed).
+ */
+const BACKSTOP_MARGIN_MS = 5_000;
 
 /**
  * Race a promise against a deadline. On timeout, rejects with a sanitized
  * NavigatorError — the underlying operation may still be running, but the
- * caller is unblocked and the error never leaks internals.
+ * caller is unblocked and the error never leaks internals. R4: onTimeout
+ * runs when the deadline fires (used to taint the session so a late
+ * completion cannot mutate a session the caller already saw fail).
  */
 function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
   timeoutCode?: string,
+  onTimeout?: () => void,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      onTimeout?.();
       reject(new NavigatorError(timeoutMessage, timeoutCode));
     }, timeoutMs);
     promise.then(
@@ -78,6 +98,10 @@ interface CamoucatLaunchOptions {
   geoip?: string | boolean;
   block_webrtc?: boolean;
   i_know_what_im_doing?: boolean;
+  /** R4: scrubbed child environment (replaces the process.env copy). */
+  env?: Record<string, string>;
+  /** R4: custom browser executable (the uid-split wrapper in compose). */
+  executable_path?: string;
 }
 
 type CamoucatLauncher = (options: CamoucatLaunchOptions) => Promise<Browser>;
@@ -85,6 +109,45 @@ type CamoucatLauncher = (options: CamoucatLaunchOptions) => Promise<Browser>;
 // ESM-only package: a bare specifier resolves when the navigator cwd contains
 // node_modules; an absolute path works too (ESM ignores NODE_PATH).
 const { Camoucat } = (await import(CAMOUCAT_ENTRY)) as { Camoucat: CamoucatLauncher };
+
+// ---------------------------------------------------------------------------
+// R4: browser child launch configuration (browser/supervisor isolation).
+// main.ts validates the env and pushes it here. When executablePath is set
+// (compose: the uid-split wrapper prepared by docker-entrypoint.sh), the
+// launcher execs the wrapper instead of the raw browser binary, and the
+// child environment is scrubbed to an allowlist — no control token, no TLS
+// key paths, no supervisor secrets reach the browser process.
+// ---------------------------------------------------------------------------
+
+export interface BrowserLaunchConfig {
+  executablePath?: string;
+  home?: string;
+}
+
+let browserLaunch: BrowserLaunchConfig = {};
+
+export function configureBrowserLaunch(cfg: BrowserLaunchConfig): void {
+  browserLaunch = cfg;
+}
+
+/** Env vars the browser child may inherit; everything else is scrubbed. */
+const BROWSER_ENV_ALLOWLIST = ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TZ"] as const;
+
+/**
+ * R4: the browser child environment — an allowlist scrub of the supervisor
+ * env (no control token, no TLS key paths, no supervisor secrets). Exported
+ * for the unit test; the wrapper additionally refuses to launch if a
+ * supervisor secret reaches the child env (fail-closed backstop).
+ */
+export function buildBrowserEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of BROWSER_ENV_ALLOWLIST) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  if (browserLaunch.home !== undefined) env.HOME = browserLaunch.home;
+  return env;
+}
 
 /** Unknown sessionId — the control API maps this to 404. Message is safe to return. */
 export class UnknownSessionError extends Error {
@@ -116,6 +179,15 @@ interface Session {
   page: Page;
   /** The per-session loopback CONNECT proxy (stopped at closeSession). */
   proxy: ConnectProxyHandle;
+  /**
+   * R4: serialized operation chain. Every page operation (navigate,
+   * snapshot, act, fill_secret, screenshot) runs under this lock so ops
+   * cannot interleave on one page; closeSession marks the session closed
+   * before teardown so queued ops abort instead of mutating a dead session.
+   */
+  lock: Promise<void>;
+  /** R4: set the moment close/taint starts; ops check it under the lock. */
+  closed: boolean;
 }
 
 const sessions = new Map<string, Session>();
@@ -153,6 +225,64 @@ function getSession(sessionId: string): Session {
   const session = sessions.get(sessionId);
   if (session === undefined) throw new UnknownSessionError();
   return session;
+}
+
+/**
+ * R4: run fn under the session's operation lock. Ops serialize on one page;
+ * the stored chain never rejects, so one failed op does not poison the queue.
+ */
+function withSessionLock<T>(session: Session, fn: () => Promise<T>): Promise<T> {
+  const run = session.lock.then(fn, fn);
+  session.lock = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/**
+ * R4: teardown shared by closeSession and taintSession. Order matters: the
+ * ingress revoke comes FIRST — it kills the READY pool and every active
+ * stream the loopback proxy may be waiting on, so the proxy stop and the
+ * browser close cannot deadlock on an active CONNECT tunnel. Every await is
+ * bounded so a wedged component cannot hang shutdown.
+ */
+async function teardownSession(session: Session, sessionId: string, reason: string): Promise<void> {
+  egressIngress?.revokeSession(sessionId, reason);
+  await withTimeout(
+    session.proxy.stop(),
+    PROXY_STOP_TIMEOUT_MS,
+    "proxy stop timed out",
+    "proxy_stop_timeout",
+  ).catch(() => {});
+  await withTimeout(
+    session.context.close(),
+    CONTEXT_CLOSE_TIMEOUT_MS,
+    "context close timed out",
+    "context_close_timeout",
+  ).catch(() => {});
+  await withTimeout(
+    session.browser.close(),
+    BROWSER_CLOSE_TIMEOUT_MS,
+    "browser close timed out",
+    "browser_close_timeout",
+  ).catch(() => {});
+}
+
+/**
+ * R4: fail-closed response to an operation that wedged past its backstop
+ * timeout. The session is removed from the registry immediately (no new op
+ * can start) and torn down asynchronously — a late-completing Playwright
+ * call then fails against a dead browser instead of mutating a session the
+ * caller already saw fail.
+ */
+function taintSession(sessionId: string, reason: string): void {
+  const session = sessions.get(sessionId);
+  if (session === undefined || session.closed) return;
+  session.closed = true;
+  sessions.delete(sessionId);
+  logLine({ event: "session.tainted", sessionId, reason });
+  void teardownSession(session, sessionId, reason).catch(() => {});
 }
 
 export interface OpenSessionInput {
@@ -246,21 +376,41 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
       // through the proxy and fail on the egress allowlist.
       // P1-19: bounded launch timeout — a wedged Camoucat launch must not
       // hang the control API forever.
+      // R4: the child environment is scrubbed to an allowlist (no control
+      // token, no TLS paths, no supervisor secrets) and, when configured,
+      // the executable is the uid-split wrapper instead of the raw binary.
+      const launchPromise = Camoucat({
+        headless: true,
+        proxy: {
+          server: `http://127.0.0.1:${proxy.port}`,
+          username: proxyUsername,
+          password: proxyPassword,
+        },
+        geoip: false,
+        block_webrtc: true,
+        i_know_what_im_doing: true,
+        env: buildBrowserEnv(),
+        ...(browserLaunch.executablePath !== undefined
+          ? { executable_path: browserLaunch.executablePath }
+          : {}),
+      });
+      // R4: a launch that completes AFTER the timeout fired must not leak a
+      // live browser — close it the moment it resolves.
+      let launchTimedOut = false;
+      void launchPromise.then(
+        (lateBrowser) => {
+          if (launchTimedOut) void lateBrowser.close().catch(() => {});
+        },
+        () => {},
+      );
       browser = await withTimeout(
-        Camoucat({
-          headless: true,
-          proxy: {
-            server: `http://127.0.0.1:${proxy.port}`,
-            username: proxyUsername,
-            password: proxyPassword,
-          },
-          geoip: false,
-          block_webrtc: true,
-          i_know_what_im_doing: true,
-        }),
+        launchPromise,
         LAUNCH_TIMEOUT_MS,
         "browser launch timed out",
         "launch_timeout",
+        () => {
+          launchTimedOut = true;
+        },
       );
     } catch (err) {
       tearDownEgress();
@@ -290,7 +440,14 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         await browser.close().catch(() => {});
         throw new NavigatorError("session cancelled during open");
       }
-      sessions.set(input.sessionId, { browser, context, page, proxy: proxy as ConnectProxyHandle });
+      sessions.set(input.sessionId, {
+        browser,
+        context,
+        page,
+        proxy: proxy as ConnectProxyHandle,
+        lock: Promise.resolve(),
+        closed: false,
+      });
       proxy = null; // ownership moved into the session record
       ingressRegistered = false; // ownership moved into the session record
     } catch (err) {
@@ -316,18 +473,32 @@ export interface NavigateResult {
 }
 
 export async function navigate(sessionId: string, url: string): Promise<NavigateResult> {
-  const { page } = getSession(sessionId);
-  try {
-    await page.goto(url, { timeout: NAVIGATE_TIMEOUT_MS });
-  } catch (err) {
-    if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
-      // Structured code (R3): the Hub maps "not_allowed" onto its own
-      // not_allowed error instead of the generic navigator_error.
-      throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+  const session = getSession(sessionId);
+  return withSessionLock(session, async () => {
+    if (session.closed) throw new UnknownSessionError();
+    const { page } = session;
+    try {
+      // R4: the backstop races the goto above its native timeout — a
+      // navigation wedged past both taints the session so a late completion
+      // cannot mutate a session the caller already saw fail.
+      await withTimeout(
+        page.goto(url, { timeout: NAVIGATE_TIMEOUT_MS }),
+        NAVIGATE_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+        "navigation timed out",
+        "navigate_timeout",
+        () => taintSession(sessionId, "navigate timeout"),
+      );
+    } catch (err) {
+      if (err instanceof NavigatorError) throw err;
+      if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
+        // Structured code (R3): the Hub maps "not_allowed" onto its own
+        // not_allowed error instead of the generic navigator_error.
+        throw new NavigatorError("navigation blocked by egress policy", "not_allowed");
+      }
+      throw new NavigatorError("navigation failed");
     }
-    throw new NavigatorError("navigation failed");
-  }
-  return { url: page.url(), title: await page.title() };
+    return { url: page.url(), title: await page.title() };
+  });
 }
 
 /**
@@ -387,7 +558,7 @@ function parseQuotedString(s: string, pos: number): number {
  * Redact form-control values from one aria-snapshot line.
  *
  * Parses the line structure strictly left-to-right:
- *   `- <role> ["accessible-name"] {[meta]=..}* [": " value]`
+ *   `- <role> ["accessible-name"] {[meta]=..}* [": " value | ":"]`
  *
  * The accessible name is a double-quoted string (with \" escapes). Metadata
  * markers are `[...]` bracketed tokens. The value delimiter is `: ` appearing
@@ -399,13 +570,46 @@ function parseQuotedString(s: string, pos: number): number {
  * parser knows exactly where the metadata portion ends and the value begins.
  * A value like `SECRET[abc]PASSWORD` is redacted because `[abc]` appears
  * AFTER the `: ` delimiter, not before it.
+ *
+ * R4 fail-closed semantics (round-4 finding): a line that cannot be
+ * confidently classified never returns its original value —
+ * - malformed value-carrying lines (unterminated quote/bracket) are redacted
+ *   wholesale instead of being returned unchanged;
+ * - a YAML block-scalar header (`: |`, `: >`) as the entire value redacts
+ *   the header AND the indented scalar content that follows (any role —
+ *   block-scalar content is never returned raw);
+ * - a bare trailing `:` on a value-carrying role means child lines follow
+ *   that may carry the value (multiline rendering) — the indented subtree is
+ *   redacted as well.
+ * Static text on non-value-carrying roles is preserved; contenteditable text
+ * (byte-identical in shape to static text) is guarded by the DOM check in
+ * snapshot(), which refuses the snapshot outright.
  */
-function redactSnapshotLine(line: string): string {
+interface RedactedLine {
+  line: string;
+  /** Indent of a line whose following more-indented lines must be redacted. */
+  redactBelow: number | null;
+}
+
+/** R4: YAML block-scalar header (|, >, optional indent/chomp modifiers) as the entire inline value. */
+const BLOCK_SCALAR_HEADER_RE = /^[|>][0-9+-]{0,2}$/;
+
+/** Number of leading spaces of a snapshot line (the renderer indents by 2). */
+function leadingSpaces(line: string): number {
+  let n = 0;
+  while (n < line.length && line[n] === " ") n++;
+  return n;
+}
+
+function redactSnapshotLine(line: string): RedactedLine {
+  const indent = leadingSpaces(line);
+  const unchanged: RedactedLine = { line, redactBelow: null };
   // Match: optional leading whitespace, "- ", role name (lowercase letters)
   const roleMatch = /^(\s*-\s+)([a-z]+)/.exec(line);
-  if (!roleMatch) return line;
+  if (!roleMatch) return unchanged;
   const role = roleMatch[2];
-  if (role === undefined || !VALUE_CARRYING_ROLES.has(role)) return line;
+  if (role === undefined) return unchanged;
+  const valueCarrying = VALUE_CARRYING_ROLES.has(role);
 
   let pos = roleMatch[0].length;
   pos = skipWhitespace(line, pos);
@@ -414,7 +618,11 @@ function redactSnapshotLine(line: string): string {
   // colons — the parser handles all of these correctly).
   if (line[pos] === '"') {
     const afterQuote = parseQuotedString(line, pos);
-    if (afterQuote === -1) return line; // malformed — leave unchanged
+    if (afterQuote === -1) {
+      // R4 fail-closed: an unparseable value-carrying line is redacted
+      // wholesale instead of being returned unchanged.
+      return valueCarrying ? { line: `${roleMatch[0]} [REDACTED]`, redactBelow: null } : unchanged;
+    }
     pos = skipWhitespace(line, afterQuote);
   }
 
@@ -423,17 +631,32 @@ function redactSnapshotLine(line: string): string {
   // looking for markers — everything after is the value.
   while (pos < line.length && line[pos] === "[") {
     const markerEnd = line.indexOf("]", pos);
-    if (markerEnd === -1) return line; // malformed — leave unchanged
+    if (markerEnd === -1) {
+      return valueCarrying ? { line: `${roleMatch[0]} [REDACTED]`, redactBelow: null } : unchanged;
+    }
     pos = skipWhitespace(line, markerEnd + 1);
+  }
+
+  // Bare trailing colon: child lines follow. On a value-carrying role those
+  // children may carry the value (multiline rendering) — redact the subtree.
+  if (line[pos] === ":" && pos + 1 >= line.length) {
+    return valueCarrying ? { line, redactBelow: indent } : unchanged;
   }
 
   // Value delimiter: `: ` (colon + space) after the metadata portion.
   if (line[pos] === ":" && line[pos + 1] === " ") {
-    return `${line.slice(0, pos)}: [REDACTED]`;
+    const value = line.slice(pos + 2);
+    // R4: a block-scalar header as the entire value — the indented scalar
+    // content follows on the next lines and is never returned raw (any role).
+    if (BLOCK_SCALAR_HEADER_RE.test(value)) {
+      return { line: `${line.slice(0, pos)}: [REDACTED]`, redactBelow: indent };
+    }
+    if (!valueCarrying) return unchanged;
+    return { line: `${line.slice(0, pos)}: [REDACTED]`, redactBelow: null };
   }
 
   // No value suffix — line unchanged.
-  return line;
+  return unchanged;
 }
 
 /**
@@ -444,12 +667,29 @@ function redactSnapshotLine(line: string): string {
  * from the snapshot string. The parser above handles adversarial values
  * containing `]`, `[`, `:`, quotes, and bracket-pairs correctly because it
  * parses the line structure rather than scanning for patterns.
+ *
+ * R4 fail-closed: lines under a redacted block-scalar header or a bare-colon
+ * value-carrying parent are replaced with `[REDACTED]` markers — the original
+ * value lines are never returned.
  */
 export function redactSnapshotValues(snapshot: string): string {
-  return snapshot
-    .split("\n")
-    .map((line) => redactSnapshotLine(line))
-    .join("\n");
+  const out: string[] = [];
+  let redactBelowIndent: number | null = null;
+  for (const line of snapshot.split("\n")) {
+    const indent = leadingSpaces(line);
+    if (redactBelowIndent !== null) {
+      if (line.trim() === "" || indent > redactBelowIndent) {
+        // Still inside the redacted subtree/scalar (blank lines included).
+        out.push(line.trim() === "" ? line : `${" ".repeat(indent)}- [REDACTED]`);
+        continue;
+      }
+      redactBelowIndent = null; // dedent: the redacted region is over
+    }
+    const redacted = redactSnapshotLine(line);
+    out.push(redacted.line);
+    if (redacted.redactBelow !== null) redactBelowIndent = redacted.redactBelow;
+  }
+  return out.join("\n");
 }
 
 /**
@@ -469,29 +709,98 @@ export function redactSnapshotValues(snapshot: string): string {
  * - page JS can observe the cleared values during the capture window;
  * - shadow DOM controls are not reached by querySelectorAll.
  *
- * Pure snapshot-string redaction avoids all of these issues. The parser
- * carries the full guarantee.
+ * Pure snapshot-string redaction avoids all of these issues.
+ *
+ * R4 fail-closed additions:
+ * - every operation runs under the per-session lock, with a backstop timeout
+ *   that taints the session (a wedged capture cannot mutate a live session);
+ * - contenteditable text renders byte-identically to static text in the aria
+ *   snapshot, so the string parser cannot tell them apart — when the page
+ *   carries non-empty editable content the snapshot is REFUSED with an
+ *   explicit error instead of risking a leak (feature coverage is tracked in
+ *   a separate ticket; fail-closed until then).
  */
 export async function snapshot(sessionId: string): Promise<string> {
-  const { page } = getSession(sessionId);
+  const session = getSession(sessionId);
+  return withSessionLock(session, async () => {
+    if (session.closed) throw new UnknownSessionError();
+    const { page } = session;
+    await assertSnapshotRedactable(page, sessionId);
+    // mode "ai" emits [ref=eN] markers for interactable elements.
+    // P1-19: bounded snapshot timeout — a wedged page must not hang the
+    // control API forever.
+    const raw = await withTimeout(
+      page.locator("body").ariaSnapshot({ mode: "ai" }),
+      SNAPSHOT_TIMEOUT_MS,
+      "snapshot timed out",
+      "snapshot_timeout",
+      () => taintSession(sessionId, "snapshot timeout"),
+    );
+    // P1-19: enforce a maximum snapshot size — a pathological page must not
+    // blow past the ops frame budget.
+    if (new TextEncoder().encode(raw).length > MAX_SNAPSHOT_BYTES) {
+      throw new NavigatorError("snapshot too large", "snapshot_too_large");
+    }
+    // Re-check after the capture: editable content that appeared during the
+    // capture must not slip through either.
+    await assertSnapshotRedactable(page, sessionId);
+    // Redact form-control values from the snapshot string. The parser handles
+    // all adversarial value shapes (brackets, colons, quotes, bracket-pairs).
+    return redactSnapshotValues(raw);
+  });
+}
 
-  // mode "ai" emits [ref=eN] markers for interactable elements.
-  // P1-19: bounded snapshot timeout — a wedged page must not hang the
-  // control API forever.
-  const raw = await withTimeout(
-    page.locator("body").ariaSnapshot({ mode: "ai" }),
-    SNAPSHOT_TIMEOUT_MS,
-    "snapshot timed out",
-    "snapshot_timeout",
-  );
-  // P1-19: enforce a maximum snapshot size — a pathological page must not
-  // blow past the ops frame budget.
-  if (new TextEncoder().encode(raw).length > MAX_SNAPSHOT_BYTES) {
-    throw new NavigatorError("snapshot too large", "snapshot_too_large");
+/**
+ * R4 fail-closed guard: refuse the snapshot when the page carries non-empty
+ * contenteditable content. Such text renders as `- generic [ref=eN]: text` —
+ * byte-identical in shape to static leaf text — so no string-level rule can
+ * distinguish a secret typed into a contenteditable from ordinary page text.
+ * The check runs in the page (bounded by the snapshot timeout); a failed
+ * check fails closed as well.
+ */
+async function assertSnapshotRedactable(page: Page, sessionId: string): Promise<void> {
+  let found = true; // fail closed unless the check proves otherwise
+  try {
+    found = await withTimeout(
+      page.evaluate(() => {
+        // Runs in the browser where DOM types exist; this workspace has no
+        // DOM lib, hence the structural casts.
+        const doc = (
+          globalThis as unknown as {
+            document?: { querySelectorAll: (sel: string) => ArrayLike<unknown> };
+          }
+        ).document;
+        if (doc === undefined) return true;
+        const all = doc.querySelectorAll("*");
+        for (let i = 0; i < all.length; i++) {
+          const el = all[i] as unknown as {
+            isContentEditable?: boolean;
+            textContent?: string | null;
+          };
+          if (el.isContentEditable === true && (el.textContent ?? "").trim() !== "") {
+            return true;
+          }
+        }
+        return false;
+      }),
+      SNAPSHOT_TIMEOUT_MS,
+      "snapshot timed out",
+      "snapshot_timeout",
+      () => taintSession(sessionId, "snapshot timeout"),
+    );
+  } catch (err) {
+    if (err instanceof NavigatorError) throw err;
+    throw new NavigatorError(
+      "snapshot withheld: cannot verify page content",
+      "snapshot_unredactable",
+    );
   }
-  // Redact form-control values from the snapshot string. The parser handles
-  // all adversarial value shapes (brackets, colons, quotes, bracket-pairs).
-  return redactSnapshotValues(raw);
+  if (found) {
+    throw new NavigatorError(
+      "snapshot withheld: page contains unredactable editable content",
+      "snapshot_unredactable",
+    );
+  }
 }
 
 export interface ActInput {
@@ -505,55 +814,64 @@ export interface ActInput {
  * Whitelisted actions only — no evaluate, no arbitrary selectors, no file://,
  * no navigation. Targets are aria-ref locators from a previous snapshot, so
  * the agent never touches raw CDP/Playwright selectors.
+ *
+ * R4: serialized under the per-session lock; each action carries a native
+ * Playwright timeout plus a backstop that taints the session when wedged.
  */
 export async function act(sessionId: string, input: ActInput): Promise<void> {
-  const { page } = getSession(sessionId);
-  const target = (ref: string): Locator => page.locator(`aria-ref=${ref}`);
-  switch (input.action) {
-    case "click": {
-      const ref = input.ref;
-      if (ref === undefined) throw new NavigatorError("click requires ref");
-      await runAction("click", () => target(ref).click());
-      break;
-    }
-    case "fill": {
-      const ref = input.ref;
-      const text = input.text;
-      if (ref === undefined || text === undefined) {
-        throw new NavigatorError("fill requires ref and text");
+  const session = getSession(sessionId);
+  return withSessionLock(session, async () => {
+    if (session.closed) throw new UnknownSessionError();
+    const { page } = session;
+    const target = (ref: string): Locator => page.locator(`aria-ref=${ref}`);
+    const run = (action: string, fn: () => Promise<void>): Promise<void> =>
+      withTimeout(
+        fn(),
+        ACT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+        `action ${action} timed out`,
+        "act_timeout",
+        () => taintSession(sessionId, "act timeout"),
+      ).catch((err) => {
+        if (err instanceof NavigatorError) throw err;
+        // Playwright action errors can echo input values or page content.
+        throw new NavigatorError(`action ${action} failed`);
+      });
+    switch (input.action) {
+      case "click": {
+        const ref = input.ref;
+        if (ref === undefined) throw new NavigatorError("click requires ref");
+        await run("click", () => target(ref).click({ timeout: ACT_TIMEOUT_MS }));
+        break;
       }
-      await runAction("fill", () => target(ref).fill(text));
-      break;
-    }
-    case "type": {
-      const ref = input.ref;
-      const text = input.text;
-      if (ref === undefined || text === undefined) {
-        throw new NavigatorError("type requires ref and text");
+      case "fill": {
+        const ref = input.ref;
+        const text = input.text;
+        if (ref === undefined || text === undefined) {
+          throw new NavigatorError("fill requires ref and text");
+        }
+        await run("fill", () => target(ref).fill(text, { timeout: ACT_TIMEOUT_MS }));
+        break;
       }
-      await runAction("type", () => target(ref).pressSequentially(text));
-      break;
-    }
-    case "press": {
-      const ref = input.ref;
-      const key = input.key;
-      if (ref === undefined || key === undefined) {
-        throw new NavigatorError("press requires ref and key");
+      case "type": {
+        const ref = input.ref;
+        const text = input.text;
+        if (ref === undefined || text === undefined) {
+          throw new NavigatorError("type requires ref and text");
+        }
+        await run("type", () => target(ref).pressSequentially(text, { timeout: ACT_TIMEOUT_MS }));
+        break;
       }
-      await runAction("press", () => target(ref).press(key));
-      break;
+      case "press": {
+        const ref = input.ref;
+        const key = input.key;
+        if (ref === undefined || key === undefined) {
+          throw new NavigatorError("press requires ref and key");
+        }
+        await run("press", () => target(ref).press(key, { timeout: ACT_TIMEOUT_MS }));
+        break;
+      }
     }
-  }
-}
-
-async function runAction(action: string, fn: () => Promise<void>): Promise<void> {
-  try {
-    await fn();
-  } catch (err) {
-    if (err instanceof NavigatorError) throw err;
-    // Playwright action errors can echo input values or page content.
-    throw new NavigatorError(`action ${action} failed`);
-  }
+  });
 }
 
 export interface FillSecretInput {
@@ -596,12 +914,36 @@ const PASSWORD_SELECTORS = ['input[type="password"]'];
  * Fills login-form credentials. Values must never appear in logs, errors or
  * responses: every fill goes through fillLocator, which rethrows a sanitized
  * error because Playwright fill errors can echo the value.
+ *
+ * R4: the whole operation runs under the per-session lock with a backstop
+ * timeout that taints the session, and the live-URL host check is re-run
+ * IMMEDIATELY before each injection (atomically with the target-type check
+ * under the same lock) — the page cannot navigate between validation and
+ * fill through any navigator operation, and a page-initiated navigation
+ * between the two checks fails the second check closed.
  */
 export async function fillSecret(
   sessionId: string,
   input: FillSecretInput,
 ): Promise<FillSecretResult> {
-  const { page } = getSession(sessionId);
+  const session = getSession(sessionId);
+  return withSessionLock(session, () =>
+    withTimeout(
+      executeFillSecret(session, input),
+      FILL_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+      "fill timed out",
+      "fill_timeout",
+      () => taintSession(sessionId, "fill timeout"),
+    ),
+  );
+}
+
+async function executeFillSecret(
+  session: Session,
+  input: FillSecretInput,
+): Promise<FillSecretResult> {
+  if (session.closed) throw new UnknownSessionError();
+  const { page } = session;
   const filled: string[] = [];
   const ref = input.ref;
   const field = input.field;
@@ -613,21 +955,7 @@ export async function fillSecret(
   // navigator independently verifies HTTPS/443 and that the page has not
   // navigated elsewhere (client-side redirect, history.pushState, etc.).
   // Fail closed on any mismatch, non-HTTPS, wrong port, or unparseable URL.
-  let liveUrl: URL;
-  try {
-    liveUrl = new URL(page.url());
-  } catch {
-    throw new NavigatorError("cannot parse live page URL");
-  }
-  if (liveUrl.protocol !== "https:") {
-    throw new NavigatorError("live page is not HTTPS");
-  }
-  if (liveUrl.port !== "" && liveUrl.port !== "443") {
-    throw new NavigatorError("live page is not on port 443");
-  }
-  if (liveUrl.hostname.toLowerCase() !== input.expectedHost.toLowerCase()) {
-    throw new NavigatorError("live page host does not match the validated host");
-  }
+  assertLiveHost(page, input.expectedHost);
 
   // P0-17: ref without field is rejected — the Hub also checks this, but the
   // navigator enforces it as defense-in-depth. A ref without a field has no
@@ -648,6 +976,10 @@ export async function fillSecret(
     // buggy page from tricking the fill into exposing the password in a
     // text-visible field.
     await assertFieldTargetType(locator, field);
+    // R4: atomic re-check immediately before injection — under the session
+    // lock no navigator operation can navigate in between, and a
+    // page-initiated navigation fails this second check closed.
+    assertLiveHost(page, input.expectedHost);
     await fillLocator(locator, value, field);
     filled.push(field);
     return { filled };
@@ -662,6 +994,7 @@ export async function fillSecret(
       const target = await firstVisible(page, USERNAME_SELECTORS);
       if (target !== null) {
         await assertFieldTargetType(target, "username");
+        assertLiveHost(page, input.expectedHost);
         await fillLocator(target, username, "username");
         filled.push("username");
       }
@@ -672,12 +1005,37 @@ export async function fillSecret(
       const target = await firstVisible(page, PASSWORD_SELECTORS);
       if (target !== null) {
         await assertFieldTargetType(target, "password");
+        assertLiveHost(page, input.expectedHost);
         await fillLocator(target, password, "password");
         filled.push("password");
       }
     }
   }
   return { filled };
+}
+
+/**
+ * TOCTOU host check (P0-8/R4): the live page URL must be HTTPS on port 443
+ * and its hostname must equal the host the Hub validated against the
+ * allowlist and the secret's allowed_domains. Fail closed on any mismatch,
+ * non-HTTPS, wrong port, or unparseable URL.
+ */
+function assertLiveHost(page: Page, expectedHost: string): void {
+  let liveUrl: URL;
+  try {
+    liveUrl = new URL(page.url());
+  } catch {
+    throw new NavigatorError("cannot parse live page URL");
+  }
+  if (liveUrl.protocol !== "https:") {
+    throw new NavigatorError("live page is not HTTPS");
+  }
+  if (liveUrl.port !== "" && liveUrl.port !== "443") {
+    throw new NavigatorError("live page is not on port 443");
+  }
+  if (liveUrl.hostname.toLowerCase() !== expectedHost.toLowerCase()) {
+    throw new NavigatorError("live page host does not match the validated host");
+  }
 }
 
 /**
@@ -737,7 +1095,7 @@ async function firstVisible(page: Page, selectors: readonly string[]): Promise<L
 
 async function fillLocator(locator: Locator, value: string, field: string): Promise<void> {
   try {
-    await locator.fill(value);
+    await locator.fill(value, { timeout: FILL_TIMEOUT_MS });
   } catch {
     // Playwright fill errors can echo the value — rethrow without it.
     throw new NavigatorError(`fill failed for ${field}`);
@@ -766,53 +1124,57 @@ export interface ScreenshotResult {
  * lowest quality cannot fit (the Hub maps this to screenshot_too_large).
  */
 export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
-  const { page } = getSession(sessionId);
+  const session = getSession(sessionId);
+  return withSessionLock(session, async () => {
+    if (session.closed) throw new UnknownSessionError();
+    const { page } = session;
+    // R4: native Playwright timeout plus a backstop that taints the session
+    // when a capture is wedged past both.
+    const capture = (quality: number): Promise<Buffer> =>
+      withTimeout(
+        page.screenshot({ type: "jpeg", quality, timeout: SCREENSHOT_TIMEOUT_MS }),
+        SCREENSHOT_TIMEOUT_MS + BACKSTOP_MARGIN_MS,
+        "screenshot timed out",
+        "screenshot_timeout",
+        () => taintSession(sessionId, "screenshot timeout"),
+      );
 
-  // Quality ladder: step down until the result fits. Each step is a real
-  // screenshot capture (Playwright re-encodes), so the ladder is short.
-  // P1-19: each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
-  const qualities = [80, 60, 40, 20];
-  for (const quality of qualities) {
-    const buf = await withTimeout(
-      page.screenshot({ type: "jpeg", quality }),
-      SCREENSHOT_TIMEOUT_MS,
-      "screenshot timed out",
-      "screenshot_timeout",
-    );
-    const base64 = buf.toString("base64");
-    if (base64.length <= SCREENSHOT_MAX_BASE64) {
-      return { imageBase64: base64, mimeType: "image/jpeg" };
+    // Quality ladder: step down until the result fits. Each step is a real
+    // screenshot capture (Playwright re-encodes), so the ladder is short.
+    // P1-19: each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
+    const qualities = [80, 60, 40, 20];
+    for (const quality of qualities) {
+      const buf = await capture(quality);
+      const base64 = buf.toString("base64");
+      if (base64.length <= SCREENSHOT_MAX_BASE64) {
+        return { imageBase64: base64, mimeType: "image/jpeg" };
+      }
     }
-  }
 
-  // Last resort: downscale the viewport, then re-shoot. The original viewport
-  // is restored in `finally` — even when the screenshot throws, the page must
-  // not stay resized for subsequent operations.
-  const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
-  try {
-    await page.setViewportSize({
-      width: Math.max(320, Math.floor(originalViewport.width / 2)),
-      height: Math.max(240, Math.floor(originalViewport.height / 2)),
-    });
-    const buf = await withTimeout(
-      page.screenshot({ type: "jpeg", quality: 20 }),
-      SCREENSHOT_TIMEOUT_MS,
-      "screenshot timed out",
-      "screenshot_timeout",
-    );
-    const base64 = buf.toString("base64");
-    if (base64.length <= SCREENSHOT_MAX_BASE64) {
-      return { imageBase64: base64, mimeType: "image/jpeg" };
+    // Last resort: downscale the viewport, then re-shoot. The original viewport
+    // is restored in `finally` — even when the screenshot throws, the page must
+    // not stay resized for subsequent operations.
+    const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    try {
+      await page.setViewportSize({
+        width: Math.max(320, Math.floor(originalViewport.width / 2)),
+        height: Math.max(240, Math.floor(originalViewport.height / 2)),
+      });
+      const buf = await capture(20);
+      const base64 = buf.toString("base64");
+      if (base64.length <= SCREENSHOT_MAX_BASE64) {
+        return { imageBase64: base64, mimeType: "image/jpeg" };
+      }
+    } catch (err) {
+      // Viewport manipulation or capture failed; fall through to the error.
+      // The finally block still restores the original viewport.
+      if (err instanceof NavigatorError) throw err;
+    } finally {
+      await page.setViewportSize(originalViewport).catch(() => {});
     }
-  } catch (err) {
-    // Viewport manipulation or capture failed; fall through to the error.
-    // The finally block still restores the original viewport.
-    if (err instanceof NavigatorError) throw err;
-  } finally {
-    await page.setViewportSize(originalViewport).catch(() => {});
-  }
 
-  throw new NavigatorError("screenshot too large", "screenshot_too_large");
+    throw new NavigatorError("screenshot too large", "screenshot_too_large");
+  });
 }
 
 export async function closeSession(sessionId: string): Promise<void> {
@@ -831,15 +1193,24 @@ export async function closeSession(sessionId: string): Promise<void> {
     }
     throw new UnknownSessionError();
   }
+  // R4: mark closed and remove from the registry FIRST — ops queued on the
+  // session lock see closed=true and abort instead of mutating a dead
+  // session, and no new op can start.
+  session.closed = true;
   sessions.delete(sessionId);
-  // Egress teardown first: stop the loopback proxy and revoke the ingress
-  // session (kills its READY pool and active streams) so no tunnel outlives
-  // the browser context.
-  await session.proxy.stop().catch(() => {});
-  egressIngress?.revokeSession(sessionId, "session closed");
-  // Best-effort teardown; browser.close() removes the temp Playwright profile dir.
-  await session.context.close().catch(() => {});
-  await session.browser.close().catch(() => {});
+  // Wait briefly for in-flight ops to settle so close wins cleanly; a wedged
+  // op must not deadlock shutdown — the wait is bounded and teardown proceeds
+  // regardless (the browser close kills whatever is still in flight).
+  await withTimeout(
+    withSessionLock(session, () => Promise.resolve()),
+    CLOSE_LOCK_WAIT_MS,
+    "close lock wait timed out",
+    "close_lock_timeout",
+  ).catch(() => {});
+  // R4 teardown order: ingress revoke first (kills the READY pool and active
+  // streams the proxy may be waiting on), then bounded proxy/context/browser
+  // closes — an active CONNECT tunnel cannot deadlock shutdown.
+  await teardownSession(session, sessionId, "session closed");
   logLine({ event: "session.close", sessionId });
 }
 

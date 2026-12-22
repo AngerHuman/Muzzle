@@ -48,7 +48,8 @@ services:
       # Egress grant endpoint: the host the EXCLAVE AGENT dials (compose DNS
       # name on egress_net), the ingress port, and the accepted SPKI pin
       # list of the navigator certificate (computed by gen-certs.sh; the e2e
-      # stack serves one cert, so the list has one entry).
+      # harness exports current + a non-matching next pin to prove the
+      # plural list model end-to-end).
       MUZZLE_BROWSER_EGRESS_INGRESS_HOST: "navigator"
       MUZZLE_BROWSER_EGRESS_INGRESS_PORT: "9444"
       MUZZLE_BROWSER_EGRESS_INGRESS_SPKI_PINS: "${BROWSER_E2E_INGRESS_SPKI_PINS:?set BROWSER_E2E_INGRESS_SPKI_PINS (the e2e harness exports it)}"

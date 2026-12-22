@@ -44,6 +44,13 @@ The token is compared constant-time; it is never logged. Bodies are JSON and are
 validated with `@muzzle/validator` DTOs (`src/dto.ts`); request bodies are capped
 at 1 MiB (enforced while streaming, not after buffering).
 
+**R4 — bind isolation**: the API binds ONLY `NAVIGATOR_CONTROL_HOST` (default
+`127.0.0.1`; compose pins the navigator_net static address), so peers on
+`egress_net` have no listener to reach. When `NAVIGATOR_CONTROL_SOURCE_CIDR`
+is set (compose: the navigator_net subnet), the entrypoint additionally
+firewalls the control port on INPUT to that subnet and destination-scopes its
+OUTPUT reply rule.
+
 **P1-20 — HTTPS**: when `NAVIGATOR_TLS_KEY` and `NAVIGATOR_TLS_CERT` are both
 set, the API serves HTTPS only — plaintext HTTP is rejected at the TLS
 handshake layer. Production MUST set both. The Hub pins the CA via
@@ -97,12 +104,16 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 | ------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `NAVIGATOR_CONTROL_TOKEN`            | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                                                        |
 | `NAVIGATOR_PORT`                     | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                                                |
+| `NAVIGATOR_CONTROL_HOST`             | no       | R4: control API bind address, default `127.0.0.1`; compose pins the navigator_net static IP so egress_net peers cannot reach it          |
+| `NAVIGATOR_CONTROL_SOURCE_CIDR`      | no       | R4: control-port INPUT/OUTPUT firewall scope (compose: the navigator_net subnet); unset → no INPUT scoping                               |
 | `NAVIGATOR_TLS_KEY`                  | no*      | P1-20: TLS private key path; *required for HTTPS (production MUST set both key+cert)                                                     |
 | `NAVIGATOR_TLS_CERT`                 | no*      | P1-20: TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                                               |
 | `NAVIGATOR_EGRESS_INGRESS_HOST`      | no       | egress ingress bind host, default `0.0.0.0`                                                                                              |
 | `NAVIGATOR_EGRESS_INGRESS_PORT`      | no       | egress ingress port, default `9444`                                                                                                      |
 | `NAVIGATOR_EGRESS_TLS_KEY` / `_CERT` | no*      | ingress TLS identity; *falls back to `NAVIGATOR_TLS_KEY`/`_CERT` — one of the two pairs is REQUIRED (the data path never runs plaintext) |
 | `CAMOUCAT_ENTRY`                     | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path                              |
+| `NAVIGATOR_BROWSER_EXECUTABLE_PATH`  | no       | R4: browser executable override — the uid-split wrapper (exported by docker-entrypoint.sh); unset → launcher default                     |
+| `NAVIGATOR_BROWSER_HOME`             | no       | R4: browser child HOME (exported by the entrypoint as `/home/browser`); the child env is otherwise scrubbed to an allowlist              |
 | `CAMOUCAT_FPGEN_DATA`                | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                                                      |
 | `NODE_ENV`                           | no       | set to `production` in the image                                                                                                         |
 
@@ -176,8 +187,26 @@ rejected outright. The navigator initiates NO outbound connection — the
 browser's traffic leaves through the exclave, not from this host. Every
 rule is verified after application (including a negative check that
 ip6tables has no `--sport` rules); any failure exits non-zero. The compose
-service must grant `cap_add: NET_ADMIN`. This complements the
-browser-level `block_webrtc: true` launch option.
+service must grant `cap_add: NET_ADMIN` (with `cap_drop: ALL`). This
+complements the browser-level `block_webrtc: true` launch option.
+
+**R4 — browser/supervisor isolation**: before dropping root, the entrypoint
+copies the TLS key/cert material into root:bun 0640 tmpfs files (browser uid
+cannot read them) and prepares `/opt/browser-runtime` with a wrapper that
+setpriv-drops the browser child to the dedicated `browser` uid (1001) with
+all capabilities cleared. The supervisor (uid 1000, `bun`) keeps only
+ambient CAP_SETUID/CAP_SETGID for that drop plus CAP_DAC_OVERRIDE so
+Playwright (running in the supervisor process) can delete the
+browser-uid-owned profile tree at close — Firefox force-sets umask 077, so
+its profile subdirs are 0700 and a cap-less supervisor could not remove
+them (leftover profiles hold session cookies). The wrapper clears all caps
+before the browser exec, so the browser itself keeps none; NoNewPrivs is
+set everywhere.
+The browser child env is scrubbed to an allowlist (HOME/PATH/TMPDIR/LANG/
+LC_ALL/TZ) — no control token, no TLS paths. Compose adds `cap_drop: ALL`,
+`security_opt: no-new-privileges` and `read_only: true` (writable paths are
+tmpfs overlays). The e2e verifies the browser runs as uid 1001 with zero
+capabilities and cannot read the key material or the supervisor env.
 
 ## Security notes
 
@@ -194,13 +223,13 @@ browser-level `block_webrtc: true` launch option.
   with `[REDACTED]`. Static text, headings and structure are preserved.
   Snapshots use `ariaSnapshot({ mode: "ai" })` so interactable elements
   carry `[ref=eN]` markers for the `act`/`fill-secret` ref flow.
-  **Known limitation**: editable text rendered under NON-value-carrying
-  roles is not redacted — in the pinned renderer a contenteditable div
-  renders as `- generic [ref=eN]: text`, byte-identical in shape to static
-  leaf text, so string-level rules cannot tell them apart. (Multiline values
-  inside value-carrying controls are covered: the pinned renderer escapes
-  newlines inline, keeping them on the redacted line.) Tracked in a separate
-  ticket (Anytype `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`,
+  **R4 fail-closed**: malformed value-carrying lines are redacted wholesale,
+  block-scalar content (`: |`/`: >`) and bare-colon subtrees are redacted,
+  and when the page carries non-empty contenteditable content (which renders
+  byte-identically to static text) the snapshot is REFUSED with
+  `snapshot_unredactable` rather than risking a leak. Full contenteditable
+  coverage is tracked in a separate ticket (Anytype
+  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`,
   "Navigator: snapshot redaction for multiline and contenteditable values").
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
@@ -279,12 +308,15 @@ not the restarts.
 
 - `ignoreHTTPSErrors` exists as a per-session flag for self-signed test targets;
   production targets should use strict public-CA TLS.
-- Snapshot redaction covers form-control values on value-carrying roles
-  only; contenteditable text (rendered as `generic`/`text` lines) and other
-  editable content outside those roles is NOT redacted — known limitation,
-  tracked in Anytype ticket
-  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`
-  ("Navigator: snapshot redaction for multiline and contenteditable values").
+- Snapshot redaction is fail-closed (R4): value-carrying roles are redacted,
+  malformed value-carrying lines are redacted wholesale, block-scalar content
+  and bare-colon subtrees are redacted — but contenteditable text renders
+  byte-identically to static text, so when a page carries non-empty editable
+  content the snapshot is REFUSED with `snapshot_unredactable` instead of
+  risking a leak. Pages with rich-text editors cannot be snapshotted until
+  the coverage ticket lands (Anytype
+  `bafyreiabokvih5pvb2vt5frtejnmedvmfmbzfhmvly2gdcqkt77uvi6wt4`,
+  "Navigator: snapshot redaction for multiline and contenteditable values").
 - Identity is stable **within** a session (one launch per session) but redrawn
   per launch by default; pass `fingerprint`/`fingerprint_preset` later if a target
   must see a consistent identity across sessions.

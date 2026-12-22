@@ -73,6 +73,7 @@ import {
   callOp,
   connectExclave,
   createLoginSecret,
+  hubApi,
   mintExclave,
   setHubToken,
   type WireConn,
@@ -115,7 +116,8 @@ async function openSession(): Promise<{ sessionId: string; grantToken: string }>
   expect(grant?.exclaveId).toBe(ctx.exclaveId);
   expect(String(grant?.token)).toMatch(/^[0-9a-f]{64}$/);
   expect(grant?.ingressPort).toBe(9444);
-  // R4: the grant carries the accepted-pin LIST (one entry in this stack).
+  // R4: the grant carries the accepted-pin LIST (current + a non-matching
+  // next pin in this stack — proves the plural model end-to-end).
   expect(JSON.stringify(grant?.ingressSpkiPins)).toBe(JSON.stringify(ingressSpkiPins()));
   expect(JSON.stringify(grant?.allowedPorts)).toBe("[443]");
   expect(JSON.stringify(grant?.allowlist)).toBe('["login.poc.test"]');
@@ -341,6 +343,32 @@ test("flow: protected page visible in the same context after login", async () =>
   expect(snapshot2).toContain("Logged in as alice");
 });
 
+test("R4: snapshot is refused fail-closed on pages with contenteditable content", async () => {
+  // The /editable target page carries a non-empty contenteditable div whose
+  // text renders byte-identically to static text in the aria snapshot — the
+  // string redactor cannot distinguish it, so the navigator must REFUSE the
+  // snapshot (structured code) instead of risking a leak.
+  const nav = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: "https://login.poc.test/editable",
+  });
+  ctx.opResponses.push(nav.raw);
+  expect(nav.ok).toBe(true);
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(false);
+  expect(snap.code).toBe("snapshot_unredactable");
+  // The raw editable text must never appear in any response.
+  expect(snap.raw).not.toContain("EDITABLE-SECRET-TEXT");
+  // Restore the login page for the following policy tests.
+  const back = await callOp(ctx.conn, "browser.navigate", {
+    sessionId: ctx.sessionId,
+    url: TARGET_URL,
+  });
+  ctx.opResponses.push(back.raw);
+  expect(back.ok).toBe(true);
+});
+
 // ---------------------------------------------------------------------------
 // Allowlist enforcement
 // ---------------------------------------------------------------------------
@@ -441,13 +469,49 @@ test("isolation: navigator OUTPUT policy is default-drop with only the allowed r
   // bound to the service ports). iptables-nft normalizes "! --syn" in
   // listings to "! --tcp-flags FIN,SYN,RST,ACK SYN" — match both forms.
   const synGuard = String.raw`! (?:--syn|--tcp-flags FIN,SYN,RST,ACK SYN)`;
+  // R4: the control reply rule is destination-scoped to the control CIDR.
+  // iptables-nft listings print -d/-s BEFORE -p tcp, so the scope match
+  // must lead the protocol match.
+  const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
+  const cidrRe = controlCidr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   expect(out).toMatch(
-    new RegExp(`-A OUTPUT -p tcp (?:-m tcp )?--sport 9300 ${synGuard} -j ACCEPT`),
+    new RegExp(`-A OUTPUT -d ${cidrRe} -p tcp (?:-m tcp )?--sport 9300 ${synGuard} -j ACCEPT`),
   );
   expect(out).toMatch(
     new RegExp(`-A OUTPUT -p tcp (?:-m tcp )?--sport 9444 ${synGuard} -j ACCEPT`),
   );
   expect((out.match(/-A OUTPUT -p udp -j REJECT/g) ?? []).length).toBeGreaterThanOrEqual(2);
+});
+
+test("isolation: control port is firewalled on INPUT to the control network only", () => {
+  // R4: only the navigator_net subnet may open connections to :9300; every
+  // other source (e.g. egress_net peers) is dropped before the listener.
+  // iptables-nft listings print -s BEFORE -p tcp.
+  const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
+  const cidrRe = controlCidr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const out = composeExec("navigator", "sh", "-c", "iptables -S INPUT");
+  expect(out).toMatch(
+    new RegExp(`-A INPUT -s ${cidrRe} -p tcp (?:-m tcp )?--dport 9300 -j ACCEPT`),
+  );
+  expect(out).toMatch(/-A INPUT -p tcp (?:-m tcp )?--dport 9300 -j DROP/);
+  // The ingress port must NOT be INPUT-filtered: exclave hosts live outside
+  // compose and dial in from arbitrary addresses.
+  expect(out).not.toMatch(/-A INPUT -p tcp (?:-m tcp )?--dport 9444 -j DROP/);
+});
+
+test("isolation: egress_net peers cannot reach the navigator control API", async () => {
+  // R4: from the exclave agent container (on egress_net), the control port
+  // must be unreachable — no listener on that interface AND an INPUT drop.
+  // The Hub-side reachability is proven by "control: Hub reaches the
+  // navigator over navigator_net" above.
+  const out = composeExec(
+    "exclave",
+    "bun",
+    "-e",
+    'fetch("https://navigator:9300/health", { signal: AbortSignal.timeout(5000), tls: { rejectUnauthorized: false } }).then(r => console.log("REACHED " + r.status)).catch(e => console.log("BLOCKED " + e.message))',
+  );
+  expect(out).toContain("BLOCKED");
+  expect(out).not.toContain("REACHED");
 });
 
 test("isolation: ip6tables carries NO source-port rules (IPv6 egress bypass closed)", () => {
@@ -466,19 +530,22 @@ test("isolation: the sport reply rules are SYN-guarded at the kernel rule level"
   // outbound SYN bound to the service ports is dropped. (An in-container
   // end-to-end bind to 9300/9444 is impossible — the listeners hold those
   // ports — so the kernel rule check is the precise verification.)
+  // R4: the control reply rule is destination-scoped to the control CIDR.
+  const controlCidr = process.env.MUZZLE_NAVIGATOR_NET_SUBNET ?? "172.28.0.0/24";
   for (const port of [9300, 9444]) {
+    const scope = port === 9300 ? ` -d ${controlCidr}` : "";
     const synRule = composeExec(
       "navigator",
       "sh",
       "-c",
-      `iptables -C OUTPUT -p tcp --sport ${port} --syn -j ACCEPT 2>/dev/null && echo SYN_RULE_PRESENT || echo SYN_RULE_ABSENT`,
+      `iptables -C OUTPUT -p tcp --sport ${port} --syn${scope} -j ACCEPT 2>/dev/null && echo SYN_RULE_PRESENT || echo SYN_RULE_ABSENT`,
     );
     expect(synRule.trim()).toBe("SYN_RULE_ABSENT");
     const replyRule = composeExec(
       "navigator",
       "sh",
       "-c",
-      `iptables -C OUTPUT -p tcp --sport ${port} ! --syn -j ACCEPT 2>/dev/null && echo REPLY_RULE_PRESENT || echo REPLY_RULE_MISSING`,
+      `iptables -C OUTPUT -p tcp --sport ${port} ! --syn${scope} -j ACCEPT 2>/dev/null && echo REPLY_RULE_PRESENT || echo REPLY_RULE_MISSING`,
     );
     expect(replyRule.trim()).toBe("REPLY_RULE_PRESENT");
   }
@@ -558,19 +625,127 @@ test("isolation: target container can read its own cert and key", () => {
 // P0-13: container hardening verification
 // ---------------------------------------------------------------------------
 
-test("hardening: navigator runs as uid 1000 (bun), not root", () => {
+test("hardening: navigator supervisor runs as uid 1000 (bun), not root", () => {
   const out = composeExec("navigator", "sh", "-c", "awk '/^Uid:/{print $2}' /proc/1/status");
   expect(out.trim()).toBe("1000");
 });
 
-test("hardening: navigator process has zero capabilities (CapEff/CapPrm/CapInh/CapAmb)", () => {
+test("hardening: supervisor keeps ONLY ambient SETUID/SETGID/DAC_OVERRIDE (0xc2)", () => {
+  // R4: the supervisor needs setuid/setgid solely so the browser wrapper can
+  // drop the child to uid 1001, and dac_override so its Playwright driver can
+  // delete the browser-uid-owned profile tree at close (Firefox umask 077
+  // makes those subdirs 0700). Everything else is dropped and NoNewPrivs is
+  // set, so neither process can gain privileges via setuid/file capabilities.
   const out = composeExec("navigator", "sh", "-c", "grep -E 'Cap(Eff|Prm|Inh|Amb)' /proc/1/status");
   const caps = out.match(/Cap(Eff|Prm|Inh|Amb):\s+([0-9a-f]+)/g) ?? [];
   expect(caps.length).toBe(4);
   for (const cap of caps) {
     const value = cap.split(/:\s+/)[1];
-    expect(value).toBe("0000000000000000");
+    // 0xc2 = bit 1 (CAP_DAC_OVERRIDE) + bit 6 (CAP_SETGID) + bit 7 (CAP_SETUID).
+    expect(value).toBe("00000000000000c2");
   }
+});
+
+test("hardening: browser child runs as uid 1001 with ZERO capabilities", () => {
+  // R4: find the real browser processes (cmdline carries the REAL binary path
+  // under the camoucat cache — this excludes the /opt/browser-runtime wrapper
+  // and, with the $$ skip, the inspecting shell itself, whose own cmdline
+  // contains the pattern text) and verify uid + capability sets. pgrep is not
+  // in the image, so walk /proc cmdlines.
+  const out = composeExec(
+    "navigator",
+    "sh",
+    "-c",
+    'found=0; for p in /proc/[0-9]*; do [ "$p" = "/proc/$$" ] && continue; if tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "cache/camoucat/browsers/.*/camoucat-bin"; then found=1; echo "MATCH $(basename "$p")"; grep -E "^Uid:|Cap(Eff|Prm|Inh|Amb)|NoNewPrivs" "$p/status"; fi; done; [ "$found" = 1 ] || echo NO_BROWSER',
+  );
+  expect(out).toContain("MATCH");
+  expect(out).not.toContain("NO_BROWSER");
+  const uids = out.match(/Uid:\s+(\d+)/g) ?? [];
+  expect(uids.length).toBeGreaterThanOrEqual(1);
+  for (const uid of uids) {
+    expect(uid.replace(/Uid:\s+/, "")).toBe("1001");
+  }
+  const caps = out.match(/Cap(Eff|Prm|Inh|Amb):\s+([0-9a-f]+)/g) ?? [];
+  expect(caps.length).toBeGreaterThanOrEqual(4);
+  for (const cap of caps) {
+    expect(cap.split(/:\s+/)[1]).toBe("0000000000000000");
+  }
+  expect(out).toContain("NoNewPrivs:\t1");
+});
+
+test("isolation: browser uid cannot read the TLS key or the supervisor env", () => {
+  // R4: exec as the browser uid (1001) inside the navigator container — the
+  // secure TLS copies are root:bun 0640 and /proc/1/environ is uid-0400, so
+  // both reads must fail for the browser uid.
+  const keyRead = compose(
+    "exec",
+    "--user",
+    "1001",
+    "navigator",
+    "sh",
+    "-c",
+    "cat /run/navigator-tls-secure/control.key 2>/dev/null && echo LEAK || echo DENIED",
+  );
+  expect(keyRead.trim()).toBe("DENIED");
+  const envRead = compose(
+    "exec",
+    "--user",
+    "1001",
+    "navigator",
+    "sh",
+    "-c",
+    "cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n' | grep -q NAVIGATOR_CONTROL_TOKEN && echo LEAK || echo DENIED",
+  );
+  expect(envRead.trim()).toBe("DENIED");
+});
+
+test("isolation: browser child environment is scrubbed (no control token)", () => {
+  // R4: two enforceable properties (reading the browser's /proc/<pid>/environ
+  // directly is impossible by design — see (1) — so the scrub is proven
+  // through the enforcement points instead):
+  // (1) The browser process is non-dumpable after the setpriv uid drop, so
+  //     the kernel denies /proc/<pid>/environ to EVERY container process
+  //     (nobody holds CAP_SYS_PTRACE) — env disclosure is prevented by the
+  //     kernel itself, verified against the live browser processes.
+  // (2) The uid-split wrapper refuses to launch when a supervisor secret is
+  //     present in the child env — the fail-closed backstop behind the
+  //     buildBrowserEnv() allowlist (unit-tested in sessions.test.ts). If the
+  //     scrub ever regressed, every browser launch in this suite would fail
+  //     at this guard instead of leaking.
+  const probe = composeExec(
+    "navigator",
+    "sh",
+    "-c",
+    'found=0; for p in /proc/[0-9]*; do [ "$p" = "/proc/$$" ] && continue; if tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "cache/camoucat/browsers/.*/camoucat-bin"; then found=1; if cat "$p/environ" 2>/dev/null | head -c 1 | grep -q .; then echo ENV_READABLE; fi; fi; done; [ "$found" = 1 ] && echo CHECKED || echo NO_BROWSER',
+  );
+  expect(probe).toContain("CHECKED");
+  expect(probe).not.toContain("NO_BROWSER");
+  expect(probe).not.toContain("ENV_READABLE");
+
+  // (2) the wrapper guard: a canary control token in the child env must make
+  // the wrapper refuse BEFORE the setpriv drop (no caps needed for that).
+  let guardOut = "";
+  let guardStatus: number | null = null;
+  try {
+    guardOut = compose(
+      "exec",
+      "-T",
+      "--user",
+      "1000",
+      "-e",
+      "NAVIGATOR_CONTROL_TOKEN=e2e-canary-token",
+      "navigator",
+      "/opt/browser-runtime/camoucat-bin",
+      "-headless",
+    );
+    guardStatus = 0;
+  } catch (e) {
+    const err = e as { status?: number; stdout?: string; stderr?: string };
+    guardStatus = err.status ?? null;
+    guardOut = `${err.stdout ?? ""}${err.stderr ?? ""}`;
+  }
+  expect(guardStatus).toBe(1);
+  expect(guardOut).toContain("REFUSING");
 });
 
 test("hardening: navigator process has NoNewPrivs set", () => {
@@ -603,11 +778,13 @@ test("hardening: navigator fails closed without NET_ADMIN (lockdown verified)", 
 // ---------------------------------------------------------------------------
 
 test("control: navigator API rejects unauthenticated requests (401)", () => {
+  // R4: the control API binds the navigator_net address only (not loopback).
+  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
   const out = composeExec(
     "navigator",
     "bun",
     "-e",
-    'fetch("https://127.0.0.1:9300/health", { tls: { rejectUnauthorized: false } }).then(r => console.log(r.status))',
+    `fetch("https://${navigatorIp}:9300/health", { tls: { rejectUnauthorized: false } }).then(r => console.log(r.status))`,
   );
   expect(out.trim()).toBe("401");
 });
@@ -617,13 +794,17 @@ test("control: navigator API accepts the shared secret (200)", () => {
 });
 
 test("control: plaintext HTTP to the TLS control port is rejected", () => {
+  // R4: target the bound navigator_net address — a loopback fetch would be
+  // refused at connect time (no listener) and prove nothing about TLS.
+  const navigatorIp = process.env.MUZZLE_NAVIGATOR_IP ?? "172.28.0.11";
   const out = composeExec(
     "navigator",
     "bun",
     "-e",
-    'fetch("http://127.0.0.1:9300/health").then(r => console.log("PLAINTEXT_OK " + r.status)).catch(e => console.log("REJECTED"))',
+    `fetch("http://${navigatorIp}:9300/health", { signal: AbortSignal.timeout(5000) }).then(r => console.log("PLAINTEXT_OK " + r.status)).catch(e => console.log("REJECTED"))`,
   );
   expect(out.trim()).toBe("REJECTED");
+  expect(out).not.toContain("PLAINTEXT_OK");
 });
 
 // ---------------------------------------------------------------------------
@@ -654,9 +835,19 @@ test("op: browser.close revokes the egress tunnel", async () => {
   await sleep(500);
 });
 
-test("lifecycle: temp browser profile removed after close", () => {
-  const out = composeExec("navigator", "sh", "-c", "ls /tmp | grep -c playwright || true");
-  expect(Number(out.trim())).toBe(0);
+test("lifecycle: temp browser profile removed after close", async () => {
+  // R4: Playwright's cleanup runs in the supervisor process, which keeps
+  // ambient CAP_DAC_OVERRIDE precisely so it can remove the browser-uid-owned
+  // (Firefox umask 077) profile tree. Bounded wait: rm -rf of a full profile
+  // can take a moment after the tunnel-down signal.
+  await waitFor(
+    async () => {
+      const out = composeExec("navigator", "sh", "-c", "ls /tmp | grep -c playwright || true");
+      return Number(out.trim()) === 0;
+    },
+    15_000,
+    "profile dir removal",
+  );
 });
 
 test("lifecycle: a new context has no session cookie (private page not logged in)", async () => {
@@ -738,4 +929,48 @@ test("leak: no cookie value in logs", () => {
     .map((s) => compose("logs", "--no-color", s))
     .join("\n");
   expect(/session=[0-9a-f]{16,}/.test(allLogs)).toBe(false);
+});
+
+// ---------------------------------------------------------------------------
+// R4: forced termination on browser-relevant policy/credential change
+// ---------------------------------------------------------------------------
+
+test("R4: a secret policy update via Hub REST force-terminates live browser sessions", async () => {
+  // Open a fresh session (the navigator was restarted above and is healthy).
+  const { sessionId } = await openSession();
+  const before = await callOp(ctx.conn, "browser.snapshot", { sessionId });
+  ctx.opResponses.push(before.raw);
+  expect(before.ok).toBe(true);
+
+  // Find the login secret id through the Hub REST API.
+  const list = await hubApi("/api/secrets");
+  expect(list.status).toBe(200);
+  const secrets = (await list.json()) as Array<{ id: string; key: string }>;
+  const login = secrets.find((s) => s.key === "poc-login");
+  expect(login).toBeDefined();
+
+  // PATCH the secret policy — a browser-relevant credential/policy change.
+  // Secret edits are GLOBAL scope: every live browser session is terminated.
+  const patch = await hubApi(`/api/secrets/${login?.id ?? ""}`, {
+    method: "PATCH",
+    body: JSON.stringify({ allowedDomains: ["login.poc.test"] }),
+  });
+  expect(patch.status).toBe(200);
+
+  // The route awaited the termination inside the request path: the session
+  // is gone Hub-side and the navigator context was closed (ingress revoked).
+  const after = await callOp(ctx.conn, "browser.snapshot", { sessionId });
+  ctx.opResponses.push(after.raw);
+  expect(after.ok).toBe(false);
+  expect(after.code).toBe("session_not_found");
+  await waitFor(
+    async () =>
+      compose("logs", "--no-color", "navigator").includes(
+        `"event":"session.close","sessionId":"${sessionId}"`,
+      ),
+    30_000,
+    "navigator session.close log",
+  );
+  removeGrant(sessionId);
+  await waitForTunnelDown(sessionId, 60_000);
 });

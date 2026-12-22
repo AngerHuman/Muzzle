@@ -10,6 +10,8 @@
  *  - GET  /private   protected page, requires the session cookie
  *  - GET  /redirect  302 to a disallowed host (proves redirect blocking)
  *  - GET  /echo-peer plain-text peer address (proves which IP the target sees)
+ *  - GET  /editable  page with non-empty contenteditable content (proves the
+ *                    navigator refuses unredactable snapshots, fail-closed)
  *
  * Every request is logged to stdout as one JSON line
  * {ts, server:"https", method, url, peer} — the e2e suite greps these lines
@@ -111,6 +113,17 @@ export async function startTarget(opts: TargetOptions): Promise<TargetHandle> {
       } else if (req.method === "GET" && req.url === "/echo-peer") {
         res.setHeader("content-type", "text/plain");
         res.end(`${req.socket.remoteAddress ?? "?"}:${req.socket.remotePort ?? "?"}\n`);
+      } else if (req.method === "GET" && req.url === "/editable") {
+        // R4 round-4: a page with non-empty contenteditable content. The aria
+        // snapshot renders it byte-identically to static text, so the
+        // navigator must REFUSE the snapshot (fail-closed) rather than risk
+        // leaking editable text — the e2e asserts snapshot_unredactable.
+        res.setHeader("content-type", "text/html");
+        res.end(
+          `<html><body><h1>Editable</h1>` +
+            `<div contenteditable="true">EDITABLE-SECRET-TEXT</div>` +
+            `</body></html>`,
+        );
       } else {
         res.writeHead(404);
         res.end("nope");

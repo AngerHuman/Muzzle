@@ -80,6 +80,7 @@ type BrowserErrorCode =
   | "human_required"
   | "navigator_error"
   | "screenshot_too_large"
+  | "snapshot_unredactable"
   | "upstream_unavailable"
   | "upstream_auth"
   | "upstream_timeout"
@@ -99,6 +100,8 @@ const CODE_MESSAGES: Record<BrowserErrorCode, string> = {
   human_required: "This step needs a human (MFA/CAPTCHA); out of current scope.",
   navigator_error: "Navigator request failed.",
   screenshot_too_large: "Screenshot cannot fit the ops frame budget even at minimum quality.",
+  snapshot_unredactable:
+    "Snapshot refused: the page contains editable content the redactor cannot safely handle.",
   upstream_unavailable: "External secret source is unavailable.",
   upstream_auth: "External secret source authentication failed.",
   upstream_timeout: "External secret source timed out.",
@@ -469,6 +472,12 @@ function buildMethods(
         // (P0-1: raw aria snapshots include form control values).
         return sendOk(ctx.conn, ctx.opId, { snapshot: result.snapshot });
       } catch (error) {
+        // R4 fail-closed: the navigator refuses snapshots of pages with
+        // unredactable (contenteditable) content — pass the structured code
+        // through so the agent sees the refusal, not a generic failure.
+        if (error instanceof NavigatorError && error.code === "snapshot_unredactable") {
+          return sendErr(ctx.conn, ctx.opId, "snapshot_unredactable");
+        }
         return failOp(ctx, gate.session, error);
       }
     },
@@ -541,6 +550,12 @@ function buildMethods(
           reason: resolution.error.message,
         });
       }
+      // R4 TOCTOU: provider resolution can await network I/O; a policy or
+      // credential change may terminate this session in the meantime. Re-check
+      // the session gate immediately before sending any secret material to the
+      // navigator — never inject into a session terminated while resolving.
+      const stillActive = requireSession(service, ctx.conn, ctx.opId, sessionId);
+      if (!stillActive.ok) return stillActive.outcome;
       try {
         // Field minimization: when ref+field (or just field) targets a single
         // field, send ONLY that field's value to the navigator — never both

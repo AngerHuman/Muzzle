@@ -7,19 +7,30 @@ import {
   IsOptional,
   IsString,
   Max,
+  MaxLength,
   Min,
   Trim,
   Validator,
 } from "@muzzle/validator";
 import { startControlApi } from "./control-api";
 import { EgressIngress } from "./egress-ingress";
-import { CAMOUCAT_ENTRY, killAll, logLine, setEgressIngress } from "./sessions";
+import {
+  CAMOUCAT_ENTRY,
+  configureBrowserLaunch,
+  killAll,
+  logLine,
+  setEgressIngress,
+} from "./sessions";
 
 /**
  * Navigator entry point. Env (AGENTS.md: structured env input goes
  * through @muzzle/validator, never handwritten Number()/regex checks):
  *   NAVIGATOR_CONTROL_TOKEN  required bearer token for the control API
  *   NAVIGATOR_PORT           control API port (default 9300)
+ *   NAVIGATOR_CONTROL_HOST   R4: control API bind address (default 127.0.0.1).
+ *                            Compose pins this to the navigator's static
+ *                            navigator_net address so egress_net peers can
+ *                            never reach the control channel.
  *   NAVIGATOR_TLS_KEY        P1-20: TLS private key path (HTTPS control channel)
  *   NAVIGATOR_TLS_CERT       P1-20: TLS certificate path (HTTPS control channel)
  *   NAVIGATOR_ALLOW_INSECURE_HTTP  P1-20: dev-only opt-in for plaintext HTTP
@@ -28,6 +39,10 @@ import { CAMOUCAT_ENTRY, killAll, logLine, setEgressIngress } from "./sessions";
  *   NAVIGATOR_EGRESS_TLS_KEY/CERT  ingress TLS identity (fallback: the
  *                                  control-channel key/cert)
  *   CAMOUCAT_ENTRY        optional camoucat launcher entry (read in sessions.ts)
+ *   NAVIGATOR_BROWSER_EXECUTABLE_PATH  R4: browser executable override (the
+ *                                     uid-split wrapper; set by the entrypoint)
+ *   NAVIGATOR_BROWSER_HOME             R4: browser child HOME (set by the
+ *                                     entrypoint to the browser uid's home)
  *
  * P1-20 fail-closed: the navigator REFUSES to start without both TLS key and
  * cert unless NAVIGATOR_ALLOW_INSECURE_HTTP=1 is explicitly set. Secret
@@ -75,6 +90,19 @@ class AllowInsecureEnvDto extends Validator {
   value?: string;
 }
 
+/**
+ * R4: control API bind address. A non-empty host string; Bun.serve fails
+ * closed at startup when the address cannot be bound (startOrExit exits).
+ */
+class ControlHostEnvDto extends Validator {
+  @MaxLength(255)
+  @IsNotEmpty()
+  @Trim()
+  @IsString()
+  @IsOptional()
+  value?: string;
+}
+
 function envPort(raw: string | undefined, fallback: number): number {
   const result = PortEnvDto.validate({ value: raw });
   return result.ok && result.value.value !== undefined ? result.value.value : fallback;
@@ -92,6 +120,14 @@ function envAllowInsecure(raw: string | undefined): boolean {
   return result.ok && result.value.value === "1";
 }
 
+/** R4: control bind host; loopback default so an unconfigured bind stays local. */
+function envControlHost(raw: string | undefined): string {
+  const result = ControlHostEnvDto.validate({ value: raw });
+  if (!result.ok) return "127.0.0.1";
+  const v = result.value.value;
+  return typeof v === "string" && v !== "" ? v : "127.0.0.1";
+}
+
 const tokenResult = ControlTokenEnvDto.validate({ value: process.env.NAVIGATOR_CONTROL_TOKEN });
 if (!tokenResult.ok) {
   logLine({ event: "navigator.start.failed", error: "NAVIGATOR_CONTROL_TOKEN is required" });
@@ -99,7 +135,21 @@ if (!tokenResult.ok) {
 }
 const token = tokenResult.value.value;
 
+// R4: browser child launch configuration. The entrypoint exports these when
+// it prepares the uid-split wrapper; local development leaves them unset and
+// the launcher uses its default executable with the scrubbed allowlist env.
+const browserExecutablePath = envOptionalPath(process.env.NAVIGATOR_BROWSER_EXECUTABLE_PATH);
+const browserHome = envOptionalPath(process.env.NAVIGATOR_BROWSER_HOME);
+configureBrowserLaunch({
+  ...(browserExecutablePath !== undefined ? { executablePath: browserExecutablePath } : {}),
+  ...(browserHome !== undefined ? { home: browserHome } : {}),
+});
+
 const port = envPort(process.env.NAVIGATOR_PORT, 9300);
+// R4: bind the control API to the configured address only (compose pins the
+// navigator_net static IP; default loopback). egress_net peers have no
+// listener to reach.
+const controlHost = envControlHost(process.env.NAVIGATOR_CONTROL_HOST);
 
 // P1-20: TLS cert paths for the HTTPS control channel. Both must be set
 // together (enforced by startControlApi).
@@ -122,6 +172,7 @@ if (tlsKeyPath === undefined && tlsCertPath === undefined && !allowInsecure) {
 function startOrExit(
   portNumber: number,
   controlToken: string,
+  host: string,
   keyPath?: string,
   certPath?: string,
 ): ReturnType<typeof startControlApi> {
@@ -129,6 +180,7 @@ function startOrExit(
     return startControlApi({
       port: portNumber,
       token: controlToken,
+      hostname: host,
       ...(keyPath !== undefined ? { tlsKeyPath: keyPath } : {}),
       ...(certPath !== undefined ? { tlsCertPath: certPath } : {}),
     });
@@ -138,7 +190,7 @@ function startOrExit(
   }
 }
 
-const server = startOrExit(port, token, tlsKeyPath, tlsCertPath);
+const server = startOrExit(port, token, controlHost, tlsKeyPath, tlsCertPath);
 
 // --- Egress ingress (:9444) -------------------------------------------------
 // Dedicated TLS listener for the exclave's outbound per-stream connections.
@@ -178,6 +230,7 @@ setEgressIngress(ingress);
 logLine({
   event: "navigator.start",
   port: server.port,
+  controlHost,
   egressIngressPort: boundIngressPort,
   camoucatEntry: CAMOUCAT_ENTRY,
   tls: tlsKeyPath !== undefined,
