@@ -255,9 +255,17 @@ fi
 # fontconfig cache and temp profiles there. Do this while still root, before
 # dropping privileges. (The compose file also sets uid/gid on the tmpfs
 # mounts directly; this is a belt-and-suspenders fallback.)
+#
+# /tmp/.X11-unix: the per-session Xvfb (headless: "virtual", started by the
+# Camoucat launcher inside the supervisor process as uid 1000) creates its
+# display socket here; the browser child (uid 1001) must traverse the dir
+# and connect to the socket. Pre-create it with the standard X11 permissions
+# (1777, sticky) so the mode does not depend on the supervisor's umask —
+# Xvfb self-creates the dir as a fallback if this step is skipped.
 if [ "$(id -u)" = "0" ]; then
   chown bun:bun /home/bun/.cache/camoucat/fontconfig 2>/dev/null || true
   chmod 1777 /tmp 2>/dev/null || true
+  mkdir -p /tmp/.X11-unix 2>/dev/null && chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 fi
 
 # Drop root: run the navigator supervisor as the non-root `bun` user (UID
