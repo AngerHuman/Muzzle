@@ -21,9 +21,22 @@ services:
       # then uncomment both lines below. Do not leave the mount active without
       # the file: Docker would create a directory at that path.
       # VAULT_SEED_FILE_PATH: "/app/secrets.json"
+      # --- Browser feature (disabled by default; see docs/design/navigator.md) ---
+      # When enabling the browser profile, also set:
+      #   MUZZLE_BROWSER_ENABLED: "1"
+      #   MUZZLE_NAVIGATOR_URL: "https://navigator:9300"   (P1-20: HTTPS required)
+      #   MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN}"
+      #   MUZZLE_NAVIGATOR_CA_CERT: "/run/navigator-tls/ca.crt"
+      #   MUZZLE_BROWSER_ALLOWLIST: "example.com"
+      #   MUZZLE_BROWSER_CHANNEL_CERTS_DIR: "/run/navigator-tls"
+      #   MUZZLE_BROWSER_LEASE_DIR: "/app/data/leases"
+      # Dev-only: MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR=1 allows http:// (NEVER in prod)
     volumes:
       - ./data:/app/data
       # - ./secrets.json:/app/secrets.json:ro
+      # P1-20: CA cert for verifying the navigator's HTTPS control channel.
+      # Mount the same directory as the navigator's TLS certs.
+      # - ${MUZZLE_NAVIGATOR_TLS_DIR:?set MUZZLE_NAVIGATOR_TLS_DIR}:/run/navigator-tls:ro
     networks:
       default:
       # Hub side of the internal navigator network (see navigator below).
@@ -51,6 +64,16 @@ services:
       # a real secret. Must match the Hub's MUZZLE_NAVIGATOR_TOKEN.
       NAVIGATOR_CONTROL_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:-}"
       NAVIGATOR_PORT: "9300"
+      # P1-20: TLS for the Hub<->navigator control channel (carries secrets).
+      # The navigator REFUSES to start without both key+cert unless
+      # NAVIGATOR_ALLOW_INSECURE_HTTP=1 is set (dev-only). Production MUST
+      # provision certs — see docs/design/navigator.md.
+      # Operator: set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing
+      # navigator.key and navigator.crt (PEM), plus ca.crt for the Hub.
+      NAVIGATOR_TLS_KEY: "/run/navigator-tls/navigator.key"
+      NAVIGATOR_TLS_CERT: "/run/navigator-tls/navigator.crt"
+      # Dev-only escape hatch — NEVER set in production:
+      # NAVIGATOR_ALLOW_INSECURE_HTTP: "${MUZZLE_NAVIGATOR_ALLOW_INSECURE_HTTP:-0}"
       # fpgen fingerprint model, pre-provisioned on the host (the navigator has
       # no internet route). Override the mount source with CAMOUCAT_FPGEN_DIR.
       CAMOUCAT_FPGEN_DATA: "/models/fpgen"
@@ -62,29 +85,47 @@ services:
         ipv4_address: "${MUZZLE_NAVIGATOR_IP:-172.28.0.11}"
     cap_add:
       - NET_ADMIN # entrypoint blocks all UDP egress (iptables/ip6tables REJECT)
+    # P0-13 container hardening:
+    # - shm_size 1gb: Firefox's default 64m /dev/shm causes tab crashes.
+    # - mem_limit 4g: bounds the browser's memory; a runaway page cannot
+    #   exhaust the host. Camoucat+Fiorfox typically uses 1-2 GB per session.
+    # - pids_limit 512: bounds process count (Firefox spawns many processes);
+    #   prevents fork bombs from a compromised page.
+    shm_size: "1gb"
+    mem_limit: "4g"
+    pids_limit: 512
     volumes:
+      # P1-20: TLS certs for the HTTPS control channel. Operator-provisioned:
+      # set MUZZLE_NAVIGATOR_TLS_DIR to a directory containing navigator.key,
+      # navigator.crt (PEM, signed by a CA the Hub trusts). Mounted read-only.
+      # The navigator refuses to start without these (fail-closed at runtime).
+      # The e2e overlay replaces this mount with its own cert paths.
+      - ${MUZZLE_NAVIGATOR_TLS_DIR:-./data/navigator-tls}:/run/navigator-tls:ro
       # Camoucat browser cache (pinned build v159.0-beta.48, ~2.5 GB),
       # pre-provisioned from the host. Override with CAMOUCAT_CACHE_DIR if
-      # the cache lives elsewhere. Mounted at the bun user's home (UID 1000,
-      # same as the typical host user; the entrypoint drops root after the
-      # UDP block). Mounted RW: the browser writes fontconfig cache, crash
-      # reports and lock files into the cache tree at launch — a :ro mount
-      # fails for the non-root bun user (root could bypass :ro via
-      # CAP_DAC_OVERRIDE, so :ro was never a strong boundary anyway).
-      # The fontconfig subdirectory is overlaid with a tmpfs (below) so the
-      # per-launch fontconfig conf does not persist to the host cache.
-      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/home/bun/.cache/camoucat
+      # the cache lives elsewhere. Mounted READ-ONLY (:ro) — the kernel
+      # enforces EROFS on writes, so a compromised browser process cannot
+      # tamper with the shared browser binaries. (Note: :ro is enforced by
+      # the kernel at the VFS layer; capabilities like CAP_DAC_OVERRIDE do
+      # NOT bypass it — that capability affects file permission checks, not
+      # mount flags.)
+      # Writable runtime paths the browser needs (fontconfig cache, locks)
+      # are provided via tmpfs overlays below, NOT via RW host mounts.
+      - ${CAMOUCAT_CACHE_DIR:-${HOME}/.cache/camoucat}:/home/bun/.cache/camoucat:ro
       # fpgen model dir (see CAMOUCAT_FPGEN_DATA above); pre-provision it
-      # before starting the profile or launches fail. Mounted RW because the
-      # Camoucat launcher creates a transient .install.lock file at startup.
-      - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen
-    # The launcher writes a fontconfig runtime conf into the cache dir at
-    # every launch (the hash varies with the container's font set), so that
-    # one subdirectory must be writable; a tmpfs overlay keeps the host
-    # cache clean while letting launches succeed. The entrypoint chowns it
-    # to the bun user before dropping root.
+      # before starting the profile or launches fail. Mounted READ-ONLY (:ro)
+      # — the model files are immutable inputs; the launcher's transient
+      # lock file is handled by the tmpfs overlay below.
+      - ${CAMOUCAT_FPGEN_DIR:-${HOME}/.cache/camoucat/fpgen}:/models/fpgen:ro
+    # Writable runtime paths via tmpfs (container-local, lost on restart):
+    # - fontconfig: the launcher writes a runtime conf here at every launch
+    #   (the hash varies with the container's font set). Without a writable
+    #   overlay, launches fail with EROFS on the :ro cache mount.
+    # - The entrypoint chowns these to the bun user (uid 1000) before
+    #   dropping root.
     tmpfs:
-      - /home/bun/.cache/camoucat/fontconfig
+      - /home/bun/.cache/camoucat/fontconfig:uid=1000,gid=1000,mode=0755,size=64m
+      - /tmp:uid=1000,gid=1000,mode=1777,size=512m
 
 networks:
   # Hub-side internal network for the optional navigator (profile

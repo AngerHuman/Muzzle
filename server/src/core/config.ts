@@ -110,10 +110,14 @@ export interface ServerConfig {
   // --- POC navigator (ticket bafyreidgqeofsc7w2jhe5ttbykb4xfzcrhpkdqfbcyy6mikb6hm5usqbpm) ---
   /** Browser feature master switch. Default false: every browser.* op fails closed. */
   browserEnabled: boolean;
-  /** Base URL of the navigator control API (e.g. http://navigator:9300). */
+  /** Base URL of the navigator control API (e.g. http://navigator:9300 or https://navigator:9300). */
   navigatorUrl?: string;
   /** Shared secret authenticating the Hub -> navigator control channel. */
   navigatorToken?: string;
+  /** P1-20: CA cert file path for the HTTPS navigator control channel (self-signed). */
+  navigatorCaCert?: string;
+  /** P1-20: dev-only opt-in to allow plaintext HTTP navigator URL without CA cert. Default false. */
+  browserAllowInsecureNavigator: boolean;
   /** Domain allowlist enforced on the gateway AND checked Hub-side on navigate. Empty = deny all. */
   browserAllowlist: string[];
   /** Secret keys opted in for browser.fill_secret. Empty = no secret can be filled. */
@@ -576,6 +580,10 @@ export function loadConfig(
     browserEnabled: overrides.browserEnabled ?? boolEnv(env.MUZZLE_BROWSER_ENABLED),
     navigatorUrl: overrides.navigatorUrl ?? trimmedEnv(env.MUZZLE_NAVIGATOR_URL),
     navigatorToken: overrides.navigatorToken ?? trimmedEnv(env.MUZZLE_NAVIGATOR_TOKEN),
+    navigatorCaCert: overrides.navigatorCaCert ?? trimmedEnv(env.MUZZLE_NAVIGATOR_CA_CERT),
+    browserAllowInsecureNavigator:
+      overrides.browserAllowInsecureNavigator ??
+      boolEnv(env.MUZZLE_BROWSER_ALLOW_INSECURE_NAVIGATOR),
     browserAllowlist: overrides.browserAllowlist ?? csvEnv(env.MUZZLE_BROWSER_ALLOWLIST),
     browserOptInSecrets: overrides.browserOptInSecrets ?? csvEnv(env.MUZZLE_BROWSER_OPT_IN_SECRETS),
     browserLeaseDir: overrides.browserLeaseDir ?? trimmedEnv(env.MUZZLE_BROWSER_LEASE_DIR),

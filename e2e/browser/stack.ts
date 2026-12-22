@@ -24,13 +24,22 @@ export const fpgenDir = path.join(stateDir, "fpgen");
  *  overlay mounts this at /app/data, REPLACING the root compose's repo
  *  ./data bind, so test runs never touch the repo ./data. */
 export const dataDir = path.join(stateDir, "data");
+/**
+ * P0-11 residual: target-only cert directory. The target service mounts ONLY
+ * this directory (containing just target.crt + target.key), never the full
+ * state dir — so it cannot read the CA key, Hub lease tokens, gateway certs,
+ * or connector identities. Production separation: lease/cert material lives
+ * exclusively on the Hub and connector hosts; a target server only ever sees
+ * its own TLS identity.
+ */
+export const targetCertDir = path.join(stateDir, "target-certs");
 
 export const HUB_PORT = Number(process.env.MUZZLE_HTTP_PORT ?? 18081);
 export const HUB_TCP_PORT = Number(process.env.MUZZLE_TCP_PORT ?? 18443);
 export const HUB = `http://127.0.0.1:${HUB_PORT}`;
 export const WEB_PASSWORD = process.env.MUZZLE_WEB_PASSWORD ?? "browser-e2e-web-password";
 export const NAVIGATOR_TOKEN = process.env.MUZZLE_NAVIGATOR_TOKEN ?? "browser-e2e-navigator-token";
-export const TARGET_PASSWORD = "s3cret-poc-password";
+export const TARGET_PASSWORD = "s3cret]poc[pass";
 export const TARGET_URL = "https://login.poc.test/";
 export const DISALLOWED_URL = "https://disallowed.example/";
 
@@ -48,6 +57,7 @@ function composeEnv(): NodeJS.ProcessEnv {
     MUZZLE_HTTP_PORT: String(HUB_PORT),
     MUZZLE_TCP_PORT: String(HUB_TCP_PORT),
     BROWSER_E2E_STATE_DIR: stateDir,
+    BROWSER_E2E_TARGET_CERT_DIR: targetCertDir,
     CAMOUCAT_FPGEN_DIR: fpgenDir,
   };
 }
@@ -111,6 +121,14 @@ export function prepState(): void {
   fs.mkdirSync(leaseDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
   sh(`bash e2e/browser/certs/gen-certs.sh ${JSON.stringify(certsDir)}`);
+  // P0-11 residual: prepare the target-only cert dir — the target service
+  // mounts ONLY this, never the full state dir (which contains the CA key,
+  // Hub lease tokens, gateway certs and connector identities).
+  fs.mkdirSync(targetCertDir, { recursive: true });
+  fs.copyFileSync(path.join(certsDir, "target.crt"), path.join(targetCertDir, "target.crt"));
+  fs.copyFileSync(path.join(certsDir, "target.key"), path.join(targetCertDir, "target.key"));
+  // Restrict permissions: the target key must not be world-readable.
+  fs.chmodSync(path.join(targetCertDir, "target.key"), 0o600);
 }
 
 /**
@@ -191,7 +209,7 @@ export function navigatorHealthStatus(): string {
     "navigator",
     "bun",
     "-e",
-    `fetch("http://127.0.0.1:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
+    `fetch("https://127.0.0.1:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" }, tls: { rejectUnauthorized: false } }).then(r => console.log(r.status)).catch(() => console.log("down"))`,
   ).trim();
 }
 
@@ -201,6 +219,6 @@ export function hubToNavigatorHealthStatus(): string {
     "muzzle",
     "bun",
     "-e",
-    `fetch("http://navigator:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
+    `fetch("https://navigator:9300/health", { headers: { authorization: "Bearer ${NAVIGATOR_TOKEN}" }, tls: { ca: Bun.file("/state/certs/ca.crt") } }).then(r => console.log(r.status)).catch(e => console.log("ERR " + e.message))`,
   ).trim();
 }

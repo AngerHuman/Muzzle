@@ -97,13 +97,15 @@ export class FillSecretDto extends Validator {
   field?: SecretField;
 
   /**
-   * The host the Hub validated at fill time. The navigator re-checks the live
-   * page URL against this host immediately before filling (TOCTOU protection).
+   * The host the Hub validated at fill time. REQUIRED (P0-8): the navigator
+   * re-checks the live page URL against this host immediately before filling
+   * (TOCTOU protection). A fill request without expectedHost is rejected —
+   * the Hub must always provide it.
    */
   @MaxLength(255)
   @IsString()
-  @IsOptional()
-  expectedHost?: string;
+  @Matches(/^[a-z0-9.-]+$/, "expectedHost must be a lowercase hostname")
+  expectedHost: string;
 }
 
 /** Path-segment DTO for /sessions/:id/* routes (structured input, not a body). */

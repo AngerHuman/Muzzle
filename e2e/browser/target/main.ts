@@ -6,7 +6,7 @@
  *   TARGET_TLS_KEY / TARGET_TLS_CERT   PEM key/cert file paths (required,
  *                                      mounted from the state dir)
  *   HTTPS_PORT                         bind port (default 443), binds 0.0.0.0
- *   TARGET_PASSWORD                    login password (default "s3cret-poc-password")
+ *   TARGET_PASSWORD                    login password (default "s3cret]poc[pass")
  */
 import {
   CoerceNumber,

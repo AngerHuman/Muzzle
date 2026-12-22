@@ -377,6 +377,10 @@ function buildMethods(
    * marked terminated immediately (fail closed) and the op answers
    * session_terminated, so a crashed navigator cannot leave sessions looking
    * alive until the next health-timer beat.
+   *
+   * P0-10: a `timeout` error (the navigator is alive but slow) does NOT
+   * terminate the session — only `unreachable` (connection failed) does.
+   * The timeout is surfaced as navigator_error so the agent can retry.
    */
   const failOp = (ctx: OpContext, session: BrowserSession, error: unknown): OpOutcome => {
     if (error instanceof NavigatorError && error.code === "unreachable") {
@@ -416,14 +420,23 @@ function buildMethods(
       }
       try {
         const result = await service.navigator.navigate(sessionId, url);
-        // The final URL after redirects must also be HTTPS and parseable.
-        // Fail-closed: a non-HTTPS or unparseable final URL CLEARS the cached
-        // host (no `?? target.host` fallback that would fail open).
+        // P0-4: the final URL after redirects must be HTTPS/443 AND the host
+        // must be inside the allowlist. A redirect that leaves the allowlist
+        // is denied — the browser must not follow it. Fail-closed: a
+        // non-HTTPS, unparseable, or non-allowlisted final URL CLEARS the
+        // cached host (no `?? target.host` fallback that would fail open).
         const finalTarget = urlHost(result.url);
         if (finalTarget?.port !== 443) {
           service.touch(gate.session, null);
           return sendErr(ctx.conn, ctx.opId, "not_allowed", {
             reason: "final_url_not_https",
+          });
+        }
+        if (!sessionHostAllowed(config, finalTarget.host)) {
+          service.touch(gate.session, null);
+          return sendErr(ctx.conn, ctx.opId, "not_allowed", {
+            reason: "final_url_not_allowlisted",
+            host: finalTarget.host,
           });
         }
         service.recordNavigation(gate.session, finalTarget.host);
@@ -441,8 +454,8 @@ function buildMethods(
       try {
         const result = await service.navigator.snapshot(params.value.sessionId);
         service.touch(gate.session);
-        // The navigator returns an aria snapshot (roles/names, never input
-        // values); password fields are masked by construction.
+        // The navigator returns an aria snapshot with input values redacted
+        // (P0-1: raw aria snapshots include form control values).
         return sendOk(ctx.conn, ctx.opId, { snapshot: result.snapshot });
       } catch (error) {
         return failOp(ctx, gate.session, error);
@@ -501,10 +514,17 @@ function buildMethods(
         return failOp(ctx, gate.session, error);
       }
 
-      const resolution = await resolveBrowserFill(db, config, secretKey, liveHost, {
-        registry: providers.registry,
-        flight: providers.flight,
-      });
+      const resolution = await resolveBrowserFill(
+        db,
+        config,
+        secretKey,
+        liveHost,
+        {
+          registry: providers.registry,
+          flight: providers.flight,
+        },
+        field,
+      );
       if (!resolution.ok) {
         return sendErr(ctx.conn, ctx.opId, resolution.error.code, {
           reason: resolution.error.message,
@@ -524,13 +544,21 @@ function buildMethods(
           }
           fillRequest.username = resolution.values.username;
         } else if (field === "password") {
+          if (resolution.values.password === undefined) {
+            return sendErr(ctx.conn, ctx.opId, "secret_unsupported", {
+              reason: "no_password",
+            });
+          }
           fillRequest.password = resolution.values.password;
         } else {
-          // Generic fill: both fields (whichever exist).
+          // Generic fill: both fields (whichever exist). Password is always
+          // required for generic fills (enforced by the resolver).
           if (resolution.values.username !== undefined) {
             fillRequest.username = resolution.values.username;
           }
-          fillRequest.password = resolution.values.password;
+          if (resolution.values.password !== undefined) {
+            fillRequest.password = resolution.values.password;
+          }
         }
         const result = await service.navigator.fillSecret(sessionId, fillRequest);
         service.recordFillSecret(gate.session, secretKey, result.filled);
@@ -548,8 +576,8 @@ function buildMethods(
       try {
         // The navigator compresses adaptively (JPEG quality ladder + downscale)
         // to fit the ops frame budget. If even the minimum quality cannot fit,
-        // it throws NavigatorError("screenshot too large") — map that to the
-        // dedicated screenshot_too_large code.
+        // it throws NavigatorError with code "screenshot_too_large" — mapped
+        // by structured code (P1-16), not message substring.
         const result = await service.navigator.screenshot(params.value.sessionId);
         service.touch(gate.session);
         return sendOk(ctx.conn, ctx.opId, {
@@ -557,7 +585,7 @@ function buildMethods(
           mimeType: result.mimeType,
         });
       } catch (error) {
-        if (error instanceof NavigatorError && error.message.includes("screenshot too large")) {
+        if (error instanceof NavigatorError && error.code === "screenshot_too_large") {
           return sendErr(ctx.conn, ctx.opId, "screenshot_too_large");
         }
         return failOp(ctx, gate.session, error);

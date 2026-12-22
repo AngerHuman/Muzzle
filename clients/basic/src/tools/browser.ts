@@ -207,14 +207,14 @@ export class BrowserNavigateTool extends Tool {
 
 /**
  * `browser_snapshot` — the aria snapshot of the current page with `eN` refs
- * for `browser_act` / `browser_fill_secret`. Password input values are masked
- * by construction; cookies never appear.
+ * for `browser_act` / `browser_fill_secret`. Input values are redacted by the
+ * navigator before the snapshot is returned; cookies never appear.
  */
 export class BrowserSnapshotTool extends Tool {
   name = "browser_snapshot";
   description =
     "Get the aria snapshot of the current page: roles, names and eN refs for browser_act/browser_fill_secret. " +
-    "Password fields are masked; cookies and secret values never appear.";
+    "Input values are redacted by the navigator; cookies and secret values never appear.";
   inputSchema = {
     type: "object",
     properties: {

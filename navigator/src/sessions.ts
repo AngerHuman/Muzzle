@@ -20,9 +20,55 @@ import type { ActAction, SecretField } from "./dto";
 
 export const CAMOUCAT_ENTRY = process.env.CAMOUCAT_ENTRY ?? "camoucat";
 
+// ---------------------------------------------------------------------------
+// P1-19: bounded timeouts and size limits for every browser operation.
+// A wedged Camoucat launch, aria snapshot or screenshot must not hang the
+// control API forever — each operation races against a deadline and fails
+// with a sanitized NavigatorError.
+// ---------------------------------------------------------------------------
+
+/** Max time for a Camoucat browser launch (cold start pulls the pinned build). */
+export const LAUNCH_TIMEOUT_MS = 120_000;
+/** Max time for a single aria snapshot capture. */
+export const SNAPSHOT_TIMEOUT_MS = 30_000;
+/** Max time for a single screenshot capture attempt. */
+export const SCREENSHOT_TIMEOUT_MS = 60_000;
+/** Max navigation timeout (matches the Playwright goto timeout). */
+export const NAVIGATE_TIMEOUT_MS = 30_000;
+/** Max aria snapshot bytes the control API will return. */
+export const MAX_SNAPSHOT_BYTES = 1024 * 1024; // 1 MiB
+
+/**
+ * Race a promise against a deadline. On timeout, rejects with a sanitized
+ * NavigatorError — the underlying operation may still be running, but the
+ * caller is unblocked and the error never leaks internals.
+ */
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+  timeoutCode?: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new NavigatorError(timeoutMessage, timeoutCode));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
+}
+
 interface CamoucatLaunchOptions {
   headless?: boolean;
-  proxy?: { server: string };
+  proxy?: { server: string; username?: string; password?: string };
   geoip?: string | boolean;
   block_webrtc?: boolean;
   i_know_what_im_doing?: boolean;
@@ -44,7 +90,10 @@ export class UnknownSessionError extends Error {
 
 /** A navigator failure whose message is sanitized by construction — safe to return. */
 export class NavigatorError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
     super(message);
     this.name = "NavigatorError";
   }
@@ -62,8 +111,20 @@ interface Session {
 }
 
 const sessions = new Map<string, Session>();
-/** In-flight openSession calls by sessionId — guards the check-then-act race. */
-const openingSessions = new Set<string>();
+
+/**
+ * P1-19: in-flight openSession calls tracked by sessionId with a per-open
+ * cancellation token and the open promise. killAll marks each in-flight open
+ * as cancelled and awaits their promises — a late-completing launch checks
+ * its own token and tears down instead of registering an orphan session.
+ * This replaces the previous global boolean, which was reset in killAll's
+ * finally block before a slow launch (up to 120s) could check it.
+ */
+interface InFlightOpen {
+  cancelled: boolean;
+  promise: Promise<void>;
+}
+const inFlightOpens = new Map<string, InFlightOpen>();
 
 export function sessionCount(): number {
   return sessions.size;
@@ -75,6 +136,40 @@ function getSession(sessionId: string): Session {
   return session;
 }
 
+/**
+ * P1-20: parse a proxy URL of the form http(s)://[user:pass@]host:port into
+ * Playwright's proxy settings shape. Playwright does NOT accept credentials
+ * embedded in the server URL — they must be passed as separate
+ * username/password fields. Returns the server URL without credentials plus
+ * the extracted username/password when present.
+ *
+ * Handwritten URL parsing (AGENTS.md documented exception): low-level wire
+ * format handling, not DTO-shaped input. The DTO has already validated the
+ * overall URL shape via PROXY_URL_RE.
+ */
+export function parseProxyUrl(proxyUrl: string): {
+  server: string;
+  username?: string;
+  password?: string;
+} {
+  try {
+    const url = new URL(proxyUrl);
+    const server = `${url.protocol}//${url.host}`;
+    if (url.username !== "") {
+      return {
+        server,
+        username: decodeURIComponent(url.username),
+        password: decodeURIComponent(url.password),
+      };
+    }
+    return { server };
+  } catch {
+    // The DTO should have caught malformed URLs; fail closed with the raw
+    // value as the server (Playwright will reject it at launch).
+    return { server: proxyUrl };
+  }
+}
+
 export interface OpenSessionInput {
   sessionId: string;
   proxyUrl: string;
@@ -84,41 +179,80 @@ export interface OpenSessionInput {
 export async function openSession(input: OpenSessionInput): Promise<void> {
   // Guard the check-then-act race: two concurrent openSession calls for the
   // same sessionId must not both pass the `sessions.has` check and leak the
-  // first browser. The in-flight set closes the window between the check and
+  // first browser. The in-flight map closes the window between the check and
   // the `sessions.set` at the end of the launch.
-  if (sessions.has(input.sessionId) || openingSessions.has(input.sessionId)) {
+  if (sessions.has(input.sessionId) || inFlightOpens.has(input.sessionId)) {
     throw new NavigatorError("duplicate session");
   }
-  openingSessions.add(input.sessionId);
-  try {
+
+  // P1-19: per-open cancellation token. killAll sets cancelled=true on every
+  // in-flight open; the open checks its own token after each await and tears
+  // down instead of registering an orphan session.
+  const inFlight: InFlightOpen = { cancelled: false, promise: Promise.resolve() };
+  inFlightOpens.set(input.sessionId, inFlight);
+
+  const doOpen = async (): Promise<void> => {
     let browser: Browser;
     try {
       // geoip is explicitly false: auto-geoip would CONNECT to ip-echo services
       // through the proxy and fail on the egress allowlist.
-      browser = await Camoucat({
-        headless: true,
-        proxy: { server: input.proxyUrl },
-        geoip: false,
-        block_webrtc: true,
-        i_know_what_im_doing: true,
-      });
-    } catch {
+      // P1-19: bounded launch timeout — a wedged Camoucat launch must not
+      // hang the control API forever.
+      // P1-20: parse per-session proxy credentials from the URL
+      // (http://user:pass@host:port) and pass them as separate Playwright
+      // proxy fields — Playwright does NOT accept credentials embedded in
+      // the server URL.
+      const proxy = parseProxyUrl(input.proxyUrl);
+      browser = await withTimeout(
+        Camoucat({
+          headless: true,
+          proxy,
+          geoip: false,
+          block_webrtc: true,
+          i_know_what_im_doing: true,
+        }),
+        LAUNCH_TIMEOUT_MS,
+        "browser launch timed out",
+        "launch_timeout",
+      );
+    } catch (err) {
       // Launch errors can echo proxy and host details; never surface them raw.
+      if (err instanceof NavigatorError) throw err;
       throw new NavigatorError("browser launch failed");
     }
+
+    // P1-19: check cancellation after the launch completes. If killAll fired
+    // during the (up to 120s) launch, tear down instead of registering.
+    if (inFlight.cancelled) {
+      await browser.close().catch(() => {});
+      throw new NavigatorError("session cancelled by killAll");
+    }
+
     try {
       const context = await browser.newContext({
         ignoreHTTPSErrors: input.ignoreHTTPSErrors === true,
       });
       const page = await context.newPage();
+      // P1-19: second cancellation check after context/page creation.
+      if (inFlight.cancelled) {
+        await context.close().catch(() => {});
+        await browser.close().catch(() => {});
+        throw new NavigatorError("session cancelled by killAll");
+      }
       sessions.set(input.sessionId, { browser, context, page });
-    } catch {
+    } catch (err) {
+      if (err instanceof NavigatorError) throw err;
       await browser.close().catch(() => {});
       throw new NavigatorError("session setup failed");
     }
     logLine({ event: "session.open", sessionId: input.sessionId });
+  };
+
+  inFlight.promise = doOpen();
+  try {
+    await inFlight.promise;
   } finally {
-    openingSessions.delete(input.sessionId);
+    inFlightOpens.delete(input.sessionId);
   }
 }
 
@@ -130,7 +264,7 @@ export interface NavigateResult {
 export async function navigate(sessionId: string, url: string): Promise<NavigateResult> {
   const { page } = getSession(sessionId);
   try {
-    await page.goto(url, { timeout: 30000 });
+    await page.goto(url, { timeout: NAVIGATE_TIMEOUT_MS });
   } catch (err) {
     if (err instanceof Error && err.message.includes("NS_ERROR_PROXY_FORBIDDEN")) {
       throw new NavigatorError("navigation blocked by egress policy");
@@ -151,13 +285,157 @@ export function getCurrentUrl(sessionId: string): string {
   return page.url();
 }
 
+/**
+ * Roles whose aria-snapshot lines can carry a form-control value as a
+ * `: value` suffix. Used by the text-based redaction.
+ */
+const VALUE_CARRYING_ROLES = new Set([
+  "textbox",
+  "searchbox",
+  "spinbutton",
+  "combobox",
+  "listbox",
+  "slider",
+]);
+
+/**
+ * Skip spaces and tabs from `pos`.
+ */
+function skipWhitespace(s: string, pos: number): number {
+  while (pos < s.length && (s[pos] === " " || s[pos] === "\t")) pos++;
+  return pos;
+}
+
+/**
+ * Parse a double-quoted string starting at `pos` (which must point at the
+ * opening `"`). Handles `\"` and `\\` escapes. Returns the position just
+ * past the closing quote, or -1 if unterminated.
+ */
+function parseQuotedString(s: string, pos: number): number {
+  pos++; // skip opening quote
+  while (pos < s.length) {
+    const ch = s[pos];
+    if (ch === "\\") {
+      pos += 2; // skip escaped char (\" or \\)
+      continue;
+    }
+    if (ch === '"') {
+      return pos + 1; // past closing quote
+    }
+    pos++;
+  }
+  return -1; // unterminated
+}
+
+/**
+ * Redact form-control values from one aria-snapshot line.
+ *
+ * Parses the line structure strictly left-to-right:
+ *   `- <role> ["accessible-name"] {[meta]=..}* [": " value]`
+ *
+ * The accessible name is a double-quoted string (with \" escapes). Metadata
+ * markers are `[...]` bracketed tokens. The value delimiter is `: ` appearing
+ * AFTER all metadata markers. Everything after the first `: ` that follows
+ * the metadata portion is the value and is redacted.
+ *
+ * This is a real parser, not a regex scan: brackets, colons, and quotes
+ * inside the accessible name or the value cannot confuse it, because the
+ * parser knows exactly where the metadata portion ends and the value begins.
+ * A value like `SECRET[abc]PASSWORD` is redacted because `[abc]` appears
+ * AFTER the `: ` delimiter, not before it.
+ */
+function redactSnapshotLine(line: string): string {
+  // Match: optional leading whitespace, "- ", role name (lowercase letters)
+  const roleMatch = /^(\s*-\s+)([a-z]+)/.exec(line);
+  if (!roleMatch) return line;
+  const role = roleMatch[2];
+  if (role === undefined || !VALUE_CARRYING_ROLES.has(role)) return line;
+
+  let pos = roleMatch[0].length;
+  pos = skipWhitespace(line, pos);
+
+  // Optional quoted accessible name (may contain escaped quotes, brackets,
+  // colons — the parser handles all of these correctly).
+  if (line[pos] === '"') {
+    const afterQuote = parseQuotedString(line, pos);
+    if (afterQuote === -1) return line; // malformed — leave unchanged
+    pos = skipWhitespace(line, afterQuote);
+  }
+
+  // Zero or more [...] metadata markers (e.g. [ref=e1], [active], [disabled]).
+  // These appear BEFORE the value delimiter. Once we see `: `, we stop
+  // looking for markers — everything after is the value.
+  while (pos < line.length && line[pos] === "[") {
+    const markerEnd = line.indexOf("]", pos);
+    if (markerEnd === -1) return line; // malformed — leave unchanged
+    pos = skipWhitespace(line, markerEnd + 1);
+  }
+
+  // Value delimiter: `: ` (colon + space) after the metadata portion.
+  if (line[pos] === ":" && line[pos + 1] === " ") {
+    return `${line.slice(0, pos)}: [REDACTED]`;
+  }
+
+  // No value suffix — line unchanged.
+  return line;
+}
+
+/**
+ * Text-based redaction of form-control values from an aria snapshot.
+ *
+ * This is the PRIMARY defense (P0-1/R1). The snapshot() function does NOT
+ * mutate the DOM — it captures the aria snapshot as-is and redacts values
+ * from the snapshot string. The parser above handles adversarial values
+ * containing `]`, `[`, `:`, quotes, and bracket-pairs correctly because it
+ * parses the line structure rather than scanning for patterns.
+ */
+export function redactSnapshotValues(snapshot: string): string {
+  return snapshot
+    .split("\n")
+    .map((line) => redactSnapshotLine(line))
+    .join("\n");
+}
+
+/**
+ * Snapshot with form-control values redacted from the snapshot string.
+ *
+ * P0-1/R1: Playwright's aria snapshot includes input/textarea/select values
+ * as `: value` suffixes. The redaction parser (redactSnapshotValues) handles
+ * adversarial values containing `]`, `[`, `:`, quotes, and bracket-pairs
+ * correctly because it parses the line structure rather than scanning for
+ * patterns.
+ *
+ * NO DOM mutation is performed. The previous approach (save/clear/restore
+ * via querySelectorAll) was unsafe:
+ * - input[type=file] throws InvalidStateError on value restore, aborting
+ *   restore for subsequent controls (data loss);
+ * - select[multiple] loses all but one selection on restore;
+ * - page JS can observe the cleared values during the capture window;
+ * - shadow DOM controls are not reached by querySelectorAll.
+ *
+ * Pure snapshot-string redaction avoids all of these issues. The parser
+ * carries the full guarantee.
+ */
 export async function snapshot(sessionId: string): Promise<string> {
   const { page } = getSession(sessionId);
-  // mode "ai" is required: it emits [ref=eN] markers for interactable elements,
-  // which the aria-ref selector engine resolves against the last snapshot taken
-  // on the page (the default mode emits no refs at all). Aria snapshots carry
-  // roles and accessible names, never input values.
-  return await page.locator("body").ariaSnapshot({ mode: "ai" });
+
+  // mode "ai" emits [ref=eN] markers for interactable elements.
+  // P1-19: bounded snapshot timeout — a wedged page must not hang the
+  // control API forever.
+  const raw = await withTimeout(
+    page.locator("body").ariaSnapshot({ mode: "ai" }),
+    SNAPSHOT_TIMEOUT_MS,
+    "snapshot timed out",
+    "snapshot_timeout",
+  );
+  // P1-19: enforce a maximum snapshot size — a pathological page must not
+  // blow past the ops frame budget.
+  if (new TextEncoder().encode(raw).length > MAX_SNAPSHOT_BYTES) {
+    throw new NavigatorError("snapshot too large", "snapshot_too_large");
+  }
+  // Redact form-control values from the snapshot string. The parser handles
+  // all adversarial value shapes (brackets, colons, quotes, bracket-pairs).
+  return redactSnapshotValues(raw);
 }
 
 export interface ActInput {
@@ -229,12 +507,12 @@ export interface FillSecretInput {
   field?: SecretField;
   /**
    * The host the Hub validated against the allowlist and the secret's
-   * allowed_domains at fill time. The navigator re-checks the live page URL
-   * against this host immediately before filling (TOCTOU protection): a
-   * client-side redirect or history manipulation between the Hub's check and
-   * the fill must not bypass the policy.
+   * allowed_domains at fill time. REQUIRED (P0-8): the navigator re-checks
+   * the live page URL against this host immediately before filling (TOCTOU
+   * protection). The check is unconditional — a fill without expectedHost
+   * is rejected by the DTO before reaching this function.
    */
-  expectedHost?: string;
+  expectedHost: string;
 }
 
 export interface FillSecretResult {
@@ -274,27 +552,32 @@ export async function fillSecret(
   const username = input.username;
   const password = input.password;
 
-  // TOCTOU protection: re-check the live page URL host immediately before
-  // filling. The Hub validated expectedHost against the allowlist and the
-  // secret's allowed_domains; the navigator independently verifies the page
-  // has not navigated elsewhere (client-side redirect, history.pushState,
-  // etc.) since that check. Fail closed on any mismatch or non-HTTPS URL.
-  if (input.expectedHost !== undefined) {
-    let liveUrl: URL;
-    try {
-      liveUrl = new URL(page.url());
-    } catch {
-      throw new NavigatorError("cannot parse live page URL");
-    }
-    if (liveUrl.protocol !== "https:") {
-      throw new NavigatorError("live page is not HTTPS");
-    }
-    if (liveUrl.port !== "" && liveUrl.port !== "443") {
-      throw new NavigatorError("live page is not on port 443");
-    }
-    if (liveUrl.hostname !== input.expectedHost) {
-      throw new NavigatorError("live page host does not match the validated host");
-    }
+  // TOCTOU protection (P0-8): unconditional re-check of the live page URL
+  // immediately before filling. expectedHost is required by the DTO; the
+  // navigator independently verifies HTTPS/443 and that the page has not
+  // navigated elsewhere (client-side redirect, history.pushState, etc.).
+  // Fail closed on any mismatch, non-HTTPS, wrong port, or unparseable URL.
+  let liveUrl: URL;
+  try {
+    liveUrl = new URL(page.url());
+  } catch {
+    throw new NavigatorError("cannot parse live page URL");
+  }
+  if (liveUrl.protocol !== "https:") {
+    throw new NavigatorError("live page is not HTTPS");
+  }
+  if (liveUrl.port !== "" && liveUrl.port !== "443") {
+    throw new NavigatorError("live page is not on port 443");
+  }
+  if (liveUrl.hostname.toLowerCase() !== input.expectedHost.toLowerCase()) {
+    throw new NavigatorError("live page host does not match the validated host");
+  }
+
+  // P0-17: ref without field is rejected — the Hub also checks this, but the
+  // navigator enforces it as defense-in-depth. A ref without a field has no
+  // well-defined semantics (which value goes into the referenced element?).
+  if (ref !== undefined && field === undefined) {
+    throw new NavigatorError("ref requires field");
   }
 
   if (ref !== undefined && field !== undefined) {
@@ -314,12 +597,15 @@ export async function fillSecret(
     return { filled };
   }
 
-  // Generic fill (no ref/field): fill only the fields that were provided.
-  // When only `field` is given without `ref`, fill just that field generically.
+  // Generic fill (no ref): fill only the fields that were provided.
+  // P0-7: target-type validation runs in the generic branch too — a page
+  // could name a password input "user_password" and the USERNAME_SELECTORS
+  // would match it. Every generic fill target is type-checked before filling.
   if (field === "username" || (field === undefined && username !== undefined)) {
     if (username !== undefined) {
       const target = await firstVisible(page, USERNAME_SELECTORS);
       if (target !== null) {
+        await assertFieldTargetType(target, "username");
         await fillLocator(target, username, "username");
         filled.push("username");
       }
@@ -329,6 +615,7 @@ export async function fillSecret(
     if (password !== undefined) {
       const target = await firstVisible(page, PASSWORD_SELECTORS);
       if (target !== null) {
+        await assertFieldTargetType(target, "password");
         await fillLocator(target, password, "password");
         filled.push("password");
       }
@@ -427,9 +714,15 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
 
   // Quality ladder: step down until the result fits. Each step is a real
   // screenshot capture (Playwright re-encodes), so the ladder is short.
+  // P1-19: each capture attempt is bounded by SCREENSHOT_TIMEOUT_MS.
   const qualities = [80, 60, 40, 20];
   for (const quality of qualities) {
-    const buf = await page.screenshot({ type: "jpeg", quality });
+    const buf = await withTimeout(
+      page.screenshot({ type: "jpeg", quality }),
+      SCREENSHOT_TIMEOUT_MS,
+      "screenshot timed out",
+      "screenshot_timeout",
+    );
     const base64 = buf.toString("base64");
     if (base64.length <= SCREENSHOT_MAX_BASE64) {
       return { imageBase64: base64, mimeType: "image/jpeg" };
@@ -445,19 +738,25 @@ export async function screenshot(sessionId: string): Promise<ScreenshotResult> {
       width: Math.max(320, Math.floor(originalViewport.width / 2)),
       height: Math.max(240, Math.floor(originalViewport.height / 2)),
     });
-    const buf = await page.screenshot({ type: "jpeg", quality: 20 });
+    const buf = await withTimeout(
+      page.screenshot({ type: "jpeg", quality: 20 }),
+      SCREENSHOT_TIMEOUT_MS,
+      "screenshot timed out",
+      "screenshot_timeout",
+    );
     const base64 = buf.toString("base64");
     if (base64.length <= SCREENSHOT_MAX_BASE64) {
       return { imageBase64: base64, mimeType: "image/jpeg" };
     }
-  } catch {
+  } catch (err) {
     // Viewport manipulation or capture failed; fall through to the error.
     // The finally block still restores the original viewport.
+    if (err instanceof NavigatorError) throw err;
   } finally {
     await page.setViewportSize(originalViewport).catch(() => {});
   }
 
-  throw new NavigatorError("screenshot too large");
+  throw new NavigatorError("screenshot too large", "screenshot_too_large");
 }
 
 export async function closeSession(sessionId: string): Promise<void> {
@@ -471,7 +770,18 @@ export async function closeSession(sessionId: string): Promise<void> {
 }
 
 export async function killAll(): Promise<void> {
+  // P1-19: mark every in-flight open as cancelled. Each open checks its own
+  // token after every await — a launch that completes after killAll returns
+  // will tear down its browser instead of registering an orphan session.
+  for (const inFlight of inFlightOpens.values()) {
+    inFlight.cancelled = true;
+  }
+  // Close all registered sessions.
   for (const sessionId of [...sessions.keys()]) {
     await closeSession(sessionId).catch(() => {});
   }
+  // Wait for in-flight opens to settle. Cancelled opens reject with
+  // NavigatorError("session cancelled by killAll") after tearing down;
+  // allSettled absorbs those rejections.
+  await Promise.allSettled([...inFlightOpens.values()].map((f) => f.promise));
 }

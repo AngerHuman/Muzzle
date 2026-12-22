@@ -1,0 +1,344 @@
+/**
+ * Unit tests for the navigator control API (navigator/src/control-api.ts).
+ *
+ * Starts the real HTTP server on an ephemeral port and exercises:
+ * - Bearer token auth (401 missing/wrong, constant-time comparison)
+ * - Route matching (404 unknown path, 405 wrong method)
+ * - DTO validation (422 bad body, 422 malformed JSON)
+ * - Body size limits (413 oversized, enforced WHILE streaming — P1-19)
+ * - Unknown session (404 unknown_session)
+ * - Error code propagation (NavigatorError.code → HTTP error field)
+ * - Empty token refused at startup (fail-closed)
+ *
+ * Session-scoped success paths that need a live browser are covered by the
+ * compose e2e suite; here we test everything up to the session lookup.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { startControlApi } from "./control-api";
+
+const TOKEN = "test-control-token-12345";
+const PORT = 0; // ephemeral
+
+let server: ReturnType<typeof startControlApi>;
+let baseUrl: string;
+
+beforeAll(() => {
+  server = startControlApi({ port: PORT, token: TOKEN });
+  baseUrl = `http://127.0.0.1:${server.port}`;
+});
+
+afterAll(async () => {
+  await server.stop(true);
+});
+
+function auth(token = TOKEN): Record<string, string> {
+  return { authorization: `Bearer ${token}` };
+}
+
+// ---------------------------------------------------------------------------
+// Startup fail-closed
+// ---------------------------------------------------------------------------
+
+describe("startup", () => {
+  test("refuses to start with an empty token", () => {
+    expect(() => startControlApi({ port: 0, token: "" })).toThrow(
+      "control token must not be empty",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+describe("auth", () => {
+  test("rejects requests without an Authorization header (401)", async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unauthorized");
+  });
+
+  test("rejects requests with a wrong token (401)", async () => {
+    const res = await fetch(`${baseUrl}/health`, { headers: auth("wrong-token") });
+    expect(res.status).toBe(401);
+  });
+
+  test("rejects requests with a malformed Authorization header (401)", async () => {
+    const res = await fetch(`${baseUrl}/health`, {
+      headers: { authorization: "NotBearer ${TOKEN}" },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  test("rejects a token that is a prefix of the real one (401)", async () => {
+    const res = await fetch(`${baseUrl}/health`, { headers: auth(TOKEN.slice(0, -1)) });
+    expect(res.status).toBe(401);
+  });
+
+  test("accepts the correct token (200)", async () => {
+    const res = await fetch(`${baseUrl}/health`, { headers: auth() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; sessions: number; version: string };
+    expect(body.ok).toBe(true);
+    expect(typeof body.sessions).toBe("number");
+    expect(typeof body.version).toBe("string");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Route matching
+// ---------------------------------------------------------------------------
+
+describe("route matching", () => {
+  test("unknown path returns 404 not_found", async () => {
+    const res = await fetch(`${baseUrl}/nonexistent`, { headers: auth() });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("not_found");
+  });
+
+  test("wrong method on a known route returns 405", async () => {
+    const res = await fetch(`${baseUrl}/health`, { method: "POST", headers: auth() });
+    expect(res.status).toBe(405);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("method_not_allowed");
+  });
+
+  test("unknown session action returns 404", async () => {
+    const res = await fetch(`${baseUrl}/sessions/s1/badaction`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+  });
+
+  test("malformed session id in path returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/..%2Fetc/snapshot`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DTO validation
+// ---------------------------------------------------------------------------
+
+describe("DTO validation", () => {
+  test("malformed JSON body returns 422 bad_request", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{not valid json",
+    });
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("bad_request");
+  });
+
+  test("DTO-invalid body returns 422 bad_request", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "bad id with spaces", proxyUrl: "http://x:1" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("navigate with non-https URL returns 422", async () => {
+    const res = await fetch(`${baseUrl}/sessions/s1/navigate`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ url: "http://insecure.example/" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("fill-secret without expectedHost returns 422 (P0-8)", async () => {
+    const res = await fetch(`${baseUrl}/sessions/s1/fill-secret`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ username: "alice" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("act with non-whitelisted action returns 422", async () => {
+    const res = await fetch(`${baseUrl}/sessions/s1/act`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ action: "evaluate" }),
+    });
+    expect(res.status).toBe(422);
+  });
+
+  test("non-object body returns 422", async () => {
+    const res = await fetch(`${baseUrl}/sessions/s1/snapshot`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify("just a string"),
+    });
+    expect(res.status).toBe(422);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Body size limits (P1-19: enforced while streaming)
+// ---------------------------------------------------------------------------
+
+describe("body size limits", () => {
+  test("Content-Length over 1 MiB returns 413 payload_too_large", async () => {
+    const bigBody = JSON.stringify({ data: "a".repeat(1024 * 1024 + 1) });
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: bigBody,
+    });
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("payload_too_large");
+  });
+
+  test("chunked body over 1 MiB (no Content-Length) returns 413 while streaming", async () => {
+    // Send a chunked body that exceeds the limit. The server must enforce
+    // the cap WHILE reading chunks, not after buffering the whole body.
+    const chunkSize = 256 * 1024; // 256 KB per chunk
+    const totalChunks = 6; // 1.5 MiB total — over the 1 MiB limit
+
+    const stream = new ReadableStream({
+      start(controller) {
+        const chunk = new Uint8Array(chunkSize).fill(0x61);
+        for (let i = 0; i < totalChunks; i++) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("payload_too_large");
+  });
+
+  test("body exactly at the limit is accepted (not 413)", async () => {
+    // A body just under 1 MiB that is valid JSON but DTO-invalid → 422, not 413.
+    // This proves the limit check doesn't false-positive at the boundary.
+    const padding = "a".repeat(1024 * 1024 - 100);
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: padding, proxyUrl: "http://x:1" }),
+    });
+    // DTO-invalid (sessionId too long) → 422, NOT 413.
+    expect(res.status).toBe(422);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Unknown session → 404
+// ---------------------------------------------------------------------------
+
+describe("unknown session", () => {
+  test("snapshot on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/snapshot`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("navigate on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/navigate`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com/" }),
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("fill-secret on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/fill-secret`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ password: "x", expectedHost: "example.com" }),
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("close on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/close`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("screenshot on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/screenshot`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+
+  test("url on an unknown session returns 404 unknown_session", async () => {
+    const res = await fetch(`${baseUrl}/sessions/bs_nonexistent/url`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("unknown_session");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Error responses never leak internals
+// ---------------------------------------------------------------------------
+
+describe("error response safety", () => {
+  test("401 response body is generic", async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    const text = await res.text();
+    expect(text).not.toContain(TOKEN);
+    expect(text).not.toContain("Bearer");
+  });
+
+  test("422 response body is generic (no DTO issue details)", async () => {
+    const res = await fetch(`${baseUrl}/sessions`, {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: 12345, proxyUrl: "http://x:1" }),
+    });
+    expect(res.status).toBe(422);
+    const text = await res.text();
+    // Must not echo the raw input value.
+    expect(text).not.toContain("12345");
+  });
+});

@@ -41,7 +41,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { type Frame, FT, hostAllowed, MuxChannel, parseJson } from "@muzzle/egress";
+import { type Frame, FT, hostAllowed, MAX_FRAME, MuxChannel, parseJson } from "@muzzle/egress";
 import { IsArrayOf, IsString, Matches, Validator } from "@muzzle/validator";
 
 // ---------------------------------------------------------------------------
@@ -123,31 +123,202 @@ interface StreamMeta {
 // ---------------------------------------------------------------------------
 
 /**
+ * Parse an IPv6 address string into 16 bytes. Handles "::" compression,
+ * embedded IPv4 (both dotted-quad and hex forms), and zone IDs (stripped).
+ * Returns null on any parse failure — callers fail closed.
+ *
+ * P0-5: byte-level parsing instead of string prefix matching, so hex-form
+ * IPv4-mapped (::ffff:7f00:1), 0::1, NAT64, Teredo, 6to4 and all other
+ * non-global ranges are caught correctly.
+ */
+function parseIPv6(ip: string): Uint8Array | null {
+  // R4: reject zone IDs entirely — they are a link-local concept and have no
+  // place in a global-routability check. Any "%" means reject.
+  if (ip.includes("%")) return null;
+
+  let addr = ip.toLowerCase();
+
+  // Handle embedded IPv4 (dotted-quad): ::ffff:192.168.1.1
+  const lastColon = addr.lastIndexOf(":");
+  const tail = addr.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const parts = tail.split(".");
+    if (parts.length !== 4) return null;
+    const ipv4Bytes = parts.map(Number);
+    if (ipv4Bytes.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    // Replace the dotted-quad with two hex groups for uniform parsing.
+    const hex1 = ((ipv4Bytes[0] ?? 0) << 8) | (ipv4Bytes[1] ?? 0);
+    const hex2 = ((ipv4Bytes[2] ?? 0) << 8) | (ipv4Bytes[3] ?? 0);
+    addr = `${addr.slice(0, lastColon + 1)}${hex1.toString(16)}:${hex2.toString(16)}`;
+  }
+
+  // R4: at most one "::" compression allowed. Multiple "::" is malformed.
+  const firstDbl = addr.indexOf("::");
+  if (firstDbl !== -1 && addr.indexOf("::", firstDbl + 2) !== -1) return null;
+
+  // R4: strict hex group validation — parseInt accepts "7g" as 7.
+  const HEX_GROUP = /^[0-9a-f]{1,4}$/;
+
+  // Split on "::" compression.
+  const dblColon = addr.indexOf("::");
+  let head: string[];
+  let tailParts: string[];
+  if (dblColon === -1) {
+    head = addr.split(":");
+    tailParts = [];
+    // Without "::", no empty groups allowed (":1:2" is malformed).
+    if (head.some((s) => s === "")) return null;
+  } else {
+    head = addr
+      .slice(0, dblColon)
+      .split(":")
+      .filter((s) => s !== "");
+    tailParts = addr
+      .slice(dblColon + 2)
+      .split(":")
+      .filter((s) => s !== "");
+  }
+
+  // R4: validate every group is strict hex (1-4 chars).
+  for (const part of [...head, ...tailParts]) {
+    if (!HEX_GROUP.test(part)) return null;
+  }
+
+  const groups: number[] = [];
+  for (const part of [...head, ...tailParts]) {
+    groups.push(parseInt(part, 16));
+  }
+
+  // R4: reject more than 8 groups.
+  if (groups.length > 8) return null;
+
+  // Fill in the :: compression.
+  const missing = 8 - groups.length;
+  if (dblColon !== -1) {
+    if (missing < 1) return null; // "::" must compress at least one group
+    const headGroups = head.map((s) => parseInt(s, 16));
+    const tailGroups = tailParts.map((s) => parseInt(s, 16));
+    groups.length = 0;
+    groups.push(...headGroups, ...Array(missing).fill(0), ...tailGroups);
+  } else if (groups.length !== 8) {
+    return null;
+  }
+
+  if (groups.length !== 8) return null;
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    const g = groups[i] ?? 0;
+    bytes[i * 2] = (g >> 8) & 0xff;
+    bytes[i * 2 + 1] = g & 0xff;
+  }
+  return bytes;
+}
+
+/** Check if 16-byte IPv6 address matches a CIDR prefix. */
+function ipv6InRange(bytes: Uint8Array, prefixBytes: number[], prefixBits: number): boolean {
+  const fullBytes = Math.floor(prefixBits / 8);
+  const remainingBits = prefixBits % 8;
+  for (let i = 0; i < fullBytes; i++) {
+    if (bytes[i] !== prefixBytes[i]) return false;
+  }
+  if (remainingBits > 0 && fullBytes < 16) {
+    const mask = 0xff << (8 - remainingBits);
+    if (((bytes[fullBytes] ?? 0) & mask) !== ((prefixBytes[fullBytes] ?? 0) & mask)) return false;
+  }
+  return true;
+}
+
+/**
  * Returns true when the IP address is a public, globally-routable address.
- * Denies loopback, link-local, RFC1918, ULA, multicast, unspecified and
- * other reserved ranges (IPv4 + IPv6). Used to prevent DNS rebinding: the
- * connector resolves the target hostname and refuses to dial a non-public
- * result unless allowPrivateTargets is set (test-only).
+ * Denies loopback, link-local, RFC1918, ULA, multicast, unspecified, NAT64,
+ * Teredo, 6to4, site-local, documentation and all other non-global ranges
+ * (IPv4 + IPv6). Used to prevent DNS rebinding: the connector resolves the
+ * target hostname and refuses to dial a non-public result unless
+ * allowPrivateTargets is set (test-only).
+ *
+ * P0-5: IPv6 is parsed into 16 bytes and checked against CIDR ranges, not
+ * string prefixes — hex-form IPv4-mapped (::ffff:7f00:1), 0::1, zone IDs,
+ * NAT64 (64:ff9b::/96), Teredo (2001::/32), 6to4 (2002::/16) and all other
+ * transition/non-global mechanisms are caught.
  */
 export function isPublicIp(ip: string): boolean {
   // IPv6
   if (ip.includes(":")) {
-    const lower = ip.toLowerCase();
-    // Unspecified :: / loopback ::1
-    if (lower === "::" || lower === "::1") return false;
-    // IPv4-mapped IPv6 (::ffff:x.x.x.x) — check the embedded IPv4
-    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped?.[1] !== undefined) return isPublicIp(mapped[1]);
-    // Link-local fe80::/10
-    if (/^fe[89ab]/.test(lower)) return false;
-    // ULA fc00::/7
-    if (/^f[cd]/.test(lower)) return false;
-    // Multicast ff00::/8
-    if (/^ff/.test(lower)) return false;
-    // Documentation 2001:db8::/32
-    if (lower.startsWith("2001:db8:")) return false;
-    // Discard 100::/64
-    if (lower.startsWith("100:")) return false;
+    const bytes = parseIPv6(ip);
+    if (bytes === null) return false;
+
+    // Check if this is an IPv4-mapped or IPv4-compatible address.
+    // ::ffff:0:0/96 (IPv4-mapped) and ::/96 (IPv4-compatible, deprecated)
+    const isV4Mapped =
+      bytes[0] === 0 &&
+      bytes[1] === 0 &&
+      bytes[2] === 0 &&
+      bytes[3] === 0 &&
+      bytes[4] === 0 &&
+      bytes[5] === 0 &&
+      bytes[6] === 0 &&
+      bytes[7] === 0 &&
+      bytes[8] === 0 &&
+      bytes[9] === 0 &&
+      bytes[10] === 0xff &&
+      bytes[11] === 0xff;
+    const isV4Compat =
+      bytes[0] === 0 &&
+      bytes[1] === 0 &&
+      bytes[2] === 0 &&
+      bytes[3] === 0 &&
+      bytes[4] === 0 &&
+      bytes[5] === 0 &&
+      bytes[6] === 0 &&
+      bytes[7] === 0 &&
+      bytes[8] === 0 &&
+      bytes[9] === 0 &&
+      bytes[10] === 0 &&
+      bytes[11] === 0 &&
+      !(bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 0) &&
+      !(bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 1);
+
+    if (isV4Mapped || isV4Compat) {
+      // Extract the embedded IPv4 and check it.
+      const v4 = `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`;
+      return isPublicIp(v4);
+    }
+
+    // ::/128 (unspecified) and ::1/128 (loopback)
+    if (bytes.every((b) => b === 0)) return false;
+    if (bytes[15] === 1 && bytes.slice(0, 15).every((b) => b === 0)) return false;
+
+    // Fe80::/10 (link-local)
+    if (ipv6InRange(bytes, [0xfe, 0x80], 10)) return false;
+    // Fec0::/10 (site-local, deprecated)
+    if (ipv6InRange(bytes, [0xfe, 0xc0], 10)) return false;
+    // Fc00::/7 (ULA)
+    if (ipv6InRange(bytes, [0xfc, 0x00], 7)) return false;
+    // Ff00::/8 (multicast)
+    if (ipv6InRange(bytes, [0xff, 0x00], 8)) return false;
+    // 2001:db8::/32 (documentation)
+    if (ipv6InRange(bytes, [0x20, 0x01, 0x0d, 0xb8], 32)) return false;
+    // 2001::/32 (Teredo)
+    if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x00], 32)) return false;
+    // 2002::/16 (6to4)
+    if (ipv6InRange(bytes, [0x20, 0x02], 16)) return false;
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (ipv6InRange(bytes, [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0], 96)) return false;
+    // 64:ff9b:1::/48 (NAT64 local-use)
+    if (ipv6InRange(bytes, [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01], 48)) return false;
+    // 100::/64 (discard-only)
+    if (ipv6InRange(bytes, [0x01, 0x00, 0, 0, 0, 0, 0, 0], 64)) return false;
+    // 2001:2::/48 (benchmarking) — 2001:0002:0000
+    if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x02, 0x00, 0x00], 48)) return false;
+    // 2001:10::/28 (ORCHID, deprecated) — 2001:0010
+    if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x10], 28)) return false;
+    // R4: 2001:20::/28 (ORCHIDv2) — 2001:0020
+    if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x20], 28)) return false;
+    // R4: 3fff::/20 (documentation)
+    if (ipv6InRange(bytes, [0x3f, 0xff], 20)) return false;
+    // R4: 5f00::/16 (SRv6)
+    if (ipv6InRange(bytes, [0x5f, 0x00], 16)) return false;
+
     return true;
   }
 
@@ -185,6 +356,8 @@ export function isPublicIp(ip: string): boolean {
   if (a >= 224 && a <= 239) return false;
   // 240.0.0.0/4 (reserved)
   if (a >= 240) return false;
+  // 192.88.99.0/24 (6to4 relay anycast, deprecated)
+  if (a === 192 && b === 88 && octets[2] === 99) return false;
   return true;
 }
 
@@ -332,15 +505,30 @@ class SessionChannel {
         return;
       }
       case FT.OPEN: {
-        // biome-ignore lint/suspicious/noExplicitAny: wire JSON payload — shape is fixed by the protocol contract
-        let open: any;
+        // P0-9d: validate the OPEN frame shape before use. A malformed frame
+        // (non-object JSON, missing/wrong-typed host or port) must not crash
+        // the connector or reach handleOpen with invalid values — reply with
+        // a sanitized OPEN_ERR instead. Handwritten narrowing of a wire
+        // payload: low-level framing, documented AGENTS.md exception.
+        let open: unknown;
         try {
           open = parseJson(f.payload);
         } catch {
           ch.sendJson(FT.OPEN_ERR, f.streamId, { reason: "bad OPEN frame" });
           return;
         }
-        this.handleOpen(ch, f.streamId, open.host, Number(open.port));
+        if (
+          typeof open !== "object" ||
+          open === null ||
+          typeof (open as Record<string, unknown>).host !== "string" ||
+          typeof (open as Record<string, unknown>).port !== "number"
+        ) {
+          this.log(`DENY OPEN id=${f.streamId} — malformed OPEN frame shape`);
+          ch.sendJson(FT.OPEN_ERR, f.streamId, { reason: "bad OPEN frame" });
+          return;
+        }
+        const { host, port } = open as { host: string; port: number };
+        this.handleOpen(ch, f.streamId, host, port);
         return;
       }
       case FT.DATA: {
@@ -485,7 +673,28 @@ class SessionChannel {
     });
     sock.on("data", (chunk: Uint8Array) => {
       m.up += chunk.length;
-      ch.send(FT.DATA, streamId, chunk);
+      // P0-9b: a chunk larger than MAX_FRAME would make encodeFrame throw and
+      // crash the process. Split into MAX_FRAME-bounded pieces.
+      // P0-9c: respect mux channel backpressure — when ch.send returns false
+      // the channel socket's write buffer is full; pause the target socket
+      // until the channel drains so memory growth stays bounded. The current
+      // chunk is fully handed to the channel socket (Node buffers it); the
+      // pause prevents FUTURE chunks from accumulating without bound.
+      let backpressured = false;
+      for (let offset = 0; offset < chunk.length; offset += MAX_FRAME) {
+        const piece = chunk.subarray(offset, Math.min(offset + MAX_FRAME, chunk.length));
+        if (!ch.send(FT.DATA, streamId, piece)) backpressured = true;
+      }
+      if (backpressured) {
+        // P0-9c listener safety: sock.pause() prevents future 'data' events,
+        // so this handler cannot re-enter while paused. ch.onDrain uses
+        // `once` semantics (MuxChannel.onDrain → socket.once), so the
+        // listener auto-removes after firing. At most ONE onDrain listener
+        // is pending per stream at any time — no accumulation across
+        // repeated pause/resume cycles.
+        sock.pause();
+        ch.onDrain(() => sock.resume());
+      }
     });
     sock.on("close", () => {
       if (this.targets.has(streamId)) {
@@ -500,10 +709,35 @@ class SessionChannel {
       }
     });
     sock.on("error", (e) => {
-      this.log(`stream OPEN_ERR id=${streamId} CONNECT ${host}:${port} — ${e.message}`);
-      ch.sendJson(FT.OPEN_ERR, streamId, { reason: e.message });
-      this.targets.delete(streamId);
-      this.meta.delete(streamId);
+      // P0-9a: distinguish pre-connect from post-connect errors. After
+      // OPEN_OK the gateway has moved the stream from pending to active —
+      // an OPEN_ERR would be ignored and no CLOSE would follow (the close
+      // handler sees the stream already removed), hanging the browser
+      // socket. Post-connect errors must send CLOSE. Pre-connect errors
+      // send OPEN_ERR.
+      // P0-9e: never send the raw exception message — it can embed internal
+      // IPs, hostnames or other infrastructure details that would leak to
+      // the browser via the gateway's HTTP 502 body. Log a sanitized form
+      // (error code only); send a generic reason.
+      const connected = this.targets.has(streamId);
+      const errCode = (e as NodeJS.ErrnoException).code ?? "unknown";
+      if (connected) {
+        this.log(
+          `stream CLOSE id=${streamId} CONNECT ${host}:${port} up=${m.up}B down=${m.down}B reason="target socket error (${errCode})"`,
+        );
+        ch.sendJson(FT.CLOSE, streamId, { reason: "target socket error" });
+        this.targets.delete(streamId);
+        this.meta.delete(streamId);
+        this.pausedBy.delete(streamId);
+        if (this.pausedBy.size === 0 && this.ch) this.resumeChannel(this.ch);
+      } else {
+        this.log(
+          `stream OPEN_ERR id=${streamId} CONNECT ${host}:${port} — dial failed (${errCode})`,
+        );
+        ch.sendJson(FT.OPEN_ERR, streamId, { reason: "dial failed" });
+        this.meta.delete(streamId);
+      }
+      sock.destroy();
     });
   }
 

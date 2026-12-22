@@ -1,10 +1,12 @@
 /**
  * Navigator: Hub-side client of the navigator control API.
  *
- * The control channel is a plain HTTP API on the navigator's internal compose
- * network, authenticated with a per-navigator shared secret (Bearer token). The
- * navigator port is never published: only the Hub can reach it. Every payload
- * here is action-only — no raw CDP, no cookies, no evaluate.
+ * The control channel is an HTTP(S) API on the navigator's internal compose
+ * network, authenticated with a per-navigator shared secret (Bearer token).
+ * P1-20: production deployments use HTTPS with a CA-pinned cert
+ * (MUZZLE_NAVIGATOR_CA_CERT); the navigator port is never published: only the
+ * Hub can reach it. Every payload here is action-only — no raw CDP, no
+ * cookies, no evaluate.
  *
  * Secret values cross this channel ONLY inside fillSecret (the fields a fill
  * needs, never the whole secret) and never come back.
@@ -47,10 +49,11 @@ export interface NavigatorFillSecret {
   field?: "username" | "password";
   /**
    * The host the Hub validated against the allowlist and the secret's
-   * allowed_domains at fill time. The navigator re-checks the live page URL
-   * against this host immediately before filling (TOCTOU protection).
+   * allowed_domains at fill time. REQUIRED (P0-8): the navigator re-checks
+   * the live page URL against this host immediately before filling (TOCTOU
+   * protection). The navigator DTO rejects requests without it.
    */
-  expectedHost?: string;
+  expectedHost: string;
 }
 
 export interface NavigatorScreenshot {
@@ -64,12 +67,24 @@ export interface NavigatorHealth {
   version: string;
 }
 
+export interface NavigatorClientOptions {
+  /** P1-20: CA cert file path for HTTPS control channel (self-signed). */
+  caCertPath?: string;
+}
+
 export class NavigatorClient {
+  private readonly tlsOptions: { ca?: Bun.BunFile } | undefined;
+
   constructor(
     private readonly baseUrl: string,
     private readonly token: string,
     private readonly timeoutMs = 60_000,
-  ) {}
+    options: NavigatorClientOptions = {},
+  ) {
+    if (options.caCertPath !== undefined && options.caCertPath !== "") {
+      this.tlsOptions = { ca: Bun.file(options.caCertPath) };
+    }
+  }
 
   private async call<T>(
     method: string,
@@ -88,7 +103,8 @@ export class NavigatorClient {
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
-      });
+        ...(this.tlsOptions !== undefined ? { tls: this.tlsOptions } : {}),
+      } as RequestInit);
       const text = await response.text();
       let parsed: unknown;
       try {
@@ -108,6 +124,13 @@ export class NavigatorClient {
       return parsed as T;
     } catch (error) {
       if (error instanceof NavigatorError) throw error;
+      // P0-10: distinguish timeout from unreachable. An AbortError from our
+      // own timeout controller means the navigator is alive but slow — the
+      // session must NOT be marked terminated. A connection refused / DNS
+      // failure / socket error means the navigator is genuinely unreachable.
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new NavigatorError(`navigator request timed out after ${timeoutMs}ms`, 0, "timeout");
+      }
       const message = error instanceof Error ? error.message : String(error);
       throw new NavigatorError(`navigator unreachable: ${message}`, 0, "unreachable");
     } finally {

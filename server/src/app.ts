@@ -425,7 +425,9 @@ export async function startMuzzleServer(overrides: ConfigOverrides = {}): Promis
     browserService = new BrowserService({
       config,
       gateway: browserGateway,
-      navigator: new NavigatorClient(navigatorUrl, navigatorToken),
+      navigator: new NavigatorClient(navigatorUrl, navigatorToken, 60_000, {
+        caCertPath: config.navigatorCaCert,
+      }),
     });
     browserService.start();
   }

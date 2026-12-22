@@ -6,7 +6,7 @@ FROM oven/bun:1.4.5
 # bare Debian without them; without these the browser cannot launch). Package
 # set proven in the browser-egress spike (bookworm); the names resolve on
 # trixie as well. The entrypoint drops root via setpriv (util-linux, part of
-# the base image) after applying the UDP block.
+# the base image) with all capabilities removed after applying the UDP block.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        iptables ca-certificates \
@@ -18,10 +18,12 @@ RUN apt-get update \
 
 # The base image ships a `bun` user (UID/GID 1000) — the typical host user ID.
 # The entrypoint applies the UDP block as root (NET_ADMIN), then drops to the
-# `bun` user via setpriv. Using the existing user means bind-mounted host
-# directories (Camoucat cache, fpgen model) stay readable after the drop,
-# since the host user is also typically UID 1000.
-# The browser, control API and temp profiles all run unprivileged as `bun`.
+# `bun` user via setpriv with all capabilities removed and no_new_privs set.
+# Using the existing user means bind-mounted host directories (Camoucat cache,
+# fpgen model) stay readable after the drop, since the host user is also
+# typically UID 1000.
+# The browser, control API and temp profiles all run unprivileged as `bun`
+# with zero capabilities (CapEff/CapPrm/CapInh/CapAmb = 0, NoNewPrivs = 1).
 RUN chown -R bun:bun /home/bun 2>/dev/null || true
 
 # POC navigator: Camoucat (anti-detect Firefox) behind a per-session HTTP
@@ -66,8 +68,10 @@ RUN chmod +x ./navigator/docker-entrypoint.sh \
 # NOTE on pre-provisioning (this navigator has no internet route at runtime):
 # the Camoucat browser cache (~2.5 GB, pinned build v159.0-beta.48) and the
 # fpgen model (~1.5 MB) are NOT downloaded here. Both must be pre-provisioned
-# via volume mounts at the paths below (owned/readable by the bun user, UID
-# 1000 — same as the typical host user):
+# via volume mounts at the paths below. Both mounts are READ-ONLY (:ro) — the
+# kernel enforces EROFS on writes. Writable runtime paths (fontconfig cache,
+# temp profiles, crash dumps) are provided via tmpfs overlays in the compose
+# file, owned by the bun user (uid 1000):
 #   -v ~/.cache/camoucat:/home/bun/.cache/camoucat:ro
 #   -e CAMOUCAT_FPGEN_DATA=/models/fpgen -v /path/to/fpgen-model:/models/fpgen:ro
 # See navigator/README.md for the exact staging.
@@ -79,6 +83,8 @@ EXPOSE 9300
 
 # The compose service must grant cap_add: NET_ADMIN so the entrypoint can block
 # all UDP egress (defense-in-depth against WebRTC/QUIC bypassing the proxy).
-# The entrypoint drops to the bun user after applying the block.
+# The entrypoint then drops to the bun user via setpriv with all capabilities
+# removed (--inh-caps=-all --bounding-set=-all --no-new-privs), so the browser
+# and control API run with zero capabilities and no_new_privs set.
 ENTRYPOINT ["/app/navigator/docker-entrypoint.sh"]
 CMD ["bun", "src/main.ts"]

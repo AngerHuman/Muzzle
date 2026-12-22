@@ -9,6 +9,8 @@
 #                                     servername "localhost", TLSv1.3+)
 #   target.key / target.crt           CN=login.poc.test, SAN DNS:login.poc.test
 #                                     (signed by the CA)
+#   navigator.key / navigator.crt     CN=navigator, SAN DNS:navigator,IP:127.0.0.1
+#                                     (signed by the CA; P1-20 HTTPS control channel)
 #
 # Connector identities are NOT generated here: the e2e suite calls
 #   gen_connector_cert <certs-dir> <exclaveId>
@@ -65,6 +67,16 @@ main() {
       -CAcreateserial -out "$dir/target.crt" -days 30 \
       -extfile <(printf "subjectAltName=DNS:login.poc.test") 2>/dev/null
     rm -f "$dir/target.csr"
+  fi
+
+  # P1-20: navigator control channel TLS cert (HTTPS between Hub and navigator).
+  if [[ ! -f "$dir/navigator.crt" ]]; then
+    openssl req -newkey rsa:2048 -keyout "$dir/navigator.key" -out "$dir/navigator.csr" -nodes \
+      -subj "/CN=navigator" 2>/dev/null
+    openssl x509 -req -in "$dir/navigator.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+      -CAcreateserial -out "$dir/navigator.crt" -days 30 \
+      -extfile <(printf "subjectAltName=DNS:navigator,DNS:localhost,IP:127.0.0.1") 2>/dev/null
+    rm -f "$dir/navigator.csr"
   fi
 
   echo "certs written to $dir"

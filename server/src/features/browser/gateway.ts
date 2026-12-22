@@ -34,6 +34,21 @@ interface HelloFrame {
   token: string;
 }
 
+/** P1-19: max time a channel has to present a valid HELLO after TLS handshake. */
+export const HELLO_TIMEOUT_MS = 10_000;
+
+/**
+ * Constant-time string comparison for credential checks (P1-20 proxy auth).
+ * Handwritten (AGENTS.md documented exception): byte-level credential
+ * comparison is wire logic, not DTO-shaped input.
+ */
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 /**
  * Handwritten narrowing of the HELLO frame payload: low-level wire framing,
  * not a DTO-shaped input — documented AGENTS.md exception.
@@ -90,6 +105,9 @@ interface Session {
   channel: MuxChannel | null;
   proxyServer: http.Server | null;
   proxyPort: number;
+  /** P1-20: per-session CONNECT proxy credentials (Basic auth). */
+  proxyUsername: string;
+  proxyPassword: string;
   pending: Map<number, PendingOpen>;
   streams: Map<number, StreamState>;
   nextStreamId: number;
@@ -102,6 +120,8 @@ export interface GatewayOptions {
   channelPort?: number;
   /** Bind address for the per-session CONNECT proxy listeners. */
   proxyHost?: string;
+  /** P1-19: HELLO handshake timeout (default 10s). Configurable for tests. */
+  helloTimeoutMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -145,15 +165,29 @@ export class EgressGateway {
     return addr.port;
   }
 
-  /** Hub control plane registers a session; returns the per-session proxy port. */
-  async registerSession(cfg: SessionConfig): Promise<{ proxyPort: number; token: string }> {
+  /** Hub control plane registers a session; returns the per-session proxy port and credentials. */
+  async registerSession(
+    cfg: SessionConfig,
+  ): Promise<{ proxyPort: number; token: string; proxyUsername: string; proxyPassword: string }> {
+    // P1-18: reject duplicate sessionId — overwriting the map entry would
+    // leak the old proxy listener and its streams.
+    if (this.sessions.has(cfg.sessionId)) {
+      throw new Error(`duplicate session id: ${cfg.sessionId}`);
+    }
     // CSPRNG token: 32 random bytes as hex. Never Math.random()/Date.now().
     const token = cfg.token ?? randomBytes(32).toString("hex");
+    // P1-20: per-session CONNECT proxy credentials (Basic auth). Random per
+    // session so a compromised browser in one session cannot use another
+    // session's proxy. 16 random bytes hex for each.
+    const proxyUsername = `u_${randomBytes(16).toString("hex")}`;
+    const proxyPassword = randomBytes(32).toString("hex");
     const session: Session = {
       cfg: { ...cfg, token, allowedPorts: cfg.allowedPorts ?? [443] },
       channel: null,
       proxyServer: null,
       proxyPort: 0,
+      proxyUsername,
+      proxyPassword,
       pending: new Map(),
       streams: new Map(),
       nextStreamId: 1,
@@ -176,7 +210,7 @@ export class EgressGateway {
       `session registered id=${cfg.sessionId} exclave=${cfg.exclaveId} proxy=${this.opts.proxyHost ?? "127.0.0.1"}:${session.proxyPort} ` +
         `allowlist=[${cfg.allowlist.join(",")}] ports=[${session.cfg.allowedPorts.join(",")}]`,
     );
-    return { proxyPort: session.proxyPort, token };
+    return { proxyPort: session.proxyPort, token, proxyUsername, proxyPassword };
   }
 
   getSession(sessionId: string) {
@@ -245,7 +279,19 @@ export class EgressGateway {
     let authed = false;
     let session: Session | null = null;
 
+    // P1-19: bounded HELLO/auth handshake timeout. A client that completes
+    // the TLS handshake but never sends a valid HELLO must not hold the
+    // connection (and a session slot) open forever.
+    const helloTimeoutMs = this.opts.helloTimeoutMs ?? HELLO_TIMEOUT_MS;
+    const helloTimer = setTimeout(() => {
+      if (!authed) {
+        this.log(`channel auth timeout peer-CN=${peerCn} — no HELLO within ${helloTimeoutMs}ms`);
+        ch.destroy();
+      }
+    }, helloTimeoutMs);
+
     const fail = (reason: string) => {
+      clearTimeout(helloTimer);
       this.log(`channel auth failed peer-CN=${peerCn}: ${reason}`);
       ch.sendJson(FT.HELLO_ERR, 0, { reason });
       ch.destroy();
@@ -272,6 +318,7 @@ export class EgressGateway {
         ) {
           return fail("bad session token");
         }
+        clearTimeout(helloTimer);
         authed = true;
         session = s;
         if (s.channel) {
@@ -292,6 +339,7 @@ export class EgressGateway {
     });
 
     ch.on("close", () => {
+      clearTimeout(helloTimer);
       if (session && session.channel === ch) {
         this.log(
           `channel DOWN session=${session.cfg.sessionId} — tearing down ${session.streams.size} streams`,
@@ -437,6 +485,30 @@ export class EgressGateway {
         `HTTP/1.1 ${code} ${text}\r\nContent-Length: ${Buffer.byteLength(why, "utf8") + 1}\r\n\r\n${why}\n`,
       );
     };
+
+    // P1-20: per-session CONNECT proxy authentication. The browser must
+    // present Proxy-Authorization: Basic <base64(user:pass)> with the
+    // per-session credentials the Hub generated at registerSession time and
+    // passed to the navigator in the proxy URL. Unauthenticated CONNECT is
+    // rejected with 407 — the proxy port alone is not a credential.
+    const proxyAuth = req.headers["proxy-authorization"];
+    const expectedAuth = `Basic ${Buffer.from(
+      `${session.proxyUsername}:${session.proxyPassword}`,
+      "utf8",
+    ).toString("base64")}`;
+    if (typeof proxyAuth !== "string" || !timingSafeEqualStr(proxyAuth, expectedAuth)) {
+      this.log(`DENY CONNECT ${target} session=${session.cfg.sessionId} — proxy auth required`);
+      // P1-20: compute Content-Length from the actual body bytes — a
+      // hardcoded value drifts when the body text changes.
+      const body = "proxy auth required\n";
+      socket.end(
+        "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+          'Proxy-Authenticate: Basic realm="session-proxy"\r\n' +
+          `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`,
+      );
+      return;
+    }
+
     const host = m?.[1];
     const portRaw = m?.[2];
     if (host === undefined || portRaw === undefined) {

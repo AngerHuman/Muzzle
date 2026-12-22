@@ -38,7 +38,13 @@ authorization: Bearer <NAVIGATOR_CONTROL_TOKEN>
 
 The token is compared constant-time; it is never logged. Bodies are JSON and are
 validated with `@muzzle/validator` DTOs (`src/dto.ts`); request bodies are capped
-at 1 MiB.
+at 1 MiB (enforced while streaming, not after buffering).
+
+**P1-20 — HTTPS**: when `NAVIGATOR_TLS_KEY` and `NAVIGATOR_TLS_CERT` are both
+set, the API serves HTTPS only — plaintext HTTP is rejected at the TLS
+handshake layer. Production MUST set both. The Hub pins the CA via
+`MUZZLE_NAVIGATOR_CA_CERT`. Providing only one of key/cert fails closed at
+startup.
 
 | method | path                        | body                                                       | response                                           |
 | ------ | --------------------------- | ---------------------------------------------------------- | -------------------------------------------------- |
@@ -86,6 +92,8 @@ receives the two fill fields, and TOTP/MFA material is refused Hub-side as
 | ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
 | `NAVIGATOR_CONTROL_TOKEN` | **yes**  | bearer token for the control API; navigator fails fast at startup if absent/empty                           |
 | `NAVIGATOR_PORT`          | no       | control API port, default `9300` (integer 1..65535; junk/blank → default)                                   |
+| `NAVIGATOR_TLS_KEY`       | no*      | P1-20: TLS private key path; *required for HTTPS (production MUST set both key+cert)                        |
+| `NAVIGATOR_TLS_CERT`      | no*      | P1-20: TLS certificate path; must be set together with `NAVIGATOR_TLS_KEY`                                  |
 | `CAMOUCAT_ENTRY`          | no       | camoucat launcher entry for the dynamic `import()` — bare specifier (default `"camoucat"`) or absolute path |
 | `CAMOUCAT_FPGEN_DATA`     | no*      | fpgen model dir; *required in practice — see pre-provisioning below                                         |
 | `NODE_ENV`                | no       | set to `production` in the image                                                                            |
@@ -100,11 +108,12 @@ container beforehand:
    cache read-only at the default location:
 
    ```
-   -v ~/.cache/camoucat:/root/.cache/camoucat:ro
+   -v ~/.cache/camoucat:/home/bun/.cache/camoucat:ro
    ```
 
    The launcher locates the browser under `~/.cache/camoucat` (XDG-aware); the
-   TS and Python launchers share this one cache dir.
+   TS and Python launchers share this one cache dir. The mount is `:ro` —
+   the kernel enforces EROFS on writes.
 
    **Read-only caveat (found during verification):** the launcher writes a
    fontconfig runtime conf into `<cache>/fontconfig/` at every launch (the file
@@ -114,7 +123,8 @@ container beforehand:
 
    ```yaml
    tmpfs:
-     - /root/.cache/camoucat/fontconfig
+     - /home/bun/.cache/camoucat/fontconfig:uid=1000,gid=1000,mode=0755,size=64m
+     - /tmp:uid=1000,gid=1000,mode=1777,size=512m
    ```
 2. **fpgen model** (~1.5 MB): set `CAMOUCAT_FPGEN_DATA` to a pre-populated model
    dir and mount it, e.g.:
@@ -142,10 +152,11 @@ service must grant `cap_add: NET_ADMIN`. This complements the browser-level
   through a wrapper that rethrows a sanitized error (`fill failed for <field>`)
   because Playwright fill errors can echo the value. Log lines carry event names,
   session ids, method/path/status only — never bodies, page content or tokens.
-- **Aria snapshots carry roles and accessible names, never input values** — the
-  snapshot route is safe to return to the agent. Snapshots use
-  `ariaSnapshot({ mode: "ai" })` so interactable elements carry `[ref=eN]`
-  markers for the `act`/`fill-secret` ref flow.
+- **Aria snapshots are redacted before returning** — raw Playwright aria
+  snapshots include form control values as `: value` suffixes; the navigator
+  strips these (P0-1) so a post-fill pre-submit snapshot cannot leak secrets.
+  Snapshots use `ariaSnapshot({ mode: "ai" })` so interactable elements carry
+  `[ref=eN]` markers for the `act`/`fill-secret` ref flow.
 - **One browser launch per session**: the proxy is a launch-level option, not a
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo

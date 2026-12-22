@@ -38,7 +38,7 @@ import { BrowserServiceError, type BrowserServiceErrorCode } from "./service";
 
 export interface BrowserFillValues {
   username?: string;
-  password: string;
+  password?: string;
 }
 
 export type FillResolution =
@@ -56,6 +56,12 @@ type Fail = (code: BrowserServiceErrorCode, message: string) => FillResolution;
 /**
  * Resolves the fill values for one secret key against the session host.
  * Every failure is fail-closed and carries no value material.
+ *
+ * P1-15: `requestedField` narrows resolution to a single field. When set,
+ * only that field is required and validated — a caller asking for "password"
+ * must not fail because the external item's username is missing (and vice
+ * versa). When absent, the existing behavior is preserved: password is
+ * required, username is included when present.
  */
 export async function resolveBrowserFill(
   db: Database,
@@ -63,6 +69,7 @@ export async function resolveBrowserFill(
   secretKey: string,
   sessionHost: string | null,
   providers: BrowserFillProviders = {},
+  requestedField?: "username" | "password",
 ): Promise<FillResolution> {
   const fail: Fail = (code, message) => ({
     ok: false,
@@ -90,13 +97,17 @@ export async function resolveBrowserFill(
 
   const binding = getBindingView(db, row.id);
   if (binding) {
-    return resolveExternalFill(binding, providers, fail);
+    return resolveExternalFill(binding, providers, fail, requestedField);
   }
-  return resolveLocalFill(row, fail);
+  return resolveLocalFill(row, fail, requestedField);
 }
 
 /** Local value store path — the pre-existing behavior, unchanged. */
-function resolveLocalFill(row: SecretRow, fail: Fail): FillResolution {
+function resolveLocalFill(
+  row: SecretRow,
+  fail: Fail,
+  requestedField?: "username" | "password",
+): FillResolution {
   const { data, corrupt } = parseStoredData(row);
   if (corrupt) return fail("secret_unsupported", "Secret data is unreadable.");
   if (data.type !== "login") {
@@ -108,11 +119,23 @@ function resolveLocalFill(row: SecretRow, fail: Fail): FillResolution {
       "This secret carries TOTP/MFA material; human takeover is out of current scope.",
     );
   }
-  if (typeof data.password !== "string" || data.password === "") {
+
+  // P1-15: only require the fields the caller actually requested. A
+  // username-only fill must not fail because the secret has no password.
+  const needPassword = requestedField === undefined || requestedField === "password";
+  const needUsername = requestedField === "username";
+
+  if (needPassword && (typeof data.password !== "string" || data.password === "")) {
     return fail("secret_unsupported", "Secret has no password to fill.");
   }
+  if (needUsername && (typeof data.username !== "string" || data.username === "")) {
+    return fail("secret_unsupported", "Secret has no username to fill.");
+  }
 
-  const values: BrowserFillValues = { password: data.password };
+  const values: BrowserFillValues = {};
+  if (typeof data.password === "string" && data.password !== "") {
+    values.password = data.password;
+  }
   if (typeof data.username === "string" && data.username !== "") {
     values.username = data.username;
   }
@@ -123,11 +146,17 @@ function resolveLocalFill(row: SecretRow, fail: Fail): FillResolution {
  * External (provider-bound) path. Binding/source state checks run before the
  * registry is touched; the provider is called only after every check passed,
  * and every returned value is validated before any of them is returned.
+ *
+ * P1-15: `requestedField` narrows which fields are required and validated.
+ * A password-only request must not fail because the item's username is
+ * missing upstream (and vice versa). The validate-before-return invariant is
+ * preserved: every requested value is validated before any is returned.
  */
 async function resolveExternalFill(
   binding: BindingView,
   providers: BrowserFillProviders,
   fail: Fail,
+  requestedField?: "username" | "password",
 ): Promise<FillResolution> {
   // Cheap binding/source state checks — still zero provider calls.
   if (!binding.sourceEnabled) {
@@ -158,9 +187,17 @@ async function resolveExternalFill(
       "This secret carries TOTP/MFA material; human takeover is out of current scope.",
     );
   }
-  // The item must be able to serve a password; username is optional.
-  if (binding.presence.password !== true) {
+
+  // P1-15: only require presence of the fields the caller actually requested.
+  // A password-only fill must not fail because the item has no username.
+  const needPassword = requestedField === undefined || requestedField === "password";
+  const needUsername = requestedField === "username";
+
+  if (needPassword && binding.presence.password !== true) {
     return fail("secret_unsupported", "Secret has no password to fill.");
+  }
+  if (needUsername && binding.presence.username !== true) {
+    return fail("secret_unsupported", "Secret has no username to fill.");
   }
 
   const registry = providers.registry;
@@ -169,7 +206,18 @@ async function resolveExternalFill(
   }
 
   const sourceId = binding.sourceId;
-  const targets = binding.presence.username === true ? ["username", "password"] : ["password"];
+  // P1-15: resolve only the fields that were requested. Generic fill (no
+  // requestedField) resolves password always and username when present —
+  // the pre-existing behavior.
+  const targets: Array<"username" | "password"> = [];
+  if (requestedField === "username") {
+    targets.push("username");
+  } else if (requestedField === "password") {
+    targets.push("password");
+  } else {
+    if (binding.presence.username === true) targets.push("username");
+    targets.push("password");
+  }
 
   // ONE reveal call serves every requested field (single-flight deduped +
   // registry concurrency gated), exactly like the vault read model.
@@ -205,9 +253,9 @@ async function resolveExternalFill(
     );
   }
 
-  // Validate every value BEFORE returning any of them: one bad field fails
-  // the whole fill with zero values.
-  const values: BrowserFillValues = { password: "" };
+  // Validate every requested value BEFORE returning any of them: one bad
+  // field fails the whole fill with zero values (validate-before-return).
+  const values: BrowserFillValues = {};
   for (const target of targets) {
     const value = revealed.fields[target];
     if (typeof value !== "string" || value === "") {
@@ -278,12 +326,14 @@ function parseAllowedDomains(raw: string): { configured: boolean; domains: strin
     return { configured: true, domains: ["\0corrupt\0"] };
   }
   if (!Array.isArray(parsed)) return { configured: true, domains: ["\0corrupt\0"] };
-  const domains = parsed.filter(
-    (entry): entry is string => typeof entry === "string" && entry.trim() !== "",
-  );
-  // An array that had entries but none survived filtering is also corrupt.
-  if (parsed.length > 0 && domains.length === 0) {
-    return { configured: true, domains: ["\0corrupt\0"] };
+  // P0-6: fail closed on ANY invalid entry — a partially-corrupt policy blob
+  // (e.g. `["example.com", 123]`) must deny, not silently drop the bad entry
+  // and proceed with the remaining ones.
+  for (const entry of parsed) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      return { configured: true, domains: ["\0corrupt\0"] };
+    }
   }
+  const domains = parsed as string[];
   return { configured: domains.length > 0, domains };
 }

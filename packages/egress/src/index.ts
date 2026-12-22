@@ -71,29 +71,100 @@ export function parseJson(payload: Uint8Array): unknown {
  * DTO-shaped input).
  */
 export class FrameReader {
-  private buf: Uint8Array = new Uint8Array(0);
+  // P1-18: chunk queue with offset pointer instead of O(N²) concat on every
+  // push. Chunks are consumed from the front; fully-consumed chunks are
+  // dropped. The retained buffer is always a subarray of an original chunk,
+  // never a copy.
+  private chunks: Uint8Array[] = [];
+  private offset = 0; // byte offset into chunks[0]
+  private buffered = 0; // total buffered bytes
+
+  private ensureContiguous(needed: number): Uint8Array | null {
+    if (this.buffered < needed) return null;
+    // If the first chunk has enough bytes from the current offset, use it.
+    const first = this.chunks[0];
+    if (first !== undefined && first.length - this.offset >= needed) {
+      return first.subarray(this.offset, this.offset + needed);
+    }
+    // Otherwise, consolidate just enough chunks into one contiguous buffer.
+    const merged = new Uint8Array(needed);
+    let written = 0;
+    while (written < needed) {
+      const chunk = this.chunks[0];
+      if (chunk === undefined) break;
+      const available = chunk.length - this.offset;
+      const take = Math.min(available, needed - written);
+      merged.set(chunk.subarray(this.offset, this.offset + take), written);
+      written += take;
+      this.offset += take;
+      this.buffered -= take;
+      if (this.offset >= chunk.length) {
+        this.chunks.shift();
+        this.offset = 0;
+      }
+    }
+    // Put back any unconsumed remainder as a new front chunk.
+    if (this.buffered > 0) {
+      const remainder = new Uint8Array(this.buffered);
+      let rw = 0;
+      while (rw < this.buffered) {
+        const chunk = this.chunks[0];
+        if (chunk === undefined) break;
+        const available = chunk.length - this.offset;
+        const take = Math.min(available, this.buffered - rw);
+        remainder.set(chunk.subarray(this.offset, this.offset + take), rw);
+        rw += take;
+        this.offset += take;
+        if (this.offset >= chunk.length) {
+          this.chunks.shift();
+          this.offset = 0;
+        }
+      }
+      this.chunks.unshift(remainder);
+      this.offset = 0;
+    }
+    return merged;
+  }
+
+  private consume(n: number): void {
+    this.buffered -= n;
+    while (n > 0) {
+      const chunk = this.chunks[0];
+      if (chunk === undefined) break;
+      const available = chunk.length - this.offset;
+      if (n < available) {
+        this.offset += n;
+        return;
+      }
+      n -= available;
+      this.chunks.shift();
+      this.offset = 0;
+    }
+  }
 
   push(chunk: Uint8Array): Frame[] {
-    const merged = new Uint8Array(this.buf.length + chunk.length);
-    merged.set(this.buf);
-    merged.set(chunk, this.buf.length);
-    this.buf = merged;
+    this.chunks.push(chunk);
+    this.buffered += chunk.length;
     const frames: Frame[] = [];
     for (;;) {
-      if (this.buf.length < 9) break;
-      const dv = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.length);
+      const header = this.ensureContiguous(9);
+      if (header === null) break;
+      const dv = new DataView(header.buffer, header.byteOffset, header.byteLength);
       const len = dv.getUint32(5);
       if (len > MAX_FRAME) throw new Error("frame length cap exceeded");
-      if (this.buf.length < 9 + len) break;
-      const type = this.buf[0];
-      const streamId = dv.getUint32(1);
-      if (type === undefined) break; // length >= 9 guarantees it; keeps the index typed
+      const total = 9 + len;
+      const frameBuf = this.ensureContiguous(total);
+      if (frameBuf === null) break;
+      const fdv = new DataView(frameBuf.buffer, frameBuf.byteOffset, frameBuf.byteLength);
+      const type = frameBuf[0];
+      const streamId = fdv.getUint32(1);
+      if (type === undefined) break;
       frames.push({
         type,
         streamId,
-        payload: this.buf.subarray(9, 9 + len),
+        payload: frameBuf.subarray(9, total),
       });
-      this.buf = this.buf.subarray(9 + len);
+      this.consume(total);
     }
     return frames;
   }
@@ -124,7 +195,9 @@ export class MuxChannel extends EventEmitter {
   }
 
   send(type: number, streamId: number, payload?: Uint8Array): boolean {
-    if (this.closed) return true;
+    // P1-18: a closed channel must report failure, not success — callers
+    // rely on the return value for backpressure and error handling.
+    if (this.closed) return false;
     return this.socket.write(encodeFrame(type, streamId, payload));
   }
 

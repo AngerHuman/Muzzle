@@ -186,8 +186,26 @@ test("op: browser.open", async () => {
 
 test("egress: connector lease file written (session token, ports [443])", async () => {
   ctx.leaseFile = path.join(leaseDir, `${ctx.exclaveId}.json`);
-  await waitFor(() => Promise.resolve(fs.existsSync(ctx.leaseFile)), 10_000, "lease file");
-  const lease = JSON.parse(fs.readFileSync(ctx.leaseFile, "utf8")) as {
+  // P0-11: lease files are 0o600 owned by the Hub container's root user —
+  // the host e2e process cannot read them directly. Read through the
+  // connector container (which mounts the same lease dir and runs as root).
+  const leasePathInContainer = `/state/leases/${ctx.exclaveId}.json`;
+  await waitFor(
+    () =>
+      Promise.resolve(
+        composeExec("connector", "test", "-f", leasePathInContainer).includes("0") ||
+          composeExec(
+            "connector",
+            "sh",
+            "-c",
+            `test -f ${leasePathInContainer} && echo ok`,
+          ).includes("ok"),
+      ),
+    10_000,
+    "lease file",
+  );
+  const leaseRaw = composeExec("connector", "cat", leasePathInContainer);
+  const lease = JSON.parse(leaseRaw) as {
     sessions: Array<{ sessionId: string; token: string; allowedPorts: number[] }>;
   };
   expect(lease.sessions.some((s) => s.sessionId === ctx.sessionId)).toBe(true);
@@ -201,6 +219,37 @@ test("egress: connector mTLS channel up", async () => {
     "connector channel",
   );
   expect(compose("logs", "--no-color", "connector")).toContain("channel UP");
+});
+
+test("P1-20 e2e: unauthenticated CONNECT to the session proxy is rejected (407)", async () => {
+  // Extract the per-session proxy port from the Hub's gateway logs.
+  // Format: "session registered id=... proxy=172.28.0.10:PORT ..."
+  const hubLogs = compose("logs", "--no-color", "muzzle");
+  const portMatch = /proxy=172\.28\.0\.10:(\d+)/.exec(hubLogs);
+  expect(portMatch).not.toBeNull();
+  const proxyPort = portMatch?.[1];
+  expect(proxyPort).toBeDefined();
+
+  // From the Hub container, connect to the proxy bind IP:port and send a raw
+  // CONNECT with NO Proxy-Authorization header. Use bash /dev/tcp for a raw
+  // TCP connection — no script file or escaping issues.
+  // The gateway must reject with 407 and Content-Length matching the body.
+  const out = composeExec(
+    "muzzle",
+    "bash",
+    "-c",
+    `exec 3<>/dev/tcp/172.28.0.10/${proxyPort} && \\
+     printf 'CONNECT login.poc.test:443 HTTP/1.1\\r\\nHost: login.poc.test:443\\r\\n\\r\\n' >&3 && \\
+     timeout 5 cat <&3; exec 3>&-`,
+  );
+  // Assert the status line is 407.
+  expect(out).toContain("HTTP/1.1 407");
+  // Assert the body is exactly "proxy auth required\n".
+  expect(out).toContain("proxy auth required");
+  // Assert Content-Length is present and matches (20 bytes for "proxy auth required\n").
+  const clMatch = /Content-Length: (\d+)/i.exec(out);
+  expect(clMatch).not.toBeNull();
+  expect(Number(clMatch?.[1])).toBe(20);
 });
 
 test("op: browser.navigate to https://login.poc.test/", async () => {
@@ -228,6 +277,29 @@ test("op: browser.fill_secret fills username+password generically", async () => 
   ctx.opResponses.push(fill.raw);
   expect(fill.ok).toBe(true);
   expect(JSON.stringify(fill.result?.filled)).toContain("password");
+});
+
+test("P0-1 regression: snapshot after fill redacts the password (contains ] and [..])", async () => {
+  // TARGET_PASSWORD is "s3cret]poc[pass" — contains both ] and a [..] pair.
+  // A snapshot taken AFTER fill_secret but BEFORE submit must NOT contain the
+  // password anywhere, and must show [REDACTED] for the password field.
+  // This is the regression test for the snapshot redaction bypass:
+  // a naive parser scanning for [...] markers would treat [pass] inside the
+  // value as an attribute marker and fail to redact.
+  const snap = await callOp(ctx.conn, "browser.snapshot", { sessionId: ctx.sessionId });
+  ctx.opResponses.push(snap.raw);
+  expect(snap.ok).toBe(true);
+  const snapshotAfterFill = String(snap.result?.snapshot ?? "");
+  // The password value must not appear anywhere in the snapshot.
+  expect(snapshotAfterFill).not.toContain(TARGET_PASSWORD);
+  // The individual dangerous substrings must not appear either.
+  expect(snapshotAfterFill).not.toContain("s3cret]poc[pass");
+  expect(snapshotAfterFill).not.toContain("]poc[");
+  // The password field must show [REDACTED].
+  expect(snapshotAfterFill).toContain("[REDACTED]");
+  // Store this snapshot for the submit button ref (refs may have changed
+  // after fill, so re-extract from the fresh snapshot).
+  ctx.snapshot1 = snapshotAfterFill;
 });
 
 test("flow: submit button ref found in snapshot", () => {
@@ -341,6 +413,100 @@ test("isolation: UDP egress REJECTed (iptables + ip6tables)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// P0-11 residual: target state isolation
+// ---------------------------------------------------------------------------
+
+test("isolation: target container cannot read the CA key", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "test -f /state/certs/ca.key && echo LEAK || echo ok",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+test("isolation: target container cannot read Hub lease tokens", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "ls /state/leases/ 2>/dev/null && echo LEAK || echo ok",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+test("isolation: target container cannot read gateway or connector keys", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "ls /state/certs/ 2>/dev/null && echo LEAK || echo ok; test -f /state/certs/gateway.key && echo LEAK || true",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+test("isolation: target container can read its own cert and key", () => {
+  const out = composeExec(
+    "target",
+    "sh",
+    "-c",
+    "test -f /target-certs/target.crt && test -f /target-certs/target.key && echo ok || echo MISSING",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+// ---------------------------------------------------------------------------
+// P0-13: container hardening verification
+// ---------------------------------------------------------------------------
+
+test("hardening: navigator runs as uid 1000 (bun), not root", () => {
+  // Check the navigator process (PID 1 in the container), not the exec'd
+  // command (which runs as root via compose exec).
+  const out = composeExec("navigator", "sh", "-c", "awk '/^Uid:/{print $2}' /proc/1/status");
+  expect(out.trim()).toBe("1000");
+});
+
+test("hardening: navigator process has zero capabilities (CapEff/CapPrm/CapInh/CapAmb)", () => {
+  // Read the navigator process's (PID 1) capability sets from /proc.
+  const out = composeExec("navigator", "sh", "-c", "grep -E 'Cap(Eff|Prm|Inh|Amb)' /proc/1/status");
+  // All four capability sets must be 0000000000000000.
+  const caps = out.match(/Cap(Eff|Prm|Inh|Amb):\s+([0-9a-f]+)/g) ?? [];
+  expect(caps.length).toBe(4);
+  for (const cap of caps) {
+    const value = cap.split(/:\s+/)[1];
+    expect(value).toBe("0000000000000000");
+  }
+});
+
+test("hardening: navigator process has NoNewPrivs set", () => {
+  const out = composeExec("navigator", "sh", "-c", "grep NoNewPrivs /proc/1/status");
+  // The output contains a real tab character between "NoNewPrivs:" and "1".
+  expect(out).toContain("NoNewPrivs:");
+  expect(out).toContain("1");
+});
+
+test("hardening: /dev/shm is at least 1gb (Firefox needs more than 64m)", () => {
+  const out = composeExec("navigator", "sh", "-c", "df -h /dev/shm | tail -1 | awk '{print $2}'");
+  const size = out.trim();
+  // Must be 1.0G or larger (not the 64m default).
+  expect(size).toMatch(/^[1-9]\d*(\.\d+)?[GT]/);
+});
+
+test("hardening: navigator fails closed without NET_ADMIN (UDP block verified)", () => {
+  // The entrypoint exits non-zero if the UDP block cannot be applied.
+  // The fact that the navigator is running at all proves NET_ADMIN worked.
+  // This test verifies the iptables rules are actually present.
+  const out = composeExec(
+    "navigator",
+    "sh",
+    "-c",
+    "iptables -C OUTPUT -p udp -j REJECT && echo ok || echo MISSING",
+  );
+  expect(out.trim()).toBe("ok");
+});
+
+// ---------------------------------------------------------------------------
 // Control channel auth
 // ---------------------------------------------------------------------------
 
@@ -349,7 +515,7 @@ test("control: navigator API rejects unauthenticated requests (401)", () => {
     "navigator",
     "bun",
     "-e",
-    'fetch("http://127.0.0.1:9300/health").then(r => console.log(r.status))',
+    'fetch("https://127.0.0.1:9300/health", { tls: { rejectUnauthorized: false } }).then(r => console.log(r.status))',
   );
   expect(out.trim()).toBe("401");
 });
@@ -357,6 +523,24 @@ test("control: navigator API rejects unauthenticated requests (401)", () => {
 test("control: navigator API accepts the shared secret (200)", () => {
   expect(navigatorHealthStatus()).toBe("200");
 });
+
+test("control: plaintext HTTP to the TLS control port is rejected", () => {
+  // P1-20: the control channel is HTTPS-only. A plaintext HTTP request must
+  // not succeed — the TLS handshake fails before any HTTP is exchanged.
+  const out = composeExec(
+    "navigator",
+    "bun",
+    "-e",
+    'fetch("http://127.0.0.1:9300/health").then(r => console.log("PLAINTEXT_OK " + r.status)).catch(e => console.log("REJECTED"))',
+  );
+  expect(out.trim()).toBe("REJECTED");
+});
+
+// P1-20 proxy auth: the 407 rejection path is unit-tested in
+// server/test/browser-gateway.test.ts ("CONNECT without Proxy-Authorization
+// is rejected with 407"). End-to-end navigation succeeding (the
+// "op: browser.navigate" test above) proves the browser presents the
+// per-session credentials the Hub embeds in the proxy URL.
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -375,7 +559,15 @@ test("op: browser.close", async () => {
 });
 
 test("lifecycle: lease file removed after close", () => {
-  expect(fs.existsSync(ctx.leaseFile)).toBe(false);
+  // P0-11: lease files are 0o600 root-owned — check via the connector container.
+  const leasePathInContainer = `/state/leases/${ctx.exclaveId}.json`;
+  const out = composeExec(
+    "connector",
+    "sh",
+    "-c",
+    `test -f ${leasePathInContainer} && echo exists || echo gone`,
+  );
+  expect(out.trim()).toBe("gone");
 });
 
 test("lifecycle: temp browser profile removed after close", () => {

@@ -22,7 +22,7 @@ import https from "node:https";
 import type net from "node:net";
 
 export const TEST_USER = "alice";
-export const DEFAULT_TARGET_PASSWORD = "s3cret-poc-password";
+export const DEFAULT_TARGET_PASSWORD = "s3cret]poc[pass";
 export const DISALLOWED_HOST = "disallowed.example";
 
 export interface TargetOptions {

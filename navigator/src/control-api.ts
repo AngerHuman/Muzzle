@@ -119,9 +119,40 @@ async function readValidatedBody<T>(req: Request, Dto: ValidatorClass<T>): Promi
   if (contentLength !== null && Number(contentLength) > MAX_BODY_BYTES) {
     return { ok: false, response: json(413, { error: "payload_too_large" }) };
   }
-  const text = await req.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
-    return { ok: false, response: json(413, { error: "payload_too_large" }) };
+  // P1-19/P0-9f: enforce the size limit WHILE reading the body stream, not
+  // after buffering the entire body. A chunked request with no Content-Length
+  // (or a lying one) must not be able to exhaust memory before the check fires.
+  let text: string;
+  if (req.body === null) {
+    text = "";
+  } else {
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value !== undefined) {
+          total += value.length;
+          if (total > MAX_BODY_BYTES) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, response: json(413, { error: "payload_too_large" }) };
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      return { ok: false, response: json(422, { error: "bad_request" }) };
+    }
+    // Assemble the chunks into a single string for JSON parsing.
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    text = new TextDecoder().decode(merged);
   }
   let raw: unknown = {};
   if (text.trim() !== "") {
@@ -143,7 +174,12 @@ function navigatorErrorResponse(err: unknown): Response {
   }
   if (err instanceof NavigatorError) {
     // NavigatorError messages are sanitized by construction in sessions.ts.
-    return json(500, { error: "navigator_error", message: err.message });
+    // P1-16: structured code is serialized so the Hub can map by code, not
+    // message substring (e.g. screenshot_too_large).
+    return json(500, {
+      error: err.code ?? "navigator_error",
+      message: err.message,
+    });
   }
   // Unexpected errors are never echoed: they can embed page content or values.
   return json(500, { error: "navigator_error", message: "internal error" });
@@ -240,15 +276,37 @@ async function handle(req: Request, url: URL, token: string): Promise<Response> 
 export interface ControlApiOptions {
   port: number;
   token: string;
+  /**
+   * P1-20: TLS key/cert for the control channel. When both are provided, the
+   * API serves HTTPS only — plaintext HTTP is rejected. When absent, the API
+   * serves plain HTTP (development only; production MUST set these).
+   */
+  tlsKeyPath?: string;
+  tlsCertPath?: string;
 }
 
 export function startControlApi(options: ControlApiOptions): ReturnType<typeof Bun.serve> {
   if (options.token.length === 0) {
     throw new Error("control token must not be empty");
   }
+  // P1-20: TLS is all-or-nothing — providing only one of key/cert is a
+  // misconfiguration and fails closed.
+  const hasKey = options.tlsKeyPath !== undefined && options.tlsKeyPath !== "";
+  const hasCert = options.tlsCertPath !== undefined && options.tlsCertPath !== "";
+  if (hasKey !== hasCert) {
+    throw new Error("tlsKeyPath and tlsCertPath must both be set or both be absent");
+  }
+  const tls =
+    hasKey && hasCert
+      ? {
+          key: Bun.file(options.tlsKeyPath as string),
+          cert: Bun.file(options.tlsCertPath as string),
+        }
+      : undefined;
   return Bun.serve({
     port: options.port,
     hostname: "0.0.0.0",
+    ...(tls !== undefined ? { tls } : {}),
     async fetch(req) {
       const started = performance.now();
       const url = new URL(req.url);

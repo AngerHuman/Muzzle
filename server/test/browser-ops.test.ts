@@ -89,6 +89,8 @@ async function setupBrowserStack(overrides: Partial<ServerConfig> = {}): Promise
     browserEnabled: true,
     navigatorUrl: navigator.url,
     navigatorToken: NAVIGATOR_TOKEN,
+    // P1-20: the fake navigator serves plain HTTP — explicit dev opt-in.
+    browserAllowInsecureNavigator: true,
     browserAllowlist: ALLOWLIST,
     browserOptInSecrets: OPT_IN,
     browserChannelCertsDir: certsDir,
@@ -323,7 +325,10 @@ describe("browser.open", () => {
     expect(stack.navigator.openBodies.length).toBe(1);
     const openBody = stack.navigator.openBodies[0] as Record<string, unknown>;
     expect(openBody.sessionId).toBe(opened.sessionId);
-    expect(openBody.proxyUrl).toBe(`http://127.0.0.1:${opened.proxyPort}`);
+    // P1-20: the proxy URL embeds per-session Basic auth credentials.
+    const proxyUrl = String(openBody.proxyUrl);
+    expect(proxyUrl).toMatch(/^http:\/\/u_[0-9a-f]+:[0-9a-f]+@127\.0\.0\.1:\d+$/);
+    expect(proxyUrl).toContain(`:${opened.proxyPort}`);
     // The service registry carries the binding.
     const service = stack.ctx.instance.browserService;
     const bound = service?.listSessions().find((s) => s.sessionId === opened.sessionId);

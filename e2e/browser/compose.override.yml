@@ -16,9 +16,19 @@
 #   MUZZLE_NAVIGATOR_TOKEN         Hub<->navigator shared secret
 #   BROWSER_E2E_STATE_DIR          absolute path of the e2e state dir
 #                                    (certs, leases, fpgen model)
+#   BROWSER_E2E_TARGET_CERT_DIR    absolute path of the target-only cert dir
+#                                    (just target.crt + target.key — P0-11)
 #   MUZZLE_HTTP_PORT/MUZZLE_TCP_PORT  published host ports (root compose
 #                                    defaults 8081/8443; the suite uses
 #                                    18081/18443 so a dev Hub can keep theirs)
+#
+# P0-11 residual — state isolation: the target service mounts ONLY its own
+# cert/key directory (BROWSER_E2E_TARGET_CERT_DIR), never the full state dir.
+# The full state dir contains the CA key (ca.key), Hub lease tokens
+# (leases/), gateway certs and connector identities — none of which a target
+# server must ever see. Production separation: lease and cert material lives
+# exclusively on the Hub and connector hosts; a target server only ever sees
+# its own TLS identity.
 
 services:
   muzzle:
@@ -28,7 +38,10 @@ services:
       MUZZLE_BUILD_MOCK: "1"
       # --- browser feature (fail-closed without this overlay) ---
       MUZZLE_BROWSER_ENABLED: "1"
-      MUZZLE_NAVIGATOR_URL: "http://navigator:9300"
+      # P1-20: HTTPS control channel — the navigator serves TLS with the
+      # e2e-CA-signed cert; the Hub pins the CA.
+      MUZZLE_NAVIGATOR_URL: "https://navigator:9300"
+      MUZZLE_NAVIGATOR_CA_CERT: "/state/certs/ca.crt"
       # No default: the e2e harness exports MUZZLE_NAVIGATOR_TOKEN.
       MUZZLE_NAVIGATOR_TOKEN: "${MUZZLE_NAVIGATOR_TOKEN:?set MUZZLE_NAVIGATOR_TOKEN (the e2e harness exports it)}"
       MUZZLE_BROWSER_ALLOWLIST: "login.poc.test"
@@ -58,6 +71,19 @@ services:
       # starts from the fresh state dir prepState() creates.
       - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/data:/app/data
       - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}:/state
+
+  # P1-20: navigator control channel TLS. The root compose defines the
+  # navigator service; this overlay adds the TLS cert mount and env vars.
+  navigator:
+    environment:
+      NAVIGATOR_TLS_KEY: "/state/certs/navigator.key"
+      NAVIGATOR_TLS_CERT: "/state/certs/navigator.crt"
+    volumes:
+      # Mount ONLY the navigator control cert + CA — not the full state dir.
+      # The navigator needs its own key/cert to serve HTTPS; the Hub pins the
+      # CA. Lease tokens and connector identities stay out of the navigator.
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/navigator.key:/state/certs/navigator.key:ro
+      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}/certs/navigator.crt:/state/certs/navigator.crt:ro
 
   connector:
     build:
@@ -97,15 +123,18 @@ services:
     command: bun e2e/browser/target/main.ts
     profiles: ["browser"]
     environment:
-      TARGET_TLS_KEY: "/state/certs/target.key"
-      TARGET_TLS_CERT: "/state/certs/target.crt"
+      TARGET_TLS_KEY: "/target-certs/target.key"
+      TARGET_TLS_CERT: "/target-certs/target.crt"
       HTTPS_PORT: "443"
-      TARGET_PASSWORD: "s3cret-poc-password"
+      TARGET_PASSWORD: "s3cret]poc[pass"
     networks:
       target_net:
         ipv4_address: "${MUZZLE_BROWSER_TARGET_IP:-172.30.0.12}"
     volumes:
-      - ${BROWSER_E2E_STATE_DIR:?set BROWSER_E2E_STATE_DIR (absolute path)}:/state
+      # P0-11 residual: the target mounts ONLY its own cert/key directory —
+      # never the full state dir (which contains the CA key, Hub lease tokens,
+      # gateway certs and connector identities). Read-only mount.
+      - ${BROWSER_E2E_TARGET_CERT_DIR:?set BROWSER_E2E_TARGET_CERT_DIR (absolute path)}:/target-certs:ro
 
 networks:
   # The separate egress channel: Hub gateway mTLS listener <-> connector.

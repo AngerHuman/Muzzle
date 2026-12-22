@@ -246,4 +246,66 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("256.1.1.1")).toBe(false);
     expect(isPublicIp("1.2.3")).toBe(false);
   });
+
+  // P0-5: table-driven tests for IPv6 transition/non-global mechanisms.
+  test("P0-5: denies hex-form IPv4-mapped with private embedded IPv4", () => {
+    // ::ffff:7f00:1 = ::ffff:127.0.0.1 (hex form, no dotted-quad)
+    expect(isPublicIp("::ffff:7f00:1")).toBe(false);
+    expect(isPublicIp("::ffff:a00:1")).toBe(false); // ::ffff:10.0.0.1
+    expect(isPublicIp("::ffff:c0a8:101")).toBe(false); // ::ffff:192.168.1.1
+  });
+
+  test("P0-5: accepts hex-form IPv4-mapped with public embedded IPv4", () => {
+    expect(isPublicIp("::ffff:808:808")).toBe(true); // ::ffff:8.8.8.8
+  });
+
+  test("P0-5: denies 0::1 (IPv4-compatible loopback)", () => {
+    expect(isPublicIp("0::1")).toBe(false);
+    expect(isPublicIp("0:0:0:0:0:0:0:1")).toBe(false);
+  });
+
+  test("P0-5: denies zone IDs", () => {
+    expect(isPublicIp("fe80::1%eth0")).toBe(false);
+    expect(isPublicIp("fe80::1%25eth0")).toBe(false);
+  });
+
+  test("P0-5: denies NAT64 ranges", () => {
+    expect(isPublicIp("64:ff9b::7f00:1")).toBe(false); // NAT64 WKP → 127.0.0.1
+    expect(isPublicIp("64:ff9b::808:808")).toBe(false); // NAT64 WKP → 8.8.8.8
+    expect(isPublicIp("64:ff9b:1::1")).toBe(false); // NAT64 local-use
+  });
+
+  test("P0-5: denies Teredo", () => {
+    expect(isPublicIp("2001::1")).toBe(false);
+    expect(isPublicIp("2001:0000:4136:e378:8000:63bf:3fff:fdd2")).toBe(false);
+  });
+
+  test("P0-5: denies 6to4", () => {
+    expect(isPublicIp("2002::1")).toBe(false);
+    expect(isPublicIp("2002:7f00:1::1")).toBe(false); // 6to4 with 127.0.0.1 embedded
+  });
+
+  test("P0-5: denies site-local (deprecated)", () => {
+    expect(isPublicIp("fec0::1")).toBe(false);
+    expect(isPublicIp("fec0:0:0:1::1")).toBe(false);
+  });
+
+  test("P0-5: denies discard-only and benchmarking", () => {
+    expect(isPublicIp("100::1")).toBe(false);
+    expect(isPublicIp("2001:2::1")).toBe(false);
+  });
+
+  test("P0-5: denies ORCHID (deprecated)", () => {
+    expect(isPublicIp("2001:10::1")).toBe(false);
+  });
+
+  test("P0-5: denies 6to4 relay anycast IPv4", () => {
+    expect(isPublicIp("192.88.99.1")).toBe(false);
+  });
+
+  test("P0-5: accepts global unicast IPv6", () => {
+    expect(isPublicIp("2001:4860:4860::8888")).toBe(true);
+    expect(isPublicIp("2606:4700:4700::1111")).toBe(true);
+    expect(isPublicIp("2001:db8::1")).toBe(false); // documentation
+  });
 });

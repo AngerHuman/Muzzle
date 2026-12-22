@@ -209,11 +209,13 @@ export class TestConnector {
   }
 }
 
-/** Raw CONNECT through a proxy; resolves the status line code. */
+/** Raw CONNECT through a proxy; resolves the status line code.
+ *  P1-20: accepts optional per-session proxy credentials (Basic auth). */
 export function rawConnect(
   proxyPort: number,
   host: string,
   port: number,
+  proxyAuth?: { username: string; password: string },
 ): Promise<{ status: number; socket: net.Socket | null }> {
   return new Promise((resolve, reject) => {
     const sock = net.connect(proxyPort, "127.0.0.1");
@@ -227,7 +229,14 @@ export function rawConnect(
       reject(e);
     });
     sock.on("connect", () => {
-      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n\r\n`);
+      const authHeader =
+        proxyAuth !== undefined
+          ? `Proxy-Authorization: Basic ${Buffer.from(
+              `${proxyAuth.username}:${proxyAuth.password}`,
+              "utf8",
+            ).toString("base64")}\r\n`
+          : "";
+      sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${authHeader}\r\n`);
     });
     sock.on("data", function onData(chunk: Buffer) {
       buf = Buffer.concat([buf, chunk]);

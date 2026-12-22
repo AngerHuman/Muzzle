@@ -50,6 +50,23 @@ const LEASE_VERSION = 1;
 
 export class BrowserService {
   private sessions = new Map<string, BrowserSession>();
+  /**
+   * P0-3: synchronous in-flight open reservations, counted toward the session
+   * caps. The cap check and the reservation increment happen in the same
+   * synchronous block (before any await), so concurrent opens cannot all pass
+   * the check before any of them registers. Cleaned on failure/teardown.
+   */
+  private openingCount = 0;
+  private openingByExclave = new Map<string, number>();
+  /**
+   * R2: in-flight opens tracked by sessionId with their hubSessionId and a
+   * cancellation flag. teardownHubSession/set stop can cancel an in-flight
+   * open so a hub session that ends mid-open never leaves an orphan session.
+   */
+  private inFlightOpens = new Map<
+    string,
+    { exclaveId: string; hubSessionId: string; cancelled: boolean }
+  >();
   private idleTimer: NodeJS.Timeout | null = null;
   private healthTimer: NodeJS.Timeout | null = null;
   private navigatorHealthy = true;
@@ -77,6 +94,17 @@ export class BrowserService {
     }
     if (c.browserAllowlist.length === 0) return { ok: false, reason: "allowlist_empty" };
     if (!c.browserChannelCertsDir) return { ok: false, reason: "channel_certs_missing" };
+    // P1-20 fail-closed: the control channel carries secret values
+    // (fill_secret). Require HTTPS + CA cert unless explicitly opted into
+    // plaintext for development.
+    if (!c.browserAllowInsecureNavigator) {
+      if (!c.navigatorUrl.startsWith("https://")) {
+        return { ok: false, reason: "navigator_insecure_transport" };
+      }
+      if (!c.navigatorCaCert) {
+        return { ok: false, reason: "navigator_ca_cert_missing" };
+      }
+    }
     return { ok: true };
   }
 
@@ -123,6 +151,10 @@ export class BrowserService {
     if (this.healthTimer) clearInterval(this.healthTimer);
     this.idleTimer = null;
     this.healthTimer = null;
+    // R2: cancel all in-flight opens before closing sessions.
+    for (const inFlight of this.inFlightOpens.values()) {
+      inFlight.cancelled = true;
+    }
     for (const id of [...this.sessions.keys()]) {
       await this.close(id, "service shutdown");
     }
@@ -155,67 +187,114 @@ export class BrowserService {
     if (!ready.ok) throw new BrowserServiceError("browser_disabled", ready.reason);
     const c = this.deps.config;
 
-    // Session caps: fail closed with rate_limited when the global or
-    // per-exclave limit is reached. Counts only active sessions.
+    // P0-3: cap check + reservation increment in one synchronous block (before
+    // any await). Concurrent opens cannot all pass the check — each one
+    // atomically reserves a slot that counts toward both caps. The reservation
+    // is released on failure (catch below) or converted to a real session on
+    // success (the session itself then counts toward the caps).
     const active = [...this.sessions.values()].filter((s) => s.status === "active");
-    if (active.length >= c.browserMaxSessions) {
+    const exclaveActive = active.filter((s) => s.exclaveId === exclaveId).length;
+    const exclaveOpening = this.openingByExclave.get(exclaveId) ?? 0;
+    if (active.length + this.openingCount >= c.browserMaxSessions) {
       throw new BrowserServiceError(
         "rate_limited",
         `Global browser session limit reached (${c.browserMaxSessions}).`,
       );
     }
-    const exclaveActive = active.filter((s) => s.exclaveId === exclaveId).length;
-    if (exclaveActive >= c.browserMaxSessionsPerExclave) {
+    if (exclaveActive + exclaveOpening >= c.browserMaxSessionsPerExclave) {
       throw new BrowserServiceError(
         "rate_limited",
         `Per-exclave browser session limit reached (${c.browserMaxSessionsPerExclave}).`,
       );
     }
+    this.openingCount++;
+    this.openingByExclave.set(exclaveId, exclaveOpening + 1);
 
     const sessionId = `bs_${crypto.randomUUID()}`;
-    const { proxyPort, token } = await this.deps.gateway.registerSession({
-      sessionId,
-      exclaveId,
-      allowlist: c.browserAllowlist,
-      allowedPorts: [443],
-    });
-    const session: BrowserSession = {
-      sessionId,
-      exclaveId,
-      hubSessionId,
-      proxyPort,
-      token,
-      currentHost: null,
-      createdAt: Date.now(),
-      lastActivity: Date.now(),
-      status: "active",
+    // R2: track this in-flight open so teardownHubSession/stop can cancel it.
+    const inFlight = { exclaveId, hubSessionId, cancelled: false };
+    this.inFlightOpens.set(sessionId, inFlight);
+
+    let reserved = true;
+    const releaseReservation = () => {
+      if (!reserved) return;
+      reserved = false;
+      this.openingCount--;
+      const current = this.openingByExclave.get(exclaveId) ?? 1;
+      if (current <= 1) this.openingByExclave.delete(exclaveId);
+      else this.openingByExclave.set(exclaveId, current - 1);
+      this.inFlightOpens.delete(sessionId);
     };
+
+    // R2: after each await, check if this open was cancelled by teardown.
+    const checkCancelled = () => {
+      if (inFlight.cancelled) {
+        throw new BrowserServiceError("session_terminated", "Hub session ended during open.");
+      }
+    };
+
     try {
-      await this.deps.navigator.openSession({
-        sessionId,
-        proxyUrl: `http://${c.browserProxyAdvertiseHost}:${proxyPort}`,
-        // Test-only knob for self-signed test targets; default false.
-        ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
-      });
-    } catch (error) {
-      // Navigator refused: roll the gateway side back so no lease/proxy leaks.
-      // The underlying message is sanitized by construction (NavigatorError), so
-      // logging it helps operators without leaking secret material.
-      this.log({
-        ts: new Date().toISOString(),
-        event: "session.open_failed",
+      const { proxyPort, token, proxyUsername, proxyPassword } =
+        await this.deps.gateway.registerSession({
+          sessionId,
+          exclaveId,
+          allowlist: c.browserAllowlist,
+          allowedPorts: [443],
+        });
+      checkCancelled();
+      const session: BrowserSession = {
         sessionId,
         exclaveId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      this.deps.gateway.revokeSession(sessionId, "navigator open failed");
+        hubSessionId,
+        proxyPort,
+        token,
+        currentHost: null,
+        createdAt: Date.now(),
+        lastActivity: Date.now(),
+        status: "active",
+      };
+      try {
+        await this.deps.navigator.openSession({
+          sessionId,
+          // P1-20: embed the per-session proxy credentials in the URL so the
+          // browser presents Proxy-Authorization on every CONNECT. The gateway
+          // rejects unauthenticated CONNECT with 407.
+          proxyUrl: `http://${proxyUsername}:${proxyPassword}@${c.browserProxyAdvertiseHost}:${proxyPort}`,
+          // Test-only knob for self-signed test targets; default false.
+          ...(c.browserIgnoreHTTPSErrors ? { ignoreHTTPSErrors: true } : {}),
+        });
+      } catch (error) {
+        // Navigator refused: roll the gateway side back so no lease/proxy leaks.
+        this.log({
+          ts: new Date().toISOString(),
+          event: "session.open_failed",
+          sessionId,
+          exclaveId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        this.deps.gateway.revokeSession(sessionId, "navigator open failed");
+        this.writeLeaseFile(exclaveId);
+        throw error;
+      }
+      // R2: final cancellation check before registering the session.
+      checkCancelled();
+      // Success: the reservation converts to a real session (which now counts
+      // toward the caps via the sessions map). Release the in-flight slot.
+      releaseReservation();
+      this.sessions.set(sessionId, session);
       this.writeLeaseFile(exclaveId);
+      this.emit("session.open", session, { proxyPort });
+      return session;
+    } catch (error) {
+      // R2: if cancelled mid-open, clean up any gateway/navigator state created.
+      if (inFlight.cancelled) {
+        this.deps.gateway.revokeSession(sessionId, "hub session ended during open");
+        void this.deps.navigator.closeSession(sessionId).catch(() => {});
+        this.writeLeaseFile(exclaveId);
+      }
+      releaseReservation();
       throw error;
     }
-    this.sessions.set(sessionId, session);
-    this.writeLeaseFile(exclaveId);
-    this.emit("session.open", session, { proxyPort });
-    return session;
   }
 
   /**
@@ -245,6 +324,21 @@ export class BrowserService {
 
   /** Destroys every session bound to one Hub tunnel session (close/evict/shutdown). */
   async teardownHubSession(exclaveId: string, hubSessionId: string, reason: string): Promise<void> {
+    // R2: cancel any in-flight opens for this hub session first — an open that
+    // is mid-await when the hub session ends must not register an orphan.
+    for (const [sessionId, inFlight] of [...this.inFlightOpens.entries()]) {
+      if (inFlight.exclaveId === exclaveId && inFlight.hubSessionId === hubSessionId) {
+        inFlight.cancelled = true;
+        this.log({
+          ts: new Date().toISOString(),
+          event: "session.open_cancelled",
+          sessionId,
+          exclaveId,
+          hubSessionId,
+          reason,
+        });
+      }
+    }
     for (const session of [...this.sessions.values()]) {
       if (session.exclaveId === exclaveId && session.hubSessionId === hubSessionId) {
         await this.close(session.sessionId, reason);
@@ -325,7 +419,16 @@ export class BrowserService {
       (s) => s.exclaveId === exclaveId && s.status === "active",
     );
     try {
-      fs.mkdirSync(dir, { recursive: true });
+      // P0-11/R3: lease directory and files carry bearer tokens — restrict to
+      // owner-only (0o700 dir, 0o600 files). chmodSync after mkdir tightens
+      // permissions on a pre-existing directory too (mkdir mode only applies
+      // on creation).
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        // Best-effort: a read-only or foreign-owned dir cannot be chmod'd.
+      }
       if (sessions.length === 0) {
         fs.rmSync(file, { force: true });
         return;
@@ -341,8 +444,11 @@ export class BrowserService {
         })),
       };
       const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload));
+      fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
       fs.renameSync(tmp, file);
+      // renameSync preserves the tmp file's mode; ensure the final file is
+      // also 0o600 in case the filesystem applied a different umask.
+      fs.chmodSync(file, 0o600);
     } catch (error) {
       this.log({
         ts: new Date().toISOString(),

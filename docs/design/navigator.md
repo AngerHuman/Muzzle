@@ -65,7 +65,7 @@ server/src/features/browser/    Hub side: gateway (in-process), service, navigat
 docker-compose.yml              owns the optional navigator service
                                 (profile "browser") + the internal navigator_net;
                                 the browser feature stays disabled by default
-e2e/browser.e2e.ts              the compose e2e suite (38 checks)
+e2e/browser.e2e.ts              the compose e2e suite (50 checks)
 e2e/browser/                    suite helpers (stack.ts, wire.ts), the test-only
                                 HTTPS login target, cert generator, test image
                                 Dockerfile and the compose overlay
@@ -91,7 +91,7 @@ cd <repo root>
 export PATH="$HOME/.bun/bin:$PATH"
 bun install --frozen-lockfile                  # all 13 workspaces, incl. the navigator (camoucat@0.5.12, playwright-core@1.62.0)
 
-bun run test:e2e:browser                        # prep state, compose up --build, 38 checks, teardown
+bun run test:e2e:browser                        # prep state, compose up --build, 50 checks, teardown
 ```
 
 Image dependency isolation: every Dockerfile copies all workspace manifests but
@@ -148,6 +148,7 @@ Notes:
 | ------------------------------------------------------------ | ----------------- | ---------------------------------------------------------------------- |
 | `MUZZLE_BROWSER_ENABLED`                                     | false             | master switch; disabled ⇒ no `browser.*` capability is advertised      |
 | `MUZZLE_NAVIGATOR_URL` / `..._TOKEN`                         | —                 | navigator control API base URL + shared secret (required when enabled) |
+| `MUZZLE_NAVIGATOR_CA_CERT`                                   | —                 | P1-20: CA cert path for the HTTPS control channel (Hub pins the CA)    |
 | `MUZZLE_BROWSER_ALLOWLIST`                                   | empty (deny all)  | CSV domains/wildcards enforced on gateway + connector + Hub navigate   |
 | `MUZZLE_BROWSER_OPT_IN_SECRETS`                              | empty (none)      | CSV secret keys allowed for `browser.fill_secret`                      |
 | `MUZZLE_BROWSER_LEASE_DIR`                                   | —                 | directory of per-exclave connector lease files                         |
@@ -177,8 +178,11 @@ Notes:
 - **No hardcoded compose token**: `MUZZLE_NAVIGATOR_TOKEN` has no default; the
   navigator refuses to start with an empty token.
 - **Navigator privilege drop**: the entrypoint exits non-zero if the UDP egress
-  block cannot be applied/verified, then drops root via `su-exec` to a
-  dedicated `navigator` user before starting the browser.
+  block cannot be applied/verified, then drops root via `setpriv` to the
+  `bun` user (uid 1000) with all capabilities removed
+  (`--inh-caps=-all --bounding-set=-all --no-new-privs`) before starting the
+  browser. After the drop, CapEff/CapPrm/CapInh/CapAmb are all 0 and
+  NoNewPrivs is 1.
 - **Session caps**: configurable global (`MUZZLE_BROWSER_MAX_SESSIONS`,
   default 16) and per-exclave (`..._PER_EXCLAVE`, default 4) limits; beyond
   the cap, `browser.open` fails with `rate_limited`.
@@ -204,6 +208,30 @@ Notes:
 - **MuxChannel drain listener leak fix**: `onDrain` uses `once` semantics.
 - **Content-Length byte accuracy**: gateway HTTP error responses use
   `Buffer.byteLength` for multi-byte safety.
+- **Per-session CONNECT proxy auth** (P1-20): the gateway generates random
+  per-session Basic auth credentials at `registerSession` time and embeds
+  them in the proxy URL passed to the navigator
+  (`http://user:pass@host:port`). The browser presents
+  `Proxy-Authorization` on every CONNECT; unauthenticated CONNECT is
+  rejected with 407. The proxy port alone is not a credential.
+- **HTTPS control channel** (P1-20): the navigator control API serves TLS
+  when `NAVIGATOR_TLS_KEY`/`NAVIGATOR_TLS_CERT` are set (production MUST set
+  them). The Hub pins the CA via `MUZZLE_NAVIGATOR_CA_CERT`. Plaintext HTTP
+  to the TLS port is rejected at the handshake layer. The Bearer token
+  remains as a second auth factor.
+- **Container hardening** (P0-13): `shm_size: 1gb` (Firefox breaks with the
+  64m default), `mem_limit: 4g`, `pids_limit: 512` on the navigator service.
+  The entrypoint drops all capabilities via setpriv
+  (`--inh-caps=-all --bounding-set=-all --no-new-privs`).
+- **Read-only cache/fpgen mounts** (P0-2): the Camoucat cache and fpgen
+  model are mounted `:ro` (kernel-enforced EROFS). Writable runtime paths
+  (fontconfig cache, temp profiles) are provided via tmpfs overlays owned
+  by uid 1000.
+- **Bounded timeouts** (P1-19): Camoucat launch (120s), aria snapshot (30s),
+  screenshot (60s per attempt), navigate (30s), and the gateway HELLO
+  handshake (10s) all have bounded timeouts. Maximum snapshot size is 1 MiB.
+  `killAll` cancels in-flight opens. The control API enforces the 1 MiB body
+  limit while streaming, not after buffering.
 
 ## Agent-facing ops (action-only)
 
@@ -298,7 +326,7 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 
 ## Verification
 
-- Compose e2e suite: `bun run test:e2e:browser` — 38 checks covering the full
+- Compose e2e suite: `bun run test:e2e:browser` — 50 checks covering the full
   login flow via the ops wire path, allowlist enforcement (direct + redirect),
   target-sees-connector-IP proof, TLS-ciphertext proof, navigator isolation (no
   default route, no direct target/internet, UDP REJECT), control-channel auth
@@ -342,10 +370,6 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 
 ## Follow-ups (explicitly NOT in this change)
 
-- Per-session CONNECT proxy auth (the proxy port is unguessable + internal
-  network only, but no per-request credential).
-- mTLS/HTTPS for the Hub→navigator control channel (currently plain HTTP +
-  Bearer token on the internal compose network).
 - Capability-gated MCP `tools/list` (tools are statically listed; calls are
   fail-closed at the API layer).
 - MCP `isError: true` convention for expected tool errors (currently JSON-RPC
@@ -357,6 +381,8 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
 - MFA/CAPTCHA human takeover flow.
 - Persistent encrypted `storageState`.
 - Popup/OAuth tab handling.
+- Per-stream flow-control credits on the mux channel (within-session HOL
+  under backpressure is accepted with the PAUSE_MAX_MS escape hatch).
 
 ## Operational notes discovered during verification
 
@@ -364,9 +390,9 @@ one op over the same mTLS ops plane — there is no side channel to the navigato
   `navigator/Dockerfile`) and `iptables` (base image has neither).
 - The launcher writes a fontconfig runtime conf into the cache dir at every
   launch (hash varies with the container's font set) — the cache mount is
-  read-only, so the compose file overlays a writable tmpfs on
-  `/root/.cache/camoucat/fontconfig`. Without it, launches fail intermittently
-  with EROFS.
+  read-only (:ro, kernel-enforced EROFS), so the compose file overlays a
+  writable tmpfs on `/home/bun/.cache/camoucat/fontconfig` and `/tmp`.
+  Without it, launches fail intermittently with EROFS.
 - Advertise the proxy by its bind IP, not the compose service name: DNS returns
   all of the Hub's addresses and the proxy is bound to one interface only.
 - Firefox bypasses HTTP proxies for localhost hostnames — the target uses
