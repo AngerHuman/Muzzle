@@ -57,8 +57,9 @@ describe("BrowserService grant expiry", () => {
     const calls: NavigatorStubCalls = { open: [], close: [], revokeStale: [] };
     const lifecycle: Array<{ event: string; detail?: Record<string, unknown> }> = [];
     const service = new BrowserService({
-      // Grant expires at 150ms; the sweep runs every 100ms (min(idleMs, 30s)).
-      config: makeConfig({ browserGrantTtlMs: 150, browserSessionIdleMs: 100 }),
+      // Grant expires at 150ms; the sweep runs every 500ms (min(idleMs, 30s))
+      // so the grant is already expired before the idle budget can fire.
+      config: makeConfig({ browserGrantTtlMs: 150, browserSessionIdleMs: 500 }),
       navigator: makeNavigatorStub(calls),
       log: () => {},
       onLifecycle: (event, _session, detail) => {
