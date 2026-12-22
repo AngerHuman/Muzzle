@@ -49,17 +49,26 @@ jobs:
       - name: Boot navigator and probe the control API (fail-closed auth)
         run: |
           set -euo pipefail
-          mkdir -p /tmp/nav-smoke-tls
+          mkdir -p /tmp/nav-smoke-tls /tmp/nav-smoke-cache/browsers/smoke
           openssl req -x509 -newkey rsa:2048 \
             -keyout /tmp/nav-smoke-tls/navigator.key \
             -out /tmp/nav-smoke-tls/navigator.crt \
             -days 1 -nodes -subj /CN=localhost
+          # The navigator refuses a key readable by browser uid 1001. The
+          # runner uid can be 1001, so make the source root-owned 0600; the
+          # fake cache entry satisfies the wrapper-preparation fail-closed
+          # check without shipping the ~2.5 GB Camoucat cache.
+          sudo chown root:root /tmp/nav-smoke-tls/navigator.key
+          sudo chmod 0600 /tmp/nav-smoke-tls/navigator.key
+          touch /tmp/nav-smoke-cache/browsers/smoke/camoucat-bin
           docker run -d --name muzzle-navigator-smoke \
             --cap-add NET_ADMIN \
             -e NAVIGATOR_CONTROL_TOKEN=smoke-token \
             -e NAVIGATOR_TLS_KEY=/run/navigator-tls/navigator.key \
             -e NAVIGATOR_TLS_CERT=/run/navigator-tls/navigator.crt \
+            -e NAVIGATOR_CONTROL_HOST=0.0.0.0 \
             -v /tmp/nav-smoke-tls:/run/navigator-tls:ro \
+            -v /tmp/nav-smoke-cache:/home/bun/.cache/camoucat:ro \
             -p 19300:9300 \
             muzzle-navigator-smoke
           for _ in $(seq 1 30); do

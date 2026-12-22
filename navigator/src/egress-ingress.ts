@@ -527,15 +527,6 @@ export class EgressIngress {
     if (isAborted()) {
       throw new EgressOpenError("aborted", 499);
     }
-    // Cap check before popping a READY socket: active + in-flight CONNECTs
-    // already at the cap means no new stream. The 200 path re-checks (race
-    // guard) since concurrent openStream calls can pass this check together.
-    if (
-      session.activeStreams.size + session.pendingStreams.size >=
-      this.maxActiveStreamsPerSession
-    ) {
-      throw new EgressOpenError("active_stream_cap", EGRESS_OPEN_STATUS_NO_READY);
-    }
     const deadline = Date.now() + this.openTimeoutMs;
     let staleRetries = 0;
     for (;;) {
@@ -547,6 +538,16 @@ export class EgressIngress {
       }
       if (session.cfg.grantExpiresAt <= Date.now()) {
         throw new EgressOpenError("grant_expired", EGRESS_READY_ERROR_STATUS.grant_expired);
+      }
+      // Check active + in-flight CONNECT count before claiming a READY socket.
+      // Re-checked each loop iteration so waiters waking concurrently and
+      // stale retries cannot claim past the cap; the 200 path still guards
+      // the final race.
+      if (
+        session.activeStreams.size + session.pendingStreams.size >=
+        this.maxActiveStreamsPerSession
+      ) {
+        throw new EgressOpenError("active_stream_cap", EGRESS_OPEN_STATUS_NO_READY);
       }
       const conn = session.readyPool.shift();
       if (conn !== undefined) {

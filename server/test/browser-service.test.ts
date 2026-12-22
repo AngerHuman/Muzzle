@@ -69,7 +69,11 @@ describe("BrowserService grant expiry", () => {
     try {
       const { session } = await service.open("ex1", "hub1");
       const deadline = Date.now() + 5000;
-      while (!calls.close.includes(session.sessionId) && Date.now() < deadline) {
+      while (
+        (!calls.close.includes(session.sessionId) ||
+          !lifecycle.some((e) => e.event === "session.close")) &&
+        Date.now() < deadline
+      ) {
         await new Promise((r) => setTimeout(r, 25));
       }
       expect(calls.close).toContain(session.sessionId);

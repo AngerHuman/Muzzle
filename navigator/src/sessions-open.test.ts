@@ -226,7 +226,7 @@ describe("per-result size budget", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Grant expiry during open (M4) and long-TTL scheduling
+// Grant expiry during open and long-TTL scheduling
 // ---------------------------------------------------------------------------
 
 describe("grant expiry during open", () => {

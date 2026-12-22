@@ -204,6 +204,13 @@ describe("compiled binary against a separate server process", () => {
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
+        "browser_open",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_act",
+        "browser_fill_secret",
+        "browser_screenshot",
+        "browser_close",
         // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();
@@ -503,6 +510,13 @@ describe("compiled binary against a separate server process", () => {
         "get_plain_secret",
         "inject_secret",
         "list_secrets",
+        "browser_open",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_act",
+        "browser_fill_secret",
+        "browser_screenshot",
+        "browser_close",
         // Phase 3 registers sudo_exec only on Linux (the executor socket is Linux-only).
         ...(process.platform === "linux" ? ["sudo_exec"] : []),
       ].sort();
