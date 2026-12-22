@@ -40,6 +40,12 @@ export interface BrowserSession {
   createdAt: number;
   lastActivity: number;
   status: BrowserSessionStatus;
+  /**
+   * R5: grant expiry — the session lifetime bound (no renewal). requireSession
+   * and the idle sweep treat a past expiry as terminated (reason
+   * grant_expired); the navigator closes its side at the same instant.
+   */
+  grantExpiresAt: number;
 }
 
 export interface BrowserServiceDeps {
@@ -136,6 +142,18 @@ export class BrowserService {
       this.deps.config.browserHealthMs,
     );
     this.healthTimer.unref?.();
+    // R5: this Hub process just minted its hubBootId (field initializer) —
+    // tell the navigator to close every session registered under an older
+    // boot id (a previous Hub process's grants are invalid now). Best-effort:
+    // a navigator restart wipes its own registry, and per-session boot-id
+    // checks fail closed regardless.
+    void this.deps.navigator.revokeStale(this.hubBootId).catch((err: unknown) => {
+      this.log({
+        ts: new Date().toISOString(),
+        event: "session.revoke_stale_failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   }
 
   async stop(): Promise<void> {
@@ -255,6 +273,7 @@ export class BrowserService {
         createdAt: Date.now(),
         lastActivity: Date.now(),
         status: "active",
+        grantExpiresAt,
       };
       const grant: EgressGrant = {
         sessionId,
@@ -453,6 +472,12 @@ export class BrowserService {
     const now = Date.now();
     const idleMs = this.deps.config.browserSessionIdleMs;
     for (const session of [...this.sessions.values()]) {
+      // R5: grantExpiresAt is the session lifetime bound — an expired grant
+      // terminates the session regardless of activity.
+      if (session.grantExpiresAt <= now) {
+        void this.close(session.sessionId, "grant_expired");
+        continue;
+      }
       if (now - session.lastActivity > idleMs) {
         void this.close(session.sessionId, "idle timeout");
       }

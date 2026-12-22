@@ -9,39 +9,60 @@
  * - missing/wrong Proxy-Authorization   → 407 (timing-safe compare)
  * - malformed CONNECT authority         → 400
  * - policy denial (allowlist/port, checked navigator-side too) → 403
- * - transport failure/timeout           → 502 (fail-closed: no READY tunnel
- *   connection means the browser cannot reach anything)
+ * - egress open failures       → the EgressOpenError httpStatus
+ *   (403 policy_denied, 502 dial_failed, 503 no READY, 504 timeout) —
+ *   fail-closed: no tunnel stream means the browser cannot reach anything
  * - success                   → "HTTP/1.1 200 Connection Established" + pipe
  *
- * The proxy claims one READY ingress connection per browser TCP stream via
- * the injected `openStream` callback and pipes raw bytes with native TCP
- * backpressure and explicit half-close propagation, so a browser FIN reaches
- * the tunnel stream as a write-side close while the response keeps flowing.
+ * The proxy claims one tunnel stream per browser TCP stream via the injected
+ * `openStream` callback (the egress ingress READY pool + HTTP CONNECT) and
+ * pipes raw bytes with native TCP backpressure and explicit half-close
+ * propagation, so a browser FIN reaches the tunnel stream as a write-side
+ * close while the response keeps flowing.
+ *
+ * R5 hardening:
+ * - every browser socket is tracked in a Set; stop() destroys them all and
+ *   resolves within a bound even with active CONNECT pipes (no deadlock);
+ * - each browser CONNECT gets an AbortController: if the browser socket
+ *   closes before the tunnel stream is established, the in-flight
+ *   openStream claim is cancelled and its CONNECT socket destroyed;
+ * - a stream that resolves after its browser socket died is destroyed
+ *   instead of leaking into the session's active streams;
+ * - error handlers are attached on every browser socket and stream.
  *
  * Handwritten request-line/header parsing (AGENTS.md documented exception):
- * low-level HTTP wire framing, not DTO-shaped input.
+ * low-level HTTP wire framing on the BROWSER-facing loopback side, not
+ * DTO-shaped input. The egress wire itself (ingress <-> exclave) is standard
+ * node:http — see egress-ingress.ts.
  */
 import { timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import type { Duplex } from "node:stream";
-import { hostAllowed } from "@muzzle/protocol/egress-policy";
+import {
+  EgressOpenError,
+  hostAllowed,
+  parseConnectAuthority,
+} from "@muzzle/protocol/egress-policy";
 
 export interface ConnectProxyOptions {
   /** Per-session Basic auth username (random, generated at openSession). */
   username: string;
   /** Per-session Basic auth password (random, generated at openSession). */
   password: string;
-  /** Domain allowlist enforced before any OPEN is sent. */
+  /** Domain allowlist enforced before any CONNECT is sent. */
   allowlist: string[];
   /** Allowed destination ports (HTTPS: [443]). */
   allowedPorts: number[];
   /**
    * Claim one tunnel stream to (host, port) from the session's READY pool.
-   * Resolves with the raw duplex pipe or rejects (→ 502).
+   * Resolves with the raw duplex pipe or rejects (→ mapped status).
+   * The signal aborts the claim when the browser socket dies mid-open.
    */
-  openStream: (host: string, port: number) => Promise<Duplex>;
-  /** Max time to wait for a tunnel stream before 502. */
+  openStream: (host: string, port: number, signal?: AbortSignal) => Promise<Duplex>;
+  /** Max time to wait for a tunnel stream before 504. */
   openTimeoutMs?: number;
+  /** Bound for stop() with active pipes (ms). Default 5s. */
+  stopTimeoutMs?: number;
   log?: (fields: Record<string, unknown>) => void;
 }
 
@@ -63,13 +84,23 @@ function timingSafeEqualStr(a: string, b: string): boolean {
 export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<ConnectProxyHandle> {
   const log = opts.log ?? (() => {});
   const openTimeoutMs = opts.openTimeoutMs ?? 10_000;
+  const stopTimeoutMs = opts.stopTimeoutMs ?? 5_000;
   const expectedAuth = `Basic ${Buffer.from(`${opts.username}:${opts.password}`, "utf8").toString(
     "base64",
   )}`;
+  /** Every live browser socket — destroyed at stop() so close() cannot hang. */
+  const browserSockets = new Set<net.Socket>();
 
   const server = net.createServer({ allowHalfOpen: true }, (browser) => {
+    browserSockets.add(browser);
+    browser.once("close", () => browserSockets.delete(browser));
+    browser.on("error", () => {});
     let header = Buffer.alloc(0);
     let decided = false;
+    // R5: per-CONNECT abort — fires when the browser socket dies before the
+    // tunnel stream is established, cancelling the in-flight openStream.
+    const abort = new AbortController();
+    browser.once("close", () => abort.abort());
 
     const fail = (status: number, text: string, extraHeaders = ""): void => {
       decided = true;
@@ -120,18 +151,12 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
         return;
       }
 
-      const authority = parts[1] ?? "";
-      const colon = authority.lastIndexOf(":");
-      if (colon <= 0) {
+      const parsed = parseConnectAuthority(parts[1] ?? "");
+      if (parsed === null) {
         fail(400, "Bad Request");
         return;
       }
-      const host = authority.slice(0, colon);
-      const port = Number(authority.slice(colon + 1));
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        fail(400, "Bad Request");
-        return;
-      }
+      const { host, port } = parsed;
 
       if (!hostAllowed(opts.allowlist, host)) {
         log({ event: "egress.proxy.denied", reason: "not_allowed", host });
@@ -146,9 +171,9 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
 
       void (async () => {
         // R3: one settled race with an explicit timer. The timer is cleared
-        // on BOTH success and failure (the old Promise.race leaked it), and
-        // a stream that resolves AFTER the timeout fired is destroyed
-        // instead of leaking into the session's active streams.
+        // on BOTH success and failure, and a stream that resolves AFTER the
+        // timeout fired is destroyed instead of leaking into the session's
+        // active streams.
         let stream: Duplex;
         try {
           stream = await new Promise<Duplex>((resolve, reject) => {
@@ -156,12 +181,15 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
             const timer = setTimeout(() => {
               if (settled) return;
               settled = true;
+              // Cancel the in-flight claim/waiter so a timed-out 504 does
+              // not later consume and destroy a freshly claimed READY socket.
+              abort.abort();
               reject(new Error("open stream timed out"));
             }, openTimeoutMs);
-            opts.openStream(host, port).then(
+            opts.openStream(host, port, abort.signal).then(
               (opened) => {
                 if (settled) {
-                  // Late resolution after the timeout already answered 502:
+                  // Late resolution after the timeout already answered:
                   // destroy the stream so it cannot leak.
                   opened.destroy();
                   return;
@@ -179,15 +207,38 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
             );
           });
         } catch (err) {
+          // R5: EgressOpenError carries the loopback status (403 policy,
+          // 502 dial, 503 no READY, 504 timeout); anything else is a 502.
+          const status = err instanceof EgressOpenError ? err.httpStatus : 502;
+          const text =
+            status === 403
+              ? "Forbidden"
+              : status === 503
+                ? "Service Unavailable"
+                : status === 504
+                  ? "Gateway Timeout"
+                  : "Bad Gateway";
           log({
             event: "egress.proxy.open_failed",
             host,
             port,
+            status,
             error: err instanceof Error ? err.message : String(err),
           });
-          fail(502, "Bad Gateway");
+          if (!browser.destroyed) fail(status, text);
           return;
         }
+        // R5: the browser socket may have died while the stream opened —
+        // destroy the stream instead of piping into a dead socket.
+        if (browser.destroyed || abort.signal.aborted) {
+          stream.destroy();
+          return;
+        }
+        if (stream.destroyed) {
+          if (!browser.destroyed) fail(502, "Bad Gateway");
+          return;
+        }
+        stream.on("error", () => browser.destroy());
         browser.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (rest.length > 0) stream.write(rest);
         // Explicit half-close propagation both ways + backpressure.
@@ -208,7 +259,6 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
         log({ event: "egress.proxy.open", host, port });
       })();
     });
-    browser.on("error", () => {});
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -223,9 +273,23 @@ export async function serveConnectProxy(opts: ConnectProxyOptions): Promise<Conn
 
   return {
     port,
+    // R5: bounded stop — destroy every tracked browser socket so server.close()
+    // cannot hang on an active CONNECT pipe, and resolve within stopTimeoutMs
+    // even if a close callback never arrives.
     stop: () =>
       new Promise<void>((resolve) => {
-        server.close(() => resolve());
+        let resolved = false;
+        const done = (): void => {
+          if (resolved) return;
+          resolved = true;
+          clearTimeout(fallback);
+          resolve();
+        };
+        const fallback = setTimeout(done, stopTimeoutMs);
+        fallback.unref?.();
+        for (const sock of [...browserSockets]) sock.destroy();
+        browserSockets.clear();
+        server.close(() => done());
       }),
   };
 }

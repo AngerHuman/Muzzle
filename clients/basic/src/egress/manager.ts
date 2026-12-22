@@ -1,42 +1,73 @@
 /**
  * Exclave egress manager: maintains the per-session READY pool of outbound
- * TLS connections to the navigator ingress and serves OPEN requests through
- * the policy dialer.
+ * TLS connections to the navigator ingress and serves CONNECT requests
+ * through the policy dialer.
  *
- * One outbound TLS connection per browser TCP stream, initiated by this
- * (exclave) host — NAT-friendly: nothing inbound is ever required. Each
- * connection authenticates with the Hub grant (per-session token compared
- * timing-safe inside TLS, grant expiry, Hub boot id) AND pins the ingress
- * certificate's SPKI against the grant's accepted-pin list (current+next
- * during rotation; chain validation is deliberately off — the pin list IS
- * the server identity, same pattern as the muzzle-tcp-v2 dialer).
+ * R5 transport: standard HTTP/1.1 over TLS (node:http parsing/serialization
+ * on both sides — no handwritten framing). One outbound TLS connection per
+ * browser TCP stream, initiated by this (exclave) host — NAT-friendly:
+ * nothing inbound is ever required. Each connection authenticates with the
+ * Hub grant (per-session token compared timing-safe inside TLS, grant
+ * expiry, Hub boot id) AND pins the ingress certificate's SPKI against the
+ * grant's accepted-pin list (current+next during rotation; chain validation
+ * is deliberately off — the pin list IS the server identity, same pattern as
+ * the muzzle-tcp-v2 dialer).
+ *
+ * Two phases per connection:
+ * - Phase 1: POST /egress/ready with Connection: Upgrade +
+ *   Upgrade: muzzle-egress-connect and the grant headers, sent over the
+ *   pinned TLS socket via node:http's client (createConnection — see the Bun
+ *   note in navigator/src/egress-ingress.ts: the agent option must be
+ *   OMITTED or Bun ignores the hook). 101 Switching Protocols parks the
+ *   connection in the pool; an error status with X-Muzzle-Error rejects it.
+ * - Phase 2: a standard node:http server attached to the SAME TLSSocket
+ *   parses the navigator's CONNECT <authority>; the policy dialer
+ *   re-checks allowlist/port, resolves ALL A/AAAA answers, denies any
+ *   non-public answer, dials only the validated IPs under ONE shared
+ *   deadline, answers 200 Connection Established (or an error status with
+ *   X-Muzzle-Error) and pipes raw bytes with native TCP backpressure and
+ *   half-close. Coalesced bytes after the 101/CONNECT/200 headers ride in
+ *   node:http's head buffers and are preserved exactly.
  *
  * Pool bookkeeping (a connection is counted in exactly one bucket from dial
  * start to close, so refill can never overshoot):
- * - "pending":   dial in flight or HELLO sent, READY not yet received
- * - "available": READY received, waiting for OPEN
- * - "stream":    claimed by an OPEN (busy piping; not part of the pool)
- * A connection claimed by an OPEN stops being available immediately — its
+ * - "pending":   dial in flight or phase-1 request sent, 101 not yet received
+ * - "available": 101 received, waiting for CONNECT
+ * - "stream":    claimed by a CONNECT (busy piping; not part of the pool)
+ * A connection claimed by a CONNECT stops being available immediately — its
  * replacement is dialed after a small debounce, not when the stream ends.
  *
  * Failure semantics:
  * - network loss (dial failure, dropped connection) → exponential backoff
  *   refill (500ms → cap 5s, with jitter) — bounded reconnect storm;
- * - ERR pool_full → NONfatal: the excess socket is closed and the refill
+ * - 429 pool_full → NONfatal: the excess socket is closed and the refill
  *   backs off (the navigator's READY cap is transient state, not an auth
  *   failure);
- * - any other HELLO ERR answer (auth, wrong_session, grant_expired,
- *   boot_id_mismatch, revoked, bad_hello) or an ingress SPKI pin
- *   mismatch → FATAL: the pool stops without infinite retries. The Hub
- *   issues a fresh grant on the next browser.open.
+ * - any other phase-1 error status (auth, boot_id_mismatch, revoked,
+ *   grant_expired, bad_request) or an ingress SPKI pin mismatch → FATAL:
+ *   the pool stops without infinite retries. The Hub issues a fresh grant
+ *   on the next browser.open.
  *
  * Liveness note (Bun/Node with allowHalfOpen): a peer FIN/RST surfaces as
  * 'end', not 'close' — every loss path listens to both.
  */
-import { X509Certificate } from "node:crypto";
+import { randomUUID, X509Certificate } from "node:crypto";
+import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
-import { EGRESS_PROTOCOL_VERSION, type EgressGrant } from "@muzzle/protocol/egress-policy";
+import {
+  EGRESS_CONNECT_ERROR_STATUS,
+  EGRESS_HEADER_ERROR,
+  EGRESS_HEADER_EXCLAVE_ID,
+  EGRESS_HEADER_GRANT_EXPIRES_AT,
+  EGRESS_HEADER_HUB_BOOT_ID,
+  EGRESS_HEADER_SESSION_ID,
+  EGRESS_READY_PATH,
+  EGRESS_UPGRADE_TOKEN,
+  type EgressGrant,
+  formatConnectAuthority,
+  parseConnectAuthority,
+} from "@muzzle/protocol/egress-policy";
 import { spkiPinOfCertificate } from "@muzzle/protocol/x509";
 import {
   CoerceNumber,
@@ -49,29 +80,37 @@ import {
   Trim,
   Validator,
 } from "@muzzle/validator";
-import { dialTarget, type PolicyDialerOptions, PolicyError } from "./policy-dialer";
-import { LineReader, parseEgressOpen } from "./protocol";
+import { checkHostPort, dialTarget, type PolicyDialerOptions, PolicyError } from "./policy-dialer";
 
 export const DEFAULT_POOL_SIZE = 4;
 export const MIN_POOL_SIZE = 1;
 /**
  * Hard cap on the configured pool size. Aligned with the navigator's
- * MAX_READY_PER_SESSION (8): a larger client pool would hit ERR pool_full on
- * every excess HELLO. pool_full itself is treated as nonfatal (backoff
- * retry) so a transient navigator-side full pool cannot kill live egress.
+ * MAX_READY_PER_SESSION (8): a larger client pool would hit 429 pool_full on
+ * every excess phase-1 request. pool_full itself is treated as nonfatal
+ * (backoff retry) so a transient navigator-side full pool cannot kill live
+ * egress.
  */
 export const MAX_POOL_SIZE = 8;
-/** Target dial timeout (bounds a blackholed address). */
+/** Target dial timeout (bounds a blackholed address; one shared deadline). */
 export const DIAL_TIMEOUT_MS = 10_000;
 /** Default deadline for the first READY after browser.open (fail-closed). */
 export const READY_TIMEOUT_MS = 30_000;
-/** Debounce before refilling a connection claimed by an OPEN. */
+/** Debounce before refilling a connection claimed by a CONNECT. */
 export const REFILL_DEBOUNCE_MS = 50;
 /** Reconnect backoff: 500ms doubling to a 5s cap, plus jitter. */
 export const RECONNECT_BASE_MS = 500;
 export const RECONNECT_CAP_MS = 5_000;
 /** TCP keepalive probe interval for pool connections. */
 export const KEEPALIVE_MS = 30_000;
+/** Phase-1 request deadline (headers + 101 response). */
+export const PHASE1_REQUEST_TIMEOUT_MS = 10_000;
+
+const STATUS_TEXT: Record<number, string> = {
+  400: "Bad Request",
+  403: "Forbidden",
+  502: "Bad Gateway",
+};
 
 /** Fatal dial error: the ingress presented the wrong SPKI pin. */
 class PinMismatchError extends Error {
@@ -95,6 +134,8 @@ export interface EgressManagerOptions {
   log?: (fields: Record<string, unknown>) => void;
   /** Test seam: override the ingress dial (default: pinned TLS connect). */
   dialIngress?: (grant: EgressGrant) => Promise<tls.TLSSocket>;
+  /** R5: called once when the manager stops (TcpApi evicts the manager). */
+  onStop?: (reason: string) => void;
 }
 
 type Counted = "pending" | "available" | "stream" | "none";
@@ -129,8 +170,6 @@ export async function defaultDialIngress(
   });
   sock.setKeepAlive(true, KEEPALIVE_MS);
   await new Promise<void>((resolve, reject) => {
-    // R3: real connect+handshake timeout (DIAL_TIMEOUT_MS was previously
-    // declared but never applied — a blackholed ingress hung pendingCount).
     const timer = setTimeout(() => {
       sock.destroy();
       reject(new Error(`ingress dial timed out after ${timeoutMs}ms`));
@@ -150,7 +189,7 @@ export async function defaultDialIngress(
   let pinOk = false;
   if (certRaw !== undefined && certRaw !== null && certRaw.length > 0) {
     try {
-      // R4: the grant carries an accepted-pin LIST (current+next during
+      // The grant carries an accepted-pin LIST (current+next during
       // rotation); the handshake is accepted when the presented certificate's
       // pin is any entry. Chain validation stays off — the pin list IS the
       // server identity.
@@ -173,6 +212,7 @@ export class EgressManager {
   private readonly dialerOpts: PolicyDialerOptions;
   private readonly log: (fields: Record<string, unknown>) => void;
   private readonly dialIngress: (grant: EgressGrant) => Promise<tls.TLSSocket>;
+  private readonly onStop: ((reason: string) => void) | undefined;
   private stopped = false;
   private availableCount = 0;
   private pendingCount = 0;
@@ -180,8 +220,11 @@ export class EgressManager {
   private everReady = false;
   private readonly conns = new Set<tls.TLSSocket>();
   private readonly targets = new Set<net.Socket>();
+  private readonly connStates = new WeakMap<tls.TLSSocket, ConnState>();
   private readonly readyWaiters = new Set<(ready: boolean) => void>();
   private refillTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Phase-2 CONNECT parser, shared by every pooled connection. */
+  private readonly phase2Server: http.Server;
 
   constructor(opts: EgressManagerOptions) {
     this.grant = opts.grant;
@@ -199,6 +242,21 @@ export class EgressManager {
     this.log = opts.log ?? (() => {});
     this.dialIngress =
       opts.dialIngress ?? ((grant: EgressGrant) => defaultDialIngress(grant, this.dialTimeoutMs));
+    this.onStop = opts.onStop;
+    // Phase-2 parser: attached to each upgraded TLSSocket via
+    // emit('connection'). No header/request timeouts — a parked connection
+    // waits indefinitely for the navigator's CONNECT (TCP keepalive handles
+    // dead peers); the navigator bounds its own claim wait.
+    this.phase2Server = http.createServer();
+    this.phase2Server.headersTimeout = 0;
+    this.phase2Server.requestTimeout = 0;
+    this.phase2Server.on("connect", (req, socket, head) => {
+      this.onConnect(req, socket as tls.TLSSocket, head);
+    });
+    this.phase2Server.on("clientError", (err, socket) => {
+      this.log({ event: "egress.manager.client_error", error: err.message });
+      socket.destroy();
+    });
   }
 
   /** Begin filling the pool. Idempotent. */
@@ -222,7 +280,7 @@ export class EgressManager {
 
   /**
    * Fail-closed open gate: resolves true once the first connection reaches
-   * READY, false on timeout or stop. browserOpen waits on this before
+   * READY (101), false on timeout or stop. browserOpen waits on this before
    * returning {sessionId} to the agent.
    */
   waitReady(timeoutMs: number): Promise<boolean> {
@@ -263,11 +321,13 @@ export class EgressManager {
     this.pendingCount = 0;
     for (const waiter of [...this.readyWaiters]) waiter(false);
     this.readyWaiters.clear();
+    this.phase2Server.close();
     this.log({
       event: "egress.manager.stopped",
       sessionId: this.grant.sessionId,
       reason,
     });
+    this.onStop?.(reason);
   }
 
   // -------------------------------------------------------------------------
@@ -278,7 +338,8 @@ export class EgressManager {
     if (this.stopped) return;
     while (this.availableCount + this.pendingCount < this.poolSize) {
       this.pendingCount += 1;
-      void this.openConnection({ counted: "pending" });
+      const state: ConnState = { counted: "pending" };
+      void this.openConnection(state);
     }
   }
 
@@ -359,9 +420,8 @@ export class EgressManager {
       return;
     }
     this.conns.add(sock);
+    this.connStates.set(sock, state);
 
-    const reader = new LineReader();
-    let phase: "hello" | "ready" | "stream" = "hello";
     let lost = false;
     const onLoss = (): void => {
       if (lost) return;
@@ -376,125 +436,194 @@ export class EgressManager {
         state.counted = "none";
         this.noteFailure();
       }
-      // "stream": the replacement was already dialed at OPEN claim time.
+      // "stream": the replacement was already dialed at CONNECT claim time.
     };
     // allowHalfOpen: a peer FIN/RST surfaces as 'end', not 'close'.
     sock.once("close", onLoss);
     sock.once("end", onLoss);
     sock.once("error", onLoss);
 
-    const hello = {
-      v: EGRESS_PROTOCOL_VERSION,
-      sessionId: this.grant.sessionId,
-      exclaveId: this.grant.exclaveId,
-      token: this.grant.token,
-      grantExpiresAt: this.grant.grantExpiresAt,
-      hubBootId: this.grant.hubBootId,
-    };
-    sock.write(`${JSON.stringify(hello)}\n`);
+    // Phase 1: POST /egress/ready with Upgrade over the pinned TLS socket.
+    // Bun note: createConnection is honored only with NO agent option; the
+    // unique fake host keeps the global agent key unique and the real
+    // ingress authority rides in the explicit Host header.
+    const authority = formatConnectAuthority(this.grant.ingressHost, this.grant.ingressPort);
+    const req = http.request({
+      method: "POST",
+      path: EGRESS_READY_PATH,
+      host: `ready-${randomUUID()}`,
+      port: 1,
+      headers: {
+        Host: authority,
+        Connection: "Upgrade",
+        Upgrade: EGRESS_UPGRADE_TOKEN,
+        Authorization: `Bearer ${this.grant.token}`,
+        [EGRESS_HEADER_SESSION_ID]: this.grant.sessionId,
+        [EGRESS_HEADER_EXCLAVE_ID]: this.grant.exclaveId,
+        [EGRESS_HEADER_HUB_BOOT_ID]: this.grant.hubBootId,
+        [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(this.grant.grantExpiresAt),
+      },
+      createConnection: () => sock,
+    });
+    const phase1Timer = setTimeout(() => {
+      req.destroy(new Error("phase-1 request timed out"));
+    }, PHASE1_REQUEST_TIMEOUT_MS);
+    phase1Timer.unref?.();
 
-    sock.on("data", (chunk: Buffer) => {
-      if (this.stopped || phase === "stream") return; // raw pipe owned by serveStream
-      const lines = reader.push(chunk);
-      if (lines === null) {
+    req.on("upgrade", (res, socket, head) => {
+      clearTimeout(phase1Timer);
+      if (this.stopped) {
         sock.destroy();
         return;
       }
-      for (const line of lines) {
-        if (phase === "hello") {
-          if (line === "READY") {
-            phase = "ready";
-            this.noteReady(state);
-            continue;
-          }
-          if (line.startsWith("ERR ")) {
-            const code = line.slice(4).trim();
-            this.log({
-              event: "egress.manager.hello_rejected",
-              sessionId: this.grant.sessionId,
-              code,
-            });
-            if (code === "pool_full") {
-              // R3: NONFATAL. The navigator's READY pool is full (cap
-              // mismatch or stale navigator-side connections). Drop this
-              // socket — the close handler does the pending-count
-              // bookkeeping and schedules a backoff refill — instead of
-              // stopping live session egress.
-              sock.destroy();
-              return;
-            }
-            // Auth/session/revoke/boot-id/grant errors are fatal: stop the
-            // pool without infinite retries. The Hub mints a fresh grant on
-            // the next browser.open.
-            sock.destroy();
-            this.stop(`hello_${code}`);
-            return;
-          }
-          continue;
-        }
-        // phase === "ready": OPEN from the navigator.
-        if (line.startsWith("OPEN ")) {
-          const open = parseEgressOpen(line.slice(5));
-          if (open === null) {
-            sock.end("ERR bad_open\n");
-            return;
-          }
-          phase = "stream";
-          // This connection is no longer available for the pool; refill now
-          // (debounced), not when the stream ends.
-          if (state.counted === "available") {
-            this.availableCount = Math.max(0, this.availableCount - 1);
-            state.counted = "stream";
-          }
-          this.scheduleRefill(REFILL_DEBOUNCE_MS);
-          void this.serveStream(sock, reader, open.host, open.port);
-          return;
-        }
-      }
+      // 101 Switching Protocols: park in the pool and attach the phase-2
+      // CONNECT parser to the SAME TLSSocket. Coalesced bytes after the 101
+      // headers (head) are pushed back before the parser attaches.
+      if (head.length > 0) sock.unshift(head);
+      this.noteReady(state);
+      this.phase2Server.emit("connection", sock);
+      this.log({
+        event: "egress.conn.ready",
+        sessionId: this.grant.sessionId,
+        pool: this.availableCount,
+      });
     });
+    req.on("response", (res) => {
+      clearTimeout(phase1Timer);
+      const status = res.statusCode ?? 0;
+      const codeHeader = res.headers[EGRESS_HEADER_ERROR];
+      const code = typeof codeHeader === "string" ? codeHeader : `http_${status}`;
+      this.log({
+        event: "egress.manager.ready_rejected",
+        sessionId: this.grant.sessionId,
+        code,
+        status,
+      });
+      res.resume();
+      sock.destroy();
+      if (status === 429 || code === "pool_full") {
+        // NONFATAL: the navigator's READY pool is full (cap mismatch or
+        // stale navigator-side connections). The close handler does the
+        // pending-count bookkeeping and schedules a backoff refill.
+        return;
+      }
+      // Auth/session/revoke/boot-id/grant errors are fatal: stop the pool
+      // without infinite retries. The Hub mints a fresh grant on the next
+      // browser.open.
+      this.stop(`ready_${code}`);
+    });
+    req.on("error", (err) => {
+      clearTimeout(phase1Timer);
+      if (this.stopped) return;
+      this.log({
+        event: "egress.manager.phase1_failed",
+        sessionId: this.grant.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      sock.destroy();
+      // onLoss (close) does the pending-count bookkeeping + backoff refill.
+    });
+    req.end();
   }
 
-  /** Serve one OPEN: policy dial, OK/ERR, then raw pipe with half-close. */
-  private async serveStream(
+  // -------------------------------------------------------------------------
+  // Phase 2: CONNECT serving
+  // -------------------------------------------------------------------------
+
+  private onConnect(req: http.IncomingMessage, sock: tls.TLSSocket, head: Buffer): void {
+    const state = this.connStates.get(sock);
+    if (state === undefined || this.stopped) {
+      sock.destroy();
+      return;
+    }
+    // Pause immediately: no byte may flow to the target before the policy
+    // dial completes; head (coalesced after the CONNECT headers) is flushed
+    // exactly once the pipe is attached.
+    sock.pause();
+    const parsed = parseConnectAuthority(req.url ?? "");
+    if (parsed === null) {
+      this.log({
+        event: "egress.manager.bad_authority",
+        sessionId: this.grant.sessionId,
+      });
+      this.rejectConnect(sock, "bad_authority");
+      return;
+    }
+    // This connection is no longer available for the pool; refill now
+    // (debounced), not when the stream ends.
+    if (state.counted === "available") {
+      this.availableCount = Math.max(0, this.availableCount - 1);
+      state.counted = "stream";
+    }
+    this.scheduleRefill(REFILL_DEBOUNCE_MS);
+    void this.serveConnect(sock, head, parsed.host, parsed.port);
+  }
+
+  /** Write a standard error status with X-Muzzle-Error, then end+destroy. */
+  private rejectConnect(
     sock: tls.TLSSocket,
-    reader: LineReader,
+    code: "bad_authority" | "policy_denied" | "dial_failed",
+  ): void {
+    const status = EGRESS_CONNECT_ERROR_STATUS[code];
+    sock.end(
+      `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Error"}\r\n` +
+        `${EGRESS_HEADER_ERROR}: ${code}\r\n` +
+        "Connection: close\r\nContent-Length: 0\r\n\r\n",
+      () => sock.destroy(),
+    );
+    const fallback = setTimeout(() => sock.destroy(), 500);
+    fallback.unref?.();
+  }
+
+  /** Serve one CONNECT: policy dial, 200/error status, then raw pipe. */
+  private async serveConnect(
+    sock: tls.TLSSocket,
+    head: Buffer,
     host: string,
     port: number,
   ): Promise<void> {
     let target: net.Socket;
     try {
+      // Check-only gate first so a denied host never reaches DNS.
+      checkHostPort(this.dialerOpts, host, port);
       target = await dialTarget(this.dialerOpts, host, port);
     } catch (err) {
-      const code = err instanceof PolicyError ? err.code : "dial_failed";
+      const policyCode = err instanceof PolicyError ? err.code : "dial_failed";
       this.log({
-        event: "egress.manager.open_denied",
+        event: "egress.manager.connect_denied",
         sessionId: this.grant.sessionId,
         host,
         port,
-        code,
+        code: policyCode,
       });
-      sock.end(`ERR ${code}\n`);
+      const wireCode =
+        err instanceof PolicyError &&
+        (policyCode === "not_allowed" || policyCode === "bad_port" || policyCode === "dns_denied")
+          ? "policy_denied"
+          : "dial_failed";
+      this.rejectConnect(sock, wireCode);
       return;
     }
     this.targets.add(target);
     target.once("close", () => this.targets.delete(target));
-    // A dial that completes after stop() must not resurrect a stream.
-    if (this.stopped) {
+    // A dial that completes after stop() or after the navigator closed the
+    // tunnel socket during a slow dial must not leak the target socket.
+    if (this.stopped || sock.destroyed) {
       target.destroy();
       sock.destroy();
       return;
     }
     this.log({
-      event: "egress.manager.open",
+      event: "egress.manager.connect",
       sessionId: this.grant.sessionId,
       host,
       port,
       remote: `${target.remoteAddress ?? "?"}:${target.remotePort ?? "?"}`,
     });
-    sock.write("OK\n");
-    // Data-phase bytes that arrived with the OPEN line are still in reader.
-    const rest = reader.pending;
-    if (rest.length > 0) target.write(rest);
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    // Coalesced bytes that arrived with the CONNECT headers go to the
+    // target exactly once, before the pipe attaches.
+    if (head.length > 0) target.write(head);
 
     // Raw pipe with explicit half-close propagation and backpressure.
     sock.on("data", (c: Buffer) => {
@@ -543,10 +672,13 @@ class ReadyTimeoutEnvDto extends Validator {
 }
 
 class AllowPrivateEnvDto extends Validator {
+  // TC39 decorators apply bottom-up: @IsString (bottom) runs first, then
+  // @Trim, then @IsBlankAsAbsent, then @IsIn — the same order as the numeric
+  // DTOs above. (R5 fix: @IsString was previously above the transforms.)
   @IsIn(["0", "1"])
-  @IsString()
   @IsBlankAsAbsent()
   @Trim()
+  @IsString()
   value?: string;
 }
 

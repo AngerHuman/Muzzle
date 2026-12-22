@@ -163,16 +163,25 @@ The navigator serves a dedicated TLS listener — the **egress ingress**
 `NAVIGATOR_EGRESS_TLS_KEY`/`_CERT` falling back to the control-channel
 key/cert). The **exclave host dials OUT** to this port, one TLS connection per
 browser TCP stream, and parks them in a per-session READY pool
-(`src/egress-ingress.ts`). Each connection presents a HELLO carrying the
-session id, exclave id, the per-session 256-bit token (compared
-timing-safe), the grant expiry and the Hub boot id; a valid HELLO is answered
-`READY`. The per-session loopback CONNECT proxy (`src/connect-proxy.ts`,
-random Basic credentials generated at openSession, 407 without them) claims one
-READY connection per browser stream, sends `OPEN {host,port}`, and pipes raw
-bytes once the exclave answers `OK` — native TCP backpressure and half-close,
-no custom framing on the data path. A stale READY socket (NAT-killed) is
-retried on the next READY connection up to 2 attempts within the open timeout,
-then the proxy answers 502.
+(`src/egress-ingress.ts`). The wire is **standard HTTP/1.1 over TLS**
+(R5 — node:http parsing/serialization on both sides, no custom framing):
+phase 1 is an HTTP `POST /egress/ready` with `Connection: Upgrade` +
+`Upgrade: muzzle-egress-connect` and the grant headers (`Authorization:
+Bearer <token>` compared timing-safe, `X-Muzzle-Session-Id`,
+`X-Muzzle-Exclave-Id`, `X-Muzzle-Hub-Boot-Id`, `X-Muzzle-Grant-Expires-At`);
+a valid request is answered `101 Switching Protocols` and the socket is
+parked, an invalid one gets a standard error status with `X-Muzzle-Error`
+(400/401/409/410/429). The per-session loopback CONNECT proxy
+(`src/connect-proxy.ts`, random Basic credentials generated at openSession,
+407 without them) claims one READY connection per browser stream and sends a
+standard HTTP `CONNECT <authority>` over it; the exclave answers
+`200 Connection Established` (or an error status) and raw bytes pipe with
+native TCP backpressure and half-close — coalesced bytes after the headers
+ride in node:http's head buffers and are preserved exactly. A stale READY
+socket (NAT-killed) is retried on the next READY connection up to 2 attempts
+within the open timeout, then the proxy answers the mapped status
+(503/504/502/403). See `docs/design/navigator-egress-transport.md` (R5
+amendment) for the full wire and the Bun 1.4.5 API facts.
 
 `docker-entrypoint.sh` applies a **fail-closed egress lockdown** before
 exec'ing the navigator: the OUTPUT chain default-drops everything
@@ -235,9 +244,9 @@ capabilities and cannot read the key material or the supervisor env.
   per-context one, so a session's egress path and identity are fixed for its
   lifetime. `geoip` is explicitly `false` — auto-geoip would CONNECT to ip-echo
   services through the proxy and fail on the egress allowlist.
-- **The egress token never appears in logs**: HELLO rejections log event names
-  and error codes only; the per-session token is compared timing-safe inside
-  the TLS tunnel and is never written to stdout.
+- **The egress token never appears in logs**: phase-1 rejections log event
+  names and error codes only; the per-session token is compared timing-safe
+  inside the TLS tunnel and is never written to stdout.
 - **The exclave pins the ingress SPKI**: the grant carries a LIST of accepted
   RFC 7469 SPKI pins (`ingressSpkiPins`) of the ingress certificate; the
   exclave verifies the presented certificate's pin is in the list after the

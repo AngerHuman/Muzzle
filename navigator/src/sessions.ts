@@ -179,6 +179,13 @@ interface Session {
   page: Page;
   /** The per-session loopback CONNECT proxy (stopped at closeSession). */
   proxy: ConnectProxyHandle;
+  /** R5: Hub boot id of the grant — stale-boot sessions are revoked en masse. */
+  hubBootId: string;
+  /**
+   * R5: grantExpiresAt is the session lifetime bound (no renewal). At expiry
+   * the navigator session is closed (ingress revoke + browser teardown).
+   */
+  grantExpiryTimer: ReturnType<typeof setTimeout> | null;
   /**
    * R4: serialized operation chain. Every page operation (navigate,
    * snapshot, act, fill_secret, screenshot) runs under this lock so ops
@@ -248,6 +255,10 @@ function withSessionLock<T>(session: Session, fn: () => Promise<T>): Promise<T> 
  * bounded so a wedged component cannot hang shutdown.
  */
 async function teardownSession(session: Session, sessionId: string, reason: string): Promise<void> {
+  if (session.grantExpiryTimer !== null) {
+    clearTimeout(session.grantExpiryTimer);
+    session.grantExpiryTimer = null;
+  }
   egressIngress?.revokeSession(sessionId, reason);
   await withTimeout(
     session.proxy.stop(),
@@ -357,7 +368,7 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         password: proxyPassword,
         allowlist: input.allowlist,
         allowedPorts: input.allowedPorts,
-        openStream: (host, port) => ingress.openStream(input.sessionId, host, port),
+        openStream: (host, port, signal) => ingress.openStream(input.sessionId, host, port, signal),
         openTimeoutMs: OPEN_TIMEOUT_MS,
         // Tag every proxy log line with the session id (never credentials).
         log: (fields) => logLine({ ...fields, sessionId: input.sessionId }),
@@ -440,11 +451,25 @@ export async function openSession(input: OpenSessionInput): Promise<void> {
         await browser.close().catch(() => {});
         throw new NavigatorError("session cancelled during open");
       }
+      // R5: grantExpiresAt bounds the session lifetime (no renewal). At
+      // expiry the navigator session closes itself — ingress revoke first
+      // (READY pool + active streams die), then proxy/context/browser.
+      const grantTtlMs = input.grantExpiresAt - Date.now();
+      const grantExpiryTimer =
+        grantTtlMs > 0
+          ? setTimeout(() => {
+              logLine({ event: "session.grant_expired", sessionId: input.sessionId });
+              void closeSession(input.sessionId).catch(() => {});
+            }, grantTtlMs)
+          : null;
+      grantExpiryTimer?.unref?.();
       sessions.set(input.sessionId, {
         browser,
         context,
         page,
         proxy: proxy as ConnectProxyHandle,
+        hubBootId: input.hubBootId,
+        grantExpiryTimer,
         lock: Promise.resolve(),
         closed: false,
       });
@@ -1229,4 +1254,21 @@ export async function killAll(): Promise<void> {
   // NavigatorError("session cancelled during open") after tearing down;
   // allSettled absorbs those rejections.
   await Promise.allSettled([...inFlightOpens.values()].map((f) => f.promise));
+}
+
+/**
+ * R5: close every registered session whose grant hubBootId differs from the
+ * given one (Hub startup after a restart mints a new boot id; old grants are
+ * invalid). Returns the number of sessions closed. The ingress side is
+ * handled by EgressIngress.revokeStaleSessions (wired in the control API).
+ */
+export async function revokeStaleHubSessions(hubBootId: string): Promise<number> {
+  let closed = 0;
+  for (const [sessionId, session] of [...sessions]) {
+    if (session.hubBootId !== hubBootId) {
+      await closeSession(sessionId).catch(() => {});
+      closed += 1;
+    }
+  }
+  return closed;
 }

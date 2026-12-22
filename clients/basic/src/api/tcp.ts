@@ -140,6 +140,12 @@ export class TcpApi extends Api implements UpdateTransport {
           grant,
           poolSize: this.egressPoolSize,
           allowPrivateTargets: this.egressAllowPrivateTargets,
+          // R5: a manager that stops itself (fatal phase-1 rejection, pin
+          // mismatch) evicts itself from the registry so a later
+          // browserClose/browserOpen cannot act on a dead manager.
+          onStop: () => {
+            this.egressManagers.delete(grant.sessionId);
+          },
         }));
 
     session.onMessage((answer) => this.handleOpAnswer(answer));
@@ -234,6 +240,9 @@ export class TcpApi extends Api implements UpdateTransport {
     // tool results, audit rows or logs. Start the egress tunnel and wait for
     // the first READY before answering: browser.open is fail-closed, the
     // agent never gets a sessionId whose egress path is not up.
+    // R5: a duplicate sessionId (Hub re-issue) stops the prior manager first
+    // so two pools never serve one session id.
+    this.stopEgress(sessionId, "duplicate_session");
     const manager = this.createEgressManager(grant);
     this.egressManagers.set(sessionId, manager);
     manager.start();
@@ -306,15 +315,19 @@ export class TcpApi extends Api implements UpdateTransport {
   }
 
   async browserClose(sessionId: string): Promise<BrowserCloseResult> {
-    const result = await this.request(
-      "browser.close",
-      { sessionId },
-      { timeoutMs: BROWSER_OP_TIMEOUT_MS },
-    );
-    const parsed = readBrowserCloseResult(result);
-    // The Hub revoked the navigator session; the local tunnel dies with it.
-    this.stopEgress(sessionId, "browser.close");
-    return parsed;
+    // R5: the local tunnel stops in a finally — a failed Hub close (network
+    // loss, timeout) must not leak the egress manager and its pool.
+    try {
+      const result = await this.request(
+        "browser.close",
+        { sessionId },
+        { timeoutMs: BROWSER_OP_TIMEOUT_MS },
+      );
+      return readBrowserCloseResult(result);
+    } finally {
+      // The Hub revoked the navigator session; the local tunnel dies with it.
+      this.stopEgress(sessionId, "browser.close");
+    }
   }
 
   /** Stop one session's egress tunnel (idempotent). */

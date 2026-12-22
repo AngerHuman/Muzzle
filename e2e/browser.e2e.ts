@@ -9,9 +9,10 @@
  * through a full browser login flow over the PER-STREAM TLS egress path:
  *
  *   Camoucat (navigator) --CONNECT--> navigator loopback proxy
- *     --OPEN over the READY pool--> navigator egress ingress :9444
- *     <--outbound TLS (SPKI-pinned)--> exclave agent (real EgressManager)
- *     --policy dialer--> target :443   (target sees ONLY the exclave IP)
+ *     --HTTP CONNECT over the READY pool--> navigator egress ingress :9444
+ *     <--outbound TLS (SPKI-pinned, HTTP upgrade + CONNECT)--> exclave agent
+ *     (real EgressManager) --policy dialer--> target :443
+ *     (target sees ONLY the exclave IP)
  *
  * The host-side driver receives the grant inside the internal browser.open
  * op result and hands it to the exclave agent container via the shared state
@@ -281,7 +282,7 @@ test("op: browser.navigate to https://login.poc.test/ (through the tunnel)", asy
 
 test("egress: the exclave agent dialed the target through the policy dialer", () => {
   const logs = compose("logs", "--no-color", "exclave");
-  expect(logs).toContain('"event":"egress.manager.open"');
+  expect(logs).toContain('"event":"egress.manager.connect"');
   expect(logs).toContain('"host":"login.poc.test"');
 });
 
@@ -393,13 +394,14 @@ test("policy: redirect to a disallowed host blocked at the proxy", async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Ingress auth negative (bad token HELLO)
+// Ingress auth negative (bad token phase-1 request)
 // ---------------------------------------------------------------------------
 
-test("auth: a HELLO with a wrong token is rejected at the ingress (ERR auth)", async () => {
+test("auth: a phase-1 ready request with a wrong token is rejected (401 auth)", async () => {
   // Run inside the exclave agent container (it has network reach to the
-  // ingress on egress_net): dial navigator:9444, present a HELLO for the
-  // live session with a WRONG token, and print the answer line.
+  // ingress on egress_net): dial navigator:9444 over TLS, send the standard
+  // HTTP POST /egress/ready upgrade request for the live session with a
+  // WRONG token, and print the status line + X-Muzzle-Error header.
   const script = `
     const tls = await import("node:tls");
     const sock = tls.connect({ host: "navigator", port: 9444, rejectUnauthorized: false });
@@ -408,23 +410,30 @@ test("auth: a HELLO with a wrong token is rejected at the ingress (ERR auth)", a
       let buf = Buffer.alloc(0);
       sock.on("data", (c) => {
         buf = Buffer.concat([buf, c]);
-        const i = buf.indexOf(0x0a);
+        const i = buf.indexOf("\\r\\n\\r\\n");
         if (i !== -1) r(buf.subarray(0, i).toString());
       });
+      sock.on("close", () => r(buf.toString()));
+      sock.on("error", () => r(buf.toString()));
     });
-    sock.write(JSON.stringify({
-      v: 1,
-      sessionId: ${JSON.stringify(ctx.sessionId)},
-      exclaveId: ${JSON.stringify(ctx.exclaveId)},
-      token: "0".repeat(64),
-      grantExpiresAt: Date.now() + 60000,
-      hubBootId: "123e4567-e89b-42d3-a456-426614174000",
-    }) + "\\n");
+    sock.write(
+      "POST /egress/ready HTTP/1.1\\r\\n" +
+      "Host: navigator:9444\\r\\n" +
+      "Connection: Upgrade\\r\\n" +
+      "Upgrade: muzzle-egress-connect\\r\\n" +
+      "Authorization: Bearer " + "0".repeat(64) + "\\r\\n" +
+      "X-Muzzle-Session-Id: ${ctx.sessionId}\\r\\n" +
+      "X-Muzzle-Exclave-Id: ${ctx.exclaveId}\\r\\n" +
+      "X-Muzzle-Hub-Boot-Id: 123e4567-e89b-42d3-a456-426614174000\\r\\n" +
+      "X-Muzzle-Grant-Expires-At: " + (Date.now() + 60000) + "\\r\\n" +
+      "\\r\\n",
+    );
     console.log(await answer);
     sock.destroy();
   `;
   const out = composeExec("exclave", "bun", "-e", script);
-  expect(out.trim()).toBe("ERR auth");
+  expect(out).toContain("401");
+  expect(out).toContain("x-muzzle-error: auth");
 });
 
 // ---------------------------------------------------------------------------
@@ -871,7 +880,7 @@ test("lifecycle: a new context has no session cookie (private page not logged in
 });
 
 // ---------------------------------------------------------------------------
-// Navigator restart: sessions terminate, the tunnel dies with wrong_session
+// Navigator restart: sessions terminate, the tunnel dies with 401 auth
 // ---------------------------------------------------------------------------
 
 test("op: browser.open (crash-test session)", async () => {
@@ -889,8 +898,9 @@ test("lifecycle: navigator restart marks sessions terminated and kills the tunne
 
   // While the navigator is down the agent's pool connections are dead and
   // every redial is refused: dial_failed + bounded backoff (NOT fatal — the
-  // manager keeps trying). hello_rejected can only happen once the navigator
-  // is back up and answers the re-HELLO, so that wait must come after start.
+  // manager keeps trying). ready_rejected can only happen once the navigator
+  // is back up and answers the phase-1 request, so that wait must come after
+  // start.
   await waitFor(
     async () =>
       compose("logs", "--no-color", "exclave").includes('"event":"egress.manager.dial_failed"'),
@@ -898,14 +908,14 @@ test("lifecycle: navigator restart marks sessions terminated and kills the tunne
     "agent dial_failed while navigator is down",
   );
 
-  // Restart: the in-memory registry is empty, so the re-HELLOs are answered
-  // ERR wrong_session and the manager stops without retry storms.
+  // Restart: the in-memory registry is empty, so the phase-1 requests are
+  // answered 401 auth and the manager stops without retry storms.
   compose("start", "navigator");
   await waitFor(
     async () =>
-      compose("logs", "--no-color", "exclave").includes('"event":"egress.manager.hello_rejected"'),
+      compose("logs", "--no-color", "exclave").includes('"event":"egress.manager.ready_rejected"'),
     90_000,
-    "agent hello_rejected after navigator restart",
+    "agent ready_rejected after navigator restart",
   );
   await waitForTunnelDown(ctx.session3, 60_000);
 

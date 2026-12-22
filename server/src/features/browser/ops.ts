@@ -240,6 +240,12 @@ function requireSession(
   if (!session) {
     return { ok: false, outcome: sendErr(conn, opId, "session_not_found") };
   }
+  // R5: grantExpiresAt is the session lifetime bound — an expired grant
+  // terminates the session on first touch (the idle sweep also catches it).
+  if (session.grantExpiresAt <= Date.now()) {
+    void service.close(sessionId, "grant_expired").catch(() => {});
+    return { ok: false, outcome: sendErr(conn, opId, "session_terminated") };
+  }
   if (session.status !== "active") {
     return { ok: false, outcome: sendErr(conn, opId, "session_terminated") };
   }

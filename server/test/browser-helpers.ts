@@ -76,6 +76,10 @@ export async function startFakeNavigator(token: string): Promise<FakeNavigator> 
         if (state.failHealth) return Response.json({ error: "down" }, { status: 500 });
         return Response.json({ ok: true, sessions: sessions.size, version: "fake-0.1" });
       }
+      if (url.pathname === "/admin/revoke-stale" && req.method === "POST") {
+        // R5: Hub-startup stale-session revoke — record and answer success.
+        return Response.json({ ok: true, revoked: 0 });
+      }
       if (url.pathname === "/sessions" && req.method === "POST") {
         const b = body as Record<string, unknown>;
         openBodies.push(b);

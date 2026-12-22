@@ -1,7 +1,10 @@
 # ADR: Navigator egress transport — per-stream TLS + READY pool
 
 Ticket `bafyreicqrp6tnzmgo5danex6vmjb5f6grezoq4ahphk6qdunayf7p7ft54` — branch
-`navigator`. Status: **adopted and implemented** (this change). Full spike
+`navigator`. Status: **adopted and implemented** (this change), **amended by
+R5** (HTTP CONNECT over TLS — see the amendment section below; the per-stream
+TLS + READY pool architecture is kept, the custom NDJSON wire is replaced).
+Full spike
 report with raw measurements lives in the `navigator-egress-transport-spike`
 worktree (`docs/design/navigator-egress-transport-spike.md` +
 `spikes/egress-transport/`); this ADR is the condensed decision record. The
@@ -36,7 +39,8 @@ Fixed requirements (unchanged by the transport choice):
 
 **Candidate 1 — per-stream TLS + READY pool.** The exclave host dials the
 navigator ingress outbound over TLS, one connection per browser stream, plus a
-small pool of pre-authenticated idle "READY" connections. Wire:
+small pool of pre-authenticated idle "READY" connections. Wire (original R3/R4
+form, replaced by the R5 amendment below):
 
 ```
 HELLO{v, sessionId, exclaveId, token, grantExpiresAt, hubBootId} → READY | ERR <code>
@@ -87,6 +91,98 @@ for restrictive NATs or high-RTT links. Candidates 3 and 4 are rejected: 3 is
 the most custom code of the four with the worst throughput and Bun-version-
 sensitive workarounds; 4 is blocked on Bun 1.4.5 with evidence (`node:http2`
 on an external `TLSSocket` silently drops payloads and breaks flow control).
+
+## Amendment R5 — HTTP CONNECT over TLS (wire replacement)
+
+The per-stream TLS + READY pool architecture is **kept**; the custom NDJSON
+`HELLO/READY/OPEN/OK` framing and the duplicated `LineReader` /
+control-to-raw transition are **replaced** with standard HTTP/1.1 over TLS,
+parsed and serialized by Bun 1.4.5's built-in `node:http` on both sides. No
+sshd, no Hub data path, no old mux/connector restoration, no new runtime
+dependencies.
+
+### Wire (two phases per per-stream TLS connection; exclave is always the TCP/TLS client)
+
+```
+Phase 1 (exclave -> navigator):
+  POST /egress/ready HTTP/1.1
+  Connection: Upgrade / Upgrade: muzzle-egress-connect
+  Authorization: Bearer <token>
+  X-Muzzle-Session-Id / X-Muzzle-Exclave-Id / X-Muzzle-Hub-Boot-Id /
+  X-Muzzle-Grant-Expires-At
+  -> 101 Switching Protocols (parked in the session READY pool)
+     | error status + X-Muzzle-Error + Connection: close
+       400 bad_request | 401 auth (unknown session AND bad token collapsed)
+       409 boot_id_mismatch | 410 revoked / grant_expired | 429 pool_full
+
+Phase 2 (navigator -> exclave, over the claimed parked socket):
+  CONNECT <authority> HTTP/1.1  (Host: <authority>; IPv6 bracketed)
+  -> HTTP/1.1 200 Connection Established  -> raw pipe both ways
+     | error status + X-Muzzle-Error: 400 bad_authority | 403 policy_denied
+       | 502 dial_failed
+```
+
+Coalesced bytes after the 101/CONNECT/200 headers ride in node:http's `head`
+buffers and are preserved exactly (unshift/write before resume) — the raw
+payload is never parsed line-wise. Verified with newline-containing payloads
+in both directions.
+
+### Bun 1.4.5 API facts (spike-verified; load-bearing)
+
+- `http.request` honors `createConnection` **only when the `agent` option is
+  omitted** — with `agent: false` or a custom Agent Bun dials its own socket
+  and ignores the hook. Every wire request therefore passes a unique fake
+  `host` (unique global-agent key, so a parked socket can never be reused by
+  another request) and sets the real authority in the explicit `Host` header.
+- `http.Server.emit('connection', sock)` attaches the standard parser to an
+  existing socket (plain or TLS-wrapped); `upgrade`/`connect` events deliver
+  `(req, socket, head)`.
+- `new tls.TLSSocket(rawSock, {isServer: true, secureContext, allowHalfOpen:
+  true})` wraps an accepted raw socket as the TLS server; the `secure` event
+  then feeds `phase1Server.emit('connection', tlsSock)`. `allowHalfOpen`
+  passes through (half-close propagation verified) but is missing from Bun's
+  `TLSSocketOptions` type — cast the options object.
+- Bun **ignores `server.headersTimeout`** (slowloris stays open) — the
+  phase-1 header deadline is an explicit per-connection timer.
+  `maxHeaderSize` **is** honored via `http.createServer({maxHeaderSize})`.
+- With `allowHalfOpen`, a peer FIN/RST surfaces as `end`, not `close`.
+
+### Hardening added with the amendment
+
+- Pre-TLS raw connection cap + explicit TLS handshake timeout; post-handshake
+  pre-auth cap; single terminal-reject helper (end + destroy with a 500 ms
+  fallback, never a bare `end` under allowHalfOpen); phase-1 rejects body
+  framing (Content-Length/Transfer-Encoding), wrong method/path/upgrade;
+  idle timer for parked READY sockets; error handlers on every socket.
+- `grantExpiresAt` is the session lifetime bound on **both** sides (no
+  renewal): per-session expiry timers revoke pool + active streams
+  (navigator) and close the Hub session (reason `grant_expired`);
+  `openStream` refuses expired claims even before the timer fires; Hub
+  `requireSession`/idle-sweep mark expired sessions terminated.
+- Hub startup calls `POST /admin/revoke-stale` with its fresh `hubBootId`;
+  the navigator closes browser sessions + ingress registrations under older
+  boot ids (and `registerSession` also revokes older-boot sessions it
+  observes). **Accepted partition limitation**: if the Hub is unreachable,
+  remaining session lifetime is bounded by `grantExpiresAt`.
+- Loopback CONNECT proxy: tracks browser sockets, bounded `stop()` (no
+  deadlock on active pipes), per-CONNECT AbortSignal cancelling in-flight
+  claims, `EgressOpenError(code, httpStatus)` mapped to the browser-facing
+  status (403/502/503/504), error handlers everywhere.
+- Control API `idleTimeout: 255` (Bun max) so long ops are not killed by the
+  10 s default.
+- IPv6 policy is now a global-unicast **allowlist** (2000::/3 minus
+  special-use ranges — blocks ::ffff:0:0/96, NAT64, unallocated space);
+  IPv4 octets validated strictly (no leading zeros/signs/coercions).
+- Policy dialer: ONE shared deadline across all resolved IPs (no per-IP
+  timeout compounding).
+
+### Deleted with the amendment
+
+- `navigator/src/egress-protocol.ts` (+ test) — HELLO DTO + LineReader.
+- `clients/basic/src/egress/protocol.ts` (+ test) — OPEN DTO + LineReader.
+- Shared constants moved to `packages/protocol/src/egress-policy.ts`
+  (upgrade token, paths, header names, error-code/status maps,
+  `parseConnectAuthority`/`formatConnectAuthority`, `EgressOpenError`).
 
 ## What was deleted (the discarded variant)
 

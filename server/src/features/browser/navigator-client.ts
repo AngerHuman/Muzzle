@@ -201,4 +201,14 @@ export class NavigatorClient {
   closeSession(sessionId: string): Promise<{ ok: boolean }> {
     return this.call("POST", `/sessions/${encodeURIComponent(sessionId)}/close`, {});
   }
+
+  /**
+   * R5: Hub-startup stale-session revoke. Called once after this Hub process
+   * mints its hubBootId; the navigator closes every session registered under
+   * an older boot id (browser sessions + ingress registrations). Best-effort
+   * by the caller — a navigator restart wipes its own registry anyway.
+   */
+  revokeStale(hubBootId: string): Promise<{ ok: boolean; revoked: number }> {
+    return this.call("POST", "/admin/revoke-stale", { hubBootId });
+  }
 }

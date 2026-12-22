@@ -19,6 +19,7 @@ import {
   configureBrowserLaunch,
   killAll,
   logLine,
+  revokeStaleHubSessions,
   setEgressIngress,
 } from "./sessions";
 
@@ -169,6 +170,11 @@ if (tlsKeyPath === undefined && tlsCertPath === undefined && !allowInsecure) {
   process.exit(1);
 }
 
+// R5: late-bound ingress reference — the control API starts before the
+// ingress is constructed, but onRevokeStale only runs on requests (after
+// startup completes), so the closure sees the assigned ingress.
+let ingressRef: EgressIngress | null = null;
+
 function startOrExit(
   portNumber: number,
   controlToken: string,
@@ -183,6 +189,13 @@ function startOrExit(
       hostname: host,
       ...(keyPath !== undefined ? { tlsKeyPath: keyPath } : {}),
       ...(certPath !== undefined ? { tlsCertPath: certPath } : {}),
+      // R5: Hub-startup stale-session revoke — browser sessions plus ingress
+      // registrations whose grant hubBootId differs from the Hub's current one.
+      onRevokeStale: async (hubBootId: string) => {
+        const sessionsClosed = await revokeStaleHubSessions(hubBootId);
+        const ingressRevoked = ingressRef?.revokeStaleSessions(hubBootId) ?? 0;
+        return sessionsClosed + ingressRevoked;
+      },
     });
   } catch {
     logLine({ event: "navigator.start.failed", error: "control api bind failed" });
@@ -217,6 +230,7 @@ const ingress = new EgressIngress({
   tlsCertPath: ingressCertPath,
   log: logLine,
 });
+ingressRef = ingress;
 
 let boundIngressPort: number;
 try {

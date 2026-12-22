@@ -77,6 +77,9 @@ export function checkHostPort(opts: PolicyDialerOptions, host: string, port: num
  * Full gate + dial: re-check allowlist/port, resolve ALL A/AAAA answers
  * fresh, deny when any answer is non-public/special (DNS rebinding / SSRF),
  * then dial only the validated IPs. Returns the connected socket.
+ *
+ * R5: ONE shared deadline across all candidate IPs — the per-IP timeout no
+ * longer compounds (N answers can no longer multiply the dial budget).
  */
 export async function dialTarget(
   opts: PolicyDialerOptions,
@@ -85,13 +88,14 @@ export async function dialTarget(
 ): Promise<net.Socket> {
   checkHostPort(opts, host, port);
   const allowPrivate = opts.allowPrivateTargets === true;
+  const deadline = Date.now() + (opts.dialTimeoutMs ?? 10_000);
 
   // IP literal: validate directly, no DNS involved.
   if (net.isIP(host) !== 0) {
     if (!allowPrivate && !isPublicIp(host)) {
       throw new PolicyError("dns_denied", `host ${host} is not a public IP`);
     }
-    return dialIp(opts, host, port);
+    return dialIp(host, port, deadline);
   }
 
   const resolveAll = opts.resolveAll ?? defaultResolveAll;
@@ -120,11 +124,15 @@ export async function dialTarget(
   // each validated address in order — a dual-stack host whose first answer
   // (e.g. an unreachable IPv6) fails over to the next validated address
   // instead of denying the whole dial. Every answer was validated above, so
-  // the fallback cannot widen the target set.
+  // the fallback cannot widen the target set. R5: all attempts share the
+  // one deadline computed above.
   let lastError: PolicyError | null = null;
   for (const address of answers) {
+    if (deadline - Date.now() <= 0) {
+      throw new PolicyError("dial_failed", `dial ${host}:${port} exceeded the shared deadline`);
+    }
     try {
-      return await dialIp(opts, address, port);
+      return await dialIp(address, port, deadline);
     } catch (err) {
       lastError =
         err instanceof PolicyError
@@ -135,14 +143,14 @@ export async function dialTarget(
   throw lastError ?? new PolicyError("dial_failed", `dial ${host}:${port} failed`);
 }
 
-function dialIp(opts: PolicyDialerOptions, ip: string, port: number): Promise<net.Socket> {
-  const timeoutMs = opts.dialTimeoutMs ?? 10_000;
+function dialIp(ip: string, port: number, deadline: number): Promise<net.Socket> {
+  const remaining = Math.max(1, deadline - Date.now());
   return new Promise((resolve, reject) => {
     const sock = net.connect({ host: ip, port, allowHalfOpen: true });
     const timer = setTimeout(() => {
       sock.destroy();
       reject(new PolicyError("dial_failed", `dial ${ip}:${port} timed out`));
-    }, timeoutMs);
+    }, remaining);
     sock.once("connect", () => {
       clearTimeout(timer);
       resolve(sock);

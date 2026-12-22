@@ -20,6 +20,9 @@
  * verbatim because its P0-5/R4 range coverage is the security property.
  */
 
+/** Strict IPv4 octet: no leading zeros, signs, spaces or other Number() coercions. */
+const IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
+
 /** Allowlist matching: exact host or "*.example.com" (subdomains only). */
 export function hostAllowed(allowlist: string[], host: string): boolean {
   const h = host.toLowerCase();
@@ -59,8 +62,11 @@ function parseIPv6(ip: string): Uint8Array | null {
   if (tail.includes(".")) {
     const parts = tail.split(".");
     if (parts.length !== 4) return null;
+    // R5: strict octets here too — an embedded dotted-quad must not sneak
+    // in through hex/leading-zero/whitespace coercion.
+    if (parts.some((p) => !IPV4_OCTET_RE.test(p))) return null;
     const ipv4Bytes = parts.map(Number);
-    if (ipv4Bytes.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+    if (ipv4Bytes.some((o) => o > 255)) return null;
     // Replace the dotted-quad with two hex groups for uniform parsing.
     const hex1 = ((ipv4Bytes[0] ?? 0) << 8) | (ipv4Bytes[1] ?? 0);
     const hex2 = ((ipv4Bytes[2] ?? 0) << 8) | (ipv4Bytes[3] ?? 0);
@@ -152,6 +158,15 @@ function ipv6InRange(bytes: Uint8Array, prefixBytes: number[], prefixBits: numbe
  * answer is non-public (strict all-address rule), unless the explicit
  * test-only private-target knob is set.
  *
+ * R5: IPv6 is an ALLOWLIST, not a denylist — only the global-unicast
+ * 2000::/3 range is accepted, minus the special-use ranges inside it
+ * (Teredo, 6to4, documentation, ORCHID, benchmarking, SRv6, discard).
+ * Everything outside 2000::/3 is denied by construction: ::/128, ::1,
+ * IPv4-mapped ::ffff:0:0/96 (RFC 2765) and IPv4-compatible ::/96, link-local
+ * fe80::/10, site-local fec0::/10, ULA fc00::/7, multicast ff00::/8, NAT64
+ * 64:ff9b::/96 and 64:ff9b:1::/48, discard-only 100::/64 — plus all
+ * unallocated space, which a denylist could never enumerate.
+ *
  * P0-5: IPv6 is parsed into 16 bytes and checked against CIDR ranges, not
  * string prefixes — hex-form IPv4-mapped (::ffff:7f00:1), 0::1, zone IDs,
  * NAT64 (64:ff9b::/96), Teredo (2001::/32), 6to4 (2002::/16) and all other
@@ -163,86 +178,40 @@ export function isPublicIp(ip: string): boolean {
     const bytes = parseIPv6(ip);
     if (bytes === null) return false;
 
-    // Check if this is an IPv4-mapped or IPv4-compatible address.
-    // ::ffff:0:0/96 (IPv4-mapped) and ::/96 (IPv4-compatible, deprecated)
-    const isV4Mapped =
-      bytes[0] === 0 &&
-      bytes[1] === 0 &&
-      bytes[2] === 0 &&
-      bytes[3] === 0 &&
-      bytes[4] === 0 &&
-      bytes[5] === 0 &&
-      bytes[6] === 0 &&
-      bytes[7] === 0 &&
-      bytes[8] === 0 &&
-      bytes[9] === 0 &&
-      bytes[10] === 0xff &&
-      bytes[11] === 0xff;
-    const isV4Compat =
-      bytes[0] === 0 &&
-      bytes[1] === 0 &&
-      bytes[2] === 0 &&
-      bytes[3] === 0 &&
-      bytes[4] === 0 &&
-      bytes[5] === 0 &&
-      bytes[6] === 0 &&
-      bytes[7] === 0 &&
-      bytes[8] === 0 &&
-      bytes[9] === 0 &&
-      bytes[10] === 0 &&
-      bytes[11] === 0 &&
-      !(bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 0) &&
-      !(bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 1);
+    // R5: global-unicast allowlist — 2000::/3 (first three bits 001).
+    // Everything outside (loopback, link-local, ULA, multicast, IPv4-mapped
+    // ::ffff:0:0/96, IPv4-compatible ::/96, NAT64, discard-only, unallocated)
+    // is denied here by construction.
+    if (!ipv6InRange(bytes, [0x20, 0x00], 3)) return false;
 
-    if (isV4Mapped || isV4Compat) {
-      // Extract the embedded IPv4 and check it.
-      const v4 = `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`;
-      return isPublicIp(v4);
-    }
-
-    // ::/128 (unspecified) and ::1/128 (loopback)
-    if (bytes.every((b) => b === 0)) return false;
-    if (bytes[15] === 1 && bytes.slice(0, 15).every((b) => b === 0)) return false;
-
-    // Fe80::/10 (link-local)
-    if (ipv6InRange(bytes, [0xfe, 0x80], 10)) return false;
-    // Fec0::/10 (site-local, deprecated)
-    if (ipv6InRange(bytes, [0xfe, 0xc0], 10)) return false;
-    // Fc00::/7 (ULA)
-    if (ipv6InRange(bytes, [0xfc, 0x00], 7)) return false;
-    // Ff00::/8 (multicast)
-    if (ipv6InRange(bytes, [0xff, 0x00], 8)) return false;
-    // 2001:db8::/32 (documentation)
-    if (ipv6InRange(bytes, [0x20, 0x01, 0x0d, 0xb8], 32)) return false;
+    // Special-use ranges INSIDE 2000::/3.
     // 2001::/32 (Teredo)
     if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x00], 32)) return false;
+    // 2001:db8::/32 (documentation)
+    if (ipv6InRange(bytes, [0x20, 0x01, 0x0d, 0xb8], 32)) return false;
     // 2002::/16 (6to4)
     if (ipv6InRange(bytes, [0x20, 0x02], 16)) return false;
-    // 64:ff9b::/96 (NAT64 well-known prefix)
-    if (ipv6InRange(bytes, [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0], 96)) return false;
-    // 64:ff9b:1::/48 (NAT64 local-use)
-    if (ipv6InRange(bytes, [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01], 48)) return false;
-    // 100::/64 (discard-only)
-    if (ipv6InRange(bytes, [0x01, 0x00, 0, 0, 0, 0, 0, 0], 64)) return false;
     // 2001:2::/48 (benchmarking) — 2001:0002:0000
     if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x02, 0x00, 0x00], 48)) return false;
     // 2001:10::/28 (ORCHID, deprecated) — 2001:0010
     if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x10], 28)) return false;
-    // R4: 2001:20::/28 (ORCHIDv2) — 2001:0020
+    // 2001:20::/28 (ORCHIDv2) — 2001:0020
     if (ipv6InRange(bytes, [0x20, 0x01, 0x00, 0x20], 28)) return false;
-    // R4: 3fff::/20 (documentation)
+    // 3fff::/20 (documentation)
     if (ipv6InRange(bytes, [0x3f, 0xff], 20)) return false;
-    // R4: 5f00::/16 (SRv6)
+    // 5f00::/16 (SRv6)
     if (ipv6InRange(bytes, [0x5f, 0x00], 16)) return false;
 
     return true;
   }
 
-  // IPv4
+  // IPv4 — R5: strict octet syntax (no leading zeros, signs, spaces or
+  // other Number() coercions) before the range checks.
   const parts = ip.split(".");
   if (parts.length !== 4) return false;
+  if (parts.some((p) => !IPV4_OCTET_RE.test(p))) return false;
   const octets = parts.map(Number);
-  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return false;
+  if (octets.some((o) => o > 255)) return false;
   const [a, b] = octets as [number, number, number, number];
   // 0.0.0.0/8 (unspecified, "this" network)
   if (a === 0) return false;
@@ -278,47 +247,143 @@ export function isPublicIp(ip: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Per-stream TLS egress wire: shared constants and grant shape
+// HTTP CONNECT over TLS egress wire (R5): shared constants and helpers
+//
+// Two phases on each per-stream TLS connection (exclave is always the
+// TCP/TLS client; the navigator is the TCP/TLS server):
+//
+//   Phase 1 (exclave -> navigator): standard HTTP/1.1
+//     POST /egress/ready with Connection: Upgrade + Upgrade: muzzle-egress-connect
+//     and the grant headers below. The navigator validates and answers
+//     101 Switching Protocols (socket parked in the session READY pool) or a
+//     standard error status with X-Muzzle-Error and Connection: close.
+//
+//   Phase 2 (navigator -> exclave): the navigator claims a parked socket and
+//     sends a standard HTTP CONNECT <authority> (Host: <authority>) over it.
+//     The exclave parses it with a standard node:http server attached to the
+//     same TLSSocket, enforces policy, dials the target, answers
+//     "HTTP/1.1 200 Connection Established" (or an error status with
+//     X-Muzzle-Error) and then raw-pipes bytes both ways. Coalesced bytes
+//     after the 101/CONNECT/200 headers ride in node:http's head buffers and
+//     are preserved exactly — the raw payload is never parsed line-wise.
+//
+// All parsing/serialization is node:http's; this module carries only the
+// constant values both sides must agree on plus the authority parser.
 // ---------------------------------------------------------------------------
-
-/**
- * Version of the egress ingress wire protocol (HELLO/READY/OPEN/OK|ERR +
- * raw pipe). Both the navigator ingress and the exclave client must agree.
- */
-export const EGRESS_PROTOCOL_VERSION = 1;
-
-/**
- * Maximum bytes of one NDJSON control line on the egress ingress. A line
- * that grows past this cap destroys the socket (fail closed). After the
- * OK line the connection is a raw byte pipe and this cap no longer applies.
- */
-export const MAX_EGRESS_CONTROL_LINE = 64 * 1024;
 
 /** Destination ports the browser egress allows. HTTPS only. */
 export const EGRESS_ALLOWED_PORTS: readonly number[] = [443];
 
-/** HELLO rejection codes the navigator ingress can answer (ERR <code>). */
-export const EGRESS_HELLO_ERROR_CODES = [
-  "bad_hello",
-  "wrong_session",
+/** Upgrade token of the phase-1 READY handshake (HTTP Upgrade header value). */
+export const EGRESS_UPGRADE_TOKEN = "muzzle-egress-connect";
+
+/** Phase-1 request path (POST with Connection: Upgrade). */
+export const EGRESS_READY_PATH = "/egress/ready";
+
+/** Phase-1 grant header names (lower-case; node:http normalizes headers). */
+export const EGRESS_HEADER_SESSION_ID = "x-muzzle-session-id";
+export const EGRESS_HEADER_EXCLAVE_ID = "x-muzzle-exclave-id";
+export const EGRESS_HEADER_HUB_BOOT_ID = "x-muzzle-hub-boot-id";
+export const EGRESS_HEADER_GRANT_EXPIRES_AT = "x-muzzle-grant-expires-at";
+/** Error-code header carried on phase-1 and phase-2 error responses. */
+export const EGRESS_HEADER_ERROR = "x-muzzle-error";
+
+/** Phase-1 rejection codes (carried in X-Muzzle-Error on the error status). */
+export const EGRESS_READY_ERROR_CODES = [
+  "bad_request",
   "auth",
-  "grant_expired",
   "boot_id_mismatch",
   "revoked",
+  "grant_expired",
   "pool_full",
 ] as const;
-export type EgressHelloErrorCode = (typeof EGRESS_HELLO_ERROR_CODES)[number];
+export type EgressReadyErrorCode = (typeof EGRESS_READY_ERROR_CODES)[number];
 
-/** OPEN rejection codes the exclave dialer can answer (ERR <code>). */
-export const EGRESS_OPEN_ERROR_CODES = [
-  "bad_open",
-  "not_allowed",
-  "bad_port",
-  "resolve_failed",
-  "dns_denied",
+/** HTTP status answered per phase-1 rejection code. */
+export const EGRESS_READY_ERROR_STATUS: Record<EgressReadyErrorCode, number> = {
+  bad_request: 400,
+  // R5: unknown session and bad token both answer 401 auth — collapsing them
+  // avoids a session-enumeration oracle on the ingress.
+  auth: 401,
+  boot_id_mismatch: 409,
+  revoked: 410,
+  grant_expired: 410,
+  pool_full: 429,
+};
+
+/** Phase-2 (CONNECT) rejection codes answered by the exclave. */
+export const EGRESS_CONNECT_ERROR_CODES = [
+  "bad_authority",
+  "policy_denied",
   "dial_failed",
 ] as const;
-export type EgressOpenErrorCode = (typeof EGRESS_OPEN_ERROR_CODES)[number];
+export type EgressConnectErrorCode = (typeof EGRESS_CONNECT_ERROR_CODES)[number];
+
+/** HTTP status answered per phase-2 rejection code. */
+export const EGRESS_CONNECT_ERROR_STATUS: Record<EgressConnectErrorCode, number> = {
+  bad_authority: 400,
+  policy_denied: 403,
+  dial_failed: 502,
+};
+
+/** Loopback-proxy statuses for navigator-local openStream failures. */
+export const EGRESS_OPEN_STATUS_NO_READY = 503;
+export const EGRESS_OPEN_STATUS_TIMEOUT = 504;
+
+/**
+ * An openStream/CONNECT failure carrying the HTTP status the loopback CONNECT
+ * proxy must answer the browser with. Thrown by the navigator ingress (and
+ * mapped 1:1 by connect-proxy); the exclave answers the same statuses on the
+ * wire, so browser-visible behavior is identical for local and remote
+ * failures.
+ */
+export class EgressOpenError extends Error {
+  constructor(
+    readonly code: string,
+    readonly httpStatus: number,
+    message?: string,
+  ) {
+    super(message ?? code);
+    this.name = "EgressOpenError";
+  }
+}
+
+/**
+ * Format a CONNECT authority for the wire: bracket IPv6 literals, plain
+ * host:port otherwise. Inverse of parseConnectAuthority.
+ */
+export function formatConnectAuthority(host: string, port: number): string {
+  return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+/**
+ * Parse a CONNECT authority ("host:port" or "[v6]:port") into host + port.
+ * Returns null on any malformed shape — callers fail closed. Bracketed IPv6
+ * literals are unbracketed; unbracketed authorities split at the LAST colon.
+ * The port must be strict decimal digits (no signs, spaces or coercions).
+ */
+export function parseConnectAuthority(authority: string): { host: string; port: number } | null {
+  if (authority.length === 0 || authority.length > 280) return null;
+  let host: string;
+  let portText: string;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    if (close === -1 || authority[close + 1] !== ":") return null;
+    host = authority.slice(1, close);
+    portText = authority.slice(close + 2);
+    if (host.includes(":") === false) return null; // brackets are for IPv6
+  } else {
+    const colon = authority.lastIndexOf(":");
+    if (colon <= 0) return null;
+    host = authority.slice(0, colon);
+    portText = authority.slice(colon + 1);
+  }
+  if (!/^[0-9]{1,5}$/.test(portText)) return null;
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (host.length === 0 || host.length > 253) return null;
+  return { host, port };
+}
 
 /**
  * The per-session egress grant the Hub issues at `browser.open` and delivers
@@ -330,9 +395,9 @@ export type EgressOpenErrorCode = (typeof EGRESS_OPEN_ERROR_CODES)[number];
 export interface EgressGrant {
   sessionId: string;
   exclaveId: string;
-  /** Per-session 256-bit random token (hex), compared timing-safe at HELLO. */
+  /** Per-session 256-bit random token (hex), compared timing-safe at phase 1. */
   token: string;
-  /** Epoch milliseconds; checked at every HELLO (active streams are not killed). */
+  /** Epoch milliseconds; the session lifetime bound (no renewal in R5). */
   grantExpiresAt: number;
   /** Random per-Hub-process id; a Hub restart invalidates all old grants. */
   hubBootId: string;

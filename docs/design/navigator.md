@@ -32,8 +32,8 @@ agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
                 egress ingress :9444 (dedicated TLS listener; egress_net)
                           ▲
                           │ outbound TLS per stream + READY pool
-                          │ HELLO{sessionId,token,grantExpiry,bootId} → READY
-                          │ OPEN{host,port} → OK|ERR → raw bytes
+                          │ HTTP POST /egress/ready (Upgrade) → 101 | error
+                          │ HTTP CONNECT host:port → 200 | error → raw bytes
                           │
                         exclave host (clients/basic EgressManager)
                           │ policy dialer: allowlist + 443 +
@@ -44,7 +44,14 @@ agent --MCP/ops--> exclave --mTLS TCP (muzzle-tcp-v2)--> Hub
 
 - The target observes the **exclave host's** IP, never the navigator's or
   Hub's — verified in target logs (compose e2e).
-- The exclave dialer only ever sees `OPEN host:port` plus **TLS ciphertext**;
+- The egress wire is **standard HTTP/1.1 over TLS** (R5 amendment in
+  [navigator-egress-transport.md](navigator-egress-transport.md)): phase 1
+  `POST /egress/ready` with `Upgrade: muzzle-egress-connect` + grant headers
+  → `101` (parked) or an error status with `X-Muzzle-Error`; phase 2
+  `CONNECT <authority>` over the claimed socket → `200 Connection
+  Established` (or error status) → raw pipe. node:http parses/serializes
+  everything; coalesced bytes ride in `head` buffers.
+- The exclave dialer only ever sees `CONNECT host:port` plus **TLS ciphertext**;
   the navigator proxy only ever sees `CONNECT host:port` plus ciphertext.
 - The navigator initiates **no outbound connection**: the entrypoint
   default-drops OUTPUT (fail-closed, verified) except loopback and replies on
@@ -69,14 +76,16 @@ navigator/                       @muzzle/navigator workspace package (root
   docker-entrypoint.sh          egress lockdown (OUTPUT default-drop + UDP
                                 REJECT, verified), then setpriv drop + exec
   src/{main,control-api,sessions,dto}.ts
-  src/egress-protocol.ts        HELLO DTO + LineReader (navigator side)
-  src/egress-ingress.ts         TLS ingress :9444, per-session READY pools,
-                                HELLO auth, OPEN negotiation, stale retry, revoke
+  src/egress-ingress.ts         TLS ingress :9444 (raw accept + TLS wrap),
+                                phase-1 HTTP upgrade auth, per-session READY
+                                pools, CONNECT negotiation, stale retry,
+                                revoke, grant-expiry timers
   src/connect-proxy.ts          per-session loopback CONNECT proxy (Basic auth,
                                 allowlist/443, backpressure + half-close)
 clients/basic/src/egress/       exclave side: manager.ts (READY pool, SPKI pin,
-                                backoff, revoke), policy-dialer.ts (strict
-                                all-public DNS rule), protocol.ts (OPEN DTO)
+                                backoff, revoke, phase-1 client + phase-2
+                                CONNECT server), policy-dialer.ts (strict
+                                all-public DNS rule, one shared dial deadline)
 packages/protocol/src/egress-policy.ts
                                 shared hostAllowed + isPublicIp + wire
                                 constants + the EgressGrant shape
@@ -224,22 +233,28 @@ The exclave client's `TcpApi` consumes it, starts the `EgressManager`, waits
 for the first READY (fail-closed) and returns only `{sessionId}` to the MCP
 tool. The token never appears in MCP responses, audit rows or logs.
 
-- **HELLO auth** (at every new ingress connection): sessionId + exclaveId
-  must match the registered session, the token is compared timing-safe, the
-  grant expiry must equal the registered value and be in the future, the Hub
-  boot id must match, and the session must not be revoked. Failures answer
-  `ERR <code>` (`bad_hello`, `wrong_session`, `auth`, `grant_expired`,
-  `boot_id_mismatch`, `revoked`, `pool_full`) and close.
+- **Phase-1 auth** (at every new ingress connection): the HTTP
+  `POST /egress/ready` upgrade request must carry the registered sessionId +
+  exclaveId, the token (compared timing-safe), the grant expiry (equal to the
+  registered value and in the future) and the Hub boot id, and the session
+  must not be revoked. Failures answer a standard error status with
+  `X-Muzzle-Error` (`400 bad_request`, `401 auth` — unknown session and bad
+  token collapsed, no enumeration oracle — `409 boot_id_mismatch`,
+  `410 revoked`/`grant_expired`, `429 pool_full`) and close.
 - **Revoke**: Hub close/idle-sweep/teardown → navigator `closeSession` →
   ingress `revokeSession` kills the READY pool and every active stream;
-  re-HELLOs answer `ERR revoked`. The exclave manager stops on any HELLO ERR
-  (no infinite retries).
-- **Hub restart**: a new `hubBootId` invalidates all outstanding grants at the
-  next HELLO (`boot_id_mismatch`) — no revoke round-trip needed.
-- **Navigator restart**: the in-memory registry is empty → re-HELLOs answer
-  `ERR wrong_session`; the Hub health probe marks sessions `terminated`.
-- **Grant expiry** is checked at HELLO only; active streams are not killed by
-  expiry (MVP: TTL ~1h + active revoke; refresh is deliberately not built).
+  re-requests answer `410 revoked` (TTL tombstone). The exclave manager stops
+  on any phase-1 error except `429 pool_full` (nonfatal backoff).
+- **Hub restart**: a new `hubBootId` invalidates all outstanding grants — the
+  Hub calls `POST /admin/revoke-stale` at startup and the navigator also
+  revokes older-boot sessions it observes on `openSession`; phase-1 requests
+  under an old boot id answer `409 boot_id_mismatch` regardless.
+- **Navigator restart**: the in-memory registry is empty → phase-1 requests
+  answer `401 auth`; the Hub health probe marks sessions `terminated`.
+- **Grant expiry** (R5) is the session lifetime bound on both sides: the
+  navigator revokes pool + active streams at `grantExpiresAt` (timer plus
+  claim-time check) and closes the browser session; the Hub marks the session
+  terminated (`grant_expired`) in `requireSession`/idle-sweep. No renewal.
 - **Exclave exit/self-update**: `TcpApi.stopAllEgress()` stops every manager
   (session terminal/closed state changes, stdin close, self-update exec).
 
@@ -282,8 +297,9 @@ fill time and fails closed (`secret_pending`) while an import is stale, so
 a running session never acts on stale credential material. Static env
 configuration (`MUZZLE_BROWSER_ALLOWLIST`, `..._OPT_IN_SECRETS`, the SPKI
 pin list) is read at Hub startup: changing it requires a Hub restart, which
-mints a new `hubBootId` and invalidates every outstanding grant at the next
-HELLO — the static-config invalidation path, no hook needed.
+mints a new `hubBootId` and invalidates every outstanding grant (startup
+`revoke-stale` + per-request boot-id check) — the static-config invalidation
+path, no hook needed.
 
 ## Security hardening (review findings, old and new)
 
@@ -361,12 +377,17 @@ HELLO — the static-config invalidation path, no hook needed.
   the retired connector, which accepted the first public answer. Dials only
   the validated IP, never the hostname. `MUZZLE_EGRESS_ALLOW_PRIVATE_TARGETS`
   is a test-only opt-in (used by the e2e agent).
-- **Ingress DoS caps**: pre-auth connections capped globally (64), HELLO
-  timeout 5 s, control lines capped at 64 KiB (overflow destroys the socket),
-  READY pool capped per session (8), active streams capped per session (64).
-- **Stale READY retry**: a NAT-killed READY socket detected at OPEN (close/end
-  before OK) is retried on the next READY connection up to 2 attempts within
-  the open timeout, then the proxy answers 502.
+- **Ingress DoS caps** (R5): pre-TLS raw connections capped globally (64) with
+  an explicit TLS handshake timeout (5 s); post-handshake pre-auth
+  connections capped globally (64) with an explicit phase-1 header deadline
+  (5 s — Bun ignores `server.headersTimeout`, so the bound is a per-connection
+  timer) and `maxHeaderSize` 8192; phase 1 rejects body framing; READY pool
+  capped per session (8) with an idle timer (10 min); active streams capped
+  per session (64).
+- **Stale READY retry**: a NAT-killed READY socket detected during CONNECT
+  negotiation (close/end/error before the response) is retried on the next
+  READY connection up to 2 attempts within the open timeout, then the proxy
+  answers the mapped status (504 timeout / 503 no READY).
 - **Per-session CONNECT proxy auth**: the navigator generates random Basic
   auth credentials per session at openSession time and passes them straight
   into the Camoucat launch options (they never leave the process); the proxy

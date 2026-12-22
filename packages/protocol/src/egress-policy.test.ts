@@ -1,12 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import {
   EGRESS_ALLOWED_PORTS,
-  EGRESS_HELLO_ERROR_CODES,
-  EGRESS_OPEN_ERROR_CODES,
-  EGRESS_PROTOCOL_VERSION,
+  EGRESS_CONNECT_ERROR_CODES,
+  EGRESS_CONNECT_ERROR_STATUS,
+  EGRESS_HEADER_ERROR,
+  EGRESS_HEADER_GRANT_EXPIRES_AT,
+  EGRESS_HEADER_HUB_BOOT_ID,
+  EGRESS_HEADER_SESSION_ID,
+  EGRESS_READY_ERROR_CODES,
+  EGRESS_READY_ERROR_STATUS,
+  EGRESS_READY_PATH,
+  EGRESS_UPGRADE_TOKEN,
+  EgressOpenError,
   hostAllowed,
   isPublicIp,
-  MAX_EGRESS_CONTROL_LINE,
+  parseConnectAuthority,
 } from "./egress-policy";
 
 describe("hostAllowed", () => {
@@ -81,14 +89,34 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
     expect(isPublicIp("ff02::1")).toBe(false); // multicast
   });
 
-  test("denies IPv4-mapped IPv6 with private embedded IPv4", () => {
+  test("R5: denies ALL IPv4-mapped IPv6 (allowlist blocks ::ffff:0:0/96)", () => {
     expect(isPublicIp("::ffff:127.0.0.1")).toBe(false);
     expect(isPublicIp("::ffff:192.168.1.1")).toBe(false);
     expect(isPublicIp("::ffff:10.0.0.1")).toBe(false);
+    // Even a public embedded IPv4 is denied — the 2000::/3 allowlist does
+    // not enumerate mapped forms at all (RFC 2765).
+    expect(isPublicIp("::ffff:8.8.8.8")).toBe(false);
   });
 
-  test("accepts IPv4-mapped IPv6 with public embedded IPv4", () => {
-    expect(isPublicIp("::ffff:8.8.8.8")).toBe(true);
+  test("R5: denies strict-syntax IPv4 violations", () => {
+    expect(isPublicIp("01.2.3.4")).toBe(false); // leading zero
+    expect(isPublicIp("1.2.3.04")).toBe(false); // leading zero
+    expect(isPublicIp("1.2.3.4 ")).toBe(false); // trailing space
+    expect(isPublicIp(" 1.2.3.4")).toBe(false); // leading space
+    expect(isPublicIp("+1.2.3.4")).toBe(false); // sign
+    expect(isPublicIp("1.2.3.256")).toBe(false); // out of range
+    expect(isPublicIp("1.2.3.-4")).toBe(false); // negative
+    // Embedded dotted-quad in an IPv6 literal must obey the same octet rules.
+    expect(isPublicIp("2001:4860::0177.0.0.1")).toBe(false);
+    expect(isPublicIp("2001:4860::0x7f.0.0.1")).toBe(false);
+    expect(isPublicIp("2001:4860::1.2.3.256")).toBe(false);
+  });
+
+  test("R5: denies IPv6 outside the 2000::/3 global-unicast allowlist", () => {
+    expect(isPublicIp("4000::1")).toBe(false); // outside 2000::/3
+    expect(isPublicIp("8000::1")).toBe(false); // outside 2000::/3
+    expect(isPublicIp("e000::1")).toBe(false); // outside 2000::/3
+    expect(isPublicIp("2000::1")).toBe(true); // inside, not special-use
   });
 
   test("denies malformed IPs", () => {
@@ -98,15 +126,12 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
   });
 
   // P0-5: table-driven tests for IPv6 transition/non-global mechanisms.
-  test("P0-5: denies hex-form IPv4-mapped with private embedded IPv4", () => {
+  test("P0-5: denies hex-form IPv4-mapped (allowlist blocks the whole /96)", () => {
     // ::ffff:7f00:1 = ::ffff:127.0.0.1 (hex form, no dotted-quad)
     expect(isPublicIp("::ffff:7f00:1")).toBe(false);
     expect(isPublicIp("::ffff:a00:1")).toBe(false); // ::ffff:10.0.0.1
     expect(isPublicIp("::ffff:c0a8:101")).toBe(false); // ::ffff:192.168.1.1
-  });
-
-  test("P0-5: accepts hex-form IPv4-mapped with public embedded IPv4", () => {
-    expect(isPublicIp("::ffff:808:808")).toBe(true); // ::ffff:8.8.8.8
+    expect(isPublicIp("::ffff:808:808")).toBe(false); // ::ffff:8.8.8.8 (public, still denied)
   });
 
   test("P0-5: denies 0::1 (IPv4-compatible loopback)", () => {
@@ -160,33 +185,84 @@ describe("isPublicIp (DNS rebinding / SSRF protection)", () => {
   });
 });
 
-describe("egress wire constants", () => {
-  test("protocol version and control-line cap are sane", () => {
-    expect(EGRESS_PROTOCOL_VERSION).toBe(1);
-    expect(MAX_EGRESS_CONTROL_LINE).toBe(64 * 1024);
+describe("HTTP CONNECT over TLS wire constants (R5)", () => {
+  test("upgrade token and ready path are stable wire contract", () => {
+    expect(EGRESS_UPGRADE_TOKEN).toBe("muzzle-egress-connect");
+    expect(EGRESS_READY_PATH).toBe("/egress/ready");
   });
 
   test("allowed ports are HTTPS-only", () => {
     expect([...EGRESS_ALLOWED_PORTS]).toEqual([443]);
   });
 
-  test("error code vocabularies are stable wire contract", () => {
-    expect([...EGRESS_HELLO_ERROR_CODES]).toEqual([
-      "bad_hello",
-      "wrong_session",
+  test("header names are lower-case wire contract", () => {
+    expect(EGRESS_HEADER_SESSION_ID).toBe("x-muzzle-session-id");
+    expect(EGRESS_HEADER_HUB_BOOT_ID).toBe("x-muzzle-hub-boot-id");
+    expect(EGRESS_HEADER_GRANT_EXPIRES_AT).toBe("x-muzzle-grant-expires-at");
+    expect(EGRESS_HEADER_ERROR).toBe("x-muzzle-error");
+  });
+
+  test("phase-1 error codes map to standard statuses", () => {
+    expect([...EGRESS_READY_ERROR_CODES]).toEqual([
+      "bad_request",
       "auth",
-      "grant_expired",
       "boot_id_mismatch",
       "revoked",
+      "grant_expired",
       "pool_full",
     ]);
-    expect([...EGRESS_OPEN_ERROR_CODES]).toEqual([
-      "bad_open",
-      "not_allowed",
-      "bad_port",
-      "resolve_failed",
-      "dns_denied",
+    expect(EGRESS_READY_ERROR_STATUS.bad_request).toBe(400);
+    expect(EGRESS_READY_ERROR_STATUS.auth).toBe(401);
+    expect(EGRESS_READY_ERROR_STATUS.boot_id_mismatch).toBe(409);
+    expect(EGRESS_READY_ERROR_STATUS.revoked).toBe(410);
+    expect(EGRESS_READY_ERROR_STATUS.grant_expired).toBe(410);
+    expect(EGRESS_READY_ERROR_STATUS.pool_full).toBe(429);
+  });
+
+  test("phase-2 error codes map to standard statuses", () => {
+    expect([...EGRESS_CONNECT_ERROR_CODES]).toEqual([
+      "bad_authority",
+      "policy_denied",
       "dial_failed",
     ]);
+    expect(EGRESS_CONNECT_ERROR_STATUS.bad_authority).toBe(400);
+    expect(EGRESS_CONNECT_ERROR_STATUS.policy_denied).toBe(403);
+    expect(EGRESS_CONNECT_ERROR_STATUS.dial_failed).toBe(502);
+  });
+
+  test("EgressOpenError carries code + httpStatus", () => {
+    const err = new EgressOpenError("policy_denied", 403);
+    expect(err.code).toBe("policy_denied");
+    expect(err.httpStatus).toBe(403);
+    expect(err.message).toBe("policy_denied");
+    expect(err.name).toBe("EgressOpenError");
+  });
+});
+
+describe("parseConnectAuthority", () => {
+  test("parses host:port", () => {
+    expect(parseConnectAuthority("example.com:443")).toEqual({ host: "example.com", port: 443 });
+    expect(parseConnectAuthority("127.0.0.1:8443")).toEqual({ host: "127.0.0.1", port: 8443 });
+  });
+
+  test("parses bracketed IPv6", () => {
+    expect(parseConnectAuthority("[2001:4860:4860::8888]:443")).toEqual({
+      host: "2001:4860:4860::8888",
+      port: 443,
+    });
+  });
+
+  test("rejects malformed authorities", () => {
+    expect(parseConnectAuthority("")).toBeNull();
+    expect(parseConnectAuthority("example.com")).toBeNull(); // no port
+    expect(parseConnectAuthority(":443")).toBeNull(); // empty host
+    expect(parseConnectAuthority("example.com:")).toBeNull(); // empty port
+    expect(parseConnectAuthority("example.com:0")).toBeNull(); // port 0
+    expect(parseConnectAuthority("example.com:65536")).toBeNull(); // port too big
+    expect(parseConnectAuthority("example.com:44a3")).toBeNull(); // non-digit port
+    expect(parseConnectAuthority("example.com:+443")).toBeNull(); // signed port
+    expect(parseConnectAuthority("[::1]443")).toBeNull(); // missing colon after bracket
+    expect(parseConnectAuthority("[example.com]:443")).toBeNull(); // brackets without IPv6
+    expect(parseConnectAuthority("[::1")).toBeNull(); // unclosed bracket
   });
 });

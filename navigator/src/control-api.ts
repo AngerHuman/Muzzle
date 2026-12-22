@@ -7,6 +7,7 @@ import {
   KillDto,
   NavigateDto,
   OpenSessionDto,
+  RevokeStaleDto,
   ScreenshotDto,
   SessionPathDto,
   SnapshotDto,
@@ -40,7 +41,7 @@ import {
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 
-type GlobalRouteName = "health" | "openSession" | "killAll";
+type GlobalRouteName = "health" | "openSession" | "killAll" | "revokeStale";
 type SessionRouteName =
   | "navigate"
   | "snapshot"
@@ -66,6 +67,7 @@ const ROUTE_METHODS: Record<RouteName, string> = {
   closeSession: "POST",
   getUrl: "POST",
   killAll: "POST",
+  revokeStale: "POST",
 };
 
 const SESSION_ACTION_ROUTES: Record<string, SessionRouteName> = {
@@ -82,6 +84,7 @@ function matchRoute(pathname: string): MatchedRoute | null {
   if (pathname === "/health") return { name: "health", sessionId: null };
   if (pathname === "/sessions") return { name: "openSession", sessionId: null };
   if (pathname === "/admin/kill") return { name: "killAll", sessionId: null };
+  if (pathname === "/admin/revoke-stale") return { name: "revokeStale", sessionId: null };
   const match = /^\/sessions\/([^/]+)\/([a-z-]+)$/.exec(pathname);
   if (match === null) return null;
   const rawId = match[1];
@@ -185,7 +188,12 @@ function navigatorErrorResponse(err: unknown): Response {
   return json(500, { error: "navigator_error", message: "internal error" });
 }
 
-async function handle(req: Request, url: URL, token: string): Promise<Response> {
+async function handle(
+  req: Request,
+  url: URL,
+  token: string,
+  revokeStale: (hubBootId: string) => Promise<number>,
+): Promise<Response> {
   if (!authorize(req, token)) {
     return json(401, { error: "unauthorized" });
   }
@@ -267,6 +275,14 @@ async function handle(req: Request, url: URL, token: string): Promise<Response> 
         await killAll();
         return json(200, { ok: true });
       }
+      case "revokeStale": {
+        // R5: Hub startup after a restart — close every session registered
+        // under an older hubBootId (browser sessions + ingress registrations).
+        const body = await readValidatedBody(req, RevokeStaleDto);
+        if (!body.ok) return body.response;
+        const closed = await revokeStale(body.value.hubBootId);
+        return json(200, { ok: true, revoked: closed });
+      }
     }
   } catch (err) {
     return navigatorErrorResponse(err);
@@ -291,6 +307,13 @@ export interface ControlApiOptions {
    */
   tlsKeyPath?: string;
   tlsCertPath?: string;
+  /**
+   * R5: Hub-startup stale-session revoke hook. Closes browser sessions AND
+   * ingress registrations whose grant hubBootId differs from the given one.
+   * Wired by main.ts to sessions.revokeStaleHubSessions +
+   * EgressIngress.revokeStaleSessions.
+   */
+  onRevokeStale?: (hubBootId: string) => Promise<number>;
 }
 
 export function startControlApi(options: ControlApiOptions): ReturnType<typeof Bun.serve> {
@@ -314,13 +337,16 @@ export function startControlApi(options: ControlApiOptions): ReturnType<typeof B
   return Bun.serve({
     port: options.port,
     hostname: options.hostname ?? "127.0.0.1",
+    // R5: max Bun idleTimeout (255s) — the 10s default would kill long ops
+    // (browser open up to 120s, screenshot 60s) mid-flight.
+    idleTimeout: 255,
     ...(tls !== undefined ? { tls } : {}),
     async fetch(req) {
       const started = performance.now();
       const url = new URL(req.url);
       let response: Response;
       try {
-        response = await handle(req, url, options.token);
+        response = await handle(req, url, options.token, options.onRevokeStale ?? (async () => 0));
       } catch {
         // Never echo unexpected errors: they can embed page content or values.
         response = json(500, { error: "navigator_error", message: "internal error" });

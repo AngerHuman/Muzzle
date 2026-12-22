@@ -1,18 +1,48 @@
 /**
- * Unit tests for the navigator egress ingress (navigator/src/egress-ingress.ts).
+ * Unit tests for the navigator egress ingress (navigator/src/egress-ingress.ts)
+ * on the R5 HTTP wire: phase 1 is a standard HTTP `POST /egress/ready` with
+ * `Connection: Upgrade` + `Upgrade: muzzle-egress-connect` and the grant
+ * headers; phase 2 is a standard HTTP `CONNECT <authority>` sent by the
+ * ingress over the parked socket.
  *
- * Starts the real TLS listener on an ephemeral loopback port with a
- * throwaway openssl certificate and drives it with raw TLS client sockets
- * playing the exclave role: HELLO authentication (every ERR code), READY
- * pool caps, OPEN negotiation, stale-socket retry, revoke semantics and the
- * pre-auth/timeout fail-closed paths. No browser involved.
+ * The tests start the real TLS listener on an ephemeral loopback port with a
+ * throwaway openssl certificate and drive it with raw TLS client sockets
+ * playing the exclave role. Requests/responses are written and read as raw
+ * HTTP bytes on the wire (no node:http client in the test harness), so the
+ * tests stay deterministic on Bun 1.4.5. Coverage: 101 parking + READY pool
+ * bookkeeping, every phase-1 rejection status (auth 401, boot_id_mismatch
+ * 409, revoked/grant_expired 410, pool_full 429, bad_request 400), body
+ * framing / method / path rejections, CONNECT negotiation success + error
+ * mapping, stale-socket retry (bounded), pre-TLS / pre-auth / header-timeout
+ * fail-closed caps, grant expiry timer, revoke + tombstone semantics, boot-id
+ * staleness and stop() teardown.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { EgressIngress, type IngressSessionConfig, MAX_STALE_RETRIES } from "./egress-ingress";
+import {
+  EGRESS_HEADER_ERROR,
+  EGRESS_HEADER_EXCLAVE_ID,
+  EGRESS_HEADER_GRANT_EXPIRES_AT,
+  EGRESS_HEADER_HUB_BOOT_ID,
+  EGRESS_HEADER_SESSION_ID,
+  EGRESS_OPEN_STATUS_NO_READY,
+  EGRESS_OPEN_STATUS_TIMEOUT,
+  EGRESS_READY_ERROR_STATUS,
+  EGRESS_READY_PATH,
+  EGRESS_UPGRADE_TOKEN,
+  EgressOpenError,
+} from "@muzzle/protocol/egress-policy";
+import {
+  EgressIngress,
+  type EgressIngressOptions,
+  type IngressSessionConfig,
+  MAX_STALE_RETRIES,
+  PHASE1_MAX_HEADER_BYTES,
+} from "./egress-ingress";
 
 const hasOpenssl = Bun.which("openssl") !== null;
 
@@ -20,6 +50,7 @@ const SESSION_ID = "bs_test-1";
 const EXCLAVE_ID = "ex_test-1";
 const TOKEN = "b".repeat(64);
 const HUB_BOOT_ID = "123e4567-e89b-42d3-a456-426614174000";
+const OTHER_BOOT_ID = "999e4567-e89b-42d3-a456-426614174000";
 const GRANT_EXPIRES_AT = Date.now() + 3_600_000;
 
 function sessionConfig(overrides: Partial<IngressSessionConfig> = {}): IngressSessionConfig {
@@ -31,18 +62,6 @@ function sessionConfig(overrides: Partial<IngressSessionConfig> = {}): IngressSe
     hubBootId: HUB_BOOT_ID,
     ...overrides,
   };
-}
-
-function helloLine(overrides: Record<string, unknown> = {}): string {
-  return `${JSON.stringify({
-    v: 1,
-    sessionId: SESSION_ID,
-    exclaveId: EXCLAVE_ID,
-    token: TOKEN,
-    grantExpiresAt: GRANT_EXPIRES_AT,
-    hubBootId: HUB_BOOT_ID,
-    ...overrides,
-  })}\n`;
 }
 
 interface TestCtx {
@@ -87,8 +106,7 @@ beforeAll(async () => {
     port: 0,
     tlsKeyPath: join(ctx.dir, "ingress.key"),
     tlsCertPath: join(ctx.dir, "ingress.crt"),
-    helloTimeoutMs: 2_000,
-    openTimeoutMs: 500,
+    openTimeoutMs: 1_000,
   });
   ctx.port = await ctx.ingress.start();
   ctx.ingress.registerSession(sessionConfig());
@@ -99,51 +117,102 @@ afterAll(async () => {
   rmSync(ctx.dir, { recursive: true, force: true });
 });
 
-/** Dial the ingress and resolve on secureConnect. */
-function dial(): Promise<tls.TLSSocket> {
+/** A dedicated ingress instance (custom caps/timeouts) on an ephemeral port. */
+function makeIngress(options: Partial<EgressIngressOptions> = {}): EgressIngress {
+  return new EgressIngress({
+    host: "127.0.0.1",
+    port: 0,
+    tlsKeyPath: join(ctx.dir, "ingress.key"),
+    tlsCertPath: join(ctx.dir, "ingress.crt"),
+    ...options,
+  });
+}
+
+/** Dial the ingress TLS listener and resolve on secureConnect. */
+function dial(port: number): Promise<tls.TLSSocket> {
   return new Promise((resolve, reject) => {
-    const sock = tls.connect({
-      host: "127.0.0.1",
-      port: ctx.port,
-      rejectUnauthorized: false,
+    const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+    sock.once("secureConnect", () => {
+      // Post-handshake errors surface as 'close'; a noop listener keeps a
+      // server-side RST from crashing the test process.
+      sock.on("error", () => {});
+      resolve(sock);
     });
-    sock.once("secureConnect", () => resolve(sock));
     sock.once("error", reject);
   });
 }
 
-/** Read one newline-terminated line from the socket. */
-function readLine(sock: tls.TLSSocket, timeoutMs = 3_000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let buf = Buffer.alloc(0);
-    const timer = setTimeout(() => {
-      sock.off("data", onData);
-      reject(new Error("timed out waiting for a line"));
-    }, timeoutMs);
-    const onData = (chunk: Buffer): void => {
-      buf = Buffer.concat([buf, chunk]);
-      const idx = buf.indexOf(0x0a);
-      if (idx === -1) return;
-      clearTimeout(timer);
-      sock.off("data", onData);
-      resolve(buf.subarray(0, idx).toString("utf8"));
-    };
-    sock.on("data", onData);
-  });
+/** Raw TCP connect (no TLS) with a noop error listener. */
+function rawConnect(port: number): net.Socket {
+  const sock = net.connect({ host: "127.0.0.1", port });
+  sock.on("error", () => {});
+  return sock;
 }
 
-/** Dial, send HELLO, resolve with the answer line and the socket. */
-async function hello(
-  overrides: Record<string, unknown> = {},
-): Promise<{ line: string; sock: tls.TLSSocket }> {
-  const sock = await dial();
-  const linePromise = readLine(sock);
-  sock.write(helloLine(overrides));
-  const line = await linePromise;
-  return { line, sock };
+/**
+ * Buffered reader over a socket's data events. Deadlines use
+ * performance.now() (real time) so the helpers keep working while a test has
+ * the clock mocked with setSystemTime.
+ */
+class SockReader {
+  private buf = Buffer.alloc(0);
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(sock: net.Socket) {
+    sock.on("data", (chunk: Buffer) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      for (const wake of this.waiters.splice(0)) wake();
+    });
+  }
+
+  get bufferedBytes(): number {
+    return this.buf.length;
+  }
+
+  /** Read through the next occurrence of `marker` (consumed). */
+  async readUntil(marker: string, timeoutMs = 3_000): Promise<Buffer> {
+    const needle = Buffer.from(marker, "latin1");
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      const idx = this.buf.indexOf(needle);
+      if (idx !== -1) {
+        const out = this.buf.subarray(0, idx + needle.length);
+        this.buf = this.buf.subarray(idx + needle.length);
+        return out;
+      }
+      await this.waitData(deadline, JSON.stringify(marker));
+    }
+  }
+
+  /** Read exactly `count` bytes (consumed). */
+  async readBytes(count: number, timeoutMs = 3_000): Promise<Buffer> {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      if (this.buf.length >= count) {
+        const out = this.buf.subarray(0, count);
+        this.buf = this.buf.subarray(count);
+        return out;
+      }
+      await this.waitData(deadline, `${count} bytes`);
+    }
+  }
+
+  private waitData(deadline: number, what: string): Promise<void> {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      return Promise.reject(new Error(`timed out waiting for ${what}`));
+    }
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, remaining);
+      this.waiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
 }
 
-function waitClose(sock: tls.TLSSocket, timeoutMs = 3_000): Promise<void> {
+function waitClose(sock: net.Socket, timeoutMs = 3_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("socket did not close")), timeoutMs);
     sock.once("close", () => {
@@ -153,378 +222,778 @@ function waitClose(sock: tls.TLSSocket, timeoutMs = 3_000): Promise<void> {
   });
 }
 
-describe.skipIf(!hasOpenssl)("HELLO authentication", () => {
-  test("valid HELLO is answered READY and joins the pool", async () => {
-    const { line, sock } = await hello();
-    expect(line).toBe("READY");
-    expect(ctx.ingress.readyCount(SESSION_ID)).toBe(1);
-    sock.destroy();
+/** Poll `cond` until it holds (real-time deadline). */
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!cond()) {
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** Await a promise, returning its rejection value (null when it resolves). */
+async function captureErr(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+    return null;
+  } catch (err) {
+    return err;
+  }
+}
+
+interface ReadyRequestOverrides {
+  method?: string;
+  path?: string;
+  /** Header overrides; null omits the header. */
+  headers?: Record<string, string | null>;
+  /** Raw bytes appended after the header block (pipelined-body probe). */
+  trail?: string;
+}
+
+/** Build a raw phase-1 request text (default: a well-formed READY POST). */
+function readyRequest(overrides: ReadyRequestOverrides = {}): string {
+  const headers: Record<string, string | null> = {
+    Host: "ingress.test",
+    Connection: "Upgrade",
+    Upgrade: EGRESS_UPGRADE_TOKEN,
+    Authorization: `Bearer ${TOKEN}`,
+    [EGRESS_HEADER_SESSION_ID]: SESSION_ID,
+    [EGRESS_HEADER_EXCLAVE_ID]: EXCLAVE_ID,
+    [EGRESS_HEADER_HUB_BOOT_ID]: HUB_BOOT_ID,
+    [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(GRANT_EXPIRES_AT),
+    ...overrides.headers,
+  };
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== null) lines.push(`${name}: ${value}`);
+  }
+  const head = `${overrides.method ?? "POST"} ${overrides.path ?? EGRESS_READY_PATH} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n`;
+  return head + (overrides.trail ?? "");
+}
+
+interface Phase1Result {
+  status: number;
+  /** The X-Muzzle-Error response header value (null on 101). */
+  code: string | null;
+  head: string;
+  sock: tls.TLSSocket;
+  reader: SockReader;
+}
+
+/** Write a raw phase-1 request on an established socket and parse the answer. */
+async function readPhase1Response(
+  sock: tls.TLSSocket,
+  reader: SockReader,
+  requestText: string,
+): Promise<Phase1Result> {
+  sock.write(requestText);
+  const head = (await reader.readUntil("\r\n\r\n")).toString("latin1");
+  const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? 0);
+  const code = new RegExp(`${EGRESS_HEADER_ERROR}: ([^\\r\\n]+)`, "i").exec(head)?.[1] ?? null;
+  return { status, code, head, sock, reader };
+}
+
+/** Dial + send a raw phase-1 request + parse the answer. */
+async function phase1(port: number, requestText: string): Promise<Phase1Result> {
+  const sock = await dial(port);
+  const reader = new SockReader(sock);
+  return readPhase1Response(sock, reader, requestText);
+}
+
+/** Dial + send a well-formed READY POST with header overrides. */
+function readyPhase1(
+  port: number,
+  headers: Record<string, string | null> = {},
+): Promise<Phase1Result> {
+  return phase1(port, readyRequest({ headers }));
+}
+
+/** Standard exclave answer to a CONNECT: 200 + optional coalesced bytes. */
+function connect200(coalesced = ""): string {
+  return `HTTP/1.1 200 Connection Established\r\n\r\n${coalesced}`;
+}
+
+/** Standard exclave CONNECT error answer. */
+function connectError(status: number, code: string): string {
+  return (
+    `HTTP/1.1 ${status} Error\r\n${EGRESS_HEADER_ERROR}: ${code}\r\n` +
+    "Connection: close\r\nContent-Length: 0\r\n\r\n"
+  );
+}
+
+describe.skipIf(!hasOpenssl)("phase 1: POST /egress/ready upgrade", () => {
+  test("a valid READY POST is answered 101 and parked in the READY pool", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_park" }));
+    const first = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_park" });
+    expect(first.status).toBe(101);
+    expect(first.head).toContain("101 Switching Protocols");
+    expect(first.head.toLowerCase()).toContain(`upgrade: ${EGRESS_UPGRADE_TOKEN}`);
+    expect(first.code).toBeNull();
+    expect(ctx.ingress.readyCount("bs_park")).toBe(1);
+
+    const second = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_park" });
+    expect(second.status).toBe(101);
+    expect(ctx.ingress.readyCount("bs_park")).toBe(2);
+
+    first.sock.destroy();
+    second.sock.destroy();
+    // A parked socket whose peer disappears must leave the pool.
+    await waitFor(() => ctx.ingress.readyCount("bs_park") === 0, "pool drains on peer loss");
   });
 
-  test("malformed JSON is answered ERR bad_hello", async () => {
-    const sock = await dial();
-    const linePromise = readLine(sock);
-    sock.write("this is not json\n");
-    expect(await linePromise).toBe("ERR bad_hello");
-    sock.destroy();
+  test("bad token is answered 401 auth", async () => {
+    const res = await readyPhase1(ctx.port, { Authorization: `Bearer ${"c".repeat(64)}` });
+    expect(res.status).toBe(401);
+    expect(res.code).toBe("auth");
+    res.sock.destroy();
   });
 
-  test("wrong protocol version is answered ERR bad_hello", async () => {
-    const { line, sock } = await hello({ v: 2 });
-    expect(line).toBe("ERR bad_hello");
-    sock.destroy();
+  test("unknown session id is answered 401 auth (no enumeration oracle)", async () => {
+    const res = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_unknown" });
+    expect(res.status).toBe(401);
+    expect(res.code).toBe("auth");
+    res.sock.destroy();
   });
 
-  test("unknown sessionId is answered ERR wrong_session", async () => {
-    const { line, sock } = await hello({ sessionId: "bs_unknown" });
-    expect(line).toBe("ERR wrong_session");
-    sock.destroy();
+  test("wrong exclaveId is answered 401 auth", async () => {
+    const res = await readyPhase1(ctx.port, { [EGRESS_HEADER_EXCLAVE_ID]: "ex_other" });
+    expect(res.status).toBe(401);
+    expect(res.code).toBe("auth");
+    res.sock.destroy();
   });
 
-  test("wrong exclaveId is answered ERR wrong_session", async () => {
-    const { line, sock } = await hello({ exclaveId: "ex_other" });
-    expect(line).toBe("ERR wrong_session");
-    sock.destroy();
+  test("a grantExpiresAt that does not match the registration is 401 auth", async () => {
+    const res = await readyPhase1(ctx.port, {
+      [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(GRANT_EXPIRES_AT + 1_000),
+    });
+    expect(res.status).toBe(401);
+    expect(res.code).toBe("auth");
+    res.sock.destroy();
   });
 
-  test("wrong token is answered ERR auth", async () => {
-    const { line, sock } = await hello({ token: "c".repeat(64) });
-    expect(line).toBe("ERR auth");
-    sock.destroy();
+  test("wrong hubBootId is answered 409 boot_id_mismatch", async () => {
+    const res = await readyPhase1(ctx.port, { [EGRESS_HEADER_HUB_BOOT_ID]: OTHER_BOOT_ID });
+    expect(res.status).toBe(409);
+    expect(res.code).toBe("boot_id_mismatch");
+    res.sock.destroy();
   });
 
-  test("grant expiry that does not match the registered grant is ERR auth", async () => {
-    const { line, sock } = await hello({ grantExpiresAt: GRANT_EXPIRES_AT + 1000 });
-    expect(line).toBe("ERR auth");
-    sock.destroy();
-  });
-
-  test("wrong hubBootId is answered ERR boot_id_mismatch", async () => {
-    const { line, sock } = await hello({ hubBootId: "999e4567-e89b-42d3-a456-426614174000" });
-    expect(line).toBe("ERR boot_id_mismatch");
-    sock.destroy();
-  });
-
-  test("an expired grant is answered ERR grant_expired", async () => {
-    const expired = Date.now() - 1000;
-    ctx.ingress.registerSession(
-      sessionConfig({ sessionId: "bs_expired", grantExpiresAt: expired }),
-    );
-    const sock = await dial();
-    const linePromise = readLine(sock);
-    sock.write(helloLine({ sessionId: "bs_expired", grantExpiresAt: expired }));
-    expect(await linePromise).toBe("ERR grant_expired");
-    sock.destroy();
-  });
-
-  test("a revoked session is answered ERR revoked", async () => {
+  test("a revoked session id is answered 410 revoked via the tombstone", async () => {
     ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_revoked" }));
-    ctx.ingress.revokeSession("bs_revoked", "test revoke");
-    const sock = await dial();
-    const linePromise = readLine(sock);
-    sock.write(helloLine({ sessionId: "bs_revoked" }));
-    expect(await linePromise).toBe("ERR revoked");
-    sock.destroy();
+    expect(ctx.ingress.revokeSession("bs_revoked", "test revoke")).toBe(true);
+    const res = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_revoked" });
+    expect(res.status).toBe(410);
+    expect(res.code).toBe("revoked");
+    res.sock.destroy();
   });
 
-  test("a pre-auth connection that never sends HELLO is destroyed at the timeout", async () => {
-    const sock = await dial();
-    await waitClose(sock, 5_000);
+  test("a grant past its expiry is answered 410 grant_expired", async () => {
+    const expiresAt = Date.now() + 60_000;
+    ctx.ingress.registerSession(
+      sessionConfig({ sessionId: "bs_grant_expired", grantExpiresAt: expiresAt }),
+    );
+    const sock = await dial(ctx.port);
+    const reader = new SockReader(sock);
+    try {
+      // Jump the clock past the grant expiry. The revoke timer runs on the
+      // real timeline (setTimeout is not affected by setSystemTime), so the
+      // session is still registered and the phase-1 expiry check answers.
+      setSystemTime(new Date(expiresAt + 1_000));
+      const res = await readPhase1Response(
+        sock,
+        reader,
+        readyRequest({
+          headers: {
+            [EGRESS_HEADER_SESSION_ID]: "bs_grant_expired",
+            [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(expiresAt),
+          },
+        }),
+      );
+      expect(res.status).toBe(410);
+      expect(res.code).toBe("grant_expired");
+    } finally {
+      setSystemTime();
+      sock.destroy();
+    }
+  });
+
+  test("malformed grant headers are answered 400 bad_request", async () => {
+    // Token not 64-hex: fails DTO validation.
+    const badToken = await readyPhase1(ctx.port, { Authorization: "Bearer xyz" });
+    expect(badToken.status).toBe(400);
+    expect(badToken.code).toBe("bad_request");
+    badToken.sock.destroy();
+    // Missing session id header.
+    const missing = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: null });
+    expect(missing.status).toBe(400);
+    expect(missing.code).toBe("bad_request");
+    missing.sock.destroy();
+  });
+
+  test("a Content-Length body framing is rejected 400 bad_request", async () => {
+    const res = await phase1(ctx.port, readyRequest({ headers: { "Content-Length": "5" } }));
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
+  test("a Transfer-Encoding body framing is rejected 400 bad_request", async () => {
+    const res = await phase1(
+      ctx.port,
+      readyRequest({ headers: { "Transfer-Encoding": "chunked" } }),
+    );
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
+  test("pipelined bytes after the phase-1 headers are rejected 400 bad_request", async () => {
+    const res = await phase1(ctx.port, readyRequest({ trail: "PIPELINED-BYTES" }));
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
+  test("a wrong method is rejected 400 bad_request", async () => {
+    const res = await phase1(ctx.port, readyRequest({ method: "GET" }));
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
+  test("a wrong path is rejected 400 bad_request", async () => {
+    const res = await phase1(ctx.port, readyRequest({ path: "/egress/wrong" }));
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
+  test("a non-upgrade request is rejected 400 bad_request", async () => {
+    const res = await phase1(ctx.port, "GET /egress/ready HTTP/1.1\r\nHost: ingress.test\r\n\r\n");
+    expect(res.status).toBe(400);
+    expect(res.code).toBe("bad_request");
+    res.sock.destroy();
+  });
+
+  test("oversized phase-1 headers are destroyed without an answer (maxHeaderSize)", async () => {
+    const sock = await dial(ctx.port);
+    const reader = new SockReader(sock);
+    sock.write(readyRequest({ headers: { "x-filler": "a".repeat(PHASE1_MAX_HEADER_BYTES) } }));
+    await waitClose(sock);
+    // Fail closed: no HTTP answer at all, nothing parked.
+    expect(reader.bufferedBytes).toBe(0);
+    expect(ctx.ingress.readyCount(SESSION_ID)).toBe(0);
+  });
+
+  test("pool_full: a READY POST beyond the session cap is answered 429", async () => {
+    const ing = makeIngress({ maxReadyPerSession: 1 });
+    const port = await ing.start();
+    try {
+      ing.registerSession(sessionConfig({ sessionId: "bs_capped" }));
+      const first = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_capped" });
+      expect(first.status).toBe(101);
+      expect(ing.readyCount("bs_capped")).toBe(1);
+
+      const second = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_capped" });
+      expect(second.status).toBe(429);
+      expect(second.code).toBe("pool_full");
+      second.sock.destroy();
+
+      // Once a slot frees up, a new READY is accepted again.
+      first.sock.destroy();
+      await waitFor(() => ing.readyCount("bs_capped") === 0, "pool slot frees");
+      const third = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_capped" });
+      expect(third.status).toBe(101);
+      third.sock.destroy();
+    } finally {
+      await ing.stop();
+    }
   });
 });
 
-describe.skipIf(!hasOpenssl)("READY pool caps", () => {
-  test("pool_full when the session's READY cap is reached", async () => {
-    const limited = new EgressIngress({
-      host: "127.0.0.1",
-      port: 0,
-      tlsKeyPath: join(ctx.dir, "ingress.key"),
-      tlsCertPath: join(ctx.dir, "ingress.crt"),
-      maxReadyPerSession: 1,
-      helloTimeoutMs: 2_000,
-    });
-    const port = await limited.start();
-    limited.registerSession(sessionConfig({ sessionId: "bs_capped" }));
+describe.skipIf(!hasOpenssl)("fail-closed connection caps and timeouts", () => {
+  test("pre-TLS raw connections are capped globally (excess destroyed)", async () => {
+    const ing = makeIngress({ maxPreTlsConnsGlobal: 2, tlsHandshakeTimeoutMs: 10_000 });
+    const port = await ing.start();
     try {
-      const dialTo = (): Promise<tls.TLSSocket> =>
-        new Promise((resolve, reject) => {
-          const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
-          sock.once("secureConnect", () => resolve(sock));
-          sock.once("error", reject);
-        });
-      const first = await dialTo();
-      const firstLine = readLine(first);
-      first.write(helloLine({ sessionId: "bs_capped" }));
-      expect(await firstLine).toBe("READY");
+      const first = rawConnect(port);
+      await waitFor(() => ing.preTlsCount === 1, "preTlsCount 1");
+      const second = rawConnect(port);
+      await waitFor(() => ing.preTlsCount === 2, "preTlsCount 2");
 
-      const second = await dialTo();
-      const secondLine = readLine(second);
-      second.write(helloLine({ sessionId: "bs_capped" }));
-      expect(await secondLine).toBe("ERR pool_full");
+      const third = rawConnect(port);
+      // Over the cap: destroyed immediately, never counted.
+      await waitClose(third);
+      expect(ing.preTlsCount).toBe(2);
+
       first.destroy();
       second.destroy();
+      await waitFor(() => ing.preTlsCount === 0, "preTlsCount back to 0");
     } finally {
-      await limited.stop();
+      await ing.stop();
     }
-  });
+  }, 10_000);
 
-  test("pre-auth connections are capped globally", async () => {
-    const limited = new EgressIngress({
-      host: "127.0.0.1",
-      port: 0,
-      tlsKeyPath: join(ctx.dir, "ingress.key"),
-      tlsCertPath: join(ctx.dir, "ingress.crt"),
-      maxPreAuthConnsGlobal: 1,
-      helloTimeoutMs: 10_000,
-    });
-    const port = await limited.start();
+  test("a raw connection that never handshakes is destroyed at the TLS timeout", async () => {
+    const ing = makeIngress({ tlsHandshakeTimeoutMs: 300 });
+    const port = await ing.start();
     try {
-      const dialTo = (): Promise<tls.TLSSocket> =>
-        new Promise((resolve, reject) => {
-          const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
-          sock.once("secureConnect", () => resolve(sock));
-          sock.once("error", reject);
-        });
-      const first = await dialTo(); // holds the only pre-auth slot (no HELLO)
-      // Wait until the server has actually registered the first connection
-      // (the client handshake completes before the server callback runs).
-      for (let i = 0; i < 100 && limited.preAuthCount < 1; i++) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(limited.preAuthCount).toBe(1);
-      const second = await dialTo();
-      // The second connection is destroyed immediately (cap), the first stays.
-      await waitClose(second, 3_000);
-      expect(first.destroyed).toBe(false);
-      first.destroy();
+      const raw = rawConnect(port);
+      await waitFor(() => ing.preTlsCount === 1, "preTlsCount 1");
+      await waitClose(raw);
+      await waitFor(() => ing.preTlsCount === 0, "preTlsCount back to 0");
     } finally {
-      await limited.stop();
+      await ing.stop();
     }
-  });
+  }, 10_000);
+
+  test("post-handshake pre-auth connections are capped globally", async () => {
+    const ing = makeIngress({ maxPreAuthConnsGlobal: 1, phase1HeadersTimeoutMs: 10_000 });
+    const port = await ing.start();
+    try {
+      const first = await dial(port); // holds the only pre-auth slot (no phase 1)
+      await waitFor(() => ing.preAuthCount === 1, "preAuthCount 1");
+
+      const second = await dial(port);
+      // Over the cap: destroyed right after the handshake; the first stays.
+      await waitClose(second);
+      expect(first.destroyed).toBe(false);
+      expect(ing.preAuthCount).toBe(1);
+
+      first.destroy();
+      await waitFor(() => ing.preAuthCount === 0, "preAuthCount back to 0");
+    } finally {
+      await ing.stop();
+    }
+  }, 10_000);
+
+  test("a slowloris socket (no phase-1 headers) is destroyed at the header timeout", async () => {
+    const ing = makeIngress({ phase1HeadersTimeoutMs: 300 });
+    const port = await ing.start();
+    try {
+      const sock = await dial(port);
+      await waitFor(() => ing.preAuthCount === 1, "preAuthCount 1");
+      // TLS is up but no phase-1 headers ever arrive.
+      await waitClose(sock);
+      await waitFor(() => ing.preAuthCount === 0, "preAuthCount back to 0");
+    } finally {
+      await ing.stop();
+    }
+  }, 10_000);
 });
 
-describe.skipIf(!hasOpenssl)("OPEN negotiation", () => {
-  test("openStream with an empty pool fails within the open timeout", async () => {
-    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_empty" }));
-    await expect(ctx.ingress.openStream("bs_empty", "example.com", 443)).rejects.toThrow(
-      "no READY tunnel connection available",
-    );
-  });
-
-  test("openStream claims a READY conn, negotiates OK and pipes raw bytes", async () => {
+describe.skipIf(!hasOpenssl)("phase 2: CONNECT negotiation", () => {
+  test("openStream claims a parked socket, negotiates CONNECT and pipes raw bytes", async () => {
     ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_flow" }));
-    const exclave = await dial();
-    const readyPromise = readLine(exclave);
-    exclave.write(helloLine({ sessionId: "bs_flow" }));
-    expect(await readyPromise).toBe("READY");
+    const ex = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_flow" });
+    expect(ex.status).toBe(101);
+    expect(ctx.ingress.readyCount("bs_flow")).toBe(1);
 
     const openPromise = ctx.ingress.openStream("bs_flow", "example.com", 443);
-    // The exclave receives OPEN {host,port} and answers OK followed by
-    // data-phase bytes in the SAME write (pending-bytes flush).
-    const openLine = await readLine(exclave);
-    expect(openLine).toBe('OPEN {"host":"example.com","port":443}');
-    exclave.write("OK\nfrom-exclave");
+    const connectHead = (await ex.reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(connectHead.startsWith("CONNECT example.com:443 HTTP/1.1\r\n")).toBe(true);
+    expect(connectHead.toLowerCase()).toContain("host: example.com:443");
+
+    // 200 + data-phase bytes coalesced in ONE write (head-buffer preservation).
+    ex.sock.write(connect200("from-exclave"));
 
     const stream = await openPromise;
+    // The ingress hands the socket over paused (head bytes pushed back);
+    // resume it before reading the data phase.
     stream.resume();
-    const received = await readLineRaw(stream, "from-exclave");
-    expect(received).toBe("from-exclave");
+    const streamReader = new SockReader(stream);
+    const received = await streamReader.readBytes("from-exclave".length);
+    expect(received.toString("latin1")).toBe("from-exclave");
 
     // Raw pipe back: navigator -> exclave.
     stream.write("from-navigator");
-    const echoed = await readLineRaw(exclave, "from-navigator");
-    expect(echoed).toBe("from-navigator");
+    const echoed = await ex.reader.readBytes("from-navigator".length);
+    expect(echoed.toString("latin1")).toBe("from-navigator");
 
     expect(ctx.ingress.activeCount("bs_flow")).toBe(1);
+    expect(ctx.ingress.readyCount("bs_flow")).toBe(0);
     stream.destroy();
-    exclave.destroy();
+    ex.sock.destroy();
   });
 
-  test("an ERR answer from the exclave rejects the claim", async () => {
+  test("the CONNECT authority brackets IPv6 literals", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_v6" }));
+    const ex = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_v6" });
+    expect(ex.status).toBe(101);
+
+    const openPromise = ctx.ingress.openStream("bs_v6", "::1", 443);
+    const connectHead = (await ex.reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(connectHead.startsWith("CONNECT [::1]:443 HTTP/1.1\r\n")).toBe(true);
+    ex.sock.write(connectError(403, "policy_denied"));
+
+    const err = await captureErr(openPromise);
+    expect(err).toBeInstanceOf(EgressOpenError);
+    expect((err as EgressOpenError).code).toBe("policy_denied");
+    ex.sock.destroy();
+  });
+
+  test("an exclave error status maps to EgressOpenError (code + http status)", async () => {
     ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_denied" }));
-    const exclave = await dial();
-    const readyPromise = readLine(exclave);
-    exclave.write(helloLine({ sessionId: "bs_denied" }));
-    expect(await readyPromise).toBe("READY");
+    const ex = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_denied" });
+    expect(ex.status).toBe(101);
 
     const openPromise = ctx.ingress.openStream("bs_denied", "evil.example", 443);
-    await readLine(exclave); // OPEN line
-    exclave.write("ERR not_allowed\n");
-    await expect(openPromise).rejects.toThrow("exclave denied OPEN: not_allowed");
-    exclave.destroy();
+    const connectHead = (await ex.reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(connectHead.startsWith("CONNECT evil.example:443 HTTP/1.1\r\n")).toBe(true);
+    ex.sock.write(connectError(403, "policy_denied"));
+
+    const err = await captureErr(openPromise);
+    expect(err).toBeInstanceOf(EgressOpenError);
+    const openErr = err as EgressOpenError;
+    expect(openErr.code).toBe("policy_denied");
+    expect(openErr.httpStatus).toBe(403);
+    ex.sock.destroy();
   });
 
-  test("a stale READY socket is retried on the next READY conn (up to the cap)", async () => {
-    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_stale" }));
-    // Two READY connections; the first dies the moment OPEN arrives (NAT kill).
-    const stale = await dial();
-    const staleReady = readLine(stale);
-    stale.write(helloLine({ sessionId: "bs_stale" }));
-    expect(await staleReady).toBe("READY");
+  test("a READY socket killed while parked leaves the pool; openStream uses the next", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_parked_kill" }));
+    const first = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_parked_kill" });
+    const second = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_parked_kill" });
+    expect(first.status).toBe(101);
+    expect(second.status).toBe(101);
+    expect(ctx.ingress.readyCount("bs_parked_kill")).toBe(2);
 
-    const fresh = await dial();
-    const freshReady = readLine(fresh);
-    fresh.write(helloLine({ sessionId: "bs_stale" }));
-    expect(await freshReady).toBe("READY");
+    // NAT kill while parked: the pool must drop the dead socket.
+    first.sock.destroy();
+    await waitFor(
+      () => ctx.ingress.readyCount("bs_parked_kill") === 1,
+      "dead READY leaves the pool",
+    );
 
-    // Stale conn: destroy as soon as the OPEN line arrives.
-    void readLine(stale).then(() => stale.destroy());
-
-    const openPromise = ctx.ingress.openStream("bs_stale", "example.com", 443);
-    // Fresh conn answers OK.
-    const freshOpen = await readLine(fresh);
-    expect(freshOpen).toBe('OPEN {"host":"example.com","port":443}');
-    fresh.write("OK\n");
-
+    const openPromise = ctx.ingress.openStream("bs_parked_kill", "example.com", 443);
+    const connectHead = (await second.reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(connectHead.startsWith("CONNECT example.com:443 HTTP/1.1\r\n")).toBe(true);
+    second.sock.write(connect200());
     const stream = await openPromise;
     expect(stream.destroyed).toBe(false);
     stream.destroy();
-    fresh.destroy();
+    second.sock.destroy();
   });
 
-  test("stale retries are bounded (MAX_STALE_RETRIES)", async () => {
+  test("a READY socket that dies during CONNECT is retried on the next one", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_stale" }));
+    // Park the stale socket first (FIFO claim order), then the fresh one.
+    const stale = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_stale" });
+    const fresh = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_stale" });
+    expect(stale.status).toBe(101);
+    expect(fresh.status).toBe(101);
+    expect(ctx.ingress.readyCount("bs_stale")).toBe(2);
+
+    // The stale socket dies the moment the CONNECT arrives (NAT kill mid
+    // negotiation) — the claim must retry on the next READY connection.
+    const staleDone = stale.reader.readUntil("\r\n\r\n").then(() => stale.sock.destroy());
+
+    const openPromise = ctx.ingress.openStream("bs_stale", "example.com", 443);
+    const freshHead = (await fresh.reader.readUntil("\r\n\r\n")).toString("latin1");
+    expect(freshHead.startsWith("CONNECT example.com:443 HTTP/1.1\r\n")).toBe(true);
+    fresh.sock.write(connect200());
+
+    const stream = await openPromise;
+    expect(stream.destroyed).toBe(false);
+    await staleDone;
+    stream.destroy();
+    fresh.sock.destroy();
+    stale.sock.destroy();
+  });
+
+  test("stale retries are bounded by MAX_STALE_RETRIES", async () => {
     expect(MAX_STALE_RETRIES).toBe(2);
     ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_allstale" }));
-    // Three READY conns that all die on OPEN: 1 initial + 2 retries, then fail.
-    const socks: tls.TLSSocket[] = [];
-    for (let i = 0; i < 3; i++) {
-      const sock = await dial();
-      const ready = readLine(sock);
-      sock.write(helloLine({ sessionId: "bs_allstale" }));
-      expect(await ready).toBe("READY");
-      void readLine(sock).then(() => sock.destroy());
-      socks.push(sock);
+    const socks: Phase1Result[] = [];
+    for (let i = 0; i < MAX_STALE_RETRIES + 1; i++) {
+      const ex = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_allstale" });
+      expect(ex.status).toBe(101);
+      // Every parked socket dies the moment its CONNECT arrives.
+      void ex.reader.readUntil("\r\n\r\n").then(() => ex.sock.destroy());
+      socks.push(ex);
     }
-    await expect(ctx.ingress.openStream("bs_allstale", "example.com", 443)).rejects.toThrow();
-    for (const sock of socks) sock.destroy();
+    const err = await captureErr(ctx.ingress.openStream("bs_allstale", "example.com", 443));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("tunnel connection closed");
+    for (const ex of socks) ex.sock.destroy();
   });
 
-  test("revoke kills the READY pool and active streams", async () => {
-    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_revoke" }));
-    const exclave = await dial();
-    const readyPromise = readLine(exclave);
-    exclave.write(helloLine({ sessionId: "bs_revoke" }));
-    expect(await readyPromise).toBe("READY");
+  test("openStream with an empty pool fails with timeout 504 within the open timeout", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_empty" }));
+    const err = await captureErr(ctx.ingress.openStream("bs_empty", "example.com", 443));
+    expect(err).toBeInstanceOf(EgressOpenError);
+    const openErr = err as EgressOpenError;
+    expect(openErr.code).toBe("timeout");
+    expect(openErr.httpStatus).toBe(EGRESS_OPEN_STATUS_TIMEOUT);
+  }, 10_000);
 
-    const openPromise = ctx.ingress.openStream("bs_revoke", "example.com", 443);
-    await readLine(exclave);
-    exclave.write("OK\n");
-    const stream = await openPromise;
-    stream.resume();
+  test("openStream on an unknown session rejects revoked 410", async () => {
+    const err = await captureErr(ctx.ingress.openStream("bs_never_registered", "example.com", 443));
+    expect(err).toBeInstanceOf(EgressOpenError);
+    const openErr = err as EgressOpenError;
+    expect(openErr.code).toBe("revoked");
+    expect(openErr.httpStatus).toBe(EGRESS_READY_ERROR_STATUS.revoked);
+  });
 
-    const streamClosed = waitClose(stream);
-    const exclaveClosed = waitClose(exclave);
-    expect(ctx.ingress.revokeSession("bs_revoke", "test")).toBe(true);
-    await streamClosed;
-    await exclaveClosed;
-    expect(ctx.ingress.readyCount("bs_revoke")).toBe(0);
-    expect(ctx.ingress.activeCount("bs_revoke")).toBe(0);
-    // Revoking an unknown session is a no-op.
-    expect(ctx.ingress.revokeSession("bs_never", "test")).toBe(false);
+  test("openStream refuses an expired claim even with a parked READY socket", async () => {
+    const expiresAt = Date.now() + 60_000;
+    ctx.ingress.registerSession(
+      sessionConfig({ sessionId: "bs_expired_claim", grantExpiresAt: expiresAt }),
+    );
+    const ex = await readyPhase1(ctx.port, {
+      [EGRESS_HEADER_SESSION_ID]: "bs_expired_claim",
+      [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(expiresAt),
+    });
+    expect(ex.status).toBe(101);
+    try {
+      // Clock jump past the grant expiry; the revoke timer runs on the real
+      // timeline, so openStream's own expiry check must refuse the claim.
+      setSystemTime(new Date(expiresAt + 1_000));
+      const err = await captureErr(ctx.ingress.openStream("bs_expired_claim", "example.com", 443));
+      expect(err).toBeInstanceOf(EgressOpenError);
+      const openErr = err as EgressOpenError;
+      expect(openErr.code).toBe("grant_expired");
+      expect(openErr.httpStatus).toBe(EGRESS_READY_ERROR_STATUS.grant_expired);
+    } finally {
+      setSystemTime();
+    }
+    // The parked socket was never claimed.
+    expect(ctx.ingress.readyCount("bs_expired_claim")).toBe(1);
+    ex.sock.destroy();
+  });
+
+  test("openStream abort during the READY wait rejects aborted 499", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_abort" }));
+    const controller = new AbortController();
+    const openPromise = ctx.ingress.openStream("bs_abort", "example.com", 443, controller.signal);
+    setTimeout(() => controller.abort(), 50);
+    const err = await captureErr(openPromise);
+    expect(err).toBeInstanceOf(EgressOpenError);
+    const openErr = err as EgressOpenError;
+    expect(openErr.code).toBe("aborted");
+    expect(openErr.httpStatus).toBe(499);
+  });
+
+  test("openStream abort during CONNECT negotiation rejects aborted 499", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_abort_negotiate" }));
+    const ex = await readyPhase1(ctx.port, {
+      [EGRESS_HEADER_SESSION_ID]: "bs_abort_negotiate",
+    });
+    expect(ex.status).toBe(101);
+
+    const controller = new AbortController();
+    const openPromise = ctx.ingress.openStream(
+      "bs_abort_negotiate",
+      "example.com",
+      443,
+      controller.signal,
+    );
+    // The exclave receives the CONNECT but never answers.
+    await ex.reader.readUntil("\r\n\r\n");
+    controller.abort();
+
+    const err = await captureErr(openPromise);
+    expect(err).toBeInstanceOf(EgressOpenError);
+    const openErr = err as EgressOpenError;
+    expect(openErr.code).toBe("aborted");
+    expect(openErr.httpStatus).toBe(499);
+    // The ingress destroyed the claimed socket.
+    await waitClose(ex.sock);
+    ex.sock.destroy();
+  });
+
+  test("the active-stream cap rejects further claims with active_stream_cap 503", async () => {
+    const ing = makeIngress({ maxActiveStreamsPerSession: 1 });
+    const port = await ing.start();
+    try {
+      ing.registerSession(sessionConfig({ sessionId: "bs_activecap" }));
+      const first = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_activecap" });
+      const second = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_activecap" });
+      expect(first.status).toBe(101);
+      expect(second.status).toBe(101);
+
+      const open1 = ing.openStream("bs_activecap", "example.com", 443);
+      await first.reader.readUntil("\r\n\r\n");
+      first.sock.write(connect200());
+      const stream1 = await open1;
+      expect(ing.activeCount("bs_activecap")).toBe(1);
+
+      const open2 = ing.openStream("bs_activecap", "example.com", 443);
+      await second.reader.readUntil("\r\n\r\n");
+      second.sock.write(connect200());
+      const err = await captureErr(open2);
+      expect(err).toBeInstanceOf(EgressOpenError);
+      const openErr = err as EgressOpenError;
+      expect(openErr.code).toBe("active_stream_cap");
+      expect(openErr.httpStatus).toBe(EGRESS_OPEN_STATUS_NO_READY);
+
+      stream1.destroy();
+      first.sock.destroy();
+      second.sock.destroy();
+    } finally {
+      await ing.stop();
+    }
   });
 });
 
-/** Read until `expected` bytes arrive (raw pipe, no line framing). */
-function readLineRaw(sock: tls.TLSSocket, expected: string, timeoutMs = 3_000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let buf = Buffer.alloc(0);
-    const timer = setTimeout(() => {
-      sock.off("data", onData);
-      reject(new Error(`timed out waiting for ${expected}`));
-    }, timeoutMs);
-    const onData = (chunk: Buffer): void => {
-      buf = Buffer.concat([buf, chunk]);
-      if (buf.length < expected.length) return;
-      clearTimeout(timer);
-      sock.off("data", onData);
-      resolve(buf.subarray(0, expected.length).toString("utf8"));
-    };
-    sock.on("data", onData);
-  });
-}
+describe.skipIf(!hasOpenssl)("session lifecycle: revoke, expiry, boot ids, stop", () => {
+  test("revokeSession kills the READY pool + active streams and tombstones the id", async () => {
+    ctx.ingress.registerSession(sessionConfig({ sessionId: "bs_revoke" }));
+    const ex1 = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_revoke" });
+    const ex2 = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_revoke" });
+    expect(ex1.status).toBe(101);
+    expect(ex2.status).toBe(101);
+    expect(ctx.ingress.readyCount("bs_revoke")).toBe(2);
 
-describe.skipIf(!hasOpenssl)("revoke cleanup and tombstones (R3)", () => {
-  /** Dial a dedicated ingress instance (not the shared ctx one). */
-  function dialTo(port: number): Promise<tls.TLSSocket> {
-    return new Promise((resolve, reject) => {
-      const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
-      sock.once("secureConnect", () => resolve(sock));
-      sock.once("error", reject);
+    // Activate one stream (FIFO: the first parked socket is claimed).
+    const openPromise = ctx.ingress.openStream("bs_revoke", "example.com", 443);
+    await ex1.reader.readUntil("\r\n\r\n");
+    ex1.sock.write(connect200());
+    const stream = await openPromise;
+    expect(ctx.ingress.activeCount("bs_revoke")).toBe(1);
+    expect(ctx.ingress.readyCount("bs_revoke")).toBe(1);
+
+    const streamClosed = waitClose(stream);
+    const ex1Closed = waitClose(ex1.sock);
+    const ex2Closed = waitClose(ex2.sock);
+    expect(ctx.ingress.revokeSession("bs_revoke", "test")).toBe(true);
+    await streamClosed;
+    await ex1Closed;
+    await ex2Closed;
+    expect(ctx.ingress.readyCount("bs_revoke")).toBe(0);
+    expect(ctx.ingress.activeCount("bs_revoke")).toBe(0);
+
+    // Tombstone: a re-READY of the revoked id is 410 revoked, not 401.
+    const again = await readyPhase1(ctx.port, { [EGRESS_HEADER_SESSION_ID]: "bs_revoke" });
+    expect(again.status).toBe(410);
+    expect(again.code).toBe("revoked");
+    again.sock.destroy();
+
+    // Idempotent: revoking a removed or unknown session is a no-op.
+    expect(ctx.ingress.revokeSession("bs_revoke", "again")).toBe(false);
+    expect(ctx.ingress.revokeSession("bs_never", "test")).toBe(false);
+  });
+
+  test("the grant expiry timer revokes the session at grantExpiresAt", async () => {
+    const expiresAt = Date.now() + 800;
+    ctx.ingress.registerSession(
+      sessionConfig({ sessionId: "bs_expiring", grantExpiresAt: expiresAt }),
+    );
+    const ex = await readyPhase1(ctx.port, {
+      [EGRESS_HEADER_SESSION_ID]: "bs_expiring",
+      [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(expiresAt),
     });
-  }
+    expect(ex.status).toBe(101);
+    expect(ctx.ingress.readyCount("bs_expiring")).toBe(1);
 
-  function makeIngress(revokedTombstoneMs: number): EgressIngress {
-    return new EgressIngress({
-      host: "127.0.0.1",
-      port: 0,
-      tlsKeyPath: join(ctx.dir, "ingress.key"),
-      tlsCertPath: join(ctx.dir, "ingress.crt"),
-      helloTimeoutMs: 2_000,
-      revokedTombstoneMs,
+    // At expiry the whole session (pool + streams) is revoked and tombstoned.
+    await waitClose(ex.sock);
+    expect(ctx.ingress.readyCount("bs_expiring")).toBe(0);
+
+    const again = await readyPhase1(ctx.port, {
+      [EGRESS_HEADER_SESSION_ID]: "bs_expiring",
+      [EGRESS_HEADER_GRANT_EXPIRES_AT]: String(expiresAt),
     });
-  }
+    expect(again.status).toBe(410);
+    expect(again.code).toBe("revoked");
+    again.sock.destroy();
+  }, 10_000);
 
-  test("revoke removes the map entry; re-HELLO is still ERR revoked via the tombstone", async () => {
-    const ingress = makeIngress(60_000);
-    const port = await ingress.start();
+  test("revokeStaleSessions revokes differing-boot sessions and spares same-boot ones", async () => {
+    const ing = makeIngress();
+    const port = await ing.start();
     try {
-      ingress.registerSession(sessionConfig({ sessionId: "bs_tomb" }));
-      expect(ingress.trackedSessionCount).toBe(1);
-      expect(ingress.revokeSession("bs_tomb", "test")).toBe(true);
-      // R3: the session entry (and its token material) is gone from the map.
-      expect(ingress.trackedSessionCount).toBe(0);
-      // The revoked token cannot be accepted: the tombstone answers ERR revoked.
-      const sock = await dialTo(port);
-      const linePromise = readLine(sock);
-      sock.write(helloLine({ sessionId: "bs_tomb" }));
-      expect(await linePromise).toBe("ERR revoked");
-      sock.destroy();
-      // Idempotent: revoking an already-removed session is a no-op.
-      expect(ingress.revokeSession("bs_tomb", "again")).toBe(false);
+      ing.registerSession(sessionConfig({ sessionId: "bs_boot_a1", hubBootId: HUB_BOOT_ID }));
+      ing.registerSession(sessionConfig({ sessionId: "bs_boot_a2", hubBootId: HUB_BOOT_ID }));
+      expect(ing.trackedSessionCount).toBe(2);
+
+      // Same boot id: nothing is stale.
+      expect(ing.revokeStaleSessions(HUB_BOOT_ID)).toBe(0);
+      expect(ing.trackedSessionCount).toBe(2);
+
+      // A different boot id: every live session belongs to the older boot.
+      expect(ing.revokeStaleSessions(OTHER_BOOT_ID)).toBe(2);
+      expect(ing.trackedSessionCount).toBe(0);
+
+      const res = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_boot_a1" });
+      expect(res.status).toBe(410);
+      expect(res.code).toBe("revoked");
+      res.sock.destroy();
     } finally {
-      await ingress.stop();
+      await ing.stop();
     }
   });
 
-  test("the tombstone expires and the id falls back to ERR wrong_session", async () => {
-    const ingress = makeIngress(60);
-    const port = await ingress.start();
+  test("registerSession with a different hubBootId revokes older-boot sessions", async () => {
+    const ing = makeIngress();
+    const port = await ing.start();
     try {
-      ingress.registerSession(sessionConfig({ sessionId: "bs_tomb2" }));
-      ingress.revokeSession("bs_tomb2", "test");
-      await new Promise((r) => setTimeout(r, 150));
-      // A new connection sweeps expired tombstones before the HELLO check.
-      const sock = await dialTo(port);
-      const linePromise = readLine(sock);
-      sock.write(helloLine({ sessionId: "bs_tomb2" }));
-      expect(await linePromise).toBe("ERR wrong_session");
-      sock.destroy();
+      ing.registerSession(sessionConfig({ sessionId: "bs_boot_old", hubBootId: HUB_BOOT_ID }));
+      const before = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_boot_old" });
+      expect(before.status).toBe(101);
+      before.sock.destroy();
+
+      // Hub restarted: a registration under the new boot id revokes the old.
+      ing.registerSession(sessionConfig({ sessionId: "bs_boot_new", hubBootId: OTHER_BOOT_ID }));
+      expect(ing.trackedSessionCount).toBe(1);
+
+      const stale = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_boot_old" });
+      expect(stale.status).toBe(410);
+      expect(stale.code).toBe("revoked");
+      stale.sock.destroy();
+
+      const fresh = await readyPhase1(port, {
+        [EGRESS_HEADER_SESSION_ID]: "bs_boot_new",
+        [EGRESS_HEADER_HUB_BOOT_ID]: OTHER_BOOT_ID,
+      });
+      expect(fresh.status).toBe(101);
+      fresh.sock.destroy();
     } finally {
-      await ingress.stop();
+      await ing.stop();
     }
   });
 
-  test("re-registering a revoked id supersedes the tombstone", async () => {
-    const ingress = makeIngress(60_000);
-    const port = await ingress.start();
-    try {
-      ingress.registerSession(sessionConfig({ sessionId: "bs_rereg", token: "d".repeat(64) }));
-      ingress.revokeSession("bs_rereg", "test");
-      ingress.registerSession(sessionConfig({ sessionId: "bs_rereg", token: "e".repeat(64) }));
-      expect(ingress.trackedSessionCount).toBe(1);
-      // The NEW token authenticates; the revoked one does not.
-      const good = await dialTo(port);
-      const goodLine = readLine(good);
-      good.write(helloLine({ sessionId: "bs_rereg", token: "e".repeat(64) }));
-      expect(await goodLine).toBe("READY");
-      good.destroy();
-      const bad = await dialTo(port);
-      const badLine = readLine(bad);
-      bad.write(helloLine({ sessionId: "bs_rereg", token: "d".repeat(64) }));
-      expect(await badLine).toBe("ERR auth");
-      bad.destroy();
-    } finally {
-      await ingress.stop();
-    }
-  });
+  test("stop() destroys every connection and releases the port", async () => {
+    const ing = makeIngress();
+    const port = await ing.start();
+    ing.registerSession(sessionConfig({ sessionId: "bs_stop" }));
+    const ex1 = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_stop" });
+    const ex2 = await readyPhase1(port, { [EGRESS_HEADER_SESSION_ID]: "bs_stop" });
+    expect(ex1.status).toBe(101);
+    expect(ex2.status).toBe(101);
+
+    const openPromise = ing.openStream("bs_stop", "example.com", 443);
+    await ex1.reader.readUntil("\r\n\r\n");
+    ex1.sock.write(connect200());
+    const stream = await openPromise;
+
+    // A post-handshake pre-auth connection (no phase 1) belongs to no session.
+    const preAuth = await dial(port);
+    await waitFor(() => ing.preAuthCount === 1, "preAuthCount 1");
+
+    const closers = [
+      waitClose(ex1.sock),
+      waitClose(ex2.sock),
+      waitClose(stream),
+      waitClose(preAuth),
+    ];
+    await ing.stop();
+    await Promise.all(closers);
+
+    expect(ing.readyCount("bs_stop")).toBe(0);
+    expect(ing.activeCount("bs_stop")).toBe(0);
+    expect(ing.trackedSessionCount).toBe(0);
+    await waitFor(() => ing.preAuthCount === 0, "preAuthCount 0 after stop");
+
+    // The listening port is released: new connections are refused.
+    const refused = await new Promise<boolean>((resolve) => {
+      const sock = net.connect({ host: "127.0.0.1", port });
+      sock.once("connect", () => {
+        sock.destroy();
+        resolve(false);
+      });
+      sock.once("error", () => resolve(true));
+    });
+    expect(refused).toBe(true);
+  }, 10_000);
 });

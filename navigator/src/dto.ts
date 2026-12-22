@@ -177,3 +177,14 @@ export class ScreenshotDto extends Validator {}
 export class CloseDto extends Validator {}
 
 export class KillDto extends Validator {}
+
+/**
+ * R5: Hub startup stale-session revoke. The Hub calls this with the boot id
+ * it just minted; the navigator closes every session registered under an
+ * older boot id (their grants are invalid after a Hub restart).
+ */
+export class RevokeStaleDto extends Validator {
+  @Matches(HUB_BOOT_ID_RE)
+  @IsString()
+  hubBootId: string;
+}
