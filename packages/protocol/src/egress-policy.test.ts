@@ -39,6 +39,14 @@ describe("hostAllowed", () => {
     expect(hostAllowed([], "example.com")).toBe(false);
   });
 
+  test("explicit * entry allows any non-empty host", () => {
+    expect(hostAllowed(["*"], "example.com")).toBe(true);
+    expect(hostAllowed(["*"], "a.b.example.org")).toBe(true);
+    expect(hostAllowed(["*"], "192.0.2.10")).toBe(true);
+    expect(hostAllowed(["*"], "")).toBe(false);
+    expect(hostAllowed(["example.com", "*"], "anything.test")).toBe(true);
+  });
+
   test("degenerate allowlist entries never match anything", () => {
     // "*." has an empty suffix — it must not match hosts ending in a dot.
     expect(hostAllowed(["*."], "example.com")).toBe(false);

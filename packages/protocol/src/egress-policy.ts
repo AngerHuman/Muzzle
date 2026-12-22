@@ -8,7 +8,8 @@
  * policy dialer -> target:443. This module carries only the pure,
  * dependency-free pieces both sides must agree on:
  *
- * - `hostAllowed`: domain allowlist matching (exact or "*.example.com");
+ * - `hostAllowed`: domain allowlist matching (exact, "*.example.com", or
+ *   explicit "*" allow-all);
  * - `isPublicIp`: strict non-public/special address denial (DNS rebinding /
  *   SSRF protection) — the exclave dialer requires EVERY resolved A/AAA
  *   answer to be public, not just the first;
@@ -32,6 +33,9 @@ export function hostAllowed(allowlist: string[], host: string): boolean {
     // whitespace-only entry must not become an allow-all, and "*." has no
     // domain suffix to match against.
     if (e === "") return false;
+    // Explicit allow-all entry: "*" matches any non-empty host. The operator
+    // opts into this in the allowlist; an absent/empty list still denies all.
+    if (e === "*") return h !== "";
     if (e.startsWith("*.")) {
       const suffix = e.slice(1); // ".example.com"
       if (suffix === ".") return false; // "*." — empty suffix
